@@ -23,7 +23,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{PAGE_SIZE, RAM_BASE};
-use crate::snapshot::{CpuState, DeviceState, Pages};
+use crate::memory::Mapping;
+use crate::snapshot::{CpuState, DeviceState, Keyframe, Pages};
 use crate::{Machine, Origin, Stop};
 
 /// A checkpoint, by its monotonic creation sequence number.
@@ -495,9 +496,22 @@ impl Pages for BootOnlyPages {
     }
 }
 
+/// A recorder only goes back to its latest stop. Reuse one sparse RAM
+/// mapping instead of retaining a debugger checkpoint at every stop.
+struct RetryPoint {
+    ram: Mapping,
+    cpu: CpuState,
+    irqchips: Vec<Vec<u8>>,
+    devices: DeviceState,
+    io: Option<falsum_trace::io_records::Encoder>,
+    switches: Option<falsum_trace::switches::Encoder>,
+    keyframe_dirty_pages: PageBitmap,
+}
+
 /// A machine's checkpoints, and where its memory is relative to them.
 #[derive(Default)]
 pub(crate) struct Checkpoints {
+    retry: Option<RetryPoint>,
     tree: Tree,
     taken: BTreeMap<CheckpointId, Checkpoint>,
     /// The checkpoint whose memory the machine's is, with `since` written
@@ -512,6 +526,22 @@ pub(crate) struct Checkpoints {
     /// Any origin page NOT set in this bitmap is guaranteed all-zeros at step 0,
     /// so rewinding it can zero-fill directly without consulting boot images.
     pub(crate) boot_written: Option<Vec<u64>>,
+}
+
+/// The guest RAM page that holds the physical address `gpa`.
+fn page_of(gpa: Option<u64>) -> Option<Page> {
+    gpa.and_then(|gpa| gpa.checked_sub(RAM_BASE))
+        .map(|offset| (offset as usize / PAGE_SIZE) as Page)
+}
+
+// The machine already tracks written pages via dirty_pages. Copying a
+// page back also restores zeroes for pages first touched after the stop.
+fn copy_pages(from: &Mapping, to: &mut Mapping, pages: Vec<usize>) {
+    for page in pages {
+        let start = page * PAGE_SIZE;
+        let range = start..start + PAGE_SIZE;
+        to.as_mut_slice()[range.clone()].copy_from_slice(&from.as_slice()[range]);
+    }
 }
 
 impl Machine {
@@ -593,10 +623,7 @@ impl Machine {
     /// The page the monitor writes into itself, which the dirty log does
     /// not see, once the guest has named it.
     fn shared_page(&self) -> Option<Page> {
-        self.dev
-            .shared
-            .and_then(|s| s.checked_sub(RAM_BASE))
-            .map(|off| (off as usize / PAGE_SIZE) as Page)
+        page_of(self.dev.shared)
     }
 
     pub(crate) fn check_not_poisoned(&self) -> Result<()> {
@@ -604,6 +631,79 @@ impl Machine {
             bail!("VM is poisoned after unrecoverable rollback failure: {reason}");
         }
         Ok(())
+    }
+
+    /// Save the recording at a settled step. Pass each keyframe before
+    /// trimming its dirty pages, or None throughout a recording that
+    /// saves no intermediate keyframes and can consume the dirty log here.
+    pub fn keep_preemption_point(&mut self, frame: Option<&Keyframe>) -> Result<()> {
+        if self.config.preemption != crate::Preemption::FixedV1 {
+            return Ok(());
+        }
+
+        let (cpu, irqchips, devices, mut dirty) = match frame {
+            Some(frame) => {
+                let pages = frame.pages.iter().map(|&(page, _)| page as usize).collect();
+                (
+                    frame.cpu.clone(),
+                    frame.irqchips.clone(),
+                    frame.devices.clone(),
+                    pages,
+                )
+            }
+            None => {
+                self.complete_pending_exit()?;
+                let dirty = self.dirty_pages()?;
+                let (cpu, irqchips, devices) = self.state()?;
+                (cpu, irqchips, devices, dirty)
+            }
+        };
+
+        // A fork can start with a delta. Include the inherited pages at
+        // the first stop and the monitor's shared page at every stop.
+        let mut ram = match self.checkpoints.retry.take() {
+            Some(previous) => previous.ram,
+            None => {
+                dirty = self.dev.ram.written_pages();
+                Mapping::anonymous(self.dev.ram.len())?
+            }
+        };
+        dirty.extend(self.shared_page().map(|p| p as usize));
+        copy_pages(&self.dev.ram, &mut ram, dirty);
+        self.preempt.forget_through(self.dev.step);
+        self.checkpoints.retry = Some(RetryPoint {
+            ram,
+            cpu,
+            irqchips,
+            devices,
+            io: self.dev.io.clone(),
+            switches: self.dev.switches.clone(),
+            keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+        });
+        Ok(())
+    }
+
+    /// Undo a late interrupt in place. Before the first stop the caller
+    /// retries from the original boot or inherited keyframe.
+    pub fn recover_preemption(&mut self, skid: &crate::Skid) -> Result<bool> {
+        let Some(point) = self.checkpoints.retry.take() else {
+            return Ok(false);
+        };
+        self.preempt.widen(skid)?;
+        self.complete_pending_exit()?;
+        let mut dirty = self.dirty_pages()?;
+        dirty.extend(self.shared_page().map(|p| p as usize));
+        dirty.extend(page_of(point.devices.shared).map(|p| p as usize));
+        copy_pages(&point.ram, &mut self.dev.ram, dirty);
+
+        self.apply_state(&point.cpu, &point.irqchips, &point.devices)?;
+        self.dev.io = point.io.clone();
+        self.dev.switches = point.switches.clone();
+        // The abandoned attempt's writes are undone, so they are not part
+        // of the next keyframe's delta.
+        self.dev.keyframe_dirty_pages = point.keyframe_dirty_pages.clone();
+        self.checkpoints.retry = Some(point);
+        Ok(true)
     }
 
     /// Keeps the machine as it is now, at a step's start, its pending exit
@@ -912,11 +1012,7 @@ impl Machine {
             id,
         );
         back.extend(self.shared_page());
-        back.extend(
-            target_shared
-                .and_then(|s| s.checked_sub(RAM_BASE))
-                .map(|off| (off as usize / PAGE_SIZE) as Page),
-        );
+        back.extend(page_of(target_shared));
         let rewritten = back.len();
         let target_line = self.checkpoints.tree.line(Some(id));
 
@@ -1259,7 +1355,7 @@ impl Machine {
     /// origin, which has no keyframe memory to compare.
     pub fn restore_in_place(
         &mut self,
-        chain: &[&crate::snapshot::Keyframe],
+        chain: &[&Keyframe],
         pages: &(dyn Pages + Sync),
         trace: &[(u64, Vec<u8>)],
     ) -> Result<()> {
@@ -1799,7 +1895,7 @@ mod tests {
             eprintln!("skipped: this host lets no process read its child's memory");
             return;
         }
-        let mut ram = crate::memory::Mapping::anonymous(4 * PAGE_SIZE).unwrap();
+        let mut ram = Mapping::anonymous(4 * PAGE_SIZE).unwrap();
         let _advice = ram.prefer_huge_pages();
         ram.write(0, &[BEFORE]).unwrap();
         ram.write(PAGE_SIZE as u64, &[BEFORE]).unwrap();
