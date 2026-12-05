@@ -332,7 +332,7 @@ impl Machine {
                 "branch-counter virtual time is not supported on ARM64 KVM; use `--clock exits`"
             );
         }
-        if config.preemption == crate::Preemption::AtBranchCounts {
+        if config.preemption != crate::Preemption::AtExits {
             bail!("branch-count preemption is not supported on ARM64 KVM");
         }
 
