@@ -2188,7 +2188,7 @@ impl Machine {
         }
         self.branch_interrupt_disarmed();
         self.fixed_disarmed();
-        Ok(())
+        self.release_walk()
     }
 
     fn run_counted(
