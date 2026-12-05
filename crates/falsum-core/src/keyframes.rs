@@ -1025,6 +1025,7 @@ pub fn run_with_keyframes(
     store: &mut Store,
     taking: &mut Taking,
     pause_at: Option<u64>,
+    mut restart: impl FnMut() -> Result<Machine>,
 ) -> Result<Outcome> {
     loop {
         // A stretch to the next stop, or to `pause_at` if that comes
@@ -1032,7 +1033,7 @@ pub fn run_with_keyframes(
         let from = Progress::of(machine);
         let next = taking.spacing.next_stop(from.step);
         let until = pause_at.map_or(next, |at| next.min(at));
-        let outcome = machine.run(Some(until), obs)?;
+        let outcome = crate::run::replay_to(machine, Some(until), obs, &mut restart)?;
         if let Outcome::Stopped(_) | Outcome::Interrupted = outcome {
             return Ok(outcome);
         }
