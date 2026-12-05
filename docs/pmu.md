@@ -92,10 +92,16 @@ maximum margin stops the run. The guest deadline stays fixed.
 While recording, Falsum keeps one recovery point in memory and updates
 it at keyframe intervals, even with `--no-keyframes`. A late interrupt
 repeats the work since the last point. Before the first point, a retry
-starts at boot or the inherited keyframe. Allow up to another copy of
-the RAM the guest has touched. Each branch left to walk also costs at
-least one trip from the guest to the monitor. Keep the default for jobs
-that already yield often enough.
+starts at boot or the inherited keyframe. Once the VM catches up,
+Falsum saves the start of the missed step. Another late interrupt can
+then retry from there.
+
+Falsum compresses changed pages. Parallel workers can share identical
+pages in the same batch. If every page differs and compresses poorly,
+allow up to another copy of the RAM each guest has touched plus the
+page index. Each branch left to walk also costs at least one trip from
+the guest to the monitor. Keep the default for jobs that already yield
+often enough.
 
 The implementation targets ordinary 64-bit user code on one vCPU and
 needs the Falsum kernel's symbols. A guest hardware breakpoint or
@@ -104,6 +110,11 @@ next guest exit. With `falsum gdb`, the timer reserves three hardware
 debug registers. GDB has one left and can put additional software
 breakpoints in mapped memory. Reverse debugging operations that need
 the counter interrupt are unavailable.
+
+When you continue in `falsum gdb`, Falsum saves the live VM so a retry
+preserves your edits and breakpoints. The snapshot uses copy-on-write
+where available. If the host cannot create a snapshot process, Falsum
+copies the pages the guest has written.
 
 Avoid self-modifying code and programs that debug themselves. An
 unsupported transfer or unexpected count stops the run. A loop in the
