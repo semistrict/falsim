@@ -374,6 +374,9 @@ pub enum RestoreStore<'a> {
     /// number of threads. A run that takes keyframes still opens a store
     /// of its own to write them.
     Shared(&'a Store),
+    /// Workers in one batch can also share their private recovery
+    /// pages when their contents match.
+    Batch(&'a Store, &'a falsum_vmm::checkpoint::RetryPool),
 }
 
 /// Whether a run takes keyframes as it executes.
@@ -1243,7 +1246,7 @@ impl Run {
             let mut machine = match &shortcut {
                 Some(s) => {
                     let read: &Store = match restore_store {
-                        RestoreStore::Shared(shared) => shared,
+                        RestoreStore::Shared(shared) | RestoreStore::Batch(shared, _) => shared,
                         RestoreStore::Own => own.insert(Store::open(&home.store())?),
                     };
                     for kf in &s.chain {
@@ -1262,6 +1265,9 @@ impl Run {
                 }
                 None => Machine::boot(&config, dirty_log)?,
             };
+            if let RestoreStore::Batch(_, pool) = restore_store {
+                machine.share_retry_pages(pool);
+            }
             match limit.clone() {
                 TimeLimit::None => {}
                 TimeLimit::Wall(limit) => machine.set_deadline(Some(start + limit)),
