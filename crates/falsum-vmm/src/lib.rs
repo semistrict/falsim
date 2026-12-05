@@ -4436,6 +4436,7 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod machine_tests {
+    mod fixed;
     use super::*;
 
     /// A machine without the dirty log registers its RAM without KVM's
