@@ -87,6 +87,9 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
     // The machine: the epoch, the CPU model and the clock always, since
     // none of them is the same everywhere by default, and every other
     // option away from its default.
+    if spec.preemption == falsum_vmm::Preemption::FixedV1 {
+        args.push("--preempt".into());
+    }
     flag(&mut args, "epoch", spec.epoch.to_string());
     if spec.seed != 0 {
         flag(&mut args, "seed", spec.seed.to_string());
