@@ -263,7 +263,7 @@ pub(crate) struct CheckArgs {
 
 /// The options of `falsum check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 19] = [
+const RUN_FIXES: [&str; 18] = [
     "installable",
     "layers",
     "root",
@@ -275,7 +275,6 @@ const RUN_FIXES: [&str; 19] = [
     "schedule",
     "cpu",
     "clock",
-    "experimental_preempt",
     "mem",
     "cores",
     "epoch",
@@ -2162,12 +2161,6 @@ pub(crate) struct MachineArgs {
     /// `auto` uses the counter when `falsum pmu status` finds it exact.
     #[arg(long, value_enum, default_value_t = ClockArg::Auto)]
     clock: ClockArg,
-    /// Experimental: with counter time, also interrupt a VM computing without
-    /// stepping at the timer's branch count.
-    ///
-    /// See docs/pmu.md.
-    #[arg(long, hide = true)]
-    experimental_preempt: bool,
     /// The clock `clock` resolved to, once per command.
     #[arg(skip)]
     resolved_clock: Option<falsum_vmm::ClockSource>,
@@ -2696,11 +2689,7 @@ fn execute(
         reseeds: Vec::new(),
         cpu,
         clock: machine.resolved_clock.unwrap_or_default(),
-        preemption: if machine.experimental_preempt {
-            falsum_vmm::Preemption::AtBranchCounts
-        } else {
-            falsum_vmm::Preemption::AtExits
-        },
+        preemption: falsum_vmm::Preemption::AtExits,
         extras: falsum_vmm::extras_for(cpu)?,
         virtio_devices: true,
         cmdline: format!("{BASE_CMDLINE} {}", machine.kernel_args)

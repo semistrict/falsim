@@ -118,9 +118,6 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         falsum_vmm::ClockSource::Branches(_) => "branches",
     };
     flag(&mut args, "clock", clock.into());
-    if spec.preemption == falsum_vmm::Preemption::AtBranchCounts {
-        args.push("--experimental-preempt".into());
-    }
     let extra = spec
         .cmdline
         .strip_prefix(BASE_CMDLINE)

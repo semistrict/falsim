@@ -132,7 +132,7 @@ impl Machine {
                  use `--clock exits`"
             );
         }
-        if config.preemption == crate::Preemption::AtBranchCounts {
+        if config.preemption != crate::Preemption::AtExits {
             bail!("branch-count preemption is not supported on macOS Hypervisor.framework");
         }
 
