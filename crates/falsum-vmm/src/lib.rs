@@ -1,15 +1,11 @@
 //! A deterministic virtual machine monitor on KVM.
 //!
-//! One vCPU runs a Linux guest built with the Falsum platform patch. The
-//! monitor never interrupts the guest: the vCPU runs until the guest itself
-//! exits with a port or MMIO access, and only then does the monitor move
-//! virtual time or inject an interrupt. Every such exit is a guest
-//! instruction, so the sequence of exits is a function of the guest's
-//! inputs, and so is everything the guest does between them.
-//!
-//! A step is one guest exit. [`Machine::run`] runs to a given step or until
-//! the guest stops, reporting each record the guest emits to an
-//! [`Observer`] along with the step it arrived on.
+//! One vCPU runs a Linux guest built with the Falsum platform patch.
+//! Each port or MMIO exit is a step. With preemption, an interrupt in
+//! user space is also a step. The monitor computes the interrupt position
+//! from the branch count and guest deadline on every run.
+//! [`Machine::run`] reports each guest record to an [`Observer`] with
+//! the step the record arrived on.
 
 pub mod affinity;
 #[cfg(target_arch = "aarch64")]
@@ -48,6 +44,10 @@ pub mod memory;
 pub mod net;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod pmu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod preempt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use preempt::Skid;
 pub mod profile_stats;
 pub mod pv;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -848,6 +848,15 @@ impl DirtyLog {
     }
 }
 
+/// Whether a step adds the per-exit quantum: an exit does, a step the
+/// monitor forced at the timer's branch count does not.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quantum {
+    Add,
+    Skip,
+}
+
 /// Virtual time per retired conditional branch: about one nanosecond, what
 /// current cores average.
 pub const PS_PER_BRANCH: u64 = 1000;
@@ -1117,6 +1126,7 @@ pub struct Machine {
     /// The guest's work, when virtual time follows it. Opened lazily on the
     /// thread that runs the vCPU, which is the thread a counter counts.
     pub(crate) work: Option<Work>,
+    preempt: preempt::State,
     /// The branch count to resume from, set by a restore.
     pub(crate) work_base: u64,
     /// What a debugger has asked for, while one is attached (debug.rs).
@@ -1305,6 +1315,7 @@ impl Machine {
     /// Creates the VM with its memory and devices, but no guest state:
     /// either [`Machine::boot`] or a snapshot restore supplies that.
     fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
+        preempt::validate(config)?;
         if config.mem_bytes > MEM_MAX || config.mem_bytes < (64 << 20) {
             bail!("VM memory must be between 64 MiB and {} MiB", MEM_MAX >> 20);
         }
@@ -1564,6 +1575,7 @@ impl Machine {
             profile: None,
             pmu: None,
             work: None,
+            preempt: preempt::State::default(),
             work_base: 0,
             debugging: None,
             int3s: debug::Int3s::default(),
@@ -1612,6 +1624,7 @@ impl Machine {
     /// page tables) into guest RAM and returns the kernel's entry point.
     fn write_boot_ram(&mut self) -> Result<u64> {
         let kernel = memory::read_file_cached(&self.config.kernel)?;
+        self.fixed_kernel(&kernel)?;
         let pmem = self.pmem_regions();
         let spec = Self::boot_spec(&self.config, &kernel, &pmem, self.extras.as_ref());
         let entry = boot::load_into(&mut self.dev.ram, &spec)?;
@@ -2174,6 +2187,7 @@ impl Machine {
             work.overflow.disarm()?;
         }
         self.branch_interrupt_disarmed();
+        self.fixed_disarmed();
         Ok(())
     }
 
@@ -2221,6 +2235,7 @@ impl Machine {
             if let Some(stop) = self.dev.stall_if_idle(obs)? {
                 return Ok(Outcome::Stopped(stop));
             }
+            let target = self.aim_preemption()?;
             if let Some(stop) = self.close_in_on_branches()? {
                 return Ok(Outcome::Debug(stop));
             }
@@ -2245,6 +2260,26 @@ impl Machine {
                 );
             }
             let t_exit = prof.then(std::time::Instant::now);
+            // A retry resumes with the same observer. Check a missed
+            // interrupt before a port access can write to the trace.
+            if let (Some(target), Some(work)) = (target, &self.work)
+                && matches!(
+                    run_res,
+                    Ok(VcpuExit::IoOut(..)
+                        | VcpuExit::IoIn(..)
+                        | VcpuExit::MmioRead(..)
+                        | VcpuExit::MmioWrite(..))
+                )
+            {
+                let count = work.count()?;
+                if count >= target {
+                    return Err(Skid {
+                        step: self.dev.step + 1,
+                        past: count - target,
+                    }
+                    .into());
+                }
+            }
             let counted = match run_res {
                 // Each step takes the read and write records the guest
                 // buffered before it, ahead of what the step itself
@@ -2762,8 +2797,25 @@ impl Machine {
                 self.last_exit = std::time::Instant::now();
             }
             let Some(port) = counted else {
+                // Deliver a timer before reporting a simultaneous debugger stop.
+                let preempted = match target {
+                    Some(count) => self.reached_preemption(count, &mut debug_stop)?,
+                    None => false,
+                };
+                if preempted {
+                    self.dev.step += 1;
+                    self.dev.drain_io(obs)?;
+                    self.after_step(Quantum::Skip)?;
+                }
                 if let Some(stop) = debug_stop {
                     return Ok(Outcome::Debug(stop));
+                }
+                if preempted
+                    && (until.is_some_and(|u| self.dev.step >= u)
+                        || until_ns.is_some_and(|h| self.dev.clock.now >= h)
+                        || obs.stop())
+                {
+                    return Ok(Outcome::Paused);
                 }
                 // A signal pulled the vCPU out of the guest: an
                 // interrupter's, which stops the run here, between two
@@ -2774,6 +2826,9 @@ impl Machine {
                 }
                 continue;
             };
+            if self.config.preemption == Preemption::FixedV1 {
+                self.reset_preemption()?;
+            }
             if let Some(profile) = &mut self.profile {
                 // Keyed by the caller, read off the top of the guest stack,
                 // for exits made from a small leaf like the clock read.
@@ -2792,7 +2847,7 @@ impl Machine {
                 *hash = (*hash ^ count).wrapping_mul(0x100_0000_01b3);
             }
             let t_after = prof.then(std::time::Instant::now);
-            self.after_step()?;
+            self.after_step(Quantum::Add)?;
             if let Some(t) = t_after {
                 profile_stats::add(
                     &profile_stats::STATS.after_step_ns,
@@ -2836,8 +2891,10 @@ impl Machine {
 
     /// Moves time for the step just taken, and sends the interrupt if the
     /// timer is due or the schedule asks for a reschedule here.
-    fn after_step(&mut self) -> Result<()> {
-        self.dev.clock.tick();
+    fn after_step(&mut self, quantum: Quantum) -> Result<()> {
+        if quantum == Quantum::Add {
+            self.dev.clock.tick();
+        }
         if let Some(work) = &mut self.work {
             self.dev.clock.now += work.advance()? * PS_PER_BRANCH / 1000;
             work.overflow.disarm()?;
@@ -4758,6 +4815,16 @@ mod machine_tests {
         let (flags_reentered, len_reentered) = nested_flags_and_len(&m);
         assert_ne!(flags_reentered & KVM_STATE_NESTED_GUEST_MODE, 0);
         assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
+    }
+
+    #[test]
+    fn fixed_preemption_rejects_instruction_time() {
+        // A hardware instruction count cannot identify conditional branch
+        // successors. Reject the configuration before opening KVM.
+        let mut cfg = config(CpuModel::V3Compat);
+        cfg.clock = ClockSource::Branches(CounterEvent::Instructions);
+        cfg.preemption = Preemption::FixedV1;
+        assert!(preempt::validate(&cfg).is_err());
     }
 
     /// The pages of a machine no keyframe restored: none, so a read of
