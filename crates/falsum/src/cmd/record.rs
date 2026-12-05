@@ -263,7 +263,7 @@ pub(crate) struct CheckArgs {
 
 /// The options of `falsum check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 18] = [
+const RUN_FIXES: [&str; 19] = [
     "installable",
     "layers",
     "root",
@@ -275,6 +275,7 @@ const RUN_FIXES: [&str; 18] = [
     "schedule",
     "cpu",
     "clock",
+    "preempt",
     "mem",
     "cores",
     "epoch",
@@ -2161,6 +2162,10 @@ pub(crate) struct MachineArgs {
     /// `auto` uses the counter when `falsum pmu status` finds it exact.
     #[arg(long, value_enum, default_value_t = ClockArg::Auto)]
     clock: ClockArg,
+    /// Preempt computing threads at reproducible user branch boundaries.
+    /// Needs an exact branch counter and the Falsum guest kernel.
+    #[arg(long)]
+    preempt: bool,
     /// The clock `clock` resolved to, once per command.
     #[arg(skip)]
     resolved_clock: Option<falsum_vmm::ClockSource>,
@@ -2423,6 +2428,9 @@ fn prepare(
     }
     if machine.resolved_clock.is_none() {
         machine.resolved_clock = Some(resolve_clock(home, guest, machine.clock)?);
+    }
+    if machine.preempt && machine.resolved_clock == Some(falsum_vmm::ClockSource::Exits) {
+        bail!("--preempt needs --clock branches and an exact branch counter");
     }
     let (name, source, image, job) = match workload {
         Workload::Nix {
@@ -2689,7 +2697,11 @@ fn execute(
         reseeds: Vec::new(),
         cpu,
         clock: machine.resolved_clock.unwrap_or_default(),
-        preemption: falsum_vmm::Preemption::AtExits,
+        preemption: if machine.preempt {
+            falsum_vmm::Preemption::FixedV1
+        } else {
+            falsum_vmm::Preemption::AtExits
+        },
         extras: falsum_vmm::extras_for(cpu)?,
         virtio_devices: true,
         cmdline: format!("{BASE_CMDLINE} {}", machine.kernel_args)
