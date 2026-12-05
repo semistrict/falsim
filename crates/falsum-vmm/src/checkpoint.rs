@@ -609,7 +609,7 @@ struct Resume {
 pub(crate) struct Checkpoints {
     retry: Option<RetryPoint>,
     pool: Option<RetryPool>,
-    // A live retry can read the dirty log between two keyframes. Keep
+    // A retry can read the dirty log between two keyframes. Keep
     // the earlier writes visible to the next keyframe or checkpoint.
     pending: BTreeSet<usize>,
     tree: Tree,
@@ -635,18 +635,29 @@ fn page_of(gpa: Option<u64>) -> Option<Page> {
 }
 
 impl Machine {
-    /// Reads KVM's dirty log (and drains any monitor-written dirty pages),
-    /// notes them as written since the anchor, and returns their deduplicated
-    /// page numbers.
+    /// The pages written since the last call, each once, by the guest or the
+    /// monitor, with those a retry read from the log in between.
     pub(crate) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
+        let mut pages = self.newly_dirty()?;
+        if !self.checkpoints.pending.is_empty() {
+            pages.extend(std::mem::take(&mut self.checkpoints.pending));
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        Ok(pages)
+    }
+
+    // Reads the hypervisor's dirty log, drains the pages the monitor wrote,
+    // and notes both as written since the anchor. A recovery point can be
+    // newer than the last keyframe. Only the pages written since the last
+    // log read can need restoring.
+    fn newly_dirty(&mut self) -> Result<Vec<usize>> {
         if self.dirty_log == crate::DirtyLog::Off {
             bail!("the machine runs without a dirty log");
         }
         let mut pages = self.drain_dirty_log()?;
-        let noted = !self.dev.monitor_dirty_pages.is_empty() || !self.checkpoints.pending.is_empty();
-        if noted {
+        if !self.dev.monitor_dirty_pages.is_empty() {
             pages.extend(std::mem::take(&mut self.dev.monitor_dirty_pages));
-            pages.extend(std::mem::take(&mut self.checkpoints.pending));
             pages.sort_unstable();
             pages.dedup();
         }
@@ -773,7 +784,7 @@ impl Machine {
     fn restore_resume(&mut self, resume: &Resume) -> Result<()> {
         self.complete_pending_exit()?;
         let saved = &resume.state;
-        let mut dirty = self.dirty_pages()?;
+        let mut dirty = self.newly_dirty()?;
         self.checkpoints.pending.extend(&dirty);
 
         // Neither KVM nor the devices' own notes name these writes by the
@@ -883,7 +894,7 @@ impl Machine {
             return Ok(());
         }
 
-        let (cpu, irqchips, devices, mut dirty) = match frame {
+        let (cpu, irqchips, devices, dirty) = match frame {
             Some(frame) => {
                 let pages = frame.pages.iter().map(|&(page, _)| page as usize).collect();
                 (
@@ -901,6 +912,33 @@ impl Machine {
             }
         };
 
+        self.save_retry_point(cpu, irqchips, devices, dirty)
+    }
+
+    /// After a silent retry, keep the completed prefix so another
+    /// miss does not run every earlier timer again. The next keyframe
+    /// still needs to see the writes made before the miss.
+    pub fn advance_preemption_point(&mut self) -> Result<()> {
+        self.complete_pending_exit()?;
+        let dirty = self.newly_dirty()?;
+        self.checkpoints.pending.extend(&dirty);
+        let (cpu, irqchips, devices) = self.state()?;
+        self.save_retry_point(cpu, irqchips, devices, dirty)
+    }
+
+    /// Replay borrows a recovery point until the next comparison.
+    /// A later replay may start from a different keyframe.
+    pub fn discard_preemption_point(&mut self) {
+        self.checkpoints.retry = None;
+    }
+
+    fn save_retry_point(
+        &mut self,
+        cpu: CpuState,
+        irqchips: Vec<Vec<u8>>,
+        devices: DeviceState,
+        mut dirty: Vec<usize>,
+    ) -> Result<()> {
         // A fork can start with a delta. Include the inherited pages at
         // the first stop and the monitor's shared page at every stop.
         let mut ram = match self.checkpoints.retry.take() {
@@ -936,7 +974,7 @@ impl Machine {
         };
         self.preempt.widen(skid)?;
         self.complete_pending_exit()?;
-        let mut dirty = self.dirty_pages()?;
+        let mut dirty = self.newly_dirty()?;
         dirty.extend(self.shared_page().map(|p| p as usize));
         dirty.extend(page_of(point.devices.shared).map(|p| p as usize));
         point.ram.restore(&mut self.dev.ram, &dirty)?;
