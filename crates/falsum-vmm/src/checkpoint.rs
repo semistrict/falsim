@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::layout::{PAGE_SIZE, RAM_BASE};
 use crate::memory::Mapping;
 use crate::snapshot::{CpuState, DeviceState, Keyframe, Pages};
-use crate::{Machine, Origin, Stop};
+use crate::{Bounds, Machine, Observer, Origin, Outcome, Skid, Stop};
 
 /// A checkpoint, by its monotonic creation sequence number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -508,10 +508,26 @@ struct RetryPoint {
     keyframe_dirty_pages: PageBitmap,
 }
 
+/// An interactive resume can start between two instructions, after a
+/// debugger changed memory, registers or traps. Keep the actual bytes
+/// (including int3s) and both the settled and live branch counts.
+struct Resume {
+    state: Checkpoint,
+    count: u64,
+    int3s: crate::debug::Int3s,
+    inspect: bool,
+    input_sent: bool,
+    typed: std::collections::VecDeque<u8>,
+    timer_armed_at: Option<u64>,
+}
+
 /// A machine's checkpoints, and where its memory is relative to them.
 #[derive(Default)]
 pub(crate) struct Checkpoints {
     retry: Option<RetryPoint>,
+    // A live retry can read the dirty log between two keyframes. Keep
+    // the earlier writes visible to the next keyframe or checkpoint.
+    pending: BTreeSet<usize>,
     tree: Tree,
     taken: BTreeMap<CheckpointId, Checkpoint>,
     /// The checkpoint whose memory the machine's is, with `since` written
@@ -553,9 +569,10 @@ impl Machine {
             bail!("the machine runs without a dirty log");
         }
         let mut pages = self.drain_dirty_log()?;
-        let had_monitor = !self.dev.monitor_dirty_pages.is_empty();
-        if had_monitor {
+        let noted = !self.dev.monitor_dirty_pages.is_empty() || !self.checkpoints.pending.is_empty();
+        if noted {
             pages.extend(std::mem::take(&mut self.dev.monitor_dirty_pages));
+            pages.extend(std::mem::take(&mut self.checkpoints.pending));
             pages.sort_unstable();
             pages.dedup();
         }
@@ -633,6 +650,152 @@ impl Machine {
         Ok(())
     }
 
+    /// Start a short-lived checkpoint of a live fork. Preserve dirty
+    /// pages for the caller even on hosts that cannot fork a holder.
+    fn save_resume(&mut self) -> Result<Resume> {
+        self.complete_pending_exit()?;
+        let pages = match Holder::fork(self.dev.ram.host_addr() as usize) {
+            Ok(holder) => KeptPages {
+                holder: Some(holder),
+                ..KeptPages::default()
+            },
+            Err(_) => {
+                let dirty = self.dirty_pages()?;
+                self.checkpoints.pending.extend(dirty);
+                let written = self.dev.ram.written_pages();
+                let mut copy = KeptPages::with_capacity(written.len());
+                for page in written {
+                    let at = page * PAGE_SIZE;
+                    copy.insert(page as Page, &self.dev.ram.as_slice()[at..at + PAGE_SIZE]);
+                }
+                copy
+            }
+        };
+        let (cpu, irqchips, devices) = self.state()?;
+        Ok(Resume {
+            state: Checkpoint {
+                step: self.step(),
+                cpu,
+                irqchips,
+                devices,
+                io: self.dev.io.clone(),
+                switches: self.dev.switches.clone(),
+                schedule: self.dev.schedule.clone(),
+                idle: self.dev.idle,
+                net_rx_pending: self.dev.net_rx_pending,
+                stop: self.dev.stop,
+                keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+                pages,
+            },
+            count: self.branch_count()?.context("missing branch counter")?,
+            int3s: self.int3s.clone(),
+            inspect: self.dev.inspect,
+            input_sent: self.dev.input_sent,
+            typed: self.dev.typed.clone(),
+            timer_armed_at: self.dev.timer_armed_at,
+        })
+    }
+
+    fn restore_resume(&mut self, resume: &Resume) -> Result<()> {
+        self.complete_pending_exit()?;
+        let saved = &resume.state;
+        let mut dirty = self.dirty_pages()?;
+        self.checkpoints.pending.extend(&dirty);
+
+        // Neither KVM nor the devices' own notes name these writes by the
+        // monitor: both shared pages, and an int3 lifted to run one
+        // instruction.
+        dirty.extend(self.shared_page().map(|p| p as usize));
+        dirty.extend(page_of(saved.devices.shared).map(|p| p as usize));
+        dirty.extend(page_of(resume.int3s.lifted).map(|p| p as usize));
+        for page in dirty {
+            let at = page * PAGE_SIZE;
+            let dest = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
+            if let Some(holder) = &saved.pages.holder {
+                holder.read(at, dest)?;
+            } else if let Some(bytes) = saved.pages.get(page as Page) {
+                dest.copy_from_slice(bytes);
+            } else {
+                dest.fill(0);
+            }
+        }
+
+        self.apply_state(&saved.cpu, &saved.irqchips, &saved.devices)?;
+        self.dev.io = saved.io.clone();
+        self.dev.switches = saved.switches.clone();
+        self.dev.net_rx_pending = saved.net_rx_pending;
+        self.dev.inspect = resume.inspect;
+        self.dev.input_sent = resume.input_sent;
+        self.dev.typed.clone_from(&resume.typed);
+        self.dev.timer_armed_at = resume.timer_armed_at;
+        self.int3s.clone_from(&resume.int3s);
+        self.apply_guest_debug()?;
+
+        // The clock charges the entire step even if GDB stopped halfway.
+        if let crate::ClockSource::Branches(event) = self.config.clock {
+            let mut work = crate::Work::open(event, resume.count)?;
+            work.total = saved.devices.branches;
+            self.work = Some(work);
+        }
+        Ok(())
+    }
+
+    /// A debugger or inspector cannot restart from the recording. Its
+    /// edits and outstanding requests belong to the live machine alone.
+    pub(crate) fn run_live(
+        &mut self,
+        until: Option<u64>,
+        obs: &mut dyn Observer,
+    ) -> Result<Outcome> {
+        // Bound the silent prefix even on a long continue through a loop.
+        const INTERVAL: u64 = 100_000_000;
+        loop {
+            let point = self.save_resume()?;
+            self.preempt.forget_through(self.step());
+            let through = self.branches().saturating_add(INTERVAL);
+            let mut delivered = self.step();
+            let mut interrupted = false;
+            loop {
+                // Replay only completed steps. A second late interrupt
+                // in the silent prefix cannot lower the high water mark.
+                let catching_up = self.step() < delivered;
+                let result = if catching_up {
+                    self.run_attempt(Bounds::step(Some(delivered)), &mut crate::Ignore)
+                } else if interrupted {
+                    return Ok(Outcome::Interrupted);
+                } else {
+                    let bounds = Bounds {
+                        refresh: Some(through),
+                        ..Bounds::step(until)
+                    };
+                    self.run_attempt(bounds, obs)
+                };
+                match result {
+                    Err(error) => {
+                        let Some(skid) = error.downcast_ref::<Skid>() else {
+                            return Err(error);
+                        };
+                        delivered = delivered.max(skid.step - 1);
+                        self.preempt.widen(skid)?;
+                        self.restore_resume(&point)?;
+                    }
+                    // Finish a silent prefix before reporting Ctrl-C. A
+                    // process-wide stop interrupts every entry, so a
+                    // second interruption must return to the caller.
+                    Ok(Outcome::Interrupted) if catching_up && !interrupted => interrupted = true,
+                    Ok(Outcome::Paused) if catching_up => {}
+                    Ok(Outcome::Debug(stop)) if catching_up => {
+                        bail!("unexpected debugger stop {stop:?} while retrying step {delivered}");
+                    }
+                    Ok(Outcome::Paused) if !obs.stop() && until.is_none_or(|n| self.step() < n) => {
+                        break;
+                    }
+                    other => return other,
+                }
+            }
+        }
+    }
+
     /// Save the recording at a settled step. Pass each keyframe before
     /// trimming its dirty pages, or None throughout a recording that
     /// saves no intermediate keyframes and can consume the dirty log here.
@@ -685,7 +848,7 @@ impl Machine {
 
     /// Undo a late interrupt in place. Before the first stop the caller
     /// retries from the original boot or inherited keyframe.
-    pub fn recover_preemption(&mut self, skid: &crate::Skid) -> Result<bool> {
+    pub fn recover_preemption(&mut self, skid: &Skid) -> Result<bool> {
         let Some(point) = self.checkpoints.retry.take() else {
             return Ok(false);
         };
@@ -1388,10 +1551,7 @@ impl Machine {
         self.dev.keyframe_dirty_pages.extend_pages(&mut written);
         written.extend(self.shared_page());
         written.extend(
-            last.devices
-                .shared
-                .and_then(|s| s.checked_sub(RAM_BASE))
-                .map(|off| (off as usize / PAGE_SIZE) as Page),
+            page_of(last.devices.shared),
         );
 
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
@@ -1443,10 +1603,7 @@ impl Machine {
         self.dev.keyframe_dirty_pages.extend_pages(&mut written);
         written.extend(self.shared_page());
         written.extend(
-            last.devices
-                .shared
-                .and_then(|s| s.checked_sub(RAM_BASE))
-                .map(|off| (off as usize / PAGE_SIZE) as Page),
+            page_of(last.devices.shared),
         );
 
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
