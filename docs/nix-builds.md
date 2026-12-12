@@ -85,8 +85,9 @@ layers are not machine settings, so they are not in `falsumFlags`.
 `falsum build` mounts each layer below the build's own image, and the
 build's image then holds only the paths that no layer holds. The first
 layer is the uppermost. `falsum nix --layer IMAGE` does the same for a
-`falsum nix` run, and `falsum check --layer IMAGE` for each run of its
-search. The builder sees every path of its layers in
+`falsum nix` run, `falsum run --store-path PATH --layer IMAGE` for a
+command over store paths, and `falsum check --layer IMAGE` for each run
+of its search. The builder sees every path of its layers in
 `/nix/store`, also the paths its derivation does not name.
 
 A layer is part of the run: the run's identity includes the hash of each
