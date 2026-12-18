@@ -3354,6 +3354,83 @@ in
         touch $out
       '';
 
+  # checks.store-path-command: `falsum run --store-path` runs a dynamically
+  # linked program from the Nix store, with the program's closure at
+  # /nix/store. The check runs hello named by its store path, by a link to
+  # the store path, and over a store layer of glibc, replays the layered
+  # run, and is refused a file outside the store. Boots the VM, so it
+  # needs /dev/kvm.
+  store-path-command =
+    let
+      closure = pkgs.closureInfo { rootPaths = [ pkgs.hello ]; };
+    in
+    pkgs.runCommand "falsum-store-path-command"
+      {
+        nativeBuildInputs = [
+          rewind
+          pkgs.nix
+          pkgs.jq
+        ];
+        requiredSystemFeatures = [ "kvm" ];
+      }
+      ''
+        # A store of the check's own that records the closure of hello.
+        # `nix path-info` reads the closure from that store, since the
+        # build sandbox has the files at /nix/store and no database of
+        # them.
+        export HOME=$TMPDIR/home
+        export FALSUM_HOME=$TMPDIR/falsum
+        store=$TMPDIR/store
+        mkdir -p $store/nix/store
+        xargs -I{} cp -a {} $store/nix/store/ < ${closure}/store-paths
+        nix-store --store $store --load-db < ${closure}/registration
+        export NIX_REMOTE=$store
+
+        # The epoch, pinned: by default it is today's date in UTC.
+        epoch=1790985600
+        paths=$(wc -l < ${closure}/store-paths)
+
+        # hello named by its store path. The run packs the whole closure,
+        # and hello finds its loader and libraries at their store paths.
+        falsum run --epoch $epoch --name path --store-path ${pkgs.hello} -- hello > said 2> log || { cat log; exit 1; }
+        cat log
+        grep -q "packing $paths store paths" log
+        test "$(cat said)" = "Hello, world!"
+
+        # hello named by a link to its store path, as `result` is. The
+        # command `falsum show` prints for the run names the store path.
+        ln -s ${pkgs.hello} result
+        falsum run --json --epoch $epoch --name link --store-path result -- hello > link.json
+        jq -e '.status == 0' link.json
+        falsum show "$(jq -r .id link.json)" | tee shown
+        grep -q -- '--store-path ${pkgs.hello} ' shown
+
+        # A store layer of glibc, which hello's closure holds. The run
+        # packs every path of the closure but glibc, `falsum show` names
+        # the layer, and the run replays as recorded.
+        grep -qx ${pkgs.glibc} ${closure}/store-paths
+        falsum layer glibc.erofs ${pkgs.glibc}
+        falsum run --json --epoch $epoch --name layered --store-path ${pkgs.hello} \
+          --layer glibc.erofs -- hello > layered.json 2> log || { cat log; exit 1; }
+        cat log
+        grep -q "packing $((paths - 1)) store paths" log
+        jq -e '.status == 0' layered.json
+        layered=$(jq -r .id layered.json)
+        falsum show $layered | tee shown
+        grep -q -- "--layer $PWD/glibc.erofs " shown
+        falsum replay $layered | grep '^identical'
+
+        # A file outside the store names no store path.
+        touch elsewhere
+        if falsum run --store-path elsewhere -- hello 2> refused; then
+          echo "ran a command over a file outside the store" >&2
+          exit 1
+        fi
+        cat refused
+        grep -q 'elsewhere is not in /nix/store' refused
+        touch $out
+      '';
+
   # checks.gdb-step: single-stepping in `falsum gdb` keeps the fork on the
   # recording, and gdb is stopped only where it asked. Two shells compute
   # side by side under a perturbed schedule, whose reschedules are
