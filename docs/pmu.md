@@ -94,7 +94,6 @@ Before you turn it on:
 - It covers 64-bit user code. A loop in the kernel, or one with no
   conditional branch, still needs `--timeout`. Self-modifying code, or
   a program that debugs itself, can stop the run.
-- It has run on AMD Zen 3 and Zen 4. Intel is unverified.
 
 [Preemption](design.md#preemption) in the design notes says how Falsum
 finds the branch and what a late interrupt costs.
