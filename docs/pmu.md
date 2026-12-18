@@ -25,6 +25,9 @@ site publishes it at <https://github.com/semistrict/falsum/blob/main/docs/pmu.md
   clock moves.
 
 - `falsum pmu status` says which clock your runs will use.
+- **A job that hangs because one thread computes and never yields**, such
+  as Go with `GOMAXPROCS` above 1: add
+  [`--preempt`](#preempting-a-computing-thread). It needs counter time.
 
 ## What the two clocks do
 
@@ -58,68 +61,43 @@ code a clock close to the real one.
 
 ## Preempting a computing thread
 
-Even with `--clock branches`, Falsum normally delivers timers at guest
-exits. A thread spinning on a lock can keep the only vCPU while the
-thread that could release the lock waits to run. Locks, sleeps and I/O
-that make system calls are fine. On x86_64 with an exact branch counter,
-`--preempt` lets a timer interrupt the loop. ARM64 hosts refuse the flag.
+Even with counter time, Falsum delivers a timer only when the VM hands
+control back to the monitor. Locks, sleeps and I/O that make system calls
+are fine, but a thread that spins on a lock keeps the VM's one CPU while
+the thread that would release the lock waits. Go's garbage collector does
+not need help here: the guest kernel attaches deterministic yield uprobes
+to Go's background sweeper, so collection works at `GOMAXPROCS` above 1.
 
-Go's garbage collector does not need it: the guest kernel attaches
-deterministic yield uprobes to Go's background sweeper, so collection
-works at `GOMAXPROCS` above 1. A program's own spin loops do.
+On x86_64, `--preempt` lets the timer interrupt such a loop. It needs
+counter time, and ARM64 hosts refuse it:
 
 ```console
-$ falsum pmu status
 $ falsum run --root ./root --cores 4 --clock branches --preempt -- /bin/job
-$ falsum replay @
 ```
 
-On a long stretch without exits, the interrupt comes immediately after
-the conditional branch that takes the thread 10 million user branches
-past its timer deadline. A guest exit before that point handles the
-timer normally. The run spec calls the policy `fixed_v1`. Fresh runs
-compute the same position from the same inputs, including the guest
-image, CPU model, seed, epoch and schedule. Use `falsum show @` to see
-the command with the epoch fixed. A fork keeps the policy.
+The interrupt arrives right after the conditional branch that takes the
+thread 10 million branches past the timer's deadline. That branch
+follows from the run's inputs, so two fresh recordings are still the
+same run, and the run replays, forks and exports like any other.
 
-The CPU's overflow interrupt can arrive late. Falsum measures how late
-in the same stretch of code, then asks for another interrupt early.
-Hardware breakpoints and the instructions in guest memory tell Falsum
-where the target branch went. If the counter has already reached the
-target, Falsum retries that step with more lead time. A miss at the
-maximum margin stops the run. The guest deadline stays fixed.
+Before you turn it on:
 
-While recording, Falsum keeps one recovery point in memory and updates
-it at keyframe intervals, even with `--no-keyframes`. A late interrupt
-repeats the work since the last point. Before the first point, a retry
-starts at boot or the inherited keyframe. Once the VM catches up,
-Falsum saves the start of the missed step. Another late interrupt can
-then retry from there.
+- A job that already yields often gains nothing and runs slower. A
+  BusyBox awk loop that needed no preemption took 284 ms with the flag
+  and 171 ms without.
+- A recording keeps a compressed copy of the memory the guest has
+  touched, to retry an interrupt that arrives late. Allow up to another
+  copy of that memory.
+- `falsum gdb` has one hardware breakpoint, since the timer uses the
+  other three debug registers. Software breakpoints work. Reverse
+  commands that need the counter's interrupt are unavailable.
+- It covers 64-bit user code. A loop in the kernel, or one with no
+  conditional branch, still needs `--timeout`. Self-modifying code, or
+  a program that debugs itself, can stop the run.
+- It has run on AMD Zen 3 and Zen 4. Intel is unverified.
 
-Falsum compresses changed pages. Parallel workers can share identical
-pages in the same batch. If every page differs and compresses poorly,
-allow up to another copy of the RAM each guest has touched plus the
-page index. Each branch left to walk also costs at least one trip from
-the guest to the monitor. Keep the default for jobs that already yield
-often enough.
-
-The implementation targets ordinary 64-bit user code on one vCPU and
-needs the Falsum kernel's symbols. A guest hardware breakpoint or
-watchpoint enabled at the start of a step defers preemption until the
-next guest exit. With `falsum gdb`, the timer reserves three hardware
-debug registers. GDB has one left and can put additional software
-breakpoints in mapped memory. Reverse debugging operations that need
-the counter interrupt are unavailable.
-
-When you continue in `falsum gdb`, Falsum saves the live VM so a retry
-preserves your edits and breakpoints. The snapshot uses copy-on-write
-where available. If the host cannot create a snapshot process, Falsum
-copies the pages the guest has written.
-
-Avoid self-modifying code and programs that debug themselves. An
-unsupported transfer or unexpected count stops the run. A loop in the
-kernel or without conditional branches still needs a timeout. The KVM
-tests have run on AMD Zen 3 and Zen 4. Intel preemption is unverified.
+[Preemption](design.md#preemption) in the design notes says how Falsum
+finds the branch and what a late interrupt costs.
 
 ## Why AMD needs a setting
 
