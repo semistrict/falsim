@@ -15,7 +15,7 @@ use falsum_core::cluster::{
     prune_clusters,
 };
 use falsum_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
-use falsum_core::explore::{ExploreSpecOptions, explore_cluster_spec};
+use falsum_core::explore::{EdgePauseMode, ExploreSpecOptions, explore_cluster_spec};
 use falsum_core::{Guest, Home, Keyframes};
 use falsum_trace::cluster::ClusterVerdict;
 use falsum_vmm::disk::DiskFaultConfig;
@@ -320,6 +320,12 @@ pub(crate) struct ClusterExploreArgs {
     /// deterministically sampled coverage edges to widen concurrency windows.
     #[arg(long = "edge-pause-ppm", default_value_t = 0)]
     pub(crate) edge_pause_ppm: u32,
+    /// Edge-pause scheduling mode: `uniform` (pause uniformly at
+    /// `--edge-pause-ppm` on every edge visit) or `adaptive` (rare-edge decay
+    /// that drops pause probability on hot loops plus guided `SetEdgePause`
+    /// mutations across child forks).
+    #[arg(long = "edge-pause-mode", default_value = "uniform")]
+    pub(crate) edge_pause_mode: EdgePauseMode,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
@@ -1283,6 +1289,7 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         abort_on_systematic_failure: !args.no_abort_systematic,
         strict_properties: args.strict_properties,
         edge_pause_ppm: args.edge_pause_ppm,
+        edge_pause_mode: args.edge_pause_mode,
         record_failure: args.record_failure,
         minimize: args.minimize,
         minimize_out: args.minimize_out.clone(),
