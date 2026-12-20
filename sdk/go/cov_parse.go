@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-package rewind
+package falsum
 
 import (
 	"encoding/binary"
@@ -158,7 +158,7 @@ func decodeGoCovCounters(data []byte, dst []byte) (goCovHeader, int, error) {
 				if len(dst) == 0 {
 					continue
 				}
-				h := rewindDraw(fnKey, uint64(b), 0x474f434f56)
+				h := falsumDraw(fnKey, uint64(b), 0x474f434f56)
 				var slot int
 				if pow2 {
 					slot = int(h & mask)
@@ -179,8 +179,8 @@ func decodeGoCovCounters(data []byte, dst []byte) (goCovHeader, int, error) {
 	return hdr, nonZero, nil
 }
 
-// rewindHash computes 64-bit FNV-1a with 0 mapped to 1, matching sdk/c/rewind.h.
-func rewindHash(name string) uint64 {
+// falsumHash computes 64-bit FNV-1a with 0 mapped to 1, matching sdk/c/falsum.h.
+func falsumHash(name string) uint64 {
 	var h uint64 = 0xcbf29ce484222325
 	for i := 0; i < len(name); i++ {
 		h ^= uint64(name[i])
@@ -192,17 +192,17 @@ func rewindHash(name string) uint64 {
 	return h
 }
 
-// rewindMaxHash computes the domain-separated hash for REWIND_KIND_MAX sites.
-func rewindMaxHash(name string) uint64 {
-	h := rewindHash(name) ^ 0x4d41585f50524f42
+// falsumMaxHash computes the domain-separated hash for FALSUM_KIND_MAX sites.
+func falsumMaxHash(name string) uint64 {
+	h := falsumHash(name) ^ 0x4d41585f50524f42
 	if h == 0 {
 		return 1
 	}
 	return h
 }
 
-// rewindDraw computes splitmix64 of (seed, hash, call), matching sdk/c/rewind.h.
-func rewindDraw(seed, hash, call uint64) uint64 {
+// falsumDraw computes splitmix64 of (seed, hash, call), matching sdk/c/falsum.h.
+func falsumDraw(seed, hash, call uint64) uint64 {
 	z := seed ^ hash ^ (call * 0x9e3779b97f4a7c15)
 	z += 0x9e3779b97f4a7c15
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
@@ -210,8 +210,8 @@ func rewindDraw(seed, hash, call uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// rewindBucket maps a probe hit count into AFL's 8-bit bucket bitmask.
-func rewindBucket(count uint64) uint8 {
+// falsumBucket maps a probe hit count into AFL's 8-bit bucket bitmask.
+func falsumBucket(count uint64) uint8 {
 	switch {
 	case count == 0:
 		return 0

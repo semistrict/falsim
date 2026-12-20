@@ -4,12 +4,12 @@ A Nix master build from April 2026 could hang when several `nix` commands
 opened a new store at once, printing `SQLite database ... is busy` every ten
 seconds. It was reported as
 [NixOS/nix#15693](https://github.com/NixOS/nix/issues/15693) and fixed upstream
-in two steps, not by us. Rewind VM reproduced it, gdb in the VM pinned the
+in two steps, not by us. Falsum reproduced it, gdb in the VM pinned the
 hang to `SQLITE_BUSY_SNAPSHOT`, and checks showed why the first fix,
 [#15694](https://github.com/NixOS/nix/pull/15694), left the hang in place and
 the second, [#15967](https://github.com/NixOS/nix/pull/15967), removed it.
 
-Scrub the recording in your browser: [open it in the viewer](https://rewindvm.dev/viewer/?url=examples/nix-schema-migration-hang.rwd).
+Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsum/viewer/?url=examples/nix-schema-migration-hang.fls).
 
 ## The code
 
@@ -48,8 +48,8 @@ inputs ([flake](../../examples/case-studies/flake.nix)). `--epoch` fixes the
 VM's clock, which seeds its randomness, so these are the runs you get:
 
 ```console
-$ rewind check --epoch 1791936000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds-15693-gdb'
-rewind: packing 260 store paths for nix-functional-concurrent-builds-gdb-2.35.0pre20260414_a94dee9
+$ falsum check --epoch 1791936000 --all --schedules 256 'github:semistrict/falsum?dir=examples/case-studies#nix-concurrent-builds-15693-gdb'
+falsum: packing 260 store paths for nix-functional-concurrent-builds-gdb-2.35.0pre20260414_a94dee9
 schedule   0: exited:0            32513 steps  a50a5ab6d992  run b7ea5b62b074239f
 schedule   1: exited:0            43095 steps  a50a5ab6d992  run a121372d1de214c4
 ...
@@ -101,7 +101,7 @@ where /nix/store/...-bash-5.3p3/bin/bash -x -e -u -o pipefail concurrent-builds.
   failing      271103   188/188   exit_group(bash) killed:SIGTERM
   passing       37600   188/188   exit_group(bash) exited:0
 
-open both in the desktop app: rewind open 39e700132f40c7d9 271102 --compare 1320aafa1ce36790
+open both in the desktop app: falsum open 39e700132f40c7d9 271102 --compare 1320aafa1ce36790
 ```
 
 Schedule 0 passes and 15 of the other 256 fail. The step that decides
@@ -117,13 +117,13 @@ Schedule 130 ends with meson's 300 second timeout, reached in seconds
 of wall time since the VM skips ahead while it sleeps:
 
 ```console
-$ rewind log 1a9a2e2b | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
+$ falsum log 1a9a2e2b | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
       1 1/1 nix-functional-tests:ca / concurrent-builds TIMEOUT        300.02s   killed by signal 15 SIGTERM
       1 1/1 nix-functional-tests:ca / concurrent-builds        TIMEOUT        300.02s   killed by signal 15 SIGTERM
       2        insert into SchemaMigrations values('20251017-ca-derivations')': constraint failed, UNIQUE constraint failed: SchemaMigrations.migration (in '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite')
      28 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy
 
-$ rewind events 1a9a2e2b | grep -E 'exit_group\(nix\)'
+$ falsum events 1a9a2e2b | grep -E 'exit_group\(nix\)'
      28665   224/230   exit_group(nix) exited:1
      29410   225/234   exit_group(nix) exited:1
      33835   239/239   exit_group(nix) killed:SIGTERM
@@ -144,7 +144,7 @@ At step 200000, with the VM idle while 221 sleeps between two
 retries, only 221 is left, and it holds every lock:
 
 ```console
-$ rewind ps 1a9a2e2b 200000
+$ falsum ps 1a9a2e2b 200000
      1 /init
     34   bash -e /nix/store/...-source-stdenv.sh /nix/store/...-default-builder.sh
    187     /nix/store/...-python3-3.13.11/bin/python3.13 /nix/store/...-meson-1.9.1/bin/meson test --no-rebuild --print-errorlogs concurrent-builds
@@ -152,7 +152,7 @@ $ rewind ps 1a9a2e2b 200000
    221         nix build --no-link --file ./racy.nix
    229           (thread)
 
-$ rewind cat 1a9a2e2b 200000 /proc/locks
+$ falsum cat 1a9a2e2b 200000 /proc/locks
 1: POSIX  ADVISORY  READ 221 00:03:1812 124 124
 2: POSIX  ADVISORY  READ 221 00:03:1812 128 128
 3: POSIX  ADVISORY  READ 221 00:03:1809 1073741826 1073742335
@@ -165,16 +165,16 @@ inside a read transaction, and nothing else is in its way.
 
 ## Ask gdb
 
-`rewind shell` opens a shell in a throwaway fork of the run at a step. gdb
+`falsum shell` opens a shell in a throwaway fork of the run at a step. gdb
 attaches to 221 there, stops it where it handles SQLite's next busy
 answer, and catches the retry after that. The shell reads these
 lines from [gdb.sh](../templates/nix-schema-migration-hang-gdb.sh); typed in, they do the same:
 
 ```console
-$ rewind shell 1a9a2e2b 200000 --pid 221 < gdb.sh
-rewind: a shell at step 200000 of 1a9a2e2bfc810bb1; exit it to leave
+$ falsum shell 1a9a2e2b 200000 --pid 221 < gdb.sh
+falsum: a shell at step 200000 of 1a9a2e2bfc810bb1; exit it to leave
 ...
-[rewind] /build/source/tests/functional/ca # cat > /tmp/g.cmd <<'END'
+[falsum] /build/source/tests/functional/ca # cat > /tmp/g.cmd <<'END'
 > set pagination off
 > handle SIGSTOP nostop noprint nopass
 > set unwind-on-signal on
@@ -193,7 +193,7 @@ rewind: a shell at step 200000 of 1a9a2e2bfc810bb1; exit it to leave
 > printf "autocommit %d\n", (int) sqlite3_get_autocommit($db)
 > detach
 > END
-[rewind] /build/source/tests/functional/ca # gdb -p 221 -batch -x /tmp/g.cmd 2>&1 | grep -vE "^warning|auto-load|add-auto-load|line to your|To (enable|completely)|set auto-load|For more information|info .\(gdb\)|^$"
+[falsum] /build/source/tests/functional/ca # gdb -p 221 -batch -x /tmp/g.cmd 2>&1 | grep -vE "^warning|auto-load|add-auto-load|line to your|To (enable|completely)|set auto-load|For more information|info .\(gdb\)|^$"
 [New LWP 229]
 ...
 Breakpoint 1 at 0x7ff740d84b76
@@ -217,7 +217,7 @@ extended error code 517
 errmsg database is locked
 autocommit 0
 [Inferior 1 (process 221) detached]
-[rewind] /build/source/tests/functional/ca # exit
+[falsum] /build/source/tests/functional/ca # exit
 ```
 
 221 is retrying the second migration. SQLite returns `SQLITE_BUSY` (5)
@@ -245,8 +245,8 @@ At its merge commit
 [c390460cd](https://github.com/NixOS/nix/commit/c390460cdf7ee8b3208d982e09f91555f980759e):
 
 ```console
-$ rewind check --epoch 1791936000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds-15694'
-rewind: packing 216 store paths for nix-functional-concurrent-builds-2.35.0pre20260416_c390460
+$ falsum check --epoch 1791936000 --all --schedules 256 'github:semistrict/falsum?dir=examples/case-studies#nix-concurrent-builds-15694'
+falsum: packing 216 store paths for nix-functional-concurrent-builds-2.35.0pre20260416_c390460
 schedule   0: exited:0            33681 steps  a50a5ab6d992  run 8779b7d68183768a
 ...
 schedule   2: exited:1           446660 steps    run 82f87b887afe6b44
@@ -291,7 +291,7 @@ schedule 246: exited:1           451859 steps    run e3e2ffca1e95baaf
 ```
 
 ```console
-$ rewind log 82f87b88 | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
+$ falsum log 82f87b88 | grep -E 'UNIQUE|is busy|TIMEOUT' | sort | uniq -c
       1 1/1 nix-functional-tests:ca / concurrent-builds TIMEOUT        300.03s   killed by signal 15 SIGTERM
       1 1/1 nix-functional-tests:ca / concurrent-builds        TIMEOUT        300.03s   killed by signal 15 SIGTERM
      28 warning: SQLite database '/build/nix-test/ca/concurrent-builds/var/nix/db/db.sqlite' is busy
@@ -303,8 +303,8 @@ exclusively while a migration runs, so no other process can commit during its
 transaction. Nix 2.35.2 from nixpkgs has both fixes and passes every schedule:
 
 ```console
-$ rewind check --epoch 1791936000 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#nix-concurrent-builds'
-rewind: packing 217 store paths for nix-functional-concurrent-builds-2.35.2
+$ falsum check --epoch 1791936000 --all --schedules 256 'github:semistrict/falsum?dir=examples/case-studies#nix-concurrent-builds'
+falsum: packing 217 store paths for nix-functional-concurrent-builds-2.35.2
 schedule   0: exited:0            36497 steps  a50a5ab6d992  run 3751b34375d1413c
 ...
 0 of 256 other schedules ended differently
@@ -314,18 +314,18 @@ same result under all 257 schedules
 ## The recording
 
 Both files are in the
-[case-studies release](https://github.com/fzakaria/rewindvm/releases/tag/case-studies):
+[case-studies release](https://github.com/semistrict/falsum/releases/tag/case-studies):
 
-- [nix-schema-migration-hang.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang.rwd)
-  (223.1 KB), the trace, for `rewind events`, `rewind log` and the app; the
-  [viewer](https://rewindvm.dev/viewer/?url=examples/nix-schema-migration-hang.rwd) opens it in a browser.
-- [nix-schema-migration-hang-replayable.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang-replayable.rwd)
-  (526.4 MB), with the kernel, input image and keyframes, for `rewind replay`
-  and `rewind shell` on an AMD Zen 2 or later.
+- [nix-schema-migration-hang.fls](https://github.com/semistrict/falsum/releases/download/case-studies/nix-schema-migration-hang.fls)
+  (223.1 KB), the trace, for `falsum events`, `falsum log` and the app; the
+  [viewer](https://github.com/semistrict/falsum/viewer/?url=examples/nix-schema-migration-hang.fls) opens it in a browser.
+- [nix-schema-migration-hang-replayable.fls](https://github.com/semistrict/falsum/releases/download/case-studies/nix-schema-migration-hang-replayable.fls)
+  (526.4 MB), with the kernel, input image and keyframes, for `falsum replay`
+  and `falsum shell` on an AMD Zen 2 or later.
 
 ```console
-$ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang-replayable.rwd
-$ rewind replay 1a9a2e2b
-$ rewind shell 1a9a2e2b <step>
-$ rewind-app https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-schema-migration-hang.rwd
+$ falsum import https://github.com/semistrict/falsum/releases/download/case-studies/nix-schema-migration-hang-replayable.fls
+$ falsum replay 1a9a2e2b
+$ falsum shell 1a9a2e2b <step>
+$ falsum-app https://github.com/semistrict/falsum/releases/download/case-studies/nix-schema-migration-hang.fls
 ```

@@ -1,0 +1,54 @@
+[package]
+name = "falsum-core"
+description = "Building inputs for, executing, exploring, and finding Falsum VM runs and clusters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+falsum-init = { version = "0.1.0", path = "../falsum-init" }
+falsum-trace = { version = "0.1.0", path = "../falsum-trace" }
+falsum-store = { version = "0.1.0", path = "../falsum-store" }
+falsum-vmm = { version = "0.1.0", path = "../falsum-vmm" }
+# Keyframes on disk.
+bincode = "1"
+# .fls exports: a zstd-compressed tar.
+tar = "0.4"
+zstd = "0.13"
+# .fls exports from https URLs. rustls with compiled-in root certificates,
+# so the static release binary needs nothing from the host.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+anyhow = "1"
+# Content hashes of images and run inputs.
+blake3 = { version = "1", features = ["mmap", "rayon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# passAsFile names, which Nix derives from SHA-256.
+sha2 = "0.10"
+# .drv files as Nix writes them, and the .attrs.json and .attrs.sh a build
+# with structured attributes reads.
+nix-derivation = "0.6.1"
+# Binary caches' .narinfo files, whose NarHash a run's outputs are compared
+# with.
+nix-narinfo = "0.4"
+# Basic authentication for caches with a netrc login.
+base64 = "0.22"
+# Pure-Rust WebP encoding for low-res deduplicated desktop scrub strips.
+image-webp = "0.2"
+gdbstub = "0.7"
+gdbstub_arch = "0.3"
+# gRPC cluster control plane & bidirectional inspection TCP tunnel.
+prost = "0.14"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

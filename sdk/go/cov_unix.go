@@ -2,7 +2,7 @@
 
 //go:build unix
 
-package rewind
+package falsum
 
 import (
 	"bytes"
@@ -17,11 +17,11 @@ import (
 	"unsafe"
 )
 
-// Constants matching crates/rewind-vmm/src/coverage.rs and sdk/c/rewind.h.
+// Constants matching crates/falsum-vmm/src/coverage.rs and sdk/c/falsum.h.
 const (
 	covSize        = 4 << 20
 	covControlLen  = 0x28000
-	covMagic       = 0x564f4352 // "RCOV"
+	covMagic       = 0x564f4346 // "FCOV"
 	covVersion     = 3
 
 	covOffBuggifyEnabled     = 8
@@ -81,12 +81,12 @@ const (
 	noName = 0xffffffff
 
 	// DefaultGoCovTableBytes is the default 8-bit counter slice claimed in
-	// /dev/rewind-cov for Go -cover basic blocks (64 KiB = 65536 buckets).
+	// /dev/falsum-cov for Go -cover basic blocks (64 KiB = 65536 buckets).
 	DefaultGoCovTableBytes = 64 << 10
 )
 
 var (
-	covDevicePath = "/dev/rewind-cov"
+	covDevicePath = "/dev/falsum-cov"
 
 	covOnce   sync.Once
 	covRegion []byte
@@ -99,7 +99,7 @@ var (
 	goCovStopCh   chan struct{}
 )
 
-// covMap maps /dev/rewind-cov once per process; returns nil outside Rewind.
+// covMap maps /dev/falsum-cov once per process; returns nil outside Falsum.
 func covMap() []byte {
 	covOnce.Do(func() {
 		f, err := os.OpenFile(covDevicePath, os.O_RDWR, 0)
@@ -200,34 +200,34 @@ func covRecordEvent(region []byte, hash uint64, bucket uint8) {
 	atomic.StoreUint64(covU64(region, off+covEvOffHash), hash)
 }
 
-// Probe counts a hit of the coverage probe named name in /dev/rewind-cov
-// without causing a VM exit. Outside Rewind it is a no-op.
+// Probe counts a hit of the coverage probe named name in /dev/falsum-cov
+// without causing a VM exit. Outside Falsum it is a no-op.
 func Probe(name string) {
 	region := covMap()
 	if region == nil {
 		return
 	}
-	hash := rewindHash(name)
+	hash := falsumHash(name)
 	off := covSite(region, hash, name, kindProbe)
 	if off < 0 {
 		return
 	}
 	now := atomic.AddUint64(covU64(region, off+covSiteOffHits), 1)
 	was := now - 1
-	b := rewindBucket(now)
-	if b != rewindBucket(was) {
+	b := falsumBucket(now)
+	if b != falsumBucket(was) {
 		covRecordEvent(region, hash, b)
 	}
 }
 
 // ProbeMax tracks the peak uint64 value reached at continuous progress probe
-// name in /dev/rewind-cov without causing a VM exit.
+// name in /dev/falsum-cov without causing a VM exit.
 func ProbeMax(name string, value uint64) {
 	region := covMap()
 	if region == nil {
 		return
 	}
-	hash := rewindMaxHash(name)
+	hash := falsumMaxHash(name)
 	off := covSite(region, hash, name, kindMax)
 	if off < 0 {
 		return
@@ -292,7 +292,7 @@ func buggifyAt(name string, ppm int64) bool {
 	if region == nil || atomic.LoadUint32(covU32(region, covOffBuggifyEnabled)) == 0 {
 		return false
 	}
-	hash := rewindHash(name)
+	hash := falsumHash(name)
 	off := covSite(region, hash, name, kindBuggify)
 	if off < 0 {
 		return false
@@ -303,7 +303,7 @@ func buggifyAt(name string, ppm int64) bool {
 	if state == stateUndrawn {
 		activate := atomic.LoadUint32(covU32(region, covOffBuggifyActivatePpm))
 		drawn := uint8(stateInactive)
-		if rewindDraw(seed, hash, 0)%1_000_000 < uint64(activate) {
+		if falsumDraw(seed, hash, 0)%1_000_000 < uint64(activate) {
 			drawn = stateActive
 		}
 		for {
@@ -327,7 +327,7 @@ func buggifyAt(name string, ppm int64) bool {
 	if ppm < 0 {
 		ppm = int64(atomic.LoadUint32(covU32(region, covOffBuggifyFirePpm)))
 	}
-	return rewindDraw(seed, hash, call)%1_000_000 < uint64(ppm)
+	return falsumDraw(seed, hash, call)%1_000_000 < uint64(ppm)
 }
 
 func covModuleLock(fd uintptr, lockType int16) error {
@@ -414,7 +414,7 @@ func goCovModuleKey(metaHash [16]byte, tableLen uint32) uint64 {
 	exe, _ := os.Executable()
 	lo := binary.LittleEndian.Uint64(metaHash[0:8])
 	hi := binary.LittleEndian.Uint64(metaHash[8:16])
-	key := rewindDraw(rewindHash(exe)^lo, hi, uint64(tableLen))
+	key := falsumDraw(falsumHash(exe)^lo, hi, uint64(tableLen))
 	if key == 0 {
 		return 1
 	}
@@ -423,11 +423,11 @@ func goCovModuleKey(metaHash [16]byte, tableLen uint32) uint64 {
 
 // FlushCoverage snapshots live Go basic-block counters (from binaries built
 // with `go build -cover -covermode=atomic`) via runtime/coverage.WriteCounters
-// and writes them directly into /dev/rewind-cov's shared counter region with
+// and writes them directly into /dev/falsum-cov's shared counter region with
 // zero VM exits.
 //
 // Returns the number of non-zero basic-block counters observed, or an error
-// if the binary was not built with `-cover -covermode=atomic`. Outside Rewind
+// if the binary was not built with `-cover -covermode=atomic`. Outside Falsum
 // it is a no-op and returns (0, nil).
 func FlushCoverage() (int, error) {
 	region := covMap()
@@ -464,14 +464,14 @@ func flushCoverageToRegion(region []byte, tableLen uint32, writeCounters func(io
 }
 
 // StartCoverage starts a background goroutine that flushes Go `-cover`
-// basic-block counters into /dev/rewind-cov every interval (defaulting to 25ms
+// basic-block counters into /dev/falsum-cov every interval (defaulting to 25ms
 // when interval <= 0), returning a stop function that performs one final flush.
 //
-// Safe to call from package init() (such as github.com/fzakaria/rewindvm/sdk/go/autocov):
+// Safe to call from package init() (such as github.com/semistrict/falsum/sdk/go/autocov):
 // Go runs imported package init() functions before main's synthetic coverage
 // initialization hook, so StartCoverage defers the first WriteCounters check
 // to the background goroutine and exits cleanly if the binary was not built
-// with `-cover -covermode=atomic`. Outside Rewind, it returns a no-op stop
+// with `-cover -covermode=atomic`. Outside Falsum, it returns a no-op stop
 // function without spawning a goroutine.
 func StartCoverage(interval time.Duration) func() {
 	if covMap() == nil {

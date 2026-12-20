@@ -1,5 +1,5 @@
 //! quorum: a small replicated key-value store with bugs planted in it, for
-//! comparing `rewind cluster explore`'s modes (see
+//! comparing `falsum cluster explore`'s modes (see
 //! examples/cluster/quorum_explore.py).
 //!
 //!     quorum server --id 0 --bug none --peers 10.0.0.1,10.0.0.2,10.0.0.3

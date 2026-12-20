@@ -2,7 +2,7 @@
 """Multi-node cluster running real Nix packages (`nixpkgs#python3`, `nixpkgs#curl`).
 
 Each node's Nix closure is resolved once, packed into a cached EROFS store
-image under `$REWIND_HOME/images/nix-<hash>.erofs`, mounted at `/nix/store`,
+image under `$FALSUM_HOME/images/nix-<hash>.erofs`, mounted at `/nix/store`,
 and each package's `bin/` directory is automatically prepended to `PATH`.
 
 Requires `nix` on PATH. Run with:
@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
-from rewind import Cluster
+from falsum import Cluster
 
 
 async def main() -> None:
@@ -32,7 +32,7 @@ async def main() -> None:
             "echo 'hello-from-nix' > /build/greeting.txt && "
             "python3 -m http.server 8000 --directory /build & "
             "until grep -q ':1F40 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; do sleep 0.01; done && "
-            "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://rewind/signal/ready\")' && "
+            "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://falsum/signal/ready\")' && "
             "wait",
             ip="10.0.0.1",
             role="service",
@@ -42,16 +42,16 @@ async def main() -> None:
             "client",
             """
 set -e
-curl -sf http://rewind/barrier/start >/dev/null
+curl -sf http://falsum/barrier/start >/dev/null
 r1=$(curl -sf --max-time 1 http://api:8000/greeting.txt || echo blocked)
-curl -sf -X POST -d "$r1" http://rewind/signal/r1 >/dev/null
-curl -sf http://rewind/barrier/r2 >/dev/null
+curl -sf -X POST -d "$r1" http://falsum/signal/r1 >/dev/null
+curl -sf http://falsum/barrier/r2 >/dev/null
 r2=$(curl -sf --max-time 1 http://api:8000/greeting.txt || echo blocked)
-curl -sf -X POST -d "$r2" http://rewind/signal/r2 >/dev/null
-curl -sf http://rewind/barrier/r3 >/dev/null
+curl -sf -X POST -d "$r2" http://falsum/signal/r2 >/dev/null
+curl -sf http://falsum/barrier/r3 >/dev/null
 r3=$(curl -sf --max-time 1 http://api:8000/greeting.txt || echo blocked)
-curl -sf -X POST -d "$r3" http://rewind/signal/r3 >/dev/null
-curl -sf -X POST -d "ok" http://rewind/signal/done >/dev/null
+curl -sf -X POST -d "$r3" http://falsum/signal/r3 >/dev/null
+curl -sf -X POST -d "ok" http://falsum/signal/done >/dev/null
 """,
             ip="10.0.0.2",
             role="driver",

@@ -1,7 +1,7 @@
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-import dev.rewindvm.sdk.Rewind;
-import dev.rewindvm.sdk.RewindExtension;
+import dev.falsum.sdk.Falsum;
+import dev.falsum.sdk.FalsumExtension;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
@@ -9,12 +9,12 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 /**
- * Tests of Account, one teller and then two. RewindExtension, the Rewind
+ * Tests of Account, one teller and then two. FalsumExtension, the Falsum
  * SDK's JUnit 5 extension, marks each test's start and result, so
- * `rewind check` fails a run in which a test that passed under schedule 0
- * fails. Outside Rewind it does nothing.
+ * `falsum check` fails a run in which a test that passed under schedule 0
+ * fails. Outside Falsum it does nothing.
  */
-@ExtendWith(RewindExtension.class)
+@ExtendWith(FalsumExtension.class)
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class BankTest {
     static final int DEPOSITS = 20;
@@ -55,7 +55,7 @@ class BankTest {
 
         long expected = 2 * DEPOSITS * AMOUNT;
         long balance = account.balance();
-        Rewind.always(balance == expected, "balance-adds-up",
+        Falsum.always(balance == expected, "balance-adds-up",
                 () -> "balance " + balance + ", expected " + expected);
         assertEquals(expected, balance);
     }

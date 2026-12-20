@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-// Package assert is a zero-dependency drop-in Rewind VM bridge for
+// Package assert is a zero-dependency drop-in Falsum bridge for
 // github.com/antithesishq/antithesis-sdk-go/assert. Add a single replace
-// directive in go.mod to route embedded Antithesis assertions to /dev/rewind:
+// directive in go.mod to route embedded Antithesis assertions to /dev/falsum:
 //
-//	replace github.com/antithesishq/antithesis-sdk-go => /path/to/rewindvm/sdk/go/antithesis-sdk-go
+//	replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsum/sdk/go/antithesis-sdk-go
 package assert
 
 import "github.com/antithesishq/antithesis-sdk-go/internal/wire"

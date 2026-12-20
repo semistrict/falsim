@@ -1,5 +1,5 @@
 // Minimal deterministic ARM64 KVM micro-VMM for running an UNMODIFIED stock
-// ARM64 Linux kernel (`Image` + `initrd`) as an L2 VM inside a Rewind VM L1 guest.
+// ARM64 Linux kernel (`Image` + `initrd`) as an L2 VM inside a Falsum L1 guest.
 //
 // Builds statically with: gcc -O2 -static -Wall -Wextra -o l2_vmm l2_vmm.c
 
@@ -312,12 +312,12 @@ static uint8_t *l2_gpa_ptr(uint8_t *ram, uint64_t ram_size, uint64_t gpa, size_t
 
 /*
  * Merges new L2 probe sites, events, and sanitizer counter increments into L1's
- * `/dev/rewind-cov` without overwriting L1's header, virtual clock, or earlier
+ * `/dev/falsum-cov` without overwriting L1's header, virtual clock, or earlier
  * L1 observations.
  */
 static void l2_sync_cov(struct l2_virtio_fs *vfs) {
     enum {
-        RCOV_MAGIC = 0x564f4352U, /* "RCOV" little-endian */
+        RCOV_MAGIC = 0x564f4346U, /* "FCOV" little-endian */
         HDR_NAMES_USED = 32,
         HDR_COUNTERS_USED = 64,
         HDR_EVENTS_USED = 80,
@@ -592,7 +592,7 @@ static size_t l2_handle_fuse(struct l2_virtio_fs *vfs, const uint8_t *req, size_
 static uint64_t l2_vfs_read(struct l2_virtio_fs *vfs, uint16_t off, uint32_t len) {
     if (off >= 0x100 && off < 0x100 + 44) {
         uint8_t cfg[44] = {0};
-        memcpy(cfg, "rewind", 6);
+        memcpy(cfg, "falsum", 6);
         wr32(cfg + 36, 1);
         uint64_t v = 0;
         size_t start = off - 0x100;
@@ -777,7 +777,7 @@ int main(int argc, char **argv) {
     }
 
     struct l2_virtio_fs vfs = {0};
-    int cov_fd = open("/dev/rewind-cov", O_RDWR);
+    int cov_fd = open("/dev/falsum-cov", O_RDWR);
     if (cov_fd >= 0) {
         void *cov_map = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, cov_fd, 0);
         if (cov_map != MAP_FAILED) {
@@ -796,7 +796,7 @@ int main(int argc, char **argv) {
                 vfs.cov_size = L2_COV_SIZE;
                 vfs.l1_cov = (uint8_t *)cov_map;
                 vfs.l2_cov = (uint8_t *)cov_map;
-                printf("[l2_vmm] mapped L1 /dev/rewind-cov directly -> L2 DAX @ 0x%llx\n",
+                printf("[l2_vmm] mapped L1 /dev/falsum-cov directly -> L2 DAX @ 0x%llx\n",
                        (unsigned long long)cov_gpa);
             } else {
                 void *cov_ram = mmap(NULL, L2_COV_SIZE, PROT_READ | PROT_WRITE,
@@ -818,7 +818,7 @@ int main(int argc, char **argv) {
                             vfs.merged_hits[i] = rd64(s + 24);
                         }
                         vfs.merged_events = rd32(vfs.l2_cov + 80);
-                        printf("[l2_vmm] mirrored L1 /dev/rewind-cov -> L2 DAX @ 0x%llx\n",
+                        printf("[l2_vmm] mirrored L1 /dev/falsum-cov -> L2 DAX @ 0x%llx\n",
                                (unsigned long long)cov_gpa);
                     }
                 }

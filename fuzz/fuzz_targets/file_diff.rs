@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rewind_trace::file_diff::{self, Sides};
+use falsum_trace::file_diff::{self, Sides};
 
 fuzz_target!(|sides: (&[u8], &[u8])| {
     let (a, b) = sides;

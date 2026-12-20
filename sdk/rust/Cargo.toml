@@ -1,18 +1,18 @@
 [package]
-name = "rewind-sdk"
+name = "falsum-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Assertions and test marks for Rewind VM's rewind check"
-repository = "https://github.com/fzakaria/rewindvm"
+description = "Assertions and test marks for Falsum's falsum check"
+repository = "https://github.com/semistrict/falsum"
 
 [features]
 # `__sanitizer_cov_8bit_counters_init`, which maps a program's sanitizer
-# edge counters onto Rewind's coverage region (see src/cov.rs).
+# edge counters onto Falsum's coverage region (see src/cov.rs).
 sancov = []
 
 [lib]
-name = "rewind_sdk"
+name = "falsum_sdk"
 path = "src/lib.rs"
 
 # Not part of the engine's workspace: a program depends on it alone.

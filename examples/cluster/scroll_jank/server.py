@@ -33,8 +33,8 @@ from guest_common import (
     bootstrap_playwright_env,
     chromium_launch_args,
     pack_dir_to_tar,
-    rewind_barrier,
-    rewind_signal,
+    falsum_barrier,
+    falsum_signal,
 )
 
 bootstrap_playwright_env()
@@ -129,7 +129,7 @@ def main() -> None:
         page.evaluate("() => window.__scrollRef.waitReady()")
         max_scroll_y = int(page.evaluate("() => window.__scrollRef.maxScrollY()"))
         print(f"SERVER_CHROMIUM_READY:max_scroll_y={max_scroll_y}", flush=True)
-        rewind_signal(
+        falsum_signal(
             "server_ready",
             {
                 "port": port,
@@ -139,7 +139,7 @@ def main() -> None:
             },
         )
 
-        req = rewind_barrier("render_refs")
+        req = falsum_barrier("render_refs")
         if isinstance(req, str):
             req = json.loads(req) if req.strip() else {}
         offsets = (req or {}).get("offsets", [])
@@ -161,7 +161,7 @@ def main() -> None:
         with SCROLL_LOCK:
             last_seq = SCROLL_STATE["seq"]
             last_scroll_y = SCROLL_STATE["scrollY"]
-        rewind_barrier(
+        falsum_barrier(
             "refs_done",
             {
                 "count": len(offsets),

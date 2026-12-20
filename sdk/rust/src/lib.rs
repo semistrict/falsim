@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! The Rewind SDK for Rust: assertions and test marks a program writes to
-//! /dev/rewind, which `rewind check` judges on every run it tries. Outside
-//! Rewind there is no /dev/rewind and every call does nothing, so the
+//! The Falsum SDK for Rust: assertions and test marks a program writes to
+//! /dev/falsum, which `falsum check` judges on every run it tries. Outside
+//! Falsum there is no /dev/falsum and every call does nothing, so the
 //! calls can stay in production code. sdk/README.md says what each one
 //! means.
 //!
 //! ```
 //! # let (total, deposited, pending) = (200, 200, vec![1, 2]);
-//! rewind_sdk::always!(total == deposited, "ledger-balances", "total={total} deposited={deposited}");
-//! rewind_sdk::sometimes!(pending.len() > 1, "settled-with-overlap");
+//! falsum_sdk::always!(total == deposited, "ledger-balances", "total={total} deposited={deposited}");
+//! falsum_sdk::sometimes!(pending.len() > 1, "settled-with-overlap");
 //! ```
 //!
 //! An id has no spaces. A message is formatted only when it is written.
@@ -18,13 +18,13 @@
 //! Probes and BUGGIFY cost no exit, so they can go in hot loops:
 //!
 //! ```
-//! rewind_sdk::probe!("recovery-complete");
-//! if rewind_sdk::buggify!("slow-commit") {
+//! falsum_sdk::probe!("recovery-complete");
+//! if falsum_sdk::buggify!("slow-commit") {
 //!     std::thread::sleep(std::time::Duration::from_millis(100));
 //! }
 //! ```
 //!
-//! A probe counts how often the program got there, which `rewind cluster
+//! A probe counts how often the program got there, which `falsum cluster
 //! explore` reads to tell a run that reached new code from one that did
 //! not. BUGGIFY is true only where the exploring host turned it on: each
 //! site is active in a branch or not, as a function of the branch's seed,
@@ -38,10 +38,10 @@ use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
 /// The device the lines go to.
-const DEVICE: &str = "/dev/rewind";
+const DEVICE: &str = "/dev/falsum";
 
 /// What every line starts with: the SDK's word and the protocol version.
-const PREFIX: &str = "rewind-sdk 1";
+const PREFIX: &str = "falsum-sdk 1";
 
 /// The device keeps a write of up to 4096 bytes as one mark.
 const LINE_MAX: usize = 4000;
@@ -54,7 +54,7 @@ pub enum TestResult {
     Skip,
 }
 
-/// The device, opened once per process; None outside Rewind.
+/// The device, opened once per process; None outside Falsum.
 fn device() -> Option<&'static File> {
     static DEVICE_FILE: OnceLock<Option<File>> = OnceLock::new();
     DEVICE_FILE
@@ -135,7 +135,7 @@ pub fn unreachable(id: &str, message: impl FnOnce() -> String) {
     });
 }
 
-/// A schedule point: an exit where `rewind check` can switch to another
+/// A schedule point: an exit where `falsum check` can switch to another
 /// thread or hold this one up, with nothing written to the run's trace. Put
 /// one where a switch matters but the code makes no system call, such as
 /// between an atomic load and the store computed from it.
@@ -180,7 +180,7 @@ macro_rules! sometimes {
 }
 
 /// `unreachable!("id")` or `unreachable!("id", "format", args...)`, called
-/// by its path, `rewind_sdk::unreachable!`, beside the standard one.
+/// by its path, `falsum_sdk::unreachable!`, beside the standard one.
 #[macro_export]
 macro_rules! unreachable {
     ($id:expr $(,)?) => {

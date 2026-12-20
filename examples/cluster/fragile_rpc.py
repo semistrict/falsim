@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Flaky 2-node RPC cluster for `rewind cluster check --nemesis -- python3 ...`.
+"""Flaky 2-node RPC cluster for `falsum cluster check --nemesis -- python3 ...`.
 
 Passes cleanly under schedule 0 (no nemesis). Under `--nemesis`, the naive
-client without retries fails on a transient partition/crash, and `rewind
+client without retries fails on a transient partition/crash, and `falsum
 cluster check` automatically bisects the deciding virtual-time fault window!
 """
 
@@ -12,16 +12,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
-from rewind import Cluster, Nemesis
+from falsum import Cluster, Nemesis
 
 SH_HELPERS = """\
 sig() {
-  printf 'POST /signal/%s HTTP/1.1\\r\\nHost: rewind\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \
-    "$1" "${#2}" "$2" | /rewind/tools/bin/nc rewind 80 >/dev/null
+  printf 'POST /signal/%s HTTP/1.1\\r\\nHost: falsum\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \
+    "$1" "${#2}" "$2" | /falsum/tools/bin/nc falsum 80 >/dev/null
 }
 bar() {
-  printf 'GET /barrier/%s HTTP/1.1\\r\\nHost: rewind\\r\\nConnection: close\\r\\n\\r\\n' \
-    "$1" | /rewind/tools/bin/nc rewind 80 >/dev/null
+  printf 'GET /barrier/%s HTTP/1.1\\r\\nHost: falsum\\r\\nConnection: close\\r\\n\\r\\n' \
+    "$1" | /falsum/tools/bin/nc falsum 80 >/dev/null
 }
 """
 
@@ -46,7 +46,7 @@ async def main() -> None:
         server = c.add_node(
             "server",
             SH_HELPERS
-            + "(while true; do /rewind/tools/bin/nc -l -p 7001 -e /bin/sh -c 'echo ok'; done) & "
+            + "(while true; do /falsum/tools/bin/nc -l -p 7001 -e /bin/sh -c 'echo ok'; done) & "
             "until grep -q ':1B59 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; do sleep 0.01; done; "
             "sig ready ok; wait",
             ip="10.0.0.1",
@@ -59,7 +59,7 @@ async def main() -> None:
 set -e
 bar start
 for i in 1 2 3 4 5; do
-  resp=$(/rewind/tools/bin/nc -w 1 server 7001)
+  resp=$(/falsum/tools/bin/nc -w 1 server 7001)
   echo "rpc $i -> $resp"
   [ "$resp" = "ok" ]
   sleep 0.2

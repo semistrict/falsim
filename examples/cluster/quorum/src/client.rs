@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use rewind_sdk::{buggify, probe};
+use falsum_sdk::{buggify, probe};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 

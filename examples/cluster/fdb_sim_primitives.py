@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Demonstrates all six FoundationDB-inspired Rewind simulation primitives
-(zero FDB binary dependency — requires only `nixpkgs#python3` or `REWIND_PYTHON_EROFS`):
+"""Demonstrates all six FoundationDB-inspired Falsum simulation primitives
+(zero FDB binary dependency - requires only `nixpkgs#python3` or `FALSUM_PYTHON_EROFS`):
 
-  1. Network clogging (`clog_link` / `unclog_link`) — queues frames without drops
+  1. Network clogging (`clog_link` / `unclog_link`) - queues frames without drops
      and bursts them on unclog.
-  2. Node vCPU pause/resume (`pause` / `resume`) — freezes a guest while queueing
+  2. Node vCPU pause/resume (`pause` / `resume`) - freezes a guest while queueing
      inbound packets until resumed.
   3. Dynamic mid-run clock faults (`step_clock` + `set_clock_drift`).
   4. Quiet / settle phase (`set_nemesis`) + protected nodes (`protect_nodes`).
   5. Fault-domain locality (`zone`, `rack`, `dc`, `nodes_in`, `partition_zone`).
   6. Two-stage `BUGGIFY` & `CODE_PROBE`, plain stores into each node's coverage
-     region (`/dev/rewind-cov`, no exits), read back by the host, persisted in
+     region (`/dev/falsum-cov`, no exits), read back by the host, persisted in
      the cluster manifest and verified by `replay(machine="every")`.
 
 Run with:
@@ -26,18 +26,18 @@ SDK_DIR = Path(__file__).resolve().parents[2] / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("fdb_sim_primitives")
 sys.path.insert(0, str(SDK_DIR))
 
-from rewind import Cluster, Nemesis
+from falsum import Cluster, Nemesis
 
 
 def guest_files() -> dict[str, str]:
     files = {"/build/guest.py": (GUEST_DIR / "guest.py").read_text(encoding="utf-8")}
-    for py in sorted((SDK_DIR / "rewind").glob("*.py")):
-        files[f"/build/rewind__{py.name}"] = py.read_text(encoding="utf-8")
+    for py in sorted((SDK_DIR / "falsum").glob("*.py")):
+        files[f"/build/falsum__{py.name}"] = py.read_text(encoding="utf-8")
     return files
 
 
 async def main() -> None:
-    py_erofs = os.environ.get("REWIND_PYTHON_EROFS")
+    py_erofs = os.environ.get("FALSUM_PYTHON_EROFS")
     node_kwargs = {"root": py_erofs} if py_erofs else {"packages": ["nixpkgs#python3"]}
 
     async with Cluster(

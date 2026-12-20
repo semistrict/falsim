@@ -1,34 +1,34 @@
 # Tutorial: a flaky test in a container
 
 This tutorial takes a container image whose tests fail now and then, has
-Rewind VM find a failing run, looks at the crash, and checks the fix across 64
+Falsum find a failing run, looks at the crash, and checks the fix across 64
 thread interleavings. It needs no Nix.
 
 The image is built from `mylib`, a small C thread pool in
-[examples/mylib](https://github.com/fzakaria/rewindvm/tree/main/examples/mylib),
+[examples/mylib](https://github.com/semistrict/falsum/tree/main/examples/mylib),
 with the Containerfile next to its source. Its `pool_shutdown` frees the job
 queue before joining the workers, so a worker still finishing a job can write
 through a freed, nulled pointer.
 
-Every transcript below is real output from `rewind` on a 16 core AMD laptop.
+Every transcript below is real output from `falsum` on a 16 core AMD laptop.
 
 ## Install
 
 You need x86_64 Linux with KVM, Docker or Podman, and gdb.
 
 ```console
-$ curl -fsSL https://rewindvm.dev/install | REWIND_WITH_DEBUG=1 sh
+$ curl -fsSL https://github.com/semistrict/falsum/install | FALSUM_WITH_DEBUG=1 sh
 $ ls -l /dev/kvm
 crw-rw-rw- 1 root kvm 10, 232 Oct  1 20:17 /dev/kvm
 ```
 
 The script unpacks the latest
-[release](https://github.com/fzakaria/rewindvm/releases) under
-`~/.local/share/rewind`, links `rewind` and `rewind-app` into `~/.local/bin`,
-and with `REWIND_WITH_DEBUG=1` adds the VM kernel's debug symbols for `rewind
+[release](https://github.com/semistrict/falsum/releases) under
+`~/.local/share/falsum`, links `falsum` and `falsum-app` into `~/.local/bin`,
+and with `FALSUM_WITH_DEBUG=1` adds the VM kernel's debug symbols for `falsum
 gdb`. The command is static and brings the VM's kernel, so the host needs
 nothing else. If `/dev/kvm` is not yours to use, add yourself to the `kvm`
-group. On AMD, run `sudo rewind pmu enable` once after each boot;
+group. On AMD, run `sudo falsum pmu enable` once after each boot;
 [Counter time](pmu.md) says why.
 
 ## The flaky test
@@ -36,8 +36,8 @@ group. On AMD, run `sudo rewind pmu enable` once after each boot;
 Clone the repository and build the image, which compiles mylib on Debian:
 
 ```console
-$ git clone https://github.com/fzakaria/rewindvm
-$ cd rewindvm/examples/mylib
+$ git clone https://github.com/semistrict/falsum
+$ cd falsum/examples/mylib
 $ docker build -t mylib -f Containerfile .
 ```
 
@@ -58,18 +58,18 @@ make: *** [Makefile:18: check] Error 1
 
 Run it again and it usually passes, leaving nothing to look at.
 
-## Run it in Rewind VM
+## Run it in Falsum
 
-`rewind` runs a command in any root filesystem, such as the tarball `docker
+`falsum` runs a command in any root filesystem, such as the tarball `docker
 export` writes, inside a deterministic virtual machine:
 
 ```console
 $ docker export $(docker create mylib) -o mylib.tar
-$ rewind run --root mylib.tar --cwd /src -- make check
+$ falsum run --root mylib.tar --cwd /src -- make check
 ...
 round 3: ok
 test_pool_shutdown: ok
-rewind: run c22dd764f03fb646 exited:0 after 1797 steps, 0.019s virtual, 0.183s wall (poweroff)
+falsum: run c22dd764f03fb646 exited:0 after 1797 steps, 0.019s virtual, 0.183s wall (poweroff)
 ```
 
 It passes, in the same 1797 steps every time. Nothing the command
@@ -78,12 +78,12 @@ makes ids other than these.
 
 ## Find a failing interleaving
 
-`rewind check` runs it again under perturbed schedules, which reschedule and
+`falsum check` runs it again under perturbed schedules, which reschedule and
 stall the VM's threads at different points, and stops at the first batch in
 which a run ends differently:
 
 ```console
-$ rewind check --root mylib.tar --cwd /src -- make check
+$ falsum check --root mylib.tar --cwd /src -- make check
 schedule   0: exited:0             1797 steps    run c22dd764f03fb646
 schedule   1: exited:2             1254 steps    run c526e17f1f315403
 schedule   2: exited:0             2000 steps    run 86de598f66ed1b82
@@ -123,7 +123,7 @@ where ./tests/test_pool_shutdown first behaves differently:
   passing        1211    39/40    write(1, "worker picked job 19\n")
   passing        1223    39/41    thread exit(test_pool_shutd) exited:0
 
-open both in the desktop app: rewind open 64962b2c3bf00d83 1207 --compare a851403ef6eae996
+open both in the desktop app: falsum open 64962b2c3bf00d83 1207 --compare a851403ef6eae996
 ```
 
 `check` narrows schedule 1's failure to one step, 1203. The
@@ -133,20 +133,20 @@ then differs. The search took 2 seconds. `--all` tries every
 schedule:
 
 ```console
-$ rewind check --all --root mylib.tar --cwd /src -- make check | grep 'ended differently'
+$ falsum check --all --root mylib.tar --cwd /src -- make check | grep 'ended differently'
 11 of 64 other schedules ended differently
 ```
 
 ## Look at the failure
 
 ```console
-$ rewind log 64962b2c --steps | tail -4
+$ falsum log 64962b2c --steps | tail -4
       1207    39  job 17 done: 43360
       1208    39  worker picked job 18
       1237    35  Segmentation fault
       1241    34  make: *** [Makefile:18: check] Error 1
 
-$ rewind events 64962b2c --from 1203 --to 1219
+$ falsum events 64962b2c --from 1203 --to 1219
       1203    39/41    write(1, "job 16 done: 5986\n")
       1207    39/40    write(1, "job 17 done: 43360\n")
       1208    39/40    write(1, "worker picked job 18\n")
@@ -160,7 +160,7 @@ The kernel's report marks the faulting instruction, `<83> 80 08 01 00 00 01`:
 null. The processes alive at the crash:
 
 ```console
-$ rewind ps 64962b2c 1217
+$ falsum ps 64962b2c 1217
      1 /init
     34   make check
     35     /bin/sh -c for t in tests/test_pool_basic tests/test_pool_shutdown; do echo "running $t"; ./$t || exit 1; done
@@ -171,11 +171,11 @@ $ rewind ps 64962b2c 1217
 
 ## Look inside the VM
 
-`rewind cat`, `rewind shell` and `rewind gdb` work on a throwaway fork of the
+`falsum cat`, `falsum shell` and `falsum gdb` work on a throwaway fork of the
 run at a step. At the SIGSEGV, step 1217:
 
 ```console
-$ rewind cat 64962b2c 1217 src/pool.c --pid 39 | sed -n '/^void pool_shutdown/,/^}/p'
+$ falsum cat 64962b2c 1217 src/pool.c --pid 39 | sed -n '/^void pool_shutdown/,/^}/p'
 void pool_shutdown(struct pool *p)
 {
 	pthread_mutex_lock(&p->lock);
@@ -194,25 +194,25 @@ void pool_shutdown(struct pool *p)
 	free(p);
 }
 
-$ printf 'pwd; ls; exit\n' | rewind shell 64962b2c 1217 --pid 39
-rewind: a shell at step 1217 of 64962b2c3bf00d83; exit it to leave
-[rewind] /src # pwd; ls; exit
+$ printf 'pwd; ls; exit\n' | falsum shell 64962b2c 1217 --pid 39
+falsum: a shell at step 1217 of 64962b2c3bf00d83; exit it to leave
+[falsum] /src # pwd; ls; exit
 /src
 Containerfile  Makefile  libmylib.a  src  tests
 ```
 
-`rewind gdb` loads the symbols of the VM's kernel and of the process running
+`falsum gdb` loads the symbols of the VM's kernel and of the process running
 at the step. Debian strips its libc; `DEBUGINFOD_URLS` names Debian's
 debuginfod server, which has its symbols. From step 1203, thread
 41's last write, continue to the line that faulted:
 
 ```console
-$ DEBUGINFOD_URLS=https://debuginfod.debian.net rewind gdb 64962b2c 1203 -- -batch -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 3' -ex 'p p->queue' -ex list
-rewind: step 1203 ran in process 39; loading symbols for 3 of its files
-rewind: fetched 12 source files from the VM
-rewind: gdb at step 1203 of 64962b2c3bf00d83
-Downloading 3.97 M separate debug info for /home/fmzakari/.cache/rewind-record/home/gdb/1815731-0/newroot/usr/lib/x86_64-linux-gnu/libc.so.6...
-Downloading 539.96 K separate debug info for /home/fmzakari/.cache/rewind-record/home/gdb/1815731-0/newroot/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2...
+$ DEBUGINFOD_URLS=https://debuginfod.debian.net falsum gdb 64962b2c 1203 -- -batch -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 3' -ex 'p p->queue' -ex list
+falsum: step 1203 ran in process 39; loading symbols for 3 of its files
+falsum: fetched 12 source files from the VM
+falsum: gdb at step 1203 of 64962b2c3bf00d83
+Downloading 3.97 M separate debug info for /home/fmzakari/.cache/falsum-record/home/gdb/1815731-0/newroot/usr/lib/x86_64-linux-gnu/libc.so.6...
+Downloading 539.96 K separate debug info for /home/fmzakari/.cache/falsum-record/home/gdb/1815731-0/newroot/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2...
 arch_local_irq_restore (flags=514) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 4 (Thread 1.41)]
@@ -249,10 +249,10 @@ listed by [elfutils](https://sourceware.org/elfutils/Debuginfod.html).
 ## Replay it
 
 ```console
-$ rewind replay 64962b2c
+$ falsum replay 64962b2c
 identical to the recording: 274 events, 572 context switches and 13 read and write records over 1252 steps, and the whole machine at its 4 keyframes
 
-$ rewind replay 64962b2c --from 720
+$ falsum replay 64962b2c --from 720
 identical to the recording from the keyframe at step 256 to the end, and the whole machine at its 3 keyframes (0.11s)
 ```
 
@@ -262,25 +262,25 @@ machine with the same CPU vendor that has the features of the run's CPU model.
 ## Fork it
 
 ```console
-$ rewind fork c22dd764 720 --schedule 1 --quiet
-rewind: run 1f4fe9a5f992ef5c exited:2 after 1254 steps, 0.014s virtual, 0.055s wall (poweroff)
-rewind: the fork first differs from its parent at step 724
-rewind: open it beside its parent in the desktop app: rewind open 1f4fe9a5f992ef5c 724 --compare c22dd764f03fb646
+$ falsum fork c22dd764 720 --schedule 1 --quiet
+falsum: run 1f4fe9a5f992ef5c exited:2 after 1254 steps, 0.014s virtual, 0.055s wall (poweroff)
+falsum: the fork first differs from its parent at step 724
+falsum: open it beside its parent in the desktop app: falsum open 1f4fe9a5f992ef5c 724 --compare c22dd764f03fb646
 
-$ rewind fork c22dd764 720 --schedule 2 --quiet
-rewind: run c3dd378dea48051d exited:0 after 2117 steps, 0.023s virtual, 0.065s wall (poweroff)
-rewind: the fork first differs from its parent at step 724
-rewind: open it beside its parent in the desktop app: rewind open c3dd378dea48051d 724 --compare c22dd764f03fb646
+$ falsum fork c22dd764 720 --schedule 2 --quiet
+falsum: run c3dd378dea48051d exited:0 after 2117 steps, 0.023s virtual, 0.065s wall (poweroff)
+falsum: the fork first differs from its parent at step 724
+falsum: open it beside its parent in the desktop app: falsum open c3dd378dea48051d 724 --compare c22dd764f03fb646
 
-$ rewind fork c22dd764 720 --schedule 3 --quiet
-rewind: run b018321539805f14 exited:0 after 2074 steps, 0.022s virtual, 0.063s wall (poweroff)
-rewind: the fork first differs from its parent at step 747
-rewind: open it beside its parent in the desktop app: rewind open b018321539805f14 747 --compare c22dd764f03fb646
+$ falsum fork c22dd764 720 --schedule 3 --quiet
+falsum: run b018321539805f14 exited:0 after 2074 steps, 0.022s virtual, 0.063s wall (poweroff)
+falsum: the fork first differs from its parent at step 747
+falsum: open it beside its parent in the desktop app: falsum open b018321539805f14 747 --compare c22dd764f03fb646
 
-$ rewind fork c22dd764 720 --schedule 4 --quiet
-rewind: run f0327e525225fcbd exited:2 after 1989 steps, 0.020s virtual, 0.062s wall (poweroff)
-rewind: the fork first differs from its parent at step 724
-rewind: open it beside its parent in the desktop app: rewind open f0327e525225fcbd 724 --compare c22dd764f03fb646
+$ falsum fork c22dd764 720 --schedule 4 --quiet
+falsum: run f0327e525225fcbd exited:2 after 1989 steps, 0.020s virtual, 0.062s wall (poweroff)
+falsum: the fork first differs from its parent at step 724
+falsum: open it beside its parent in the desktop app: falsum open f0327e525225fcbd 724 --compare c22dd764f03fb646
 ```
 
 From step 720 of the schedule 0 run, some schedules crash and
@@ -293,7 +293,7 @@ the output, processes, files and event there, jump to the failure or to where
 the run left the passing one, and fork from the playhead.
 
 ```console
-$ rewind-app ~/.local/share/rewind/runs/64962b2c3bf00d83 --compare ~/.local/share/rewind/runs/a851403ef6eae996
+$ falsum-app ~/.local/share/falsum/runs/64962b2c3bf00d83 --compare ~/.local/share/falsum/runs/a851403ef6eae996
 ```
 
 Press f to jump to the failure at step 1217, then s to open the
@@ -345,7 +345,7 @@ Rebuild the image, export it, and check again:
 $ docker build -q -t mylib -f Containerfile . && docker export $(docker create mylib) -o mylib.tar
 sha256:0f76d8c1cb2858f3f201d70c733b4f090024ebb89bd8d8ca176c62507bf3d468
 
-$ rewind check --all --root mylib.tar --cwd /src -- make check
+$ falsum check --all --root mylib.tar --cwd /src -- make check
 ...
 0 of 64 other schedules ended differently
 same result under all 65 schedules

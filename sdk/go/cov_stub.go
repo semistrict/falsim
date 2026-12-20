@@ -2,7 +2,7 @@
 
 //go:build !unix
 
-package rewind
+package falsum
 
 import "time"
 

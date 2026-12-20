@@ -1,10 +1,10 @@
 # The Python SDK's calls, for checks.sdk-languages.
-import rewind_sdk as rewind
+import falsum_sdk as falsum
 
-rewind.test_begin("python demo")
-rewind.always(True, "python-holds")
+falsum.test_begin("python demo")
+falsum.always(True, "python-holds")
 for _ in range(2):
-    rewind.always(False, "python-fails", "python said so")
-rewind.sometimes(False, "python-sometimes")
-rewind.unreachable("python-unreachable", "reached")
-rewind.test_end("python demo", rewind.FAIL)
+    falsum.always(False, "python-fails", "python said so")
+falsum.sometimes(False, "python-sometimes")
+falsum.unreachable("python-unreachable", "reached")
+falsum.test_end("python demo", falsum.FAIL)

@@ -11,7 +11,7 @@
 """2-VM deterministic lossless video pixel-comparison for GitHub Markdown scroll jank.
 
 Boots both the server and a real Playwright-driven Chromium client inside one
-deterministic Rewind VM cluster over a virtual L2 switch with realistic RTT:
+deterministic Falsum cluster over a virtual L2 switch with realistic RTT:
   - `server` (10.0.0.1): HTTP server hosting the GitHub-style Markdown page
                          (sticky sidebar, sticky file bar, wide overflowing
                          tables) + `/api/scroll` sync API + server-side stock
@@ -40,7 +40,7 @@ Workflow:
      inputs, verifying scroll-sync convergence and artifact elimination before
      recording a passing cluster verdict.
 
-Run on Linux KVM (with Nix) or macOS Apple Silicon HVF (with `REWIND_PLAYWRIGHT_EROFS`):
+Run on Linux KVM (with Nix) or macOS Apple Silicon HVF (with `FALSUM_PLAYWRIGHT_EROFS`):
     uv run examples/cluster/scroll_jank_video.py
 """
 
@@ -65,7 +65,7 @@ GUEST_DIR = Path(__file__).with_name("scroll_jank")
 sys.path.insert(0, str(SDK_DIR))
 sys.path.insert(0, str(GUEST_DIR))
 
-from rewind import Cluster
+from falsum import Cluster
 from video_metrics import (
     VideoSummary,
     analyze_frame,
@@ -91,8 +91,8 @@ def read_guest_files() -> dict[str, str]:
         f"/build/{name}": (GUEST_DIR / name).read_text(encoding="utf-8")
         for name in GUEST_ASSETS
     }
-    for py in sorted((SDK_DIR / "rewind").glob("*.py")):
-        files[f"/build/rewind__{py.name}"] = py.read_text(encoding="utf-8")
+    for py in sorted((SDK_DIR / "falsum").glob("*.py")):
+        files[f"/build/falsum__{py.name}"] = py.read_text(encoding="utf-8")
     return files
 
 
@@ -426,7 +426,7 @@ def verify_gates(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Deterministic 2-VM Rewind VM scroll-jank video pixel-comparison example."
+        description="Deterministic 2-VM Falsum scroll-jank video pixel-comparison example."
     )
     p.add_argument(
         "--mode",
@@ -471,7 +471,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--playwright-erofs",
-        default=os.environ.get("REWIND_PLAYWRIGHT_EROFS"),
+        default=os.environ.get("FALSUM_PLAYWRIGHT_EROFS"),
         help="Prebuilt Playwright+Chromium EROFS root image (defaults to Nix packages).",
     )
     p.add_argument(
@@ -500,7 +500,7 @@ def parse_args() -> argparse.Namespace:
 async def main() -> None:
     args = parse_args()
     display = (not args.no_display) and (
-        os.environ.get("REWIND_DISPLAY", "1") not in ("0", "false", "no", "off")
+        os.environ.get("FALSUM_DISPLAY", "1") not in ("0", "false", "no", "off")
     )
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -528,7 +528,7 @@ async def main() -> None:
     )
 
     browsers_path = os.environ.get(
-        "REWIND_PLAYWRIGHT_BROWSERS_PATH",
+        "FALSUM_PLAYWRIGHT_BROWSERS_PATH",
         "/opt/pw-browsers" if args.playwright_erofs else "",
     )
     common_env = [
@@ -647,12 +647,12 @@ async def main() -> None:
             run = await c.finish(verdict="passed")
             cluster_ms = max(client_exit["cluster_ns"], server_exit["cluster_ns"]) / 1e6
             print(
-                f"\nRecorded deterministic Rewind VM cluster {run['id']} ({run['verdict']}) "
+                f"\nRecorded deterministic Falsum cluster {run['id']} ({run['verdict']}) "
                 f"at {cluster_ms:.1f}ms VT ({time.perf_counter() - t0:.2f}s wall)",
                 flush=True,
             )
-            print(f"  Replay: rewind cluster replay {run['id']}")
-            print(f"  Inspect: rewind open {run['id']}", flush=True)
+            print(f"  Replay: falsum cluster replay {run['id']}")
+            print(f"  Inspect: falsum open {run['id']}", flush=True)
 
             if not args.skip_assertions and "buggy" in results and "fixed" in results:
                 b = results["buggy"][0]

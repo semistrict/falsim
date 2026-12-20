@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// Package random is a drop-in Rewind VM bridge for
-// github.com/antithesishq/antithesis-sdk-go/random. Inside Rewind VM guests,
+// Package random is a drop-in Falsum bridge for
+// github.com/antithesishq/antithesis-sdk-go/random. Inside Falsum guests,
 // crypto/rand reads from KVM's deterministic virtio-rng / getrandom stream,
 // keeping every draw reproducible per branch seed.
 package random

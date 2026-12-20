@@ -2,7 +2,7 @@
  * variable for its turn, and prints how many passes were made. Every pass
  * wakes one thread and puts another to sleep, so the run is almost all
  * context switches: the benchmark's measure of what a thread switch costs
- * under Rewind.
+ * under Falsum.
  *
  *   pingpong <threads> <passes> */
 #include <pthread.h>

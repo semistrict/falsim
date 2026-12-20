@@ -1,4 +1,4 @@
-import dev.rewindvm.sdk.Rewind;
+import dev.falsum.sdk.Falsum;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -18,7 +18,7 @@ final class Account {
         // Another teller is mid-deposit: the case a lock around the read and
         // store has to handle, and the only way to lose a deposit without one.
         int others = depositing.getAndIncrement();
-        Rewind.sometimes(others > 0, "deposits-concurrent");
+        Falsum.sometimes(others > 0, "deposits-concurrent");
 
         long seen = balance;
         System.out.println("teller " + teller + ": " + seen + " + " + amount);

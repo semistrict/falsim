@@ -20,13 +20,13 @@ across two tables (`bank.accounts` + `bank.txlog`):
       while a 4th thread runs continuous multi-partition Accord reads asserting
       strict conservation (`total == 3000`, zero overdrafts) on every read.
 
-  Branch A (from `cluster-ready`) — Mid-flight minority partition + lossy link + heal:
+  Branch A (from `cluster-ready`) - Mid-flight minority partition + lossy link + heal:
       Isolates `node3` and injects 5% packet loss, 2% duplication, and 3 ms
       jitter on `node1 <-> node2` *while transactions are actively in flight*,
       verifies the 2-node slow-path quorum keeps committing, heals mid-storm,
       and verifies linearizable catch-up directly on `node3` (`nodes=3`).
 
-  Branch B (`c.restore("cluster-ready")`, zero JVM reboot) — Mid-flight
+  Branch B (`c.restore("cluster-ready")`, zero JVM reboot) - Mid-flight
       asymmetric partition -> hard coordinator crash:
       Rewinds all 3 JVMs and the virtual switch back to `cluster-ready`,
       injects an asymmetric partition (`node1 -> node2` blocked while
@@ -35,11 +35,11 @@ across two tables (`bank.accounts` + `bank.txlog`):
       transactions with exact conservation (`total == 3000`, `nodes=2`).
 
 Requires `nix` on PATH (for `.#cassandra6` and `nixpkgs#python3`), or prebuilt
-EROFS images via `REWIND_CASSANDRA_EROFS` and `REWIND_PYTHON_EROFS`. Run with:
+EROFS images via `FALSUM_CASSANDRA_EROFS` and `FALSUM_PYTHON_EROFS`. Run with:
     python3 examples/cluster/cassandra_accord.py
 
 Or explore perturbed schedules/nemesis faults automatically:
-    rewind cluster check --schedules 4 --nemesis -- python3 examples/cluster/cassandra_accord.py
+    falsum cluster check --schedules 4 --nemesis -- python3 examples/cluster/cassandra_accord.py
 """
 
 import asyncio
@@ -51,7 +51,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
-from rewind import Cluster
+from falsum import Cluster
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -153,9 +153,9 @@ DRIVER_SCRIPT = Path(__file__).with_name("cassandra_accord_driver.py").read_text
 
 
 async def main() -> None:
-    cassandra_pkg = os.environ.get("REWIND_CASSANDRA_PKG", f"{REPO_ROOT}#cassandra6")
-    cassandra_erofs = os.environ.get("REWIND_CASSANDRA_EROFS")
-    python_erofs = os.environ.get("REWIND_PYTHON_EROFS")
+    cassandra_pkg = os.environ.get("FALSUM_CASSANDRA_PKG", f"{REPO_ROOT}#cassandra6")
+    cassandra_erofs = os.environ.get("FALSUM_CASSANDRA_EROFS")
+    python_erofs = os.environ.get("FALSUM_PYTHON_EROFS")
     seeds = "10.0.0.1:7000"
 
     t0 = time.perf_counter()

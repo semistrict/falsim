@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MIT
 //! Probes and BUGGIFY: plain stores into the coverage region,
-//! `/dev/rewind-cov`, which cost no exit at all, so they can go in hot
-//! loops. Its layout is in crates/rewind-vmm/src/coverage.rs, which the
+//! `/dev/falsum-cov`, which cost no exit at all, so they can go in hot
+//! loops. Its layout is in crates/falsum-vmm/src/coverage.rs, which the
 //! monitor reads it with; the numbers here must agree with it.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-const DEVICE: &str = "/dev/rewind-cov";
+const DEVICE: &str = "/dev/falsum-cov";
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
 const SIZE: usize = 4 << 20;
 /// The header, the tables, the heap and the event log, which probes and
 /// BUGGIFY map.
 const CONTROL_LEN: usize = 0x28000;
-const MAGIC: u32 = u32::from_le_bytes(*b"RCOV");
+const MAGIC: u32 = u32::from_le_bytes(*b"FCOV");
 const VERSION: u32 = 3;
 const BUGGIFY_ENABLED: usize = 8;
 const BUGGIFY_ACTIVATE_PPM: usize = 12;
@@ -73,7 +73,7 @@ const SITE_KIND: usize = 14;
 const SITE_STATE: usize = 15;
 const SITE_CALLS: usize = 16;
 const SITE_HITS: usize = 24;
-/// A site's kind, as its table entry and its `rewind_sites` record say.
+/// A site's kind, as its table entry and its `falsum_sites` record say.
 pub const KIND_PROBE: u8 = 1;
 pub const KIND_BUGGIFY: u8 = 2;
 pub const KIND_MAX: u8 = 4;
@@ -109,7 +109,7 @@ pub fn chance_ppm(p: f64) -> Option<u32> {
     (p >= 0.0).then(|| (p.min(1.0) * 1_000_000.0 + 0.5) as u32)
 }
 
-/// A site's record in the binary's `rewind_sites` section: its kind, its
+/// A site's record in the binary's `falsum_sites` section: its kind, its
 /// name and a NUL, so a host can list every site a program has from the
 /// binary alone.
 pub const fn site_record<const N: usize>(kind: u8, name: &str) -> [u8; N] {
@@ -204,7 +204,7 @@ mod sys {
     }
 }
 
-/// The mapped region; None outside Rewind.
+/// The mapped region; None outside Falsum.
 #[derive(Clone, Copy)]
 struct Region(*mut u8);
 
@@ -464,8 +464,8 @@ fn store_name(r: Region, e: usize, name: &str) {
 #[macro_export]
 macro_rules! probe {
     ($id:literal $(,)?) => {{
-        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
-        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsum_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsum_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_PROBE, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_PROBE);
@@ -482,8 +482,8 @@ macro_rules! probe {
 #[macro_export]
 macro_rules! probe_max {
     ($id:literal, $val:expr $(,)?) => {{
-        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
-        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsum_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsum_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_MAX, $id);
         static SITE: $crate::cov::Site = $crate::cov::Site::new_max($id);
@@ -507,8 +507,8 @@ macro_rules! probe_min {
 #[macro_export]
 macro_rules! buggify {
     ($id:literal $(,)?) => {{
-        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
-        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsum_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsum_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] =
             $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
@@ -518,8 +518,8 @@ macro_rules! buggify {
         SITE.buggify(::std::option::Option::None)
     }};
     ($id:literal, $p:expr $(,)?) => {{
-        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "rewind_sites"))]
-        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,rewind_sites"))]
+        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsum_sites"))]
+        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsum_sites"))]
         #[used]
         static RECORD: [u8; $id.len() + 2] =
             $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
@@ -543,7 +543,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// Scans `/proc/self/maps` text to identify the owning DSO pathname and
 /// ASLR-invariant object offset of `addr` (including an anonymous `.bss` tail
 /// immediately following a file-backed `PT_LOAD` mapping), matching
-/// `sdk/c/rewind-cov.c` bit-for-bit.
+/// `sdk/c/falsum-cov.c` bit-for-bit.
 #[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
 fn resolve_dso_in_maps(maps: &str, addr: usize) -> Option<(&str, u64)> {
     let addr = addr as u64;
@@ -637,7 +637,7 @@ fn skip_token_required(bytes: &[u8], mut pos: usize) -> Option<usize> {
 
 /// Computes the module table key for a counter section starting at `addr` of
 /// `len` bytes using `maps` (`/proc/self/maps`) and `exe` (`/proc/self/exe`),
-/// matching `rewind_cov_module_key` in `sdk/c/rewind-cov.c` bit-for-bit.
+/// matching `falsum_cov_module_key` in `sdk/c/falsum-cov.c` bit-for-bit.
 #[cfg(any(all(feature = "sancov", target_os = "linux"), test))]
 fn module_key_from_maps(maps: &str, exe: &[u8], addr: usize, len: u64, n: u64) -> u64 {
     let key = match resolve_dso_in_maps(maps, addr) {
@@ -652,8 +652,8 @@ fn module_key_from_maps(maps: &str, exe: &[u8], addr: usize, len: u64, n: u64) -
 /// (`-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3
 /// -Cllvm-args=-sanitizer-coverage-inline-8bit-counters
 /// -Cllvm-args=-sanitizer-coverage-pc-table`, and
-/// `-Clink-arg=-Wl,-T,sdk/c/rewind-cov.ld`) counts every edge in the region,
-/// as sdk/c/rewind-cov.c does for C.
+/// `-Clink-arg=-Wl,-T,sdk/c/falsum-cov.ld`) counts every edge in the region,
+/// as sdk/c/falsum-cov.c does for C.
 #[cfg(all(feature = "sancov", target_os = "linux"))]
 mod sancov {
     use super::*;
@@ -679,7 +679,7 @@ mod sancov {
     /// The key of a counter section starting at `start_addr` of `len` bytes:
     /// resolves the owning DSO pathname and ASLR-invariant offset via
     /// `/proc/self/maps` (including anonymous `.bss` tails), falling back to
-    /// `/proc/self/exe` and section ordinal `n`, matching `sdk/c/rewind-cov.c`.
+    /// `/proc/self/exe` and section ordinal `n`, matching `sdk/c/falsum-cov.c`.
     fn module_key(start_addr: usize, len: u64, n: u64) -> u64 {
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
         let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
@@ -687,7 +687,7 @@ mod sancov {
     }
 
     /// Serializes module table claims across processes with a POSIX write lock
-    /// on byte 1 of `/dev/rewind-cov` (distinct from byte 0 site locks). The
+    /// on byte 1 of `/dev/falsum-cov` (distinct from byte 0 site locks). The
     /// kernel releases the lock automatically if a claimant dies mid-claim.
     fn module_lock(fd: std::ffi::c_int, l_type: i16) -> bool {
         let fl = sys::Flock {
@@ -772,7 +772,7 @@ mod sancov {
     }
 
     /// Maps a run of the counter space over the bytes `[start, stop)` of
-    /// a counter section, as sdk/c/rewind-cov.c does.
+    /// a counter section, as sdk/c/falsum-cov.c does.
     fn map_section(start: *mut u8, stop: *mut u8) {
         use std::os::fd::AsRawFd;
         use std::sync::Mutex;
@@ -852,7 +852,7 @@ mod tests {
     use super::*;
 
     /// The hash and the draw are the monitor's
-    /// (crates/rewind-vmm/src/coverage.rs pins the same values).
+    /// (crates/falsum-vmm/src/coverage.rs pins the same values).
     #[test]
     fn hash_matches_the_monitor() {
         assert_eq!(name_hash(""), 0xcbf2_9ce4_8422_2325);
@@ -868,9 +868,9 @@ mod tests {
         assert_eq!(m, [4, b'a', b'b', b'c', 0]);
     }
 
-    /// Outside Rewind every call does nothing.
+    /// Outside Falsum every call does nothing.
     #[test]
-    fn outside_rewind_nothing_fires() {
+    fn outside_falsum_nothing_fires() {
         crate::probe!("unit-test-probe");
         crate::probe_max!("unit-test-max", 42);
         crate::probe_min!("unit-test-min", 7);
@@ -887,7 +887,7 @@ mod tests {
         use std::os::fd::AsRawFd;
 
         let path = std::env::temp_dir().join(format!(
-            "rewind-sdk-modclaim-{}.bin",
+            "falsum-sdk-modclaim-{}.bin",
             std::process::id()
         ));
         let file = std::fs::OpenOptions::new()

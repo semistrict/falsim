@@ -2,7 +2,7 @@
 
 Each target feeds arbitrary bytes to one reader of what a run writes or
 what a guest answers, the readers that see files from other machines
-(an imported `.rwd`, a trace the browser viewer downloads) and answers
+(an imported `.fls`, a trace the browser viewer downloads) and answers
 from inside the VM:
 
 | Target      | Reader                                                                                 |
@@ -23,7 +23,7 @@ instrumented builds stay out of the engine's builds.
 ```
 nix develop .#fuzz
 cd fuzz
-cargo fuzz run -s none trace corpus/trace ../crates/rewind-core/tests/formats
+cargo fuzz run -s none trace corpus/trace ../crates/falsum-core/tests/formats
 ```
 
 The first directory is where libFuzzer keeps the inputs it finds; the

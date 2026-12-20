@@ -5,17 +5,17 @@
  * deposit written over. The check has both tellers deposit and fails when
  * the balance comes up short.
  *
- * rewind.h is the Rewind SDK's header, copied from sdk/c in Rewind VM's
- * repository: it tells `rewind check` that the balance must add up, and
+ * falsum.h is the Falsum SDK's header, copied from sdk/c in Falsum's
+ * repository: it tells `falsum check` that the balance must add up, and
  * that some run should have both tellers mid-deposit at once, and marks
- * the test's start and result. Outside Rewind its calls do nothing.
+ * the test's start and result. Outside Falsum its calls do nothing.
  */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
 
-#include "rewind.h"
+#include "falsum.h"
 
 #define DEPOSITS 20
 #define AMOUNT 10
@@ -31,7 +31,7 @@ static void deposit(int teller, long amount)
 	/* Another teller is mid-deposit: the case a lock around the read and
 	 * store has to handle, and the only way to lose a deposit without one. */
 	int others = atomic_fetch_add(&depositing, 1);
-	REWIND_SOMETIMES(others > 0, "deposits-concurrent");
+	FALSUM_SOMETIMES(others > 0, "deposits-concurrent");
 
 	long seen = balance;
 	char line[64];
@@ -52,7 +52,7 @@ static void *teller(void *arg)
 	return NULL;
 }
 
-/* The test's name, as the Rewind SDK marks it. */
+/* The test's name, as the Falsum SDK marks it. */
 #define TEST "two tellers deposit"
 
 int main(void)
@@ -60,15 +60,15 @@ int main(void)
 	pthread_t first, second;
 	long expected = 2L * DEPOSITS * AMOUNT;
 
-	rewind_test_begin(TEST);
+	falsum_test_begin(TEST);
 	pthread_create(&first, NULL, teller, (void *)1L);
 	pthread_create(&second, NULL, teller, (void *)2L);
 	pthread_join(first, NULL);
 	pthread_join(second, NULL);
 
 	printf("balance %ld, expected %ld\n", balance, expected);
-	REWIND_ALWAYS(balance == expected, "balance-adds-up", "balance %ld, expected %ld", balance,
+	FALSUM_ALWAYS(balance == expected, "balance-adds-up", "balance %ld, expected %ld", balance,
 		      expected);
-	rewind_test_end(TEST, balance == expected ? REWIND_PASS : REWIND_FAIL);
+	falsum_test_end(TEST, balance == expected ? FALSUM_PASS : FALSUM_FAIL);
 	return balance == expected ? 0 : 1;
 }

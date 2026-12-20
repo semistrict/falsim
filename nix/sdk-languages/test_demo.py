@@ -1,10 +1,10 @@
 # Two pytest tests the plugin marks, for checks.sdk-languages.
-import rewind_sdk as rewind
+import falsum_sdk as falsum
 
 
 def test_passes():
-    assert rewind.always(True, "pytest-holds")
+    assert falsum.always(True, "pytest-holds")
 
 
 def test_fails():
-    assert rewind.always(False, "pytest-fails", "pytest said so")
+    assert falsum.always(False, "pytest-fails", "pytest said so")

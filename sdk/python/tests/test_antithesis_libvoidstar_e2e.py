@@ -23,14 +23,14 @@ def _e2e_prereqs():
     is_macos_hvf = sys.platform == "darwin" and platform.machine() == "arm64"
     if not (is_linux_kvm or is_macos_hvf):
         return None
-    rewind_bin = os.environ.get("REWIND_BIN")
-    kernel = os.environ.get("REWIND_KERNEL")
-    initrd = os.environ.get("REWIND_INITRD")
-    if not (rewind_bin and kernel and initrd):
+    falsum_bin = os.environ.get("FALSUM_BIN")
+    kernel = os.environ.get("FALSUM_KERNEL")
+    initrd = os.environ.get("FALSUM_INITRD")
+    if not (falsum_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(rewind_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return rewind_bin
+    return falsum_bin
 
 
 def _copy_ldd_deps(binary: Path, rootfs: Path) -> None:
@@ -48,7 +48,7 @@ def _copy_ldd_deps(binary: Path, rootfs: Path) -> None:
 
 
 def _build_c_guest_erofs(tmp: Path) -> Path:
-    prebuilt = os.environ.get("REWIND_ANTITHESIS_C_EROFS")
+    prebuilt = os.environ.get("FALSUM_ANTITHESIS_C_EROFS")
     if prebuilt and os.path.isfile(prebuilt):
         return Path(prebuilt)
     clang = shutil.which("clang")
@@ -59,7 +59,7 @@ def _build_c_guest_erofs(tmp: Path) -> Path:
 
     # Build a temporary link-time libvoidstar.so so the C guest links dynamically
     # against SONAME libvoidstar.so, then omit libvoidstar.so from the EROFS image
-    # to prove rewind-init automatically injects /usr/lib/libvoidstar.so at boot.
+    # to prove falsum-init automatically injects /usr/lib/libvoidstar.so at boot.
     link_dir = tmp / "link"
     link_dir.mkdir(parents=True, exist_ok=True)
     stub_so = link_dir / "libvoidstar.so"
@@ -113,11 +113,11 @@ def _build_c_guest_erofs(tmp: Path) -> Path:
 
 class AntithesisLibvoidstarE2ETest(unittest.TestCase):
     def test_c_sancov_auto_injected_libvoidstar_explore_and_replay(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
-            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
+            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
 
-        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-c-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsum-antithesis-c-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
@@ -145,10 +145,10 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            env = {**os.environ, "REWIND_HOME": str(home)}
+            env = {**os.environ, "FALSUM_HOME": str(home)}
             res = subprocess.run(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "cluster",
                     "explore",
                     str(pass_spec),
@@ -199,7 +199,7 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             )
             fail_res = subprocess.run(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "cluster",
                     "explore",
                     str(fail_spec),
@@ -231,7 +231,7 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             self.assertTrue(recorded_id, fail_report)
 
             replay = subprocess.run(
-                [rewind_bin, "cluster", "replay", str(recorded_id), "--machine", "every"],
+                [falsum_bin, "cluster", "replay", str(recorded_id), "--machine", "every"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -266,7 +266,7 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             )
             ov_res = subprocess.run(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "cluster",
                     "explore",
                     str(oversized_spec),
@@ -294,34 +294,34 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             self.assertIn("_truncated", ov_summary)
 
     def test_fallback_jsonl_via_sdk(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
-            self.skipTest("requires /dev/kvm or Apple Silicon HVF, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
+            self.skipTest("requires /dev/kvm or Apple Silicon HVF, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
         try:
-            from rewind import Cluster
+            from falsum import Cluster
         except Exception as exc:
-            self.skipTest(f"Python rewind SDK dependencies unavailable: {exc}")
+            self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
 
-        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-fallback-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsum-antithesis-fallback-") as td:
             home = Path(td) / "home"
             home.mkdir()
             fallback_script = (FIXTURES / "antithesis_fallback_guest.sh").read_text(
                 encoding="utf-8"
             )
-            prev_home = os.environ.get("REWIND_HOME")
-            os.environ["REWIND_HOME"] = str(home)
+            prev_home = os.environ.get("FALSUM_HOME")
+            os.environ["FALSUM_HOME"] = str(home)
             try:
                 async def _run_fallback() -> None:
                     async with Cluster(
                         "antithesis-fallback",
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                         max_virtual_ms=5000,
                         dedicated=True,
                     ) as cluster:
                         cluster.add_node(
                             "n0",
                             command=["/bin/sh", "/fallback.sh"],
-                            env={"ANTITHESIS_SDK_LOCAL_OUTPUT": "/dev/rewind"},
+                            env={"ANTITHESIS_SDK_LOCAL_OUTPUT": "/dev/falsum"},
                             files={"/fallback.sh": fallback_script},
                             role="driver",
                         )
@@ -342,35 +342,35 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                 asyncio.run(_run_fallback())
             finally:
                 if prev_home is None:
-                    os.environ.pop("REWIND_HOME", None)
+                    os.environ.pop("FALSUM_HOME", None)
                 else:
-                    os.environ["REWIND_HOME"] = prev_home
+                    os.environ["FALSUM_HOME"] = prev_home
 
     def test_python_ctypes_voidstar_via_sdk(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
-            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
+            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
         py_real = os.path.realpath(sys.executable)
         if sys.platform != "linux" or not py_real.startswith("/nix/store/"):
             self.skipTest(f"requires Linux nix-store python interpreter, got {sys.platform}:{py_real}")
         try:
-            from rewind import Cluster
+            from falsum import Cluster
         except Exception as exc:
-            self.skipTest(f"Python rewind SDK dependencies unavailable: {exc}")
+            self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
 
-        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-py-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsum-antithesis-py-") as td:
             home = Path(td) / "home"
             home.mkdir()
             py_pkg = "/".join(py_real.split("/")[:4])
             py_script = (FIXTURES / "antithesis_py_guest.py").read_text(encoding="utf-8")
-            prev_home = os.environ.get("REWIND_HOME")
-            os.environ["REWIND_HOME"] = str(home)
+            prev_home = os.environ.get("FALSUM_HOME")
+            os.environ["FALSUM_HOME"] = str(home)
             try:
                 async def _run_python(fail_unreachable: bool) -> str:
                     env_map = {"FAIL_UNREACHABLE": "1"} if fail_unreachable else {}
                     async with Cluster(
                         f"antithesis-py-{'fail' if fail_unreachable else 'pass'}",
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                         max_virtual_ms=8000,
                         packages=[py_pkg],
                         dedicated=True,
@@ -394,9 +394,9 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                 self.assertNotEqual(asyncio.run(_run_python(True)), "passed")
             finally:
                 if prev_home is None:
-                    os.environ.pop("REWIND_HOME", None)
+                    os.environ.pop("FALSUM_HOME", None)
                 else:
-                    os.environ["REWIND_HOME"] = prev_home
+                    os.environ["FALSUM_HOME"] = prev_home
 
 
 if __name__ == "__main__":

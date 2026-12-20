@@ -1,6 +1,6 @@
 # Design
 
-Rewind VM runs a Linux workload in a virtual machine whose every run is a
+Falsum runs a Linux workload in a virtual machine whose every run is a
 function of its inputs. The same kernel, initramfs, root filesystem, command,
 seed and schedule produce the same sequence of events at the same steps, every
 time. Because runs repeat, nothing needs recording. A run is its inputs, a
@@ -16,13 +16,13 @@ Linux 7.1.
 
 | Piece              | Where                            | What it does                                                                                      |
 | ------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Guest kernel patch | `guest/linux/rewind-guest.patch` | A "Rewind" x86 hypervisor platform in Linux 7.2: virtual clock and timer, idle as an exit, events |
-| Guest init         | `crates/rewind-init`             | PID 1: mounts the input image, runs the job, reports its exit status and output hashes            |
-| Monitor            | `crates/rewind-vmm`              | One vCPU on KVM: boots the kernel, handles exits, owns time and interrupts, takes keyframes       |
-| Trace              | `crates/rewind-trace`            | Decodes guest records into events and answers questions about a run at a step                     |
-| Page store         | `crates/rewind-store`            | Content-addressed, compressed 4 KiB pages shared by every keyframe                                |
-| Engine             | `crates/rewind-core`             | Input images, Nix derivations as jobs, runs on disk, keyframes, seeking                           |
-| Command            | `crates/rewind`                  | `rewind run`, `nix`, `check`, `fork`, `prune`, `replay`, `cat`, `shell`, `gdb`, `export` and more |
+| Guest kernel patch | `guest/linux/falsum-guest.patch` | A "Falsum" x86 hypervisor platform in Linux 7.2: virtual clock and timer, idle as an exit, events |
+| Guest init         | `crates/falsum-init`             | PID 1: mounts the input image, runs the job, reports its exit status and output hashes            |
+| Monitor            | `crates/falsum-vmm`              | One vCPU on KVM: boots the kernel, handles exits, owns time and interrupts, takes keyframes       |
+| Trace              | `crates/falsum-trace`            | Decodes guest records into events and answers questions about a run at a step                     |
+| Page store         | `crates/falsum-store`            | Content-addressed, compressed 4 KiB pages shared by every keyframe                                |
+| Engine             | `crates/falsum-core`             | Input images, Nix derivations as jobs, runs on disk, keyframes, seeking                           |
+| Command            | `crates/falsum`                  | `falsum run`, `nix`, `check`, `fork`, `prune`, `replay`, `cat`, `shell`, `gdb`, `export` and more |
 
 ## Determinism
 
@@ -32,7 +32,7 @@ breaks determinism is everything that reaches the guest from outside that
 stream of instructions. Each such source is removed or replaced with a value
 the monitor controls.
 
-| Source                | What a normal VM does                                               | What Rewind VM does                                                                                                                  |
+| Source                | What a normal VM does                                               | What Falsum does                                                                                                                  |
 | --------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Interrupts            | A timer or device interrupts the guest whenever the host gets to it | Only one interrupt exists, and the monitor sends it only while the vCPU is stopped at an exit the guest made                         |
 | Time                  | TSC, kvmclock, HPET and the PIT read host time                      | The monitor's virtual clock, read through a port. No PIT or HPET, TSC and kvmclock hidden                                            |
@@ -50,7 +50,7 @@ the monitor controls.
 | Devices               | Timers, disks and NICs complete work on their own schedule          | No asynchronous devices. The input image is memory-mapped, and output is a port write                                                |
 | Host scheduling       | Invisible to the guest                                              | Also invisible: a host interrupt or preemption causes a VM exit the guest cannot observe                                             |
 
-Determinism is checked rather than assumed. `rewind replay` runs a run's
+Determinism is checked rather than assumed. `falsum replay` runs a run's
 inputs again and compares every event and its step, and at each of the run's
 keyframes the whole machine (see [Checking the whole
 machine](#checking-the-whole-machine)). A busybox workload with background
@@ -60,7 +60,7 @@ included. The work on determinism was mostly finding the sources in the table
 above one at a time: each one first appeared as two replays of the same run
 disagreeing. The performance counters were found that way on 2026-10-24, from
 a line in every run's boot log: a performance test that read cycles through
-`perf_event_open` read the host's, and `rewind check` blamed a schedule for
+`perf_event_open` read the host's, and `falsum check` blamed a schedule for
 what the host decided.
 
 `checks.determinism-sources` records and replays a probe for each source a
@@ -97,10 +97,10 @@ An event can only differ at an exit, so a replay that makes the recording's
 events can still be another machine: a value in memory or a register that
 nothing has printed yet, or ever will. A program that draws a number with
 user-space `RDRAND` and keeps it in a global replays with every event the
-same, and `rewind gdb` before the next keyframe shows a different number each
+same, and `falsum gdb` before the next keyframe shows a different number each
 time, since the look replays the draw.
 
-So at each step the run has a keyframe at, `rewind replay` captures its
+So at each step the run has a keyframe at, `falsum replay` captures its
 machine the way recording does, hashing the pages written since the last
 capture without storing them, and compares the page hashes, registers, MSRs,
 local APIC, pending events, interrupt controllers and the monitor's devices
@@ -108,12 +108,12 @@ with the keyframe's, by name. The first keyframe that differs and the last
 that matched bracket where the machine changed. Each differing page is named
 where the replayed machine maps it: a process and an address, with the
 variable or function gdb finds there, or the kernel's image and its symbol,
-with the bytes on each side. The run is marked, and `rewind gdb`, `shell`,
+with the bytes on each side. The run is marked, and `falsum gdb`, `shell`,
 `cat` and `where` at a step in the bracket warn that they replay the stretch
 where it changed.
 
 A few pieces of state change for reasons of the host's that the guest cannot
-see, and are left out, each with its reason in `crates/rewind-vmm/src/state.rs`:
+see, and are left out, each with its reason in `crates/falsum-vmm/src/state.rs`:
 the TSC MSR, which CPUID and CR4.TSD keep from the guest; three Hyper-V MSRs of
 host time and the host's TSC frequency, which a guest shown no Hyper-V leaves
 never reads; the local APIC timer's current count, which KVM computes from host
@@ -137,7 +137,7 @@ for a page, which the replay must find, or a comparison of nothing would pass.
 
 ### Finding the instruction
 
-`rewind replay --bisect` narrows a difference from the bracket to the
+`falsum replay --bisect` narrows a difference from the bracket to the
 instruction that made it. The recording holds the machine only at its
 keyframes, so from the last keyframe that matched, two fresh replays run side
 by side and compare with each other, captured every 256 steps and then step by
@@ -153,8 +153,8 @@ function and line, or its kernel symbol. When it is one of the instructions
 that read the host, `RDRAND`, `RDSEED`, `RDTSC`, `RDTSCP`, `RDPMC`, `RDMSR`,
 `CPUID`, `XGETBV` or `RDPID`, the report says why its result can differ and
 who can act: the program, for `RDRAND` in its own code, which `getrandom()`
-replaces with numbers the run's seed decides, or Rewind, for anything in the
-guest kernel or that Rewind should have kept from the guest. A step whose
+replaces with numbers the run's seed decides, or Falsum, for anything in the
+guest kernel or that Falsum should have kept from the guest. A step whose
 instructions all agree and whose machines differ after its exit names what
 the monitor or KVM wrote there. On the `RDRAND` probe the search takes about
 5 s and finds the instruction 4,072 instructions into step 302.
@@ -165,22 +165,22 @@ the bracket and the pages, not the instruction. A source that differs only
 sometimes takes `--tries N`. Single-stepping costs about 6 µs an instruction,
 so a step past five million instructions stops the search and says so.
 
-`rewind bugreport` gathers what a report of such a gap needs: this build, the
+`falsum bugreport` gathers what a report of such a gap needs: this build, the
 host's CPU, microcode, kernel and the KVM parameters that change what a VM
-sees, and what `rewind doctor` and `rewind replay` find, with rewind's home and
+sees, and what `falsum doctor` and `falsum replay` find, with falsum's home and
 the user's home directory left out of every path, into a directory beside the
-run's trace-only `.rwd`, and prints a link to a new GitHub issue filled in with
+run's trace-only `.fls`, and prints a link to a new GitHub issue filled in with
 it. The trace-only export is a few kilobytes and carries the run's command,
 environment and output; the replayable one, with `--replayable`, carries the
 guest's kernel and memory and is tens of megabytes, past the 25 MB an issue
-takes, for a maintainer who asks. A link cannot attach a file and rewind
+takes, for a maintainer who asks. A link cannot attach a file and falsum
 uploads nothing, so the person attaches what they choose to share. A replay
 that differs under the build that recorded the run finds the run not
-deterministic on this host and points at `--bisect` and `rewind bugreport`.
+deterministic on this host and points at `--bisect` and `falsum bugreport`.
 Under another build, which the manifest's `recorded_by` tells, either the run
 or the builds may be the cause, and `--bisect` cannot tell which, since its
-two replays are both by this build; rewind names both builds and points at the
-one that recorded the run. A `rewind check` that finds a run ending
+two replays are both by this build; falsum names both builds and points at the
+one that recorded the run. A `falsum check` that finds a run ending
 differently from schedule 0 replays both before it says what decides it, and
 stops when either does not replay exactly, since then no schedule does.
 
@@ -188,13 +188,13 @@ stops when either does not replay exactly, since then no schedule does.
 
 The kernel is upstream Linux 7.2 with the patches in `guest/linux/` and a
 small config, built by `nix/kernel.nix`, which says what each patch is for.
-`rewind-dirents.patch` changes the order directories list in when the
+`falsum-dirents.patch` changes the order directories list in when the
 command line asks for it (see [Directory order](#directory-order)).
-`rewind-trace.patch` skips the boot-time rewrite of the trace events'
+`falsum-trace.patch` skips the boot-time rewrite of the trace events'
 formats for tracefs, which took more than half the guest's time in a short
-run. `rewind-guest.patch` adds a hypervisor platform to
-`arch/x86/kernel/cpu/rewind.c`, in the pattern of the Jailhouse and ACRN guest
-platforms. The platform is detected by the CPUID signature `RewindRewind`.
+run. `falsum-guest.patch` adds a hypervisor platform to
+`arch/x86/kernel/cpu/falsum.c`, in the pattern of the Jailhouse and ACRN guest
+platforms. The platform is detected by the CPUID signature `FalsumFalsum`.
 
 - It describes the one local APIC itself, with no MP table, ACPI or I/O APIC.
 - It registers a clocksource and a one-shot clock event device backed by the
@@ -221,12 +221,12 @@ platforms. The platform is detected by the CPUID signature `RewindRewind`.
   with where in the file the bytes went, and one for each open of a regular
   file, for reading or for writing. These cost no exit. See
   [Read and write records](#read-and-write-records).
-- `sched_getaffinity` reports the CPU count given as `rewind.cpus=` on the
+- `sched_getaffinity` reports the CPU count given as `falsum.cpus=` on the
   command line, and `sched_setaffinity` takes any of those CPUs to mean the
   one there is (see [Exploring interleavings](#exploring-interleavings)).
 - `sched_yield` makes an exit, so a thread that yields in a loop moves
   virtual time (see [Limits](#limits)). These three hooks in
-  `kernel/sched/syscalls.c`, and `rewind_rng_reseed` in
+  `kernel/sched/syscalls.c`, and `falsum_rng_reseed` in
   `drivers/char/random.c`, which mixes bytes into the input pool and rekeys
   the crng at once, are the patch's only changes outside `arch/x86`.
 - It keeps the kernel from executing `RDTSC`. CR4.TSD faults the
@@ -246,36 +246,36 @@ platforms. The platform is detected by the CPUID signature `RewindRewind`.
   executes the instruction, and `checks.kernel-host-reads` fails when a
   kernel's functions are not the ones listed.
 
-An inspection is how `rewind cat`, `rewind files` and `rewind shell` look
-inside a run at a step. Rewind forks the run at the step and writes a request, a list of
+An inspection is how `falsum cat`, `falsum files` and `falsum shell` look
+inside a run at a step. Falsum forks the run at the step and writes a request, a list of
 arguments, into the shared page. In the interrupt, the kernel stops every user
 process with SIGSTOP. Linux never stops the global init with a signal, so init
 is instead held at its next system call, before it can start or write
 anything. The kernel then starts `/init --inspect` with the request as a
 usermode helper, and power off waits until the helper exits. The helper enters
 the root and working directory of the process named in the request. For `cat`
-it writes the file through `/dev/rewind-stdout` between two marks. For `files`
+it writes the file through `/dev/falsum-stdout` between two marks. For `files`
 it walks the directory, nearest entries first and at most 10,000 of them, and
 writes a line of JSON for each; it lists a directory of `/proc` or `/sys`
 below the one asked for without reading it. For `cat --archive` it walks the
 path whole, each directory's entries by name and all of one entry's before the
 next, staying out of `/proc` and `/sys` as a listing does, and writes each
-entry with its permissions, owner and time, then a file's bytes; `rewind`
+entry with its permissions, owner and time, then a file's bytes; `falsum`
 writes the tar from those as they arrive, so the archive holds
 nothing of the machine that asked. For `shell`
 it opens a pty, starts the shell that process's environment names (for a Nix
 build, the builder's bash with stdenv's PATH) with that environment, and
-relays the pty to `/dev/rewind-console`. Reads of that device return input
-Rewind places in the shared page with an interrupt of its own, and window
+relays the pty to `/dev/falsum-console`. Reads of that device return input
+Falsum places in the shared page with an interrupt of its own, and window
 size changes arrive in band. A recording never carries a request, so none of
 this changes a recorded run. Init chroots only the job's process into an image
 root, never itself: Linux starts init sharing its filesystem root with the
 kernel's threads, and a chroot there would hide `/init` from the helper.
 
-`rewind shell --with <installable>` brings more Nix packages into the shell.
+`falsum shell --with <installable>` brings more Nix packages into the shell.
 Every run reserves a second persistent memory region at boot, 64 GiB at
 256 GiB physical, backed by empty anonymous memory, so a recording only ever
-sees zeros there. In a fork, Rewind builds or fetches the packages on the
+sees zeros there. In a fork, Falsum builds or fetches the packages on the
 host, packs their closure into an erofs image like an input image, and maps
 it over the region's host memory; KVM follows host mappings, so the slot
 itself does not change. The shell's helper drops the block device's cache,
@@ -284,11 +284,11 @@ bind-mounts each store path in it into the view's `/nix/store`, with the
 packages' bin directories first on PATH.
 
 While a person is typed into a shell, idle time passes in real time: when the
-VM goes idle, Rewind waits for typing until the next timer is due, and jumps to
+VM goes idle, Falsum waits for typing until the next timer is due, and jumps to
 the timer only if none came. `sleep 2` takes two seconds, and an idle shell
 costs no CPU.
 
-`rewind gdb` serves the GDB remote protocol for a forked machine with the
+`falsum gdb` serves the GDB remote protocol for a forked machine with the
 `gdbstub` crate: registers through KVM, and memory through KVM's address
 translation, so gdb reads the kernel and the running process's user space as
 the VM's own page tables map them. Breakpoints are the CPU's four debug
@@ -296,14 +296,14 @@ address registers first, which change nothing in the VM. A debug trap is a VM
 exit the VM never sees and not a step, so a debugged fork runs exactly as it
 would have. Breakpoints past the registers, and those a watchpoint takes the
 registers from, are `int3` written into the VM's memory, and KVM hands every
-`#BP` to Rewind rather than the guest while one is there. An `int3` is in a
+`#BP` to Falsum rather than the guest while one is there. An `int3` is in a
 physical page, which other processes may map too, as they do a shared library's
 code: a `#BP` in another process's address space is passed by putting the byte
 back for that one instruction, stepped with interrupts held, and writing `int3`
-again. An `int3` of the guest's own goes back to the guest. gdb and Rewind's
+again. An `int3` of the guest's own goes back to the guest. gdb and Falsum's
 own reads of memory see the byte `int3` replaced. A process that reads the
 file a page of code belongs to sees the `int3` in it, though, and the fork then
-goes its own way, which Rewind reports as it reports any. Rewind's own single
+goes its own way, which Falsum reports as it reports any. Falsum's own single
 steps toward a preemption point, for counter time, keep every one of the
 debugger's traps.
 
@@ -316,7 +316,7 @@ stepped. At setup the kernel writes into the shared page where its
 tasks are: `init_task`, the variable holding the running task, the direct
 map's base, and the offsets in `task_struct`, `signal_struct` and `mm_struct`
 needed to walk from the list of processes to a process's threads and its page
-table. At each stop Rewind walks that list in the VM's memory. A thread off the
+table. At each stop Falsum walks that list in the VM's memory. A thread off the
 CPU, or in the kernel on it, saved its user registers in the `struct pt_regs`
 at the top of its kernel stack when it entered the kernel, and gdb gets those
 for it, read-only; one running user space on the CPU has the vCPU's.
@@ -334,7 +334,7 @@ one off the CPU saved it in its `task_struct`, at an offset the kernel also
 writes into the shared page, after the interface number so that never moves.
 
 gdb can run the fork backwards. A run is deterministic, so going back is going
-forward again from earlier and stopping sooner. Rewind keeps where the fork is
+forward again from earlier and stopping sooner. Falsum keeps where the fork is
 as a position: the start of a step, then what the fork did since, as single
 steps, runs to the next hit of a trap in the debugged process, and runs to a
 branch count. Replaying those from the step's start reaches the same
@@ -352,7 +352,7 @@ machines of their own forked from the run, and the newest window's last hit is
 the one taken, as one window at a time would find it. It stops: at a
 breakpoint as it was reached, and before the instruction that wrote a watched
 value, so gdb sees the value change. A hit counts when the CPU had the
-process's page table, as in `rewind blame`. That includes the kernel writing
+process's page table, as in `falsum blame`. That includes the kernel writing
 into the process's memory, as read() does filling a buffer, where the
 instruction before the write is the kernel's, and other processes may have run
 since the call. Such a write in a system call of one of the process's threads
@@ -385,8 +385,8 @@ to the latest step start at which the process still had its old page table,
 which is the start of the step that runs the exec, or to where the run forwards
 began when that is later. A Ctrl-C on the way back waits for that stop, which
 answers it: stopped short, the fork could be past the switch to the new page
-table, or before where the run forwards began. Rewind prints which program the process runs and at
-which step, and that `rewind gdb RUN STEP` at that step debugs the new program,
+table, or before where the run forwards began. Falsum prints which program the process runs and at
+which step, and that `falsum gdb RUN STEP` at that step debugs the new program,
 and gdb sees a SIGTRAP. A run forwards from there is refused with the same
 words. A step gets the end of the replay log instead, at the stop and at a
 refusal: gdb takes a SIGTRAP in the thread it steps for a step done, so `stepi
@@ -525,7 +525,7 @@ same way instead of ending the process, and the command ends as interrupted.
 A process with no machine yet, or still alive two seconds later, is ended as
 SIGTERM would have ended it.
 
-`rewind blame RUN --at STEP EXPR` asks the same question as a watchpoint
+`falsum blame RUN --at STEP EXPR` asks the same question as a watchpoint
 run backwards, who last wrote this value, without a debugger session, and the
 desktop app asks it when a value in the source panel is clicked. gdb, on a fork
 at the step, evaluates the expression in the thread's frame and says where it
@@ -557,7 +557,7 @@ further back. A second gdb
 session, on a fork run into the last write's step to just after the write,
 names each access's line and where the process's other threads were. A step
 runs from one VM exit to the next and can cover many lines, so the start of the
-write's step can be well before the write; `rewind where --after-write` looks
+write's step can be well before the write; `falsum where --after-write` looks
 just after a write the same way. On the mylib shutdown race, the last write of
 `p->queue` before the crash is found 14 steps back, `pool_shutdown`'s
 `p->queue = NULL`, in about 2 s, most of it the two gdb sessions.
@@ -565,23 +565,23 @@ just after a write the same way. On the mylib shutdown race, the last write of
 What gdb knows about the code comes from two more inspections, each on a fork
 of its own, before the fork gdb debugs is made. The kernel hands every
 inspection the thread group id of the task that was running when the request
-arrived, in `REWIND_RUNNING`. A `running` inspection answers with that
+arrived, in `FALSUM_RUNNING`. A `running` inspection answers with that
 process's `/proc/<pid>/maps` and the bytes of every ELF file it had mapped
 that is not in the input image's store, read through
 `/proc/<pid>/map_files`: a store path is in the image unless the overlay's
 writable layer has it, and everything else, such as a test program the build
-compiled, only the VM has. Rewind writes those files to a directory for the
+compiled, only the VM has. Falsum writes those files to a directory for the
 session and gives gdb every program and library at its load offset, the
 mapping of the file's start less the address its first loadable segment was
 linked at. A dynamically linked process's main program instead becomes gdb's
 symbol file, with the kernel added beside it, and its libraries reach gdb as
 gdb's SVR4 library list, which the stub builds the way gdbserver does: the
 main program's `DT_DEBUG` points at the loader's `r_debug`, whose link maps
-name every loaded object with its load offset, matched to the files Rewind
+name every loaded object with its load offset, matched to the files Falsum
 has by their dynamic sections. gdb then knows each library's link map, which
 it finds a library's thread-local variables through; gdb 17 does that itself,
 and the Nix package ships it. An older gdb gains nothing from the list, so
-`rewind gdb` says what it cannot do and loads every file one by one for it.
+`falsum gdb` says what it cannot do and loads every file one by one for it.
 The interpreters' and compilers' own gdb support comes in too when it is here:
 CPython's `libpython.py` beside a store libpython, and the pretty printers of
 the rustc that built a Rust program, found among its derivation's inputs or
@@ -589,7 +589,7 @@ else from the rustc on PATH, as rust-gdb finds them. For the files only the
 VM had, gdb lists the source files their
 DWARF names, and a `files` inspection reads them in the process's view; the
 list goes in as console input, since a request has room for few arguments.
-Rewind keeps what the inspection read in `cache/sources/<run>`, by the step of
+Falsum keeps what the inspection read in `cache/sources/<run>`, by the step of
 the last event that wrote, renamed or unlinked each path, or as original when
 none did, and keeps the paths the VM did not have as absent. A later lookup
 whose step has the same last event for a path reads it from there, and makes
@@ -599,32 +599,32 @@ a holder since, has closed it or exited, since the open marks only the
 start of its writes; until then the file is read from the VM each time.
 
 DWARF and sources for everything in the store come by build ID from
-nixseparatedebuginfod2, which Rewind starts for the session on a socket it
+nixseparatedebuginfod2, which Falsum starts for the session on a socket it
 binds itself and hands over the way systemd's socket activation does. It serves
 the local store's `debug` outputs and cache.nixos.org's, so glibc's DWARF and
 source arrive as gdb asks for them. The first time, the server fetches a
 library's `debug` output or its source from the cache before it answers,
 which can take a minute, and gdb says nothing about a download until the
-answer starts. `rewind where` runs gdb with `DEBUGINFOD_VERBOSE` set, so
+answer starts. `falsum where` runs gdb with `DEBUGINFOD_VERBOSE` set, so
 libdebuginfod logs each URL it asks on standard error before it waits, and
-says `rewind: downloading debug info for libc.so.6; first time only` as each
+says `falsum: downloading debug info for libc.so.6; first time only` as each
 download starts. A library's sources are said once per command, as
 `downloading source files of libc.so.6; each one only once`: the client
 keeps each source file on its own, so a later command that reads other
-files of the library downloads again. `rewind gdb`
+files of the library downloads again. `falsum gdb`
 shows gdb's own lines about downloads. The server keeps what it knows of its
 cache in memory, so two servers on one directory break each other's entries:
 each session's server takes a numbered directory under `cache/debuginfod`
 that no other holds, marked by a lock on the file beside it that the server
 inherits. Taking one moves in, by renaming each entry, what the directories
 no session holds have and it lacks, so later sessions find what earlier ones
-fetched; it deletes nothing, so it never waits on a large tree. `rewind gc`
+fetched; it deletes nothing, so it never waits on a large tree. `falsum gc`
 removes the directories no session holds. The kernel's `debug` output is nixpkgs'
-separateDebugInfo layout with an overlay of the files the Rewind patch adds or
-changes. Rewind fetches the output itself the first time, because Cachix keeps
+separateDebugInfo layout with an overlay of the files the Falsum patch adds or
+changes. Falsum fetches the output itself the first time, because Cachix keeps
 no index by build ID, opens its vmlinux in gdb, and puts the overlay on gdb's
 source path: nixseparatedebuginfod2 takes an overlay file only in place of one
-the source tarball has, and `rewind.c` is new.
+the source tarball has, and `falsum.c` is new.
 
 The kernel is uniprocessor (`CONFIG_SMP=n`), so spinlocks compile away and
 nothing in the kernel waits on another CPU. It has no PCI, ACPI or modules.
@@ -633,8 +633,8 @@ Booting it and running `/bin/true` takes 315 exits.
 The same patch makes the kernel report what the guest does. It registers
 probes on the `sched_process_exec`, `fork`, `exit`, `signal_deliver` and
 `sys_enter` tracepoints, and adds a console and three devices:
-`/dev/rewind-stdout`, `/dev/rewind-stderr` and `/dev/rewind` for marks. It
-also adds a terminal of two lines, `/dev/rewind-tty0` and `/dev/rewind-tty1`,
+`/dev/falsum-stdout`, `/dev/falsum-stderr` and `/dev/falsum` for marks. It
+also adds a terminal of two lines, `/dev/falsum-tty0` and `/dev/falsum-tty1`,
 raw as Nix leaves a builder's pseudoterminal: a Nix build's output goes there,
 as does a command's run with `--tty`, so programs that ask see a terminal and
 write a line at a time, as they do under nix-daemon. Each write to either is a
@@ -660,7 +660,7 @@ stamps it with the step.
 | Exit                 | Exit status and command name                                    |
 | Signal               | Signal, `si_code`, and the fault address                        |
 | Open, Unlink, Rename | Paths of files opened for writing, removed or renamed           |
-| Mark                 | A line written to `/dev/rewind`                                 |
+| Mark                 | A line written to `/dev/falsum`                                 |
 
 #### Read and write records
 
@@ -730,10 +730,10 @@ or PREFETCHW. A `v3-compat` run replays on hosts with or without them, and a
 bit refuses both models and names the missing bits. A replay, fork, shell or
 gdb session of a recorded run on a host without its model's features is refused
 with the model, the missing bits and where the run replays instead, since its
-model cannot change. `rewind doctor` says which model a run without `--cpu`
+model cannot change. `falsum doctor` says which model a run without `--cpu`
 gets on the machine it runs on. The model is part of a run's inputs, so replays
 and forks use the recorded one, and `--cpu host` shows the host's features
-instead, for hosts older than the baseline. The extras slot `rewind shell
+instead, for hosts older than the baseline. The extras slot `falsum shell
 --with` fills ends at 320 GiB, which needs the model's 39 address bits, and KVM
 refuses a memory slot past what the host's CPU reaches. On a CPU with 36 bits,
 such as an Ivy Bridge, `--cpu host` records runs without the slot, so they
@@ -755,10 +755,10 @@ the first did not restore on the second.
 
 ### The monitor
 
-`rewind-vmm` is a few hundred lines on top of rust-vmm's `kvm-ioctls`. It
+`falsum-vmm` is a few hundred lines on top of rust-vmm's `kvm-ioctls`. It
 creates a VM with the in-kernel local APIC and no PIT. It maps guest RAM with
 dirty logging and the input image as a read-only memory slot. A run that takes
-no keyframes, as most of `rewind check`'s runs do, maps guest RAM without dirty
+no keyframes, as most of `falsum check`'s runs do, maps guest RAM without dirty
 logging: KVM then backs the RAM with 2 MiB pages, where logging splits the RAM
 into 4 KiB pages to note each write. The monitor then loads vmlinux's segments
 where they were linked, enters the kernel with the 64-bit boot protocol and
@@ -795,21 +795,21 @@ machine built for a run hashes each layer again and refuses one that
 changed. The device of the extras slot follows the layers.
 
 The job travels as a second cpio archive appended to the initramfs, which the
-kernel unpacks over the first. It holds `/rewind/job.json`: argv, environment,
+kernel unpacks over the first. It holds `/falsum/job.json`: argv, environment,
 working directory, user, and how the image becomes the root.
 
-- **A root filesystem** (`rewind run --root`): a directory, an erofs image,
+- **A root filesystem** (`falsum run --root`): a directory, an erofs image,
   or a tarball such as `docker export` writes. The guest mounts it under a
   writable tmpfs overlay and chroots into it. A root whose `/etc/hosts` is
   missing or empty, as `docker export` leaves it, gets `localhost` in the
   overlay, as a Nix build has.
-- **A Nix derivation** (`rewind nix`, the Nix angle). `rewind` realises the
+- **A Nix derivation** (`falsum nix`, the Nix angle). `falsum` realises the
   derivation's inputs on the host and packs the input closure and the sandbox
   shell into an image. The guest mounts it at `/nix/store` under a writable
   overlay. The builder runs with the environment nix-daemon's `initEnv` would
   give it, `passAsFile` files included, as uid 1000 in `/build`. After a
   successful build, init reports each output's NAR hash, the hash Nix
-  records as a store path's narHash. `rewind nix` compares it with the
+  records as a store path's narHash. `falsum nix` compares it with the
   host's copy of the output, if the host has one, and with the build each
   HTTP binary cache Nix substitutes from publishes. It fetches only a
   cache's `.narinfo` for the path, never the NAR, logs in with the netrc
@@ -818,20 +818,20 @@ working directory, user, and how the image becomes the root.
   that differs mostly says the package is not bit-reproducible; one that
   matches says the VM built the same bytes. GNU hello and pkgconf built in
   the guest match cache.nixos.org's builds.
-- **A build Nix describes** (`rewind build`). Nix's `external-builders`
+- **A build Nix describes** (`falsum build`). Nix's `external-builders`
   setting hands a program a JSON description of one build: the builder, its
   arguments, the environment nix-daemon has already worked out, the input
   closure, and the files it wrote into the build directory. The command
   makes the same job of it as of a derivation, with the description's
   closure as the image and its files as the job's, and calls no `nix`
   itself, so it also runs inside Nix's sandbox, where a derivation's
-  builder can write the description of its own build (`inRewind`, in the
-  flake's `lib`). The derivation pins the machine in `rewindFlags` and the
-  Rewind package in `rewindRuntime`. The running package must match; the
+  builder can write the description of its own build (`inFalsum`, in the
+  flake's `lib`). The derivation pins the machine in `falsumFlags` and the
+  Falsum package in `falsumRuntime`. The running package must match; the
   kernel and initrd come from that package. When
   the builder exits 0, each output is read out of a fork of the run at its
-  last step, as `rewind cat --archive` reads a tree, and written to the
-  store. The [derivations tutorial](tutorial-derivations.md) uses `inRewind`;
+  last step, as `falsum cat --archive` reads a tree, and written to the
+  store. The [derivations tutorial](tutorial-derivations.md) uses `inFalsum`;
   the [Nix build reference](nix-builds.md) covers both routes.
 
 The guest's wall clock starts at midnight UTC of the day the run was made.
@@ -851,7 +851,7 @@ made, so two machines can list one directory in two orders. A build that
 writes out a directory's entries in the order it reads them, unsorted, then
 differs from machine to machine, and the guest never shows it.
 
-The guest kernel's second patch reads `rewind.dirents=N` from the command
+The guest kernel's second patch reads `falsum.dirents=N` from the command
 line. With N other than 0, every directory on tmpfs, ramfs, overlayfs and
 erofs lists `.` and `..` first and the rest in the order of a SipHash of
 each name keyed by N, as an ext4 made with another seed would. Without the
@@ -873,8 +873,8 @@ version from `bootstrap.egg-info`, whose `PKG-INFO` says `Version: 1.0`, and
 `WHEEL` says `Generator: setuptools (1.0)`. The guest's own tmpfs order
 gives the first of the two.
 
-`--kernel-args rewind.dirents=N` sets one key for `rewind run`, `rewind nix`
-and `rewind check`. `rewind check --dirents N` tries keys 1 to N as well:
+`--kernel-args falsum.dirents=N` sets one key for `falsum run`, `falsum nix`
+and `falsum check`. `falsum check --dirents N` tries keys 1 to N as well:
 it runs the first seed's unperturbed schedule again from boot under each
 key and judges each run against schedule 0, the stock order, by the same
 properties. Each key has a line of its own, and the count with `--all`
@@ -888,7 +888,7 @@ keyframes. With `--seeds`, only the first seed runs under the keys.
 ## Runs on disk
 
 ```
-~/.local/share/rewind/
+~/.local/share/falsum/
   runs/<id>/manifest.json     inputs, what they describe, parent, outcome, verdict
   runs/<id>/trace.bin         every record, each prefixed with its step
   runs/<id>/keyframes/*.kf    keyframes the run's recording took, by step
@@ -917,8 +917,8 @@ holds the home's lock shared. A reader that finds it missing, another
 build's, or naming other directories than `runs/` holds rebuilds it from the
 manifests, and a lookup by name opens the run it names and checks the name,
 so a writer that does not know the index costs one rebuild. In a synthetic
-home of 6,000 runs, `rewind show <name>` took 379 ms before and 33 ms
-after, and `rewind show @5` 292 ms and 39 ms, on a host running other
+home of 6,000 runs, `falsum show <name>` took 379 ms before and 33 ms
+after, and `falsum show @5` 292 ms and 39 ms, on a host running other
 builds at the time.
 
 Besides the inputs, a manifest records `outcome`, how the machine stopped
@@ -926,12 +926,12 @@ and the job's wait status, and `verdict`, whether the run passed and, when
 it did not, every reason: a timeout, an exit status other than 0 or a
 signal, a machine that stopped before init reported the job's end, the
 outputs an exit of 0 did not create, and the SDK assertions the job broke.
-The engine judges the run once, as it ends, in `rewind_trace::verdict`;
-`rewind ls`, `check` and `show`, the desktop app and the browser viewer
+The engine judges the run once, as it ends, in `falsum_trace::verdict`;
+`falsum ls`, `check` and `show`, the desktop app and the browser viewer
 read the field and judge nothing themselves, so a job that breaks an
-`always` assertion and exits 0 is failed in each of them. `rewind
+`always` assertion and exits 0 is failed in each of them. `falsum
 summary` says the verdict in plain text, with the step the run failed
-on, the one the app's failure marker sits at (`rewind_trace::failing`
+on, the one the app's failure marker sits at (`falsum_trace::failing`
 finds both), and the job's last lines of output. Every export carries
 the same text as `summary.txt`, for a person or a program without the
 app, and the browser viewer shows it on a screen too narrow for the
@@ -945,9 +945,9 @@ it was forked from, `first_difference`, the step where its trace first differs
 from its parent's (absent when the two are identical), and `shared_keyframes`,
 described under [Forks](#forks).
 
-`rewind export --with-answers` replays the run and packs in, at the
+`falsum export --with-answers` replays the run and packs in, at the
 failing step, at each broken assertion and at each bookmark, where each
-live thread of the job was, as `rewind where` says it, and the files
+live thread of the job was, as `falsum where` says it, and the files
 the job had written by then: `answers.json` and a member under
 `answers/` for each file's bytes, ahead of anything only a replay needs.
 A file is kept to its first MiB and the files to 32 MiB between them,
@@ -957,7 +957,7 @@ place in the client's cache under the exporter's home directory. The
 threads of each process at a step are walked from one fork in one gdb
 session, and the processes and each step's files are answered side by
 side, as many at once as half the cores and no more than the GiB of
-free memory (`REWIND_ANSWER_WORKERS` sets the number), with one
+free memory (`FALSUM_ANSWER_WORKERS` sets the number), with one
 debuginfod server for every session; the answers go back in step order,
 so the export is the same however many ran at once. The browser viewer,
 which has no engine, reads files and source at those steps through
@@ -970,7 +970,7 @@ plain export carries none.
 bytes, followed by the record. An event's record is as the guest wrote it,
 with the VM's clock put in after its 20-byte header: eight little-endian
 bytes of nanoseconds since boot, and the record's length the longer for
-them. `rewind-trace` reads it and answers the scrubber's questions: which
+them. `falsum-trace` reads it and answers the scrubber's questions: which
 processes were alive at a step, what they had printed, which files they had
 written, which build phase it was, and where two runs first differ.
 
@@ -978,14 +978,14 @@ The guest cannot stamp the clock itself, since the clock is the monitor's.
 The monitor holds an event until the event's step has moved the clock and
 stamps it then, so the clock is as the step left it and counts what the
 guest computed up to the event. A thread can compute for a long time between
-two steps, so a step alone does not say when its event happened. `rewind
+two steps, so a step alone does not say when its event happened. `falsum
 time` reads the clock of forks, of the job's start and end, and of the lines
 that begin a build's phases. A replay compares the records it makes with the
 recording's, so the clock at every event is checked with everything else.
 
 The guest gives a pid out again once its process has exited, so a pid alone
 does not name a process for the whole run. A life of a pid, `Life` in
-`rewind_trace`, is the pid and the step the trace first saw it: the fork
+`falsum_trace`, is the pid and the step the trace first saw it: the fork
 that made the process, or 0 for a process first seen as a parent. Every fork
 is a step of its own, so two lives of one pid never share a start. A reader
 resolves an event's pid to a life at the event's step and holds the life
@@ -995,7 +995,7 @@ carries no life of its own: the fork's step is in every trace already.
 The read and write records of a step are stored in the same file, as one or
 more records of kind 13 at that step, before the record the step itself
 makes, if any. The guest never sends kind 13. Their payload is a compact encoding, in
-`rewind_trace::io_records`. Each file gets a number the first time a
+`falsum_trace::io_records`. Each file gets a number the first time a
 record names it. Each path is stored once, as the bytes it shares with the
 path stored before it and the rest. A write's position is stored as the
 distance from where the file's last write ended, which is 0 for a file
@@ -1047,29 +1047,29 @@ keyframe. A run also takes one where init reports the job's exit, so a job too
 short for a second keyframe by its work, as most one-line commands are, still
 has the whole machine compared after it ran rather than only after boot.
 Seeking to a step restores the latest keyframe at or before it and
-runs forward, so a seek costs at most about one interval. `rewind replay --from`
+runs forward, so a seek costs at most about one interval. `falsum replay --from`
 restores a keyframe, runs to the end and compares the rest of the trace with the
 original, events and read and write records both. Every keyframe checked this
 way reproduces the rest of its run exactly. The record buffer is empty at every
 step, so a keyframe needs nothing of it beyond the shared page.
 
-A fork that looks inside a run, for `rewind where`, `gdb`, `cat` or `shell`,
+A fork that looks inside a run, for `falsum where`, `gdb`, `cat` or `shell`,
 also keeps a keyframe at its step when the latest one before it is more than
-512 steps back. `rewind where` forks two or three times at one step, and the
+512 steps back. `falsum where` forks two or three times at one step, and the
 app asks again wherever the playhead rests, so the later forks restore that
 keyframe instead of replaying to it. In a mylib build of 5102 steps, a lookup
 at step 5060 replayed 3621 steps from the keyframe at 1439 in 0.28 s on each fork, and
 keeping the keyframe took 0.1 s. The keyframe holds the pages written since
 the one restored and goes where a fork's shared keyframe goes (see
 [Forks](#forks)), written under that run's executing lock with the page store
-open, so `rewind gc` waits. A kept keyframe is in the run's `keyframes/kept/`
+open, so `falsum gc` waits. A kept keyframe is in the run's `keyframes/kept/`
 directory, apart from the ones its recording took: it is a cache for seeks in
 this home and no part of the recording, and a replayable export leaves it out
 (see [Exports](#exports)). A run recorded without keyframes, as most of the
-runs `rewind check` makes are, counts boot as its keyframe at step 0, so the
+runs `falsum check` makes are, counts boot as its keyframe at step 0, so the
 first look inside it more than 512 steps in keeps a full keyframe, every page
 that is not zero. In a run of 5947 steps that rewrites 64 MB of files, the
-first `rewind cat` at step 5000 took 3.6 s instead of 3.0 s, and each later
+first `falsum cat` at step 5000 took 3.6 s instead of 3.0 s, and each later
 one there took 0.5 s instead of 3.0 s.
 
 A long look keeps keyframes on the way too. It replays toward its step in
@@ -1097,7 +1097,7 @@ when the parent reads the keyframe it is a delta from.
 
 A replay toward a step says how far it got: as it starts, every half second
 and at its step. On a terminal the command draws it as a status line;
-`--progress json`, or `REWIND_PROGRESS=json`, prints a line of JSON each
+`--progress json`, or `FALSUM_PROGRESS=json`, prints a line of JSON each
 time instead, with the run, the step it started from, the step reached, the
 step it goes to and the milliseconds taken. The desktop app asks for JSON,
 and while it waits on a read it shows the replay with a bar, the time left
@@ -1109,8 +1109,8 @@ run above replayed from boot to step 100,000 in 10 s and then about 1,000
 steps a second, so at step 150,000 the speed so far would say about 56 s
 were left of a replay to step 290,000 that takes 140 s more.
 
-A command that fails says why after `rewind:`. With `--errors json`, or
-`REWIND_ERRORS=json`, it prints one line of JSON on standard error instead,
+A command that fails says why after `falsum:`. With `--errors json`, or
+`FALSUM_ERRORS=json`, it prints one line of JSON on standard error instead,
 `{"error":{"kind":…,"message":…}}`, whose `kind` names the failure with what a
 program needs to act on it and whose `message` holds the words. The desktop app
 asks for it, so it tells a replay that went another way than its recording
@@ -1134,7 +1134,7 @@ laptop.
 ### The page store
 
 Consecutive keyframes of one run share most of their memory. So do keyframes
-of runs with the same inputs, and a fork and its parent. `rewind-store`
+of runs with the same inputs, and a fork and its parent. `falsum-store`
 therefore stores each 4 KiB page once, named by its BLAKE3 hash and compressed
 with zstd at its fastest level. The all-zero page is never stored. A keyframe
 hashes its pages, and compresses the new ones, on up to eight threads, then
@@ -1142,7 +1142,7 @@ writes them in order on the monitor's thread, so the store's files hold what
 one thread would have written. Pages go into append-only pack files with an
 append-only index. A crash can leave at most a torn last index entry, which is
 dropped when the store opens. Pages no keyframe names any more stay until
-`rewind gc` removes them (see [Removing runs](#removing-runs)).
+`falsum gc` removes them (see [Removing runs](#removing-runs)).
 
 The index can also name a page that is not in its pack. Each writer appends
 pages to a pack of its own and entries to the shared index, and syncing the
@@ -1152,7 +1152,7 @@ disk that fills while an entry is written leaves part of one, and every entry
 any writer appends after it is shifted and reads as nothing. Recording the
 same run again does not mend either: the run is deterministic, it puts the
 same pages, and the store skips them as already there. So an opener with the
-store to itself, or `rewind gc`, verifies the entries written since the index
+store to itself, or `falsum gc`, verifies the entries written since the index
 was last marked verified: an entry whose page lies past its pack's end, or
 whose bytes do not decompress and hash to its name, is dropped, with every
 entry after a shifted one, and the segments covering the dropped entries go.
@@ -1178,7 +1178,7 @@ millions of entries' segments, and an entry is rewritten about that many times.
 Before, a single sorted copy of the whole index was read into memory, sorted
 and rewritten for every million entries added. Growing an index to 16.8 million
 entries a million at a time, opening the store after each million (the
-`index_growth` example of `rewind-store`, on a 4-core cloud VM):
+`index_growth` example of `falsum-store`, on a 4-core cloud VM):
 
 | Index files              | Opening, all 16 | Slowest open | Written | Most memory | Lookup, found | Lookup, missing |
 | ------------------------ | --------------- | ------------ | ------- | ----------- | ------------- | --------------- |
@@ -1189,7 +1189,7 @@ A lookup searches the segments oldest first, the oldest holding most pages, so
 it costs another search for each segment past the one that has the page, and a
 page not stored costs one in every segment; at 16.8 million entries there were
 one to three. A missing page also costs rereading the index past the segments,
-most of that column. A store that rewind 0.12 sorted is read with its sorted
+most of that column. A store that falsum 0.12 sorted is read with its sorted
 copy as the first segment, until a merge takes it in.
 
 The segments also keep a hard link to the index they describe, named
@@ -1229,15 +1229,15 @@ and the parent may share some of its own the same way, back to a run that
 shares none. Runs that share keyframes sit side by side in one runs
 directory.
 
-A fork can be given another seed for the guest's randomness, as `rewind
-fork --seed` and `rewind check --run --seeds` do. Its spec lists the reseed
+A fork can be given another seed for the guest's randomness, as `falsum
+fork --seed` and `falsum check --run --seeds` do. Its spec lists the reseed
 with its step, and at that step's interrupt the monitor writes 32 bytes
 derived from the seed and the step into the shared page and the kernel mixes
 them in and rekeys its RNG, so `getrandom` returns other numbers from there
 on. A reseed parts the fork from its parent at its step, as a schedule does,
 and a fork of the fork keeps the reseeds before its own step.
 
-Rewind takes one keyframe at the last shared step and puts it in the
+Falsum takes one keyframe at the last shared step and puts it in the
 `keyframes/kept/` directory of the earliest run that has that step in common
 with the fork, where every later fork at the same step finds it and restores
 from it. That run's recording did not take it, so the run's own export leaves
@@ -1274,7 +1274,7 @@ its trace and what it wrote after.
 A finished run's keyframes are never replaced, since other runs may read them;
 running the same inputs again leaves them as they are. A fork whose parent is
 gone cannot reach its shared keyframes, and seeking in it fails with the id of
-the run it needs; `rewind replay` from boot still works.
+the run it needs; `falsum replay` from boot still works.
 
 ### Exports
 
@@ -1287,12 +1287,12 @@ it, as the keyframe a fork takes where it parts is when the fork started from
 a look's. Looks add none, so two exports of one run are the same bytes
 whatever was looked at in between. Before kept keyframes were set apart, a
 replayable export of a failing mylib run was 193,909,188 bytes, and
-195,683,088 after `rewind cat` at step 3000 kept a keyframe there. An imported
+195,683,088 after `falsum cat` at step 3000 kept a keyframe there. An imported
 run's keyframes are all its recording's.
 
 ### Removing runs
 
-`rewind remove <run>...` removes the runs and every run that descends from
+`falsum remove <run>...` removes the runs and every run that descends from
 them through `parent`, with any inputs an import placed for them, the
 deepest first, so a removal cut short never leaves a fork whose parent is
 gone. It removes nothing while a process is executing one of those runs, or
@@ -1309,21 +1309,21 @@ whole set, so a run and the run that reads its keyframes can go together.
 The runs are held, by an exclusive lock on `runs.lock`, from the listing to
 the last deletion, and an execution holds the same lock shared while it
 registers its run: its directory, its executing lock and its manifest. A
-fork `rewind check --run` makes while runs are removed is therefore listed,
+fork `falsum check --run` makes while runs are removed is therefore listed,
 and refuses the removal as executing, or is registered after and refused
 when its parent is gone, and never left with a parent the removal took.
 
-`rewind prune <run> --identical` removes forks in a run's family, its forks
+`falsum prune <run> --identical` removes forks in a run's family, its forks
 and their forks, whose `trace_hash` equals an older member's. The run itself
 always stays, and so does any run another run here names as its parent or
 reads keyframes from.
 
 Both take the source files cached for the runs they remove. Neither command
-removes images or pages, which other runs may share. `rewind gc` removes the
+removes images or pages, which other runs may share. `falsum gc` removes the
 images in `images/` and its subdirectories that no run's manifest names, the
 pages that no keyframe in any run's directory names, the source file
 caches of runs no longer in `runs/`, and the debuginfod caches under
-`cache/debuginfod` that no `rewind gdb` session holds. It also removes what
+`cache/debuginfod` that no `falsum gdb` session holds. It also removes what
 a killed process left half made: temporary images in `images/` and
 `importing-<pid>` directories, each once its process is gone.
 A fork reads keyframes from the directories of the runs it shares them with,
@@ -1332,21 +1332,21 @@ so counting every directory's keyframes counts every keyframe a run reads.
 7,155 runs it found 23 of 81 images (22.8 GB) and 15 million of 18.6 million
 stored pages (16.5 GB) unused.
 
-`rewind gc` refuses, removing nothing, while another process may be about to
+`falsum gc` refuses, removing nothing, while another process may be about to
 use something it would remove:
 
-- **A process holds the home in use.** `rewind run`, `nix`, `check`, `fork`,
+- **A process holds the home in use.** `falsum run`, `nix`, `check`, `fork`,
   `shell` and `import` hold a shared lock on the home's `lock` file until they
-  exit, and `rewind gc` takes it exclusively. An image is packed before the
+  exit, and `falsum gc` takes it exclusively. An image is packed before the
   manifest of the run that boots it is written, so between the two no run
-  names it; the lock covers that window. An extras image for `rewind shell
+  names it; the lock covers that window. An extras image for `falsum shell
 --with` is named by no run at all, and goes like any unused image once no
   shell holds the home in use; the next shell with the same packages packs it
   again.
-- **A run is executing**, by the same test `rewind remove` uses, for a
+- **A run is executing**, by the same test `falsum remove` uses, for a
   process that takes no home lock.
 - **Another process has the page store open**, such as one seeking in a run.
-  Every store holds a shared lock on `store/lock`, and `rewind gc` takes it
+  Every store holds a shared lock on `store/lock`, and `falsum gc` takes it
   exclusively, so a store opened while it runs waits for it to finish.
 
 Removing pages rewrites the store. The pages that stay are copied, as stored,
@@ -1354,7 +1354,7 @@ out of every pack that holds anything else into new packs, and a new index of
 only those pages replaces the old one with a rename. The old packs are deleted
 after the rename. A crash before it leaves the old index naming every page
 where it was, and one after leaves the new index naming every page where it
-is; either way the next `rewind gc` deletes the packs no entry names. The
+is; either way the next `falsum gc` deletes the packs no entry names. The
 copy needs as much free space as the pages that stay in the packs it
 rewrites.
 
@@ -1393,7 +1393,7 @@ one spinning program loaded at `0x558577205154` with seed 0 and
 change.
 
 A perturbation applies only inside a window of steps. Before the window, a
-perturbed run is the unperturbed one, exit for exit. `rewind fork` builds on
+perturbed run is the unperturbed one, exit for exit. `falsum fork` builds on
 this. A fork of a run at step N with schedule K is the run's inputs with the
 perturbation starting at N, so it is its parent up to N by construction.
 
@@ -1403,7 +1403,7 @@ step is then perturbed by the one window that holds it, if any, the same way
 it was in the run it came from. A fork of an unperturbed run inherits
 nothing.
 
-`rewind check` does the following:
+`falsum check` does the following:
 
 1. Runs the unperturbed schedule.
 2. Runs perturbed schedules, starting the window at the step the job
@@ -1416,7 +1416,7 @@ nothing.
    still reads the runs in the order it would have made them one after
    another, so what it prints is the same. A batch the search then drops,
    as when its seed's unperturbed run ends differently, is removed as
-   `rewind remove` removes runs: only the runs whose directories its
+   `falsum remove` removes runs: only the runs whose directories its
    executions made, never a run of the same id that was there already.
    By default a run
    is judged by its exit status and output hashes against schedule 0's;
@@ -1432,7 +1432,7 @@ nothing.
    which is a slow run, or had gone a second or more without one, which is
    a guest stuck computing; then it says for how long and at which
    instruction, in user space or at a kernel symbol. A user-space
-   instruction is named with the program's symbols, as `rewind gdb` loads
+   instruction is named with the program's symbols, as `falsum gdb` loads
    them at the run's last step, by function, offset and source line, with
    the process the VM's kernel had on the CPU: "in user space in spin+11
    (spin.c:5), process 38 (spin)". The manifest keeps the bare address.
@@ -1458,7 +1458,7 @@ nothing.
    and the crash its symptom. Against schedule 0, which differs from the
    failing run from the window's start on, they part 305 steps before the
    crash.
-6. With `--where`, says where the threads involved were, as `rewind where`
+6. With `--where`, says where the threads involved were, as `falsum where`
    finds them: the thread on the CPU at the deciding step, and the thread
    of the failing run's first event that differs, each by the line of the
    program's own code it was on. Each takes a fork and gdb, and the first
@@ -1482,7 +1482,7 @@ them. Programs count CPUs in two ways, and both answer N:
 
 - **The affinity system calls.** coreutils' `nproc`, Go's runtime, Rust's
   `available_parallelism` and musl's `sysconf` count the bits
-  `sched_getaffinity` returns. The kernel patch reads N from `rewind.cpus=`
+  `sched_getaffinity` returns. The kernel patch reads N from `falsum.cpus=`
   and reports CPUs 0 to N-1. `sched_setaffinity` to any of them runs the
   task on CPU 0, and to none of them fails with `EINVAL`, as on a machine
   with N CPUs.
@@ -1508,7 +1508,7 @@ Two examples, each under 64 schedules:
 
 `check --run RUN` checks a run already recorded instead of a job. Each
 schedule is a fork of the run at `--schedule-from`, made with the same
-`Spec::fork` as `rewind fork`, so the run stands for schedule 0 and any
+`Spec::fork` as `falsum fork`, so the run stands for schedule 0 and any
 perturbation of its own before that step stays. Counting and narrowing are
 the same as for a job. `--no-narrow` stops at the count, which is what the
 app's Check from here asks for.
@@ -1621,9 +1621,9 @@ forks reseeded at `--schedule-from` (see [Forks](#forks)). A seed whose
 unperturbed run already differs decides the run alone and is not
 perturbed further: there is no step to narrow to.
 
-The Rewind SDK is a line a program writes to `/dev/rewind` per call, kept in
+The Falsum SDK is a line a program writes to `/dev/falsum` per call, kept in
 the trace as a mark with its process, thread and step: `always`, `sometimes`,
-`unreachable`, `test-begin` and `test-end`, in a format `rewind_trace::sdk`
+`unreachable`, `test-begin` and `test-end`, in a format `falsum_trace::sdk`
 reads. Only init's marks count as init's, so a program cannot pose as it.
 `check` adds the `sdk` property by itself when schedule 0 writes SDK marks:
 a run violates it where an `always` failed, an `unreachable` was reached, or
@@ -1637,11 +1637,11 @@ Which thread held the CPU at a step is in the trace. The guest kernel
 writes a switch record at every context switch, in `finish_task_switch`,
 naming the task the CPU runs from then on: its pid and tid, whether it has
 memory of its own, and its name. Writing the record is an exit, so every
-context switch is a step, and `rewind threads` and the app's Threads tab
+context switch is a step, and `falsum threads` and the app's Threads tab
 read who held the CPU over any window straight from the trace
-(`rewind_trace::switches`), with nothing replayed. Switch records are not
-events: they say nothing a program did, so `rewind events` does not list
-them and comparisons of what two runs did leave them out, while `rewind
+(`falsum_trace::switches`), with nothing replayed. Switch records are not
+events: they say nothing a program did, so `falsum events` does not list
+them and comparisons of what two runs did leave them out, while `falsum
 replay` compares them record for record like the rest.
 
 The monitor does not store the guest's 36-byte record. A run switches at
@@ -1673,7 +1673,7 @@ whom, which is what [Where the time went](#where-the-time-went) reads.
 They made the traces of five Nix builds 6 to 8% larger, and libuv's, whose
 test suite wakes thousands of timers, 18%.
 
-Before interface 5, switches were not recorded, and `rewind threads`
+Before interface 5, switches were not recorded, and `falsum threads`
 replayed the window one step at a time, reading `current_task` from guest
 memory at each exit. That saw a switch only when an exit followed it, and
 most switches made an exit only by accident: Linux 7.2 turns the
@@ -1684,8 +1684,8 @@ virtual time after boot at HZ=100. So a program that ran inside the first
 10 ms switched threads with no exit at all, and the same program later in
 a build made an exit, and 5 µs of virtual time, at every switch. The guest
 now turns the hrtick off (`kernel/sched/features.h`) and makes the exit
-itself, at every switch from boot on, so `rewind run` of a program and the
-same program inside `rewind nix` switch under the same rules, and `rewind
+itself, at every switch from boot on, so `falsum run` of a program and the
+same program inside `falsum nix` switch under the same rules, and `falsum
 check` has a point to perturb at every handoff, on purpose rather than by a
 timer default.
 
@@ -1712,7 +1712,7 @@ A cluster search needs to know when a run did something no run did before,
 and the SDK's lines cannot tell it cheaply: every line is an exit, and an
 exit is a step, so counting a hot path's hits would add steps and move every
 perturbation after them. Hashing the machine's memory, the first signal
-`rewind cluster explore` tried, told too much: two runs that differ in a
+`falsum cluster explore` tried, told too much: two runs that differ in a
 clock, a counter or an allocator's address hash differently, so nearly every
 state was new and deduplicating by it pruned nothing.
 
@@ -1720,10 +1720,10 @@ So every cluster node has a coverage region: 4 MiB at the top of its RAM,
 below the framebuffer when there is one, which the monitor keeps out of the
 kernel's memory map (an e820 reserved range on x86-64, a gap in the device
 tree's `/memory` on arm64) and names in the shared page. The guest kernel
-makes it `/dev/rewind-cov`, which every process maps shared. Its first
+makes it `/dev/falsum-cov`, which every process maps shared. Its first
 64 KiB hold a header, a table of instrumented modules, a table of 1024 named
 sites and a heap of their names; the rest is counter space for the modules'
-edges (`crates/rewind-vmm/src/coverage.rs`). A store into it is a store: no
+edges (`crates/falsum-vmm/src/coverage.rs`). A store into it is a store: no
 exit, no step. Pages no guest writes stay zero and cost a checkpoint
 nothing, and the monitor reads only the counter space modules claimed. The region is RAM like the rest,
 so a keyframe, a checkpoint, a rewind and a fork carry it with no code of
@@ -1735,7 +1735,7 @@ reads it in place, between steps, without asking the guest.
   FNV-1a hash the first time. The count is the probe's alone: no two probes,
   and no probe and edge, share a counter. 100,000 probes in a loop take
   exactly the steps one probe does. The one exit probing costs a process is
-  the file event of opening `/dev/rewind-cov`, once.
+  the file event of opening `/dev/falsum-cov`, once.
 - **BUGGIFY.** The monitor writes BUGGIFY's switch, seed and chances into the
   header at boot, at every branch and when a fault turns it on or off. A
   call draws the site's activation from the seed and the name's hash the
@@ -1744,7 +1744,7 @@ reads it in place, between steps, without asking the guest.
   control endpoint, dozens of exits. The monitor can also force a drawn
   site on or off by writing its entry, which a search uses as a mutation.
 - **Edges.** A program built with clang's or rustc's inline 8-bit sanitizer
-  counters counts every edge in the region: at start-up `sdk/c/rewind-cov.c`
+  counters counts every edge in the region: at start-up `sdk/c/falsum-cov.c`
   (or the Rust SDK's `sancov` feature) claims the binary's counter section a
   module entry, under a key of the program's path, the section's length and
   which of the process's sections it is, takes a run of the counter space
@@ -1752,7 +1752,7 @@ reads it in place, between steps, without asking the guest.
   shared and fixed, so the compiler's increments land in it. Every edge has
   a counter of its own, at its index in the section and its pc-table, and
   another process of the same program counts into the same run. The section
-  must not share its pages with other data, which `sdk/c/rewind-cov.ld`
+  must not share its pages with other data, which `sdk/c/falsum-cov.ld`
   arranges; without it the shim maps only whole pages and the header says
   how many counters it could not, as it does for a module the counter space
   has no room for.
@@ -1761,7 +1761,7 @@ A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and
 checkpoints and keyframes carry it.
 
-`rewind cluster explore` buckets each node's probe hit counts and edge
+`falsum cluster explore` buckets each node's probe hit counts and edge
 counters as AFL does (1, 2, 3, 4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or
 more) into (node, point, bucket) features, a point being a probe or an edge,
 and keeps one virgin map of the features every run of every worker has set.
@@ -1798,7 +1798,7 @@ new rare basins and snaps back to pure frontier climbing as soon as a new
 point appears. A run that fails stops the search, and its lineage is in the
 report. The report also has coverage over time and, for each entry, the probes
 and edges it was the first to reach. The C and Rust SDKs also keep every
-site's kind and name in the binary's `rewind_sites` section, and `--sites-from
+site's kind and name in the binary's `falsum_sites` section, and `--sites-from
 BINARY` reads it, so the report names the probes a program has that no run
 reached.
 
@@ -1845,9 +1845,9 @@ all 4 of 4 seeds (14–168 s) without edge features drowning out probes.
 
 ## Where the time went
 
-`rewind time` and the app's Time tab read where a run's time went from its
-trace, with nothing replayed (`rewind_trace::critical` and
-`rewind_trace::time_report`). Each thread's time on the one vCPU is cut
+`falsum time` and the app's Time tab read where a run's time went from its
+trace, with nothing replayed (`falsum_trace::critical` and
+`falsum_trace::time_report`). Each thread's time on the one vCPU is cut
 into runs at its switches, and each run starts for one reason: the thread
 was ready and waited for the CPU, a timer it slept on fired, another
 thread woke it, or it was forked. A wait for an exit does not always
@@ -1900,7 +1900,7 @@ trace.
   yield deterministically every 1,024 consecutive syscalls without a monitor
   exit. Races that need preemption in the middle of pure computation are
   out of reach, unless the program marks the place with the SDK's
-  `point()`, a write of nothing to `/dev/rewind` that makes one exit and
+  `point()`, a write of nothing to `/dev/falsum` that makes one exit and
   records nothing. With exit time computation also takes no time; counter
   time ([pmu.md](pmu.md)) fixes that, not the preemption.
 - **Go garbage collection works at `GOMAXPROCS` above 1.** On `exec` of a Go
@@ -1909,7 +1909,7 @@ trace.
   attaches deterministic uprobes that call `yield()`. That breaks the
   `bgsweep` spin loop without PMU counters, `GOGC=off`, or `GOMAXPROCS=1`
   workarounds, while keeping runs bit-for-bit reproducible under
-  `rewind replay`. Arbitrary user-space spin loops outside the Go runtime's
+  `falsum replay`. Arbitrary user-space spin loops outside the Go runtime's
   sweeper/yield points still follow the rule above.
 - **One vCPU.** Threads interleave but never run at the same instant, even
   with `--cores` reporting more CPUs. Throughput comes from running many
@@ -1920,7 +1920,7 @@ trace.
   one cache instance, and `lscpu -e` lists only CPU 0. Programs that read
   `cpuN/topology` or `cpuN/cache`, mostly hwloc and the HPC stacks on it,
   see one CPU.
-- **Where the time went is on the VM's clock.** `rewind time` counts the
+- **Where the time went is on the VM's clock.** `falsum time` counts the
   branches programs retire and the timers they sleep on, not the host's
   wall time, so starting a process is nearly free and a lock is never
   contended without preemption. It says which work the run waited on and
@@ -1936,7 +1936,7 @@ trace.
   and PREFETCHW; a `v3-compat` run does not.
 - **User-space RDRAND and RDSEED** still work on AMD if a program executes
   them without checking CPUID. KVM does not let the monitor trap them. Hardly
-  any program does this; `rewind replay` finds the machine differs where one
+  any program does this; `falsum replay` finds the machine differs where one
   does, and `--bisect` names the instruction. On Intel, KVM is reported to
   fault them when CPUID hides them, so the program dies of SIGILL;
   `checks.determinism-sources` expects that there, and has not run on Intel
@@ -1965,7 +1965,7 @@ branch. The count is read only at exits, which are fixed points in the
 guest's instruction stream, so it is the same on every run when the counter is
 exact. It is on Intel. On AMD Zen it overcounts around locked instructions
 unless the workaround rr documents is set, a bit in a model-specific register
-that needs root; `rewind pmu enable` sets it and leaves a note in /run for
+that needs root; `falsum pmu enable` sets it and leaves a note in /run for
 runs as the user. A self-test that provokes the overcount can pass by chance
 without the workaround, so on AMD counter time also needs the workaround to be
 known to be set. [pmu.md](pmu.md) is the user's side of this.
@@ -2057,7 +2057,7 @@ new recording could fork from a snapshot. It also showed the costs.
 
 Antithesis built their deterministic hypervisor on bhyve because a small
 hypervisor they own end to end let them inject interrupts at exact
-instruction counts. Rewind VM gets the same property without owning the
+instruction counts. Falsum gets the same property without owning the
 hypervisor. The guest kernel cooperates, so interrupts only ever arrive at
 exits the guest made, and stock KVM does the rest. The same idea underlies
 the cooperative deterministic hypervisor described at

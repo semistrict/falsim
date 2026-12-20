@@ -16,7 +16,7 @@
 #define WRITES 20
 #define READS 40
 
-static const char *const lines[] = {"name=rewind\n", "mode=fast\n"};
+static const char *const lines[] = {"name=falsum\n", "mode=fast\n"};
 
 /* The race: between the truncate and the last write the file is short. */
 static void write_config(void)

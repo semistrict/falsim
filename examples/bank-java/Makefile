@@ -1,8 +1,8 @@
 # bank-java: bank in Java, with a JUnit 5 suite that marks its tests for
-# Rewind. JUNIT is JUnit's console launcher, the standalone jar.
+# Falsum. JUNIT is JUnit's console launcher, the standalone jar.
 JUNIT ?= junit-platform-console-standalone.jar
 PREFIX ?= /usr/local
-SDK = dev/rewindvm/sdk/Rewind.java dev/rewindvm/sdk/RewindExtension.java
+SDK = dev/falsum/sdk/Falsum.java dev/falsum/sdk/FalsumExtension.java
 
 all: classes
 

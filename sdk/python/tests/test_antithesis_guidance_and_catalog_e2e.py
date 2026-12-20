@@ -21,22 +21,22 @@ def _e2e_prereqs():
     is_macos_hvf = sys.platform == "darwin" and platform.machine() == "arm64"
     if not (is_linux_kvm or is_macos_hvf):
         return None
-    rewind_bin = os.environ.get("REWIND_BIN")
-    kernel = os.environ.get("REWIND_KERNEL")
-    initrd = os.environ.get("REWIND_INITRD")
-    if not (rewind_bin and kernel and initrd):
+    falsum_bin = os.environ.get("FALSUM_BIN")
+    kernel = os.environ.get("FALSUM_KERNEL")
+    initrd = os.environ.get("FALSUM_INITRD")
+    if not (falsum_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(rewind_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return rewind_bin
+    return falsum_bin
 
 
 class AntithesisGuidanceUnitTest(unittest.TestCase):
     def test_sdk_explore_forwards_strict_properties(self) -> None:
         try:
-            from rewind import Cluster
+            from falsum import Cluster
         except Exception as exc:
-            self.skipTest(f"Python rewind SDK dependencies unavailable: {exc}")
+            self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
 
         cluster = Cluster("unit-strict-props")
         cluster.add_node("n0", command=["/bin/true"])
@@ -64,24 +64,24 @@ class AntithesisGuidanceUnitTest(unittest.TestCase):
 
 class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
     def test_guidance_and_strict_properties_cli_and_sdk(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
             self.skipTest(
-                "requires /dev/kvm or Apple Silicon HVF, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD"
+                "requires /dev/kvm or Apple Silicon HVF, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD"
             )
 
         guest_script = (FIXTURES / "antithesis_guidance_guest.sh").read_text(encoding="utf-8")
 
-        with tempfile.TemporaryDirectory(prefix="rewind-antithesis-guidance-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsum-antithesis-guidance-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
             env = os.environ.copy()
-            env["REWIND_HOME"] = str(home)
+            env["FALSUM_HOME"] = str(home)
 
             def _write_spec(name: str, satisfy_all: bool) -> Path:
                 spec_path = tmp / f"{name}.json"
-                node_env = ["ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/rewind"]
+                node_env = ["ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/falsum"]
                 if satisfy_all:
                     node_env.append("SATISFY_ALL=1")
                 spec_path.write_text(
@@ -110,7 +110,7 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             # 1. Without --strict-properties: exits 0, reports guidance + properties + unmet.
             base_res = subprocess.run(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "cluster",
                     "explore",
                     str(unmet_spec),
@@ -180,7 +180,7 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             # 2. With --strict-properties and unmet properties: exits non-zero.
             strict_fail = subprocess.run(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "cluster",
                     "explore",
                     str(unmet_spec),
@@ -210,7 +210,7 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             # 3. With --strict-properties and all required properties satisfied: exits 0.
             strict_ok = subprocess.run(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "cluster",
                     "explore",
                     str(ok_spec),
@@ -243,24 +243,24 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
 
             # 4. Python SDK parity via Cluster.explore(..., strict_properties=True).
             try:
-                from rewind import Cluster
+                from falsum import Cluster
             except Exception as exc:
-                self.skipTest(f"Python rewind SDK dependencies unavailable: {exc}")
+                self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
 
-            prev_home = os.environ.get("REWIND_HOME")
-            os.environ["REWIND_HOME"] = str(home)
+            prev_home = os.environ.get("FALSUM_HOME")
+            os.environ["FALSUM_HOME"] = str(home)
             try:
                 async def _run_sdk() -> dict:
                     async with Cluster(
                         "guidance-sdk",
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                         max_virtual_ms=5000,
                         dedicated=True,
                     ) as cluster:
                         cluster.add_node(
                             "n0",
                             command=["/bin/sh", "/guest.sh"],
-                            env={"ANTITHESIS_SDK_LOCAL_OUTPUT": "/dev/rewind"},
+                            env={"ANTITHESIS_SDK_LOCAL_OUTPUT": "/dev/falsum"},
                             files={"/guest.sh": guest_script},
                             role="driver",
                         )
@@ -280,9 +280,9 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
                 self.assertEqual(len(sdk_report["unmet_properties"]), 2, sdk_report)
             finally:
                 if prev_home is None:
-                    os.environ.pop("REWIND_HOME", None)
+                    os.environ.pop("FALSUM_HOME", None)
                 else:
-                    os.environ["REWIND_HOME"] = prev_home
+                    os.environ["FALSUM_HOME"] = prev_home
 
 
 if __name__ == "__main__":

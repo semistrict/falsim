@@ -1,8 +1,8 @@
 """End-to-end Python SDK test for Cluster.explore warm-root caching over
-`rewind cluster serve`.
+`falsum cluster serve`.
 
-Skips cleanly unless `/dev/kvm`, `REWIND_BIN`, `REWIND_KERNEL`, and
-`REWIND_INITRD` are available.
+Skips cleanly unless `/dev/kvm`, `FALSUM_BIN`, `FALSUM_KERNEL`, and
+`FALSUM_INITRD` are available.
 """
 
 import asyncio
@@ -18,28 +18,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def _e2e_prereqs():
     if not os.path.exists("/dev/kvm"):
         return None
-    rewind_bin = os.environ.get("REWIND_BIN")
-    kernel = os.environ.get("REWIND_KERNEL")
-    initrd = os.environ.get("REWIND_INITRD")
-    if not (rewind_bin and kernel and initrd):
+    falsum_bin = os.environ.get("FALSUM_BIN")
+    kernel = os.environ.get("FALSUM_KERNEL")
+    initrd = os.environ.get("FALSUM_INITRD")
+    if not (falsum_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(rewind_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return rewind_bin
+    return falsum_bin
 
 
 class ExploreWarmCacheE2ETest(unittest.TestCase):
     def test_warm_cache_matches_cold_boot_end_to_end(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
-            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
+            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
 
-        from rewind import Cluster
+        from falsum import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="rewind-sdk-warm-cache-") as tmp:
-                prev_home = os.environ.get("REWIND_HOME")
-                os.environ["REWIND_HOME"] = tmp
+            with tempfile.TemporaryDirectory(prefix="falsum-sdk-warm-cache-") as tmp:
+                prev_home = os.environ.get("FALSUM_HOME")
+                os.environ["FALSUM_HOME"] = tmp
                 try:
                     c = Cluster(
                         "sdk-warm-cache",
@@ -49,7 +49,7 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                         max_virtual_ms=2000,
                         seed=42,
                         epoch=1_700_000_000,
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                     )
                     c.add_node(
                         "srv",
@@ -188,9 +188,9 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                         )
                 finally:
                     if prev_home is None:
-                        os.environ.pop("REWIND_HOME", None)
+                        os.environ.pop("FALSUM_HOME", None)
                     else:
-                        os.environ["REWIND_HOME"] = prev_home
+                        os.environ["FALSUM_HOME"] = prev_home
 
         asyncio.run(_run())
 

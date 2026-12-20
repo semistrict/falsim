@@ -1,35 +1,35 @@
 # Time inside the VM
 
-Rewind replays a run exactly, so the programs inside the VM cannot read your
+Falsum replays a run exactly, so the programs inside the VM cannot read your
 machine's real clock: two runs would see different times and could go
-different ways. Rewind keeps a clock of its own for the VM instead, in one of
+different ways. Falsum keeps a clock of its own for the VM instead, in one of
 two ways. This page explains both, and the one setting AMD machines need. The
-site publishes it at <https://rewindvm.dev/counter-time.html>, the link
-`rewind` prints.
+site publishes it at <https://github.com/semistrict/falsum/blob/main/docs/pmu.md>, the link
+`falsum` prints.
 
 ## The short version
 
-- **Intel:** nothing to do. Rewind uses counter time. On a hybrid Intel CPU,
+- **Intel:** nothing to do. Falsum uses counter time. On a hybrid Intel CPU,
   with performance and efficient cores, it counts on every kind of core and
   adds the counts up, and the self-test runs on each kind: they must all
   count the same for runs to use counter time.
-- **AMD Ryzen or EPYC:** run `sudo rewind pmu enable` once after each boot,
-  or turn on the NixOS setting below. Until then Rewind records with exit
+- **AMD Ryzen or EPYC:** run `sudo falsum pmu enable` once after each boot,
+  or turn on the NixOS setting below. Until then Falsum records with exit
   time and prints:
 
   ```console
-  rewind: recording with exit time: this AMD CPU's branch counter is not exact until rr's workaround is set. ...
+  falsum: recording with exit time: this AMD CPU's branch counter is not exact until rr's workaround is set. ...
   ```
 
   Runs still work and still replay exactly. What changes is how the VM's
   clock moves.
 
-- `rewind pmu status` says which clock your runs will use.
+- `falsum pmu status` says which clock your runs will use.
 
 ## What the two clocks do
 
-Rewind sees the VM only at the points where the VM stops and hands control to
-Rewind: a system call that reports a file or a process, a read of the clock,
+Falsum sees the VM only at the points where the VM stops and hands control to
+Falsum: a system call that reports a file or a process, a read of the clock,
 going idle. Each of those points is a step. Steps happen at the same places
 in every run, so a clock that moves only at steps is the same in every run.
 
@@ -41,7 +41,7 @@ a second of real time sees a few microseconds pass.
 
 **Counter time** also adds the work done since the last step. Your CPU's
 performance counter counts the conditional branches the VM's programs run,
-and each one adds a nanosecond. Rewind reads the count only at steps, so it
+and each one adds a nanosecond. Falsum reads the count only at steps, so it
 is the same in every run, as long as the counter counts exactly.
 
 Building GNU hello in the VM shows the difference:
@@ -74,26 +74,26 @@ debugger, has the same problem and documents the same fix: set bit 54 of the
 model-specific register `0xc0011020` on every CPU, which turns that
 speculation off.
 
-`sudo rewind pmu enable` makes that change:
+`sudo falsum pmu enable` makes that change:
 
 ```console
-$ sudo rewind pmu enable
+$ sudo falsum pmu enable
 set the branch counter workaround on 16 CPUs, until reboot
 ```
 
 It needs root, because it writes the register through `/dev/cpu/*/msr`, and
 it lasts until you reboot. It changes how the CPU speculates for every
-program on the machine; Rewind has not measured what that costs them. It
-also leaves a note in `/run/rewind/amd-branch-workaround`. Reading the
-register back needs root too, and the note is how Rewind, running as you,
+program on the machine; Falsum has not measured what that costs them. It
+also leaves a note in `/run/falsum/amd-branch-workaround`. Reading the
+register back needs root too, and the note is how Falsum, running as you,
 knows the setting is on.
 
 ## Checking
 
 ```console
-$ rewind pmu status
+$ falsum pmu status
 cpu: AMD Zen (family 25)
-amd workaround (MSR 0xc0011020 bit 54): set by `rewind pmu enable` this boot
+amd workaround (MSR 0xc0011020 bit 54): set by `falsum pmu enable` this boot
 perf_event_paranoid: 2
 probe branches: 3000000 branches, as built
 probe locked: 2000000 branches, as built
@@ -109,36 +109,36 @@ branch count at every step. It also runs four probes, loops whose branch
 counts are known from how they are written, and the counter must read
 exactly those counts. A counter can agree with itself and still count the
 wrong branches; a run recorded with it would replay differently on another
-machine. Rewind uses counter time when the self-test
+machine. Falsum uses counter time when the self-test
 passes and, on AMD, the setting is on. On AMD the self-test alone is not
-enough: without the setting, its two runs sometimes agree by chance. Rewind
-remembers the verdict until the next boot, and `rewind pmu status` runs the
+enough: without the setting, its two runs sometimes agree by chance. Falsum
+remembers the verdict until the next boot, and `falsum pmu status` runs the
 test again.
 
 ## Every boot on NixOS
 
-Use the flake's `programs.rewind` module:
+Use the flake's `programs.falsum` module:
 
 ```nix
-inputs.rewind.url = "github:fzakaria/rewindvm";
+inputs.falsum.url = "github:semistrict/falsum";
 
-# in your configuration, with inputs.rewind.nixosModules.default imported
-programs.rewind.enable = true;
-programs.rewind.amdBranchCounterWorkaround = true;
+# in your configuration, with inputs.falsum.nixosModules.default imported
+programs.falsum.enable = true;
+programs.falsum.amdBranchCounterWorkaround = true;
 ```
 
-The module loads the `msr` kernel module and runs `rewind pmu enable` at
-boot. It also puts `/run/rewind`, where `rewind pmu enable` notes the
-setting, in Nix's build sandbox, so a derivation that runs Rewind in its
-build gets counter time too. With `programs.rewind.systemFeature` set, it
-also runs `rewind pmu selftest` at boot, which keeps the verdict of the
-self-test in `/run/rewind/pmu-selftest` for every user, so builds do not
+The module loads the `msr` kernel module and runs `falsum pmu enable` at
+boot. It also puts `/run/falsum`, where `falsum pmu enable` notes the
+setting, in Nix's build sandbox, so a derivation that runs Falsum in its
+build gets counter time too. With `programs.falsum.systemFeature` set, it
+also runs `falsum pmu selftest` at boot, which keeps the verdict of the
+self-test in `/run/falsum/pmu-selftest` for every user, so builds do not
 run the self-test again.
 
 ## Choosing yourself
 
-`--clock exits` or `--clock branches` on `rewind run`, `nix` or `check`
-overrides Rewind's choice. `--clock branches` refuses where the counter is
+`--clock exits` or `--clock branches` on `falsum run`, `nix` or `check`
+overrides Falsum's choice. `--clock branches` refuses where the counter is
 not exact this boot, rather than record a run that would not replay. A run
 remembers its clock and replays with it. A
 run recorded with counter time replays exactly only on a machine whose

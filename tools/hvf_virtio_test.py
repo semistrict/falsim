@@ -7,9 +7,9 @@ Exercises:
      durable writes across crash/restart, virtio-console RX + raw TX,
      virtio-rng determinism & seed divergence, virtio-net, virtio-fs DAX,
      v10 snapshot save/reopen, and replay(machine="every").
-  2. L1 HVF standalone (virtio_devices=True): rewind run, replay --machine every,
+  2. L1 HVF standalone (virtio_devices=True): falsum run, replay --machine every,
      cat, files, and interactive shell over virtio-console.
-  3. L1 HVF with nested_kvm=True + L2 Nested Rewind matrix: verifies L1's own
+  3. L1 HVF with nested_kvm=True + L2 Nested Falsum matrix: verifies L1's own
      VirtIO devices alongside nested_kvm, L2 standalone (vGICv3 + virtio-console
      + virtio-rng + replay/cat/files/shell), L2 2-node cluster (virtio-blk,
      virtio-console, virtio-rng, virtio-net, virtio-fs + L2 cluster replay),
@@ -29,9 +29,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-from rewind import Cluster
+from falsum import Cluster
 
-VIRTIO_V2_SCRIPT = REPO_ROOT / "crates" / "rewind-core" / "tests" / "guest" / "virtio_v2_e2e.sh"
+VIRTIO_V2_SCRIPT = REPO_ROOT / "crates" / "falsum-core" / "tests" / "guest" / "virtio_v2_e2e.sh"
 GUEST_DIR = Path(__file__).resolve().parent / "guest"
 
 
@@ -46,7 +46,7 @@ async def wait_for_log(node, needle: str, cluster: Cluster, max_steps: int = 300
 
 
 async def run_l1_virtio_v2_once(
-    rewind_bin: str, tag: str, seed: int, snap_path: Path | None
+    falsum_bin: str, tag: str, seed: int, snap_path: Path | None
 ) -> tuple[str, str]:
     script_text = VIRTIO_V2_SCRIPT.read_text()
     peer_text = (GUEST_DIR / "hvf_l1_net_peer.sh").read_text()
@@ -56,7 +56,7 @@ async def run_l1_virtio_v2_once(
         seed=seed,
         epoch=1_700_000_000,
         keyframes=True,
-        rewind_bin=rewind_bin,
+        falsum_bin=falsum_bin,
     ) as c:
         n0 = c.add_node(
             "n0",
@@ -93,7 +93,7 @@ async def run_l1_virtio_v2_once(
 
         out = "\n".join(await n0.logs())
         assert "VIRTIO_BLK_SIZE=32768" in out, out
-        assert "VIRTIO_BLK_SERIAL=rewind-vda" in out, out
+        assert "VIRTIO_BLK_SERIAL=falsum-vda" in out, out
         assert "CONSOLE_RX=PING-VIRTIO-CONSOLE" in out, out
         assert "POST_CRASH_PERSISTED=durable-virtio-blk" in out, out
         assert "POST_CRASH_UNFLUSHED=dropped" in out, out
@@ -115,19 +115,19 @@ async def run_l1_virtio_v2_once(
         return rng_hex, out
 
 
-async def test_l1_hvf_virtio_v2(rewind_bin: str) -> None:
+async def test_l1_hvf_virtio_v2(falsum_bin: str) -> None:
     print("=== [Suite 1] L1 HVF VirtIO v2 (blk/console/rng/net/fs + crash + replay) ===")
-    with tempfile.TemporaryDirectory(prefix="rewind-hvf-s1-") as td:
+    with tempfile.TemporaryDirectory(prefix="falsum-hvf-s1-") as td:
         snap_path = Path(td) / "pre-crash.rwcsnap"
-        rng1, out1 = await run_l1_virtio_v2_once(rewind_bin, "hvf-v2-s42-a", 42, snap_path)
-        rng2, out2 = await run_l1_virtio_v2_once(rewind_bin, "hvf-v2-s42-b", 42, None)
-        rng3, _ = await run_l1_virtio_v2_once(rewind_bin, "hvf-v2-s99", 99, None)
+        rng1, out1 = await run_l1_virtio_v2_once(falsum_bin, "hvf-v2-s42-a", 42, snap_path)
+        rng2, out2 = await run_l1_virtio_v2_once(falsum_bin, "hvf-v2-s42-b", 42, None)
+        rng3, _ = await run_l1_virtio_v2_once(falsum_bin, "hvf-v2-s99", 99, None)
         assert rng1 == rng2 and out1 == out2, "L1 HVF virtio-rng/output must be deterministic"
         assert rng1 != rng3, "L1 HVF virtio-rng must differ across seeds"
 
         # Verify v10 persistent snapshot reopen restores VirtIO v2 state cleanly.
         async with await Cluster.from_snapshot(
-            str(snap_path), name="hvf-v2-reopen", keyframes=True, rewind_bin=rewind_bin
+            str(snap_path), name="hvf-v2-reopen", keyframes=True, falsum_bin=falsum_bin
         ) as c2:
             n0_reopen = c2.node("n0")
             await n0_reopen.crash()
@@ -140,14 +140,14 @@ async def test_l1_hvf_virtio_v2(rewind_bin: str) -> None:
             reopen_replay = await c2.replay(machine="every")
             assert reopen_replay["identical"] is True, reopen_replay
         # Verify blank disk_mib + disk_mount="/data" auto-formats ext4 via
-        # bundled /rewind/tools/mke2fs and persists across crash/restart.
+        # bundled /falsum/tools/mke2fs and persists across crash/restart.
         ext4_script = (GUEST_DIR / "hvf_l1_ext4_autoformat.sh").read_text()
         async with Cluster(
             "hvf-mke2fs-autoformat",
             seed=42,
             epoch=1_700_000_000,
             keyframes=True,
-            rewind_bin=rewind_bin,
+            falsum_bin=falsum_bin,
         ) as c_ext4:
             n_ext4 = c_ext4.add_node(
                 "n0",
@@ -179,13 +179,13 @@ async def test_l1_hvf_virtio_v2(rewind_bin: str) -> None:
     print("Suite 1 PASSED")
 
 
-def test_l1_hvf_standalone(rewind_bin: str, busybox_erofs: Path) -> None:
+def test_l1_hvf_standalone(falsum_bin: str, busybox_erofs: Path) -> None:
     print("=== [Suite 2] L1 HVF Standalone (virtio-console/rng + replay/cat/files/shell) ===")
-    with tempfile.TemporaryDirectory(prefix="rewind-hvf-s2-") as td:
-        env = dict(os.environ, REWIND_HOME=td)
+    with tempfile.TemporaryDirectory(prefix="falsum-hvf-s2-") as td:
+        env = dict(os.environ, FALSUM_HOME=td)
         subprocess.run(
             [
-                rewind_bin,
+                falsum_bin,
                 "run",
                 "--root",
                 str(busybox_erofs),
@@ -204,19 +204,19 @@ def test_l1_hvf_standalone(rewind_bin: str, busybox_erofs: Path) -> None:
         assert manifest["spec"]["virtio_devices"] is True, manifest["spec"]
         steps = str(manifest["outcome"]["step"])
 
-        subprocess.run([rewind_bin, "replay", run_id, "--machine", "every"], env=env, check=True)
+        subprocess.run([falsum_bin, "replay", run_id, "--machine", "every"], env=env, check=True)
         cat_out = subprocess.check_output(
-            [rewind_bin, "cat", run_id, steps, "/tmp/probe.txt"], env=env, text=True
+            [falsum_bin, "cat", run_id, steps, "/tmp/probe.txt"], env=env, text=True
         ).strip()
         assert cat_out == "hello-hvf", cat_out
 
         files_out = subprocess.check_output(
-            [rewind_bin, "files", run_id, steps, "/tmp"], env=env, text=True
+            [falsum_bin, "files", run_id, steps, "/tmp"], env=env, text=True
         )
         assert "probe.txt" in files_out, files_out
 
         shell_out = subprocess.check_output(
-            [rewind_bin, "shell", run_id, steps],
+            [falsum_bin, "shell", run_id, steps],
             input="cat /tmp/probe.txt\necho HVF_S2_SHELL_OK\nexit\n",
             env=env,
             text=True,
@@ -225,20 +225,20 @@ def test_l1_hvf_standalone(rewind_bin: str, busybox_erofs: Path) -> None:
     print("Suite 2 PASSED")
 
 
-def test_l1_hvf_determinism_probe(rewind_bin: str, probe_erofs: Path) -> None:
+def test_l1_hvf_determinism_probe(falsum_bin: str, probe_erofs: Path) -> None:
     print("=== [Suite 2b] L1 HVF Guest Determinism Probe (EL0 counters, sysgenid reseed, UFFD WP, CMA) ===")
-    with tempfile.TemporaryDirectory(prefix="rewind-hvf-det-") as td:
+    with tempfile.TemporaryDirectory(prefix="falsum-hvf-det-") as td:
         home_a = Path(td) / "home-a"
         home_b = Path(td) / "home-b"
         home_a.mkdir()
         home_b.mkdir()
 
         def run_probe(name: str, seed: int, home_dir: Path) -> tuple[str, str]:
-            env = dict(os.environ, REWIND_HOME=str(home_dir))
+            env = dict(os.environ, FALSUM_HOME=str(home_dir))
             before = {p.name for p in (home_dir / "runs").iterdir()} if (home_dir / "runs").exists() else set()
             out = subprocess.check_output(
                 [
-                    rewind_bin,
+                    falsum_bin,
                     "run",
                     "--root",
                     str(probe_erofs),
@@ -266,7 +266,7 @@ def test_l1_hvf_determinism_probe(rewind_bin: str, probe_erofs: Path) -> None:
         run_a, out_a = run_probe("hvf-det-s42-a", 42, home_a)
         run_b, out_b = run_probe("hvf-det-s42-b", 42, home_b)
         run_c, out_c = run_probe("hvf-det-s99", 99, home_a)
-        env = dict(os.environ, REWIND_HOME=str(home_a))
+        env = dict(os.environ, FALSUM_HOME=str(home_a))
         home_dir = home_a
 
         for marker in (
@@ -284,13 +284,13 @@ def test_l1_hvf_determinism_probe(rewind_bin: str, probe_erofs: Path) -> None:
         assert field(out_a, "GETRANDOM=") != field(out_c, "GETRANDOM="), (
             "different-seed HVF runs must produce different getrandom bytes"
         )
-        subprocess.run([rewind_bin, "replay", run_a, "--machine", "every"], env=env, check=True)
+        subprocess.run([falsum_bin, "replay", run_a, "--machine", "every"], env=env, check=True)
 
         # Find the step of PRE_FORK_GEN=0 and fork mid-flight with a new seed
         # to verify the HVF reseed interrupt bumps /dev/sysgenid 0 -> 1 across
         # mmap, poll, read, and a dup'd fd sharing the same open description.
         step_log = subprocess.check_output(
-            [rewind_bin, "log", run_a, "--steps"],
+            [falsum_bin, "log", run_a, "--steps"],
             env=env,
             text=True,
         )
@@ -301,7 +301,7 @@ def test_l1_hvf_determinism_probe(rewind_bin: str, probe_erofs: Path) -> None:
         before_fork = {p.name for p in (home_dir / "runs").iterdir()}
         fork_out = subprocess.check_output(
             [
-                rewind_bin,
+                falsum_bin,
                 "fork",
                 run_a,
                 str(fork_step),
@@ -322,15 +322,15 @@ def test_l1_hvf_determinism_probe(rewind_bin: str, probe_erofs: Path) -> None:
         assert field(fork_out, "POST_GETRANDOM=") != field(out_a, "POST_GETRANDOM="), (
             "reseeded HVF fork must produce different post-fork getrandom bytes"
         )
-        subprocess.run([rewind_bin, "replay", fork_id, "--machine", "every"], env=env, check=True)
+        subprocess.run([falsum_bin, "replay", fork_id, "--machine", "every"], env=env, check=True)
     print("Suite 2b PASSED")
 
 
 def build_nested_payload_tar(
-    out_path: Path, linux_rewind: Path, kernel: Path, initrd: Path, busybox_erofs: Path
+    out_path: Path, linux_falsum: Path, kernel: Path, initrd: Path, busybox_erofs: Path
 ) -> None:
     with tarfile.open(out_path, "w") as tf:
-        tf.add(linux_rewind, arcname="rewind")
+        tf.add(linux_falsum, arcname="falsum")
         tf.add(kernel, arcname="Image")
         tf.add(initrd, arcname="initrd")
         tf.add(busybox_erofs, arcname="busybox.erofs")
@@ -342,12 +342,12 @@ def build_nested_payload_tar(
 
 
 async def test_nested_l2_virtio_matrix(
-    rewind_bin: str, linux_rewind: Path, kernel: Path, initrd: Path, busybox_erofs: Path
+    falsum_bin: str, linux_falsum: Path, kernel: Path, initrd: Path, busybox_erofs: Path
 ) -> None:
-    print("=== [Suite 3] L1 HVF (nested_kvm=True) + L2 Nested Rewind VirtIO Matrix ===")
-    with tempfile.TemporaryDirectory(prefix="rewind-hvf-s3-") as td:
+    print("=== [Suite 3] L1 HVF (nested_kvm=True) + L2 Nested Falsum VirtIO Matrix ===")
+    with tempfile.TemporaryDirectory(prefix="falsum-hvf-s3-") as td:
         payload_tar = Path(td) / "nested-payload.tar"
-        build_nested_payload_tar(payload_tar, linux_rewind, kernel, initrd, busybox_erofs)
+        build_nested_payload_tar(payload_tar, linux_falsum, kernel, initrd, busybox_erofs)
 
         l2_cluster_spec = json.loads((GUEST_DIR / "l2_cluster.json").read_text())
         node_scripts = {
@@ -369,7 +369,7 @@ async def test_nested_l2_virtio_matrix(
             seed=42,
             epoch=1_700_000_000,
             keyframes=True,
-            rewind_bin=rewind_bin,
+            falsum_bin=falsum_bin,
         ) as c:
             n0 = c.add_node(
                 "n0",
@@ -419,17 +419,17 @@ async def test_nested_l2_virtio_matrix(
 
 
 async def main() -> None:
-    rewind_bin = os.environ["REWIND_BIN"]
-    kernel = Path(os.environ["REWIND_KERNEL"])
-    initrd = Path(os.environ["REWIND_INITRD"])
-    busybox_erofs = Path(os.environ["REWIND_TEST_EROFS"])
-    linux_rewind = Path(os.environ["REWIND_LINUX_BIN"])
-    determinism_probe_erofs = Path(os.environ["REWIND_DETERMINISM_PROBE_EROFS"])
+    falsum_bin = os.environ["FALSUM_BIN"]
+    kernel = Path(os.environ["FALSUM_KERNEL"])
+    initrd = Path(os.environ["FALSUM_INITRD"])
+    busybox_erofs = Path(os.environ["FALSUM_TEST_EROFS"])
+    linux_falsum = Path(os.environ["FALSUM_LINUX_BIN"])
+    determinism_probe_erofs = Path(os.environ["FALSUM_DETERMINISM_PROBE_EROFS"])
 
-    await test_l1_hvf_virtio_v2(rewind_bin)
-    test_l1_hvf_standalone(rewind_bin, busybox_erofs)
-    test_l1_hvf_determinism_probe(rewind_bin, determinism_probe_erofs)
-    await test_nested_l2_virtio_matrix(rewind_bin, linux_rewind, kernel, initrd, busybox_erofs)
+    await test_l1_hvf_virtio_v2(falsum_bin)
+    test_l1_hvf_standalone(falsum_bin, busybox_erofs)
+    test_l1_hvf_determinism_probe(falsum_bin, determinism_probe_erofs)
+    await test_nested_l2_virtio_matrix(falsum_bin, linux_falsum, kernel, initrd, busybox_erofs)
     print("ALL HVF + NESTED L2 VIRTIO SUITES PASSED")
 
 

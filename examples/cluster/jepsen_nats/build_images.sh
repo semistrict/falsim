@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the two EROFS guest images required by `examples/cluster/jepsen_nats.py`:
-#   1. `target/<arch>-erofs/nats-2.12.1.erofs`  — unmodified official NATS 2.12.1
-#   2. `target/<arch>-erofs/jepsen-nats.erofs`  — OpenJDK 21 + pre-built AOT uberjar
-#                                                 (jepsen 0.3.10 + jnats 2.24.1 + jepsen.rewind)
+#   1. `target/<arch>-erofs/nats-2.12.1.erofs`  - unmodified official NATS 2.12.1
+#   2. `target/<arch>-erofs/jepsen-nats.erofs`  - OpenJDK 21 + pre-built AOT uberjar
+#                                                 (jepsen 0.3.10 + jnats 2.24.1 + jepsen.falsum)
 #
 # Usage:
 #   examples/cluster/jepsen_nats/build_images.sh
@@ -43,7 +43,7 @@ if [ "${REBUILD_ALL:-0}" = "1" ] || [ ! -f "${OUT_DIR}/nats-${NATS_VERSION}.erof
   echo "Downloading NATS ${NATS_VERSION} (${NATS_ARCH})..."
   curl -fsSL -o "${TMP_DIR}/${NATS_TGZ}" "${NATS_URL}"
   tar -xzf "${TMP_DIR}/${NATS_TGZ}" -C "${TMP_DIR}"
-  NATS_BIN="$(find "${TMP_DIR}" -name nats-server -type f | head -n 1)"
+  NATS_BIN="$(find "${TMP_DIR}" -name nats-server -type f | sed -n '1p')"
   cp "${NATS_BIN}" "${TMP_DIR}/nats-server"
   chmod +x "${TMP_DIR}/nats-server"
 
@@ -71,7 +71,7 @@ else
   echo "Reusing existing ${OUT_DIR}/nats-${NATS_VERSION}.erofs (set REBUILD_ALL=1 to rebuild)"
 fi
 
-# 2. Build standalone AOT Jepsen uberjar (jepsen 0.3.10 + jnats 2.24.1 + jepsen.rewind)
+# 2. Build standalone AOT Jepsen uberjar (jepsen 0.3.10 + jnats 2.24.1 + jepsen.falsum)
 #    and pack into jepsen-nats.erofs with OpenJDK 21 headless.
 echo "Building Jepsen uberjar & packing ${OUT_DIR}/jepsen-nats.erofs via Docker (${DOCKER_PLATFORM})..."
 mkdir -p "${HOME}/.m2"

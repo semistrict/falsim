@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Guest workload using the Rewind SDK (`from rewind.guest import meta, signal, barrier`)."""
+"""Guest workload using the Falsum SDK (`from falsum.guest import meta, signal, barrier`)."""
 
 import asyncio
 import sys
 from pathlib import Path
 
 BUILD_DIR = Path(__file__).resolve().parent
-PKG_DIR = BUILD_DIR / "rewind"
+PKG_DIR = BUILD_DIR / "falsum"
 if not PKG_DIR.exists():
     PKG_DIR.mkdir(exist_ok=True)
-    for src in BUILD_DIR.glob("rewind__*.py"):
-        (PKG_DIR / src.name.removeprefix("rewind__")).write_bytes(src.read_bytes())
+    for src in BUILD_DIR.glob("falsum__*.py"):
+        (PKG_DIR / src.name.removeprefix("falsum__")).write_bytes(src.read_bytes())
 sys.path.insert(0, str(BUILD_DIR))
 
-from rewind.guest import barrier, meta, signal
+from falsum.guest import barrier, meta, signal
 
 
 async def main() -> None:

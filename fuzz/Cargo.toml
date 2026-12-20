@@ -3,7 +3,7 @@
 # the ELF files it maps. A workspace of its own, outside the engine's, so
 # its dependencies and builds stay out of the engine's (see README.md).
 [package]
-name = "rewind-fuzz"
+name = "falsum-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -15,12 +15,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-rewind-core = { path = "../crates/rewind-core" }
-rewind-trace = { path = "../crates/rewind-trace" }
-
-# As the engine's workspace patches it (../Cargo.toml).
-[patch.crates-io]
-nix-derivation = { git = "https://github.com/cachix/nix-derivation", rev = "e02e776cce1dc1e6d432b8cb3460026e7c76def4" }
+falsum-core = { path = "../crates/falsum-core" }
+falsum-trace = { path = "../crates/falsum-trace" }
 
 [[bin]]
 name = "trace"

@@ -1,12 +1,12 @@
 # `nix flake check`: everything CI asserts, offline.
 {
   pkgs,
-  rewind,
+  falsum,
   kernel,
   guest,
   gdb,
   module,
-  rewindLib,
+  falsumLib,
 }:
 let
   # A NixOS system with every option of the module turned on, evaluated
@@ -16,9 +16,9 @@ let
     modules = [
       module
       {
-        programs.rewind.enable = true;
-        programs.rewind.amdBranchCounterWorkaround = true;
-        programs.rewind.systemFeature = "amd";
+        programs.falsum.enable = true;
+        programs.falsum.amdBranchCounterWorkaround = true;
+        programs.falsum.systemFeature = "amd";
         boot.loader.grub.enable = false;
         fileSystems."/" = {
           device = "none";
@@ -30,7 +30,7 @@ let
   };
 
   # A root filesystem of static busybox, for the determinism check.
-  busyboxRoot = pkgs.runCommand "rewind-busybox-root" { } ''
+  busyboxRoot = pkgs.runCommand "falsum-busybox-root" { } ''
     mkdir -p $out/bin
     cp ${pkgs.pkgsStatic.busybox}/bin/busybox $out/bin/
     for tool in sh echo cat head od sleep seq nproc grep taskset mkdir; do
@@ -50,7 +50,7 @@ let
   # and runs an int3 of its own, then calls the same function and six
   # others itself.
   gdbRoot =
-    pkgs.runCommand "rewind-gdb-root"
+    pkgs.runCommand "falsum-gdb-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -630,7 +630,7 @@ let
   # job to a pool whose worker thread prints it. The sources are in the
   # root under /src, the directory their DWARF names, so the VM has them.
   whereRoot =
-    pkgs.runCommand "rewind-where-root"
+    pkgs.runCommand "falsum-where-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -699,11 +699,11 @@ let
     }
   '';
 
-  # A debuginfod server for checks.answers, started as `rewind gdb`
+  # A debuginfod server for checks.answers, started as `falsum gdb`
   # starts nixseparatedebuginfod2, on the socket handed to it as
   # descriptor 3: it serves each source file answersServed has, by the
   # path the DWARF gives it, and nothing else.
-  answersServer = pkgs.writeScript "rewind-answers-debuginfod" ''
+  answersServer = pkgs.writeScript "falsum-answers-debuginfod" ''
     #!${pkgs.python3}/bin/python3
     import http.server
     import os
@@ -742,7 +742,7 @@ let
   # exits 3. The thread's source is answersServed's, compiled outside the
   # root.
   answersRoot =
-    pkgs.runCommand "rewind-answers-root"
+    pkgs.runCommand "falsum-answers-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -782,23 +782,23 @@ let
     function = "worker";
   };
 
-  # What checks.answers checks: `rewind export --with-answers`. The program
+  # What checks.answers checks: `falsum export --with-answers`. The program
   # in answersRoot writes a report, prints from a thread and exits 3; a
   # bookmark marks the thread's write. The export with answers answers
   # at the failing step and at the bookmark: the thread at the bookmark
-  # is located in its function, as `rewind where` locates it, and the
+  # is located in its function, as `falsum where` locates it, and the
   # report reads back from its member whole at the failing step. An
   # export without --with-answers carries no answers. The thread's source
   # comes from a debuginfod server into the client's cache under the home
-  # directory; the export, and `rewind where --json`, name it as its
+  # directory; the export, and `falsum where --json`, name it as its
   # DWARF does and name no path under the home directories. The answers
   # are the same worked on one at a time as four at a time. Boots the VM,
   # so it needs /dev/kvm.
   answersExport =
-    pkgs.runCommand "rewind-answers"
+    pkgs.runCommand "falsum-answers"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           pkgs.jq
           pkgs.zstd
@@ -806,7 +806,7 @@ let
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # gdb's debuginfod client keeps what it fetches in the home
         # directory's cache, as on a person's machine.
         export HOME=$TMPDIR/home
@@ -814,27 +814,27 @@ let
         mkdir -p $XDG_CACHE_HOME
         # A debuginfod server of the thread's source alone: without a
         # network, each of gdb's questions to another waits out a timeout.
-        export REWIND_DEBUGINFOD=${answersServer}
+        export FALSUM_DEBUGINFOD=${answersServer}
 
-        rewind run -q --clock exits --name report --root ${answersRoot} -- /bin/report || true
-        step=$(rewind events report | grep 'write(1, "worker' | awk '{print $1}')
-        dir=$(dirname "$(grep -l '"name": "report"' $REWIND_HOME/runs/*/manifest.json)")
+        falsum run -q --clock exits --name report --root ${answersRoot} -- /bin/report || true
+        step=$(falsum events report | grep 'write(1, "worker' | awk '{print $1}')
+        dir=$(dirname "$(grep -l '"name": "report"' $FALSUM_HOME/runs/*/manifest.json)")
         echo "{\"version\": 1, \"marks\": [{\"step\": $step, \"note\": \"the write\"}]}" \
           > $dir/bookmarks.json
 
         mkdir -p $out
-        rewind export report --with-answers -o $out/report.rwd
-        rewind export report -o plain.rwd
-        if zstd -dc plain.rwd | tar -t | grep -qx answers.json; then exit 1; fi
-        zstd -dc $out/report.rwd | tar -t | tee members
+        falsum export report --with-answers -o $out/report.fls
+        falsum export report -o plain.fls
+        if zstd -dc plain.fls | tar -t | grep -qx answers.json; then exit 1; fi
+        zstd -dc $out/report.fls | tar -t | tee members
         grep -qx summary.txt members
-        zstd -dc $out/report.rwd | tar -xO answers.json > answers.json
+        zstd -dc $out/report.fls | tar -xO answers.json > answers.json
         head -c 4000 answers.json
         echo
 
         # The failing step and the bookmark, the thread at the bookmark in
         # its function, and the report at the failing step.
-        failing=$( (rewind summary report || true) | sed -n 's/^failing step: \([0-9]*\),.*/\1/p')
+        failing=$( (falsum summary report || true) | sed -n 's/^failing step: \([0-9]*\),.*/\1/p')
         jq -e --argjson s "$step" --argjson f "$failing" \
           '[.steps[].step] == ([$s, $f] | sort)' answers.json
         jq -e --argjson s "$step" --arg function ${answersReport.function} \
@@ -845,12 +845,12 @@ let
           '.steps[] | select(.step == $f) | .files[] | select(.path == $path and .kept == "whole")
             | .member' answers.json)
         printf '${answersReport.bytes}' > expected
-        zstd -dc $out/report.rwd | tar -xO "$member" | cmp - expected
+        zstd -dc $out/report.fls | tar -xO "$member" | cmp - expected
 
         # The thread's source, fetched into the client's cache, by the
         # name its DWARF gives it, with its text; and no path under the
-        # home directories, in the export or in `rewind where --json`.
-        rewind where report "$step" --json > where.json
+        # home directories, in the export or in `falsum where --json`.
+        falsum where report "$step" --json > where.json
         for answer in answers.json where.json; do
           jq -r '.. | objects | select(has("frames") and has("chosen") and .chosen != null)
             | .frames[.chosen].fullname' $answer
@@ -859,7 +859,7 @@ let
               | select(.chosen != null and .frames[.chosen].function == $function)]
             | length > 0 and all(.[]; .frames[.chosen].fullname == "/served/worker.c"
               and (.files["/served/worker.c"].text | contains("worker wrote the report")))' $answer
-          for home in "$HOME" "$XDG_CACHE_HOME" "$REWIND_HOME" debuginfod_client; do
+          for home in "$HOME" "$XDG_CACHE_HOME" "$FALSUM_HOME" debuginfod_client; do
             if grep -F "$home" $answer; then
               echo "$answer names $home"
               exit 1
@@ -869,11 +869,11 @@ let
 
         # The same answers, worked on one at a time and four at a time.
         mkdir answers-default
-        zstd -dc $out/report.rwd | tar -x -C answers-default --wildcards 'answers*'
+        zstd -dc $out/report.fls | tar -x -C answers-default --wildcards 'answers*'
         for workers in 1 4; do
-          REWIND_ANSWER_WORKERS=$workers rewind export report --with-answers -o workers-$workers.rwd
+          FALSUM_ANSWER_WORKERS=$workers falsum export report --with-answers -o workers-$workers.fls
           mkdir answers-$workers
-          zstd -dc workers-$workers.rwd | tar -x -C answers-$workers --wildcards 'answers*'
+          zstd -dc workers-$workers.fls | tar -x -C answers-$workers --wildcards 'answers*'
           diff -r answers-default answers-$workers
         done
       '';
@@ -882,9 +882,9 @@ let
   # under a long directory, whose 12 workers each open a file 600 times,
   # each open and close a step, then sleep while main joins them, so the
   # CPU sits idle with every thread alive. The sources are at /src in the
-  # VM only, so `rewind where` asks the VM for all 200 paths at once.
+  # VM only, so `falsum where` asks the VM for all 200 paths at once.
   idleRoot =
-    pkgs.runCommand "rewind-idle-root"
+    pkgs.runCommand "falsum-idle-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -941,7 +941,7 @@ let
   # same paths as this machine.
   reloadRoot =
     let
-      programs = pkgs.runCommandCC "rewind-reload-programs" { dontStrip = true; } ''
+      programs = pkgs.runCommandCC "falsum-reload-programs" { dontStrip = true; } ''
         mkdir -p $out/bin $out/lib $out/src
         cd $out/src
         cat > first.c <<'EOF'
@@ -989,7 +989,7 @@ let
       '';
       closure = pkgs.closureInfo { rootPaths = [ programs ]; };
     in
-    pkgs.runCommand "rewind-reload-root" { } ''
+    pkgs.runCommand "falsum-reload-root" { } ''
       mkdir -p $out/bin $out/nix/store
       while read -r path; do
         cp -a "$path" $out/nix/store/
@@ -1006,7 +1006,7 @@ let
   # write it, after main had returned. The source is in the root under
   # /src, the directory its DWARF names.
   raceRoot =
-    pkgs.runCommand "rewind-race-root"
+    pkgs.runCommand "falsum-race-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -1058,7 +1058,7 @@ let
   # program then exits 2 when a byte from getrandom is odd, so the run's
   # seed alone decides how it ends.
   handoffRaceRoot =
-    pkgs.runCommand "rewind-handoff-race-root"
+    pkgs.runCommand "falsum-handoff-race-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
       }
@@ -1135,10 +1135,10 @@ let
   # atomic load and a separate atomic store, making no system call between
   # them. Without points the guest never switches threads there, so no
   # schedule loses an add. With `points` as its argument, each add puts the
-  # SDK's rewind_point between the load and the store, and a schedule that
+  # SDK's falsum_point between the load and the store, and a schedule that
   # switches threads at one loses an add, and the program exits 1.
   pointRoot =
-    pkgs.runCommand "rewind-point-root"
+    pkgs.runCommand "falsum-point-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -1146,13 +1146,13 @@ let
       ''
         mkdir -p $out/bin $out/src
         cd $out/src
-        cp ${../sdk/c/rewind.h} rewind.h
+        cp ${../sdk/c/falsum.h} falsum.h
         cat > point.c <<'EOF'
         #include <pthread.h>
         #include <stdio.h>
         #include <string.h>
 
-        #include "rewind.h"
+        #include "falsum.h"
 
         #define WORKERS 2
         #define ADDS 10
@@ -1165,7 +1165,7 @@ let
           for (int i = 0; i < ADDS; i++) {
             long seen = __atomic_load_n(&total, __ATOMIC_RELAXED);
             if (points)
-              rewind_point();
+              falsum_point();
             __atomic_store_n(&total, seen + 1, __ATOMIC_RELAXED);
           }
           return 0;
@@ -1194,7 +1194,7 @@ let
   # thread and ends its main thread, so the worker outlives the thread
   # group leader.
   guestRoot =
-    pkgs.runCommand "rewind-guest-root"
+    pkgs.runCommand "falsum-guest-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -1262,7 +1262,7 @@ let
   # printing twice, then worker 2 exits the process with status 3 while
   # worker 1 sleeps on.
   pthreadExitRoot =
-    pkgs.runCommand "rewind-pthread-exit-root"
+    pkgs.runCommand "falsum-pthread-exit-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
         dontStrip = true;
@@ -1316,7 +1316,7 @@ let
   # four times the memory of a default VM, and joins it, for
   # checks.overcommit. The thread touches only the top of its stack.
   bigStackRoot =
-    pkgs.runCommand "rewind-big-stack-root"
+    pkgs.runCommand "falsum-big-stack-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
       }
@@ -1366,7 +1366,7 @@ let
     let
       closure = pkgs.closureInfo { rootPaths = [ pkgs.coreutils ]; };
     in
-    pkgs.runCommand "rewind-coreutils-root"
+    pkgs.runCommand "falsum-coreutils-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
       }
@@ -1427,7 +1427,7 @@ let
         ];
       };
     in
-    pkgs.runCommand "rewind-container-root"
+    pkgs.runCommand "falsum-container-root"
       {
         nativeBuildInputs = [
           pkgs.runc
@@ -1469,7 +1469,7 @@ let
   '';
 
   # Shell for a check that serves a fork to gdb in the background, as
-  # `rewind gdb RUN STEP --listen ADDRESS 2> serve &`: `listening PID`
+  # `falsum gdb RUN STEP --listen ADDRESS 2> serve &`: `listening PID`
   # returns once the server with that PID says where to connect, and
   # fails the check, printing what the server said, when the server
   # exits first or says nothing within a minute.
@@ -1487,7 +1487,7 @@ let
         fi
         sleep 0.1
       done
-      echo "rewind gdb --listen did not start listening:"
+      echo "falsum gdb --listen did not start listening:"
       cat serve
       return 1
     }
@@ -1497,34 +1497,34 @@ let
   determinismRoot = import ./determinism { inherit pkgs; };
   # Programs in five languages for checks.gdb-languages.
   languagesRoot = import ./gdb-languages { inherit pkgs; };
-  # The Rewind SDK's libraries in use, for checks.sdk-languages.
+  # The Falsum SDK's libraries in use, for checks.sdk-languages.
   sdkLanguages = import ./sdk-languages { inherit pkgs; };
 
-  # `drv` rewritten by `inRewind` for `machine`, built by CI, for
-  # checks.in-rewind and checks.in-rewind-containers. `flags` is the
-  # machine as `rewindFlags` holds one, without the vendor. CI advertises
+  # `drv` rewritten by `inFalsum` for `machine`, built by CI, for
+  # checks.in-falsum and checks.in-falsum-containers. `flags` is the
+  # machine as `falsumFlags` holds one, without the vendor. CI advertises
   # only `kvm`. The checks' builders check vendor-independent answers, so a
   # test prelude selects the builder's actual vendor. Production
   # derivations keep the vendor selected at evaluation.
-  inRewindForCI =
+  inFalsumForCI =
     { machine, flags }:
     drv:
     let
       inherit (pkgs) lib;
-      selectVendor = pkgs.writeText "in-rewind-check-vendor.sh" ''
+      selectVendor = pkgs.writeText "in-falsum-check-vendor.sh" ''
         case $(${lib.getExe pkgs.gawk} -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo) in
           AuthenticAMD) vendor=amd ;;
           GenuineIntel) vendor=intel ;;
           *) echo "unsupported test CPU vendor" >&2; exit 1 ;;
         esac
-        export rewindFlags="${flags} --vendor $vendor"
+        export falsumFlags="${flags} --vendor $vendor"
         exec "$@"
       '';
-      wrapped = rewindLib.inRewind machine drv;
+      wrapped = falsumLib.inFalsum machine drv;
     in
-    assert wrapped.rewindFlags == "${flags} --vendor amd";
-    assert wrapped.rewindRuntime == toString rewind;
-    assert lib.elem "rewind-amd" wrapped.requiredSystemFeatures;
+    assert wrapped.falsumFlags == "${flags} --vendor amd";
+    assert wrapped.falsumRuntime == toString falsum;
+    assert lib.elem "falsum-amd" wrapped.requiredSystemFeatures;
     lib.overrideDerivation wrapped (attrs: {
       requiredSystemFeatures = [ "kvm" ];
       args = [
@@ -1536,16 +1536,16 @@ let
 in
 {
   home-on-nfs = import ./home-on-nfs.nix {
-    inherit pkgs rewind;
+    inherit pkgs falsum;
   };
 
   # The examples that copy an SDK library, as a program would, hold the
   # library as sdk/ has it.
-  sdk-copies = pkgs.runCommand "rewind-sdk-copies" { } ''
-    cmp ${../sdk/c/rewind.h} ${../examples/bank/rewind.h}
-    cmp ${../sdk/c/rewind.h} ${../examples/counter/rewind.h}
-    cmp ${../sdk/java/dev/rewindvm/sdk/Rewind.java} ${../examples/bank-java/dev/rewindvm/sdk/Rewind.java}
-    cmp ${../sdk/java/dev/rewindvm/sdk/RewindExtension.java} ${../examples/bank-java/dev/rewindvm/sdk/RewindExtension.java}
+  sdk-copies = pkgs.runCommand "falsum-sdk-copies" { } ''
+    cmp ${../sdk/c/falsum.h} ${../examples/bank/falsum.h}
+    cmp ${../sdk/c/falsum.h} ${../examples/counter/falsum.h}
+    cmp ${../sdk/java/dev/falsum/sdk/Falsum.java} ${../examples/bank-java/dev/falsum/sdk/Falsum.java}
+    cmp ${../sdk/java/dev/falsum/sdk/FalsumExtension.java} ${../examples/bank-java/dev/falsum/sdk/FalsumExtension.java}
     touch $out
   '';
 
@@ -1613,7 +1613,7 @@ in
       # The configure phase of the kernel with `fragment`, as a script.
       configure =
         name: fragment:
-        pkgs.writeText "rewind-configure-${name}" (kernel.withConfig fragment).configurePhase;
+        pkgs.writeText "falsum-configure-${name}" (kernel.withConfig fragment).configurePhase;
 
       # Runs the configure phase for one fragment and sets `status` to its
       # exit status. The phase runs in a subshell of its own with `set -e`,
@@ -1630,7 +1630,7 @@ in
       '';
     in
     kernel.overrideAttrs {
-      pname = "rewind-kernel-config";
+      pname = "falsum-kernel-config";
       separateDebugInfo = false;
       outputs = [ "out" ];
       configurePhase = ''
@@ -1669,7 +1669,7 @@ in
   # House style, checked rather than remembered: no em dashes and none of
   # the vocabulary that marks machine written prose, in docs, site copy and
   # code comments alike. Runs over a copy of the whole tree.
-  prose = pkgs.runCommand "rewind-prose" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  prose = pkgs.runCommand "falsum-prose" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     cp -r ${../.} tree
     chmod -R u+w tree
     python3 tree/tools/check-prose.py
@@ -1677,7 +1677,7 @@ in
   '';
 
   # Syntax colors preserve copyable source and the transcripts' output.
-  docs-render = pkgs.runCommand "rewind-docs-render" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  docs-render = pkgs.runCommand "falsum-docs-render" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     cp -r ${../tools} tools
     python3 -m unittest discover -s tools -p 'test_md2html.py'
     touch $out
@@ -1692,7 +1692,7 @@ in
   # (nix/formatter.nix), and fails when a page differs from the one
   # checked in.
   site-pages =
-    pkgs.runCommand "rewind-site-pages"
+    pkgs.runCommand "falsum-site-pages"
       {
         nativeBuildInputs = [
           pkgs.python3
@@ -1715,7 +1715,7 @@ in
 
   # The benchmark refuses records at another clock than its history's
   # and keeps to the NUMA nodes it is told to (tools/bench.py).
-  bench-guards = pkgs.runCommand "rewind-bench-guards" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  bench-guards = pkgs.runCommand "falsum-bench-guards" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     cp -r ${../tools} tools
     python3 -m unittest discover -s tools -p 'test_bench.py'
     touch $out
@@ -1724,7 +1724,7 @@ in
   # The installer the site serves leaves the installed command from one
   # release when a download fails part way through an upgrade (site/install).
   install-script =
-    pkgs.runCommand "rewind-install-script"
+    pkgs.runCommand "falsum-install-script"
       {
         nativeBuildInputs = [
           pkgs.python3
@@ -1743,23 +1743,23 @@ in
   # and from a keyframe, and a different seed makes a different run. Needs
   # /dev/kvm in the build sandbox, which the kvm system feature provides.
   determinism =
-    pkgs.runCommand "rewind-determinism"
+    pkgs.runCommand "falsum-determinism"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # The epoch, pinned: by default it is today's date in UTC, and
         # the check executes the inputs of two of its runs again, which
         # is the same run only at the same epoch. Either side of
         # midnight the second execution would be another run.
         epoch=1790985600
-        rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c '${workload}'
-        rewind replay a | tee replay
+        falsum run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c '${workload}'
+        falsum replay a | tee replay
         grep -q '^identical' replay
 
-        rewind replay a --from 400 | tee replay-from
+        falsum replay a --from 400 | tee replay-from
         grep -q '^identical' replay-from
 
         # Running a run's inputs again replaces its recording only once the
@@ -1767,11 +1767,11 @@ in
         # the trace and the manifest byte for byte as they were. 200,000
         # writes take a few seconds, long enough to kill.
         writes='for i in $(seq 200000); do echo $i; done'
-        rewind run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes"
-        many=$(dirname "$(grep -l '"name": "many"' $REWIND_HOME/runs/*/manifest.json)")
+        falsum run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes"
+        many=$(dirname "$(grep -l '"name": "many"' $FALSUM_HOME/runs/*/manifest.json)")
         cp $many/trace.bin $many/manifest.json $TMPDIR/
         status=0
-        timeout -s INT 1 rewind run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes" || status=$?
+        timeout -s INT 1 falsum run -q --epoch $epoch --name many --root ${busyboxRoot} -- sh -c "$writes" || status=$?
         test $status = 124
         cmp $many/trace.bin $TMPDIR/trace.bin
         cmp $many/manifest.json $TMPDIR/manifest.json
@@ -1779,11 +1779,11 @@ in
         # A run stopped at its time limit replays to the step it stopped
         # at and no further: the guest went on only in the replay, and
         # its events after that step were never recorded.
-        rewind run -q --name late --timeout 1 --root ${busyboxRoot} -- \
+        falsum run -q --name late --timeout 1 --root ${busyboxRoot} -- \
           sh -c 'for i in $(seq 1000000); do echo $i; done' > /dev/null || true
-        late=$(dirname "$(grep -l '"name": "late"' $REWIND_HOME/runs/*/manifest.json)")
+        late=$(dirname "$(grep -l '"name": "late"' $FALSUM_HOME/runs/*/manifest.json)")
         grep -q '"how": "timed_out"' $late/manifest.json
-        rewind replay late | tee replay-late
+        falsum replay late | tee replay-late
         grep -q '^identical' replay-late
 
         # A look inside a run more than 512 steps past its nearest
@@ -1792,52 +1792,52 @@ in
         # replays from the kept keyframe like from any other. Keyframes
         # are spaced by the guest's work, 10,000 to 13,000 steps of
         # writes apart, so a run of 3,000 writes has one only at step 256.
-        rewind run -q --name long --root ${busyboxRoot} -- sh -c 'for i in $(seq 3000); do echo $i; done'
-        long=$(dirname "$(grep -l '"name": "long"' $REWIND_HOME/runs/*/manifest.json)")
+        falsum run -q --name long --root ${busyboxRoot} -- sh -c 'for i in $(seq 3000); do echo $i; done'
+        long=$(dirname "$(grep -l '"name": "long"' $FALSUM_HOME/runs/*/manifest.json)")
         keyframes() { find "$long/keyframes" -name '*.kf' -printf '%f\n' | sed 's/\.kf$//; s/^0*//' | sort -n; }
-        end=$(rewind events long | grep 'mark "rewind-exit ' | awk '{print $1}')
+        end=$(falsum events long | grep 'mark "falsum-exit ' | awk '{print $1}')
         far=$( (keyframes; echo "$end") | sort -n | awk -v end="$end" \
           'NR > 1 && $1 - last > 600 && last + 600 < end { print last + 600; exit } { last = $1 }')
         echo "looking at step ''${far:-none} of long, keyframes: $(keyframes | tr '\n' ' ')"
         test -n "$far"
         count=$(keyframes | wc -l)
-        rewind export long --replayable -o long-before.rwd
-        rewind cat long "$far" /bin/busybox > /dev/null
+        falsum export long --replayable -o long-before.fls
+        falsum cat long "$far" /bin/busybox > /dev/null
         test "$(keyframes | wc -l)" = $((count + 1))
         keyframes > kept
         grep -qx "$far" kept
         test -e "$long/keyframes/kept/$(printf %016d "$far").kf"
-        rewind cat long "$far" /bin/busybox > /dev/null
+        falsum cat long "$far" /bin/busybox > /dev/null
         test "$(keyframes | wc -l)" = $((count + 1))
-        rewind replay long --from "$far" | grep "^identical to the recording from the keyframe at step $far "
+        falsum replay long --from "$far" | grep "^identical to the recording from the keyframe at step $far "
 
         # The keyframe a look kept is a cache for this home's seeks and
         # never part of the recording, so a replayable export after the
         # looks is the export before them byte for byte, and it imports
         # and replays elsewhere.
-        rewind export long --replayable -o long-after.rwd
-        cmp long-before.rwd long-after.rwd
-        REWIND_HOME=$TMPDIR/long-elsewhere rewind import long-after.rwd
-        REWIND_HOME=$TMPDIR/long-elsewhere rewind replay long | grep '^identical'
+        falsum export long --replayable -o long-after.fls
+        cmp long-before.fls long-after.fls
+        FALSUM_HOME=$TMPDIR/long-elsewhere falsum import long-after.fls
+        FALSUM_HOME=$TMPDIR/long-elsewhere falsum replay long | grep '^identical'
 
-        rewind run -q --epoch $epoch --name b --seed 1 --root ${busyboxRoot} -- sh -c '${workload}'
-        # rewind diff exits 1 for runs that differ, 0 for identical ones.
+        falsum run -q --epoch $epoch --name b --seed 1 --root ${busyboxRoot} -- sh -c '${workload}'
+        # falsum diff exits 1 for runs that differ, 0 for identical ones.
         status=0
-        rewind diff a b > diff || status=$?
+        falsum diff a b > diff || status=$?
         cat diff
         test "$status" = 1
         grep -q 'first difference' diff
-        rewind diff a a > same
+        falsum diff a a > same
         grep -qx identical same
-        rewind diff a a --json > same.json
+        falsum diff a a --json > same.json
         grep -q '"divergence":null' same.json
 
         # A command that could not do its job exits 2, apart from 1, so
-        # `rewind diff a b || report_flaky` does not report a run that
+        # `falsum diff a b || report_flaky` does not report a run that
         # does not exist as a flaky build.
         for command in 'diff a nonesuch' 'replay nonesuch' 'blame a nonesuch /out'; do
           status=0
-          rewind $command 2> failed || status=$?
+          falsum $command 2> failed || status=$?
           cat failed
           test "$status" = 2
           grep -q 'no run matches' failed
@@ -1847,126 +1847,126 @@ in
         # like any run, from boot and from a keyframe on either side of the
         # step. So does a fork of that fork.
         id() { sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p'; }
-        manifest() { echo "$REWIND_HOME/runs/$1/manifest.json"; }
+        manifest() { echo "$FALSUM_HOME/runs/$1/manifest.json"; }
         # The step a run ended at, the run named by its id or its name.
-        end() { rewind ls --json | sed -n "s/.*\"\(id\|name\)\":\"$1\",.*\"steps\":\([0-9]*\).*/\2/p"; }
-        rewind export a --replayable -o a-before.rwd
-        fork=$(rewind fork a 400 --schedule 3 --json | id)
+        end() { falsum ls --json | sed -n "s/.*\"\(id\|name\)\":\"$1\",.*\"steps\":\([0-9]*\).*/\2/p"; }
+        falsum export a --replayable -o a-before.fls
+        fork=$(falsum fork a 400 --schedule 3 --json | id)
         grep -q '"shared_keyframes": {' "$(manifest $fork)"
         grep -q '"trace_hash": "' "$(manifest $fork)"
-        rewind replay $fork | grep '^identical'
-        rewind replay $fork --from 300 | grep '^identical'
-        rewind replay $fork --from "$(end $fork)" | grep '^identical'
+        falsum replay $fork | grep '^identical'
+        falsum replay $fork --from 300 | grep '^identical'
+        falsum replay $fork --from "$(end $fork)" | grep '^identical'
 
         # A fork of the fork, halfway between the fork's step and its end,
         # is the fork exit for exit until its own step: it first differs
         # there or later, and restores from the keyframe the two share just
         # before it.
-        last=$(rewind events $fork | tail -1 | awk '{print $1}')
+        last=$(falsum events $fork | tail -1 | awk '{print $1}')
         step=$(( (400 + last) / 2 ))
-        fork2=$(rewind fork $fork $step --schedule 5 --json | id)
+        fork2=$(falsum fork $fork $step --schedule 5 --json | id)
         differs=$(sed -n 's/.*"first_difference": *\([0-9]*\).*/\1/p' "$(manifest $fork2)")
         echo "fork of a fork at $step first differs at ''${differs:-no step}"
         test -z "$differs" || test "$differs" -ge "$step"
-        rewind replay $fork2 | grep '^identical'
-        rewind replay $fork2 --from 300 | grep '^identical'
-        rewind replay $fork2 --from $((step - 1)) | grep "^identical to the recording from the keyframe at step $((step - 1)) "
-        rewind replay $fork2 --from "$(end $fork2)" | grep '^identical'
+        falsum replay $fork2 | grep '^identical'
+        falsum replay $fork2 --from 300 | grep '^identical'
+        falsum replay $fork2 --from $((step - 1)) | grep "^identical to the recording from the keyframe at step $((step - 1)) "
+        falsum replay $fork2 --from "$(end $fork2)" | grep '^identical'
 
         # A replayable export of the fork of a fork carries every keyframe
         # it reads, and replays where neither parent is.
-        rewind export --replayable -o fork2.rwd $fork2
-        REWIND_HOME=$TMPDIR/elsewhere rewind import fork2.rwd
-        REWIND_HOME=$TMPDIR/elsewhere rewind replay $fork2 --from 300 | grep '^identical'
+        falsum export --replayable -o fork2.fls $fork2
+        FALSUM_HOME=$TMPDIR/elsewhere falsum import fork2.fls
+        FALSUM_HOME=$TMPDIR/elsewhere falsum replay $fork2 --from 300 | grep '^identical'
 
         # The keyframe a fork takes where it parts from its parent is the
         # fork's, kept beside the parent's own: the parent's replayable
         # export is the same bytes after the forks as before them.
-        rewind export a --replayable -o a-after.rwd
-        cmp a-before.rwd a-after.rwd
+        falsum export a --replayable -o a-after.fls
+        cmp a-before.fls a-after.fls
 
         # Without its parent, a fork says which run it needs.
-        mv $REWIND_HOME/runs/$fork $TMPDIR/away
-        if rewind replay $fork2 --from 300 2> missing; then exit 1; fi
+        mv $FALSUM_HOME/runs/$fork $TMPDIR/away
+        if falsum replay $fork2 --from 300 2> missing; then exit 1; fi
         grep "$fork" missing
-        mv $TMPDIR/away $REWIND_HOME/runs/$fork
+        mv $TMPDIR/away $FALSUM_HOME/runs/$fork
 
         # A fork past the end of the run is refused. Forks at its end are
         # the run itself: prune removes them and keeps the run and the fork
         # that ran differently.
-        if rewind fork a $(($(end a) + 1)) --schedule 7 2> past; then exit 1; fi
+        if falsum fork a $(($(end a) + 1)) --schedule 7 2> past; then exit 1; fi
         grep -q 'past its end' past
-        same1=$(rewind fork a "$(end a)" --schedule 7 --json | id)
-        same2=$(rewind fork a "$(end a)" --schedule 8 --json | id)
+        same1=$(falsum fork a "$(end a)" --schedule 7 --json | id)
+        same2=$(falsum fork a "$(end a)" --schedule 8 --json | id)
         grep -q '"first_difference": null' "$(manifest $same1)"
         grep -q '"first_difference": [0-9]' "$(manifest $fork)"
-        rewind prune a --identical --dry-run --json | tee planned
+        falsum prune a --identical --dry-run --json | tee planned
         grep -q "$same1" planned
         grep -q "$same2" planned
         test "$(grep -c "$fork" planned)" = 0
-        test -d $REWIND_HOME/runs/$same1
-        rewind prune a --identical
-        test ! -e $REWIND_HOME/runs/$same1
-        test ! -e $REWIND_HOME/runs/$same2
-        test -d $REWIND_HOME/runs/$fork
-        rewind replay $fork --from 300 | grep '^identical'
+        test -d $FALSUM_HOME/runs/$same1
+        falsum prune a --identical
+        test ! -e $FALSUM_HOME/runs/$same1
+        test ! -e $FALSUM_HOME/runs/$same2
+        test -d $FALSUM_HOME/runs/$fork
+        falsum replay $fork --from 300 | grep '^identical'
 
         # Removing a fork takes its forks too, and a leaf goes alone.
-        leaf=$(rewind fork $fork2 $((step + 20)) --schedule 9 --json | id)
-        rewind remove $leaf --json | tee removed
+        leaf=$(falsum fork $fork2 $((step + 20)) --schedule 9 --json | id)
+        falsum remove $leaf --json | tee removed
         grep -q "{\"removed\":\[\"$leaf\"\]}" removed
-        test ! -e $REWIND_HOME/runs/$leaf
+        test ! -e $FALSUM_HOME/runs/$leaf
 
         # Two more leaves of the fork of a fork, removed together below.
-        leaf1=$(rewind fork $fork2 $((step + 20)) --schedule 10 --json | id)
-        leaf2=$(rewind fork $fork2 $((step + 30)) --schedule 11 --json | id)
+        leaf1=$(falsum fork $fork2 $((step + 20)) --schedule 10 --json | id)
+        leaf2=$(falsum fork $fork2 $((step + 30)) --schedule 11 --json | id)
 
         # Running the fork's inputs again as a plain run leaves the fork
         # with no parent, still reading a's keyframes, so a stays.
-        rewind run -q --epoch $epoch --schedule 3 --schedule-from 400 --root ${busyboxRoot} -- sh -c '${workload}'
+        falsum run -q --epoch $epoch --schedule 3 --schedule-from 400 --root ${busyboxRoot} -- sh -c '${workload}'
         grep -q '"parent": null' "$(manifest $fork)"
-        if rewind remove a 2> refused; then exit 1; fi
+        if falsum remove a 2> refused; then exit 1; fi
         cat refused
         grep -q "run $fork reads its keyframes up to step 399 from " refused
-        rewind replay a --from 300 | grep '^identical'
+        falsum replay a --from 300 | grep '^identical'
 
         # Several runs go in one call, each once, and one refused among
         # them keeps them all.
-        if rewind remove $leaf1 a 2> refused; then exit 1; fi
+        if falsum remove $leaf1 a 2> refused; then exit 1; fi
         grep -q "run $fork reads its keyframes up to step 399 from " refused
-        test -d $REWIND_HOME/runs/$leaf1
-        rewind remove $leaf1 $leaf2 $leaf1 --json | tee removed
+        test -d $FALSUM_HOME/runs/$leaf1
+        falsum remove $leaf1 $leaf2 $leaf1 --json | tee removed
         grep -q "{\"removed\":\[\"$leaf1\",\"$leaf2\"\]}" removed
-        test ! -e $REWIND_HOME/runs/$leaf1
-        test ! -e $REWIND_HOME/runs/$leaf2
+        test ! -e $FALSUM_HOME/runs/$leaf1
+        test ! -e $FALSUM_HOME/runs/$leaf2
 
-        rewind remove $fork2 --dry-run | tee planned
+        falsum remove $fork2 --dry-run | tee planned
         grep -q "would remove $fork2" planned
-        test -d $REWIND_HOME/runs/$fork2
-        rewind remove $fork --json | tee removed
+        test -d $FALSUM_HOME/runs/$fork2
+        falsum remove $fork --json | tee removed
         grep -q "{\"removed\":\[\"$fork\",\"$fork2\"\]}" removed
-        test ! -e $REWIND_HOME/runs/$fork
-        test ! -e $REWIND_HOME/runs/$fork2
-        rewind replay a --from 300 | grep '^identical'
+        test ! -e $FALSUM_HOME/runs/$fork
+        test ! -e $FALSUM_HOME/runs/$fork2
+        falsum replay a --from 300 | grep '^identical'
 
         # The removed forks' own keyframes named pages no other run's do:
         # gc removes them, a dry run first removing nothing, and the runs
         # that stay still replay from their keyframes. A second gc finds
         # nothing left.
-        rewind gc --dry-run | tee planned
+        falsum gc --dry-run | tee planned
         grep -q '^would remove [1-9][0-9]* pages' planned
         # Into a file, not straight into grep -q: grep exits at its first
         # match, and gc's next line would then die of SIGPIPE.
-        rewind gc --dry-run > planned-again
+        falsum gc --dry-run > planned-again
         grep -q '^would remove [1-9][0-9]* pages' planned-again
-        rewind gc --json | tee collected
+        falsum gc --json | tee collected
         grep -q '"pages":[1-9]' collected
-        rewind replay a --from 300 | grep '^identical'
-        rewind replay b --from 300 | grep '^identical'
-        rewind gc --json | tee again
+        falsum replay a --from 300 | grep '^identical'
+        falsum replay b --from 300 | grep '^identical'
+        falsum gc --json | tee again
         grep -q '"pages":0' again
 
-        # A look far into a run recorded without keyframes, as rewind
+        # A look far into a run recorded without keyframes, as falsum
         # check records most of its runs, keeps a keyframe on the way
         # after each ten seconds of the guest's work, as well as one at
         # its step, all among the run's kept keyframes, since its
@@ -1976,35 +1976,35 @@ in
         # million writes are about two million steps, some 44 s of work at
         # 22 us a step.
         bare_writes='for i in $(seq 2000000); do echo $i; done'
-        rewind run -q --no-keyframes --name bare --root ${busyboxRoot} -- sh -c "$bare_writes"
-        bare=$(dirname "$(grep -l '"name": "bare"' $REWIND_HOME/runs/*/manifest.json)")
+        falsum run -q --no-keyframes --name bare --root ${busyboxRoot} -- sh -c "$bare_writes"
+        bare=$(dirname "$(grep -l '"name": "bare"' $FALSUM_HOME/runs/*/manifest.json)")
         test ! -e "$bare/keyframes"
-        end=$(rewind events bare | grep 'mark "rewind-exit ' | awk '{print $1}')
-        rewind cat bare "$end" /bin/busybox > /dev/null
+        end=$(falsum events bare | grep 'mark "falsum-exit ' | awk '{print $1}')
+        falsum cat bare "$end" /bin/busybox > /dev/null
         bare_keyframes() { ls "$bare/keyframes/kept" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//'; }
         test -z "$(ls "$bare/keyframes" | grep '\.kf$')"
         echo "a look at step $end of bare kept keyframes at: $(bare_keyframes | tr '\n' ' ')"
         test "$(bare_keyframes | wc -l)" -ge 2
         test "$(bare_keyframes | tail -1)" = "$end"
         along=$(bare_keyframes | sed -n 1p)
-        rewind replay bare --from "$along" | grep "^identical to the recording from the keyframe at step $along "
+        falsum replay bare --from "$along" | grep "^identical to the recording from the keyframe at step $along "
 
-        # Asked with --progress json, or with REWIND_PROGRESS=json as the
+        # Asked with --progress json, or with FALSUM_PROGRESS=json as the
         # desktop app asks, a look inside a run says how far its replay
         # got on standard error, a line of JSON as it starts and one at
         # its step. Without a terminal and without asking, it says
         # nothing.
         mid=$((end / 2))
-        rewind --progress json cat bare "$mid" /bin/busybox 2> said > /dev/null
+        falsum --progress json cat bare "$mid" /bin/busybox 2> said > /dev/null
         cat said
         grep -q "^{\"replaying\":{\"run\":\"[0-9a-f]*\",\"from\":[0-9]*,\"at\":$mid,\"to\":$mid," said
         test "$(grep -c '"replaying"' said)" -ge 2
-        REWIND_PROGRESS=json rewind cat bare $((mid + 1000)) /bin/busybox 2> said-env > /dev/null
+        FALSUM_PROGRESS=json falsum cat bare $((mid + 1000)) /bin/busybox 2> said-env > /dev/null
         grep -q '"replaying"' said-env
-        rewind cat bare $((mid + 2000)) /bin/busybox 2> quiet > /dev/null
+        falsum cat bare $((mid + 2000)) /bin/busybox 2> quiet > /dev/null
         test ! -s quiet
-        rewind remove bare --json
-        rewind gc --json | tee collected-bare
+        falsum remove bare --json
+        falsum gc --json | tee collected-bare
         grep -q '"pages":[1-9]' collected-bare
         touch $out
       '';
@@ -2019,13 +2019,13 @@ in
   # name other contents must make the replay differ, or the comparison
   # could be comparing nothing. Needs /dev/kvm.
   state-replay =
-    pkgs.runCommand "rewind-state-replay"
+    pkgs.runCommand "falsum-state-replay"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # Keyframes are spaced by the guest's work, 10,000 to 13,000
         # steps of writes apart after the first at step 256, so 40,000
         # writes take four.
@@ -2034,8 +2034,8 @@ in
         # the run recorded again below is the same run, under the same
         # id, only at the same epoch.
         epoch=1790985600
-        rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes"
-        a=$(dirname "$(grep -l '"name": "a"' $REWIND_HOME/runs/*/manifest.json)")
+        falsum run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes"
+        a=$(dirname "$(grep -l '"name": "a"' $FALSUM_HOME/runs/*/manifest.json)")
         keyframes() { ls "$a/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//'; }
         echo "keyframes: $(keyframes | tr '\n' ' ')"
         test "$(keyframes | wc -l)" -ge 3
@@ -2043,7 +2043,7 @@ in
         # Recording the run again, in a home of its own where it keeps no
         # keyframes from the first, takes its keyframes at the same steps:
         # they follow the guest's progress, not the host's time for it.
-        REWIND_HOME=$TMPDIR/again rewind run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes" > /dev/null
+        FALSUM_HOME=$TMPDIR/again falsum run -q --epoch $epoch --name a --root ${busyboxRoot} -- sh -c "$writes" > /dev/null
         again=$TMPDIR/again/runs/$(basename "$a")
         ls "$again/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//' > again-keyframes
         echo "keyframes again: $(tr '\n' ' ' < again-keyframes)"
@@ -2052,28 +2052,28 @@ in
         # A job too short for a second keyframe by its work still gets one
         # where init reports its exit, so a replay compares the whole
         # machine after the job ran as well as after boot.
-        rewind run -q --name short --root ${busyboxRoot} -- sh -c true
-        short=$(dirname "$(grep -l '"name": "short"' $REWIND_HOME/runs/*/manifest.json)")
-        exited=$(rewind events short --json | sed -n 's/^{"step":\([0-9]*\),.*"text":"rewind-exit .*/\1/p')
+        falsum run -q --name short --root ${busyboxRoot} -- sh -c true
+        short=$(dirname "$(grep -l '"name": "short"' $FALSUM_HOME/runs/*/manifest.json)")
+        exited=$(falsum events short --json | sed -n 's/^{"step":\([0-9]*\),.*"text":"falsum-exit .*/\1/p')
         ls "$short/keyframes" | grep '\.kf$' | sed 's/\.kf$//; s/^0*//' > short-keyframes
         echo "short keyframes: $(tr '\n' ' ' < short-keyframes), job exit at step $exited"
         test "$(tail -1 short-keyframes)" = "$exited"
-        rewind replay short | tee short-replay
+        falsum replay short | tee short-replay
         grep -q '^identical to the recording: .*, and the whole machine at its 2 keyframes$' short-replay
 
-        rewind replay a | tee from-boot
+        falsum replay a | tee from-boot
         grep -q "^identical to the recording: .*, and the whole machine at its $(keyframes | wc -l) keyframes$" from-boot
 
         for k in $(keyframes | sed '$d'); do
-          rewind replay a --from "$k" | tee from-$k
+          falsum replay a --from "$k" | tee from-$k
           grep -q "^identical to the recording from the keyframe at step $k to the end, and the whole machine" from-$k
         done
 
-        rewind replay a --machine last | tee last
+        falsum replay a --machine last | tee last
         grep -q '^identical to the recording: .*, and the whole machine at its keyframe$' last
 
-        fork=$(rewind fork a 400 --schedule 3 --json | sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p')
-        rewind replay $fork | tee fork
+        fork=$(falsum fork a 400 --schedule 3 --json | sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p')
+        falsum replay $fork | tee fork
         grep -q '^identical to the recording: .*, and the whole machine at its' fork
 
         # The negative test: the last keyframe names other contents for
@@ -2083,26 +2083,26 @@ in
         size=$(stat -c %s "$a/keyframes/$last")
         head -c 32 /dev/zero | tr '\0' '\377' |
           dd of="$a/keyframes/$last" bs=1 seek=$((size - 32)) conv=notrunc 2> /dev/null
-        if rewind replay a --machine last > tampered; then exit 1; fi
+        if falsum replay a --machine last > tampered; then exit 1; fi
         cat tampered
         grep -q '^identical to the recording: ' tampered
         grep -q '^the machine is DIFFERENT from the recording at the keyframe at step ' tampered
         grep -q 'not in the page store' tampered
         grep -q 'not deterministic on this host' tampered
-        grep -q 'rewind replay [0-9a-f]* --bisect' tampered
+        grep -q 'falsum replay [0-9a-f]* --bisect' tampered
 
         # The same difference, with the manifest naming another build as
         # the run's recorder: replay names both builds and sends the
         # reader to the one that recorded the run, not to --bisect, whose
         # two replays would both be by this build.
         sed -i 's/"recorded_by": "[^"]*"/"recorded_by": "0.8.0 (a211b3d6fefe)"/' "$a/manifest.json"
-        if rewind replay a --machine last > other-build; then exit 1; fi
+        if falsum replay a --machine last > other-build; then exit 1; fi
         cat other-build
         grep -q '^the machine is DIFFERENT from the recording at the keyframe at step ' other-build
-        grep -q '^rewind 0.8.0 (a211b3d6fefe) recorded the run, and this is rewind ' other-build
-        grep -q 'Replay the run with rewind 0.8.0 (a211b3d6fefe)' other-build
+        grep -q '^falsum 0.8.0 (a211b3d6fefe) recorded the run, and this is falsum ' other-build
+        grep -q 'Replay the run with falsum 0.8.0 (a211b3d6fefe)' other-build
         test "$(grep -c -e '--bisect' -e 'not deterministic' other-build)" = 0
-        if rewind replay a --machine last --json > other-build.json; then exit 1; fi
+        if falsum replay a --machine last --json > other-build.json; then exit 1; fi
         grep -q '"builds":"other"' other-build.json
         grep -q '"recorded_by":"0.8.0 (a211b3d6fefe)"' other-build.json
         touch $out
@@ -2116,13 +2116,13 @@ in
   # replay of a run that prints a number it drew differs; on Intel KVM
   # faults it. Needs /dev/kvm.
   determinism-sources =
-    pkgs.runCommand "rewind-determinism-sources"
+    pkgs.runCommand "falsum-determinism-sources"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
 
         # The epoch, pinned: by default it is today's date in UTC. The
         # check compares what two runs of a probe print, and executes
@@ -2133,14 +2133,14 @@ in
         # Every probe but rdrand's replays exactly, run twice under two
         # seeds so a value that leaked would differ between them as well.
         for probe in counters xinuse results; do
-          rewind run --epoch $epoch --name $probe --root ${determinismRoot} -- /bin/$probe | tee $probe.out
-          rewind replay $probe | tee $probe.replay
+          falsum run --epoch $epoch --name $probe --root ${determinismRoot} -- /bin/$probe | tee $probe.out
+          falsum replay $probe | tee $probe.replay
           grep -q '^identical' $probe.replay
-          rewind run --epoch $epoch --seed 1 --name $probe-1 --root ${determinismRoot} -- /bin/$probe > $probe-1.out
+          falsum run --epoch $epoch --seed 1 --name $probe-1 --root ${determinismRoot} -- /bin/$probe > $probe-1.out
           cmp $probe.out $probe-1.out
         done
-        rewind run --name cpuinfo --root ${determinismRoot} -- cat /proc/cpuinfo > cpuinfo
-        rewind replay cpuinfo | grep '^identical'
+        falsum run --name cpuinfo --root ${determinismRoot} -- cat /proc/cpuinfo > cpuinfo
+        falsum replay cpuinfo | grep '^identical'
 
         # The guest has no hardware counters to read.
         grep -qx 'cycles: none, .*' counters.out
@@ -2156,8 +2156,8 @@ in
         fi
 
         if grep -q AuthenticAMD /proc/cpuinfo; then
-          rewind run -q --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand
-          if rewind replay rdrand > rdrand.replay; then exit 1; fi
+          falsum run -q --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand
+          if falsum replay rdrand > rdrand.replay; then exit 1; fi
           cat rdrand.replay
           grep -q '^DIFFERENT' rdrand.replay
 
@@ -2170,58 +2170,58 @@ in
           # recording never had. The clock is exit time, which the report
           # below names, on a machine whose sandbox shows the branch
           # counter's workaround as on one whose sandbox does not.
-          rewind run -q --clock exits --name hidden --root ${determinismRoot} -- /bin/hidden
-          if rewind replay hidden > hidden.replay; then exit 1; fi
+          falsum run -q --clock exits --name hidden --root ${determinismRoot} -- /bin/hidden
+          if falsum replay hidden > hidden.replay; then exit 1; fi
           cat hidden.replay
           grep -q '^identical to the recording: ' hidden.replay
           grep -q '^the machine is DIFFERENT from the recording at the keyframe at step ' hidden.replay
           grep -Eq 'secret(\+[0-9]+)?, a variable \(hidden\.c:' hidden.replay
           differs=$(sed -n 's/^the machine is DIFFERENT from the recording at the keyframe at step \([0-9]*\)\..*/\1/p' hidden.replay)
-          rewind cat hidden $((differs - 1)) /bin/hidden 2> look.err > /dev/null
+          falsum cat hidden $((differs - 1)) /bin/hidden 2> look.err > /dev/null
           grep -q 'can be values the recording never had' look.err
 
           # --bisect narrows it to the step and the instruction: rdrand in
           # hidden's main, with why and what the program can do instead.
-          if rewind replay hidden --bisect > hidden.bisect; then exit 1; fi
+          if falsum replay hidden --bisect > hidden.bisect; then exit 1; fi
           cat hidden.bisect
           grep -q '^the machine first differs at step ' hidden.bisect
           grep -q 'process [0-9]* (hidden) ran  rdrand r' hidden.bisect
           grep -q 'in main' hidden.bisect
           grep -q 'getrandom()' hidden.bisect
 
-          # rewind bugreport gathers the replay and the host into
+          # falsum bugreport gathers the replay and the host into
           # report.md, with the home directories left out of its paths,
           # writes the run's trace-only export, small enough for an
           # issue, and prints a link that opens an issue filled in with
           # the report. With --no-run it writes no export.
-          rewind bugreport hidden -o report > report.out
+          falsum bugreport hidden -o report > report.out
           cat report.out
-          grep -q '^open an issue with the report filled in: https://github.com/fzakaria/rewindvm/issues/new?title=Run%20' report.out
+          grep -q '^open an issue with the report filled in: https://github.com/semistrict/falsum/issues/new?title=Run%20' report.out
           grep -q 'the machine is DIFFERENT' report/report.md
           grep -q '^- vendor_id: AuthenticAMD' report/report.md
           grep -q '^- clock: exit time$' report/report.md
-          test "$(grep -c "$REWIND_HOME" report/report.md)" = 0
-          test "$(stat -c %s report/*.rwd)" -lt 1000000
-          rewind bugreport hidden --no-run -o bare > /dev/null
-          test -z "$(find bare -name '*.rwd')"
+          test "$(grep -c "$FALSUM_HOME" report/report.md)" = 0
+          test "$(stat -c %s report/*.fls)" -lt 1000000
+          falsum bugreport hidden --no-run -o bare > /dev/null
+          test -z "$(find bare -name '*.fls')"
 
           # Executing the run's inputs again keeps its keyframes, makes
           # another trace, and blames the host rather than the build.
-          if rewind run --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> again.err; then exit 1; fi
+          if falsum run --epoch $epoch --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> again.err; then exit 1; fi
           cat again.err
           grep -q 'not deterministic on this host' again.err
 
-          # rewind check sees schedules of draw, whose exit status rdrand
+          # falsum check sees schedules of draw, whose exit status rdrand
           # picks, end differently, and before it blames one it replays
           # both sides, which do not replay exactly: the check stops there
           # and blames the host.
-          if rewind check --schedules 16 --root ${determinismRoot} -- /bin/draw > rdrand.check 2>&1; then exit 1; fi
+          if falsum check --schedules 16 --root ${determinismRoot} -- /bin/draw > rdrand.check 2>&1; then exit 1; fi
           cat rdrand.check
           grep -q 'no schedule decides this' rdrand.check
           grep -q 'not deterministic on this host' rdrand.check
           test "$(grep -c 'step .* decides it' rdrand.check)" = 0
         else
-          if rewind run --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> rdrand.err; then exit 1; fi
+          if falsum run --name rdrand --root ${determinismRoot} -- /bin/rdrand 2> rdrand.err; then exit 1; fi
           cat rdrand.err
           grep -q 'killed:SIGILL' rdrand.err
         fi
@@ -2235,13 +2235,13 @@ in
   # thread_affinity test expects. With the default, all say 1.
   # Boots the VM, so it needs /dev/kvm.
   cores =
-    pkgs.runCommand "rewind-cores"
+    pkgs.runCommand "falsum-cores"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         probe='
           echo "nproc $(nproc)"
           for list in online possible present enabled; do
@@ -2253,8 +2253,8 @@ in
           echo "nproc pinned $(taskset -c 2 nproc)"
           taskset -c 1,2 sh -c "taskset -p \$\$" | grep -o "mask: [0-9a-f]*" || echo "refused 1,2"
         '
-        rewind run -q --name four --cores 4 --root ${busyboxRoot} -- sh -c "$probe"
-        rewind log four | tee four
+        falsum run -q --name four --cores 4 --root ${busyboxRoot} -- sh -c "$probe"
+        falsum log four | tee four
         grep -qx 'nproc 4' four
         for list in online possible present enabled; do
           grep -qx "$list 0-3" four
@@ -2265,8 +2265,8 @@ in
         grep -qx 'nproc pinned 1' four
         grep -qx 'mask: 6' four
 
-        rewind run -q --name one --root ${busyboxRoot} -- sh -c "$probe"
-        rewind log one | tee one
+        falsum run -q --name one --root ${busyboxRoot} -- sh -c "$probe"
+        falsum log one | tee one
         grep -qx 'nproc 1' one
         for list in online possible present enabled; do
           grep -qx "$list 0" one
@@ -2275,7 +2275,7 @@ in
         grep -qx 'refused 3' one
         grep -qx 'refused 1,2' one
 
-        rewind replay four | grep '^identical'
+        falsum replay four | grep '^identical'
         touch $out
       '';
 
@@ -2291,7 +2291,7 @@ in
   high-ram =
     let
       root =
-        pkgs.runCommand "rewind-high-ram-root" { nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ]; }
+        pkgs.runCommand "falsum-high-ram-root" { nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ]; }
           ''
             mkdir -p $out/bin
             cp ${pkgs.pkgsStatic.busybox}/bin/busybox $out/bin/
@@ -2367,16 +2367,16 @@ in
             $CC -static -O1 -o $out/bin/fill fill.c
           '';
     in
-    pkgs.runCommand "rewind-high-ram"
+    pkgs.runCommand "falsum-high-ram"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --name high --mem 4096 --root ${root} -- \
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --name high --mem 4096 --root ${root} -- \
           sh -c 'grep MemTotal /proc/meminfo; dmesg | grep "software IO TLB"; fill 512'
-        rewind log high | tee high
+        falsum log high | tee high
 
         # 4 GiB less the kernel's own: more than 3.9 GiB, with no 64 MiB
         # bounce buffer taken out of it.
@@ -2387,14 +2387,14 @@ in
         test "$high" -gt 0
         grep -qx '0 pages lost' high
 
-        rewind replay high | grep '^identical'
+        falsum replay high | grep '^identical'
 
         # A look 1,000 steps before the job's exit, among the dots, keeps
         # a keyframe there, which holds the filled pages.
-        end=$(rewind events high | grep 'mark "rewind-exit ' | awk '{print $1}')
+        end=$(falsum events high | grep 'mark "falsum-exit ' | awk '{print $1}')
         far=$((end - 1000))
-        rewind cat high "$far" /bin/busybox > /dev/null
-        rewind replay high --from "$far" | grep "^identical to the recording from the keyframe at step $far "
+        falsum cat high "$far" /bin/busybox > /dev/null
+        falsum replay high --from "$far" | grep "^identical to the recording from the keyframe at step $far "
         touch $out
       '';
 
@@ -2403,51 +2403,51 @@ in
   # listed and archived, and gdb stopping at a breakpoint in the VM's
   # kernel. Boots the VM, so it needs /dev/kvm.
   inspect =
-    pkgs.runCommand "rewind-inspect"
+    pkgs.runCommand "falsum-inspect"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         ${listening}
-        rewind run -q --name w --root ${busyboxRoot} -- \
+        falsum run -q --name w --root ${busyboxRoot} -- \
           sh -c 'echo first > /notes.txt; sleep 1; echo second >> /notes.txt'
-        rewind events w > events
-        start=$(awk '/rewind-start/ { print $1; exit }' events)
+        falsum events w > events
+        start=$(awk '/falsum-start/ { print $1; exit }' events)
 
-        end=$(rewind ls --json | sed -n 's/.*"name":"w",.*"steps":\([0-9]*\).*/\1/p')
+        end=$(falsum ls --json | sed -n 's/.*"name":"w",.*"steps":\([0-9]*\).*/\1/p')
 
-        # rewind cat: missing before the job, both lines at the end, and a
+        # falsum cat: missing before the job, both lines at the end, and a
         # step past the end refused.
         status=0
-        rewind cat w "$start" /notes.txt || status=$?
+        falsum cat w "$start" /notes.txt || status=$?
         test "$status" = 3
-        rewind cat w "$end" /notes.txt | tee cat
+        falsum cat w "$end" /notes.txt | tee cat
         grep -q second cat
-        if rewind cat w $((end + 1)) /notes.txt 2> past; then exit 1; fi
+        if falsum cat w $((end + 1)) /notes.txt 2> past; then exit 1; fi
         grep -q 'past its end' past
 
-        # rewind shell, typed into from a pipe.
-        printf 'cat /notes.txt; exit\n' | rewind shell w "$end" | tee shell
+        # falsum shell, typed into from a pipe.
+        printf 'cat /notes.txt; exit\n' | falsum shell w "$end" | tee shell
         grep -q second shell
 
-        # rewind files: every entry under a directory, however deep, by
+        # falsum files: every entry under a directory, however deep, by
         # path, with a link's target and an empty directory. A file is not
         # a directory to list, a directory is not a file to print, and a
         # directory nothing has is missing.
-        rewind run -q --epoch 1790985600 --name tree --root ${busyboxRoot} -- sh -c '
+        falsum run -q --epoch 1790985600 --name tree --root ${busyboxRoot} -- sh -c '
           mkdir -p /out/bin /out/empty
           echo hi > /out/bin/tool
           /bin/busybox chmod 755 /out/bin/tool
           /bin/busybox ln -s tool /out/bin/alias
           echo key > /out/secret
           /bin/busybox chmod 600 /out/secret'
-        tree_end=$(rewind ls --json | sed -n 's/.*"name":"tree",.*"steps":\([0-9]*\).*/\1/p')
-        rewind files tree "$tree_end" /out | tee files
+        tree_end=$(falsum ls --json | sed -n 's/.*"name":"tree",.*"steps":\([0-9]*\).*/\1/p')
+        falsum files tree "$tree_end" /out | tee files
         cat > want <<'EOF'
         drwxr-xr-x           0  bin
         lrwxrwxrwx           0  bin/alias -> tool
@@ -2456,24 +2456,24 @@ in
         -rw-------           4  secret
         EOF
         cmp files want
-        rewind files tree "$tree_end" /out --json | tee files.json
+        falsum files tree "$tree_end" /out --json | tee files.json
         grep -qx '{"path":"bin/alias","kind":"symlink","mode":511,"size":0,"target":"tool"}' files.json
         status=0
-        rewind files tree "$tree_end" /out/bin/tool || status=$?
+        falsum files tree "$tree_end" /out/bin/tool || status=$?
         test "$status" = 4
         status=0
-        rewind files tree "$tree_end" /nope || status=$?
+        falsum files tree "$tree_end" /nope || status=$?
         test "$status" = 3
         status=0
-        rewind cat tree "$tree_end" /out || status=$?
+        falsum cat tree "$tree_end" /out || status=$?
         test "$status" = 4
 
-        # rewind cat --archive tar: the directory whole, under its own
+        # falsum cat --archive tar: the directory whole, under its own
         # name, with the VM's permissions, owners and clock, which the
         # run's epoch set to 2026-10-03. Unpacked, the tree has the file,
         # the executable, the link and the empty directory, and a second
         # archive of the same step is the same bytes.
-        rewind cat tree "$tree_end" /out --archive tar > out.tar
+        falsum cat tree "$tree_end" /out --archive tar > out.tar
         tar --utc --numeric-owner -tvf out.tar | tee listed
         cat > want <<'EOF'
         drwxr-xr-x 0/0               0 2026-10-03 00:00 out/
@@ -2493,34 +2493,34 @@ in
         test -z "$(ls -A unpacked/out/empty)"
         test "$(stat -c %a unpacked/out/secret)" = 600
         test "$(cat unpacked/out/secret)" = key
-        rewind cat tree "$tree_end" /out --archive tar | cmp - out.tar
+        falsum cat tree "$tree_end" /out --archive tar | cmp - out.tar
 
         # A file alone is an archive of one name. A missing path fails
         # without emitting an archive header.
-        rewind cat tree "$tree_end" /out/bin/tool --archive tar | tar -tf - | tee listed
+        falsum cat tree "$tree_end" /out/bin/tool --archive tar | tar -tf - | tee listed
         test "$(cat listed)" = tool
         status=0
-        rewind cat tree "$tree_end" /nope --archive tar > missing || status=$?
+        falsum cat tree "$tree_end" /nope --archive tar > missing || status=$?
         test "$status" = 3
         test ! -s missing
 
-        # rewind gdb: a breakpoint where every event is reported.
-        rewind gdb w "$start" --listen 127.0.0.1:12345 2> serve &
+        # falsum gdb: a breakpoint where every event is reported.
+        falsum gdb w "$start" --listen 127.0.0.1:12345 2> serve &
         server=$!
         listening $server
         gdb -q -batch -ex 'target remote 127.0.0.1:12345' \
-          -ex 'break rewind_emit' -ex continue -ex detach \
+          -ex 'break falsum_emit' -ex continue -ex detach \
           ${kernel}/vmlinux | tee gdb
         wait $server
-        grep -q 'in rewind_emit' gdb
+        grep -q 'in falsum_emit' gdb
 
-        # rewind gdb at a step inside the job: it names the process that
+        # falsum gdb at a step inside the job: it names the process that
         # was running and loads its program, which in an image job comes
         # from the VM.
-        write=$(rewind events w | grep 'notes.txt' | sed -n 1p)
+        write=$(falsum events w | grep 'notes.txt' | sed -n 1p)
         step=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
-        rewind gdb w "$step" --listen 127.0.0.1:12346 2> serve &
+        falsum gdb w "$step" --listen 127.0.0.1:12346 2> serve &
         server=$!
         listening $server
         gdb -q -batch -ex 'target remote 127.0.0.1:12346' -ex detach
@@ -2528,14 +2528,14 @@ in
         cat serve
         grep -q "ran in process $pid; loading symbols for 1 of its files" serve
 
-        # rewind gdb at a write the process blocks right after: the next
+        # falsum gdb at a write the process blocks right after: the next
         # exit is the idle task's, and the process named is still the
         # writer.
-        rewind run -q --name block --root ${gdbRoot} -- /bin/block
-        write=$(rewind events block | grep 'write(1, "wait' | sed -n 1p)
+        falsum run -q --name block --root ${gdbRoot} -- /bin/block
+        write=$(falsum events block | grep 'write(1, "wait' | sed -n 1p)
         step=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
-        rewind gdb block "$step" --listen 127.0.0.1:12347 2> serve &
+        falsum gdb block "$step" --listen 127.0.0.1:12347 2> serve &
         server=$!
         listening $server
         gdb -q -batch -ex 'target remote 127.0.0.1:12347' -ex detach
@@ -2546,18 +2546,18 @@ in
         touch $out
       '';
 
-  # checks.in-rewind: derivations that `inRewind` rewrote build under a
+  # checks.in-falsum: derivations that `inFalsum` rewrote build under a
   # stock nix-daemon, on the machine their attributes name. Each builder
   # checks known answers inside the VM: the date is the epoch's day,
   # 2026-10-03, whatever today is, the build has one core and the build
   # user's ids, and an attribute passed as a file arrives. The check then
-  # reads what `rewind build` copied out: a file, an executable, a link and
+  # reads what `falsum build` copied out: a file, an executable, a link and
   # an empty directory, and both outputs of a derivation with structured
   # attributes. The builder's own arguments reach the VM, bash's -e among
   # them, without which no failed answer would fail the build. A fixed-output derivation is refused when evaluated, and
-  # `onRewind` changes the platform and adds the machine. The clock is exit
+  # `onFalsum` changes the platform and adds the machine. The clock is exit
   # time, which needs no counter. Boots the VM, so it needs /dev/kvm.
-  in-rewind =
+  in-falsum =
     let
       inherit (pkgs) lib;
       machine = {
@@ -2565,13 +2565,13 @@ in
         clock = "exits";
       };
 
-      # The machine as `rewindFlags` holds one.
+      # The machine as `falsumFlags` holds one.
       flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
 
-      inRewind = inRewindForCI { inherit machine flags; };
+      inFalsum = inFalsumForCI { inherit machine flags; };
 
-      plain = inRewind (
-        pkgs.runCommand "rewind-in-rewind-plain"
+      plain = inFalsum (
+        pkgs.runCommand "falsum-in-falsum-plain"
           {
             text = "passed as a file";
             passAsFile = [ "text" ];
@@ -2598,9 +2598,9 @@ in
       );
 
       # A bare derivation omits `outputs`; Nix still gives the builder $out.
-      bare = inRewind (
+      bare = inFalsum (
         builtins.derivation {
-          name = "rewind-in-rewind-bare";
+          name = "falsum-in-falsum-bare";
           system = "x86_64-linux";
           builder = pkgs.runtimeShell;
           args = [
@@ -2611,8 +2611,8 @@ in
         }
       );
 
-      structured = inRewind (
-        pkgs.runCommand "rewind-in-rewind-structured"
+      structured = inFalsum (
+        pkgs.runCommand "falsum-in-falsum-structured"
           {
             __structuredAttrs = true;
             outputs = [
@@ -2627,16 +2627,16 @@ in
           ''
       );
 
-      platform = rewindLib.onRewind machine pkgs.hello;
-      fetched = builtins.tryEval (rewindLib.inRewind machine pkgs.hello.src).drvPath;
+      platform = falsumLib.onFalsum machine pkgs.hello;
+      fetched = builtins.tryEval (falsumLib.inFalsum machine pkgs.hello.src).drvPath;
     in
     assert !fetched.success;
-    assert platform.system == "x86_64-rewind-amd";
-    assert platform.rewindFlags == flags;
-    assert platform.rewindRuntime == toString rewind;
-    assert builtins.hasContext platform.rewindRuntime;
+    assert platform.system == "x86_64-falsum-amd";
+    assert platform.falsumFlags == flags;
+    assert platform.falsumRuntime == toString falsum;
+    assert builtins.hasContext platform.falsumRuntime;
     assert platform.builder == pkgs.hello.builder;
-    pkgs.runCommand "rewind-in-rewind" { } ''
+    pkgs.runCommand "falsum-in-falsum" { } ''
       test "$(cat ${bare})" = bare
       test "$(cat ${plain}/date)" = 2026-10-03
       grep -q e ${plain}/shell-options
@@ -2649,12 +2649,12 @@ in
       touch $out
     '';
 
-  # checks.in-rewind-containers: a NixOS test that defines `containers` but
-  # no `nodes` builds in `inRewind`. Its derivation asks for uid-range,
-  # which `inRewind` takes out of the features the host must have and passes
-  # to the VM in `rewindSandbox`. The test driver runs as root of a user
+  # checks.in-falsum-containers: a NixOS test that defines `containers` but
+  # no `nodes` builds in `inFalsum`. Its derivation asks for uid-range,
+  # which `inFalsum` takes out of the features the host must have and passes
+  # to the VM in `falsumSandbox`. The test driver runs as root of a user
   # namespace that maps 65536 ids from 872415232, as nix-daemon maps them,
-  # and can neither write a sysctl nor open the Rewind console, which belong
+  # and can neither write a sysctl nor open the Falsum console, which belong
   # to init. It can open /dev/net/tun, which also belongs to init. A
   # container can make a dummy link. The driver starts each container with
   # systemd-nspawn in a cgroup of its own. Two containers share a bridge
@@ -2665,7 +2665,7 @@ in
   # `PrivateUsers=` starts, so the guest has user namespaces. With 4 cores,
   # the client's /proc/cpuinfo says 4. The clock is exit time, which needs
   # no counter. Boots the VM, so it needs /dev/kvm.
-  in-rewind-containers =
+  in-falsum-containers =
     let
       inherit (pkgs) lib;
       machine = {
@@ -2677,7 +2677,7 @@ in
       flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 4 --mem 3072";
 
       test = pkgs.testers.runNixOSTest {
-        name = "rewind-in-rewind-containers";
+        name = "falsum-in-falsum-containers";
         containers = {
           server = {
             networking.nftables.enable = true;
@@ -2728,7 +2728,7 @@ in
               raise AssertionError("the driver wrote a sysctl of the guest")
           except PermissionError:
               pass
-          assert not os.access("/dev/rewind-console", os.W_OK)
+          assert not os.access("/dev/falsum-console", os.W_OK)
           # The TUN node is not the driver's, but its mode lets the driver
           # open it, so vde_plug2tap can make the TAP device of the VLAN.
           os.close(os.open("/dev/net/tun", os.O_RDWR))
@@ -2748,45 +2748,45 @@ in
       };
 
       derivation = test.config.rawTestDerivation;
-      wrapped = rewindLib.inRewind machine derivation;
+      wrapped = falsumLib.inFalsum machine derivation;
     in
     assert lib.elem "uid-range" derivation.requiredSystemFeatures;
     assert !(lib.elem "uid-range" wrapped.requiredSystemFeatures);
-    assert wrapped.rewindSandbox == "uid-range";
-    inRewindForCI { inherit machine flags; } derivation;
+    assert wrapped.falsumSandbox == "uid-range";
+    inFalsumForCI { inherit machine flags; } derivation;
 
-  # checks.in-rewind-layers: a derivation with a store layer builds in
-  # `inRewind`. The layer holds the closure of `hello`, and the builder
-  # runs `hello` from it. The layer goes into `rewindLayers` and not into
-  # `rewindFlags`, and is packed by whichever builder Nix picks, never
+  # checks.in-falsum-layers: a derivation with a store layer builds in
+  # `inFalsum`. The layer holds the closure of `hello`, and the builder
+  # runs `hello` from it. The layer goes into `falsumLayers` and not into
+  # `falsumFlags`, and is packed by whichever builder Nix picks, never
   # fetched from a cache. Boots the VM, so it needs /dev/kvm.
-  in-rewind-layers =
+  in-falsum-layers =
     let
-      layer = rewindLib.storeLayer "rewind-in-rewind-layer" [ pkgs.hello ];
+      layer = falsumLib.storeLayer "falsum-in-falsum-layer" [ pkgs.hello ];
       machine = {
         epoch = 1790985600;
         clock = "exits";
         layers = [ layer ];
       };
       flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
-      greeted = inRewindForCI { inherit machine flags; } (
-        pkgs.runCommand "rewind-in-rewind-layers" { } ''
+      greeted = inFalsumForCI { inherit machine flags; } (
+        pkgs.runCommand "falsum-in-falsum-layers" { } ''
           ${pkgs.lib.getExe pkgs.hello} > $out
         ''
       );
     in
-    assert greeted.rewindLayers == toString layer;
+    assert greeted.falsumLayers == toString layer;
     assert !layer.allowSubstitutes;
     assert !(layer.preferLocalBuild or false);
-    pkgs.runCommand "rewind-in-rewind-layers-check" { } ''
+    pkgs.runCommand "falsum-in-falsum-layers-check" { } ''
       test "$(cat ${greeted})" = "Hello, world!"
       ${pkgs.erofs-utils}/bin/dump.erofs --ls --path=/ ${layer} \
         | grep " ${builtins.baseNameOf pkgs.hello}$" > /dev/null
       touch $out
     '';
 
-  # checks.in-rewind-drv-input: a derivation whose inputs name a `.drv`
-  # builds in `inRewind`. `exportReferencesGraph` adds the outputs of every
+  # checks.in-falsum-drv-input: a derivation whose inputs name a `.drv`
+  # builds in `inFalsum`. `exportReferencesGraph` adds the outputs of every
   # derivation in the graph that the machine holds to the closure of the
   # inputs, and the sandbox holds none of them, so the list of store paths
   # must lose them. The dependency is built before the derivation by a
@@ -2794,17 +2794,17 @@ in
   # and in no input. The `.drv` is named without its output dependency,
   # which would make the output an input. The builder checks that the
   # output is not in the sandbox. Boots the VM, so it needs /dev/kvm.
-  in-rewind-drv-input =
+  in-falsum-drv-input =
     let
       machine = {
         epoch = 1790985600;
         clock = "exits";
       };
       flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 1 --mem 1024";
-      dep = pkgs.runCommand "rewind-in-rewind-drv-input-dep" { } "echo dep > $out";
-      gate = pkgs.runCommand "rewind-in-rewind-drv-input-gate" { built = dep; } "touch $out";
-      named = inRewindForCI { inherit machine flags; } (
-        pkgs.runCommand "rewind-in-rewind-drv-input"
+      dep = pkgs.runCommand "falsum-in-falsum-drv-input-dep" { } "echo dep > $out";
+      gate = pkgs.runCommand "falsum-in-falsum-drv-input-gate" { built = dep; } "touch $out";
+      named = inFalsumForCI { inherit machine flags; } (
+        pkgs.runCommand "falsum-in-falsum-drv-input"
           {
             depDrv = builtins.unsafeDiscardOutputDependency dep.drvPath;
             depOut = builtins.unsafeDiscardStringContext (toString dep);
@@ -2817,16 +2817,16 @@ in
           ''
       );
     in
-    pkgs.runCommand "rewind-in-rewind-drv-input-check" { } ''
+    pkgs.runCommand "falsum-in-falsum-drv-input-check" { } ''
       test "$(cat ${named})" = named
       touch $out
     '';
 
-  # checks.in-rewind-cores: a derivation that asks for nothing builds in
-  # `inRewind` with 4 cores, and a user namespace inside the build, as
+  # checks.in-falsum-cores: a derivation that asks for nothing builds in
+  # `inFalsum` with 4 cores, and a user namespace inside the build, as
   # rootless podman or bubblewrap makes, mounts a proc and a sysfs of its
   # own that say 4. Boots the VM, so it needs /dev/kvm.
-  in-rewind-cores =
+  in-falsum-cores =
     let
       machine = {
         epoch = 1790985600;
@@ -2835,8 +2835,8 @@ in
       };
       flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 4 --mem 1024";
     in
-    inRewindForCI { inherit machine flags; } (
-      pkgs.runCommand "rewind-in-rewind-cores" { } ''
+    inFalsumForCI { inherit machine flags; } (
+      pkgs.runCommand "falsum-in-falsum-cores" { } ''
         test "$(${pkgs.util-linux}/bin/unshare -U -r -m -p -f --mount-proc \
           grep -c ^processor /proc/cpuinfo)" = 4
         test "$(${pkgs.util-linux}/bin/unshare -U -r -m -n sh -c \
@@ -2845,14 +2845,14 @@ in
       ''
     );
 
-  # checks.in-rewind-uid-range-cores: a derivation that asks for uid-range
-  # builds in `inRewind` with 4 cores. The builder is root of its own user
+  # checks.in-falsum-uid-range-cores: a derivation that asks for uid-range
+  # builds in `inFalsum` with 4 cores. The builder is root of its own user
   # namespace, with a proc and a sysfs of its own, and the affinity system
   # call, the sysfs list and /proc/cpuinfo all say 4, as for a build
   # without uid-range. A user namespace inside the build, as rootless
   # podman or bubblewrap makes, mounts a proc and a sysfs of its own that
   # say 4 too. Boots the VM, so it needs /dev/kvm.
-  in-rewind-uid-range-cores =
+  in-falsum-uid-range-cores =
     let
       machine = {
         epoch = 1790985600;
@@ -2861,8 +2861,8 @@ in
       };
       flags = "--epoch 1790985600 --seed 0 --schedule 0 --cpu v3-compat --clock exits --cores 4 --mem 1024";
     in
-    inRewindForCI { inherit machine flags; } (
-      pkgs.runCommand "rewind-in-rewind-uid-range-cores"
+    inFalsumForCI { inherit machine flags; } (
+      pkgs.runCommand "falsum-in-falsum-uid-range-cores"
         {
           requiredSystemFeatures = [ "uid-range" ];
         }
@@ -2882,12 +2882,12 @@ in
         ''
     );
 
-  # checks.build-no-keyframes: `rewind build` of a derivation whose
-  # `rewindFlags` give --no-keyframes copies the outputs out of the VM
+  # checks.build-no-keyframes: `falsum build` of a derivation whose
+  # `falsumFlags` give --no-keyframes copies the outputs out of the VM
   # while the VM is paused at the builder's exit, and the run comes out
   # as the run without the copy does. The check writes the description
   # nix-daemon hands an external builder, with a static busybox as the
-  # builder, and gives the description to `rewind build` with a home that
+  # builder, and gives the description to `falsum build` with a home that
   # keeps the run. A derivation with one output and a derivation with two
   # get every output, their runs take no keyframe, and a replay of each
   # run, which copies nothing, makes the same trace. A forked child holds
@@ -2902,10 +2902,10 @@ in
     let
       busybox = pkgs.pkgsStatic.busybox;
     in
-    pkgs.runCommand "rewind-build-no-keyframes"
+    pkgs.runCommand "falsum-build-no-keyframes"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
@@ -2953,14 +2953,14 @@ in
               env: ({
                 name: $name,
                 PATH: "${busybox}/bin",
-                rewindFlags: "--epoch 1790985600 --cpu v3-compat --clock exits --no-keyframes",
-                rewindRuntime: "${rewind}"
+                falsumFlags: "--epoch 1790985600 --cpu v3-compat --clock exits --no-keyframes",
+                falsumRuntime: "${falsum}"
               } + $outputs),
               inputPaths: ["${busybox}"],
               outputs: $outputs,
               storeDir: "/nix/store",
               realStoreDir: $store,
-              system: ("x86_64-rewind-" + $vendor),
+              system: ("x86_64-falsum-" + $vendor),
               tmpDir: ($dir + "/build"),
               tmpDirInSandbox: "/build",
               topTmpDir: $dir
@@ -2969,7 +2969,7 @@ in
 
         # build <name>: the build <name>, in a home of its own.
         build() {
-          REWIND_HOME=$TMPDIR/home-$1 rewind build $1/desc.json
+          FALSUM_HOME=$TMPDIR/home-$1 falsum build $1/desc.json
         }
 
         # run_of <name>: the directory of the one run the build <name> made.
@@ -2980,7 +2980,7 @@ in
         # replays <name>: a replay of the run of the build <name> makes
         # the trace the run recorded.
         replays() {
-          REWIND_HOME=$TMPDIR/home-$1 rewind replay "$(basename "$(run_of $1)")" \
+          FALSUM_HOME=$TMPDIR/home-$1 falsum replay "$(basename "$(run_of $1)")" \
             | grep '^identical to the recording'
         }
 
@@ -3041,7 +3041,7 @@ in
       '';
 
   # checks.external-builder: Nix hands a build for the platform
-  # x86_64-rewind-<vendor> to `rewind build --external-builder`, and takes
+  # x86_64-falsum-<vendor> to `falsum build --external-builder`, and takes
   # the output the command copied into the store. A Nix inside the check
   # builds a derivation for this machine's vendor in a store of its own,
   # with the program named in its external-builders setting; the builder,
@@ -3049,17 +3049,17 @@ in
   # holds Nix's side of the handover: the description's form, and the line
   # Nix waits for before it reads the build's log. A CPU of neither vendor
   # skips the check and says so. A derivation that asks for uid-range
-  # is refused by that Nix, whose system-features lack it. `onRewind`
-  # moves the request into `rewindSandbox`, and the same Nix then builds
+  # is refused by that Nix, whose system-features lack it. `onFalsum`
+  # moves the request into `falsumSandbox`, and the same Nix then builds
   # the derivation with the VM's uid-range sandbox: the builder is root of
   # a user namespace that maps 65536 ids from 872415232. A derivation
-  # whose `rewindLayers` names a store layer that only the check's store
-  # holds builds too: `rewind build` reads the layer from the directory
+  # whose `falsumLayers` names a store layer that only the check's store
+  # holds builds too: `falsum build` reads the layer from the directory
   # that store is kept in, and the build's image holds neither the
   # builder, which the layer has, nor the layer, so the build packs one
   # store path fewer than the build without the layer. A derivation whose
-  # `rewindBoot` names a script builds with the script as PID 1 and the
-  # builder as root next to it, and one whose `rewindBoot` names a file
+  # `falsumBoot` names a script builds with the script as PID 1 and the
+  # builder as root next to it, and one whose `falsumBoot` names a file
   # that does not execute fails with exit status 127, saying why. Boots
   # the VM, so it needs /dev/kvm.
   external-builder =
@@ -3071,7 +3071,7 @@ in
       # disk, as strace's -e trace= names them.
       syncCalls = "fsync,fdatasync,sync,syncfs,sync_file_range,msync";
 
-      # `onRewind` of a derivation that asks for uid-range, as a NixOS
+      # `onFalsum` of a derivation that asks for uid-range, as a NixOS
       # test with containers does. The day derivation below writes the
       # same attributes for the vendor of the check's CPU.
       asking = derivation {
@@ -3083,22 +3083,22 @@ in
           "big-parallel"
         ];
       };
-      moved = rewindLib.onRewind { epoch = 1790985600; } asking;
+      moved = falsumLib.onFalsum { epoch = 1790985600; } asking;
       closure = pkgs.closureInfo {
         rootPaths = [
           busybox
-          rewind
+          falsum
         ];
       };
     in
     assert moved.requiredSystemFeatures == [ "big-parallel" ];
-    assert moved.rewindSandbox == "uid-range";
-    assert !(rewindLib.onRewind { epoch = 1790985600; } pkgs.hello ? rewindSandbox);
-    assert !(rewindLib.onRewind { epoch = 1790985600; } pkgs.hello).drvAttrs ? requiredSystemFeatures;
-    pkgs.runCommand "rewind-external-builder"
+    assert moved.falsumSandbox == "uid-range";
+    assert !(falsumLib.onFalsum { epoch = 1790985600; } pkgs.hello ? falsumSandbox);
+    assert !(falsumLib.onFalsum { epoch = 1790985600; } pkgs.hello).drvAttrs ? requiredSystemFeatures;
+    pkgs.runCommand "falsum-external-builder"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.nix
         ];
         requiredSystemFeatures = [ "kvm" ];
@@ -3121,7 +3121,7 @@ in
         xargs -I{} cp -a {} $store/nix/store/ < ${closure}/store-paths
         nix-store --store $store --load-db < ${closure}/registration
 
-        # The day derivation, or with `sandbox` the attributes `onRewind`
+        # The day derivation, or with `sandbox` the attributes `onFalsum`
         # gives a derivation that asks for uid-range (or, with `features`,
         # the request left as it was) and a builder that writes its ids.
         # With `layer`, the day derivation mounts that store layer. With
@@ -3129,7 +3129,7 @@ in
         # line and its own uid.
         cat > day.nix <<EOF
         {
-          runtime ? builtins.storePath ${rewind},
+          runtime ? builtins.storePath ${falsum},
           sandbox ? null,
           features ? [ ],
           layer ? null,
@@ -3143,25 +3143,25 @@ in
         in
         derivation ({
           name = "day";
-          system = "x86_64-rewind-$vendor";
+          system = "x86_64-falsum-$vendor";
           builder = busybox;
           args = [ "sh" "-c" (if boot != null then booted else if sandbox == null && features == [ ] then day else ids) ];
-          rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
-          rewindRuntime = runtime;
+          falsumFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
+          falsumRuntime = runtime;
           requiredSystemFeatures = features;
-        } // (if sandbox == null then { } else { rewindSandbox = sandbox; })
-          // (if layer == null then { } else { rewindLayers = builtins.storePath layer; })
-          // (if boot == null then { } else { rewindBoot = builtins.storePath boot; }))
+        } // (if sandbox == null then { } else { falsumSandbox = sandbox; })
+          // (if layer == null then { } else { falsumLayers = builtins.storePath layer; })
+          // (if boot == null then { } else { falsumBoot = builtins.storePath boot; }))
         EOF
         build_day() {
           nix-build day.nix --store $store --no-out-link \
             --extra-experimental-features external-builders \
-            --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${rewind}/bin/rewind","args":["build","--external-builder"]}]' \
+            --external-builders '[{"systems":["x86_64-falsum-'$vendor'"],"program":"${falsum}/bin/falsum","args":["build","--external-builder"]}]' \
             --option substituters "" "$@"
         }
 
         # Shell overrides cannot replace the guest pinned by the runtime.
-        built=$(REWIND_KERNEL=/missing-kernel REWIND_INITRD=/missing-initrd \
+        built=$(FALSUM_KERNEL=/missing-kernel FALSUM_INITRD=/missing-initrd \
           build_day 2> log) || { cat log; exit 1; }
         cat log
         grep -q 'the builder ran' log
@@ -3169,26 +3169,26 @@ in
         packed=$(sed -n 's/.*packing \([0-9]*\) store paths.*/\1/p' log)
 
         # The day derivation built again under strace, which writes each
-        # sync system call of `rewind build` and its children to the file
+        # sync system call of `falsum build` and its children to the file
         # named first.
         traced_day() {
           nix-build day.nix --store $store --no-out-link --check \
             --extra-experimental-features external-builders \
-            --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${pkgs.strace}/bin/strace","args":["-f","-qq","-e","signal=none","-e","trace=${syncCalls}","-o","'$PWD/$1'","${rewind}/bin/rewind","build","--external-builder"]}]' \
+            --external-builders '[{"systems":["x86_64-falsum-'$vendor'"],"program":"${pkgs.strace}/bin/strace","args":["-f","-qq","-e","signal=none","-e","trace=${syncCalls}","-o","'$PWD/$1'","${falsum}/bin/falsum","build","--external-builder"]}]' \
             --option substituters "" > /dev/null 2> log || { cat log; exit 1; }
           grep -q 'the builder ran' log
         }
 
         # A build whose home is in its scratch directory syncs nothing:
         # Nix removes the directory after the build, so a crash loses the
-        # whole home. One whose REWIND_HOME names the home syncs it.
+        # whole home. One whose FALSUM_HOME names the home syncs it.
         traced_day scratch-syncs
         if [ -s scratch-syncs ]; then
           cat scratch-syncs
           echo "a build whose home is in its scratch directory synced" >&2
           exit 1
         fi
-        REWIND_HOME=$TMPDIR/rewind-home traced_day home-syncs
+        FALSUM_HOME=$TMPDIR/falsum-home traced_day home-syncs
         grep -q fsync home-syncs
 
         # A different package changes the recipe and fails before its job.
@@ -3197,8 +3197,8 @@ in
           exit 1
         fi
         cat mismatch
-        grep -q 'requires Rewind package' mismatch
-        grep -q 'configured builder is ${rewind}' mismatch
+        grep -q 'requires Falsum package' mismatch
+        grep -q 'configured builder is ${falsum}' mismatch
         if grep -q 'the builder ran' mismatch; then exit 1; fi
 
         # A derivation that asks this Nix for uid-range is refused.
@@ -3209,8 +3209,8 @@ in
         cat asked
         grep -q 'uid-range' asked
 
-        # As `onRewind` writes the request, the VM gives the sandbox.
-        sandboxed=$(build_day --argstr sandbox ${moved.rewindSandbox} 2> log) || { cat log; exit 1; }
+        # As `onFalsum` writes the request, the VM gives the sandbox.
+        sandboxed=$(build_day --argstr sandbox ${moved.falsumSandbox} 2> log) || { cat log; exit 1; }
         cat $store$sandboxed
         test "$(head -n 1 $store$sandboxed)" = 0
         test "$(tail -n 1 $store$sandboxed | tr -s ' ' | sed 's/^ //')" = "0 872415232 65536"
@@ -3219,7 +3219,7 @@ in
         # reads the layer from where that store is kept, and packs neither
         # the builder nor the layer into its own image: the runtime's
         # closure, which is an input too, is all the image holds.
-        rewind layer layer.erofs ${busybox}
+        falsum layer layer.erofs ${busybox}
         layer=$(nix-store --store $store --add layer.erofs)
         test ! -e $layer
         layered=$(build_day --argstr layer $layer 2> log) || { cat log; exit 1; }
@@ -3254,7 +3254,7 @@ in
         touch $out
       '';
 
-  # checks.nixos-boot: a minimal NixOS system with `nixosModules.rewindBoot`
+  # checks.nixos-boot: a minimal NixOS system with `nixosModules.falsumBoot`
   # (nix/nixos-boot.nix) boots as PID 1 of a build and reaches `running`,
   # and the builder writes its output to the store. Boots the VM, so it
   # needs /dev/kvm.
@@ -3275,15 +3275,15 @@ in
       closure = pkgs.closureInfo {
         rootPaths = [
           busybox
-          rewind
+          falsum
           toplevel
         ];
       };
     in
-    pkgs.runCommand "rewind-nixos-boot"
+    pkgs.runCommand "falsum-nixos-boot"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.nix
         ];
         requiredSystemFeatures = [ "kvm" ];
@@ -3310,17 +3310,17 @@ in
         cat > boot.nix <<EOF
         derivation {
           name = "nixos-boot";
-          system = "x86_64-rewind-$vendor";
+          system = "x86_64-falsum-$vendor";
           builder = "\''${builtins.storePath ${busybox}}/bin/busybox";
           args = [ "sh" "-c" "until \''${builtins.storePath ${systemctl}} is-system-running --wait > \\\$out; do \''${builtins.storePath ${busybox}}/bin/busybox sleep 1; done" ];
-          rewindFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
-          rewindRuntime = builtins.storePath ${rewind};
-          rewindBoot = "\''${builtins.storePath ${toplevel}}/init";
+          falsumFlags = "--epoch 1790985600 --cpu v3-compat --clock exits";
+          falsumRuntime = builtins.storePath ${falsum};
+          falsumBoot = "\''${builtins.storePath ${toplevel}}/init";
         }
         EOF
         built=$(nix-build boot.nix --store $store --no-out-link \
           --extra-experimental-features external-builders \
-          --external-builders '[{"systems":["x86_64-rewind-'$vendor'"],"program":"${rewind}/bin/rewind","args":["build","--external-builder"]}]' \
+          --external-builders '[{"systems":["x86_64-falsum-'$vendor'"],"program":"${falsum}/bin/falsum","args":["build","--external-builder"]}]' \
           --option substituters "" 2> log) || { cat log; exit 1; }
         cat log
         cat $store$built
@@ -3329,32 +3329,32 @@ in
       '';
 
   # checks.image-env: the image of a root, and so the run, is the same
-  # whether rewind runs in a Nix development shell, which sets
+  # whether falsum runs in a Nix development shell, which sets
   # SOURCE_DATE_EPOCH to 1980, or outside one. mkfs.erofs reads the
-  # variable ahead of the timestamp rewind gives it. Boots the VM, so it
+  # variable ahead of the timestamp falsum gives it. Boots the VM, so it
   # needs /dev/kvm.
   image-env =
-    pkgs.runCommand "rewind-image-env"
+    pkgs.runCommand "falsum-image-env"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
         # The run's epoch, pinned: by default it is today's date in UTC,
         # and either side of midnight the two runs would differ by it.
         epoch=1790985600
-        REWIND_HOME=$TMPDIR/shell SOURCE_DATE_EPOCH=315532800 \
-          rewind run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
-        env -u SOURCE_DATE_EPOCH REWIND_HOME=$TMPDIR/plain \
-          rewind run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
-        shell=$(REWIND_HOME=$TMPDIR/shell rewind ls | awk '{print $1}')
-        plain=$(REWIND_HOME=$TMPDIR/plain rewind ls | awk '{print $1}')
+        FALSUM_HOME=$TMPDIR/shell SOURCE_DATE_EPOCH=315532800 \
+          falsum run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
+        env -u SOURCE_DATE_EPOCH FALSUM_HOME=$TMPDIR/plain \
+          falsum run -q --epoch $epoch --root ${busyboxRoot} -- echo hi
+        shell=$(FALSUM_HOME=$TMPDIR/shell falsum ls | awk '{print $1}')
+        plain=$(FALSUM_HOME=$TMPDIR/plain falsum ls | awk '{print $1}')
         echo "in a shell: $shell, outside one: $plain"
         test "$shell" = "$plain"
         touch $out
       '';
 
-  # checks.gdb-step: single-stepping in `rewind gdb` keeps the fork on the
+  # checks.gdb-step: single-stepping in `falsum gdb` keeps the fork on the
   # recording, and gdb is stopped only where it asked. Two shells compute
   # side by side under a perturbed schedule, whose reschedules are
   # interrupts sent at exits; from every fourth step of the job, gdb steps
@@ -3366,19 +3366,19 @@ in
   # check means the same on any machine. Boots the VM, so it needs
   # /dev/kvm.
   gdb-step =
-    pkgs.runCommand "rewind-gdb-step"
+    pkgs.runCommand "falsum-gdb-step"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
         # A fork's records, and stops only where gdb asked.
         follows() {
@@ -3389,17 +3389,17 @@ in
           fi
         }
 
-        rewind run -q --clock exits --schedule 5 --name busy --root ${busyboxRoot} -- \
+        falsum run -q --clock exits --schedule 5 --name busy --root ${busyboxRoot} -- \
           sh -c 'for i in 1 2; do (n=0; while [ $n -lt 3000 ]; do n=$((n+1)); done; echo $i) & done; wait'
-        start=$(rewind events busy | grep 'rewind-start' | sed -n 1p | awk '{print $1}')
-        end=$(rewind events busy | grep 'rewind-exit' | sed -n 1p | awk '{print $1}')
+        start=$(falsum events busy | grep 'falsum-start' | sed -n 1p | awk '{print $1}')
+        end=$(falsum events busy | grep 'falsum-exit' | sed -n 1p | awk '{print $1}')
 
         # A session at a step before a process's exec, as a forked child's
         # first context switch is, stops at the exec and refuses to run into
         # the new program; those are skipped.
         sessions=0
         for step in $(seq "$start" 4 "$end"); do
-          rewind gdb busy "$step" -- -batch -ex 'stepi 3000' -ex continue > gdb 2>&1 || true
+          falsum gdb busy "$step" -- -batch -ex 'stepi 3000' -ex continue > gdb 2>&1 || true
           if grep -q 'debugs the program before it' gdb; then
             continue
           fi
@@ -3408,9 +3408,9 @@ in
         done
         test "$sessions" -gt 5
 
-        rewind run -q --clock exits --name fork --root ${gdbRoot} -- /bin/fork
-        start=$(rewind events fork | grep 'write(1, "start' | awk '{print $1}')
-        rewind gdb fork "$start" -- -batch \
+        falsum run -q --clock exits --name fork --root ${gdbRoot} -- /bin/fork
+        start=$(falsum events fork | grep 'write(1, "start' | awk '{print $1}')
+        falsum gdb fork "$start" -- -batch \
           -ex 'break _Fork' -ex continue -ex 'stepi 300' -ex continue > gdb 2>&1 || true
         follows "stepping past fork"
 
@@ -3420,8 +3420,8 @@ in
         # instruction and one instruction on, the fork is at the kernel's
         # entry, as under the fixed models, and the CPU's thread there
         # reads the program's code.
-        rewind run -q --clock exits --cpu host --name fork-host --root ${gdbRoot} -- /bin/fork
-        start=$(rewind events fork-host | grep 'write(1, "start' | awk '{print $1}')
+        falsum run -q --clock exits --cpu host --name fork-host --root ${gdbRoot} -- /bin/fork
+        start=$(falsum events fork-host | grep 'write(1, "start' | awk '{print $1}')
         cat > to-syscall.gdb <<'EOF'
         break _Fork
         continue
@@ -3432,7 +3432,7 @@ in
         thread 1
         x/2i _Fork
         EOF
-        rewind gdb fork-host "$start" -- -batch -x to-syscall.gdb > gdb 2>&1 || true
+        falsum gdb fork-host "$start" -- -batch -x to-syscall.gdb > gdb 2>&1 || true
         cat gdb
         grep -q '^#0 .*entry_SYSCALL_64 ()' gdb
         grep -q '<_Fork+1>:' gdb
@@ -3440,7 +3440,7 @@ in
         touch $out
       '';
 
-  # checks.gdb-watch: `watch` in `rewind gdb` is a debug register: gdb
+  # checks.gdb-watch: `watch` in `falsum gdb` is a debug register: gdb
   # stops just after each write the debugged process makes to its global,
   # with the old and new values, and the fork runs on to the end on the
   # recording. Its child writes the global at the same address in its own
@@ -3450,24 +3450,24 @@ in
   # for each watch, at the same pc, the second told of without running.
   # Boots the VM, so it needs /dev/kvm.
   gdb-watch =
-    pkgs.runCommand "rewind-gdb-watch"
+    pkgs.runCommand "falsum-gdb-watch"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --clock exits --name watch --root ${gdbRoot} -- /bin/watch
-        start=$(rewind events watch | grep 'write(1, "start' | awk '{print $1}')
+        falsum run -q --clock exits --name watch --root ${gdbRoot} -- /bin/watch
+        start=$(falsum events watch | grep 'write(1, "start' | awk '{print $1}')
 
-        rewind gdb watch "$start" -- -batch \
+        falsum gdb watch "$start" -- -batch \
           -ex 'watch counter' -ex continue -ex continue -ex continue > gdb 2>&1 || true
         cat gdb
         grep -q 'Old value = 0' gdb
@@ -3478,14 +3478,14 @@ in
         test "$(grep -c 'left the recording\|SIGTRAP' gdb)" = 0
 
         # The child's write is passed, the parent's last one stops gdb.
-        rewind gdb watch "$start" -- -batch \
+        falsum gdb watch "$start" -- -batch \
           -ex 'break write' -ex continue -ex 'print counter' -ex delete -ex continue > break 2>&1 || true
         cat break
         grep -q '^\$1 = 3' break
         grep -q 'exited normally' break
         test "$(grep -c 'left the recording\|SIGTRAP' break)" = 0
 
-        rewind gdb watch "$start" -- -batch -ex 'rwatch counter' -ex continue > read 2>&1 || true
+        falsum gdb watch "$start" -- -batch -ex 'rwatch counter' -ex continue > read 2>&1 || true
         cat read
         grep -q 'Could not insert' read
 
@@ -3493,9 +3493,9 @@ in
         # the first continue stops for the low half, the second for the
         # high half at the same pc, and the third at the store to the high
         # half alone at line 20, with the value the first store left.
-        rewind run -q --clock exits --name fields --root ${gdbRoot} -- /bin/fields > /dev/null
-        exec=$(rewind events fields | grep 'execve("/bin/fields"' | awk '{print $1}')
-        rewind gdb fields "$exec" -- -batch -ex 'watch -l pair.fields.low' \
+        falsum run -q --clock exits --name fields --root ${gdbRoot} -- /bin/fields > /dev/null
+        exec=$(falsum events fields | grep 'execve("/bin/fields"' | awk '{print $1}')
+        falsum gdb fields "$exec" -- -batch -ex 'watch -l pair.fields.low' \
           -ex 'watch -l pair.fields.high' -ex continue -ex 'print $pc' -ex continue \
           -ex 'print $pc' -ex continue -ex 'print $pc' > pair 2>&1 || true
         cat pair
@@ -3514,7 +3514,7 @@ in
         touch $out
       '';
 
-  # checks.blame-memory: `rewind blame RUN --at STEP EXPR` names who last
+  # checks.blame-memory: `falsum blame RUN --at STEP EXPR` names who last
   # wrote a value in memory. At the program's last write, counter holds 3,
   # last written by main at watch.c:16 (counter = 3), and 2 before that,
   # at watch.c:15, with the process's files loaded into gdb once for both
@@ -3523,7 +3523,7 @@ in
   # only the parent's two. --address names the same bytes for programs,
   # and its search says how far it got in JSON lines, one of them as it
   # goes on to name the lines. A write thousands of steps back is found
-  # through windows restored in place, and `rewind where --after-write`
+  # through windows restored in place, and `falsum where --after-write`
   # just after each write names the write's line. One store over two
   # watched values writes both; a value's last write stays found behind
   # 20,000 writes of another; and a REP MOVSB that reads a byte, then
@@ -3534,27 +3534,27 @@ in
   # loader's list is the same at both steps. Boots the VM, so it needs
   # /dev/kvm.
   blame-memory =
-    pkgs.runCommand "rewind-blame-memory"
+    pkgs.runCommand "falsum-blame-memory"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --clock exits --name watch --root ${gdbRoot} -- /bin/watch
-        done=$(rewind events watch | grep 'write(1, "done' | awk '{print $1}')
+        falsum run -q --clock exits --name watch --root ${gdbRoot} -- /bin/watch
+        done=$(falsum events watch | grep 'write(1, "done' | awk '{print $1}')
 
         # One gdb names the value at the step and places the write at its
         # own step: the process's files are read and loaded once.
-        rewind blame watch --at "$done" counter > blame 2> blame.err
+        falsum blame watch --at "$done" counter > blame 2> blame.err
         cat blame blame.err
         test "$(grep -c 'loading symbols for' blame.err)" = 1
         grep -q '^counter = 3   4 bytes at 0x' blame
@@ -3563,7 +3563,7 @@ in
         grep -q '^  was 2$' blame
 
         # The parent's two writes, not the child's.
-        rewind blame watch --at "$done" counter --writes 3 --json > blame.json
+        falsum blame watch --at "$done" counter --writes 3 --json > blame.json
         jq -e '.accesses | map(.after) == ["2", "3"]
           and map(.place.line) == [15, 16] and all(.kind == "write")' blame.json
         jq -e '.values[0] | .size == 4 and .class == "signed" and .initial == "0"' blame.json
@@ -3571,7 +3571,7 @@ in
         # The same bytes by address, with the search's progress.
         address=$(jq -r '.values[0].address' blame.json)
         pid=$(jq -r '.pid' blame.json)
-        rewind --progress json blame watch --at "$done" --address "$address" --size 4 \
+        falsum --progress json blame watch --at "$done" --address "$address" --size 4 \
           --class signed --pid "$pid" --json > address.json 2> progress
         cat progress
         jq -e '.accesses[-1] | .after == "3" and .place.line == 16' address.json
@@ -3582,7 +3582,7 @@ in
         # where the step's start can be lines before it.
         for i in 0 1; do
           access=$(jq -c ".accesses[$i]" blame.json)
-          rewind where watch "$(jq -r .step <<< "$access")" --pid "$pid" \
+          falsum where watch "$(jq -r .step <<< "$access")" --pid "$pid" \
             --tid "$(jq -r .tid <<< "$access")" --after-write "$address" --size 4 \
             --hit "$(jq -r .hit <<< "$access")" --json > after.json
           jq -e --argjson line "$(jq .place.line <<< "$access")" \
@@ -3593,9 +3593,9 @@ in
         # steps apart: the windows after the first hold no write, and
         # each puts the machine at its own keyframe in place. The value is
         # 0 where the search began, before the write.
-        rewind run -q --clock exits --name late --root ${gdbRoot} -- /bin/late > /dev/null
-        done=$(rewind events late | grep 'write(1, "done' | awk '{print $1}')
-        rewind blame late --at "$done" counter --json > late.json
+        falsum run -q --clock exits --name late --root ${gdbRoot} -- /bin/late > /dev/null
+        done=$(falsum events late | grep 'write(1, "done' | awk '{print $1}')
+        falsum blame late --at "$done" counter --json > late.json
         jq -c '{windows, searched_from, step: .accesses[-1].step}' late.json
         jq -e '.windows >= 3 and .accesses[-1].after == "7"
           and .accesses[-1].place.line == 7 and .values[0].initial == "0"' late.json
@@ -3603,9 +3603,9 @@ in
         # One 64-bit store writes both halves of the pair at line 19, and
         # line 20 writes the high half again: each half has its own
         # writes, with the bytes on both sides of each.
-        rewind run -q --clock exits --name fields --root ${gdbRoot} -- /bin/fields > /dev/null
-        done=$(rewind events fields | grep 'write(1, "done' | awk '{print $1}')
-        rewind blame fields --at "$done" pair.fields.low pair.fields.high --writes 2 \
+        falsum run -q --clock exits --name fields --root ${gdbRoot} -- /bin/fields > /dev/null
+        done=$(falsum events fields | grep 'write(1, "done' | awk '{print $1}')
+        falsum blame fields --at "$done" pair.fields.low pair.fields.high --writes 2 \
           --json > fields.json
         jq -c '.accesses | map([.value, .before, .after, .place.line])' fields.json
         jq -e '.accesses | map([.value, .before, .after, .place.line])
@@ -3614,23 +3614,23 @@ in
         # 20,000 writes of the counter after the high half's last write
         # leave each value's last write; a cap on --reads says what it
         # left out.
-        rewind blame fields --at "$done" pair.fields.high counter > stress
+        falsum blame fields --at "$done" pair.fields.high counter > stress
         cat stress
         grep -q '^  fields.c:20  main' stress
         grep -q '^  fields.c:22  main' stress
         test "$(grep -c 'not written' stress)" = 0
-        rewind blame fields --at "$done" counter --reads --max 1 --json > capped.json
+        falsum blame fields --at "$done" counter --reads --max 1 --json > capped.json
         jq -e '.listed == "accesses" and (.accesses | length) == 1 and .dropped > 0' capped.json
 
         # REP MOVSB at line 23 reads buffer[2] in one iteration and writes
         # it in the next, at the same instruction: a read of 3, then a
         # write of 3 to 4. Just after the read, where names its line.
-        rewind blame fields --at "$done" 'buffer[2]' --reads --json > rep.json
+        falsum blame fields --at "$done" 'buffer[2]' --reads --json > rep.json
         jq -c '.accesses | map([.kind, .before, .after])' rep.json
         jq -e '.accesses[-2:] | map([.kind, .before, .after, .place.line])
           == [["read", "3", "3", 23], ["write", "3", "4", 23]]' rep.json
         read=$(jq -c '.accesses[-2]' rep.json)
-        rewind where fields "$(jq -r .step <<< "$read")" --pid "$(jq -r .pid rep.json)" \
+        falsum where fields "$(jq -r .step <<< "$read")" --pid "$(jq -r .pid rep.json)" \
           --tid "$(jq -r .tid <<< "$read")" --after-access "$(jq -r '.values[0].address' rep.json)" \
           --size 1 --hit "$(jq -r .hit <<< "$read")" --json > after-read.json
         jq -e '.frames[.chosen].line == 23' after-read.json
@@ -3638,21 +3638,21 @@ in
         # actual_writer in first.so wrote the total in the step that loaded
         # first.so, so the files are read just after the write, where
         # first.so is mapped, when blame names the bytes by address and
-        # when `rewind where --after-write` looks there.
-        rewind run -q --clock exits --name reload --root ${reloadRoot} -- /bin/reload
-        rewind events reload > reload
+        # when `falsum where --after-write` looks there.
+        falsum run -q --clock exits --name reload --root ${reloadRoot} -- /bin/reload
+        falsum events reload > reload
         grep -q 'write(1, "same address' reload
         written=$(grep 'write(1, "written' reload | awk '{print $1}')
         reloaded=$(grep 'write(1, "reloaded' reload | awk '{print $1}')
-        rewind blame reload --at "$written" total --json > written.json
+        falsum blame reload --at "$written" total --json > written.json
         address=$(jq -r '.values[0].address' written.json)
         pid=$(jq -r '.pid' written.json)
         write=$(jq -c '.accesses[-1]' written.json)
-        rewind blame reload --at "$written" --address "$address" --size 4 --class signed \
+        falsum blame reload --at "$written" --address "$address" --size 4 --class signed \
           --pid "$pid" > by-address
         cat by-address
         grep -q '^  first.c:3  actual_writer  \*value = 7;$' by-address
-        rewind where reload "$(jq -r .step <<< "$write")" --pid "$pid" \
+        falsum where reload "$(jq -r .step <<< "$write")" --pid "$pid" \
           --tid "$(jq -r .tid <<< "$write")" --after-write "$address" --size 4 \
           --hit "$(jq -r .hit <<< "$write")" --json > after-load.json
         jq -e '.frames[0] | .function == "actual_writer" and .line == 3' after-load.json
@@ -3661,13 +3661,13 @@ in
         # the write is still first.c's, placed with the files read again
         # at its own step. Blamed before the unload, one load of the files
         # serves both steps.
-        rewind blame reload --at "$reloaded" total > reloaded 2> reloaded.err
+        falsum blame reload --at "$reloaded" total > reloaded 2> reloaded.err
         cat reloaded reloaded.err
         grep -q '^total = 7   4 bytes at 0x' reloaded
         grep -q '^  first.c:3  actual_writer  \*value = 7;$' reloaded
         test "$(grep -c 'never_called\|second.c' reloaded)" = 0
         test "$(grep -c 'loading symbols for' reloaded.err)" = 2
-        rewind blame reload --at "$written" total > written 2> written.err
+        falsum blame reload --at "$written" total > written 2> written.err
         cat written written.err
         grep -q '^  first.c:3  actual_writer  \*value = 7;$' written
         test "$(grep -c 'loading symbols for' written.err)" = 1
@@ -3686,21 +3686,21 @@ in
   # workaround's marker, skips the check and says so. Boots the VM, so it
   # needs /dev/kvm.
   gdb-cold =
-    pkgs.runCommand "rewind-gdb-cold"
+    pkgs.runCommand "falsum-gdb-cold"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        if ! rewind run -q --clock branches --name busy --root ${busyboxRoot} -- \
+        if ! falsum run -q --clock branches --name busy --root ${busyboxRoot} -- \
           sh -c 'for i in 1 2; do (n=0; while [ $n -lt 20000 ]; do n=$((n+1)); done; echo $i) & done; wait' \
           > run 2>&1; then
           cat run
@@ -3709,8 +3709,8 @@ in
           touch $out
           exit 0
         fi
-        start=$(rewind events busy | grep 'rewind-start' | sed -n 1p | awk '{print $1}')
-        end=$(rewind events busy | grep 'rewind-exit' | sed -n 1p | awk '{print $1}')
+        start=$(falsum events busy | grep 'falsum-start' | sed -n 1p | awk '{print $1}')
+        end=$(falsum events busy | grep 'falsum-exit' | sed -n 1p | awk '{print $1}')
 
         # A step at which a process runs before its exec, as a forked child's
         # first context switch is, gives a session that stops at the exec
@@ -3718,7 +3718,7 @@ in
         sessions=0
         skipped=0
         for step in $(seq "$start" 3 "$end"); do
-          rewind gdb busy "$step" -- -batch -ex continue > gdb 2>&1 || true
+          falsum gdb busy "$step" -- -batch -ex continue > gdb 2>&1 || true
           if grep -q 'debugs the program before it' gdb; then
             skipped=$((skipped + 1))
             continue
@@ -3743,32 +3743,32 @@ in
   # process left the worker to run on into its fault. Boots the VM, so it
   # needs /dev/kvm.
   inspect-stops-threads =
-    pkgs.runCommand "rewind-inspect-stops-threads"
+    pkgs.runCommand "falsum-inspect-stops-threads"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name crash --root ${gdbRoot} -- /bin/crash || true
-        rewind events crash > events
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name crash --root ${gdbRoot} -- /bin/crash || true
+        falsum events crash > events
         grep -q 'SIGSEGV' events
-        write=$(rewind events crash | grep 'write(1, "dying')
+        write=$(falsum events crash | grep 'write(1, "dying')
         step=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
         tid=$(echo "$write" | awk '{print $2}' | cut -d/ -f2)
         test "$pid" != "$tid"
 
-        rewind cat crash "$step" /proc/$pid/status > status
+        falsum cat crash "$step" /proc/$pid/status > status
         cat status
         test "$(grep -c '^State:.*zombie' status)" = 0
-        rewind cat crash "$step" /proc/$pid/task/$tid/stat > stat
+        falsum cat crash "$step" /proc/$pid/task/$tid/stat > stat
         cat stat
         test "$(awk '{print $3}' stat)" = T
         touch $out
       '';
 
-  # checks.switches: the guest records every context switch, and `rewind
+  # checks.switches: the guest records every context switch, and `falsum
   # threads` reads which task held the CPU from those records, with
   # nothing replayed. Three workers wait on a futex while the main thread
   # sleeps a second, then prints and wakes them. The slices cover the
@@ -3777,39 +3777,39 @@ in
   # gone, which a replay would need. The switches are not events, and a
   # replay compares them. Boots the VM, so it needs /dev/kvm.
   switches =
-    pkgs.runCommand "rewind-switches"
+    pkgs.runCommand "falsum-switches"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name threads --root ${gdbRoot} -- /bin/threads
-        write=$(rewind events threads | grep 'write(1, "open')
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name threads --root ${gdbRoot} -- /bin/threads
+        write=$(falsum events threads | grep 'write(1, "open')
         open=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
-        last=$(rewind ls --json | jq -s '.[0].steps')
+        last=$(falsum ls --json | jq -s '.[0].steps')
 
         # The switches are records of the run, compared by a replay from
         # boot and by one from a keyframe, whose first batch holds the
         # switches pending at the keyframe, and not events. Encoded, they
         # take a few bytes each.
-        rewind replay threads | tee replay
+        falsum replay threads | tee replay
         grep -q 'identical to the recording: .* context switches' replay
-        rewind replay threads --from 300 | tee replay-from
+        falsum replay threads --from 300 | tee replay-from
         grep -q 'identical to the recording from the keyframe' replay-from
-        test "$(rewind events threads | grep -c 'record kind 1[45]')" = 0
-        switches=$(rewind threads threads --json | wc -l)
-        size=$(stat -c %s $REWIND_HOME/runs/*/trace.bin)
+        test "$(falsum events threads | grep -c 'record kind 1[45]')" = 0
+        switches=$(falsum threads threads --json | wc -l)
+        size=$(stat -c %s $FALSUM_HOME/runs/*/trace.bin)
         echo "$switches slices, $size bytes of trace"
         test "$size" -lt $((switches * 8 + 65536))
 
         # No keyframe is left to replay from: the answer is read.
-        rm -rf $REWIND_HOME/runs/*/keyframes
-        rewind threads threads --json > slices
+        rm -rf $FALSUM_HOME/runs/*/keyframes
+        falsum threads threads --json > slices
         test "$(wc -l < slices)" -gt 10
 
         # Contiguous: each slice starts the step after the one before.
@@ -3824,13 +3824,13 @@ in
         test "$workers" = 3
 
         # A window inside the run is the same slices, clipped to it.
-        rewind threads threads --from $((open - 5)) --to $((open + 5)) --json > window
+        falsum threads threads --from $((open - 5)) --to $((open + 5)) --json > window
         test "$(jq -s -r '.[0].from' window)" = $((open - 5))
         test "$(jq -s -r '.[-1].to' window)" = $((open + 5))
         touch $out
       '';
 
-  # checks.gdb-threads: `rewind gdb` shows every thread of the process it
+  # checks.gdb-threads: `falsum gdb` shows every thread of the process it
   # debugs, those off the CPU included. Three workers wait on a futex
   # while the main thread sleeps, then prints. At that print, gdb lists
   # the CPU and the four threads, and finds each worker waiting in its own
@@ -3839,23 +3839,23 @@ in
   # three. A breakpoint a worker hits stops in that worker's thread.
   # Boots the VM, so it needs /dev/kvm.
   gdb-threads =
-    pkgs.runCommand "rewind-gdb-threads"
+    pkgs.runCommand "falsum-gdb-threads"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
         ${listening}
 
-        rewind run -q --clock exits --name threads --root ${gdbRoot} -- /bin/threads
-        write=$(rewind events threads | grep 'write(1, "open')
+        falsum run -q --clock exits --name threads --root ${gdbRoot} -- /bin/threads
+        write=$(falsum events threads | grep 'write(1, "open')
         open=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
 
@@ -3864,7 +3864,7 @@ in
         threads_at() {
           want=$1
           shift
-          rewind gdb threads "$@" -- -batch -ex 'thread apply all bt 1' > gdb 2>&1 || true
+          falsum gdb threads "$@" -- -batch -ex 'thread apply all bt 1' > gdb 2>&1 || true
           cat gdb
           test "$(grep -c '^Thread ' gdb)" = "$want"
           test "$(grep -c '^#0 .*worker .*threads\.c' gdb)" = 3
@@ -3875,7 +3875,7 @@ in
         # machine idle while every thread waits.
         idle=
         for step in $(seq $((open - 1)) -1 $((open - 40))); do
-          rewind gdb threads "$step" --listen 127.0.0.1:12350 2> serve &
+          falsum gdb threads "$step" --listen 127.0.0.1:12350 2> serve &
           server=$!
           listening $server
           gdb -q -batch -ex 'target remote 127.0.0.1:12350' -ex detach > /dev/null 2>&1
@@ -3892,7 +3892,7 @@ in
 
         # A breakpoint a worker hits on its way out stops that worker, the
         # thread on the CPU, not the CPU's own thread.
-        rewind gdb threads "$open" -- -batch -ex 'break pthread_exit' -ex continue \
+        falsum gdb threads "$open" -- -batch -ex 'break pthread_exit' -ex continue \
           -ex 'info threads' > hit 2>&1 || true
         cat hit
         grep -q '^Thread [2-9] hit Breakpoint 1, ' hit
@@ -3911,26 +3911,26 @@ in
   # stops too, and with breakpoints left in memory, gdb reads the code's
   # own byte where int3 is. Boots the VM, so it needs /dev/kvm.
   gdb-int3 =
-    pkgs.runCommand "rewind-gdb-int3"
+    pkgs.runCommand "falsum-gdb-int3"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
         breaks=""
         for f in first second third fourth fifth sixth shared; do
           breaks="$breaks -ex 'break $f'"
         done
         for clock in exits branches; do
-          if ! rewind run -q --clock "$clock" --name "int3-$clock" --root ${gdbRoot} -- /bin/int3 \
+          if ! falsum run -q --clock "$clock" --name "int3-$clock" --root ${gdbRoot} -- /bin/int3 \
             > run 2>&1; then
             cat run
             # Counter time is refused where the counter does not open, and
@@ -3940,11 +3940,11 @@ in
             echo "skipped counter time: this machine's branch counter cannot drive it"
             continue
           fi
-          rewind events "int3-$clock" > events
+          falsum events "int3-$clock" > events
           grep -q 'trapped' events
           start=$(grep 'write(1, "start' events | awk '{print $1}')
 
-          eval "rewind gdb int3-$clock $start -- -batch $breaks" \
+          eval "falsum gdb int3-$clock $start -- -batch $breaks" \
             -ex continue -ex continue -ex continue -ex continue -ex continue \
             -ex continue -ex continue -ex continue > gdb 2>&1 || true
           cat gdb
@@ -3960,7 +3960,7 @@ in
 
         # A kernel function past the registers, and gdb's reads with
         # breakpoints left in memory.
-        rewind gdb int3-exits "$start" -- -batch -ex 'break first' -ex 'break second' \
+        falsum gdb int3-exits "$start" -- -batch -ex 'break first' -ex 'break second' \
           -ex 'break third' -ex 'break fourth' -ex 'break __x64_sys_wait4' -ex continue \
           -ex 'set breakpoint always-inserted on' -ex 'break sixth' -ex 'x/1bx sixth' \
           -ex 'delete' -ex continue > kernel 2>&1 || true
@@ -4023,20 +4023,20 @@ in
   # next step, and SIGTERM stops a replay through the same loop. Boots
   # the VM, so it needs /dev/kvm.
   gdb-reverse =
-    pkgs.runCommand "rewind-gdb-reverse"
+    pkgs.runCommand "falsum-gdb-reverse"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.gdb
           pkgs.procps
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
         # timeout's exit status for a session it stopped with TERM, and
         # for one it then had to KILL. gdb -batch exits nonzero on its
@@ -4045,7 +4045,7 @@ in
         timeout_kill=137
 
         for clock in exits branches; do
-          if ! rewind run -q --clock "$clock" --name "reverse-$clock" --root ${gdbRoot} \
+          if ! falsum run -q --clock "$clock" --name "reverse-$clock" --root ${gdbRoot} \
             -- /bin/reverse > run 2>&1; then
             cat run
             # Counter time is refused where the counter does not open, and
@@ -4055,9 +4055,9 @@ in
             echo "skipped counter time: this machine's branch counter cannot drive it"
             continue
           fi
-          done=$(rewind events "reverse-$clock" | grep 'write(1, "done' | awk '{print $1}')
+          done=$(falsum events "reverse-$clock" | grep 'write(1, "done' | awk '{print $1}')
 
-          rewind gdb "reverse-$clock" "$done" -- -batch \
+          falsum gdb "reverse-$clock" "$done" -- -batch \
             -ex 'watch total' -ex reverse-continue -ex reverse-continue \
             -ex delete -ex 'break add' -ex reverse-continue -ex 'print n' \
             -ex reverse-finish -ex delete -ex reverse-next -ex reverse-next -ex reverse-next \
@@ -4100,7 +4100,7 @@ in
           # since nothing writes the total in between. A session that hangs
           # is cut short, and fails.
           status=0
-          timeout -k 5 300 rewind gdb "reverse-$clock" "$done" -- -batch \
+          timeout -k 5 300 falsum gdb "reverse-$clock" "$done" -- -batch \
             -ex 'watch total' -ex 'break exit' -ex 'break __libc_start_main' -ex reverse-continue \
             -ex reverse-finish -ex reverse-next -ex reverse-next -ex 'print i' \
             > crossed 2>&1 || status=$?
@@ -4114,7 +4114,7 @@ in
           test "$(grep -c 'fatal error\|Remote connection closed\|target is running' crossed)" = 0
 
           # Nothing to stop at: back to the program's exec.
-          rewind gdb "reverse-$clock" "$done" -- -batch -ex reverse-continue > start 2>&1 || true
+          falsum gdb "reverse-$clock" "$done" -- -batch -ex reverse-continue > start 2>&1 || true
           cat start
           grep -q 'Reached end of recorded history' start
           test "$(grep -c 'only the CPU' start)" = 0
@@ -4123,10 +4123,10 @@ in
           # each run back stops before the write before the last one. A
           # sixth run back reaches the program's exec, where its memory
           # began, and not the kernel's exec zeroing the total before it.
-          rewind run -q --clock "$clock" --name "burst-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "burst-$clock" --root ${gdbRoot} \
             -- /bin/burst > /dev/null
-          done=$(rewind events "burst-$clock" | grep 'write(1, "done' | awk '{print $1}')
-          rewind gdb "burst-$clock" "$done" -- -batch -ex 'watch total' \
+          done=$(falsum events "burst-$clock" | grep 'write(1, "done' | awk '{print $1}')
+          falsum gdb "burst-$clock" "$done" -- -batch -ex 'watch total' \
             -ex reverse-continue -ex reverse-continue -ex reverse-continue \
             -ex reverse-continue -ex reverse-continue -ex reverse-continue \
             -ex 'print total' > burst 2>&1 || true
@@ -4146,7 +4146,7 @@ in
           # round first, and a sixth run back reaches the program's exec.
           # A session that hangs is cut short, and fails.
           status=0
-          timeout -k 5 300 rewind gdb "burst-$clock" "$done" -- -batch -ex 'break burst.c:9' \
+          timeout -k 5 300 falsum gdb "burst-$clock" "$done" -- -batch -ex 'break burst.c:9' \
             -ex reverse-continue -ex 'print i' -ex reverse-continue -ex 'print i' \
             -ex reverse-continue -ex 'print i' -ex reverse-continue -ex 'print i' \
             -ex reverse-continue -ex 'print i' -ex reverse-continue \
@@ -4164,9 +4164,9 @@ in
           # A breakpoint at the instruction after the add's write, with
           # the watch set: run back, the breakpoint stops after the fifth
           # write, then the watch before it, then the same for the fourth.
-          done=$(rewind events "reverse-$clock" | grep 'write(1, "done' | awk '{print $1}')
+          done=$(falsum events "reverse-$clock" | grep 'write(1, "done' | awk '{print $1}')
           status=0
-          timeout -k 5 300 rewind gdb "reverse-$clock" "$done" -- -batch -ex 'watch total' \
+          timeout -k 5 300 falsum gdb "reverse-$clock" "$done" -- -batch -ex 'watch total' \
             -ex 'break reverse.c:8' -ex reverse-continue -ex reverse-continue \
             -ex reverse-continue -ex reverse-continue > after-write 2>&1 || status=$?
           cat after-write
@@ -4191,10 +4191,10 @@ in
           # instruction, with the buffer as it was before the call, and
           # not in the kernel's copy. The next run back reaches the
           # program's exec.
-          rewind run -q --clock "$clock" --name "piped-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "piped-$clock" --root ${gdbRoot} \
             -- /bin/piped > /dev/null
-          done=$(rewind events "piped-$clock" | grep 'write(1, "done' | awk '{print $1}')
-          rewind gdb "piped-$clock" "$done" -- -batch -ex 'watch buffer' -ex reverse-continue \
+          done=$(falsum events "piped-$clock" | grep 'write(1, "done' | awk '{print $1}')
+          falsum gdb "piped-$clock" "$done" -- -batch -ex 'watch buffer' -ex reverse-continue \
             -ex 'x/i $pc' -ex bt -ex reverse-continue -ex 'print buffer' > piped 2>&1 || true
           cat piped
           test "$(grep -c 'hit Hardware watchpoint 1: buffer' piped)" = 1
@@ -4210,9 +4210,9 @@ in
           # in the process's thread at the instruction after its syscall
           # instruction, once read() has returned, with the whole buffer
           # written. The next continue runs to the run's end.
-          start=$(rewind events "piped-$clock" | grep 'write(1, "start' | awk '{print $1}')
+          start=$(falsum events "piped-$clock" | grep 'write(1, "start' | awk '{print $1}')
           status=0
-          timeout 300 rewind gdb "piped-$clock" "$start" -- -batch -ex 'watch buffer' \
+          timeout 300 falsum gdb "piped-$clock" "$start" -- -batch -ex 'watch buffer' \
             -ex continue -ex 'x/2xb $pc-2' -ex bt -ex 'print buffer' -ex continue \
             > piped-forward 2>&1 || status=$?
           cat piped-forward
@@ -4238,11 +4238,11 @@ in
           # returns, stops the same. A session that hangs is cut short, and
           # fails.
           for mode in r e j; do
-            rewind run -q --clock "$clock" --name "handled-$mode-$clock" --root ${gdbRoot} \
+            falsum run -q --clock "$clock" --name "handled-$mode-$clock" --root ${gdbRoot} \
               -- /bin/handled "$mode" > /dev/null
-            start=$(rewind events "handled-$mode-$clock" | grep 'write(1, "start' | awk '{print $1}')
+            start=$(falsum events "handled-$mode-$clock" | grep 'write(1, "start' | awk '{print $1}')
             status=0
-            timeout -k 5 300 rewind gdb "handled-$mode-$clock" "$start" -- -batch \
+            timeout -k 5 300 falsum gdb "handled-$mode-$clock" "$start" -- -batch \
               -ex 'watch buffer' -ex 'break handler' -ex continue -ex bt -ex continue \
               -ex continue > "handled-$mode" 2>&1 || status=$?
             cat "handled-$mode"
@@ -4265,9 +4265,9 @@ in
           # forwards and back again, the same stops come in the same order,
           # and two runs back from the second thread's breakpoint reach the
           # recv's syscall instruction, with the buffer as before the call.
-          start=$(rewind events "handled-r-$clock" | grep 'write(1, "start' | awk '{print $1}')
+          start=$(falsum events "handled-r-$clock" | grep 'write(1, "start' | awk '{print $1}')
           status=0
-          timeout -k 5 300 rewind gdb "handled-r-$clock" "$start" -- -batch -ex 'watch buffer' \
+          timeout -k 5 300 falsum gdb "handled-r-$clock" "$start" -- -batch -ex 'watch buffer' \
             -ex 'break signal_reader' -ex 'break handler' -ex continue -ex 'x/2xb $pc-2' \
             -ex continue -ex continue -ex reverse-continue -ex continue -ex reverse-continue \
             -ex reverse-continue -ex 'x/i $pc' -ex continue -ex continue \
@@ -4305,7 +4305,7 @@ in
           # thread's write stops, then the kernel's, at the recv's syscall
           # instruction, and forwards again, the two in the same order.
           status=0
-          timeout -k 5 300 rewind gdb "handled-r-$clock" "$start" -- -batch \
+          timeout -k 5 300 falsum gdb "handled-r-$clock" "$start" -- -batch \
             -ex 'watch buffer[0]' -ex 'watch other' -ex 'break handler' -ex continue \
             -ex continue -ex continue -ex reverse-continue -ex reverse-continue -ex 'x/i $pc' \
             -ex continue -ex continue > handled-second 2>&1 || status=$?
@@ -4334,7 +4334,7 @@ in
           # again, one stop each, at the recv's syscall instruction, and
           # forwards again, at the handler's first instruction.
           status=0
-          timeout -k 5 300 rewind gdb "handled-r-$clock" "$start" -- -batch \
+          timeout -k 5 300 falsum gdb "handled-r-$clock" "$start" -- -batch \
             -ex 'watch buffer[0]' -ex 'watch buffer[4]' -ex 'break handler' -ex continue \
             -ex continue -ex continue -ex reverse-continue -ex reverse-continue -ex 'x/i $pc' \
             -ex continue -ex continue > handled-two 2>&1 || status=$?
@@ -4364,12 +4364,12 @@ in
           # exits, in that thread, with "hello" in the buffer, and the run
           # goes on to its end.
           status=0
-          rewind run -q --clock "$clock" --name "handled-k-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "handled-k-$clock" --root ${gdbRoot} \
             -- /bin/handled k > /dev/null || status=$?
           test "$status" = 138
-          start=$(rewind events "handled-k-$clock" | grep 'write(1, "start' | awk '{print $1}')
+          start=$(falsum events "handled-k-$clock" | grep 'write(1, "start' | awk '{print $1}')
           status=0
-          timeout -k 5 300 rewind gdb "handled-k-$clock" "$start" -- -batch -ex 'watch buffer' \
+          timeout -k 5 300 falsum gdb "handled-k-$clock" "$start" -- -batch -ex 'watch buffer' \
             -ex continue -ex bt -ex continue > handled-k 2>&1 || status=$?
           cat handled-k
           test "$status" != $timeout_term
@@ -4387,12 +4387,12 @@ in
           # builds; single-stepped through the copy it took 14 on an
           # idle one. The limit of 10 seconds lies between the two.
           large_limit_ms=10000
-          rewind run -q --clock "$clock" --name "large-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "large-$clock" --root ${gdbRoot} \
             -- /bin/large > /dev/null
-          start=$(rewind events "large-$clock" | grep 'write(1, "start' | awk '{print $1}')
+          start=$(falsum events "large-$clock" | grep 'write(1, "start' | awk '{print $1}')
           status=0
           began=$(date +%s%N)
-          timeout -k 5 300 rewind gdb "large-$clock" "$start" -- -batch -ex 'watch buffer[0]' \
+          timeout -k 5 300 falsum gdb "large-$clock" "$start" -- -batch -ex 'watch buffer[0]' \
             -ex continue -ex 'x/2xb $pc-2' -ex continue > large 2>&1 || status=$?
           took=$(( ($(date +%s%N) - began) / 1000000 ))
           cat large
@@ -4411,19 +4411,19 @@ in
           # stops at that out, in the CPU's thread, and not at the syscall
           # instruction or past the end of the run. A session that hangs
           # is cut short, and fails.
-          rewind run -q --clock "$clock" --name "last-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "last-$clock" --root ${gdbRoot} \
             -- /bin/last > /dev/null
-          rewind events "last-$clock" > events
+          falsum events "last-$clock" > events
           for record in 'write(1, "last' 'exit_group(last)'; do
             step=$(grep -F "$record" events | awk '{print $1}')
             status=0
-            timeout -k 5 300 rewind gdb "last-$clock" "$step" -- -batch -ex reverse-stepi \
+            timeout -k 5 300 falsum gdb "last-$clock" "$step" -- -batch -ex reverse-stepi \
               -ex 'thread 1' -ex 'x/i $pc' > last 2>&1 || status=$?
             cat last
             test "$status" != $timeout_term
             test "$status" != $timeout_kill
             test "$(grep -c 'fatal error\|Remote connection closed' last)" = 0
-            grep -q '^=> 0xffffffff[0-9a-f]* <rewind_emit+[0-9]*>:[[:space:]]*out ' last
+            grep -q '^=> 0xffffffff[0-9a-f]* <falsum_emit+[0-9]*>:[[:space:]]*out ' last
           done
 
           # A stepi over the out that made the write's record lands where
@@ -4431,7 +4431,7 @@ in
           # the out: the stop is the step's start, with no step after it.
           step=$(grep -F 'write(1, "last' events | awk '{print $1}')
           status=0
-          timeout -k 5 300 rewind gdb "last-$clock" "$step" -- -batch -ex 'thread 1' \
+          timeout -k 5 300 falsum gdb "last-$clock" "$step" -- -batch -ex 'thread 1' \
             -ex reverse-stepi -ex 'print $pc' -ex stepi -ex 'print $pc' -ex reverse-stepi \
             -ex 'print $pc' > over 2>&1 || status=$?
           cat over
@@ -4457,7 +4457,7 @@ in
             'while $i < 50000 && $pc == $upc && $sp == $usp' stepi 'set $i = $i + 1' end \
             'printf "steps %d, returned %d\n", $i, $pc > $upc && $pc < $upc + 16' \
             > through.gdb
-          timeout 600 rewind gdb "last-$clock" "$start" -- -batch -ex "set \$syscall = $syscall" \
+          timeout 600 falsum gdb "last-$clock" "$start" -- -batch -ex "set \$syscall = $syscall" \
             -x through.gdb > through 2>&1
           cat through
           grep -q '^steps [0-9]*, returned 1$' through
@@ -4467,31 +4467,31 @@ in
           # The crash's worker faults in user space, and the kernel's
           # handler prints the segfault to the console. A reverse-stepi
           # from the step of that line stops at the out that wrote it.
-          rewind run -q --clock "$clock" --name "crash-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "crash-$clock" --root ${gdbRoot} \
             -- /bin/crash > /dev/null || true
-          step=$(rewind events "crash-$clock" | grep 'console ".*crash\[[0-9]*\]: segfault' \
+          step=$(falsum events "crash-$clock" | grep 'console ".*crash\[[0-9]*\]: segfault' \
             | awk '{print $1}')
-          timeout -k 5 300 rewind gdb "crash-$clock" "$step" -- -batch -ex reverse-stepi \
+          timeout -k 5 300 falsum gdb "crash-$clock" "$step" -- -batch -ex reverse-stepi \
             -ex 'thread 1' -ex 'x/i $pc' > fault 2>&1 || test $? -lt 124
           cat fault
           test "$(grep -c 'fatal error\|Remote connection closed' fault)" = 0
-          grep -q '^=> 0xffffffff[0-9a-f]* <rewind_console_write+[0-9]*>:[[:space:]]*out ' fault
+          grep -q '^=> 0xffffffff[0-9a-f]* <falsum_console_write+[0-9]*>:[[:space:]]*out ' fault
 
           # An invalid opcode and a privileged instruction in user space,
           # #UD then #GP, enter the kernel's exception entry with the trap
           # flag cleared, and each handler records its signal. A
           # reverse-stepi from the step of each signal's record stops at
           # the out that made it, not at the faulting instruction.
-          rewind run -q --clock "$clock" --name "ill-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "ill-$clock" --root ${gdbRoot} \
             -- /bin/ill > /dev/null
-          rewind events "ill-$clock" > events
+          falsum events "ill-$clock" > events
           for signal in SIGILL SIGSEGV; do
             step=$(grep "$signal code=" events | awk '{print $1}')
-            timeout -k 5 300 rewind gdb "ill-$clock" "$step" -- -batch -ex reverse-stepi \
+            timeout -k 5 300 falsum gdb "ill-$clock" "$step" -- -batch -ex reverse-stepi \
               -ex 'thread 1' -ex 'x/i $pc' > ill 2>&1 || test $? -lt 124
             cat ill
             test "$(grep -c 'fatal error\|Remote connection closed' ill)" = 0
-            grep -q '^=> 0xffffffff[0-9a-f]* <rewind_probe_signal+[0-9]*>:[[:space:]]*out ' ill
+            grep -q '^=> 0xffffffff[0-9a-f]* <falsum_probe_signal+[0-9]*>:[[:space:]]*out ' ill
           done
 
           # The invalid opcode's IDT stub runs with the trap flag cleared,
@@ -4507,7 +4507,7 @@ in
             printf '%s\n' reverse-stepi 'thread 1' 'x/i $pc' >> stub.gdb
           done
           status=0
-          timeout -k 5 300 rewind gdb "ill-$clock" "$start" -- -batch -x stub.gdb > stub 2>&1 \
+          timeout -k 5 300 falsum gdb "ill-$clock" "$start" -- -batch -x stub.gdb > stub 2>&1 \
             || status=$?
           cat stub
           test "$status" != $timeout_term
@@ -4531,7 +4531,7 @@ in
             printf '%s\n' stepi 'thread 1' 'x/i $pc' >> forward.gdb
           done
           status=0
-          timeout -k 5 300 rewind gdb "ill-$clock" "$start" -- -batch -x forward.gdb > forward 2>&1 \
+          timeout -k 5 300 falsum gdb "ill-$clock" "$start" -- -batch -x forward.gdb > forward 2>&1 \
             || status=$?
           cat forward
           test "$status" != $timeout_term
@@ -4559,7 +4559,7 @@ in
             'if $rdi != $urdi || $pc != $upc || $sp != $usp' 'set $wrong = $wrong + 1' end \
             'set $i = $i + 1' end 'printf "stepped %d, wrong %d\n", $i, $wrong' > faulted.gdb
           status=0
-          timeout -k 5 300 rewind gdb "ill-$clock" "$start" -- -batch -x faulted.gdb > faulted 2>&1 \
+          timeout -k 5 300 falsum gdb "ill-$clock" "$start" -- -batch -x faulted.gdb > faulted 2>&1 \
             || status=$?
           cat faulted
           test "$status" != $timeout_term
@@ -4574,13 +4574,13 @@ in
           # the out that made the step's exit, in the CPU's thread, and not
           # to the write's syscall instruction in the process's. The
           # session the message names stops in the second program.
-          rewind run -q --clock "$clock" --name "exec-$clock" --root ${gdbRoot} \
+          falsum run -q --clock "$clock" --name "exec-$clock" --root ${gdbRoot} \
             -- /bin/before > /dev/null
-          first=$(rewind events "exec-$clock" | grep 'write(1, "before' | awk '{print $1}')
-          exec=$(rewind events "exec-$clock" | grep 'execve("/bin/after"' | awk '{print $1}')
+          first=$(falsum events "exec-$clock" | grep 'write(1, "before' | awk '{print $1}')
+          exec=$(falsum events "exec-$clock" | grep 'execve("/bin/after"' | awk '{print $1}')
           bump=$(gdb -batch -ex 'print/x (long) &bump' ${gdbRoot}/bin/after | awk '{print $NF}')
           status=0
-          timeout 300 rewind gdb "exec-$clock" "$first" -- -batch -ex "break *$bump" -ex continue \
+          timeout 300 falsum gdb "exec-$clock" "$first" -- -batch -ex "break *$bump" -ex continue \
             -ex 'print work' -ex 'print $pc' -ex continue -ex 'print $pc' -ex reverse-stepi \
             -ex 'print $pc' > exec 2>&1 || status=$?
           cat exec
@@ -4594,14 +4594,14 @@ in
           test "$(wc -l < pcs)" = 3
           test "$(sed -n 1p pcs)" = "$(sed -n 2p pcs)"
           test "$(sed -n 2p pcs)" != "$(sed -n 3p pcs)"
-          test "$(sed -n 3p pcs | grep -c '^(void (\*)()) 0xffffffff[0-9a-f]* <rewind_emit+[0-9]*>$')" = 1
+          test "$(sed -n 3p pcs | grep -c '^(void (\*)()) 0xffffffff[0-9a-f]* <falsum_emit+[0-9]*>$')" = 1
           test "$(grep -c 'Thread 2 received signal' exec)" = 0
 
           # A stepi 100 at the stop before the exec is refused once, as the
           # end of the fork's history, which ends gdb's stepping: a SIGTRAP
           # in the stepped thread would read to gdb as a step done, and it
           # would ask 99 times more. The fork stays where it stopped.
-          timeout 300 rewind gdb "exec-$clock" "$first" -- -batch -ex continue \
+          timeout 300 falsum gdb "exec-$clock" "$first" -- -batch -ex continue \
             -ex 'stepi 100' -ex 'print $pc' > stepped 2>&1
           cat stepped
           test "$(grep -c "$said" stepped)" = 2
@@ -4613,14 +4613,14 @@ in
           # exec's record, does not stop the fork in the new program: the
           # continue stops before the exec, where the first one did, and
           # the loop's total still reads.
-          timeout 300 rewind gdb "exec-$clock" "$first" -- -batch -ex 'break rewind_probe_exec' \
+          timeout 300 falsum gdb "exec-$clock" "$first" -- -batch -ex 'break falsum_probe_exec' \
             -ex continue -ex 'print $pc' -ex 'print work' > tail 2>&1 || test $? -lt 124
           cat tail
           test "$(grep -c "$said" tail)" = 1
           test "$(grep -c 'hit Breakpoint 1' tail)" = 0
           test "$(sed -n 's/^\$1 = //p' tail)" = "$(sed -n 1p pcs)"
           grep -q '^\$2 = 4950$' tail
-          again=$(sed -n 's/.*; \(rewind gdb [^ ]* [0-9]*\) debugs the new one$/\1/p;T;q' exec)
+          again=$(sed -n 's/.*; \(falsum gdb [^ ]* [0-9]*\) debugs the new one$/\1/p;T;q' exec)
           test "$again" != ""
           status=0
           timeout 300 $again -- -batch -ex 'break bump' -ex continue > after 2>&1 || status=$?
@@ -4635,8 +4635,8 @@ in
         # Ctrl-C two seconds of CPU time into either stops it in the loop,
         # where gdb can read the pc, step forwards and back again to the
         # same pc. gdb killed in either ends the session at once.
-        rewind run -q --clock exits --name slow --root ${gdbRoot} -- /bin/slow > /dev/null
-        done=$(rewind events slow | grep 'write(1, "done' | awk '{print $1}')
+        falsum run -q --clock exits --name slow --root ${gdbRoot} -- /bin/slow > /dev/null
+        done=$(falsum events slow | grep 'write(1, "done' | awk '{print $1}')
 
         # Waits until the session $1 and its children have used $2 tenths
         # of a second of CPU time more, or the session has ended. A wait
@@ -4662,7 +4662,7 @@ in
         interrupt() {
           local signal=$1 out=$2
           shift 2
-          rewind gdb slow "$done" -- -batch -ex 'thread 2' "$@" -ex 'echo begin-reverse\n' \
+          falsum gdb slow "$done" -- -batch -ex 'thread 2' "$@" -ex 'echo begin-reverse\n' \
             -ex "$back" -ex 'echo after-reverse\n' -ex 'print $pc' -ex stepi \
             -ex reverse-stepi -ex 'print $pc' > "$out" 2>&1 &
           local parent=$!
@@ -4701,7 +4701,7 @@ in
         # a second.
         again() {
           local second=$1 signal=$2 out=$3
-          rewind gdb slow "$done" -- -batch -ex 'thread 2' -ex 'watch -l sum' \
+          falsum gdb slow "$done" -- -batch -ex 'thread 2' -ex 'watch -l sum' \
             -ex 'echo begin-reverse\n' -ex reverse-continue -ex 'echo begin-again\n' \
             -ex "$second" -ex 'echo after-again\n' -ex 'print sum' -ex 'print $pc' \
             -ex stepi -ex reverse-stepi -ex 'print $pc' > "$out" 2>&1 &
@@ -4744,9 +4744,9 @@ in
         again reverse-stepi KILL killed-again
         grep -q 'gdb closed the connection while the fork ran backwards' killed-again
 
-        rewind run -q --clock exits --name spin --root ${gdbRoot} -- /bin/spin > /dev/null
-        spin=$(rewind events spin | grep 'write(1, "spin' | awk '{print $1}')
-        exec=$(rewind events spin | grep 'execve("/bin/after"' | awk '{print $1}')
+        falsum run -q --clock exits --name spin --root ${gdbRoot} -- /bin/spin > /dev/null
+        spin=$(falsum events spin | grep 'write(1, "spin' | awk '{print $1}')
+        exec=$(falsum events spin | grep 'execve("/bin/after"' | awk '{print $1}')
 
         # SIGTERM, as the desktop app's Cancel sends it, stops a replay
         # through the loop between two instructions: the command ends
@@ -4757,12 +4757,12 @@ in
         # the signal on an idle builder and took 1.1 seconds on a loaded
         # one. Two seconds after the signal a command that has not
         # stopped its machines exits as the signal would have ended it
-        # (TERM_GRACE in crates/rewind/src/main.rs), without the line
+        # (TERM_GRACE in crates/falsum/src/main.rs), without the line
         # the check looks for below. The limit is just under those two
         # seconds, so the stop was the interruption's and not the
         # grace's end.
         term_limit_ms=1900
-        rewind --progress json cat spin "$exec" /etc/hosts > /dev/null 2> cancelled &
+        falsum --progress json cat spin "$exec" /etc/hosts > /dev/null 2> cancelled &
         cat=$!
         for _ in $(seq 1 600); do grep -q replaying cancelled && break; sleep 0.1; done
         grep -q replaying cancelled
@@ -4787,7 +4787,7 @@ in
         # the step's start, where it stops; a continue is refused there,
         # and a reverse-stepi moves. A session that hangs is cut short,
         # and fails.
-        rewind gdb spin "$spin" -- -batch -ex 'echo begin-forward\n' -ex continue \
+        falsum gdb spin "$spin" -- -batch -ex 'echo begin-forward\n' -ex continue \
           -ex 'echo stopped-in-loop\n' -ex 'print $pc' -ex reverse-stepi -ex 'print $pc' \
           -ex continue -ex 'print $pc' -ex continue -ex 'print $pc' -ex reverse-stepi \
           -ex 'print $pc' > spun 2>&1 &
@@ -4831,22 +4831,22 @@ in
   # hit has gdb step the latter over the breakpoint first. Boots the
   # VM, so it needs /dev/kvm.
   gdb-fault =
-    pkgs.runCommand "rewind-gdb-fault"
+    pkgs.runCommand "falsum-gdb-fault"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --clock exits --name fault --root ${gdbRoot} -- /bin/fault > /dev/null
-        start=$(rewind events fault | grep 'write(1, "fault' | awk '{print $1}')
+        falsum run -q --clock exits --name fault --root ${gdbRoot} -- /bin/fault > /dev/null
+        start=$(falsum events fault | grep 'write(1, "fault' | awk '{print $1}')
         line=$(grep -n 'fresh\[4096\] = 1' ${gdbRoot}/src/fault.c | cut -d: -f1)
 
         # The pcs a session prints: at the line's first instruction, at
@@ -4860,7 +4860,7 @@ in
           # cache is flushed before each read.
           flush='maintenance flush register-cache'
           pc='thread apply 1 print $pc'
-          rewind gdb fault "$start" -- -batch "$@" -ex "break fault.c:$line" -ex continue \
+          falsum gdb fault "$start" -- -batch "$@" -ex "break fault.c:$line" -ex continue \
             -ex "$flush" -ex "$pc" -ex stepi -ex "$flush" -ex "$pc" -ex stepi -ex "$flush" \
             -ex "$pc" -ex reverse-stepi -ex "$flush" -ex "$pc" -ex reverse-stepi -ex "$flush" \
             -ex "$pc" > "$out" 2>&1 || true
@@ -4882,30 +4882,30 @@ in
 
   # checks.gdb-vdso: gdb knows the vDSO's code. The kernel maps the vDSO,
   # which holds clock_gettime, into every process, and it is no file, so
-  # rewind reads it out of the fork's memory. From the print between the
+  # falsum reads it out of the fork's memory. From the print between the
   # program's two clock reads, a breakpoint on __vdso_clock_gettime stops
   # in the second, and the stack walks out of it into musl's
   # clock_gettime. Boots the VM, so it needs /dev/kvm.
   gdb-vdso =
-    pkgs.runCommand "rewind-gdb-vdso"
+    pkgs.runCommand "falsum-gdb-vdso"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --clock exits --name vdso --root ${gdbRoot} -- /bin/vdso
-        rewind events vdso > events
+        falsum run -q --clock exits --name vdso --root ${gdbRoot} -- /bin/vdso
+        falsum events vdso > events
         again=$(grep 'write(1, "again' events | awk '{print $1}')
 
-        rewind gdb vdso "$again" -- -batch -ex 'break __vdso_clock_gettime' -ex continue \
+        falsum gdb vdso "$again" -- -batch -ex 'break __vdso_clock_gettime' -ex continue \
           -ex 'bt 2' > gdb 2>&1 || true
         cat gdb
         # gdb names the vDSO's function by its other name, clock_gettime.
@@ -4914,7 +4914,7 @@ in
         touch $out
       '';
 
-  # checks.where: `rewind where` names the program's own line at a step.
+  # checks.where: `falsum where` names the program's own line at a step.
   # At the worker's write, the innermost frames are musl's printf
   # machinery, which has no line table; the answer is the worker's printf
   # in pool.c, with its source from the VM and the line marked, and two
@@ -4925,7 +4925,7 @@ in
   # words of the write's comment out. The main thread, off the CPU then, waits in
   # pool_run's join, called from main, whose struct reads as main set it
   # and is in memory. Boots the VM, so it needs /dev/kvm.
-  # checks.where-inlined: the gdb script of `rewind where` names the
+  # checks.where-inlined: the gdb script of `falsum where` names the
   # expressions on an inlined function's lines. gdb gives an inlined
   # function's symbol the line it was called from, below the function's own
   # lines when the caller comes later in the file, as glibc's futex waits
@@ -4961,7 +4961,7 @@ in
         }
       '';
     in
-    pkgs.runCommandCC "rewind-where-inlined"
+    pkgs.runCommandCC "falsum-where-inlined"
       {
         nativeBuildInputs = [
           gdb
@@ -4975,10 +4975,10 @@ in
         gdb -q -batch -nx \
           -ex 'set disable-randomization off' \
           -ex "break inlined.c:$line" -ex run \
-          -ex 'python gdb.set_convenience_variable("rewind_tid", gdb.selected_thread().ptid[1])' \
-          -ex 'source ${../crates/rewind/src/locate.py}' \
+          -ex 'python gdb.set_convenience_variable("falsum_tid", gdb.selected_thread().ptid[1])' \
+          -ex 'source ${../crates/falsum/src/locate.py}' \
           ./inlined > out 2>&1 || true
-        sed -n 's/^rewind-where: //p' out > where.json
+        sed -n 's/^falsum-where: //p' out > where.json
         cat out
         jq -e '.frames[0].function == "waits"' where.json
         jq -e --argjson line "$((line + 1))" '.frames[0].expressions
@@ -4987,28 +4987,28 @@ in
       '';
 
   where =
-    pkgs.runCommand "rewind-where"
+    pkgs.runCommand "falsum-where"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --clock exits --name pool --root ${whereRoot} -- /bin/pool
-        write=$(rewind events pool | grep 'write(1, "worker')
+        falsum run -q --clock exits --name pool --root ${whereRoot} -- /bin/pool
+        write=$(falsum events pool | grep 'write(1, "worker')
         step=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
         line() { grep -n "$1" ${whereRoot}/src/pool.c | cut -d: -f1; }
 
-        rewind where pool "$step" > where
+        falsum where pool "$step" > where
         cat where
         grep -q "^#[1-9][0-9]* worker (pool.c:$(line 'the write'))$" where
         grep -q "^> *$(line 'the write')  .*printf(" where
@@ -5020,10 +5020,10 @@ in
 
         # The second lookup reads the source files the first fetched from
         # the run's source cache, with no fork for them.
-        rewind where pool "$step" --json > where.json 2> stderr
+        falsum where pool "$step" --json > where.json 2> stderr
         cat stderr
-        grep -q '^rewind: read [0-9]* source files fetched from the VM earlier$' stderr
-        test "$(grep -c '^rewind: fetched ' stderr)" = 0
+        grep -q '^falsum: read [0-9]* source files fetched from the VM earlier$' stderr
+        test "$(grep -c '^falsum: fetched ' stderr)" = 0
         jq -e --argjson line "$(line 'the write')" \
           '.frames[.chosen] | .function == "worker" and .line == $line' where.json
         jq -e --argjson line "$(line 'the write')" \
@@ -5041,26 +5041,26 @@ in
               | .kind == "memory" and .size == 8 and .class == "pointer")
             and (map(select(.line == $line)) | all(.text != "write" and .text != "the"))' where.json
 
-        rewind where pool "$step" --tid "$pid" > main
+        falsum where pool "$step" --tid "$pid" > main
         cat main
         grep -q "^#[1-9][0-9]* pool_run (pool.c:$(line 'the wait'))$" main
         grep -q '^called from #[0-9]* main (main.c:' main
         grep -q '^  t = ' main
-        rewind where pool "$step" --tid "$pid" --json > main.json
+        falsum where pool "$step" --tid "$pid" --json > main.json
         jq -e '.frames[] | select(.function == "main") | .locals[]
           | select(.name == "p") | .value == "{job = 1}"' main.json
         jq -e '.frames[] | select(.function == "main") | .locals[]
           | select(.name == "p") | .location.kind == "memory"' main.json
 
         # Removing the run takes its source cache with it.
-        id=$(basename "$(dirname "$(grep -l '"name": "pool"' $REWIND_HOME/runs/*/manifest.json)")")
-        test -d $REWIND_HOME/cache/sources/$id
-        rewind remove pool
-        test ! -e $REWIND_HOME/cache/sources/$id
+        id=$(basename "$(dirname "$(grep -l '"name": "pool"' $FALSUM_HOME/runs/*/manifest.json)")")
+        test -d $FALSUM_HOME/cache/sources/$id
+        falsum remove pool
+        test ! -e $FALSUM_HOME/cache/sources/$id
         touch $out
       '';
 
-  # checks.where-idle: `rewind where` answers for a program whose 200
+  # checks.where-idle: `falsum where` answers for a program whose 200
   # source files the VM alone has. The first look at a run asks the VM for
   # all of them, and the list of their paths, over 4 KiB, goes in as
   # typing. When the typing went in before the inspection read any, which
@@ -5071,58 +5071,58 @@ in
   # timeout that turns a hang into a failure. Boots the VM, so it needs
   # /dev/kvm.
   where-idle =
-    pkgs.runCommand "rewind-where-idle"
+    pkgs.runCommand "falsum-where-idle"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_HOME=$TMPDIR/falsum
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --name idle --root ${idleRoot} -- /bin/idle
-        test "$(rewind ls --json | jq -s '.[0].steps')" -gt 4096
-        pid=$(rewind threads idle --json | jq -s -r 'map(select(.name == "idle"))[0].pid')
+        falsum run -q --name idle --root ${idleRoot} -- /bin/idle
+        test "$(falsum ls --json | jq -s '.[0].steps')" -gt 4096
+        pid=$(falsum threads idle --json | jq -s -r 'map(select(.name == "idle"))[0].pid')
         wait=$(grep -n 'the wait' ${idleRoot}/src/main.c | cut -d: -f1)
 
         for step in $(seq 4060 2 4094); do
-          rm -rf $REWIND_HOME/cache/sources
-          timeout 120 rewind where idle "$step" --pid "$pid" --tid "$pid" > main \
-            || { echo "rewind where at step $step failed or hung"; exit 1; }
+          rm -rf $FALSUM_HOME/cache/sources
+          timeout 120 falsum where idle "$step" --pid "$pid" --tid "$pid" > main \
+            || { echo "falsum where at step $step failed or hung"; exit 1; }
           grep -q "^#[0-9]* main (main.c:$wait)$" main
         done
         cat main
         touch $out
       '';
 
-  # checks.check-where: `rewind check --where` says where the threads
+  # checks.check-where: `falsum check --where` says where the threads
   # were when a schedule ends differently: the thread on the CPU at the
   # step that decides it, and the thread of the failing run's first event
   # that differs, each by a function and a line of race.c, in its text and
   # in its JSON. Boots the VM, so it needs /dev/kvm.
   check-where =
-    pkgs.runCommand "rewind-check-where"
+    pkgs.runCommand "falsum-check-where"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
         # check exits 1 when a schedule ends differently, which is what
         # this needs.
-        if rewind check --where -j 4 --clock exits --root ${raceRoot} -- /bin/race > found; then exit 1; fi
+        if falsum check --where -j 4 --clock exits --root ${raceRoot} -- /bin/race > found; then exit 1; fi
         cat found
         grep -q ' decides it: ' found
         # A reschedule decides it only where a thread is between its read
@@ -5133,36 +5133,36 @@ in
         grep -qE "$thread"'add \(race\.c:'"$exit_line"'\), on the CPU at the deciding step$' found
         grep -qE "$thread"'[a-z_]+ \(race\.c:[0-9]+\), at the first event that differs$' found
 
-        if rewind check --where --json -j 4 --clock exits --root ${raceRoot} -- /bin/race > found.json; then exit 1; fi
+        if falsum check --where --json -j 4 --clock exits --root ${raceRoot} -- /bin/race > found.json; then exit 1; fi
         jq -e '.narrowed.threads | length == 2 and all(.frame.file == "race.c")' found.json
         touch $out
       '';
 
-  # checks.check-run: `rewind check --run` tries schedules on a run already
+  # checks.check-run: `falsum check --run` tries schedules on a run already
   # recorded, each a fork of it at --schedule-from, instead of recording
   # the job again. With --all and --no-narrow it counts the forks that end
   # differently and stops; without them it narrows the first such fork to
   # the step that decides it, as for a job. Boots the VM, so it needs
   # /dev/kvm.
   check-run =
-    pkgs.runCommand "rewind-check-run"
+    pkgs.runCommand "falsum-check-run"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name race --root ${raceRoot} -- /bin/race
-        id=$(rewind ls --json -n 1 | jq -r .id)
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name race --root ${raceRoot} -- /bin/race
+        id=$(falsum ls --json -n 1 | jq -r .id)
         # The step the second worker starts on: both threads exist after it.
-        from=$(rewind events race | grep 'clone(CLONE_THREAD)' | tail -1 | awk '{print $1}')
+        from=$(falsum events race | grep 'clone(CLONE_THREAD)' | tail -1 | awk '{print $1}')
 
         # The sweep: eight forks of the run at the step, counted. check
         # exits 1 when any of them ends differently, and says how many.
-        rewind check --run race --schedule-from "$from" --schedules 8 --all \
+        falsum check --run race --schedule-from "$from" --schedules 8 --all \
           --no-narrow --json > swept.json || true
         jq -e '.tried == 8 and (.schedules | length) == 9 and .narrowed == null' swept.json
         jq -e --arg id "$id" '.schedules[0].id == $id' swept.json
@@ -5170,20 +5170,20 @@ in
           '.schedules[1:] | all(.parent.run == $id and .parent.step == $from)' swept.json
         jq -e '.differing == ([.schedules[1:][] | select(.differs)] | length)' swept.json
         jq -e '.schedules[0].differs == false' swept.json
-        test "$(rewind ls --forks-of "$id" | wc -l)" = 8
+        test "$(falsum ls --forks-of "$id" | wc -l)" = 8
 
         # The search: the first fork that ends differently, narrowed.
-        if rewind check --run race --schedule-from "$from" > found; then exit 1; fi
+        if falsum check --run race --schedule-from "$from" > found; then exit 1; fi
         cat found
         grep -q ' decides it: ' found
 
         # Options that make another run than the one named are refused.
-        if rewind check --run race --mem 2048 2> refused; then exit 1; fi
+        if falsum check --run race --mem 2048 2> refused; then exit 1; fi
         grep -q -- '--mem' refused
         touch $out
       '';
 
-  # checks.check-overlap: `rewind check` starts a seed's first batch of
+  # checks.check-overlap: `falsum check` starts a seed's first batch of
   # schedules while the seed's unperturbed run goes on, once that run has
   # passed the job's start, and the search ends as if the batch had
   # waited. In a fresh home each unperturbed run hands off to its batch.
@@ -5197,14 +5197,14 @@ in
   # made and keeps the runs it found already there under the same ids.
   # It executed one of those again, which the search does only for a
   # batch a handoff started. That a batch starts while its run goes on is
-  # held by the tests of `alongside` in crates/rewind/src/cmd/record.rs,
+  # held by the tests of `alongside` in crates/falsum/src/cmd/record.rs,
   # so the runs here need take no time after the handoff. Boots the VM, so
   # it needs /dev/kvm.
   check-overlap =
-    pkgs.runCommand "rewind-check-overlap"
+    pkgs.runCommand "falsum-check-overlap"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
@@ -5214,7 +5214,7 @@ in
         # searches either side of midnight would boot different machines.
         epoch=1767744000
         check() {
-          rewind check -j 4 --clock exits --epoch "$epoch" --schedules 8 "$@" \
+          falsum check -j 4 --clock exits --epoch "$epoch" --schedules 8 "$@" \
             --root ${handoffRaceRoot} -- /bin/handoffrace
         }
 
@@ -5223,7 +5223,7 @@ in
 
         # The sweep, overlapped and then in order, with schedules that end
         # differently, which the search below then finds.
-        export REWIND_HOME=$TMPDIR/sweep
+        export FALSUM_HOME=$TMPDIR/sweep
         check --all --no-narrow --json > overlapped.json || true
         jq -e '.tried == 8 and .differing > 0' overlapped.json
         check --all --no-narrow --json > ordered.json || true
@@ -5231,7 +5231,7 @@ in
 
         # The search, which stops at the first schedule that ends
         # differently and narrows it.
-        export REWIND_HOME=$TMPDIR/search
+        export FALSUM_HOME=$TMPDIR/search
         if check > found.overlapped; then exit 1; fi
         if check > found.ordered; then exit 1; fi
         cat found.overlapped
@@ -5240,7 +5240,7 @@ in
 
         # Two seeds: the second seed's first batch starts beside its own
         # unperturbed run.
-        export REWIND_HOME=$TMPDIR/seeds
+        export FALSUM_HOME=$TMPDIR/seeds
         check --seeds 2 --all --no-narrow --json > seeds.overlapped.json || true
         check --seeds 2 --all --no-narrow --json > seeds.ordered.json || true
         cmp seeds.overlapped.json seeds.ordered.json
@@ -5249,9 +5249,9 @@ in
         # odd one under the next, so the second seed's unperturbed run ends
         # differently, after its first batch started beside it. The search
         # reports that run and none of the batch.
-        export REWIND_HOME=$TMPDIR/dropped
+        export FALSUM_HOME=$TMPDIR/dropped
         dropped() {
-          rewind check -j 4 --clock exits --epoch "$epoch" --cpu v3-compat \
+          falsum check -j 4 --clock exits --epoch "$epoch" --cpu v3-compat \
             --all --no-narrow --json "$@" --root ${handoffRaceRoot} -- /bin/handoffrace random
         }
 
@@ -5266,7 +5266,7 @@ in
         probedSeeds=32
         draw() {
           status=0
-          REWIND_HOME=$TMPDIR/draws rewind run -q --clock exits --epoch "$epoch" --cpu v3-compat \
+          FALSUM_HOME=$TMPDIR/draws falsum run -q --clock exits --epoch "$epoch" --cpu v3-compat \
             --seed "$1" --root ${handoffRaceRoot} -- /bin/handoffrace random > /dev/null || status=$?
           echo "$status"
         }
@@ -5288,8 +5288,8 @@ in
         # runs with their ids. Seed $oddSeed's unperturbed run goes, so the
         # search executes it afresh and it hands off to the batch.
         dropped --seed "$oddSeed" --schedules 2 > earlier.json || true
-        rewind remove "$(basename "$(jq -r '.schedules[0].dir' earlier.json)")"
-        ls $REWIND_HOME/runs | sort > before
+        falsum remove "$(basename "$(jq -r '.schedules[0].dir' earlier.json)")"
+        ls $FALSUM_HOME/runs | sort > before
         test "$(wc -l < before)" = 2
         was=$(jq .created "$(manifest earlier.json 1)")
 
@@ -5311,12 +5311,12 @@ in
         # batch's own runs are gone, and the two it found stay.
         jq -r '.schedules[].dir' dropped.json | xargs -n 1 basename > reported
         sort -u before reported > expected
-        ls $REWIND_HOME/runs | sort > after
+        ls $FALSUM_HOME/runs | sort > after
         diff expected after
         touch $out
       '';
 
-  # checks.check-dirents: `rewind check --dirents` runs a job again under
+  # checks.check-dirents: `falsum check --dirents` runs a job again under
   # other directory order keys. A job that passes only when a tmpfs
   # directory lists its newest file first passes under the stock order
   # and fails under some key: check names that key on its line, reports
@@ -5327,22 +5327,22 @@ in
   # --dirents is refused beside --run and beside a --kernel-args that
   # sets the key. Boots the VM, so it needs /dev/kvm.
   check-dirents =
-    pkgs.runCommand "rewind-check-dirents"
+    pkgs.runCommand "falsum-check-dirents"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # Five files made in order on /dev/shm, a tmpfs, which lists the
         # newest first. busybox find lists a directory unsorted, and the
         # job passes when the first file it lists is e, the newest.
         newest='mkdir /dev/shm/d && for f in a b c d e; do echo > /dev/shm/d/$f; done
         set -- $(busybox find /dev/shm/d -mindepth 1); test "$1" = /dev/shm/d/e'
-        check() { rewind check -j 4 --clock exits --schedules 0 "$@" --root ${busyboxRoot} -- sh -c "$newest"; }
+        check() { falsum check -j 4 --clock exits --schedules 0 "$@" --root ${busyboxRoot} -- sh -c "$newest"; }
 
         # The search: the first key that ends differently, reported
         # against the stock order with no step to narrow to.
@@ -5359,9 +5359,9 @@ in
         # once it is reported, and replay as recorded.
         for side in passing failing; do
           id=$(sed -n "s/^$side: run \([0-9a-f]*\),.*/\1/p" found)
-          ls $REWIND_HOME/runs/$id/keyframes > keyframes
+          ls $FALSUM_HOME/runs/$id/keyframes > keyframes
           grep -q '\.kf$' keyframes
-          rewind replay $id | grep '^identical'
+          falsum replay $id | grep '^identical'
         done
 
         # Every key, counted, and named in the JSON.
@@ -5381,39 +5381,39 @@ in
         grep -q '^seed  1 dirents  0 schedule   0: ' seeded
 
         # A job that lists no directory ends the same under every key.
-        rewind check -j 4 --clock exits --schedules 0 --dirents 4 --all \
+        falsum check -j 4 --clock exits --schedules 0 --dirents 4 --all \
           --root ${busyboxRoot} -- sh -c 'echo same' > same
         cat same
         grep -q '^0 of 4 other runs ended differently$' same
         grep -q '^same result under all 5 runs$' same
 
         # A recorded run's key stands, as does one --kernel-args gives.
-        if rewind check --run abc --dirents 2 2> refused; then exit 1; fi
+        if falsum check --run abc --dirents 2 2> refused; then exit 1; fi
         grep -q -- '--dirents' refused
-        if check --dirents 2 --kernel-args rewind.dirents=1 2> refused; then exit 1; fi
+        if check --dirents 2 --kernel-args falsum.dirents=1 2> refused; then exit 1; fi
         cat refused
-        grep -q -- '--kernel-args sets rewind.dirents' refused
+        grep -q -- '--kernel-args sets falsum.dirents' refused
         touch $out
       '';
 
-  # checks.check-point: the SDK's rewind_point is a schedule point. point's
+  # checks.check-point: the SDK's falsum_point is a schedule point. point's
   # threads race only in computation, so with no points every schedule
   # holds; with a point between each load and store, check finds a
   # schedule that loses an add and narrows it to a step. A point is one
   # exit and leaves no mark in the trace. Boots the VM, so it needs
   # /dev/kvm.
   check-point =
-    pkgs.runCommand "rewind-check-point"
+    pkgs.runCommand "falsum-check-point"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        check() { rewind check -j 4 --clock exits --property exit-zero --root ${pointRoot} "$@"; }
+        export FALSUM_HOME=$TMPDIR/falsum
+        check() { falsum check -j 4 --clock exits --property exit-zero --root ${pointRoot} "$@"; }
 
         # Without points the threads never switch inside an add.
         check --schedules 32 -- /bin/point > plain
@@ -5427,13 +5427,13 @@ in
         grep -q ' decides it: .* makes the run violate exit-zero$' found
 
         # Each point is an exit, and none is a mark.
-        marks() { rewind events --json "$1" | jq -s '[.[] | select(.kind.type == "mark")] | length'; }
-        rewind run --clock exits --root ${pointRoot} -- /bin/point
-        plain_id=$(rewind ls --json -n 1 | jq -r .id)
-        rewind run --clock exits --root ${pointRoot} -- /bin/point points || true
-        points_id=$(rewind ls --json -n 1 | jq -r .id)
-        plain_steps=$(rewind ls --json -n 2 | jq -rs '.[1].steps')
-        points_steps=$(rewind ls --json -n 1 | jq -r .steps)
+        marks() { falsum events --json "$1" | jq -s '[.[] | select(.kind.type == "mark")] | length'; }
+        falsum run --clock exits --root ${pointRoot} -- /bin/point
+        plain_id=$(falsum ls --json -n 1 | jq -r .id)
+        falsum run --clock exits --root ${pointRoot} -- /bin/point points || true
+        points_id=$(falsum ls --json -n 1 | jq -r .id)
+        plain_steps=$(falsum ls --json -n 2 | jq -rs '.[1].steps')
+        points_steps=$(falsum ls --json -n 1 | jq -r .steps)
         echo "steps: $plain_steps plain, $points_steps with points"
         test "$points_steps" -ge $((plain_steps + 20))
         plain_marks=$(marks "$plain_id")
@@ -5444,35 +5444,35 @@ in
         touch $out
       '';
 
-  # checks.check-property: `rewind check --property` judges each schedule
+  # checks.check-property: `falsum check --property` judges each schedule
   # by what a correct run is instead of by schedule 0's outcome. A script
   # that reads race's total from its log finds a schedule that loses an
   # add and narrows it, naming the property and the reason; exit-zero
   # counts the same schedules; a script that reads a file at the job's
-  # exit with `rewind cat` sees the root's own file; a property schedule
+  # exit with `falsum cat` sees the root's own file; a property schedule
   # 0 violates too is reported at its step; a script that fails stops
   # the search; --seeds finds a job decided by the kernel's randomness
-  # alone; a shell job's Rewind SDK marks are judged without being asked
+  # alone; a shell job's Falsum SDK marks are judged without being asked
   # for; and junit= reads the JUnit report a job wrote, from a keyframe
   # each run took where its job exited. Boots the VM, so it needs
   # /dev/kvm.
   check-property =
-    pkgs.runCommand "rewind-check-property"
+    pkgs.runCommand "falsum-check-property"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        check() { rewind check -j 4 --clock exits "$@" --root ${raceRoot} -- /bin/race; }
+        export FALSUM_HOME=$TMPDIR/falsum
+        check() { falsum check -j 4 --clock exits "$@" --root ${raceRoot} -- /bin/race; }
 
         # race's total, from its log, against the adds its threads made.
         cat > total.sh <<'EOF'
         #!/bin/sh
-        total=$(rewind log "$REWIND_RUN" | sed -n 's/^total //p')
+        total=$(falsum log "$FALSUM_RUN" | sed -n 's/^total //p')
         [ "$total" = 20 ] && exit 0
         echo "total $total, expected 20"
         exit 1
@@ -5498,7 +5498,7 @@ in
         # A file read at the job's exit is the root's own.
         cat > binary.sh <<'EOF'
         #!/bin/sh
-        rewind cat "$REWIND_RUN" "$REWIND_END" /bin/race | cmp -s - ${raceRoot}/bin/race
+        falsum cat "$FALSUM_RUN" "$FALSUM_END" /bin/race | cmp -s - ${raceRoot}/bin/race
         EOF
         chmod +x binary.sh
         check --property script=./binary.sh --schedules 2 --all > read
@@ -5513,7 +5513,7 @@ in
         cat wrong
         grep -q '^  wrong: step 7: always wrong$' wrong
         grep -q '^every schedule violated a property, as schedule 0 did$' wrong
-        grep -qE '^open it at the step: rewind open [0-9a-f]+ 7$' wrong
+        grep -qE '^open it at the step: falsum open [0-9a-f]+ 7$' wrong
 
         # A script that fails stops the search and says why.
         printf '#!/bin/sh\necho broken >&2\nexit 3\n' > broken.sh
@@ -5536,11 +5536,11 @@ in
         # kernel's randomness is odd. Some seed of six decides it with no
         # schedule perturbed, and every run says its seed.
         coin='b=$(od -An -tu1 -N1 /dev/urandom); test $((b % 2)) = 0'
-        if rewind check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 1 --root ${busyboxRoot} -- sh -c "$coin" > seeds; then exit 1; fi
+        if falsum check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 1 --root ${busyboxRoot} -- sh -c "$coin" > seeds; then exit 1; fi
         cat seeds
         grep -qE '^seed  0 schedule   0: ' seeds
         grep -qE '^seed [0-9]+ decides it: under schedule 0, seed [0-9]+ passes and seed [0-9]+ fails$' seeds
-        if rewind check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 1 --all --no-narrow --json \
+        if falsum check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 1 --all --no-narrow --json \
           --root ${busyboxRoot} -- sh -c "$coin" > seeds.json; then exit 1; fi
         jq -e '.seeds == 6 and ([.schedules[].seed] | unique) == [0, 1, 2, 3, 4, 5]' seeds.json
         jq -e '.differing > 0 and ([.schedules[] | select(.differs)] | length) == .differing' seeds.json
@@ -5548,31 +5548,31 @@ in
         # job's start, its RNG reseeded there. The coin may land either
         # way under the run's own seed, so its job exits 0 or 1.
         status=0
-        rewind run -q --clock exits --epoch $epoch --name coin --root ${busyboxRoot} -- sh -c "$coin" || status=$?
+        falsum run -q --clock exits --epoch $epoch --name coin --root ${busyboxRoot} -- sh -c "$coin" || status=$?
         [ "$status" -le 1 ]
-        if rewind check --run coin --seeds 6 --schedules 0 > reseeded; then exit 1; fi
+        if falsum check --run coin --seeds 6 --schedules 0 > reseeded; then exit 1; fi
         cat reseeded
         grep -qE '^seed [0-9]+ decides it: under schedule 0, seed [0-9]+ passes and seed [0-9]+ fails$' reseeded
         grep -qE '^failing: run [0-9a-f]+, seed [0-9]+ from step [0-9]+, schedule 0$|^passing: run [0-9a-f]+, seed [0-9]+ from step [0-9]+, schedule 0$' reseeded
 
-        # rewind fork --seed: the fork is its parent until the step, and
+        # falsum fork --seed: the fork is its parent until the step, and
         # replays the same. fork exits with its job's status, and the coin
         # under seed 9 lands either way depending on the host's CPU.
-        start=$(rewind events coin --json | jq -r 'select(.kind.type == "mark" and .kind.text == "rewind-start") | .step')
+        start=$(falsum events coin --json | jq -r 'select(.kind.type == "mark" and .kind.text == "falsum-start") | .step')
         status=0
-        rewind fork -q coin "$start" --seed 9 --json > forked.json || status=$?
+        falsum fork -q coin "$start" --seed 9 --json > forked.json || status=$?
         [ "$status" -le 1 ]
         jq -e '.name | test("seed 9")' forked.json
-        rewind replay "$(jq -r .id forked.json)" > replayed
+        falsum replay "$(jq -r .id forked.json)" > replayed
         grep -q '^identical' replayed
 
-        # The Rewind SDK from a shell: a job that asserts its random byte
+        # The Falsum SDK from a shell: a job that asserts its random byte
         # is even and marks a test, and exits 0 either way. check judges
         # the marks by itself, finds the seed whose assertion fails, names
         # the sometimes no run can make true, a byte being at most 255, and
         # counts the runs that made the other true.
         cat > coin.sh <<'EOF'
-        sdk() { printf 'rewind-sdk 1 %s\n' "$*" > /dev/rewind; }
+        sdk() { printf 'falsum-sdk 1 %s\n' "$*" > /dev/falsum; }
         b=$(od -An -tu1 -N1 /dev/urandom)
         b=$((b + 0))
         sdk test-begin coin flip
@@ -5587,13 +5587,13 @@ in
         if [ $((b % 2)) = 0 ]; then sdk sometimes hit even-byte; else sdk sometimes miss even-byte; fi
         exit 0
         EOF
-        if rewind check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 0 --root ${busyboxRoot} -- sh -c "$(cat coin.sh)" > sdk; then exit 1; fi
+        if falsum check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 0 --root ${busyboxRoot} -- sh -c "$(cat coin.sh)" > sdk; then exit 1; fi
         cat sdk
-        grep -q '^rewind: the job asserts with the Rewind SDK, so each run is judged by property sdk too$' sdk
+        grep -q '^falsum: the job asserts with the Falsum SDK, so each run is judged by property sdk too$' sdk
         grep -qE '^failing run violates sdk: step [0-9]+: always "even" failed: byte [0-9]+ is odd$' sdk
         grep -q '^never true in any run: sometimes "huge-byte"$' sdk
         grep -qE '^true in [1-9][0-9]* of [0-9]+ runs that checked it: sometimes "even-byte"$' sdk
-        if rewind check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 0 --all --no-narrow --json \
+        if falsum check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 0 --all --no-narrow --json \
           --root ${busyboxRoot} -- sh -c "$(cat coin.sh)" > sdk.json; then exit 1; fi
         jq -e '.properties == ["same-outcome", "sdk"] and .sometimes_never == ["huge-byte"]' sdk.json
         jq -e '.sometimes_true | length == 1 and .[0].id == "even-byte" and .[0].runs == 6 and .[0].true >= 1' sdk.json
@@ -5615,7 +5615,7 @@ in
         EOF
         # The search has a home of its own, holding only its runs.
         junit_home=$TMPDIR/junit-home
-        if REWIND_HOME=$junit_home rewind check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 0 \
+        if FALSUM_HOME=$junit_home falsum check -j 4 --clock exits --epoch $epoch --seeds 6 --schedules 0 \
           --property 'junit=/run/reports/*.xml' --root ${busyboxRoot} -- sh -c "$(cat report.sh)" > junit; then exit 1; fi
         cat junit
         grep -qE '^failing run violates junit: step [0-9]+: test coin\.(flip|flop) passed in the unperturbed run and failed here$' junit
@@ -5623,11 +5623,11 @@ in
         # Each other seed's run took a keyframe where its job exited, where
         # check read its report, and replays as recorded all the same. The
         # failing run check reports has keyframes before then besides.
-        exit_step() { REWIND_HOME=$junit_home rewind events $1 | awk '/mark "rewind-exit / { print $1 }'; }
+        exit_step() { FALSUM_HOME=$junit_home falsum events $1 | awk '/mark "falsum-exit / { print $1 }'; }
         base=$(grep -m1 -oE 'run [0-9a-f]{16}' junit | cut -d' ' -f2)
         for dir in $junit_home/runs/*; do
           id=$(basename $dir)
-          REWIND_HOME=$junit_home rewind replay $id | grep '^identical'
+          FALSUM_HOME=$junit_home falsum replay $id | grep '^identical'
           if [ $id = $base ]; then continue; fi
           test -e $dir/keyframes/$(printf %016d $(exit_step $id)).kf
         done
@@ -5638,35 +5638,35 @@ in
         # A junit pattern that matches no report schedule 0 wrote stops
         # the search, where it would hold on every run: * stays within one
         # directory, so */reports/*.xml misses /run/reports.
-        if rewind check -j 4 --clock exits --schedules 0 --property 'junit=*/reports/*.xml' \
+        if falsum check -j 4 --clock exits --schedules 0 --property 'junit=*/reports/*.xml' \
           --root ${busyboxRoot} -- sh -c "$(cat report.sh)" 2> unmatched; then exit 1; fi
         cat unmatched
         grep -q 'junit=\*/reports/\*.xml matched no JUnit report schedule 0 wrote' unmatched
 
         # A misspelled property is refused before anything boots.
-        if rewind check --property exit-0 --root ${raceRoot} -- /bin/race 2> refused; then exit 1; fi
+        if falsum check --property exit-0 --root ${raceRoot} -- /bin/race 2> refused; then exit 1; fi
         grep -q 'no property exit-0' refused
         touch $out
       '';
 
   # checks.verdict: a run's verdict is judged once, by the engine, and
   # written into the manifest, so a job that breaks an `always` assertion
-  # and exits 0 is failed everywhere that says so: the manifest, `rewind
-  # run --json`, `rewind ls` and `rewind ls --status failed`. Boots the VM,
+  # and exits 0 is failed everywhere that says so: the manifest, `falsum
+  # run --json`, `falsum ls` and `falsum ls --status failed`. Boots the VM,
   # so it needs /dev/kvm.
   verdict =
-    pkgs.runCommand "rewind-verdict"
+    pkgs.runCommand "falsum-verdict"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --json --name asserted --root ${busyboxRoot} -- sh -c '
-          printf "rewind-sdk 1 always fail even byte 3 is odd\n" > /dev/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --json --name asserted --root ${busyboxRoot} -- sh -c '
+          printf "falsum-sdk 1 always fail even byte 3 is odd\n" > /dev/falsum
           exit 0' > run.json
         cat run.json
         jq -e '.status == 0 and .ending == "exited:0, assertion failed"' run.json
@@ -5679,23 +5679,23 @@ in
 
         # The list reads the same field: the run is failed, with its
         # assertion in its ending, and no run passed.
-        rewind ls | tee listed
+        falsum ls | tee listed
         grep -q 'exited:0, assertion failed' listed
-        rewind ls --json | jq -e '.state == "failed" and .ending == "exited:0, assertion failed"
+        falsum ls --json | jq -e '.state == "failed" and .ending == "exited:0, assertion failed"
           and .verdict.reasons[0].why == "failed_assertions"'
-        [ "$(rewind ls --status failed | wc -l)" = 1 ]
-        [ "$(rewind ls --status passed | wc -l)" = 0 ]
+        [ "$(falsum ls --status failed | wc -l)" = 1 ]
+        [ "$(falsum ls --status passed | wc -l)" = 0 ]
 
         # A job that holds its assertion and exits 0 passes, and a run
         # still executing has no verdict yet.
-        rewind run -q --json --name held --root ${busyboxRoot} -- sh -c '
-          printf "rewind-sdk 1 always pass even\n" > /dev/rewind' > held.json
+        falsum run -q --json --name held --root ${busyboxRoot} -- sh -c '
+          printf "falsum-sdk 1 always pass even\n" > /dev/falsum' > held.json
         jq -e '.ending == "exited:0" and .verdict == {"state": "passed"}' held.json
-        [ "$(rewind ls --status passed | wc -l)" = 1 ]
+        [ "$(falsum ls --status passed | wc -l)" = 1 ]
         touch $out
       '';
 
-  # checks.summary: `rewind summary` and the summary.txt every export
+  # checks.summary: `falsum summary` and the summary.txt every export
   # carries. A job in the busybox root prints two lines, then a third that
   # says "three" and exits 2 when the run's seed gives it a low random
   # byte, or says "four" and exits 0. Seeds are tried until one run of
@@ -5706,23 +5706,23 @@ in
   # the failing run's says where the two part and what each wrote there.
   # A run that does not exist exits 2. Boots the VM, so it needs /dev/kvm.
   summary =
-    pkgs.runCommand "rewind-summary"
+    pkgs.runCommand "falsum-summary"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.zstd
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         job='b=$(od -An -N1 -tu1 /dev/urandom); echo one; echo two
           if [ $b -lt 128 ]; then printf "\033[31mthree\033[0m\n"; exit 2; fi; echo four'
         failing= passing=
         for seed in $(seq 1 16); do
-          rewind run -q --epoch 1790985600 --seed $seed --name s$seed --root ${busyboxRoot} \
+          falsum run -q --epoch 1790985600 --seed $seed --name s$seed --root ${busyboxRoot} \
             -- sh -c "$job" > /dev/null || true
-          if rewind summary s$seed > /dev/null; then
+          if falsum summary s$seed > /dev/null; then
             passing=''${passing:-s$seed}
           else
             failing=''${failing:-s$seed}
@@ -5733,7 +5733,7 @@ in
         test -n "$failing" && test -n "$passing"
 
         status=0
-        rewind summary $failing > cli.txt || status=$?
+        falsum summary $failing > cli.txt || status=$?
         cat cli.txt
         test "$status" = 1
         grep -qx 'verdict: failed' cli.txt
@@ -5746,9 +5746,9 @@ in
 
         # The export carries the same bytes as summary.txt, in a view
         # export and a replayable one alike.
-        rewind export $failing -o failing.rwd
-        rewind export $failing --replayable -o replayable.rwd
-        for export in failing.rwd replayable.rwd; do
+        falsum export $failing -o failing.fls
+        falsum export $failing --replayable -o replayable.fls
+        for export in failing.fls replayable.fls; do
           zstd -dc $export | tar -xO summary.txt > file.txt
           cmp cli.txt file.txt
         done
@@ -5756,12 +5756,12 @@ in
         # A run that passed exits 0 and has no failing step; beside it, the
         # failing run's summary is its own, then where the two part and
         # what each wrote there.
-        rewind summary $passing > passed.txt
+        falsum summary $passing > passed.txt
         cat passed.txt
         grep -qx 'verdict: passed' passed.txt
         if grep -q '^failing step' passed.txt; then exit 1; fi
         status=0
-        rewind summary $failing --compare $passing > compared.txt || status=$?
+        falsum summary $failing --compare $passing > compared.txt || status=$?
         cat compared.txt
         test "$status" = 1
         head -n "$(wc -l < cli.txt)" compared.txt | cmp - cli.txt
@@ -5771,16 +5771,16 @@ in
         grep -q '^  there: .*four' compared.txt
 
         status=0
-        rewind summary nonesuch 2> missing || status=$?
+        falsum summary nonesuch 2> missing || status=$?
         test "$status" = 2
         grep -q 'no run matches' missing
         touch $out
       '';
 
-  # checks.answers: `rewind export --with-answers` (answersExport).
+  # checks.answers: `falsum export --with-answers` (answersExport).
   answers = answersExport;
 
-  # checks.answers-pthread-exit: `rewind export --with-answers` for a job
+  # checks.answers-pthread-exit: `falsum export --with-answers` for a job
   # whose main thread calls pthread_exit after starting two workers, which
   # loop on a few system calls until one exits the process with status 3.
   # The trace keeps the process alive past its main thread's exit, which
@@ -5792,7 +5792,7 @@ in
   answers-pthread-exit =
     let
       root =
-        pkgs.runCommand "rewind-pthread-exit-root"
+        pkgs.runCommand "falsum-pthread-exit-root"
           {
             nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
             dontStrip = true;
@@ -5842,10 +5842,10 @@ in
               -o $out/bin/pexit pexit.c
           '';
     in
-    pkgs.runCommand "rewind-answers-pthread-exit"
+    pkgs.runCommand "falsum-answers-pthread-exit"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           pkgs.jq
           pkgs.zstd
@@ -5853,21 +5853,21 @@ in
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
 
-        rewind run -q --clock exits --name pexit --root ${root} -- /bin/pexit || true
-        rewind events pexit > events
+        falsum run -q --clock exits --name pexit --root ${root} -- /bin/pexit || true
+        falsum events pexit > events
         pid=$(grep 'execve("/bin/pexit"' events | awk '{print $2}' | cut -d/ -f1)
         step=$(grep 'write(1, "worker 1 at 30' events | awk '{print $1}')
-        dir=$(dirname "$(grep -l '"name": "pexit"' $REWIND_HOME/runs/*/manifest.json)")
+        dir=$(dirname "$(grep -l '"name": "pexit"' $FALSUM_HOME/runs/*/manifest.json)")
         echo "{\"version\": 1, \"marks\": [{\"step\": $step, \"note\": \"workers\"}]}" \
           > $dir/bookmarks.json
 
-        rewind export pexit --with-answers -o pexit.rwd
-        zstd -dc pexit.rwd | tar -xO answers.json > answers.json
+        falsum export pexit --with-answers -o pexit.fls
+        zstd -dc pexit.fls | tar -xO answers.json > answers.json
         jq -c '.steps[] | {step, threads: [.threads[] | {pid, tid, kind: .place.kind}]}' answers.json
 
         # Two workers, each in its function, and not the main thread.
@@ -5880,7 +5880,7 @@ in
         touch $out
       '';
 
-  # checks.trace-properties: the properties `rewind check --property`
+  # checks.trace-properties: the properties `falsum check --property`
   # decides from the trace alone, each on a shell job in the busybox root
   # that breaks it, and on one that does not: a child killed by SIGSEGV
   # while the job exits 0, a sleep left running, two sibling processes
@@ -5889,22 +5889,22 @@ in
   # job's directory. A properties file lists them with a comment and a
   # script beside it. Boots the VM, so it needs /dev/kvm.
   trace-properties =
-    pkgs.runCommand "rewind-trace-properties"
+    pkgs.runCommand "falsum-trace-properties"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # One unperturbed and one perturbed schedule of a shell job, judged
         # by the property; exits 1 when schedule 0 violates it. The root
         # has no /run until the job makes it, and an open that fails
         # writes nothing.
         prop() {
-          rewind check -j 2 --clock exits --schedules 1 --all --no-narrow \
+          falsum check -j 2 --clock exits --schedules 1 --all --no-narrow \
             --property "$1" --root ${busyboxRoot} -- sh -c "mkdir -p /run; $2" > out
           status=$?
           cat out
@@ -5946,36 +5946,36 @@ in
         mkdir props
         printf '#!/bin/sh\nexit 0\n' > props/fine.sh
         chmod +x props/fine.sh
-        printf '# what a correct run is\nno-orphans\n\nscript=fine.sh\n' > props/rewind.properties
-        if rewind check -j 2 --clock exits --schedules 1 --all --no-narrow --json \
-          --properties props/rewind.properties --root ${busyboxRoot} -- sh -c 'sleep 100 & exit 0' > file.json; then exit 1; fi
+        printf '# what a correct run is\nno-orphans\n\nscript=fine.sh\n' > props/falsum.properties
+        if falsum check -j 2 --clock exits --schedules 1 --all --no-narrow --json \
+          --properties props/falsum.properties --root ${busyboxRoot} -- sh -c 'sleep 100 & exit 0' > file.json; then exit 1; fi
         jq -e '.properties == ["no-orphans", "script=props/fine.sh"]' file.json
         jq -e '.schedules | all(.violations | map(.property) == ["no-orphans"])' file.json
         touch $out
       '';
 
-  # checks.threads: `rewind threads` says what held the CPU at each step
+  # checks.threads: `falsum threads` says what held the CPU at each step
   # of a window, one slice a line: the thread of every event in the window
   # held it at the event's step, both of race's workers show up, the
   # slices cover the window without a gap, a window past the run's end is
   # cut there, and one from boot starts at the kernel's first recorded
   # context switch. Boots the VM, so it needs /dev/kvm.
   threads =
-    pkgs.runCommand "rewind-threads"
+    pkgs.runCommand "falsum-threads"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name race --root ${raceRoot} -- /bin/race
-        last=$(rewind ls --json -n 1 | jq .steps)
-        from=$(rewind events race | grep 'execve("/bin/race"' | awk '{print $1}')
-        rewind threads race --from "$from" --to "$((last + 50))" --json > slices
-        rewind events race --from "$from" --json > events
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name race --root ${raceRoot} -- /bin/race
+        last=$(falsum ls --json -n 1 | jq .steps)
+        from=$(falsum events race | grep 'execve("/bin/race"' | awk '{print $1}')
+        falsum threads race --from "$from" --to "$((last + 50))" --json > slices
+        falsum events race --from "$from" --json > events
         cat slices
 
         jq -se --argjson from "$from" --argjson last "$last" '
@@ -5986,7 +5986,7 @@ in
 
         # A window from boot starts at the first recorded switch, before
         # which no record says who ran.
-        rewind threads race --from 0 --to "$from" --json > booting
+        falsum threads race --from 0 --to "$from" --json > booting
         jq -se --argjson from "$from" '
           length > 0 and .[0].from > 0 and .[-1].to == $from
         ' booting
@@ -6000,7 +6000,7 @@ in
         touch $out
       '';
 
-  # checks.search: `rewind check` starts each run it tries at the
+  # checks.search: `falsum check` starts each run it tries at the
   # unperturbed run's latest keyframe before the run's schedule starts,
   # not at boot. Every one of them still replays from boot to the same
   # trace, and none reads the unperturbed run's keyframes afterwards, so
@@ -6008,16 +6008,16 @@ in
   # write a file first; on some CPUs, some schedules change which one wins.
   # Boots the VM, so it needs /dev/kvm.
   search =
-    pkgs.runCommand "rewind-search"
+    pkgs.runCommand "falsum-search"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         race='
           mkdir -p /run/race
           for i in 1 2 3 4; do (echo $i >> /run/race/o) & done
@@ -6028,17 +6028,17 @@ in
         # does. Which depends on the CPU vendor, since runs differ between
         # them: on AMD a schedule changes which job wins, and on Intel none
         # of the 64 has. Either way, every run check made must replay.
-        if rewind check -j 4 --root ${busyboxRoot} -- sh -c "$race" > found; then
+        if falsum check -j 4 --root ${busyboxRoot} -- sh -c "$race" > found; then
           cat found
           grep -q 'same result under all' found
         else
           cat found
           grep -q 'still ends differently' found
         fi
-        for dir in $REWIND_HOME/runs/*; do
+        for dir in $FALSUM_HOME/runs/*; do
           id=$(basename $dir)
           jq -e '.shared_keyframes == null' $dir/manifest.json > /dev/null
-          rewind replay $id | grep '^identical'
+          falsum replay $id | grep '^identical'
         done
         touch $out
       '';
@@ -6082,22 +6082,22 @@ in
             return 0;
         }
       '';
-      root = pkgs.pkgsStatic.runCommandCC "rewind-yield-root" { } ''
+      root = pkgs.pkgsStatic.runCommandCC "falsum-yield-root" { } ''
         mkdir -p $out/bin
         $CC -static -O2 -pthread -o $out/bin/yieldspin ${source}
       '';
     in
-    pkgs.runCommand "rewind-yield"
+    pkgs.runCommand "falsum-yield"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.coreutils
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        timeout 600 rewind check -j 4 --cores 2 --schedules 16 --root ${root} -- /bin/yieldspin | tee found
+        export FALSUM_HOME=$TMPDIR/falsum
+        timeout 600 falsum check -j 4 --cores 2 --schedules 16 --root ${root} -- /bin/yieldspin | tee found
         grep -q 'same result under all 17 schedules' found
         touch $out
       '';
@@ -6166,76 +6166,76 @@ in
             return 0;
         }
       '';
-      root = pkgs.pkgsStatic.runCommandCC "rewind-sqpoll-root" { } ''
+      root = pkgs.pkgsStatic.runCommandCC "falsum-sqpoll-root" { } ''
         mkdir -p $out/bin
         $CC -static -O2 -I${pkgs.pkgsStatic.liburing.dev}/include \
           -o $out/bin/sqpoll ${source} ${pkgs.pkgsStatic.liburing}/lib/liburing.a
       '';
     in
-    pkgs.runCommand "rewind-sqpoll"
+    pkgs.runCommand "falsum-sqpoll"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.coreutils
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run --timeout 120 --root ${root} -- /bin/sqpoll | tee out
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run --timeout 120 --root ${root} -- /bin/sqpoll | tee out
         grep -qx done out
-        timeout 600 rewind check -j 4 --schedules 16 --timeout 120 --root ${root} -- /bin/sqpoll | tee found
+        timeout 600 falsum check -j 4 --schedules 16 --timeout 120 --root ${root} -- /bin/sqpoll | tee found
         grep -q 'same result under all 17 schedules' found
         touch $out
       '';
 
-  # checks.pmu-boot: `rewind pmu enable` and `rewind pmu selftest` as the
+  # checks.pmu-boot: `falsum pmu enable` and `falsum pmu selftest` as the
   # NixOS module's boot services run them, with no HOME or anything else in
   # their environment. Whether the workaround can be set, and whether the
   # self-test can run, depends on the machine, so this only checks that
   # each command gets as far as trying.
-  pmu-boot = pkgs.runCommand "rewind-pmu-boot" { nativeBuildInputs = [ rewind ]; } ''
+  pmu-boot = pkgs.runCommand "falsum-pmu-boot" { nativeBuildInputs = [ falsum ]; } ''
     for action in enable selftest; do
-      env -i ${pkgs.lib.getExe rewind} pmu $action > out 2>&1 || true
+      env -i ${pkgs.lib.getExe falsum} pmu $action > out 2>&1 || true
       cat out
       test "$(grep -c 'HOME' out)" = 0
     done
     touch $out
   '';
 
-  # checks.sdk-languages: the Rewind SDK's libraries for C, Rust, Go,
+  # checks.sdk-languages: the Falsum SDK's libraries for C, Rust, Go,
   # shell, Python with its pytest plugin, and Java with its JUnit 5
   # extension, each built from sdk/ as a program would use it. Outside
-  # Rewind every call does nothing; in a run, each library writes exactly
-  # its lines, a failure made twice written once; and `rewind check`
+  # Falsum every call does nothing; in a run, each library writes exactly
+  # its lines, a failure made twice written once; and `falsum check`
   # judges them by itself. Boots the VM, so it needs /dev/kvm.
   sdk-languages =
-    pkgs.runCommand "rewind-sdk-languages"
+    pkgs.runCommand "falsum-sdk-languages"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.jq
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
 
-        # Outside Rewind: no /dev/rewind, nothing written, nothing broken.
-        test ! -e /dev/rewind
+        # Outside Falsum: no /dev/falsum, nothing written, nothing broken.
+        test ! -e /dev/falsum
         ${sdkLanguages.demos} > outside 2>&1
         cat outside
 
-        rewind run -q --clock exits --mem 2048 --name sdk --root ${sdkLanguages.root} -- /bin/sdk-demos
-        rewind events sdk --json \
+        falsum run -q --clock exits --mem 2048 --name sdk --root ${sdkLanguages.root} -- /bin/sdk-demos
+        falsum events sdk --json \
           | jq -r 'select(.kind.type == "mark" and .pid != 1) | .kind.text' \
-          | grep '^rewind-sdk ' > marks
+          | grep '^falsum-sdk ' > marks
         cat marks
 
         # Each line, written exactly once.
         once() {
-          if [ "$(grep -cxF -- "rewind-sdk 1 $1" marks)" != 1 ]; then
-            echo "not written exactly once: rewind-sdk 1 $1"
+          if [ "$(grep -cxF -- "falsum-sdk 1 $1" marks)" != 1 ]; then
+            echo "not written exactly once: falsum-sdk 1 $1"
             exit 1
           fi
         }
@@ -6265,7 +6265,7 @@ in
 
         # check judges the marks without being asked: the first failure
         # is C's, and no run made any sometimes true.
-        if rewind check -j 2 --clock exits --mem 2048 --schedules 0 --json \
+        if falsum check -j 2 --clock exits --mem 2048 --schedules 0 --json \
           --root ${sdkLanguages.root} -- /bin/sdk-demos > checked.json; then exit 1; fi
         jq -e '.properties == ["same-outcome", "sdk"]' checked.json
         jq -e '.schedules[0].violations[0].why == "always \"c-fails\" failed: c said so"' checked.json
@@ -6273,7 +6273,7 @@ in
         touch $out
       '';
 
-  # checks.gdb-languages: `rewind gdb` at a print of a program in each of
+  # checks.gdb-languages: `falsum gdb` at a print of a program in each of
   # C++, Rust, Go, Python and Ruby, run from the store as a Nix build's
   # programs are, shows what gdb shows a live process of each: C++'s
   # standard library printers, a thread-local of the main thread and of a
@@ -6282,10 +6282,10 @@ in
   # py-bt; and Ruby's interpreter by its symbols. Boots the VM, so it needs
   # /dev/kvm.
   gdb-languages =
-    pkgs.runCommand "rewind-gdb-languages"
+    pkgs.runCommand "falsum-gdb-languages"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           gdb
           # Rust's printers, from the rustc on PATH as rust-gdb finds them:
           # the sandbox has no Nix database to name the one that built it.
@@ -6294,21 +6294,21 @@ in
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # No debuginfod server: without a network, each of gdb's questions
         # to it waits out a timeout. libpython's and libc's DWARF come from
         # their debug outputs instead.
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_DEBUGINFOD=/nonexistent
         debug='set debug-file-directory ${pkgs.python3.debug}/lib/debug:${pkgs.glibc.debug}/lib/debug'
 
-        rewind run -q --clock exits --name languages --root ${languagesRoot} -- /bin/languages
+        falsum run -q --clock exits --name languages --root ${languagesRoot} -- /bin/languages
 
         # gdb at the step of a language's first print, with these commands.
         at() {
           language=$1
           shift
-          step=$(rewind log --steps languages | grep "hello from $language, alice" | awk '{print $1}')
-          rewind gdb languages "$step" -- -batch -iex "$debug" "$@" > gdb 2>&1 || true
+          step=$(falsum log --steps languages | grep "hello from $language, alice" | awk '{print $1}')
+          falsum gdb languages "$step" -- -batch -iex "$debug" "$@" > gdb 2>&1 || true
         }
 
         # What gdb must have printed, and must not have.
@@ -6364,7 +6364,7 @@ in
   # in the disassembly of vmlinux is such a read. Only disassembles the
   # kernel, so it needs no KVM.
   kernel-stack-guard =
-    pkgs.runCommand "rewind-kernel-stack-guard" { nativeBuildInputs = [ pkgs.binutils ]; }
+    pkgs.runCommand "falsum-kernel-stack-guard" { nativeBuildInputs = [ pkgs.binutils ]; }
       ''
         # A kernel with SMP reads its per-CPU data, the canary included,
         # through %gs, and none of the above holds for one.
@@ -6392,16 +6392,16 @@ in
   # boot waits for that worker forever, so a timeout turns the hang into
   # a failure. Boots the VM, so it needs /dev/kvm.
   initrd-zstd =
-    pkgs.runCommand "rewind-initrd-zstd"
+    pkgs.runCommand "falsum-initrd-zstd"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.zstd
         ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
 
         # The monitor appends the job's archive to the initramfs, and the
         # kernel takes an archive after a compressed one only at a
@@ -6409,12 +6409,12 @@ in
         # one with zeros, which the kernel skips.
         zstd -q -c ${guest.initrd}/initrd > initrd
         truncate -s %4 initrd
-        export REWIND_INITRD=$PWD/initrd
+        export FALSUM_INITRD=$PWD/initrd
 
-        rewind run -q --clock exits --timeout 60 --name zstd --root ${busyboxRoot} -- /bin/echo unpacked
-        rewind log zstd | tee log
+        falsum run -q --clock exits --timeout 60 --name zstd --root ${busyboxRoot} -- /bin/echo unpacked
+        falsum log zstd | tee log
         grep -qx unpacked log
-        rewind replay zstd | grep '^identical'
+        falsum replay zstd | grep '^identical'
         touch $out
       '';
 
@@ -6426,22 +6426,22 @@ in
   # process the kernel's usermode helper starts rather than init. Boots
   # the VM, so it needs /dev/kvm.
   guest-tsc =
-    pkgs.runCommand "rewind-guest-tsc"
+    pkgs.runCommand "falsum-guest-tsc"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name tsc --root ${guestRoot} -- /bin/tsc enable
-        rewind events tsc | tee events
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name tsc --root ${guestRoot} -- /bin/tsc enable
+        falsum events tsc | tee events
         grep -q 'write(1, "prctl 0' events
         grep -q 'write(1, "mode 2 tsc' events
-        rewind replay tsc | tee replay
+        falsum replay tsc | tee replay
         grep -q '^identical' replay
 
-        end=$(rewind ls --json | sed -n 's/.*"name":"tsc",.*"steps":\([0-9]*\).*/\1/p')
-        printf '/bin/tsc enable; exit\n' | rewind shell tsc "$end" | tee shell
+        end=$(falsum ls --json | sed -n 's/.*"name":"tsc",.*"steps":\([0-9]*\).*/\1/p')
+        printf '/bin/tsc enable; exit\n' | falsum shell tsc "$end" | tee shell
         grep -q 'mode 2 tsc' shell
         touch $out
       '';
@@ -6454,13 +6454,13 @@ in
   # the job prints and the trace buffer that holds it differ in the
   # replay. Boots the VM, so it needs /dev/kvm.
   guest-trace-clock =
-    pkgs.runCommand "rewind-guest-trace-clock"
+    pkgs.runCommand "falsum-guest-trace-clock"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         job='
         /bin/busybox mount -t tracefs tracefs /tmp
         echo x86-tsc > /tmp/trace_clock
@@ -6471,10 +6471,10 @@ in
         echo 0 > /tmp/events/kprobes/enable
         grep "opened: " /tmp/trace
         '
-        rewind run --clock exits --name clock --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        falsum run --clock exits --name clock --root ${guestRoot} -- /bin/sh -c "$job" | tee out
         grep -q '\[x86-tsc\]' out
         grep -q 'opened: (do_sys_openat2' out
-        rewind replay clock | tee replay
+        falsum replay clock | tee replay
         grep -q '^identical to the recording: .* and the whole machine at its ' replay
         touch $out
       '';
@@ -6487,13 +6487,13 @@ in
   # opens. The job must find no device, and its run must replay
   # identically. Boots the VM, so it needs /dev/kvm.
   guest-msr =
-    pkgs.runCommand "rewind-guest-msr"
+    pkgs.runCommand "falsum-guest-msr"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         job='
         /bin/busybox mknod /tmp/msr c 202 0
         if (exec 3< /tmp/msr) 2> /dev/null; then
@@ -6503,9 +6503,9 @@ in
           echo "no msr device"
         fi
         '
-        rewind run --clock exits --name msr --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        falsum run --clock exits --name msr --root ${guestRoot} -- /bin/sh -c "$job" | tee out
         grep -qx 'no msr device' out
-        rewind replay msr | tee replay
+        falsum replay msr | tee replay
         grep -q '^identical to the recording: .* and the whole machine at its ' replay
         touch $out
       '';
@@ -6518,13 +6518,13 @@ in
   # the count. The job must find no device, and its run must replay
   # identically. Boots the VM, so it needs /dev/kvm.
   guest-devmem =
-    pkgs.runCommand "rewind-guest-devmem"
+    pkgs.runCommand "falsum-guest-devmem"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         # The local APIC's timer registers: divide configuration (0xb
         # divides by 1), initial count and current count.
         job='
@@ -6538,9 +6538,9 @@ in
           echo "no mem device"
         fi
         '
-        rewind run --clock exits --name mem --root ${guestRoot} -- /bin/sh -c "$job" | tee out
+        falsum run --clock exits --name mem --root ${guestRoot} -- /bin/sh -c "$job" | tee out
         grep -qx 'no mem device' out
-        rewind replay mem | tee replay
+        falsum replay mem | tee replay
         grep -q '^identical to the recording: .* and the whole machine at its ' replay
         touch $out
       '';
@@ -6564,7 +6564,7 @@ in
   # changes only with nixpkgs, and the list is due a look then. Only
   # disassembles the kernel, so it needs no KVM.
   kernel-host-reads =
-    pkgs.runCommand "rewind-kernel-host-reads" { nativeBuildInputs = [ pkgs.binutils ]; }
+    pkgs.runCommand "falsum-kernel-host-reads" { nativeBuildInputs = [ pkgs.binutils ]; }
       ''
         # Each function with such an instruction, the instruction, and
         # how many of them. The alternatives' section has no functions
@@ -6618,16 +6618,16 @@ in
   # and the run never ends, so a timeout turns that hang into a failure.
   # Boots the VM, so it needs /dev/kvm.
   inspect-idle =
-    pkgs.runCommand "rewind-inspect-idle"
+    pkgs.runCommand "falsum-inspect-idle"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        export REWIND_DEBUGINFOD=/nonexistent
+        export FALSUM_HOME=$TMPDIR/falsum
+        export FALSUM_DEBUGINFOD=/nonexistent
         status=0
-        timeout 120 rewind run -q --clock exits --name idle --root ${guestRoot} -- \
+        timeout 120 falsum run -q --clock exits --name idle --root ${guestRoot} -- \
           sh -c 'mkfifo /tmp/f; cat /tmp/f' > run 2>&1 || status=$?
         cat run
         if [ "$status" = 124 ]; then
@@ -6635,19 +6635,19 @@ in
           exit 1
         fi
         grep -q 'idle with no timer armed' run
-        rewind ls --json | tee ls
+        falsum ls --json | tee ls
         grep -q '"name":"idle"' ls
         end=$(sed -n 's/.*"name":"idle",.*"steps":\([0-9]*\).*/\1/p' ls)
-        pid=$(rewind events idle | grep 'execve("/bin/cat"' | awk '{print $2}' | cut -d/ -f1)
+        pid=$(falsum events idle | grep 'execve("/bin/cat"' | awk '{print $2}' | cut -d/ -f1)
         test -n "$pid"
 
-        rewind cat idle "$end" /proc/$pid/comm | tee comm
+        falsum cat idle "$end" /proc/$pid/comm | tee comm
         grep -q '^cat$' comm
-        rewind files idle "$end" /tmp | tee files
+        falsum files idle "$end" /tmp | tee files
         grep -q ' f$' files
-        rewind where idle "$end" --pid "$pid" | tee where
+        falsum where idle "$end" --pid "$pid" | tee where
         grep -q 'busybox' where
-        rewind gdb idle "$end" --pid "$pid" -- -batch -ex 'info threads' > gdb 2>&1 || true
+        falsum gdb idle "$end" --pid "$pid" -- -batch -ex 'info threads' > gdb 2>&1 || true
         cat gdb
         grep -q 'cat' gdb
         touch $out
@@ -6659,23 +6659,23 @@ in
   # thread's map instead; without that the process has no files and gdb
   # has no symbols for the worker. Boots the VM, so it needs /dev/kvm.
   orphan-worker =
-    pkgs.runCommand "rewind-orphan-worker"
+    pkgs.runCommand "falsum-orphan-worker"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        export REWIND_DEBUGINFOD=/nonexistent
-        rewind run -q --clock exits --name leader --root ${guestRoot} -- /bin/leader
-        rewind events leader | tee events
+        export FALSUM_HOME=$TMPDIR/falsum
+        export FALSUM_DEBUGINFOD=/nonexistent
+        falsum run -q --clock exits --name leader --root ${guestRoot} -- /bin/leader
+        falsum events leader | tee events
         write=$(grep 'write(1, "worker' events)
         step=$(echo "$write" | awk '{print $1}')
         pid=$(echo "$write" | awk '{print $2}' | cut -d/ -f1)
         tid=$(echo "$write" | awk '{print $2}' | cut -d/ -f2)
         test "$pid" != "$tid"
 
-        rewind gdb leader "$step" --pid "$pid" -- -batch -ex 'thread apply all bt' > gdb 2>&1 || true
+        falsum gdb leader "$step" --pid "$pid" -- -batch -ex 'thread apply all bt' > gdb 2>&1 || true
         cat gdb
         grep -q 'worker (arg=.*leader\.c' gdb
         test "$(grep -c 'had died' gdb)" = 0
@@ -6692,15 +6692,15 @@ in
   # and an open, unlink or rename that failed is no event. Boots the VM,
   # so it needs /dev/kvm.
   file-events =
-    pkgs.runCommand "rewind-file-events"
+    pkgs.runCommand "falsum-file-events"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
+        export FALSUM_HOME=$TMPDIR/falsum
         cp=${pkgs.coreutils}/bin/cp
-        rewind run -q --clock exits --name files --root ${coreutilsRoot} -- sh -c "
+        falsum run -q --clock exits --name files --root ${coreutilsRoot} -- sh -c "
           echo hello > /tmp/new.c
           mkdir /tmp/dir
           $cp /tmp/new.c /tmp/dir/
@@ -6713,7 +6713,7 @@ in
           rm /nope/gone 2> /dev/null
           mv /nope/a /nope/b 2> /dev/null
           exit 0"
-        rewind events files | tee events
+        falsum events files | tee events
         grep -q 'open("/tmp/dir/new.c"' events
         grep -q 'close("/tmp/dir/new.c"' events
         grep -q 'open("/run/x.pid"' events
@@ -6732,7 +6732,7 @@ in
         # through it and directly: a conflict only when the second opens
         # while the first still holds it.
         prop() {
-          rewind check -j 2 --clock exits --schedules 1 --all --no-narrow \
+          falsum check -j 2 --clock exits --schedules 1 --all --no-narrow \
             --property 'single-writer=*.pid' --root ${coreutilsRoot} -- sh -c "$1" > out
           status=$?
           cat out
@@ -6756,14 +6756,14 @@ in
   # bpftrace. The run replays identically. Boots the VM, so it needs
   # /dev/kvm.
   container-kernel =
-    pkgs.runCommand "rewind-container-kernel"
+    pkgs.runCommand "falsum-container-kernel"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name docker --root ${containerRoot} -- sh -c '
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name docker --root ${containerRoot} -- sh -c '
           set -e
           iptables -t nat -N DOCKER
           iptables -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
@@ -6777,9 +6777,9 @@ in
           mount -t tracefs none /sys/kernel/tracing
           test -d /sys/kernel/tracing/events/syscalls/sys_enter_openat
         '
-        rewind log docker | tee log
+        falsum log docker | tee log
         grep -qx 'hello from the container' log
-        rewind replay docker | grep '^identical'
+        falsum replay docker | grep '^identical'
         touch $out
       '';
 
@@ -6788,17 +6788,17 @@ in
   # (bigStackRoot) starts a thread with a stack of 4 GiB in a VM of 1 GiB,
   # and the thread runs. Boots the VM, so it needs /dev/kvm.
   overcommit =
-    pkgs.runCommand "rewind-overcommit"
+    pkgs.runCommand "falsum-overcommit"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --mem 1024 --name big --root ${bigStackRoot} -- /bin/bigstack
-        rewind log big | tee log
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --mem 1024 --name big --root ${bigStackRoot} -- /bin/bigstack
+        falsum log big | tee log
         grep -qx 'thread ran' log
-        rewind replay big | grep '^identical'
+        falsum replay big | grep '^identical'
         touch $out
       '';
 
@@ -6806,18 +6806,18 @@ in
   # main thread of /bin/pexit (pthreadExitRoot) calls pthread_exit while
   # its workers run, and that is the main thread's own exit, not the
   # process's; the process exits once, after the workers' output, with
-  # the status worker 2 gave exit(). `rewind summary` then names that
+  # the status worker 2 gave exit(). `falsum summary` then names that
   # exit as the failing step. Boots the VM, so it needs /dev/kvm.
   pthread-exit =
-    pkgs.runCommand "rewind-pthread-exit"
+    pkgs.runCommand "falsum-pthread-exit"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name pexit --root ${pthreadExitRoot} -- /bin/pexit || true
-        rewind events pexit | tee events
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name pexit --root ${pthreadExitRoot} -- /bin/pexit || true
+        falsum events pexit | tee events
         pid=$(grep 'execve("/bin/pexit"' events | awk '{print $2}' | cut -d/ -f1)
         test -n "$pid"
 
@@ -6834,7 +6834,7 @@ in
         test -n "$end" && test "$last" -lt "$end"
 
         status=0
-        rewind summary pexit > summary || status=$?
+        falsum summary pexit > summary || status=$?
         cat summary
         test "$status" = 1
         grep -q "^failing step: $end, in process $pid (pexit), thread [0-9]*: exit_group(pexit) exited:3$" summary
@@ -6849,27 +6849,27 @@ in
   # of a process or thread a signal killed names the signal too, and is
   # no signal event. Boots the VM, so it needs /dev/kvm.
   signal-once =
-    pkgs.runCommand "rewind-signal-once"
+    pkgs.runCommand "falsum-signal-once"
       {
-        nativeBuildInputs = [ rewind ];
+        nativeBuildInputs = [ falsum ];
         requiredSystemFeatures = [ "kvm" ];
       }
       ''
-        export REWIND_HOME=$TMPDIR/rewind
-        rewind run -q --clock exits --name worker --root ${gdbRoot} -- /bin/crash || true
-        rewind events worker | grep 'SIGSEGV code=' | tee worker
+        export FALSUM_HOME=$TMPDIR/falsum
+        falsum run -q --clock exits --name worker --root ${gdbRoot} -- /bin/crash || true
+        falsum events worker | grep 'SIGSEGV code=' | tee worker
         test "$(wc -l < worker)" = 1
         pid=$(awk '{print $2}' worker | cut -d/ -f1)
         tid=$(awk '{print $2}' worker | cut -d/ -f2)
         test "$pid" != "$tid"
         grep -q 'SIGSEGV code=1 addr=0x0' worker
 
-        rewind run -q --clock exits --name main --root ${busyboxRoot} -- sh -c 'kill -SEGV $$' || true
-        test "$(rewind events main | grep -c 'SIGSEGV code=')" = 1
+        falsum run -q --clock exits --name main --root ${busyboxRoot} -- sh -c 'kill -SEGV $$' || true
+        test "$(falsum events main | grep -c 'SIGSEGV code=')" = 1
 
-        rewind run -q --clock exits --name term --root ${busyboxRoot} -- \
+        falsum run -q --clock exits --name term --root ${busyboxRoot} -- \
           sh -c 'sleep 5 & kill -TERM $!; wait' || true
-        rewind events term | grep 'SIGTERM code=' | tee term
+        falsum events term | grep 'SIGTERM code=' | tee term
         test "$(wc -l < term)" = 1
         touch $out
       '';
@@ -6883,40 +6883,40 @@ in
       engine = (lib.importTOML ../Cargo.toml).workspace.package.version;
     in
     assert lib.assertMsg (engine == release) "Cargo.toml says ${engine}, VERSION says ${release}";
-    pkgs.writeText "rewind-version" release;
+    pkgs.writeText "falsum-version" release;
 
-  # checks.module: the NixOS module installs rewind, adds Rewind's
+  # checks.module: the NixOS module installs falsum, adds Falsum's
   # binary cache, sets the AMD workaround at boot with its marker in the
   # Nix sandbox, runs the self-test at boot after the workaround, and adds
-  # the `rewind-amd` system feature beside NixOS's own, which it must not
+  # the `falsum-amd` system feature beside NixOS's own, which it must not
   # replace. Only evaluates, so it needs no KVM.
   module =
     let
       config = moduleSystem.config;
       installed = map (p: p.name) config.environment.systemPackages;
     in
-    assert builtins.elem rewind.name installed;
+    assert builtins.elem falsum.name installed;
     assert builtins.elem "msr" config.boot.kernelModules;
-    assert builtins.elem "https://rewindvm.cachix.org" config.nix.settings.extra-substituters;
-    assert config.nix.settings.extra-system-features == [ "rewind-amd" ];
-    # The marker's directory, the directory of PMUs that Rewind lists, and
+    assert builtins.elem "https://falsum.cachix.org" config.nix.settings.extra-substituters;
+    assert config.nix.settings.extra-system-features == [ "falsum-amd" ];
+    # The marker's directory, the directory of PMUs that Falsum lists, and
     # the optional directories its entries link to.
     assert
       builtins.sort builtins.lessThan config.nix.settings.extra-sandbox-paths == [
-        "/run/rewind?"
+        "/run/falsum?"
         "/sys/bus/event_source?"
         "/sys/devices/cpu?"
         "/sys/devices/cpu_atom?"
         "/sys/devices/cpu_core?"
         "/sys/devices/cpu_lowpower?"
       ];
-    assert config.systemd.services.rewind-pmu-selftest.after == [ "rewind-pmu.service" ];
+    assert config.systemd.services.falsum-pmu-selftest.after == [ "falsum-pmu.service" ];
     assert builtins.elem "kvm" config.nix.settings.system-features;
     # The nix.conf the system would install, which NixOS checks with Nix
     # itself when it builds the file.
-    pkgs.writeText "rewind-module" ''
-      ${config.systemd.services.rewind-pmu.serviceConfig.ExecStart}
-      ${config.systemd.services.rewind-pmu-selftest.serviceConfig.ExecStart}
+    pkgs.writeText "falsum-module" ''
+      ${config.systemd.services.falsum-pmu.serviceConfig.ExecStart}
+      ${config.systemd.services.falsum-pmu-selftest.serviceConfig.ExecStart}
       ${config.environment.etc."nix/nix.conf".source}
     '';
 }

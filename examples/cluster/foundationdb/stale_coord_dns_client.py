@@ -16,16 +16,16 @@ import sys
 import threading
 from pathlib import Path
 
-pkg_dir = Path("/tmp/rewind_pkg/rewind")
+pkg_dir = Path("/tmp/falsum_pkg/falsum")
 pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("rewind__*.py")):
-    dst = pkg_dir / src.name.removeprefix("rewind__")
+for src in sorted(Path("/build").glob("falsum__*.py")):
+    dst = pkg_dir / src.name.removeprefix("falsum__")
     dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/rewind_pkg")
+sys.path.insert(0, "/tmp/falsum_pkg")
 
-from rewind.guest import signal
+from falsum.guest import signal
 
-LIVE_CLUSTER = "rewind:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500"
+LIVE_CLUSTER = "falsum:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500"
 LIVE_FILE = "/tmp/fdb-live.cluster"
 Path(LIVE_FILE).write_text(LIVE_CLUSTER + "\n", encoding="utf-8")
 Path("/tmp/client-log").mkdir(parents=True, exist_ok=True)
@@ -143,7 +143,7 @@ async def main() -> None:
         sys.exit(1)
 
     # Enable the multi-version client wrapper on the local library via
-    # FDB_NET_OPTION_DISABLE_CLIENT_BYPASS (72) — the exact path that runs
+    # FDB_NET_OPTION_DISABLE_CLIENT_BYPASS (72) - the exact path that runs
     # `getClusterProtocolImpl()` before activating the database!
     check(lib.fdb_select_api_version_impl(800, 800), "select_api")
     set_net_opt(30, b"/tmp/client-log")  # TRACE_ENABLE

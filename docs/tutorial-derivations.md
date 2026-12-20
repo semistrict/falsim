@@ -2,7 +2,7 @@
 
 Nix hashes a build's declared inputs. A builder can still read the current
 time or generate a random UUID, so rebuilding that derivation can produce
-different bytes. `inRewind` runs the builder in a VM and puts the VM's
+different bytes. `inFalsum` runs the builder in a VM and puts the VM's
 settings and runtime in the derivation. The build repeats with those inputs
 fixed.
 
@@ -15,31 +15,31 @@ schedule happens to pass.
 
 ## Set up the builder
 
-Install Rewind as the [Nix tutorial](tutorial-nix.md) describes. Nix needs
+Install Falsum as the [Nix tutorial](tutorial-nix.md) describes. Nix needs
 sandboxing enabled and the `kvm` system feature, with `/dev/kvm` available
 to builds. It also needs a feature naming the builder's CPU vendor. On NixOS:
 
 ```nix
-programs.rewind.systemFeature = "amd";
+programs.falsum.systemFeature = "amd";
 ```
 
-On another distribution, add `extra-system-features = kvm rewind-amd` to
-`nix.conf`. Use `intel` and `rewind-intel` on Intel. The examples below were
+On another distribution, add `extra-system-features = kvm falsum-amd` to
+`nix.conf`. Use `intel` and `falsum-intel` on Intel. The examples below were
 recorded on AMD and use `clock = "exits"`, which needs no branch counter.
 The [reference](nix-builds.md) explains the clock options and machine settings.
 
 ## A build that stamps itself
 
-[stamp](https://github.com/fzakaria/rewindvm/tree/main/examples) compiles a
+[stamp](https://github.com/semistrict/falsum/tree/main/examples) compiles a
 UUID and a timestamp into its executable. Each ordinary build reads a new
 UUID and the current time:
 
 ```console
-$ nix run github:fzakaria/rewindvm#stamp
+$ nix run github:semistrict/falsum#stamp
 ...
 build fc298f9d-db7a-4023-8f7b-eed5cdf091e4 at 2026-11-09T22:13:10Z
 
-$ nix build --no-link github:fzakaria/rewindvm#stamp --rebuild
+$ nix build --no-link github:semistrict/falsum#stamp --rebuild
 ...
 checking outputs of '/nix/store/...-stamp-0.1.0.drv'...
 error: derivation '/nix/store/...-stamp-0.1.0.drv' may not be deterministic: output "/nix/store/...-stamp-0.1.0" differs
@@ -54,18 +54,18 @@ Save this as `stamp.nix`, changing `vendor` to `"intel"` on an Intel builder:
 
 ```nix
 let
-  rewind = builtins.getFlake "github:fzakaria/rewindvm";
-  inherit (rewind.lib.x86_64-linux) inRewind;
+  falsum = builtins.getFlake "github:semistrict/falsum";
+  inherit (falsum.lib.x86_64-linux) inFalsum;
 in
-inRewind {
+inFalsum {
   epoch = 1790985600;
   clock = "exits";
   vendor = "amd";
-} rewind.packages.x86_64-linux.stamp
+} falsum.packages.x86_64-linux.stamp
 ```
 
-`inRewind` takes the machine settings and a derivation. Nix runs that
-derivation's builder inside Rewind and receives its outputs as usual. The
+`inFalsum` takes the machine settings and a derivation. Nix runs that
+derivation's builder inside Falsum and receives its outputs as usual. The
 `epoch` sets the VM's clock at boot to midnight on 2026-10-03.
 
 ```console
@@ -84,17 +84,17 @@ checking outputs of '/nix/store/...-stamp-0.1.0.drv'...
 ...
 stamp> gcc -O1 -Wall -DBUILD_ID='"63189a49-4c3a-482b-9763-dee6132a827c"' -DBUILT_AT='"2026-10-03T00:00:00Z"' -o stamp stamp.c
 ...
-stamp> rewind: run cc5b4e9f1f35d304 exited:0 after 4306 steps, 0.022s virtual, 0.447s wall (poweroff)
+stamp> falsum: run cc5b4e9f1f35d304 exited:0 after 4306 steps, 0.022s virtual, 0.447s wall (poweroff)
 ```
 
 `--rebuild` passes. The program still reads the clock and the kernel's
 random pool, but both builds see the same values. You can replace `stamp`
 with your own derivation without changing its builder.
 
-The result's hash covers the machine settings in `rewindFlags` and the
-Rewind package in `rewindRuntime`, including its kernel and initrd. Changing
+The result's hash covers the machine settings in `falsumFlags` and the
+Falsum package in `falsumRuntime`, including its kernel and initrd. Changing
 any of them gives Nix a different recipe and output path. In a project,
-pin the Rewind flake input in `flake.lock` as you pin nixpkgs.
+pin the Falsum flake input in `flake.lock` as you pin nixpkgs.
 
 ## Change the clock
 
@@ -121,9 +121,9 @@ input closure into an image. The build directory and outputs live in guest
 memory; increase `mem` for large builds.
 
 Builds have no network. Keep fixed-output derivations, such as source
-fetches, outside `inRewind`. AMD and Intel are separate build targets, and
-upgrading the pinned Rewind package rebuilds the derivations that use it.
+fetches, outside `inFalsum`. AMD and Intel are separate build targets, and
+upgrading the pinned Falsum package rebuilds the derivations that use it.
 
 The [Nix build reference](nix-builds.md) covers all machine settings,
-exporting files from a recording, and `onRewind`, which uses Nix's
+exporting files from a recording, and `onFalsum`, which uses Nix's
 experimental external-builder interface.

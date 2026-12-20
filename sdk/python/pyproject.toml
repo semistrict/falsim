@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rewind-sdk"
+name = "falsum"
 version = "0.1.0"
-description = "Async gRPC cluster SDK, assertions, and test marks for Rewind VM"
+description = "Async gRPC cluster SDK, assertions, and test marks for Falsum"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
@@ -14,10 +14,10 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/fzakaria/rewindvm"
+Repository = "https://github.com/semistrict/falsum"
 
 [project.entry-points.pytest11]
-rewind = "rewind_sdk.pytest_plugin"
+falsum = "falsum_sdk.pytest_plugin"
 
 [tool.setuptools]
-packages = ["rewind", "rewind._proto", "rewind_sdk"]
+packages = ["falsum", "falsum._proto", "falsum_sdk"]

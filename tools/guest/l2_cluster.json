@@ -19,7 +19,7 @@
       "disk_mib": 8,
       "disk_mount": "",
       "command": ["/bin/sh", "/tmp/l2_cluster_node_a.sh"],
-      "env": ["PATH=/bin:/rewind/tools/bin:/usr/bin"]
+      "env": ["PATH=/bin:/falsum/tools/bin:/usr/bin"]
     },
     {
       "name": "b",
@@ -27,7 +27,7 @@
       "root": "/opt/nested/busybox.erofs",
       "role": "service",
       "command": ["/bin/sh", "/tmp/l2_cluster_node_b.sh"],
-      "env": ["PATH=/bin:/rewind/tools/bin:/usr/bin"]
+      "env": ["PATH=/bin:/falsum/tools/bin:/usr/bin"]
     }
   ]
 }

@@ -5,7 +5,7 @@
 use std::io::Cursor;
 
 use libfuzzer_sys::fuzz_target;
-use rewind_core::maps;
+use falsum_core::maps;
 
 /// A load address with high bits set, so an offset computed from it can
 /// overflow.

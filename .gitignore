@@ -1,6 +1,6 @@
 # Recordings. They hold keyframes of guest memory and belong in a store, not
 # in the tree.
-*.rwd/
+*.fls/
 recordings/
 
 # Run logs.
@@ -12,3 +12,6 @@ result-*
 target/
 __pycache__/
 .direnv/
+npm/falsum-*/bin/
+npm/falsum-*/share/
+npm/*/node_modules/

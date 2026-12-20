@@ -7,7 +7,7 @@
 #
 # Each line is a function, the instruction, how many times the function
 # holds it, the class of the reason the instruction does not read the
-# host in a Rewind guest, and the reason. A function GCC cloned
+# host in a Falsum guest, and the reason. A function GCC cloned
 # (.constprop.0, .isra.0, .part.0, .cold) is listed under its own name
 # with the clones' instructions added up.
 #
@@ -23,7 +23,7 @@
 #                 registers
 #   boot          run only at boot, before the first job, with a result
 #                 that nothing keeps
-#   patched       given the guest's clock by guest/linux/rewind-guest.patch
+#   patched       given the guest's clock by guest/linux/falsum-guest.patch
 #   alternative   another form of an instruction counted on its own line
 #
 # An instruction in none of them needs a change to the patch or to
@@ -80,7 +80,7 @@ ext4_mb_generate_buddy rdtsc 2 cpuid: get_cycles()
 vmclock_get_crosststamp rdtsc 2 cpuid: get_cycles(), and the guest has no vmclock device
 
 # Entropy. arch_get_random_longs() and arch_get_random_seed_longs() test
-# the RDRAND and RDSEED bits. rewind_get_entropy() is the patch's
+# the RDRAND and RDSEED bits. falsum_get_entropy() is the patch's
 # random_get_entropy(): a fixed sequence once the platform is detected,
 # and before that the TSC only with the TSC's CPUID bit.
 extract_entropy rdrand 1 cpuid: arch_get_random_longs()
@@ -88,7 +88,7 @@ extract_entropy rdseed 1 cpuid: arch_get_random_seed_longs()
 random_init_early rdrand 1 cpuid: arch_get_random_longs()
 random_init_early rdseed 1 cpuid: arch_get_random_seed_longs()
 x86_init_rdrand rdrand 1 cpuid: returns without the RDRAND bit
-rewind_get_entropy rdtsc 1 cpuid: before the platform is detected, and only with the TSC bit
+falsum_get_entropy rdtsc 1 cpuid: before the platform is detected, and only with the TSC bit
 
 # The local APIC's timer, which the command line turns off with
 # nolapic_timer, and the timer checks of the boot.
@@ -114,4 +114,4 @@ amd_uncore_read rdpmc 1 unregistered: no uncore PMU without TOPOEXT
 # The x86-tsc trace clock, which the patch has return the guest's clock.
 # The instruction stays for a kernel booted on another platform.
 # checks.guest-trace-clock replays a run that selects the clock.
-trace_clock_x86_tsc rdtsc 1 patched: returns rewind_sched_clock() in a Rewind guest
+trace_clock_x86_tsc rdtsc 1 patched: returns falsum_sched_clock() in a Falsum guest

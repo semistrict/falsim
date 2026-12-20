@@ -16,15 +16,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def _import_cluster():
     try:
-        from rewind import cluster as mod
+        from falsum import cluster as mod
 
         return mod, None
     except ModuleNotFoundError:
         saved = {}
         stubs = {}
 
-        proto_pkg = types.ModuleType("rewind._proto")
-        pb2 = types.ModuleType("rewind._proto.cluster_pb2")
+        proto_pkg = types.ModuleType("falsum._proto")
+        pb2 = types.ModuleType("falsum._proto.cluster_pb2")
 
         class _Msg:
             def __init__(self, **kwargs):
@@ -38,24 +38,24 @@ def _import_cluster():
         pb2.ForwardSpecMsg = _Msg
         proto_pkg.cluster_pb2 = pb2
 
-        grpc_mod = types.ModuleType("rewind.grpc_client")
+        grpc_mod = types.ModuleType("falsum.grpc_client")
         grpc_mod.AsyncGrpcClient = object
         grpc_mod.TunnelReader = object
         grpc_mod.TunnelWriter = object
 
-        stubs["rewind._proto"] = proto_pkg
-        stubs["rewind._proto.cluster_pb2"] = pb2
-        stubs["rewind.grpc_client"] = grpc_mod
+        stubs["falsum._proto"] = proto_pkg
+        stubs["falsum._proto.cluster_pb2"] = pb2
+        stubs["falsum.grpc_client"] = grpc_mod
 
         for name, mod in stubs.items():
             saved[name] = sys.modules.get(name)
             sys.modules[name] = mod
 
-        for name in ("rewind.cluster", "rewind.node"):
+        for name in ("falsum.cluster", "falsum.node"):
             saved[name] = sys.modules.get(name)
             sys.modules.pop(name, None)
 
-        cluster_mod = importlib.import_module("rewind.cluster")
+        cluster_mod = importlib.import_module("falsum.cluster")
         return cluster_mod, saved
 
 

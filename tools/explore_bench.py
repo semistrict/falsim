@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `rewind cluster explore`'s modes on the same workloads under the
+"""Compare `falsum cluster explore`'s modes on the same workloads under the
 same wall-clock budget and worker count.
 
     python3 tools/explore_bench.py --workload maze --budget-s 300 --seeds 1,2,3 \\
@@ -67,14 +67,14 @@ def guest(out: Path) -> dict:
         cwd=REPO,
     )
     return {
-        "REWIND_KERNEL": str(out / "result" / "vmlinux"),
-        "REWIND_INITRD": str(out / "result-1" / "initrd"),
+        "FALSUM_KERNEL": str(out / "result" / "vmlinux"),
+        "FALSUM_INITRD": str(out / "result-1" / "initrd"),
     }
 
 
 def this_build() -> Path:
-    run(["cargo", "build", "--release", "-p", "rewind"], cwd=REPO)
-    return REPO / "target" / "release" / "rewind"
+    run(["cargo", "build", "--release", "-p", "falsum"], cwd=REPO)
+    return REPO / "target" / "release" / "falsum"
 
 
 def baseline_build(rev: str, work: Path) -> Path:
@@ -83,10 +83,10 @@ def baseline_build(rev: str, work: Path) -> Path:
         run(["git", "worktree", "add", "--detach", str(src), rev], cwd=REPO)
     target = work / f"target-{rev}"
     run(
-        ["cargo", "build", "--release", "-p", "rewind", "--target-dir", str(target)],
+        ["cargo", "build", "--release", "-p", "falsum", "--target-dir", str(target)],
         cwd=src,
     )
-    return target / "release" / "rewind"
+    return target / "release" / "falsum"
 
 
 def write_spec(args, out: Path, repo: Path = REPO) -> Path:
@@ -122,7 +122,7 @@ def explore(
 ):
     """Runs one search; returns its report, or None when `timeout` stopped
     it, and keeps the whole report at `report_path`."""
-    env = {**os.environ, **env, "REWIND_HOME": str(home)}
+    env = {**os.environ, **env, "FALSUM_HOME": str(home)}
     cmd = [
         "timeout",
         str(timeout_s),

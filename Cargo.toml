@@ -1,26 +1,28 @@
-# The open engine. The guest's init is a workspace of its own, so the guest is
-# rebuilt only when the init changes, not with every change to the engine.
+# The guest's init is a workspace of its own, so the guest is rebuilt only
+# when the init changes, not with every change to the engine.
 [workspace]
 resolver = "3"
 members = [
-    "crates/rewind",
-    "crates/rewind-core",
-    "crates/rewind-mapped",
-    "crates/rewind-store",
-    "crates/rewind-trace",
-    "crates/rewind-vmm",
+    "crates/falsum",
+    "crates/falsum-core",
+    "crates/falsum-mapped",
+    "crates/falsum-store",
+    "crates/falsum-trace",
+    "crates/falsum-vmm",
 ]
-exclude = ["crates/rewind-init"]
+exclude = ["crates/falsum-init"]
 
 [workspace.package]
-version = "0.19.0"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/fzakaria/rewindvm"
+repository = "https://github.com/semistrict/falsum"
+keywords = ["vm", "determinism", "testing", "simulation", "kvm"]
+categories = ["development-tools::testing", "virtualization"]
 
 # Every crate of the workspace takes these through `[lints] workspace =
 # true`. The package build runs clippy and fails on any warning
-# (nix/rewind.nix); a local `cargo build` only warns.
+# (nix/falsum.nix); a local `cargo build` only warns.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 # An item marked pub that nothing outside its crate can reach. rustc
@@ -45,9 +47,3 @@ unimplemented = "deny"
 opt-level = 3
 lto = "thin"
 debug = "line-tables-only"
-
-# exportReferencesGraph needs nix-derivation's
-# structured_attrs_files_with_reference_graphs, merged in
-# https://github.com/cachix/nix-derivation/pull/6 but not released yet.
-[patch.crates-io]
-nix-derivation = { git = "https://github.com/cachix/nix-derivation", rev = "e02e776cce1dc1e6d432b8cb3460026e7c76def4" }

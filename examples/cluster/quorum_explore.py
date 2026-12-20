@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """quorum, a small replicated key-value store with bugs planted in it, under
-`rewind cluster explore`.
+`falsum cluster explore`.
 
 Three replicas (`examples/cluster/quorum`, Rust: Raft's election and log
 replication, and reads a leader serves under a lease) and a client, a writer
@@ -27,12 +27,12 @@ mistake in the replicas:
 `--build sancov` (the default) runs the build that counts every edge of the
 program in the coverage region, `--build plain` the one with only its probes.
 
-    # Explore through the Python SDK (`rewind cluster serve` underneath):
+    # Explore through the Python SDK (`falsum cluster serve` underneath):
     python3 examples/cluster/quorum_explore.py --bug lease --mode guided --time-budget-s 300
 
     # Or write the cluster spec for the CLI:
     python3 examples/cluster/quorum_explore.py --bug lease --write-spec /tmp/quorum.json
-    rewind cluster explore /tmp/quorum.json --mode guided --nemesis --buggify \\
+    falsum cluster explore /tmp/quorum.json --mode guided --nemesis --buggify \\
         --branches 100000 --time-budget 300 --warm-ms 5 --json
 
 Requires `nix` on PATH, which builds `.#quorum` or `.#quorum-plain`.
@@ -102,7 +102,7 @@ def nodes(bug: str) -> list:
 
 
 def spec(bug: str, pkg: str) -> dict:
-    """The cluster as `rewind cluster explore` reads it."""
+    """The cluster as `falsum cluster explore` reads it."""
     return {
         "name": "quorum",
         "mem_mib": MEM_MIB,
@@ -119,7 +119,7 @@ def spec(bug: str, pkg: str) -> dict:
 
 
 async def explore(args: argparse.Namespace, pkg: str) -> dict:
-    from rewind import Cluster
+    from falsum import Cluster
 
     async with Cluster(
         "quorum",

@@ -4,19 +4,19 @@
  * another's read and store has its hit written over. The check counts
  * hits from both threads and fails when the total comes up short.
  *
- * Nothing between the read and the store makes a system call. Rewind VM
+ * Nothing between the read and the store makes a system call. Falsum
  * switches threads only where a program makes one, so no schedule reaches
  * this race until the schedule points tutorial marks the place with the
- * Rewind SDK's rewind_point. rewind.h is the SDK's header, copied from
- * sdk/c in Rewind VM's repository; it also tells `rewind check` that the
- * total must add up and marks the test's start and result. Outside Rewind
+ * Falsum SDK's falsum_point. falsum.h is the SDK's header, copied from
+ * sdk/c in Falsum's repository; it also tells `falsum check` that the
+ * total must add up and marks the test's start and result. Outside Falsum
  * its calls do nothing.
  */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 
-#include "rewind.h"
+#include "falsum.h"
 
 #define THREADS 2
 #define HITS 10
@@ -37,7 +37,7 @@ static void *count(void *arg)
 	return NULL;
 }
 
-/* The test's name, as the Rewind SDK marks it. */
+/* The test's name, as the Falsum SDK marks it. */
 #define TEST "two threads count"
 
 int main(void)
@@ -45,7 +45,7 @@ int main(void)
 	pthread_t threads[THREADS];
 	long expected = THREADS * HITS;
 
-	rewind_test_begin(TEST);
+	falsum_test_begin(TEST);
 	for (int i = 0; i < THREADS; i++)
 		pthread_create(&threads[i], NULL, count, NULL);
 	for (int i = 0; i < THREADS; i++)
@@ -53,7 +53,7 @@ int main(void)
 
 	long total = atomic_load(&hits);
 	printf("%ld hits, expected %ld\n", total, expected);
-	REWIND_ALWAYS(total == expected, "hits-add-up", "%ld hits, expected %ld", total, expected);
-	rewind_test_end(TEST, total == expected ? REWIND_PASS : REWIND_FAIL);
+	FALSUM_ALWAYS(total == expected, "hits-add-up", "%ld hits, expected %ld", total, expected);
+	falsum_test_end(TEST, total == expected ? FALSUM_PASS : FALSUM_FAIL);
 	return total == expected ? 0 : 1;
 }

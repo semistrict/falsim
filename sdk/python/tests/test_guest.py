@@ -4,7 +4,7 @@ import socket
 import unittest
 from unittest import mock
 
-from rewind import guest
+from falsum import guest
 
 
 class _FakeWriter:
@@ -61,7 +61,7 @@ class GuestVsockTransportTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(status, 200)
         self.assertEqual(body, b"ok")
-        self.assertEqual(tcp_calls, [(("rewind", 80), {})])
+        self.assertEqual(tcp_calls, [(("falsum", 80), {})])
 
     async def test_explicit_vsock_scheme_propagates_eafnosupport(self) -> None:
         def fake_socket(family, sock_type):

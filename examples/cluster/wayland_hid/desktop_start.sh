@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# 1. Advertise Rewind's paravirtual evdev nodes to libinput (zero udevd daemon!).
+# 1. Advertise Falsum's paravirtual evdev nodes to libinput (zero udevd daemon!).
 mkdir -p /run/udev/data /tmp/xdg /tmp/labwc-cfg /tmp/chrome-profile
 chmod 700 /tmp/xdg
 cp /build/labwc-rc.xml /tmp/labwc-cfg/rc.xml
@@ -79,10 +79,10 @@ echo "CHROME_BIN:$CHROME"
 
 CDP_ARGS=""
 CDP_PROXY_PID=""
-if [ "${REWIND_CDP_PORT:-9222}" != "0" ]; then
-  CDP_LOCAL_PORT=$(( ${REWIND_CDP_PORT:-9222} + 1 ))
+if [ "${FALSUM_CDP_PORT:-9222}" != "0" ]; then
+  CDP_LOCAL_PORT=$(( ${FALSUM_CDP_PORT:-9222} + 1 ))
   CDP_ARGS="--remote-debugging-port=${CDP_LOCAL_PORT}"
-  python3 /build/cdp_relay.py "${REWIND_CDP_PORT:-9222}" "$CDP_LOCAL_PORT" >/dev/null 2>&1 &
+  python3 /build/cdp_relay.py "${FALSUM_CDP_PORT:-9222}" "$CDP_LOCAL_PORT" >/dev/null 2>&1 &
   CDP_PROXY_PID=$!
 fi
 
@@ -103,12 +103,12 @@ fi
   $CDP_ARGS \
   "http://10.0.0.2:3000/login" >/tmp/chrome.log 2>&1 &
 CHROME_PID=$!
-python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/signal/chrome_launched")'
+python3 -c 'import urllib.request; urllib.request.urlopen("http://falsum/signal/chrome_launched")'
 
-# Block on `http://rewind/barrier/done` until the host finishes sending HID input.
-python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/barrier/done")'
+# Block on `http://falsum/barrier/done` until the host finishes sending HID input.
+python3 -c 'import urllib.request; urllib.request.urlopen("http://falsum/barrier/done")'
 
-grep -E "Adding Rewind Paravirtual|libinput" /tmp/labwc.log || true
+grep -E "Adding Falsum Paravirtual|libinput" /tmp/labwc.log || true
 
 kill "$CHROME_PID" "$LABWC_PID" "$SEATD_PID" $CDP_PROXY_PID 2>/dev/null || true
-python3 -c 'import urllib.request; urllib.request.urlopen("http://rewind/signal/hid_done")'
+python3 -c 'import urllib.request; urllib.request.urlopen("http://falsum/signal/hid_done")'

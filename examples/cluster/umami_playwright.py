@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """3-VM PostgreSQL + Umami (Next.js + Prisma) + Playwright snapshot-after-login demo.
 
-Demonstrates booting a real 3-tier web stack across 3 separate Rewind VMs:
+Demonstrates booting a real 3-tier web stack across 3 separate Falsums:
   - `db`      (10.0.0.1): PostgreSQL 18
   - `app`     (10.0.0.2): Umami 3.5.0 (production Next.js + Prisma 7 standalone server)
   - `browser` (10.0.0.3): Playwright + headless Chromium
@@ -15,12 +15,12 @@ Workflow:
   3. Runs 5 completely isolated Playwright E2E tests from that exact same snapshot
      using in-place dirty-page rollback (`c.restore("logged-in")`) + deterministic
      console input dispatch (`browser.send_input("<test>\n")`), including a live
-     `app <-> db` network partition + recovery test — with zero DB truncation
+     `app <-> db` network partition + recovery test - with zero DB truncation
      scripts, zero re-login, and zero Chromium restarts!
 
 Supports either Nix (`nixpkgs#postgresql`, `nixpkgs#umami`, etc.) or prebuilt
-EROFS images via `REWIND_POSTGRES_EROFS`, `REWIND_UMAMI_EROFS`, and
-`REWIND_PLAYWRIGHT_EROFS` (for non-Nix macOS Apple Silicon HVF runs).
+EROFS images via `FALSUM_POSTGRES_EROFS`, `FALSUM_UMAMI_EROFS`, and
+`FALSUM_PLAYWRIGHT_EROFS` (for non-Nix macOS Apple Silicon HVF runs).
 """
 
 import asyncio
@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
-from rewind import Cluster
+from falsum import Cluster
 
 RUNNER_SCRIPT = Path(__file__).with_name("umami_playwright_runner.py").read_text(
     encoding="utf-8"
@@ -103,12 +103,12 @@ async def run_one_spec(cluster: Cluster, spec: str) -> dict:
 
 
 async def main() -> None:
-    pg_erofs = os.environ.get("REWIND_POSTGRES_EROFS")
-    umami_erofs = os.environ.get("REWIND_UMAMI_EROFS")
-    pw_erofs = os.environ.get("REWIND_PLAYWRIGHT_EROFS")
-    display = os.environ.get("REWIND_DISPLAY", "1") not in ("0", "false", "no", "off")
+    pg_erofs = os.environ.get("FALSUM_POSTGRES_EROFS")
+    umami_erofs = os.environ.get("FALSUM_UMAMI_EROFS")
+    pw_erofs = os.environ.get("FALSUM_PLAYWRIGHT_EROFS")
+    display = os.environ.get("FALSUM_DISPLAY", "1") not in ("0", "false", "no", "off")
     parallel_specs = "--parallel" in sys.argv or os.environ.get(
-        "REWIND_PARALLEL_SPECS", "0"
+        "FALSUM_PARALLEL_SPECS", "0"
     ) in ("1", "true", "yes", "on")
 
     t0 = time.perf_counter()
@@ -146,7 +146,7 @@ async def main() -> None:
             mem_mib=1024,
             env=[
                 "DATABASE_URL=postgresql://umami:umami@10.0.0.1:5432/umami",
-                "APP_SECRET=rewind-deterministic-secret-0123456789",
+                "APP_SECRET=falsum-deterministic-secret-0123456789",
                 "HOSTNAME=0.0.0.0",
                 "PORT=3000",
                 "HOME=/tmp",
@@ -206,7 +206,7 @@ async def main() -> None:
             )
 
             if parallel_specs:
-                with tempfile.TemporaryDirectory(prefix="rewind-umami-snap-") as tmp:
+                with tempfile.TemporaryDirectory(prefix="falsum-umami-snap-") as tmp:
                     snap_path = Path(tmp) / "logged-in.rwcsnap"
                     t_save0 = time.perf_counter()
                     await c.save_snapshot(snap_path, name=snap)
@@ -221,7 +221,7 @@ async def main() -> None:
                         SPECS,
                         run_one_spec,
                         max_workers=int(
-                            os.environ.get("REWIND_FANOUT_WORKERS", str(len(SPECS)))
+                            os.environ.get("FALSUM_FANOUT_WORKERS", str(len(SPECS)))
                         ),
                         name_prefix="umami",
                     )

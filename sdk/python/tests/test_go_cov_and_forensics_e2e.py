@@ -1,9 +1,9 @@
-"""End-to-end Linux KVM test for the pure-Go `-cover` / `/dev/rewind-cov` bridge
+"""End-to-end Linux KVM test for the pure-Go `-cover` / `/dev/falsum-cov` bridge
 (`sdk/go` + `sdk/go/autocov`), `NetEvent::DiskPowerLoss` crash forensics, and
-`rewind cluster logs` CLI parity.
+`falsum cluster logs` CLI parity.
 
-Skips cleanly unless `/dev/kvm`, `go`, `REWIND_BIN`, `REWIND_KERNEL`, and
-`REWIND_INITRD` are available.
+Skips cleanly unless `/dev/kvm`, `go`, `FALSUM_BIN`, `FALSUM_KERNEL`, and
+`FALSUM_INITRD` are available.
 """
 
 import asyncio
@@ -27,26 +27,26 @@ def _e2e_prereqs():
         return None
     if shutil.which("go") is None:
         return None
-    rewind_bin = os.environ.get("REWIND_BIN")
-    kernel = os.environ.get("REWIND_KERNEL")
-    initrd = os.environ.get("REWIND_INITRD")
-    if not (rewind_bin and kernel and initrd):
+    falsum_bin = os.environ.get("FALSUM_BIN")
+    kernel = os.environ.get("FALSUM_KERNEL")
+    initrd = os.environ.get("FALSUM_INITRD")
+    if not (falsum_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(rewind_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return rewind_bin
+    return falsum_bin
 
 
 class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
     def test_go_cover_guides_explore_and_crash_logs_disk_power_loss(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
-            self.skipTest("requires /dev/kvm, go, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
+            self.skipTest("requires /dev/kvm, go, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
 
-        from rewind import Cluster, DiskFaults
+        from falsum import Cluster, DiskFaults
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="rewind-sdk-gocov-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="falsum-sdk-gocov-") as tmp:
                 rootfs = Path(tmp) / "rootfs"
                 go_bin = rootfs / "usr" / "local" / "bin" / "covguest"
                 go_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -60,11 +60,11 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                     check=True,
                 )
 
-                prev_home = os.environ.get("REWIND_HOME")
-                os.environ["REWIND_HOME"] = tmp
+                prev_home = os.environ.get("FALSUM_HOME")
+                os.environ["FALSUM_HOME"] = tmp
                 try:
                     # 1. Verify Go -cover + autocov + Probe + ProbeMax flow into
-                    # /dev/rewind-cov during `explore`.
+                    # /dev/falsum-cov during `explore`.
                     c = Cluster(
                         "sdk-gocov-explore",
                         mem_mib=128,
@@ -73,7 +73,7 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                         max_virtual_ms=1_500,
                         seed=5,
                         epoch=1_700_000_000,
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                     )
                     c.add_node(
                         "svc",
@@ -103,22 +103,22 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                         self.assertGreaterEqual(
                             report.get("sancov", {}).get("sancov_modules", 0),
                             1,
-                            f"expected Go -cover module registered in /dev/rewind-cov: {report}",
+                            f"expected Go -cover module registered in /dev/falsum-cov: {report}",
                         )
                         self.assertIn(
                             "go-cov-start",
                             report.get("probes", []),
-                            f"expected Go rewind.Probe in report: {report}",
+                            f"expected Go falsum.Probe in report: {report}",
                         )
                         self.assertGreater(
                             report.get("max_probes", {}).get("go-cov-work", 0),
                             0,
-                            f"expected Go rewind.ProbeMax in report: {report}",
+                            f"expected Go falsum.ProbeMax in report: {report}",
                         )
 
                     # 2. Interactive crash after dirty /dev/rwd0 write -> verify
                     # NetEvent::DiskPowerLoss in net_events & CLI `cluster net --faults`,
-                    # and verify `rewind cluster logs` CLI parity.
+                    # and verify `falsum cluster logs` CLI parity.
                     c2 = Cluster(
                         "sdk-gocov-crash",
                         mem_mib=128,
@@ -127,7 +127,7 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                         max_virtual_ms=2_000,
                         seed=5,
                         epoch=1_700_000_000,
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                     )
                     c2.add_node(
                         "svc",
@@ -177,29 +177,29 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                         )
 
                     cli_env = os.environ.copy()
-                    cli_env["REWIND_HOME"] = tmp
+                    cli_env["FALSUM_HOME"] = tmp
 
-                    # Check `rewind cluster net <id> --faults` shows DISKLOSS.
+                    # Check `falsum cluster net <id> --faults` shows DISKLOSS.
                     net_out = subprocess.check_output(
-                        [rewind_bin, "cluster", "net", cluster_id, "--faults"],
+                        [falsum_bin, "cluster", "net", cluster_id, "--faults"],
                         env=cli_env,
                         text=True,
                     )
                     self.assertIn("DISKLOSS", net_out)
 
-                    # Check `rewind cluster logs <id> --node svc` shows Go output.
+                    # Check `falsum cluster logs <id> --node svc` shows Go output.
                     logs_out = subprocess.check_output(
-                        [rewind_bin, "cluster", "logs", cluster_id, "--node", "svc"],
+                        [falsum_bin, "cluster", "logs", cluster_id, "--node", "svc"],
                         env=cli_env,
                         text=True,
                     )
                     self.assertIn("go-cov-ready", logs_out)
 
-                    # Check JSON mode of `rewind cluster logs`.
+                    # Check JSON mode of `falsum cluster logs`.
                     logs_json = json.loads(
                         subprocess.check_output(
                             [
-                                rewind_bin,
+                                falsum_bin,
                                 "cluster",
                                 "logs",
                                 cluster_id,
@@ -218,9 +218,9 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                     )
                 finally:
                     if prev_home is None:
-                        os.environ.pop("REWIND_HOME", None)
+                        os.environ.pop("FALSUM_HOME", None)
                     else:
-                        os.environ["REWIND_HOME"] = prev_home
+                        os.environ["FALSUM_HOME"] = prev_home
 
         asyncio.run(_run())
 

@@ -5,17 +5,17 @@ Two replicas answer a client's request each round after a delay drawn from
 their kernel's RNG, which every branch reseeds; the client fails if replica 2
 answers first in DEPTH (12) rounds running, out of 40 (see
 `probe_maze/client.py`). One run in about 270 does. The client probes each
-streak length it reaches, so `rewind cluster explore`'s guided mode keeps the
+streak length it reaches, so `falsum cluster explore`'s guided mode keeps the
 run that got furthest and forks it after its streak, while a flat sweep of
 seeds starts every run over.
 
-    # Explore through the Python SDK (`rewind cluster serve` underneath):
+    # Explore through the Python SDK (`falsum cluster serve` underneath):
     python3 examples/cluster/probe_maze.py --mode guided --branches 2000 --time-budget-s 300
     python3 examples/cluster/probe_maze.py --mode flat   --branches 2000 --time-budget-s 300
 
     # Or write the cluster spec for the CLI:
     python3 examples/cluster/probe_maze.py --write-spec /tmp/probe_maze.json
-    rewind cluster explore /tmp/probe_maze.json --mode guided --branches 100000 --time-budget 300 \\
+    falsum cluster explore /tmp/probe_maze.json --mode guided --branches 100000 --time-budget 300 \\
         --warm-ms 5 --json
 
 Requires `nix` on PATH for `nixpkgs#python3`.
@@ -39,7 +39,7 @@ GUEST_MODULES = ["__init__.py", "cov.py", "guest.py", "hid.py", "types.py"]
 def guest_files(script: str) -> dict:
     files = {f"/build/{script}": (GUEST_DIR / script).read_text(encoding="utf-8")}
     for name in GUEST_MODULES:
-        files[f"/build/rewind__{name}"] = (SDK_DIR / "rewind" / name).read_text(
+        files[f"/build/falsum__{name}"] = (SDK_DIR / "falsum" / name).read_text(
             encoding="utf-8"
         )
     return files
@@ -58,7 +58,7 @@ def command(script: str, depth: int) -> list:
 
 
 def spec(depth: int) -> dict:
-    """The cluster as `rewind cluster explore` reads it."""
+    """The cluster as `falsum cluster explore` reads it."""
     return {
         "name": "probe-maze",
         "mem_mib": 192,
@@ -83,7 +83,7 @@ def spec(depth: int) -> dict:
 
 
 async def explore(args: argparse.Namespace) -> dict:
-    from rewind import Cluster
+    from falsum import Cluster
 
     async with Cluster(
         "probe-maze",

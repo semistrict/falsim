@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""General network-protocol inspection on a read-only Rewind cluster fork
+"""General network-protocol inspection on a read-only Falsum cluster fork
 using **zero-port direct Python async streams** over gRPC ``Tunnel``.
 
 Demonstrates inspecting arbitrary TCP protocols (interactive TCP / SSH-style
 line protocols, HTTP, PostgreSQL, Redis, NATS, Chrome CDP, etc.) inside a
-read-only in-memory fork of a recorded cluster at any virtual timestamp —
+read-only in-memory fork of a recorded cluster at any virtual timestamp -
 **without binding any local TCP port**:
 
   1. Records a tiny 1-node cluster running two TCP services inside the VM:
@@ -16,7 +16,7 @@ read-only in-memory fork of a recorded cluster at any virtual timestamp —
      ``Cluster.inspect(cluster_id, at_ms=ready_ms)``.
   4. Dials BOTH guest services directly as Python async streams via
      ``reader, writer = await session.open_connection("svc", port)``
-     multiplexed over the single gRPC ``Tunnel`` HTTP/2 connection — zero
+     multiplexed over the single gRPC ``Tunnel`` HTTP/2 connection - zero
      local TCP ports opened!
 
 Run with ``uv``:
@@ -24,7 +24,7 @@ Run with ``uv``:
 
 For external CLI tools like real OpenSSH (``sshd`` on port 22 inside a VM),
 use CLI ``-L`` forwarding or ``async with session.local_proxy("node1", 22)``:
-    rewind cluster inspect <cluster> --at-ms 5000 -L 2222:node1:22
+    falsum cluster inspect <cluster> --at-ms 5000 -L 2222:node1:22
     ssh -p 2222 root@127.0.0.1
 """
 
@@ -36,7 +36,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-from rewind import Cluster
+from falsum import Cluster
 
 GUEST_SERVICES_PATH = Path(__file__).resolve().parent / "inspect_tcp_ssh" / "services.py"
 
@@ -72,7 +72,7 @@ async def main() -> None:
         cluster_id = run["id"]
 
     # 2. Open a READ-ONLY in-memory fork at `ready_ms` (before shutdown!) with
-    #    ZERO local TCP ports — every connection is a native gRPC bidi stream!
+    #    ZERO local TCP ports - every connection is a native gRPC bidi stream!
     async with Cluster.inspect(cluster_id, at_ms=ready_ms) as session:
         assert session.forwards == []
 

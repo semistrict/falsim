@@ -1,7 +1,7 @@
-# GitHub Markdown Scroll Jank Video Comparison (2-VM Rewind Cluster)
+# GitHub Markdown Scroll Jank Video Comparison (2-VM Falsum Cluster)
 
 This example runs both the server and a real Playwright-driven Chromium client
-inside one deterministic Rewind VM cluster and detects scroll jank via lossless
+inside one deterministic Falsum cluster and detects scroll jank via lossless
 video pixel-comparison and motion-compensated temporal analysis.
 
 ## Topology
@@ -13,7 +13,7 @@ video pixel-comparison and motion-compensated temporal analysis.
   lossless reference frames for every `(pred_y, srv_y)` offset.
 - `client` (`10.0.0.2`): runs a normal Chromium instance via Playwright (headed
   on Wayland `seatd` + `labwc` when display is enabled, or headless with
-  `--no-display`), opens `http://10.0.0.1:8000/client` across Rewind VM's
+  `--no-display`), opens `http://10.0.0.1:8000/client` across Falsum's
   deterministic virtual L2 switch (`--latency-ms 120`, 240 ms RTT), drives real
   wheel scrolling on a fixed virtual tick cadence, freezes composed state across
   each lossless capture, and records `(expected_y, pred_y, srv_y)` telemetry.
@@ -46,7 +46,7 @@ uv run examples/cluster/scroll_jank_video.py
 On macOS Apple Silicon HVF (or with a prebuilt Playwright EROFS root image):
 
 ```sh
-REWIND_PLAYWRIGHT_EROFS=/path/to/playwright.erofs \
+FALSUM_PLAYWRIGHT_EROFS=/path/to/playwright.erofs \
   uv run examples/cluster/scroll_jank_video.py
 ```
 

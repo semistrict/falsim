@@ -6,7 +6,7 @@ PREFIX ?= /usr/local
 
 all: bank
 
-bank: bank.c rewind.h
+bank: bank.c falsum.h
 	$(CC) $(CFLAGS) -o $@ bank.c $(LDLIBS)
 
 check: bank

@@ -5,7 +5,7 @@ prefixes with `std::stoi` and never validates `0 <= prefix <= 32` (IPv4) or
 rejects trailing junk.
 
 As a result, unmodified FDB 8.0.1 accepts invalid subnets like:
-  - `10.0.0.1/-1`    (silently turns mask into 0.0.0.0/0 — matches every IP!)
+  - `10.0.0.1/-1`    (silently turns mask into 0.0.0.0/0 - matches every IP!)
   - `10.0.0.1/8junk` (trailing garbage silently ignored by std::stoi!)
   - `10.0.0.1/33`    (writes OOB past the 4-byte stack std::array in createBitMask!)
 
@@ -18,18 +18,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-pkg_dir = Path("/tmp/rewind_pkg/rewind")
+pkg_dir = Path("/tmp/falsum_pkg/falsum")
 pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("rewind__*.py")):
-    dst = pkg_dir / src.name.removeprefix("rewind__")
+for src in sorted(Path("/build").glob("falsum__*.py")):
+    dst = pkg_dir / src.name.removeprefix("falsum__")
     dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/rewind_pkg")
+sys.path.insert(0, "/tmp/falsum_pkg")
 
-from rewind.guest import signal
+from falsum.guest import signal
 
 CLUSTER_FILE = "/tmp/fdb.cluster"
 Path(CLUSTER_FILE).write_text(
-    "rewind:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500\n",
+    "falsum:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500\n",
     encoding="utf-8",
 )
 
@@ -100,7 +100,7 @@ def probe_fdbserver_subnet(subnet: str) -> dict:
 
 async def main() -> None:
     # 1. Wait for the 3-node cluster (whose fdb1 was started with `--trusted-subnet-1=10.0.0.1/-1`!)
-    #    to come up and accept transactions — proving fdb1 accepted the bogus `-1` prefix!
+    #    to come up and accept transactions - proving fdb1 accepted the bogus `-1` prefix!
     for attempt in range(20):
         rc, out, err = fdbcli("configure new double memory", timeout=5)
         if rc == 0 and ("Database created" in out or "Configuration" in out):

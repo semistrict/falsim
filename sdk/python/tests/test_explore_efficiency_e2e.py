@@ -16,14 +16,14 @@ from tests.test_cluster_paths import _import_cluster
 def _e2e_prereqs():
     if not os.path.exists("/dev/kvm"):
         return None
-    rewind_bin = os.environ.get("REWIND_BIN")
-    kernel = os.environ.get("REWIND_KERNEL")
-    initrd = os.environ.get("REWIND_INITRD")
-    if not (rewind_bin and kernel and initrd):
+    falsum_bin = os.environ.get("FALSUM_BIN")
+    kernel = os.environ.get("FALSUM_KERNEL")
+    initrd = os.environ.get("FALSUM_INITRD")
+    if not (falsum_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(rewind_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return rewind_bin
+    return falsum_bin
 
 
 class ExploreEfficiencyUnitTests(unittest.TestCase):
@@ -84,16 +84,16 @@ class ExploreEfficiencyUnitTests(unittest.TestCase):
 
 class ExploreEfficiencyE2ETest(unittest.TestCase):
     def test_warm_until_signal_and_systematic_failure_abort(self) -> None:
-        rewind_bin = _e2e_prereqs()
-        if rewind_bin is None:
-            self.skipTest("requires /dev/kvm, REWIND_BIN, REWIND_KERNEL, REWIND_INITRD")
+        falsum_bin = _e2e_prereqs()
+        if falsum_bin is None:
+            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
 
-        from rewind import Cluster
+        from falsum import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="rewind-sdk-eff-") as tmp:
-                prev_home = os.environ.get("REWIND_HOME")
-                os.environ["REWIND_HOME"] = tmp
+            with tempfile.TemporaryDirectory(prefix="falsum-sdk-eff-") as tmp:
+                prev_home = os.environ.get("FALSUM_HOME")
+                os.environ["FALSUM_HOME"] = tmp
                 try:
                     # 1. Passing cluster warmed via warm_until_signal="ready"
                     c = Cluster(
@@ -104,7 +104,7 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                         stop_when="driver",
                         seed=7,
                         epoch=1_700_000_000,
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                     )
                     c.add_node(
                         "driver",
@@ -113,7 +113,7 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                         command=[
                             "/bin/sh",
                             "-c",
-                            "sleep 0.1 && wget -qO- http://rewind/signal/ready >/dev/null && sleep 0.1",
+                            "sleep 0.1 && wget -qO- http://falsum/signal/ready >/dev/null && sleep 0.1",
                         ],
                     )
                     async with c:
@@ -141,7 +141,7 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                         stop_when="driver",
                         seed=7,
                         epoch=1_700_000_000,
-                        rewind_bin=rewind_bin,
+                        falsum_bin=falsum_bin,
                     )
                     c2.add_node(
                         "driver",
@@ -150,7 +150,7 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                         command=[
                             "/bin/sh",
                             "-c",
-                            "sleep 0.1 && wget -qO- http://rewind/signal/ready >/dev/null && sleep 0.1 && exit 2",
+                            "sleep 0.1 && wget -qO- http://falsum/signal/ready >/dev/null && sleep 0.1 && exit 2",
                         ],
                     )
                     async with c2:
@@ -171,8 +171,8 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                     rec_id = fail_report.get("recorded_run_id")
                     self.assertTrue(rec_id, f"expected recorded_run_id in {fail_report}")
                     replay = subprocess.run(
-                        [rewind_bin, "cluster", "replay", rec_id, "--machine", "every"],
-                        env={**os.environ, "REWIND_HOME": tmp},
+                        [falsum_bin, "cluster", "replay", rec_id, "--machine", "every"],
+                        env={**os.environ, "FALSUM_HOME": tmp},
                         capture_output=True,
                         text=True,
                         check=False,
@@ -184,9 +184,9 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                     )
                 finally:
                     if prev_home is None:
-                        os.environ.pop("REWIND_HOME", None)
+                        os.environ.pop("FALSUM_HOME", None)
                     else:
-                        os.environ["REWIND_HOME"] = prev_home
+                        os.environ["FALSUM_HOME"] = prev_home
 
         asyncio.run(_run())
 

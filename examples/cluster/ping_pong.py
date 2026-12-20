@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Reactive 3-node distributed TCP cluster driven by the async Rewind Python SDK.
+"""Reactive 3-node distributed TCP cluster driven by the async Falsum Python SDK.
 
 Demonstrates:
-- Deterministic guest <-> host synchronization via `http://rewind` (`signal` / `barrier`)
+- Deterministic guest <-> host synchronization via `http://falsum` (`signal` / `barrier`)
 - Live zero-perturbation filesystem inspection (`cat` / `files`)
 - Timeline snapshotting and branching (`snapshot` / `restore`)
 - Dynamic partitions, heals, link latency updates, and hard node crash/reboot
-- Standalone deterministic replay (`rewind cluster replay <id>`) without Python!
+- Standalone deterministic replay (`falsum cluster replay <id>`) without Python!
 """
 
 import asyncio
@@ -16,16 +16,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
-from rewind import Cluster
+from falsum import Cluster
 
 SH_HELPERS = """\
 sig() {
-  printf 'POST /signal/%s HTTP/1.1\\r\\nHost: rewind\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \
-    "$1" "${#2}" "$2" | /rewind/tools/bin/nc rewind 80 >/dev/null
+  printf 'POST /signal/%s HTTP/1.1\\r\\nHost: falsum\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \
+    "$1" "${#2}" "$2" | /falsum/tools/bin/nc falsum 80 >/dev/null
 }
 bar() {
-  printf 'GET /barrier/%s HTTP/1.1\\r\\nHost: rewind\\r\\nConnection: close\\r\\n\\r\\n' \
-    "$1" | /rewind/tools/bin/nc rewind 80 >/dev/null
+  printf 'GET /barrier/%s HTTP/1.1\\r\\nHost: falsum\\r\\nConnection: close\\r\\n\\r\\n' \
+    "$1" | /falsum/tools/bin/nc falsum 80 >/dev/null
 }
 """
 
@@ -38,13 +38,13 @@ async def main() -> None:
         mem_mib=128,
         stop_when="driver",
         max_virtual_ms=20_000,
-        echo=os.environ.get("REWIND_ECHO") == "1",
+        echo=os.environ.get("FALSUM_ECHO") == "1",
     ) as c:
         n1 = c.add_node(
             "node1",
             SH_HELPERS
             + "echo 'hello-from-node1' > /tmp/reply; "
-            "(while true; do /rewind/tools/bin/nc -l -p 7000 -e /bin/sh -c 'cat /tmp/reply'; done) & "
+            "(while true; do /falsum/tools/bin/nc -l -p 7000 -e /bin/sh -c 'cat /tmp/reply'; done) & "
             "until grep -q ':1B58 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; do sleep 0.01; done; "
             "sig ready node1; wait",
             ip="10.0.0.1",
@@ -54,7 +54,7 @@ async def main() -> None:
             "node2",
             SH_HELPERS
             + "echo 'hello-from-node2' > /tmp/reply; "
-            "(while true; do /rewind/tools/bin/nc -l -p 7000 -e /bin/sh -c 'cat /tmp/reply'; done) & "
+            "(while true; do /falsum/tools/bin/nc -l -p 7000 -e /bin/sh -c 'cat /tmp/reply'; done) & "
             "until grep -q ':1B58 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null; do sleep 0.01; done; "
             "sig ready node2; wait",
             ip="10.0.0.2",
@@ -68,7 +68,7 @@ async def main() -> None:
             + """
 set -e
 probe() {
-  /rewind/tools/bin/nc -w 1 "$1" 7000 2>/dev/null || echo "blocked"
+  /falsum/tools/bin/nc -w 1 "$1" 7000 2>/dev/null || echo "blocked"
 }
 bar start
 sig phase1 "n1=$(probe node1) n2=$(probe node2)"
@@ -107,7 +107,7 @@ sig done ok
         p2_a = await cli.wait_signal("phase2")
         assert p2_a is not None and p2_a.payload == "n1=hello-from-node1 n2=blocked", p2_a
 
-        # Rewind back to `after-phase1` and explore Branch B!
+        # Falsum back to `after-phase1` and explore Branch B!
         await c.restore(snap)
 
         # Branch B: isolate node1 + add extra latency on client <-> node2.

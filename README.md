@@ -1,290 +1,114 @@
 <p align="center">
-  <img src="site/img/mark.svg" width="64" height="64" alt="" />
+  <img src="assets/icon.svg" width="80" height="80" alt="Falsum" />
 </p>
 
-<h1 align="center">Rewind VM</h1>
+<h1 align="center">Falsum</h1>
 
 <p align="center">
-  <b>Deterministic Linux VMs you can scrub, rewind and fork.</b><br />
-  Catch a flaky build or test once, then replay it exactly, step through it, and branch it.
+  <b>Deterministic Linux VMs and multi-node clusters for simulation testing, replay, and branching exploration.</b><br />
+  Catch a flaky build, race condition, or distributed-system bug once, then replay it bit-for-bit, inspect it, and branch it.
 </p>
 
 <p align="center">
-  <a href="https://rewindvm.dev">Website</a> ·
   <a href="docs/tutorial-nix.md">Nix tutorial</a> ·
   <a href="docs/tutorial-container.md">Container tutorial</a> ·
   <a href="docs/design.md">Design</a> ·
-  <a href="https://github.com/fzakaria/rewindvm/releases">Releases</a>
+  <a href="sdk/README.md">SDKs</a> ·
+  <a href="https://github.com/semistrict/falsum/releases">Releases</a>
 </p>
 
-<p align="center">
-  <a href="https://nixbot.decio.us/repos/github/fzakaria/rewindvm"><img src="https://nixbot.decio.us/badge/a8904f8f-6ea3-4838-87d7-fab31cba44c9.svg" alt="nixbot" /></a>
-</p>
+Falsum runs Linux workloads and multi-node distributed clusters inside deterministic virtual machines on Linux KVM (`x86_64` and `arm64`) and macOS Apple Silicon (`Hypervisor.framework`, including nested KVM). Every run is a pure function of its inputs: the same seed, schedule, and fault plan produce the same execution every time.
 
-Rewind VM runs a Nix build, a test suite or any Linux command inside a KVM
-virtual machine whose every run is a function of its inputs. The same inputs
-give the same run, at the same steps, every time. A failure you saw once is a
-failure you keep: replay it, scrub through it step by step, read any file as it
-was at any step, and fork it with a different thread interleaving from any
-point.
+## Features
 
-```console
-$ rewind check --epoch 1790985600 github:fzakaria/rewindvm#mylib
-schedule   0: exited:0             6030 steps  a9d703ba8977  run 0a1dae14daee9820
-schedule   1: exited:0             7773 steps  a9d703ba8977  run eb388bf93ef00f21
-schedule   2: exited:0             7663 steps  a9d703ba8977  run 00555e83e6bab5fb
-schedule   3: exited:0             7930 steps  a9d703ba8977  run 6d888ae3d6e366b3
-schedule   4: exited:2             6285 steps    run c63ac15c205593ff
-...
-
-schedule 4 ends differently from schedule 0; finding the step that decides it
-schedule 4 limited to steps 4246..4826 still ends differently
-step 4825 decides it: a request to switch threads there makes the run fail
-
-passing: run 9ceb6f28d5ffd7ca, schedule 4 over steps 4246..4825
-failing: run aa6759a6362f43a2, schedule 4 over steps 4246..4826
-the two are the same run until step 4825
-
-where ./tests/test_pool_shutdown first behaves differently:
-  ...
-  both           4825   166/171   write(1, "job 17 done: 43360\n")
-  failing        4829   166/172   write(1, "job 18 done: 26744\n")
-  failing        4830   166/172   write(1, "worker picked job 19\n")
-  failing        4839   166/171   SIGSEGV code=1 addr=0x108
-  failing        4841   166/166   SIGSEGV code=0 addr=0x0
-  passing        4826   166/171   write(1, "worker picked job 19\n")
-  ...
-
-$ rewind events aa6759a6 --from 4825 --to 4841
-      4825   166/171   write(1, "job 17 done: 43360\n")
-...
-      4839   166/171   SIGSEGV code=1 addr=0x108
-      4841   166/166   SIGSEGV code=0 addr=0x0
-
-$ rewind replay aa6759a6
-identical to the recording: 1693 events, 1148 context switches and 1476 read and write records over 4887 steps, and the whole machine at its 4 keyframes
-```
+- **Deterministic single-node and multi-node VMs**: runs real unmodified Linux binaries, containers, and Nix derivations on stock Linux KVM (`x86_64`/`arm64`) and macOS Apple Silicon HVF.
+- **Multi-node cluster simulation**: virtual Ethernet switch with deterministic latency, jitter, packet drops, asymmetric partitions, clock skew/drift, crash/restart, VirtIO disk power-loss and torn writes, and nemesis fault injection.
+- **Sub-10ms branching exploration**: in-RAM dirty-page checkpointing and parallel coverage-guided exploration (`falsum cluster explore`) with automatic failure deduplication and delta-debugging reproducer minimization.
+- **Antithesis SDK compatibility**: built-in universal zero-dependency `/usr/lib/libvoidstar.so` shim, JSONL assertion/property catalog, guidance hill-climbing, v2 coverage leases, and deterministic edge pausing.
+- **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsum cluster serve` and `from falsum import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
+- **Time-travel debugging**: exact replay, `falsum gdb` with reverse debugging, memory blame (`falsum blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
 
 ## Install
 
-On x86_64 Linux with KVM:
+### npm / npx (prebuilt binary + bundled guest)
 
 ```console
-$ curl -fsSL https://rewindvm.dev/install | sh
+$ npx falsum --help
 ```
 
-With Nix, run it straight from the flake, or install it into your profile:
+### Cargo (crates.io)
 
 ```console
-$ nix run github:fzakaria/rewindvm -- pmu status
-$ nix profile install github:fzakaria/rewindvm
+$ cargo install falsum
 ```
 
-On NixOS, add the flake as an input and turn on its module:
-
-```nix
-inputs.rewind.url = "github:fzakaria/rewindvm";
-
-# in your configuration, with inputs.rewind.nixosModules.default imported;
-# it also adds rewindvm.cachix.org to Nix's substituters
-programs.rewind.enable = true;
-# AMD only: make the branch counter exact at every boot
-programs.rewind.amdBranchCounterWorkaround = true;
-```
-
-Or take the tarballs from the
-[latest release](https://github.com/fzakaria/rewindvm/releases/latest)
-yourself:
+### Nix
 
 ```console
-# the rewind command, with the VM's kernel
-$ curl -L https://github.com/fzakaria/rewindvm/releases/latest/download/rewind-x86_64-linux.tar.gz | tar xz
-# the kernel's debug symbols for rewind gdb, next to the command (150 MB)
-$ curl -L https://github.com/fzakaria/rewindvm/releases/latest/download/rewind-debug-x86_64-linux.tar.gz | tar xz
+$ nix run github:semistrict/falsum -- --help
+$ nix profile install github:semistrict/falsum
 ```
 
-`/dev/kvm` must be readable and writable by you. On AMD Ryzen and EPYC, run
-`sudo rewind pmu enable` once after each boot so the VM's clock can follow the
-work done inside it; [Time inside the VM](docs/pmu.md) explains why.
+### Prebuilt releases
 
-## Use it
+Download the platform archive from [GitHub Releases](https://github.com/semistrict/falsum/releases/latest).
+
+On Linux, `/dev/kvm` must be readable and writable by your user. On AMD Ryzen and EPYC, run `sudo falsum pmu enable` once after each boot so virtual time can follow retired branches; see [Time inside the VM](docs/pmu.md).
+
+## Quick start
 
 ```console
-# build a derivation under many thread schedules, and name the step that decides a failure
-$ rewind check github:fzakaria/rewindvm#mylib
+# Check a derivation across thread schedules and find the deciding step
+$ falsum check --epoch 1790985600 github:semistrict/falsum#mylib
 
-# the same, with the line of code each thread involved was on
-$ rewind check --where github:fzakaria/rewindvm#mylib
+# Run any command in a root filesystem (directory, erofs image, or tar)
+$ falsum run --root mylib.tar --cwd /src -- make check
 
-# build a derivation in the VM once; the output is checked against the host's
-$ rewind nix nixpkgs#hello
+# Verify host capabilities (KVM/HVF, guest kernel/initrd, PMU)
+$ falsum doctor
 
-# have Nix itself build a derivation in the VM, with the clock, the seed and
-# the schedule in its hash (docs/tutorial-derivations.md)
-$ nix build --impure --expr 'with builtins.getFlake "github:fzakaria/rewindvm"; lib.x86_64-linux.inRewind { epoch = 1790985600; } packages.x86_64-linux.stamp'
+# Inspect, diff, fork, and replay recorded runs
+$ falsum ls
+$ falsum show <run>
+$ falsum events <run> --from 4825 --to 4841
+$ falsum cat <run> <step> /path/to/file
+$ falsum fork <run> <step> --schedule 2
+$ falsum replay <run>
 
-# how many of 16 schedules from a step of a recorded run end differently,
-# each a fork of the run
-$ rewind check --run <run> --schedule-from <step> --schedules 16 --all --no-narrow
+# Explore a multi-node cluster spec with coverage guidance and fault injection
+$ falsum cluster explore cluster.json --jobs 4 --budget 60s
 
-# judge every schedule by what a correct run is: here, a config rewritten in place
-$ rewind check --property 'atomic-replace=*.conf' github:fzakaria/rewindvm#config-reload
-
-# vary the program's randomness as well as its schedule
-$ rewind check --seeds 8 github:fzakaria/rewindvm#hash-order
-
-# any command in a root filesystem: a directory, an erofs image, or a docker export
-$ rewind run --root mylib.tar --cwd /src -- make check
-
-# whether this machine can record runs, and what to fix where it cannot
-$ rewind doctor
-
-# list runs and look inside one
-$ rewind ls
-$ rewind show <run>
-$ rewind open <run> <step> --compare <other run>
-$ rewind log <run> --steps
-$ rewind ps <run> <step>
-$ rewind cat <run> <step> /build/env-vars
-$ rewind files <run> <step> /build
-
-# a directory out of the VM whole, as a tar: the same bytes on
-# any machine
-$ rewind cat <run> <step> /build --archive tar | tar -x
-
-# a shell inside the VM at a step, in a throwaway fork; --with brings more
-# Nix packages into it
-$ rewind shell <run> <step> --pid <pid>
-$ rewind shell <run> <step> --pid <pid> --with nixpkgs#strace
-
-# gdb on a fork at a step, with the symbols and sources of the kernel and of
-# the process running there; arguments after -- go to gdb
-$ rewind gdb <run> <step>
-$ rewind gdb <run> <step> -- -batch -ex 'break pool.c:77' -ex continue -ex bt
-
-# every thread of a process, even with the CPU idle, as at a deadlock
-$ rewind gdb <run> <step> --pid <pid> -- -batch -ex 'thread apply all bt'
-
-# gdb backwards: where a pointer was last written before the step
-$ rewind gdb <run> <step> -- -batch -ex 'watch -l p->queue' -ex reverse-continue
-
-# blame a value in memory: the line, thread and step that last wrote it,
-# where the other threads were then; --reads for every access as well
-$ rewind blame <run> --at <step> 'p->queue'
-$ rewind blame <run> --at <step> 'p->stopping' 'p->queue' --reads
-
-# the line of the program's own code a thread was on, with its arguments,
-# locals and callers: by default the thread of the step's event; --json for
-# programs
-$ rewind where <run> <step>
-$ rewind where <run> <step> --tid <tid> --json
-
-# which thread held the CPU at each step of a window, from the run's context switches
-$ rewind threads <run> --from <step> --to <step>
-
-# where a run's time went: its critical path, the least it can take on any
-# number of CPUs, and what would make it finish sooner; --in for one process
-$ rewind time <run>
-$ rewind time <run> --in <pid>
-
-# branch a run at a step under another schedule or seed, or replay it exactly
-$ rewind fork <run> <step> --schedule 2
-$ rewind fork <run> <step> --seed 7
-$ rewind replay <run>
-
-# remove a run's forks that ran exactly as an older one did
-$ rewind prune <run> --identical --dry-run
-$ rewind prune <run> --identical
-
-# remove a run and every fork of it, and forks of those
-$ rewind remove <run> --dry-run
-$ rewind remove <run>
-
-# remove many runs in one call, here every fork, keeping the runs forked from
-$ rewind ls | awk '/fork of/ {print $1}' | xargs rewind remove
-
-# remove the cached images and stored pages no run uses any more
-$ rewind gc --dry-run
-$ rewind gc
-
-# share a run as one file
-$ rewind export <run> --replayable
-$ rewind import <file>.rwd
-$ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.rwd
+# Start the gRPC cluster server (used by the Python SDK)
+$ falsum cluster serve
 ```
-
-A program can say what a correct run is from the inside with the
-[Rewind SDK](sdk/README.md), a file or two for C, Rust, Go, Python, Java or
-shell: `rewind check` judges every run by its assertions.
-
-## Case studies
-
-- [A SIGPIPE in Nix's gc-closure test](docs/case-studies/nix-gc-closure-sigpipe.md):
-  Rewind's first run of Nix's functional tests failed in `gc-closure.sh`, a
-  flake nobody had reported. A two-line `printf` piped into `head -n1` under
-  `pipefail` is two writes, and when `head` exits between them the writer
-  dies of SIGPIPE. `rewind threads` shows `head` taking the CPU between those
-  writes; on the host the test never failed in 200 runs.
-- [A hang in Nix's store schema migration](docs/case-studies/nix-schema-migration-hang.md):
-  a known, fixed bug, [NixOS/nix#15693](https://github.com/NixOS/nix/issues/15693),
-  reproduced on the version it was reported against. `rewind shell` and gdb
-  inside the VM pin it to `SQLITE_BUSY_SNAPSHOT` retried inside an open
-  transaction, which explains why the first fix did not stop it and the
-  second did.
-- [Lost task output in devenv](docs/case-studies/devenv-task-output-race.md):
-  a known, fixed bug, [cachix/devenv#2281](https://github.com/cachix/devenv/issues/2281),
-  where a task's last lines went missing. A test that passed 2000 times on the
-  host failed under 206 of 257 schedules, and `rewind gdb` shows the last line
-  still in the reader's buffer when `tokio::select!` took the child's exit.
-  The fix passes every schedule.
-
-The derivations they run are in
-[examples/case-studies/flake.nix](examples/case-studies/flake.nix).
-
-## How it works
-
-The VM has one vCPU on stock KVM, so code in it runs on the real CPU. Its
-Linux kernel carries a small Rewind platform: interrupts arrive only when the
-VM hands control to Rewind, the clock moves only then, and the timestamp
-counter and hardware RNG are hidden. Each of those handoffs is a step, and the
-sequence of steps is the same on every run. Inputs, a Nix closure or a root
-filesystem, become a read-only erofs image mapped into the VM's memory.
-Keyframes of the VM's memory go into a content-addressed page store, so seeking
-to any step restores the nearest keyframe and runs forward.
-
-A GNU hello build from nixpkgs runs at close to native speed in the VM, and its
-output is bit for bit the one Nix builds on the host.
-[Design](docs/design.md) has the details and the limits.
 
 ## Develop
 
 ```console
-$ nix develop                  # the toolchain, with REWIND_KERNEL and REWIND_INITRD set
+$ nix develop                  # toolchain with FALSUM_KERNEL and FALSUM_INITRD set
 $ cargo test --workspace
-$ cargo run --release -p rewind -- nix nixpkgs#hello
-$ nix flake check              # prose, the NixOS module, and a determinism check that needs /dev/kvm
-$ nix fmt                      # Nix, Rust, Python, HTML and Markdown
-$ nix run .#serve              # the website on a local port
+$ cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
+$ python3 tools/check-prose.py
 ```
 
-- `guest/linux/`: the kernel patch and config fragment for the VM.
-- `crates/rewind-vmm/`: the virtual machine monitor: KVM, boot, steps, time,
-  keyframes.
-- `crates/rewind-init/`: PID 1 inside the VM, a workspace of its own.
-- `crates/rewind-trace/`: reading and querying run traces.
-- `crates/rewind-store/`: the content-addressed page store.
-- `crates/rewind-core/`: input images, Nix derivations, runs, seeking.
-- `crates/rewind/`: the `rewind` command.
-- `examples/mylib/`: the flaky thread pool the tutorials use.
-- `nix/`: one file per derivation; `flake.nix` only wires them together.
-- `site/`: rewindvm.dev.
-- `docs/`: tutorials, the time reference and the design.
-- `tools/`: the prose check, the tutorial recorder, the renderer that makes
-  the site's pages from `docs/`, the benchmark, the version setter and the
-  local site server.
+### Repository layout
 
-Pushing a `v*` tag that matches `VERSION` publishes a release with two
-tarballs, one for the command and one for the kernel's debug info.
+- `crates/falsum/`: the `falsum` CLI.
+- `crates/falsum-core/`: input images, Nix derivations, cluster orchestration, gRPC server, exploration, and seeking.
+- `crates/falsum-vmm/`: deterministic virtual machine monitor (Linux KVM x86_64/ARM64 and macOS HVF), VirtIO devices, and checkpoints.
+- `crates/falsum-trace/`: reading and querying run traces, verdicts, and properties.
+- `crates/falsum-store/`: content-addressed page store for keyframes and snapshots.
+- `crates/falsum-mapped/`: read-only memory-mapped store index reader.
+- `crates/falsum-init/`: guest PID 1 initramfs binary (standalone workspace).
+- `guest/linux/`: GPL-2.0-only Linux guest platform patches and configs.
+- `proto/`: gRPC protobuf schema (`falsum.cluster.v1`).
+- `sdk/`: guest and host SDKs (Python, C, Rust, Go, Java, shell) and `libvoidstar.so`.
+- `nix/`: Nix derivations for the guest kernel, initrd, CLI, and checks.
+- `docs/`: tutorials, time reference, and design notes.
+
+## Credits
+
+Falsum is an independent open-source hard fork originally based on [Rewind VM](https://github.com/fzakaria/rewindvm) by Farid Zakaria (MIT-licensed engine and GPL-2.0-only Linux guest kernel patches). Falsum contains no proprietary or closed-source code.
 
 ## License
 

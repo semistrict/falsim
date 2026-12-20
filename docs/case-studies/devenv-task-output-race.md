@@ -4,10 +4,10 @@
 a known bug, reported in
 [cachix/devenv#2281](https://github.com/cachix/devenv/issues/2281) and fixed
 by the maintainer in [cachix/devenv#2296](https://github.com/cachix/devenv/pull/2296).
-Rewind VM reproduced it, gdb in the VM shows `tokio::select!` taking the
+Falsum reproduced it, gdb in the VM shows `tokio::select!` taking the
 child's exit with a line still buffered, and the fix passes every schedule.
 
-Scrub the recording in your browser: [open it in the viewer](https://rewindvm.dev/viewer/?url=examples/devenv-task-output-race.rwd).
+Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsum/viewer/?url=examples/devenv-task-output-race.fls).
 
 ## The code
 
@@ -98,8 +98,8 @@ async fn test_failed_task_keeps_last_lines() -> Result<(), Error> {
 run:
 
 ```console
-$ rewind nix --epoch 1791936000 --seed 13 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-before-2296'
-rewind: packing 57 store paths for devenv-tasks-test-last-lines-before-2296
+$ falsum nix --epoch 1791936000 --seed 13 'github:semistrict/falsum?dir=examples/case-studies#devenv-last-lines-before-2296'
+falsum: packing 57 store paths for devenv-tasks-test-last-lines-before-2296
 iteration 1
 
 running 1 test
@@ -116,11 +116,11 @@ assertion `left == right` failed
   left: ["line1", "line2"]
  right: ["line1", "line2", "line3"]
 ...
-rewind: run e346bbf36940cd78 exited:101 after 1607 steps, 0.036s virtual, 0.215s wall (poweroff)
+falsum: run e346bbf36940cd78 exited:101 after 1607 steps, 0.036s virtual, 0.215s wall (poweroff)
 ```
 
 ```console
-$ rewind replay e346bbf3
+$ falsum replay e346bbf3
 identical to the recording: 762 events, 494 context switches and 145 read and write records over 1607 steps, and the whole machine at its 2 keyframes
 ```
 
@@ -129,7 +129,7 @@ The task printed three lines and devenv kept two, as in the issue.
 ## How often it fails
 
 ```console
-$ rewind check --epoch 1791936000 --seed 13 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-before-2296'
+$ falsum check --epoch 1791936000 --seed 13 --all --schedules 256 'github:semistrict/falsum?dir=examples/case-studies#devenv-last-lines-before-2296'
 schedule   0: exited:101           1607 steps    run e346bbf36940cd78
 schedule   1: exited:101           1748 steps    run a7955b34c72f7cb2
 schedule   2: exited:101           1766 steps    run e4cacbbafe7d5b21
@@ -159,7 +159,7 @@ where /nix/store/195dbbvj5h0yq9f4vnp833dsbgxpp8w0-devenv-tasks-tests-1.10.1/bin/
   passing        1607    40/41    close("/build/devenv_task_output4UH3z3.json")
   passing        1619    40/42    thread exit(sqlx-sqlite-wor) exited:0
 
-open both in the desktop app: rewind open 4393b20e5f4d6077 1583 --compare 0beee39d454a6f96
+open both in the desktop app: falsum open 4393b20e5f4d6077 1583 --compare 0beee39d454a6f96
 ```
 
 206 of 257 runs fail, each keeping `["line1", "line2"]`. The narrowed
@@ -171,11 +171,11 @@ shell gets the CPU.
 
 ## Who had the CPU
 
-`rewind threads` prints which thread held the CPU through each stretch of
+`falsum threads` prints which thread held the CPU through each stretch of
 steps, here for the failing run and then the passing one:
 
 ```console
-$ rewind threads 4393b20e5f4d6077 --from 1564 --to 1612
+$ falsum threads 4393b20e5f4d6077 --from 1564 --to 1612
       1564       1567         40/41  tests::test_fai
       1568       1568     kernel 11  ksoftirqd/0
       1569       1569         40/42  sqlx-sqlite-wor
@@ -188,7 +188,7 @@ $ rewind threads 4393b20e5f4d6077 --from 1564 --to 1612
       1609       1610     kernel 11  ksoftirqd/0
       1611       1612         40/40  devenv-tasks-te
 
-$ rewind threads 0beee39d454a6f96 --from 1564 --to 1612
+$ falsum threads 0beee39d454a6f96 --from 1564 --to 1612
       1564       1567         40/41  tests::test_fai
       1568       1568     kernel 11  ksoftirqd/0
       1569       1569         40/42  sqlx-sqlite-wor
@@ -217,7 +217,7 @@ still lets some schedules pass, so the outcome is decided after the task
 starts:
 
 ```console
-$ rewind check --run e346bbf3 --schedule-from 1533 --schedules 64 --all --no-narrow
+$ falsum check --run e346bbf3 --schedule-from 1533 --schedules 64 --all --no-narrow
 schedule   0: exited:101           1607 steps    run e346bbf36940cd78
 schedule   1: exited:101           1628 steps    run b5b1ffb9a1605ec7
 schedule   2: exited:0             1688 steps  77ac62e2629d  run 2a37415ddb99fa9a
@@ -232,7 +232,7 @@ run e346bbf36940cd78 failed; 13 of 64 other schedules ended differently
 The events of schedule 0's run around the task:
 
 ```console
-$ rewind events e346bbf3 --from 1525 --to 1545
+$ falsum events e346bbf3 --from 1525 --to 1545
       1530    40/41    open("/build/devenv_task_output4UH3z3.json", 0o2000302)
       1533    40/41    fork() = 43
       1537    43/43    execve("/build/scriptASH6i2.sh", ["/bin/sh", "/build/scriptASH6i2.sh"])
@@ -241,14 +241,14 @@ $ rewind events e346bbf3 --from 1525 --to 1545
 ```
 
 The shell prints all three lines and exits before the loop reads anything.
-`rewind gdb` opens gdb on a fork of the run at a step. Break on `read` of the
+`falsum gdb` opens gdb on a fork of the run at a step. Break on `read` of the
 stdout pipe (fd 13) and on the `child.wait()` branch:
 
 ```console
-$ rewind gdb e346bbf3 1530 -- -batch -ex 'break read if $rdi == 13' -ex 'break task_state.rs:409' -ex continue -ex 'set $buf = $rsi' -ex finish -ex 'x/s $buf' -ex 'delete 1' -ex continue
-rewind: step 1530 ran in process 40; loading symbols for 5 of its files
-rewind: source files for /nix/store/195dbbvj5h0yq9f4vnp833dsbgxpp8w0-devenv-tasks-tests-1.10.1 from /nix/store/hs2328bm8f7s0cq77jjjgdlcqrc13mhm-source
-rewind: gdb at step 1530 of e346bbf36940cd78
+$ falsum gdb e346bbf3 1530 -- -batch -ex 'break read if $rdi == 13' -ex 'break task_state.rs:409' -ex continue -ex 'set $buf = $rsi' -ex finish -ex 'x/s $buf' -ex 'delete 1' -ex continue
+falsum: step 1530 ran in process 40; loading symbols for 5 of its files
+falsum: source files for /nix/store/195dbbvj5h0yq9f4vnp833dsbgxpp8w0-devenv-tasks-tests-1.10.1 from /nix/store/hs2328bm8f7s0cq77jjjgdlcqrc13mhm-source
+falsum: gdb at step 1530 of e346bbf36940cd78
 Downloading 1.72 M separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/libm.so.6...
 Downloading 4.35 M separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/libc.so.6...
 Downloading 658.16 K separate debug info for /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25/lib/ld-linux-x86-64.so.2...
@@ -323,8 +323,8 @@ reading until both pipes are closed:
 The same test at the merge commit passes every schedule:
 
 ```console
-$ rewind check --epoch 1791936000 --seed 13 --all --schedules 256 'github:fzakaria/rewindvm?dir=examples/case-studies#devenv-last-lines-2296'
-rewind: packing 57 store paths for devenv-tasks-test-last-lines-2296
+$ falsum check --epoch 1791936000 --seed 13 --all --schedules 256 'github:semistrict/falsum?dir=examples/case-studies#devenv-last-lines-2296'
+falsum: packing 57 store paths for devenv-tasks-test-last-lines-2296
 schedule   0: exited:0             1631 steps  77ac62e2629d  run 861c056cb1822962
 schedule   1: exited:0             1781 steps  77ac62e2629d  run d453a1d3d8172ece
 schedule   2: exited:0             1793 steps  77ac62e2629d  run a943570922ff4a04
@@ -339,18 +339,18 @@ On the host the unfixed test passed 1000 of 1000 runs on 16 CPUs, and 1000 of
 ## The recording
 
 Both files are in the
-[case-studies release](https://github.com/fzakaria/rewindvm/releases/tag/case-studies):
+[case-studies release](https://github.com/semistrict/falsum/releases/tag/case-studies):
 
-- [devenv-task-output-race.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race.rwd)
-  (16.6 KB), the trace, for `rewind events`, `rewind log` and the app; the
-  [viewer](https://rewindvm.dev/viewer/?url=examples/devenv-task-output-race.rwd) opens it in a browser.
-- [devenv-task-output-race-replayable.rwd](https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race-replayable.rwd)
-  (212.7 MB), with the kernel, input image and keyframes, for `rewind replay`,
-  `rewind gdb` and `rewind shell`.
+- [devenv-task-output-race.fls](https://github.com/semistrict/falsum/releases/download/case-studies/devenv-task-output-race.fls)
+  (16.6 KB), the trace, for `falsum events`, `falsum log` and the app; the
+  [viewer](https://github.com/semistrict/falsum/viewer/?url=examples/devenv-task-output-race.fls) opens it in a browser.
+- [devenv-task-output-race-replayable.fls](https://github.com/semistrict/falsum/releases/download/case-studies/devenv-task-output-race-replayable.fls)
+  (212.7 MB), with the kernel, input image and keyframes, for `falsum replay`,
+  `falsum gdb` and `falsum shell`.
 
 ```console
-$ rewind import https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race-replayable.rwd
-$ rewind replay e346bbf3
-$ rewind gdb e346bbf3 1530
-$ rewind-app https://github.com/fzakaria/rewindvm/releases/download/case-studies/devenv-task-output-race.rwd
+$ falsum import https://github.com/semistrict/falsum/releases/download/case-studies/devenv-task-output-race-replayable.fls
+$ falsum replay e346bbf3
+$ falsum gdb e346bbf3 1530
+$ falsum-app https://github.com/semistrict/falsum/releases/download/case-studies/devenv-task-output-race.fls
 ```

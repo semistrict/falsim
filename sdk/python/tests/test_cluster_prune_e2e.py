@@ -1,5 +1,5 @@
 """Unit and end-to-end Python SDK tests for Cluster.prune() and unreadable
-Cluster.remove() over `rewind cluster serve`.
+Cluster.remove() over `falsum cluster serve`.
 """
 
 import asyncio
@@ -16,12 +16,12 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-def _find_rewind_bin() -> str | None:
-    env = os.environ.get("REWIND_BIN")
+def _find_falsum_bin() -> str | None:
+    env = os.environ.get("FALSUM_BIN")
     if env and os.path.isfile(env):
         return env
     repo_root = Path(__file__).resolve().parents[3]
-    for rel in ("target/debug/rewind", "target/release/rewind"):
+    for rel in ("target/debug/falsum", "target/release/falsum"):
         candidate = repo_root / rel
         if candidate.is_file():
             return str(candidate)
@@ -141,7 +141,7 @@ def _minimal_cluster_manifest(
 
 class ClusterPruneSdkTest(unittest.TestCase):
     def test_parse_duration_secs(self) -> None:
-        from rewind.cluster import _parse_duration_secs
+        from falsum.cluster import _parse_duration_secs
 
         self.assertEqual(_parse_duration_secs("30s"), 30)
         self.assertEqual(_parse_duration_secs("15m"), 900)
@@ -157,14 +157,14 @@ class ClusterPruneSdkTest(unittest.TestCase):
                 _parse_duration_secs(bad)
 
     def test_prune_and_remove_unreadable_end_to_end(self) -> None:
-        rewind_bin = _find_rewind_bin()
-        if rewind_bin is None:
-            self.skipTest("requires built rewind binary or REWIND_BIN")
+        falsum_bin = _find_falsum_bin()
+        if falsum_bin is None:
+            self.skipTest("requires built falsum binary or FALSUM_BIN")
 
-        from rewind import Cluster
+        from falsum import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="rewind-sdk-prune-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="falsum-sdk-prune-") as tmp:
                 clusters_dir = Path(tmp) / "clusters"
                 clusters_dir.mkdir(parents=True, exist_ok=True)
                 now = int(time.time())
@@ -209,20 +209,20 @@ class ClusterPruneSdkTest(unittest.TestCase):
                     b"rwckeyf\x00" + struct.pack("<I", 99) + b"\x00" * 8
                 )
 
-                prev_home = os.environ.get("REWIND_HOME")
-                prev_kernel = os.environ.get("REWIND_KERNEL")
-                prev_initrd = os.environ.get("REWIND_INITRD")
-                os.environ["REWIND_HOME"] = tmp
+                prev_home = os.environ.get("FALSUM_HOME")
+                prev_kernel = os.environ.get("FALSUM_KERNEL")
+                prev_initrd = os.environ.get("FALSUM_INITRD")
+                os.environ["FALSUM_HOME"] = tmp
                 if not prev_kernel:
                     dummy_kernel = Path(tmp) / "dummy-kernel"
                     dummy_kernel.write_bytes(b"")
-                    os.environ["REWIND_KERNEL"] = str(dummy_kernel)
+                    os.environ["FALSUM_KERNEL"] = str(dummy_kernel)
                 if not prev_initrd:
                     dummy_initrd = Path(tmp) / "dummy-initrd"
                     dummy_initrd.write_bytes(b"")
-                    os.environ["REWIND_INITRD"] = str(dummy_initrd)
+                    os.environ["FALSUM_INITRD"] = str(dummy_initrd)
                 try:
-                    c = Cluster("sdk-prune-test", rewind_bin=rewind_bin)
+                    c = Cluster("sdk-prune-test", falsum_bin=falsum_bin)
                     async with c:
                         # 1. Remove an unreadable (manifest-less) cluster directly by prefix.
                         removed_ids = await c.remove("2000000000000009")
@@ -272,9 +272,9 @@ class ClusterPruneSdkTest(unittest.TestCase):
                         self.assertTrue(keep_new.exists())
                 finally:
                     for key, prev in (
-                        ("REWIND_HOME", prev_home),
-                        ("REWIND_KERNEL", prev_kernel),
-                        ("REWIND_INITRD", prev_initrd),
+                        ("FALSUM_HOME", prev_home),
+                        ("FALSUM_KERNEL", prev_kernel),
+                        ("FALSUM_INITRD", prev_initrd),
                     ):
                         if prev is None:
                             os.environ.pop(key, None)

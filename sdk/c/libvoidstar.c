@@ -1,22 +1,22 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Universal Antithesis libvoidstar runtime shim for Rewind VM.
+ * Universal Antithesis libvoidstar runtime shim for Falsum.
  *
  * Implements the Antithesis C ABI (/usr/lib/libvoidstar.so) used by all
  * official Antithesis SDKs (Rust, C, C++, Go CGO, Python, Java, JS/TS, .NET):
  *
  *   - fuzz_json_data / fuzz_flush: writes single-line JSONL assertions and
- *     lifecycle events directly to /dev/rewind (no-op outside Rewind VM).
+ *     lifecycle events directly to /dev/falsum (no-op outside Falsum).
  *   - fuzz_get_random: draws 64-bit entropy from Linux getrandom() (falling
- *     back to /dev/urandom), which Rewind VM seeds deterministically per run.
+ *     back to /dev/urandom), which Falsum seeds deterministically per run.
  *   - init_coverage_module / notify_coverage / notify_coverage_v2 /
  *     coverage_lease_generation_addr / instrumentation_request_abi_version:
  *     registers dynamic-language edge tables (Go, Python, Java, JS/TS, .NET)
- *     in /dev/rewind-cov, records hits with zero VM exits, supports v2
+ *     in /dev/falsum-cov, records hits with zero VM exits, supports v2
  *     revocable coverage leases, and optional deterministic edge pausing
- *     (EPS-lite via HDR_EDGE_PAUSE_PPM or REWIND_EDGE_PAUSE_PPM).
+ *     (EPS-lite via HDR_EDGE_PAUSE_PPM or FALSUM_EDGE_PAUSE_PPM).
  *   - __sanitizer_cov_trace_pc_guard_init / _internal / _guard / _pcs_init:
- *     registers C/C++/Rust trace-pc-guard edge tables in /dev/rewind-cov and
+ *     registers C/C++/Rust trace-pc-guard edge tables in /dev/falsum-cov and
  *     records hits with zero VM exits.
  *
  * On Linux x86_64 and aarch64 this file invokes Linux syscalls directly so it
@@ -37,16 +37,16 @@
 
 #define VS_EXPORT __attribute__((visibility("default")))
 
-/* Rewind device paths and /dev/rewind-cov v3 layout (matches sdk/c/rewind.h). */
-#define VS_REWIND_DEV "/dev/rewind"
-#define VS_COV_DEV "/dev/rewind-cov"
+/* Falsum device paths and /dev/falsum-cov v3 layout (matches sdk/c/falsum.h). */
+#define VS_FALSUM_DEV "/dev/falsum"
+#define VS_COV_DEV "/dev/falsum-cov"
 #define VS_URANDOM_DEV "/dev/urandom"
 
 #define VS_LINE_MAX 4096u
 
 #define VS_COV_SIZE (4u << 20)
 #define VS_COV_CONTROL_LEN 0x28000u
-#define VS_COV_MAGIC 0x564f4352u /* "RCOV" */
+#define VS_COV_MAGIC 0x564f4346u /* "FCOV" */
 #define VS_COV_VERSION 3u
 #define VS_COV_BUGGIFY_SEED 24u
 #define VS_COV_SANCOV_MODULES 44u
@@ -429,7 +429,7 @@ VS_NO_COV static inline long vs_getrandom(void *buf, size_t len)
 
 #endif
 
-/* Hashing and mixing helpers matching crates/rewind-vmm/src/coverage.rs. */
+/* Hashing and mixing helpers matching crates/falsum-vmm/src/coverage.rs. */
 
 VS_NO_COV static uint64_t vs_fnv1a64(const char *s, size_t len)
 {
@@ -476,8 +476,8 @@ VS_NO_COV static inline uint64_t *vs_u64(unsigned char *base, size_t off)
 /* Fork-safe coverage region mapping (MAP_SHARED stays valid across fork). */
 
 /*
- * Maps the full 4 MiB /dev/rewind-cov region once per process; NULL outside
- * Rewind. `state` encodes 0 = unmapped, >0 = PID currently mapping, -1 = done.
+ * Maps the full 4 MiB /dev/falsum-cov region once per process; NULL outside
+ * Falsum. `state` encodes 0 = unmapped, >0 = PID currently mapping, -1 = done.
  * If a multithreaded parent forks while mapping, the child observes a foreign
  * PID and recovers via CAS instead of spinning forever.
  */
@@ -553,7 +553,7 @@ VS_NO_COV static void vs_pid_unlock(int32_t *lock)
 	__atomic_store_n(lock, 0, __ATOMIC_RELEASE);
 }
 
-/* Byte-1 POSIX flock on /dev/rewind-cov matching sdk/c/rewind-cov.c and sdk/go/cov_unix.go. */
+/* Byte-1 POSIX flock on /dev/falsum-cov matching sdk/c/falsum-cov.c and sdk/go/cov_unix.go. */
 VS_NO_COV static int vs_module_lock(int fd, short type)
 {
 	struct vs_flock fl;
@@ -577,7 +577,7 @@ VS_NO_COV static int vs_module_lock(int fd, short type)
 
 VS_NO_COV static void vs_finish_claim(unsigned char *cov, unsigned char *entry, uint32_t len)
 {
-	/* Advance HDR_COUNTERS_USED in 4 KiB pages so rewind-cov.c MAP_FIXED stays aligned. */
+	/* Advance HDR_COUNTERS_USED in 4 KiB pages so falsum-cov.c MAP_FIXED stays aligned. */
 	uint32_t aligned = (len + 4095u) & ~4095u;
 	uint32_t off = __atomic_fetch_add(vs_u32(cov, VS_COV_COUNTERS_USED), aligned,
 					  __ATOMIC_RELAXED);
@@ -593,9 +593,9 @@ VS_NO_COV static void vs_finish_claim(unsigned char *cov, unsigned char *entry, 
 }
 
 /*
- * Claims a module slot for `key` with `byte_len` counters in /dev/rewind-cov.
+ * Claims a module slot for `key` with `byte_len` counters in /dev/falsum-cov.
  * Writes the 0-based counter offset to `*out_off` and returns 1 on success,
- * or returns 0 if /dev/rewind-cov is absent, full, or the existing key has a
+ * or returns 0 if /dev/falsum-cov is absent, full, or the existing key has a
  * mismatched length.
  */
 VS_NO_COV static int vs_claim_module(uint64_t key, size_t byte_len, uint32_t *out_off)
@@ -680,7 +680,7 @@ VS_NO_COV static uint64_t vs_exe_key(uint64_t len, uint64_t ordinal)
 
 /*
  * Streams /proc/self/environ without libc or heap allocation to parse an
- * optional `REWIND_EDGE_PAUSE_PPM=<0..1000000>` setting once per process.
+ * optional `FALSUM_EDGE_PAUSE_PPM=<0..1000000>` setting once per process.
  */
 VS_NO_COV static uint32_t vs_env_edge_pause_ppm(void)
 {
@@ -690,7 +690,7 @@ VS_NO_COV static uint32_t vs_env_edge_pause_ppm(void)
 	if (have >= 0)
 		return (uint32_t)have;
 
-	static const char prefix[] = "REWIND_EDGE_PAUSE_PPM=";
+	static const char prefix[] = "FALSUM_EDGE_PAUSE_PPM=";
 	const size_t prefix_len = sizeof(prefix) - 1u;
 	uint32_t parsed = 0;
 
@@ -839,7 +839,7 @@ VS_NO_COV static inline uint64_t vs_bucket_grant(uint8_t count)
 }
 
 /* ========================================================================= */
-/* Compacting oversized JSONL (> 4095 bytes) so /dev/rewind stays valid JSON */
+/* Compacting oversized JSONL (> 4095 bytes) so /dev/falsum stays valid JSON */
 /* ========================================================================= */
 
 VS_NO_COV static int vs_streq(const char *a, const char *b)
@@ -996,7 +996,7 @@ VS_NO_COV static void vs_json_skip_value(const char *s, size_t len, size_t *pos)
 /*
  * Rewrites an oversized (> 4095 byte) Antithesis JSON payload into a compact,
  * guaranteed-valid JSON line keeping the core assertion/lifecycle fields and
- * `"details":{"_truncated":true}` so `/dev/rewind` never silently drops a
+ * `"details":{"_truncated":true}` so `/dev/falsum` never silently drops a
  * failing assertion with a large `details` map. Returns bytes written
  * (excluding trailing '\n'), or 0 if `data` is not a recognizable JSON object.
  */
@@ -1143,13 +1143,13 @@ VS_NO_COV static size_t vs_compact_oversized_json(const char *s, size_t len, cha
 
 VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 {
-	/* Cache only absence (-ENOENT) so outside Rewind calls stay zero-syscall,
-	 * while inside Rewind we open/write/close per call and never hold a stale fd. */
-	static int rewind_absent;
+	/* Cache only absence (-ENOENT) so outside Falsum calls stay zero-syscall,
+	 * while inside Falsum we open/write/close per call and never hold a stale fd. */
+	static int falsum_absent;
 
 	if (!data || len == 0)
 		return;
-	if (__atomic_load_n(&rewind_absent, __ATOMIC_RELAXED))
+	if (__atomic_load_n(&falsum_absent, __ATOMIC_RELAXED))
 		return;
 
 	/* Strip trailing newlines so the output has exactly one '\n'. */
@@ -1158,11 +1158,11 @@ VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 	if (len == 0)
 		return;
 
-	long fd_or_err = vs_open(VS_REWIND_DEV, VS_O_WRONLY | VS_O_CLOEXEC);
+	long fd_or_err = vs_open(VS_FALSUM_DEV, VS_O_WRONLY | VS_O_CLOEXEC);
 
 	if (fd_or_err < 0) {
 		if (fd_or_err == -VS_ENOENT)
-			__atomic_store_n(&rewind_absent, 1, __ATOMIC_RELAXED);
+			__atomic_store_n(&falsum_absent, 1, __ATOMIC_RELAXED);
 		return;
 	}
 
@@ -1196,7 +1196,7 @@ VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 
 VS_EXPORT VS_NO_COV void fuzz_flush(void)
 {
-	/* Each fuzz_json_data call already commits synchronously to /dev/rewind. */
+	/* Each fuzz_json_data call already commits synchronously to /dev/falsum. */
 }
 
 VS_EXPORT VS_NO_COV uint64_t fuzz_get_random(void)

@@ -7,35 +7,35 @@ and in the desktop app. They use the Nix tutorial's runs and install.
 ## The runs
 
 ```console
-$ rewind check --epoch 1790985600 github:fzakaria/rewindvm#mylib | grep -E 'ends differently|limited to|decides it|passing:|failing:|same run until|open both'
-rewind: packing 62 store paths for mylib-0.3.0
+$ falsum check --epoch 1790985600 github:semistrict/falsum#mylib | grep -E 'ends differently|limited to|decides it|passing:|failing:|same run until|open both'
+falsum: packing 62 store paths for mylib-0.3.0
 schedule 4 ends differently from schedule 0; finding the step that decides it
 schedule 4 limited to steps 4400..4774 still ends differently
 step 4773 decides it: a request to switch threads there makes the run fail
 passing: run 481445eee794e477, schedule 4 over steps 4400..4773
 failing: run e1c5127e046044df, schedule 4 over steps 4400..4774
 the two are the same run until step 4773
-open both in the desktop app: rewind open e1c5127e046044df 4782 --compare 481445eee794e477
+open both in the desktop app: falsum open e1c5127e046044df 4782 --compare 481445eee794e477
 ```
 
 The failing run crashes at step 4785.
 
 ## Find the line a thread was on
 
-`rewind where` names the line of the program's own code a thread was on at a
+`falsum where` names the line of the program's own code a thread was on at a
 step, skipping the C library and, in Rust, the standard library and
 dependencies. By default it picks the thread of the step's event; at 4785
 that is the worker that segfaulted:
 
 ```console
-$ rewind where e1c5127e 4785
-rewind: process 166 at step 4785; loading symbols for 4 of its files
-rewind: fetched 3 source files from the VM
-rewind: walking thread 172's stack in gdb
-rewind: downloading debug info for libc.so.6; first time only
-rewind: downloading debug info for libpthread.so.0; first time only
-rewind: downloading debug info for ld-linux-x86-64.so.2; first time only
-rewind: downloading source files of libc.so.6; each one only once
+$ falsum where e1c5127e 4785
+falsum: process 166 at step 4785; loading symbols for 4 of its files
+falsum: fetched 3 source files from the VM
+falsum: walking thread 172's stack in gdb
+falsum: downloading debug info for libc.so.6; first time only
+falsum: downloading debug info for libpthread.so.0; first time only
+falsum: downloading debug info for ld-linux-x86-64.so.2; first time only
+falsum: downloading source files of libc.so.6; each one only once
 process 166 (test_pool_shutdown), thread 172, at step 4785
 #0 worker (src/pool.c:77)
       75  			printf("job %d done: %ld\n", job, result & 0xffff);
@@ -61,11 +61,11 @@ and `info locals` print them: the worker had just reported job 15.
 the worker faults, the main thread is waiting to join the workers:
 
 ```console
-$ rewind where e1c5127e 4785 --tid 166
-rewind: process 166 at step 4785; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: walking thread 166's stack in gdb
-rewind: downloading source files of libc.so.6; each one only once
+$ falsum where e1c5127e 4785 --tid 166
+falsum: process 166 at step 4785; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: walking thread 166's stack in gdb
+falsum: downloading source files of libc.so.6; each one only once
 process 166 (test_pool_shutdown), thread 166, at step 4785
 #7 pool_shutdown (src/pool.c:128)
      126
@@ -86,7 +86,7 @@ and which one was chosen. For every frame of every thread, ask gdb for all
 the stacks of the process:
 
 ```console
-$ rewind gdb e1c5127e 4785 --pid 166 -- -batch -ex 'thread apply all bt' 2>/dev/null | grep -E '^Thread|src/|tests/'
+$ falsum gdb e1c5127e 4785 --pid 166 -- -batch -ex 'thread apply all bt' 2>/dev/null | grep -E '^Thread|src/|tests/'
 #0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
 Thread 4 (Thread 1.172 (test_pool_shutd, on the CPU)):
 #0  0x000056419dcc2437 in worker (arg=0x5641c70ff010) at src/pool.c:77
@@ -99,16 +99,16 @@ Thread 2 (Thread 1.166 (test_pool_shutd)):
 Thread 1 (Thread 1.4194305 (the CPU, in test_pool_shutd 172)):
 ```
 
-`rewind gdb` starts in the thread `rewind where` looks at, in its innermost
+`falsum gdb` starts in the thread `falsum where` looks at, in its innermost
 frame. `--tid` and `--frame` start it elsewhere, with frames numbered as
 `where --json` numbers them. In the main thread's frame that `where` chose,
 `pool_shutdown` has already set the queue to NULL:
 
 ```console
-$ rewind gdb e1c5127e 4785 --tid 166 --frame 7 -- -batch -ex 'p p->queue'
-rewind: process 166 at step 4785; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4785 of e1c5127e046044df
+$ falsum gdb e1c5127e 4785 --tid 166 --frame 7 -- -batch -ex 'p p->queue'
+falsum: process 166 at step 4785; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: gdb at step 4785 of e1c5127e046044df
 arch_local_irq_restore (flags=6) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 2 (Thread 1.166)]
@@ -124,7 +124,7 @@ $1 = (struct queue *) 0x0
 so they work on runs recorded with a guest that lists its tasks, as these
 were.
 
-In the app, the s key opens the source panel at the line `rewind where` names,
+In the app, the s key opens the source panel at the line `falsum where` names,
 with the frame's variables and the thread's frames below it; click a frame to
 see its line and variables instead. The panel follows the playhead, and each
 new step takes a few seconds since it forks the run.
@@ -133,17 +133,17 @@ new step takes a few seconds since it forks the run.
 
 ## Find who wrote a value
 
-The worker crashed because `p->queue` was NULL. `rewind blame` finds the
+The worker crashed because `p->queue` was NULL. `falsum blame` finds the
 write that put a value there. Give it a step and an expression. It works out
 the expression's address in the thread that `where` picks. Then it replays the
 stretch of the run before the step, with that address in the CPU's debug
 registers. If the stretch holds no write, it tries the stretch before that:
 
 ```console
-$ rewind blame e1c5127e --at 4785 'p->queue'
-rewind: process 166 at step 4785; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: walking thread 172's stack in gdb
+$ falsum blame e1c5127e --at 4785 'p->queue'
+falsum: process 166 at step 4785; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: walking thread 172's stack in gdb
 p->queue = 0x0   8 bytes at 0x5641c70ff068, thread 172, pool.c:77
 
 last written at step 4780 by thread 166 (test_pool_shutd)
@@ -167,14 +167,14 @@ had already passed the check of `p->stopping` on line 74.
 
 A step runs from one exit of the VM to the next, so a step can cover many
 lines of the program. At the start of step 4780, the main thread had
-not yet called `pool_shutdown`. `rewind where --after-write` looks just after
+not yet called `pool_shutdown`. `falsum where --after-write` looks just after
 the write itself, with the address and size blame printed:
 
 ```console
-$ rewind where e1c5127e 4780 --tid 166 --after-write 0x5641c70ff068 --size 8
-rewind: process 166 at step 4780; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: walking thread 166's stack in gdb
+$ falsum where e1c5127e 4780 --tid 166 --after-write 0x5641c70ff068 --size 8
+falsum: process 166 at step 4780; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: walking thread 166's stack in gdb
 process 166 (test_pool_shutdown), thread 166, at step 4780, just after its write of the 8 bytes at 0x5641c70ff068
 #0 pool_shutdown (src/pool.c:125)
      123  	/* The bug: the queue goes before the workers are joined. */
@@ -203,7 +203,7 @@ with `--since`. Here it searches the last 40 steps. The output below keeps only
 lines 74 and 77 of the worker and lines 119 and 125 of `pool_shutdown`:
 
 ```console
-$ rewind blame e1c5127e --at 4785 'p->stopping' 'p->queue' --reads --since 4745
+$ falsum blame e1c5127e --at 4785 'p->stopping' 'p->queue' --reads --since 4745
 ...
   step  thread           access  value               where
 ...
@@ -256,15 +256,15 @@ starts searching for the failing line's values before you click.
 `check` names step 4773 as the one that decides it. Its passing run is the
 same schedule without that step, so the two runs are the same machine until
 4773, where only the failing run gets a request to switch threads, and everything
-they do differently follows from it. `rewind where` names the thread that was
+they do differently follows from it. `falsum where` names the thread that was
 on the CPU there:
 
 ```console
-$ rewind where e1c5127e 4773
-rewind: process 166 at step 4773; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: walking thread 171's stack in gdb
-rewind: downloading source files of libc.so.6; each one only once
+$ falsum where e1c5127e 4773
+falsum: process 166 at step 4773; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: walking thread 171's stack in gdb
+falsum: downloading source files of libc.so.6; each one only once
 process 166 (test_pool_shutdown), thread 171, at step 4773
 #14 worker (src/pool.c:66)
       64  		q->head = (q->head + 1) % POOL_QUEUE_CAPACITY;
@@ -301,7 +301,7 @@ deciding step, and the one at the failing run's first differing event. Each
 lookup forks the run and starts gdb, so it is opt-in:
 
 ```console
-$ rewind check --where --epoch 1790985600 github:fzakaria/rewindvm#mylib 2>/dev/null | sed -n '/^where the threads were/,/first event that differs$/p'
+$ falsum check --where --epoch 1790985600 github:semistrict/falsum#mylib 2>/dev/null | sed -n '/^where the threads were/,/first event that differs$/p'
 where the threads were:
         4773   166/171   worker (src/pool.c:66), on the CPU at the deciding step
         4782   166/172   worker (src/pool.c:75), at the first event that differs
@@ -322,12 +322,12 @@ the solid one where the runs' events first differ. Zoomed in around the crash:
 ## See which thread held the CPU
 
 The VM has one CPU, so a race is an order of threads. Every context switch
-in the VM is a step of its own, and `rewind threads` prints which thread held
+in the VM is a step of its own, and `falsum threads` prints which thread held
 the CPU over a window of steps, a line per stretch. Around the deciding step,
 in both runs:
 
 ```console
-$ rewind threads e1c5127e --from 4764 --to 4785
+$ falsum threads e1c5127e --from 4764 --to 4785
       4764       4769          idle  swapper/0
       4770       4770       166/166  test_pool_shutd
       4771       4773       166/171  test_pool_shutd
@@ -338,7 +338,7 @@ $ rewind threads e1c5127e --from 4764 --to 4785
 ```
 
 ```console
-$ rewind threads 481445ee --from 4764 --to 4785
+$ falsum threads 481445ee --from 4764 --to 4785
       4764       4769          idle  swapper/0
       4770       4770       166/166  test_pool_shutd
       4771       4777       166/171  test_pool_shutd
@@ -368,10 +368,10 @@ A watchpoint finds who freed the queue the crash reads. Break in a worker so
 `p` is in scope, watch `p->queue`, and continue:
 
 ```console
-$ rewind gdb e1c5127e 4735 -- -batch -ex 'break src/pool.c:74' -ex continue -ex 'watch -l p->queue' -ex 'delete 1' -ex continue -ex 'bt 2' -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 1'
-rewind: step 4735 ran in process 166; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4735 of e1c5127e046044df
+$ falsum gdb e1c5127e 4735 -- -batch -ex 'break src/pool.c:74' -ex continue -ex 'watch -l p->queue' -ex 'delete 1' -ex continue -ex 'bt 2' -ex 'break src/pool.c:77 if p->queue == 0' -ex continue -ex 'bt 1'
+falsum: step 4735 ran in process 166; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: gdb at step 4735 of e1c5127e046044df
 arch_local_irq_restore (flags=518) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 3 (Thread 1.171)]
@@ -418,10 +418,10 @@ fork backwards. From the crash itself, watch the pointer the worker read and
 run back to the last write to it:
 
 ```console
-$ rewind gdb e1c5127e 4785 -- -batch -ex 'watch -l p->queue' -ex reverse-continue -ex 'bt 2'
-rewind: step 4785 ran in process 166; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4785 of e1c5127e046044df
+$ falsum gdb e1c5127e 4785 -- -batch -ex 'watch -l p->queue' -ex reverse-continue -ex 'bt 2'
+falsum: step 4785 ran in process 166; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: gdb at step 4785 of e1c5127e046044df
 arch_local_irq_restore (flags=6) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 4 (Thread 1.172)]
@@ -444,20 +444,20 @@ pool_shutdown (p=p@entry=0x5641c70ff010) at src/pool.c:125
 The fork stops before `main` nulls the queue in `pool_shutdown`. Going back,
 gdb shows the values swapped: the old value is the one after the write.
 `reverse-stepi`, `reverse-next`, `reverse-finish` and `reverse-continue` to a
-breakpoint work too. Rewind replays the run from the step's start to go back,
+breakpoint work too. Falsum replays the run from the step's start to go back,
 so a step back takes a moment, and longer under exit time, which single-steps
 the way. A fork whose memory or registers gdb changed cannot go back.
 
 ## Follow the fault into the kernel
 
-`rewind gdb` has the VM kernel's symbols too. Stop where the kernel sends the
+`falsum gdb` has the VM kernel's symbols too. Stop where the kernel sends the
 SIGSEGV, and use its own gdb scripts:
 
 ```console
-$ rewind gdb e1c5127e 4782 -- -batch -ex 'break force_sig_fault' -ex continue -ex 'bt 4' -ex 'pipe lx-ps | tail -4' -ex 'pipe lx-dmesg | tail -2'
-rewind: step 4782 ran in process 166; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4782 of e1c5127e046044df
+$ falsum gdb e1c5127e 4782 -- -batch -ex 'break force_sig_fault' -ex continue -ex 'bt 4' -ex 'pipe lx-ps | tail -4' -ex 'pipe lx-dmesg | tail -2'
+falsum: step 4782 ran in process 166; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: gdb at step 4782 of e1c5127e046044df
 arch_local_irq_restore (flags=518) at ./arch/x86/include/asm/irqflags.h:146
 146		return !(flags & X86_EFLAGS_IF);
 [Switching to thread 4 (Thread 1.172)]
@@ -482,8 +482,8 @@ Thread 1 hit Breakpoint 1, force_sig_fault (sig=11, code=1, addr=0x108) at kerne
 [Inferior 1 (process 1) detached]
 ```
 
-The kernel's DWARF comes from `rewindvm.cachix.org` with Nix, and from the
-debug tarball next to `rewind` without. The app's build log shows the kernel's
+The kernel's DWARF comes from `falsum.cachix.org` with Nix, and from the
+debug tarball next to `falsum` without. The app's build log shows the kernel's
 messages beside the program's with kernel console on:
 
 ![The app's build log with the kernel console on, showing the segfault report under the test's output](../site/img/app-kernel.png)
@@ -494,22 +494,22 @@ messages beside the program's with kernel console on:
 prints the command line that loads the same symbols:
 
 ```console
-$ rewind gdb e1c5127e 4785 --listen 127.0.0.1:1234
-rewind: step 4785 ran in process 166; loading symbols for 4 of its files
-rewind: read 3 source files fetched from the VM earlier
-rewind: gdb at step 4785 of e1c5127e046044df; connect with: gdb -q -iex 'add-auto-load-safe-path /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25' -iex 'set debuginfod enabled on' -iex 'set debuginfod urls http://127.0.0. ...
+$ falsum gdb e1c5127e 4785 --listen 127.0.0.1:1234
+falsum: step 4785 ran in process 166; loading symbols for 4 of its files
+falsum: read 3 source files fetched from the VM earlier
+falsum: gdb at step 4785 of e1c5127e046044df; connect with: gdb -q -iex 'add-auto-load-safe-path /nix/store/h4wfwic161kxrr74jlzla5lsm28hgary-glibc-2.44-25' -iex 'set debuginfod enabled on' -iex 'set debuginfod urls http://127.0.0. ...
 ```
 
 ## Bring tools into the VM
 
-`rewind shell --with` adds a Nix package to the shell, without changing the
+`falsum shell --with` adds a Nix package to the shell, without changing the
 run. Here binutils disassembles the faulting instruction:
 
 ```console
-$ printf 'objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit\n' | rewind shell e1c5127e 4785 --pid 166 --with nixpkgs#binutils
-rewind: packing 21 store paths for --with
-rewind: a shell at step 4785 of e1c5127e046044df; exit it to leave
-[rewind] /build/mylib # objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit
+$ printf 'objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit\n' | falsum shell e1c5127e 4785 --pid 166 --with nixpkgs#binutils
+falsum: packing 21 store paths for --with
+falsum: a shell at step 4785 of e1c5127e046044df; exit it to leave
+[falsum] /build/mylib # objdump -d --no-show-raw-insn --start-address=0x142c --stop-address=0x143e tests/test_pool_shutdown | tail -4; exit
     142c:	mov    (%rax),%edi
     142e:	call   10c0 <fflush@plt>
     1433:	mov    0x58(%r14),%rax
@@ -528,16 +528,16 @@ one job at a time. `--cores` tells them there are more, and the extra threads
 interleave on the one vCPU:
 
 ```console
-$ rewind nix --cores 4 --epoch 1790985600 github:fzakaria/rewindvm#mylib
+$ falsum nix --cores 4 --epoch 1790985600 github:semistrict/falsum#mylib
 ...
-rewind: run 5e862af037a329f0 exited:0 after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)
-/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches rewindvm.cachix.org
+falsum: run 5e862af037a329f0 exited:0 after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)
+/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches falsum.cachix.org
 ```
 
 ```console
-$ printf 'nproc; echo $NIX_BUILD_CORES; exit\n' | rewind shell 5e862af0 2677 --pid 110
-rewind: a shell at step 2677 of 5e862af037a329f0; exit it to leave
-[rewind] /build/mylib # nproc; echo $NIX_BUILD_CORES; exit
+$ printf 'nproc; echo $NIX_BUILD_CORES; exit\n' | falsum shell 5e862af0 2677 --pid 110
+falsum: a shell at step 2677 of 5e862af037a329f0; exit it to leave
+[falsum] /build/mylib # nproc; echo $NIX_BUILD_CORES; exit
 4
 4
 ```
@@ -548,13 +548,13 @@ normally at `GOMAXPROCS` above 1 without `GOGC=off`.
 
 ## See where the time went
 
-`rewind time` reads where a run's time went from its trace. The first
+`falsum time` reads where a run's time went from its trace. The first
 number is how long the run took on the VM's one CPU. The second is its
 critical path: the longest chain of work in which each part waited for the
 one before, which is the least the run can take on any number of CPUs.
 
 ```console
-$ rewind time 5e862af0
+$ falsum time 5e862af0
 mylib-0.3.0
     212 ms  elapsed on the VM's one CPU
     205 ms  critical path: the least it can take on any number of CPUs
@@ -581,7 +581,7 @@ and make compiles one file at a time. Each
 row under "What would shorten it" is how much sooner the run would finish
 if that part took no time, worked out by taking it out of the recorded
 chain and finding the longest chain again. `--in PID` shows one process
-the same way, with the `rewind where` command for the source line its time
+the same way, with the `falsum where` command for the source line its time
 starts at. `--folded` writes the path as folded stacks for flamegraph.pl
 or speedscope, and `--perfetto F` writes every process on a timeline for
 ui.perfetto.dev.
@@ -596,28 +596,28 @@ source panel and gdb a click away.
 ## Steer the perturbation
 
 `check --schedules N` tries more or fewer schedules, `--all` all of them.
-`rewind fork` asks which schedules fail from a given step:
+`falsum fork` asks which schedules fail from a given step:
 
 ```console
-$ rewind fork e1c5127e 4485 --schedule 1 --quiet
-rewind: run 26f080cb01489dc2 exited:0 after 6725 steps, 0.225s virtual, 0.159s wall (poweroff)
-rewind: the fork first differs from its parent at step 4498
-rewind: open it beside its parent in the desktop app: rewind open 26f080cb01489dc2 4498 --compare e1c5127e046044df
+$ falsum fork e1c5127e 4485 --schedule 1 --quiet
+falsum: run 26f080cb01489dc2 exited:0 after 6725 steps, 0.225s virtual, 0.159s wall (poweroff)
+falsum: the fork first differs from its parent at step 4498
+falsum: open it beside its parent in the desktop app: falsum open 26f080cb01489dc2 4498 --compare e1c5127e046044df
 
-$ rewind fork e1c5127e 4485 --schedule 2 --quiet
-rewind: run 895a1ae8ddc9a010 exited:0 after 6510 steps, 0.220s virtual, 0.119s wall (poweroff)
-rewind: the fork first differs from its parent at step 4498
-rewind: open it beside its parent in the desktop app: rewind open 895a1ae8ddc9a010 4498 --compare e1c5127e046044df
+$ falsum fork e1c5127e 4485 --schedule 2 --quiet
+falsum: run 895a1ae8ddc9a010 exited:0 after 6510 steps, 0.220s virtual, 0.119s wall (poweroff)
+falsum: the fork first differs from its parent at step 4498
+falsum: open it beside its parent in the desktop app: falsum open 895a1ae8ddc9a010 4498 --compare e1c5127e046044df
 
-$ rewind fork e1c5127e 4485 --schedule 3 --quiet
-rewind: run 9ff44e695181e3a5 exited:2 after 5131 steps, 0.203s virtual, 0.070s wall (poweroff)
-rewind: the fork first differs from its parent at step 4498
-rewind: open it beside its parent in the desktop app: rewind open 9ff44e695181e3a5 4498 --compare e1c5127e046044df
+$ falsum fork e1c5127e 4485 --schedule 3 --quiet
+falsum: run 9ff44e695181e3a5 exited:2 after 5131 steps, 0.203s virtual, 0.070s wall (poweroff)
+falsum: the fork first differs from its parent at step 4498
+falsum: open it beside its parent in the desktop app: falsum open 9ff44e695181e3a5 4498 --compare e1c5127e046044df
 
-$ rewind fork e1c5127e 4485 --schedule 4 --quiet
-rewind: run 749b144540502174 exited:2 after 4828 steps, 0.200s virtual, 0.067s wall (poweroff)
-rewind: the fork first differs from its parent at step 4784
-rewind: open it beside its parent in the desktop app: rewind open 749b144540502174 4784 --compare e1c5127e046044df
+$ falsum fork e1c5127e 4485 --schedule 4 --quiet
+falsum: run 749b144540502174 exited:2 after 4828 steps, 0.200s virtual, 0.067s wall (poweroff)
+falsum: the fork first differs from its parent at step 4784
+falsum: open it beside its parent in the desktop app: falsum open 749b144540502174 4784 --compare e1c5127e046044df
 ```
 
 The app's Runs tab, or the runs pill in its header, shows every run of the
@@ -633,60 +633,60 @@ more.
 
 A command takes a run by its id or a prefix of it, by `@` for the newest run
 and `@2`, `@3` and on for the ones before it, by name, or by directory.
-`rewind ls` lists runs newest first, and filters them:
+`falsum ls` lists runs newest first, and filters them:
 
 ```console
-$ rewind ls -n 3
+$ falsum ls -n 3
 749b144540502174  exited:2          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
 9ff44e695181e3a5  exited:2          5131 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 3)
 895a1ae8ddc9a010  exited:0          6510 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 2)
 
-$ rewind ls --forks-of e1c5127e --status failed
+$ falsum ls --forks-of e1c5127e --status failed
 749b144540502174  exited:2          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
 9ff44e695181e3a5  exited:2          5131 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 3)
 ```
 
 `--name` and `--since` (`30m`, `2h`, `7d` or a date) filter too.
 
-`rewind open` starts the app on a run, at a step and beside another run.
+`falsum open` starts the app on a run, at a step and beside another run.
 `check` and `fork` print the command that opens what they made:
 
 ```console
-$ rewind open e1c5127e 4785 --compare 481445ee
+$ falsum open e1c5127e 4785 --compare 481445ee
 ```
 
 ## Rebuild a run exactly
 
 A run's id is the hash of its inputs, which its `manifest.json` lists, so the
 same command follows the same run on a machine with the same CPU vendor and
-guest. `rewind show` prints that command with every input spelled out,
+guest. `falsum show` prints that command with every input spelled out,
 including the epoch, which defaults to the start of the day the run was made.
 For a fork it prints its parents' commands first. `@`, the newest run, is the
 schedule 4 fork:
 
 ```console
-$ rewind show @
+$ falsum show @
 749b144540502174  exited:2          4828 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 4)
 ...
-rewind nix /nix/store/...-mylib-0.3.0.drv --epoch 1790985600 --schedule 4 --schedule-from 4400 --schedule-until 4774 --cpu v3 --clock branches --name mylib-0.3.0  # e1c5127e046044df
-rewind fork e1c5127e046044df 4485 --schedule 4  # 749b144540502174
+falsum nix /nix/store/...-mylib-0.3.0.drv --epoch 1790985600 --schedule 4 --schedule-from 4400 --schedule-until 4774 --cpu v3 --clock branches --name mylib-0.3.0  # e1c5127e046044df
+falsum fork e1c5127e046044df 4485 --schedule 4  # 749b144540502174
 ```
 
 The failing run's command makes it again, with the same id:
 
 ```console
-$ rewind show e1c5127e | tail -1 | sh
+$ falsum show e1c5127e | tail -1 | sh
 ...
-rewind: run e1c5127e046044df exited:2 after 4830 steps, 0.200s virtual, 0.439s wall (poweroff)
+falsum: run e1c5127e046044df exited:2 after 4830 steps, 0.200s virtual, 0.439s wall (poweroff)
 ```
 
 ## Compare any two runs
 
-`rewind diff` compares every event of two runs, where `check` compares only
+`falsum diff` compares every event of two runs, where `check` compares only
 the failing program's:
 
 ```console
-$ rewind diff 481445ee e1c5127e
+$ falsum diff 481445ee e1c5127e
 first difference at event 1670: step 4782 on the left, step 4782 on the right
   both        4760   166/171   write(1, "worker picked job 16\n")
   both        4772   166/171   write(1, "job 16 done: 5986\n")
@@ -719,7 +719,7 @@ comes back:
 it, so a shell loop can ask which schedules fail from a step:
 
 ```console
-$ for s in 5 6 7 8; do rewind fork e1c5127e 4485 --schedule $s --quiet 2>/dev/null; echo "schedule $s: exit $?"; done
+$ for s in 5 6 7 8; do falsum fork e1c5127e 4485 --schedule $s --quiet 2>/dev/null; echo "schedule $s: exit $?"; done
 schedule 5: exit 0
 schedule 6: exit 0
 schedule 7: exit 0
@@ -737,25 +737,25 @@ The other commands answer a question with their exit status:
 | `files`                   | the directory was listed |                                                                   | no such directory at the step | the path named something other than a directory        |
 
 Every command exits 2 when it could not do what was asked, as for a run that
-does not exist, so `rewind diff a b || report_flaky` reports only runs that
+does not exist, so `falsum diff a b || report_flaky` reports only runs that
 differ. With `--json`, commands
 print JSON for a program to read in place of their text: one object, or from
 `ls` and `events` one a line. `check --json` lists each run it tried under
 `schedules`, with the properties the run violated under `violations`.
 
 ```console
-$ rewind ls --forks-of e1c5127e --status failed --json | jq -r .id
+$ falsum ls --forks-of e1c5127e --status failed --json | jq -r .id
 e4d76be6eb7e1a39
 749b144540502174
 9ff44e695181e3a5
 
-$ rewind diff 481445ee e1c5127e --json | jq -c '.divergence | {left_step, right_step}'
+$ falsum diff 481445ee e1c5127e --json | jq -c '.divergence | {left_step, right_step}'
 {"left_step":4782,"right_step":4782}
 ```
 
 ## Give a run to an agent
 
-`rewind summary` prints a run as plain text: the verdict and every reason
+`falsum summary` prints a run as plain text: the verdict and every reason
 it failed, how it ended, the failing step with its process and thread, the
 last 20 lines of output, and with `--compare`, the step where two runs part
 and what each did there. It exits 0 for a passed run, 1 for a failed one
@@ -764,7 +764,7 @@ failure from it without the app, and every export carries the same text as
 `summary.txt`.
 
 ```console
-$ rewind summary e1c5127e --compare 481445ee
+$ falsum summary e1c5127e --compare 481445ee
 run e1c5127e046044df: mylib-0.3.0
 verdict: failed
   exited with status 2
@@ -784,18 +784,18 @@ the runs part at step 4782 here and step 4782 there, in the events of ./tests/te
 
 By default `check` fails a run that ends differently from schedule 0.
 `--property` replaces that test with others, such as `no-crash` or
-`single-writer=GLOB`, and can be repeated. `rewind check --help` lists the
+`single-writer=GLOB`, and can be repeated. `falsum check --help` lists the
 built-in properties, and the [properties tutorial](tutorial-properties.md)
 explains each one.
 
-A program that calls the [Rewind
-SDK](https://github.com/fzakaria/rewindvm/tree/main/sdk) asserts from the
+A program that calls the [Falsum
+SDK](https://github.com/semistrict/falsum/tree/main/sdk) asserts from the
 inside: `always` must hold every time it runs, and `sometimes` must hold in
 at least one run. Check adds the `sdk` property when schedule 0 calls the
 SDK, and the app marks each failed assertion in red above the track.
 
-A property can also be a script. It gets the run in `$REWIND_RUN`, can read
-it with `rewind log`, `rewind events --json` or `rewind cat`, and exits 0
+A property can also be a script. It gets the run in `$FALSUM_RUN`, can read
+it with `falsum log`, `falsum events --json` or `falsum cat`, and exits 0
 when the run is correct or 1 with the reason on its first line. This one
 checks that `bank`'s deposits add up:
 
@@ -803,15 +803,15 @@ checks that `bank`'s deposits add up:
 $ cat adds-up.sh
 #!/bin/sh
 # The deposits add up: bank prints its balance and what it expected.
-line=$(rewind log "$REWIND_RUN" | grep "^balance ")
+line=$(falsum log "$FALSUM_RUN" | grep "^balance ")
 test "$line" = "balance 400, expected 400" && exit 0
 echo "$line"
 exit 1
 ```
 
 ```console
-$ rewind check --epoch 1790985600 --property script=./adds-up.sh github:fzakaria/rewindvm#bank | grep -E 'decides it|failing run violates adds-up'
-rewind: packing 62 store paths for bank-0.1.0
+$ falsum check --epoch 1790985600 --property script=./adds-up.sh github:semistrict/falsum#bank | grep -E 'decides it|failing run violates adds-up'
+falsum: packing 62 store paths for bank-0.1.0
 schedule 1 violates adds-up, sdk; finding the step that decides it
 step 3360 decides it: a request to switch threads there makes the run violate adds-up, sdk
 failing run violates adds-up: balance 370, expected 400
@@ -822,24 +822,24 @@ can keep them beside its tests. A script's path in the file is relative to
 the file's directory:
 
 ```console
-$ cat rewind.properties
+$ cat falsum.properties
 # What a correct bank run is.
 no-crash
 script=adds-up.sh
 
-$ rewind check --epoch 1790985600 --properties rewind.properties github:fzakaria/rewindvm#bank | grep 'decides it'
+$ falsum check --epoch 1790985600 --properties falsum.properties github:semistrict/falsum#bank | grep 'decides it'
 schedule 1 violates adds-up, sdk; finding the step that decides it
 step 3360 decides it: a request to switch threads there makes the run violate adds-up, sdk
 ```
 
 ## Count the schedules that fail from a step
 
-`rewind fork` tries one schedule from a step. `check --run` tries many, each a
+`falsum fork` tries one schedule from a step. `check --run` tries many, each a
 fork at `--schedule-from`, with the run itself as schedule 0. `--no-narrow`
 stops at the count. From the deciding step of the passing run:
 
 ```console
-$ rewind check --run 481445ee --schedule-from 4773 --schedules 16 --all --no-narrow
+$ falsum check --run 481445ee --schedule-from 4773 --schedules 16 --all --no-narrow
 schedule   0: exited:0             6105 steps  a9d703ba8977  run 481445eee794e477
 schedule   1: exited:0             6581 steps  a9d703ba8977  run b00706603241e065
 schedule   2: exited:0             6539 steps  a9d703ba8977  run d001b4140a659188
@@ -885,7 +885,7 @@ $ nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc -static
 No schedule stalls a thread for 20 ms by default:
 
 ```console
-$ rewind check --root ready --schedules 64 --all --no-narrow -- /bin/ready
+$ falsum check --root ready --schedules 64 --all --no-narrow -- /bin/ready
 ...
 same result under all 65 schedules
 ```
@@ -894,7 +894,7 @@ same result under all 65 schedules
 up to 1 s:
 
 ```console
-$ rewind check --root ready --stall-max 50ms -- /bin/ready | grep -E 'ends differently|limited to|decides it|passing:|failing:'
+$ falsum check --root ready --stall-max 50ms -- /bin/ready | grep -E 'ends differently|limited to|decides it|passing:|failing:'
 schedule 5 ends differently from schedule 0; finding the step that decides it
 schedule 5 limited to steps 721..788 still ends differently
 step 787 decides it: a 40.96 ms pause of the running thread there makes the run fail
@@ -908,26 +908,26 @@ are short. How often a race turns up then depends on how long it needs a
 thread held: 32 schedules of mylib crash 6 times by default and
 7 times with `--stall-max 100ms`, in 3.3 s and 3.3 s. A stall is virtual time, so the guest's clock
 moves further, and a program's own timeouts see the extra time. The maximum is
-part of each run's spec, so `rewind show`, a replay and a fork of the run keep
+part of each run's spec, so `falsum show`, a replay and a fork of the run keep
 the maximum, and a run made without the flag keeps its id. A fork's own
 schedule takes the default unless it is given `--stall-max` too.
 
 ## Try other seeds from a step
 
-A fork keeps its parent's randomness unless you reseed it. `rewind fork
+A fork keeps its parent's randomness unless you reseed it. `falsum fork
 --seed` reseeds the VM's randomness at the fork's step. `check --run
 --seeds` tries the run's own seed and several others, each a fork of the
 run reseeded at `--schedule-from`. `hash-order`'s test depends on the order
 of a Rust `HashSet`, which Rust draws from that randomness:
 
 ```console
-$ rewind nix -q --epoch 1790985600 --name hash-order github:fzakaria/rewindvm#hash-order
+$ falsum nix -q --epoch 1790985600 --name hash-order github:semistrict/falsum#hash-order
 ...
 /nix/store/8fzgvvjf4iffwijx3njlhg40m0xxnlw4-hash-order-0.1.0 83f239c2e3135166  not in your store or 6 caches
 ```
 
 ```console
-$ rewind check --run hash-order --seeds 8 --schedules 0 | grep -E 'decides it|passing:|failing:'
+$ falsum check --run hash-order --seeds 8 --schedules 0 | grep -E 'decides it|passing:|failing:'
 seed 4 decides it: under schedule 0, seed 0 passes and seed 4 fails
 passing: run fee2bba5c5468b75, seed 0, schedule 0
 failing: run eaf30d4af8b1fa79, seed 4 from step 714, schedule 0
@@ -938,18 +938,18 @@ failing: run eaf30d4af8b1fa79, seed 4 from step 714, schedule 0
 Inside the VM a directory lists its entries in the same order in every run,
 so a build that depends on that order never differs there. On a real
 machine, ext4 lists a directory in an order set when the disk was formatted.
-The kernel argument `rewind.dirents=N` lists every directory the build sees
+The kernel argument `falsum.dirents=N` lists every directory the build sees
 in the order of a hash of each name keyed by N, as another ext4 disk would;
 0 keeps the usual order. The key is part of the run, so a run made with one
 replays:
 
 ```console
-$ rewind nix --kernel-args rewind.dirents=2 github:fzakaria/rewindvm#mylib
+$ falsum nix --kernel-args falsum.dirents=2 github:semistrict/falsum#mylib
 ```
 
-`rewind check --dirents 3` builds under keys 1 to 3 besides the stock
+`falsum check --dirents 3` builds under keys 1 to 3 besides the stock
 order, a line each, and reports the first key whose build ends differently;
-`rewind diff --outputs` shows what it changed. setuptools 80.9.0 builds a
+`falsum diff --outputs` shows what it changed. setuptools 80.9.0 builds a
 wheel that names its own version as `1.0` under key 2, because it reads its
 version from whichever `.egg-info` directory lists first.
 [Directory order](design.md#directory-order) in the design notes says how
@@ -966,13 +966,13 @@ zoom the timeline. The ? key lists them all:
 ## Hand a failure to someone else
 
 ```console
-$ rewind export e1c5127e --replayable -o crash.rwd
-rewind: wrote crash.rwd (231.4 MB)
+$ falsum export e1c5127e --replayable -o crash.fls
+falsum: wrote crash.fls (231.4 MB)
 
-$ REWIND_HOME=elsewhere rewind import crash.rwd
+$ FALSUM_HOME=elsewhere falsum import crash.fls
 e1c5127e046044df  exited:2          4830 steps  mylib-0.3.0
 
-$ REWIND_HOME=elsewhere rewind replay e1c5127e
+$ FALSUM_HOME=elsewhere falsum replay e1c5127e
 identical to the recording: 1693 events, 1107 context switches and 1476 read and write records over 4830 steps, and the whole machine at its 2 keyframes
 ```
 
@@ -980,7 +980,7 @@ A replayable export carries the keyframes, the image and the VM's kernel, and
 replays on any machine with the same CPU vendor. Without `--replayable` it is
 the events alone, 35.8 KB: enough to read and to scrub in the app, whose
 Export button writes the replayable kind. Both kinds carry the run's
-bookmarks, and `summary.txt`, the run in plain text as `rewind summary`
+bookmarks, and `summary.txt`, the run in plain text as `falsum summary`
 prints it: the verdict, the failing step and the last lines of output. With
 `--with-answers`, an export also carries where each thread was and the
 files the job had written at the failing step, at each broken assertion
@@ -991,17 +991,17 @@ The other machine also needs the features of the run's CPU model. A run
 without `--cpu` gets `v3`, whose features include ERMS, the fast `rep movsb`
 flag, and PREFETCHW. On a host that lacks only ERMS or PREFETCHW, such as a
 Haswell host, it gets `v3-compat` instead, the same CPU with both hidden, and
-rewind prints a line saying so. A `v3` run needs a host with both, and a
+falsum prints a line saying so. A `v3` run needs a host with both, and a
 `v3-compat` run replays on hosts with or without them. A replay
 on a host without the model's features names what is missing and where the
-run replays, and `rewind doctor` says which model a run gets on a machine.
+run replays, and `falsum doctor` says which model a run gets on a machine.
 
 ## Which clock
 
 ```console
-$ rewind pmu status
+$ falsum pmu status
 cpu: AMD Zen (family 25)
-amd workaround (MSR 0xc0011020 bit 54): set by `rewind pmu enable` this boot
+amd workaround (MSR 0xc0011020 bit 54): set by `falsum pmu enable` this boot
 perf_event_paranoid: 2
 probe branches: 3000000 branches, as built
 probe locked: 2000000 branches, as built
@@ -1013,15 +1013,15 @@ runs will use counter time
 
 With counter time the VM's clock follows the work done inside it; with exit
 time computation takes no virtual time. `--clock` picks one. [Counter
-time](pmu.md) explains. `rewind doctor` checks the clock with KVM, gdb and
-the rest of what rewind uses, and says what to do about each problem.
+time](pmu.md) explains. `falsum doctor` checks the clock with KVM, gdb and
+the rest of what falsum uses, and says what to do about each problem.
 
 ## Find where a run hung
 
 A thread gives up the VM's one CPU only at a step, so a loop that makes no
 system call keeps it, and the run hangs. `--timeout` stops a run after that
 many seconds on your machine. When the guest had gone a second or more
-without an exit, rewind says where it was stuck. A program that spins, built
+without an exit, falsum says where it was stuck. A program that spins, built
 static with its symbols:
 
 ```console
@@ -1031,41 +1031,41 @@ $ nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc -static
 ```
 
 ```console
-$ rewind run --root spin --timeout 5 --name spin -- /bin/spin
-rewind: run 2748133ffa9cc691 timed-out after 724 steps, 0.004s virtual, 5.016s wall (timed out computing without exits for 4.9s, in user space in main+15 (spin.c:2), process 34 (spin))
+$ falsum run --root spin --timeout 5 --name spin -- /bin/spin
+falsum: run 2748133ffa9cc691 timed-out after 724 steps, 0.004s virtual, 5.016s wall (timed out computing without exits for 4.9s, in user space in main+15 (spin.c:2), process 34 (spin))
 ```
 
 A run that timed out while still making exits was slow rather than stuck, and
-says so. `rewind check` gives each perturbed schedule ten times as long as
+says so. `falsum check` gives each perturbed schedule ten times as long as
 schedule 0 took, at least a minute, and reports a stuck schedule the same
 way. Schedule 0 itself has no limit, since a long build is no reason to stop
 it, so a test suite that hangs there holds up the whole check. Give such a
-suite `rewind check --timeout`, which bounds every schedule, schedule 0
+suite `falsum check --timeout`, which bounds every schedule, schedule 0
 included. `--status timed-out` lists the runs that timed out:
 
 ```console
-$ rewind ls --status timed-out
+$ falsum ls --status timed-out
 2748133ffa9cc691  timed-out          724 steps  spin
 ```
 
 ## Keep the run directory tidy
 
-Runs live under `~/.local/share/rewind`, or `REWIND_HOME`:
+Runs live under `~/.local/share/falsum`, or `FALSUM_HOME`:
 
 ```console
-$ REWIND_HOME=elsewhere rewind ls
+$ FALSUM_HOME=elsewhere falsum ls
 895a1ae8ddc9a010  exited:0          6510 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 2)
 26f080cb01489dc2  exited:0          6725 steps  mylib-0.3.0 (fork of e1c5127e046044df at 4485, schedule 1)
 e1c5127e046044df  exited:2          4830 steps  mylib-0.3.0
 
-$ REWIND_HOME=elsewhere rewind remove 895a1ae8
+$ FALSUM_HOME=elsewhere falsum remove 895a1ae8
 removed 895a1ae8ddc9a010
-rewind: `rewind gc` removes the pages no run uses any more
+falsum: `falsum gc` removes the pages no run uses any more
 ```
 
 `remove` takes a run with every run forked from it. To remove every fork and
 keep the runs they came from, run
-`rewind ls | awk '/fork of/ {print $1}' | xargs rewind remove`.
+`falsum ls | awk '/fork of/ {print $1}' | xargs falsum remove`.
 `prune --identical` removes forks that ran exactly as an older one did.
 
 ## What to read next
