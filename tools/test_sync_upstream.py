@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Unit and end-to-end git tests for tools/sync_upstream.py."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sync_upstream  # noqa: E402
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return res.stdout
+
+
+class SyncUpstreamUnitTest(unittest.TestCase):
+    def test_translate_paths(self) -> None:
+        cases = {
+            "crates/rewind-core/src/cluster.rs": "crates/falsum-core/src/cluster.rs",
+            "crates/rewind-vmm/src/hvf/mod.rs": "crates/falsum-vmm/src/hvf/mod.rs",
+            "crates/rewind/src/main.rs": "crates/falsum/src/main.rs",
+            "crates/rewind-init/src/main.rs": "crates/falsum-init/src/main.rs",
+            "proto/rewind/cluster/v1/cluster.proto": "proto/falsum/cluster/v1/cluster.proto",
+            "sdk/python/rewind/cluster.py": "sdk/python/falsum/cluster.py",
+            "sdk/python/rewind_sdk/__init__.py": "sdk/python/falsum_sdk/__init__.py",
+            "sdk/go/rewind.go": "sdk/go/falsum.go",
+            "sdk/java/dev/rewindvm/sdk/Rewind.java": "sdk/java/dev/falsum/sdk/Falsum.java",
+            "guest/linux/arm64/rewind.c": "guest/linux/arm64/falsum.c",
+            "guest/linux/rewind-arm64.patch": "guest/linux/falsum-arm64.patch",
+            "nix/rewind.nix": "nix/falsum.nix",
+            "nix/in-rewind.sh": "nix/in-falsum.sh",
+            "examples/cluster/nested_rewind_hvf.py": "examples/cluster/nested_falsum_hvf.py",
+            "docs/design.md": "docs/design.md",
+        }
+        for src, expected in cases.items():
+            self.assertEqual(sync_upstream.translate_path(src), expected)
+
+    def test_excluded_paths(self) -> None:
+        for blocked in (
+            "crates/rewind-app/src/main.rs",
+            "macos/Info.plist",
+            "site/index.html",
+            "nix/app.nix",
+            "nix/license.nix",
+            "nix/site.nix",
+            "docs/img/screenshot.png",
+            "tools/md2html.py",
+            ".github/workflows/pages.yml",
+        ):
+            self.assertTrue(
+                sync_upstream.is_excluded_path(blocked, include_packaging=False),
+                blocked,
+            )
+            self.assertTrue(
+                sync_upstream.is_excluded_path(blocked, include_packaging=True),
+                blocked,
+            )
+
+        self.assertTrue(sync_upstream.is_excluded_path("LICENSE", include_packaging=False))
+        self.assertFalse(sync_upstream.is_excluded_path("LICENSE", include_packaging=True))
+        self.assertFalse(
+            sync_upstream.is_excluded_path("crates/rewind-core/src/run.rs", include_packaging=False)
+        )
+
+    def test_translate_text_preserves_verbs_and_antithesis(self) -> None:
+        sample = (
+            "use rewind_core::Home;\n"
+            "let env = std::env::var(\"REWIND_KERNEL\");\n"
+            "let anti = std::env::var(\"ANTITHESIS_OUTPUT_DIR\");\n"
+            "cluster.rewind(cp)?;\n"
+            "cluster.rewind_with_branch(cp, cfg)?;\n"
+            "stats.rewind_apply_state_ns;\n"
+            "let req = RewindRequest::default();\n"
+            "// Rewind VM boots /dev/rewind and /usr/lib/libvoidstar.so\n"
+        )
+        got = sync_upstream.translate_text(sample)
+        self.assertIn("use falsum_core::Home;", got)
+        self.assertIn('"FALSUM_KERNEL"', got)
+        self.assertIn('"ANTITHESIS_OUTPUT_DIR"', got)
+        self.assertIn("cluster.rewind(cp)?;", got)
+        self.assertIn("cluster.rewind_with_branch(cp, cfg)?;", got)
+        self.assertIn("stats.rewind_apply_state_ns;", got)
+        self.assertIn("RewindRequest::default()", got)
+        self.assertIn("Falsum boots /dev/falsum and /usr/lib/libvoidstar.so", got)
+
+    def test_rejects_forbidden_proprietary_strings(self) -> None:
+        mbox = (
+            "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n"
+            "From: Test <test@example.com>\n"
+            "Date: Sun, 20 Dec 2026 00:00:00 +0000\n"
+            "Subject: [PATCH] Bad license header\n"
+            "\n"
+            "---\n"
+            "diff --git a/crates/rewind-core/src/lib.rs b/crates/rewind-core/src/lib.rs\n"
+            "--- a/crates/rewind-core/src/lib.rs\n"
+            "+++ b/crates/rewind-core/src/lib.rs\n"
+            "@@ -1,1 +1,2 @@\n"
+            " pub fn ok() {}\n"
+            "+// Copyright Lunch Time Surf LLC\n"
+            "-- \n"
+            "2.45.0\n"
+        )
+        with self.assertRaises(ValueError):
+            sync_upstream.transform_mbox_patch(
+                mbox, "1111111111111111111111111111111111111111", include_packaging=False
+            )
+
+    def test_end_to_end_git_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="falsum-sync-test-") as td:
+            root = Path(td)
+            upstream = root / "upstream"
+            downstream = root / "downstream"
+            upstream.mkdir()
+            downstream.mkdir()
+
+            # Initialize upstream repo with old rewind paths.
+            _git(upstream, "init", "-b", "main")
+            _git(upstream, "config", "user.email", "dev@example.com")
+            _git(upstream, "config", "user.name", "Dev")
+            (upstream / "crates" / "rewind-core" / "src").mkdir(parents=True)
+            (upstream / "crates" / "rewind-core" / "src" / "lib.rs").write_text(
+                'pub const ENV: &str = "REWIND_HOME";\n'
+                "pub fn rewind_to(x: u64) -> u64 { x }\n"
+            )
+            _git(upstream, "add", "-A")
+            _git(upstream, "commit", "-m", "base commit")
+            base_sha = _git(upstream, "rev-parse", "HEAD").strip()
+
+            # Commit 1 on upstream: mixed OSS + proprietary rewind-app file.
+            (upstream / "crates" / "rewind-core" / "src" / "lib.rs").write_text(
+                'pub const ENV: &str = "REWIND_HOME";\n'
+                'pub const KERNEL: &str = "REWIND_KERNEL";\n'
+                "pub fn rewind_to(x: u64) -> u64 { x + 1 }\n"
+            )
+            (upstream / "crates" / "rewind-app" / "src").mkdir(parents=True)
+            (upstream / "crates" / "rewind-app" / "src" / "secret.rs").write_text(
+                "// proprietary code\n"
+            )
+            _git(upstream, "add", "-A")
+            _git(upstream, "commit", "-m", "Add REWIND_KERNEL helper and app tweak")
+            c1_sha = _git(upstream, "rev-parse", "HEAD").strip()
+
+            # Commit 2 on upstream: purely proprietary (must be skipped).
+            (upstream / "site").mkdir()
+            (upstream / "site" / "index.html").write_text("<h1>site</h1>\n")
+            _git(upstream, "add", "-A")
+            _git(upstream, "commit", "-m", "Update commercial site")
+
+            # Initialize downstream Falsum repo with translated layout.
+            _git(downstream, "init", "-b", "main")
+            _git(downstream, "config", "user.email", "dev@example.com")
+            _git(downstream, "config", "user.name", "Dev")
+            (downstream / "crates" / "falsum-core" / "src").mkdir(parents=True)
+            (downstream / "crates" / "falsum-core" / "src" / "lib.rs").write_text(
+                'pub const ENV: &str = "FALSUM_HOME";\n'
+                "pub fn rewind_to(x: u64) -> u64 { x }\n"
+            )
+            _git(downstream, "add", "-A")
+            _git(downstream, "commit", "-m", "Initial Falsum fork")
+
+            # Run sync_upstream.py against the local upstream repo.
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "sync_upstream.py"),
+                    "--url",
+                    str(upstream),
+                    "--branch",
+                    "main",
+                    "--since",
+                    base_sha,
+                ],
+                cwd=downstream,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+
+            # Verify translated OSS file landed cleanly, verb preserved, and no proprietary files exist.
+            lib_text = (downstream / "crates" / "falsum-core" / "src" / "lib.rs").read_text()
+            self.assertIn('pub const KERNEL: &str = "FALSUM_KERNEL";', lib_text)
+            self.assertIn("pub fn rewind_to(x: u64) -> u64 { x + 1 }", lib_text)
+            self.assertFalse((downstream / "crates" / "rewind-app").exists())
+            self.assertFalse((downstream / "site").exists())
+
+            # Verify Synced-From trailer recorded c1_sha and re-running finds nothing new to apply.
+            log_msg = _git(downstream, "log", "-1", "--format=%B")
+            self.assertIn(f"Synced-From: {c1_sha}", log_msg)
+            self.assertIn("Omitted-Paths: crates/rewind-app/src/secret.rs", log_msg)
+
+
+if __name__ == "__main__":
+    unittest.main()

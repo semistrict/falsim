@@ -788,7 +788,7 @@ enum WorkerOp {
     SaveSnapshot(SaveSnapshotRequest),
     Restore(RestoreRequest),
     Checkpoint(CheckpointRequest),
-    Falsum(RewindRequest),
+    Rewind(RewindRequest),
     RunSpec(RunSpecRequest),
     Explore(ExploreRequest),
     ReplayReproducer(ReplayReproducerRequest),
@@ -2124,7 +2124,7 @@ fn handle_worker_op(
                 cluster_step,
             }))
         }
-        WorkerOp::Falsum(p) => {
+        WorkerOp::Rewind(p) => {
             let branch: Option<BranchConfig> = match p.branch_json {
                 Some(ref raw) if !raw.trim().is_empty() => {
                     Some(serde_json::from_str(raw).context("invalid branch_json for Falsum")?)
@@ -2760,7 +2760,7 @@ impl ClusterService for ClusterGrpcService {
         &self,
         req: Request<RewindRequest>,
     ) -> std::result::Result<Response<RewindResponse>, Status> {
-        match self.call_worker(WorkerOp::Falsum(req.into_inner())).await? {
+        match self.call_worker(WorkerOp::Rewind(req.into_inner())).await? {
             WorkerResp::Falsum(r) => Ok(Response::new(r)),
             _ => Err(Status::internal("unexpected worker response variant")),
         }
