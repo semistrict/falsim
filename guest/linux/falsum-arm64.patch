@@ -454,3 +454,127 @@ diff -ruN a/drivers/clocksource/arm_arch_timer.c b/drivers/clocksource/arm_arch_
  	arch_timer_read_counter = rd;
  	clocksource_counter.vdso_clock_mode = vdso_default;
  
+diff -ruN a/arch/arm64/include/asm/irqflags.h b/arch/arm64/include/asm/irqflags.h
+--- a/arch/arm64/include/asm/irqflags.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/irqflags.h	2026-12-21 00:00:00.000000000 +0000
+@@ -20,11 +20,38 @@
+  * exceptions should be unmasked.
+  */
+ 
++#if defined(CONFIG_FALSUM_GUEST) && !defined(__DISABLE_EXPORTS) && \
++	!defined(__KVM_NVHE_HYPERVISOR__) && !defined(__KVM_VHE_HYPERVISOR__)
++extern volatile unsigned int *falsum_deferred_pending;
++void falsum_poll_irq(void);
++
++static __always_inline int falsum_has_deferred_irq(void)
++{
++	volatile unsigned int *p = falsum_deferred_pending;
++
++	return __builtin_expect(p != (void *)0 && *p != 0, 0);
++}
++
++static __always_inline void falsum_check_pending_irq(void)
++{
++	if (falsum_has_deferred_irq())
++		falsum_poll_irq();
++}
++#else
++static __always_inline int falsum_has_deferred_irq(void)
++{
++	return 0;
++}
++
++static __always_inline void falsum_check_pending_irq(void) { }
++#endif
++
+ static __always_inline void __daif_local_irq_enable(void)
+ {
+ 	barrier();
+ 	asm volatile("msr daifclr, #3");
+ 	barrier();
++	falsum_check_pending_irq();
+ }
+ 
+ static __always_inline void __pmr_local_irq_enable(void)
+@@ -174,6 +201,8 @@
+ 	barrier();
+ 	write_sysreg(flags, daif);
+ 	barrier();
++	if (!(flags & PSR_I_BIT))
++		falsum_check_pending_irq();
+ }
+ 
+ static __always_inline void __pmr_local_irq_restore(unsigned long flags)
+diff -ruN a/arch/arm64/include/asm/daifflags.h b/arch/arm64/include/asm/daifflags.h
+--- a/arch/arm64/include/asm/daifflags.h	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/include/asm/daifflags.h	2026-12-21 00:00:00.000000000 +0000
+@@ -118,6 +118,8 @@
+ 
+ 	if (irq_disabled)
+ 		trace_hardirqs_off();
++	else
++		falsum_check_pending_irq();
+ }
+ 
+ /*
+@@ -140,5 +142,8 @@
+ 	 * use the pmr instead.
+ 	 */
+ 	write_sysreg(flags, daif);
++
++	if (!regs_irqs_disabled(regs))
++		falsum_check_pending_irq();
+ }
+ #endif
+diff -ruN a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
+--- a/arch/arm64/kernel/entry-common.c	2026-09-25 14:37:14.000000000 +0000
++++ b/arch/arm64/kernel/entry-common.c	2026-12-21 00:00:00.000000000 +0000
+@@ -104,8 +104,17 @@
+ 
+ static __always_inline void arm64_syscall_exit_to_user_mode(struct pt_regs *regs)
+ {
++#ifdef CONFIG_FALSUM_GUEST
++again:
++#endif
+ 	local_irq_disable();
+ 	syscall_exit_to_user_mode_prepare(regs);
++#ifdef CONFIG_FALSUM_GUEST
++	if (falsum_has_deferred_irq()) {
++		local_irq_enable();
++		goto again;
++	}
++#endif
+ 	local_daif_mask();
+ 	sme_exit_to_user_mode();
+ 	mte_check_tfsr_exit();
+@@ -119,8 +128,17 @@
+  */
+ static __always_inline void arm64_exit_to_user_mode(struct pt_regs *regs)
+ {
++#ifdef CONFIG_FALSUM_GUEST
++again:
++#endif
+ 	local_irq_disable();
+ 	irqentry_exit_to_user_mode_prepare(regs);
++#ifdef CONFIG_FALSUM_GUEST
++	if (falsum_has_deferred_irq()) {
++		local_irq_enable();
++		goto again;
++	}
++#endif
+ 	local_daif_mask();
+ 	sme_exit_to_user_mode();
+ 	mte_check_tfsr_exit();
+@@ -528,6 +546,12 @@
+ 	irq_enter_rcu();
+ 	do_interrupt_handler(regs, handler);
+ 	irq_exit_rcu();
++#ifdef CONFIG_FALSUM_GUEST
++	if (!regs_irqs_disabled(regs) && falsum_has_deferred_irq()) {
++		local_irq_enable();
++		local_irq_disable();
++	}
++#endif
+ 
+ 	arm64_exit_to_kernel_mode_preempt(regs, state);
+ }

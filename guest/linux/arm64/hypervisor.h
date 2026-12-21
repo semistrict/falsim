@@ -23,6 +23,7 @@ u64 falsum_clock_now(void);
 u64 falsum_sched_clock(void);
 u64 falsum_kvm_counter_read(void);
 void falsum_sync_irq(void);
+void falsum_poll_irq(void);
 unsigned long falsum_get_entropy(void);
 
 void falsum_remember_cpus(struct task_struct *p, const struct cpumask *mask);

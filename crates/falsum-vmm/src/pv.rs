@@ -18,8 +18,12 @@ pub const PORT_IDLE: u16 = 0x5f0;
 pub const PORT_EXIT: u16 = 0x5f4;
 /// outl: guest physical address of the shared page.
 pub const PORT_SETUP: u16 = 0x5f8;
-/// ARM64 HVC only: acknowledge the monitor's level-triggered virtual IRQ.
+/// ARM64 HVC/MMIO only: acknowledge the monitor's level-triggered virtual IRQ.
 pub const HVC_IRQ_ACK: u16 = 0x5fc;
+/// ARM64 HVC/MMIO only: poll deferred interrupts once the guest unmasks IRQs
+/// (`DAIF.I == 0`), asserting any pending Falsum or VirtIO GIC SPIs at a
+/// deterministic instruction boundary.
+pub const HVC_IRQ_POLL: u16 = 0x5fd;
 
 /// The first serial port. Only the early console uses it, and only when
 /// the command line asks for `earlyprintk`.
@@ -328,9 +332,23 @@ pub const SHARED_TRACE_FLAGS: u64 = SHARED_CLOCK_STRIDE + 4;
 /// on every context switch.
 pub const TRACE_FLAG_BUFFER_SWITCH: u32 = 1 << 0;
 
+/// Monitor-activated flag (ARM64): defer asserting GIC/virtual IRQ lines while
+/// the guest has `DAIF.I == 1` and raise them synchronously on `HVC_IRQ_POLL`
+/// after the guest unmasks IRQs, eliminating ARM64 `MSR DAIF` delivery jitter.
+pub const TRACE_FLAG_DEFERRED_IRQ: u32 = 1 << 1;
+
 /// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
 /// understands `SHARED_CLOCK_STRIDE` and `TRACE_FLAG_BUFFER_SWITCH` (#3019).
 pub const TRACE_CAP_BUFFER_SWITCH: u32 = 1 << 16;
+
+/// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
+/// polls `HVC_IRQ_POLL` on IRQ unmask when `falsum_shared.pending != 0`.
+pub const TRACE_CAP_DEFERRED_IRQ: u32 = 1 << 17;
+
+/// Bit set in `falsum_shared.pending` when one or more VirtIO GIC SPIs were
+/// deferred because the guest had `DAIF.I == 1`. Cleared by the monitor on
+/// `HVC_IRQ_POLL` right before asserting the pending VirtIO SPIs.
+pub const PENDING_VIRTIO: u32 = 1 << 8;
 
 /// Consecutive identical `clock_gettime()` / `RDTSC` reads allowed without a
 /// `PORT_CLOCK` VM exit in exits-clock cluster mode. Guarantees monotonic

@@ -326,6 +326,90 @@ def test_l1_hvf_determinism_probe(falsum_bin: str, probe_erofs: Path) -> None:
     print("Suite 2b PASSED")
 
 
+async def test_l1_hvf_schedule_irq_determinism(falsum_bin: str) -> None:
+    print("=== [Suite 2c] L1 HVF Non-Zero Schedule & Deferred IRQ Keyframe Determinism ===")
+    script_text = (GUEST_DIR / "hvf_schedule_irq.sh").read_text()
+    for schedule in (1, 2):
+        async with Cluster(
+            f"hvf-sched-irq-{schedule}",
+            seed=1,
+            schedule=schedule,
+            epoch=1_700_000_000,
+            keyframes=True,
+            falsum_bin=falsum_bin,
+        ) as c:
+            n0 = c.add_node(
+                "driver",
+                ["/bin/sh", "/tmp/hvf_schedule_irq.sh"],
+                role="driver",
+                ip="10.0.0.1",
+                mem_mib=64,
+                files={"/tmp/hvf_schedule_irq.sh": script_text},
+            )
+            await c.start()
+            await n0.wait_exit(timeout_ms=5_000)
+            logs = "\n".join(await n0.logs())
+            assert "HVF_SCHEDULE_IRQ_OK" in logs, logs
+            await c.finish(verdict="passed")
+            for attempt in range(1, 6):
+                replay = await c.replay(machine="every")
+                assert replay["identical"] is True, (
+                    f"schedule={schedule} replay {attempt}/5 diverged: {replay}"
+                )
+
+    peer_text = (
+        Path(__file__).resolve().parent.parent
+        / "crates/falsum-core/tests/guest/schedule_irq_net_peer.sh"
+    ).read_text()
+    driver_text = (
+        Path(__file__).resolve().parent.parent
+        / "crates/falsum-core/tests/guest/schedule_irq_net_driver.sh"
+    ).read_text()
+    async with Cluster(
+        "hvf-sched-irq-net",
+        seed=1,
+        schedule=1,
+        epoch=1_700_000_000,
+        latency_ms=2,
+        jitter_ms=1,
+        keyframes=True,
+        falsum_bin=falsum_bin,
+    ) as c:
+        c.add_node(
+            "svc",
+            ["/bin/sh", "/tmp/schedule_irq_net_peer.sh"],
+            role="service",
+            ip="10.0.0.1",
+            mem_mib=96,
+            files={"/tmp/schedule_irq_net_peer.sh": peer_text},
+        )
+        drv = c.add_node(
+            "driver",
+            ["/bin/sh", "/tmp/schedule_irq_net_driver.sh"],
+            role="driver",
+            ip="10.0.0.2",
+            mem_mib=96,
+            files={"/tmp/schedule_irq_net_driver.sh": driver_text},
+        )
+        await c.start()
+        await c.advance(ms=400)
+        snap = await c.snapshot("mid-hvf-sched-net")
+        await drv.wait_exit(timeout_ms=10_000)
+        out1 = await drv.logs()
+        assert any("SCHEDULE_IRQ_NET_OK" in line for line in out1), out1
+        await c.restore(snap)
+        await drv.wait_exit(timeout_ms=10_000)
+        out2 = await drv.logs()
+        assert out1 == out2, "mid-run snapshot restore diverged under schedule=1"
+        await c.finish(verdict="passed")
+        for attempt in range(1, 6):
+            replay = await c.replay(machine="every")
+            assert replay["identical"] is True, (
+                f"2-node net schedule=1 replay {attempt}/5 diverged: {replay}"
+            )
+    print("Suite 2c PASSED")
+
+
 def build_nested_payload_tar(
     out_path: Path, linux_falsum: Path, kernel: Path, initrd: Path, busybox_erofs: Path
 ) -> None:
@@ -429,6 +513,7 @@ async def main() -> None:
     await test_l1_hvf_virtio_v2(falsum_bin)
     test_l1_hvf_standalone(falsum_bin, busybox_erofs)
     test_l1_hvf_determinism_probe(falsum_bin, determinism_probe_erofs)
+    await test_l1_hvf_schedule_irq_determinism(falsum_bin)
     await test_nested_l2_virtio_matrix(falsum_bin, linux_falsum, kernel, initrd, busybox_erofs)
     print("ALL HVF + NESTED L2 VIRTIO SUITES PASSED")
 

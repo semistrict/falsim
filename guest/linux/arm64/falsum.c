@@ -66,10 +66,34 @@ static inline void __iomem *falsum_io_base(void)
 #define FALSUM_MMIO_SETUP	0x28
 #define FALSUM_MMIO_IRQ_ACK	0x30
 #define FALSUM_MMIO_SERIAL	0x38
+#define FALSUM_MMIO_IRQ_POLL	0x50
 
 bool falsum_has_gic __ro_after_init;
 static bool falsum_gic_irq_ready;
+volatile unsigned int *falsum_deferred_pending;
 static struct task_struct *falsum_current_task = &init_task;
+
+/*
+ * Deliver deferred Falsum and VirtIO interrupts synchronously right after
+ * unmasking IRQs (DAIF.I == 0). The monitor holds IRQ lines deasserted while
+ * DAIF.I == 1 so ARM64's non-context-synchronizing MSR DAIF / DAIFClr can
+ * never cause host-timing-dependent IRQ arrival skew; polling MMIO_IRQ_POLL
+ * traps with DAIF.I == 0 and raises every pending SPI at this exact PC.
+ */
+noinstr void falsum_poll_irq(void)
+{
+	volatile unsigned int *p = falsum_deferred_pending;
+
+	if (!p || !*p)
+		return;
+	if (arch_irqs_disabled())
+		return;
+	while (*p) {
+		isb();
+		writeq_relaxed(0, falsum_mmio + FALSUM_MMIO_IRQ_POLL);
+		isb();
+	}
+}
 
 /*
  * Wait for a pending Falsum GICv3 SPI to be delivered before returning when
@@ -80,6 +104,10 @@ static struct task_struct *falsum_current_task = &init_task;
  */
 void falsum_sync_irq(void)
 {
+	if (falsum_deferred_pending) {
+		falsum_poll_irq();
+		return;
+	}
 	if (falsum_gic_irq_ready && !irqs_disabled()) {
 		while (READ_ONCE(falsum_shared.pending))
 			cpu_relax();
@@ -232,8 +260,19 @@ static void falsum_dispatch_pending(void)
 	u32 pending;
 
 	falsum_hvc_irq_ack();
-	pending = xchg(&falsum_shared.pending, 0);
-	falsum_common_dispatch_pending(pending);
+	for (;;) {
+		/*
+		 * Atomically take and clear all Falsum event bits while
+		 * preserving FALSUM_PENDING_VIRTIO so deferred VirtIO SPIs
+		 * remain queued for the next unmask/poll boundary.
+		 */
+		pending = atomic_fetch_and(FALSUM_PENDING_VIRTIO,
+					   (atomic_t *)&falsum_shared.pending);
+		pending &= ~FALSUM_PENDING_VIRTIO;
+		if (!pending)
+			break;
+		falsum_common_dispatch_pending(pending);
+	}
 }
 
 static void falsum_handle_irq(struct pt_regs *regs)
@@ -287,6 +326,9 @@ void __init falsum_timer_init(void)
 			}
 		}
 	}
+	if ((falsum_gic_irq_ready || !falsum_has_gic) &&
+	    (READ_ONCE(falsum_shared.trace_flags) & FALSUM_TRACE_FLAG_DEFERRED_IRQ))
+		WRITE_ONCE(falsum_deferred_pending, &falsum_shared.pending);
 
 	__clocksource_register(&falsum_clocksource);
 	sched_clock_register(falsum_sched_clock, 64, NSEC_PER_SEC);

@@ -1187,6 +1187,12 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.idle = d.idle;
+        self.dev.deferred_irq = match self.dev.shared {
+            Some(shared) => {
+                self.dev.guest_trace_flags(shared)? & crate::pv::TRACE_FLAG_DEFERRED_IRQ != 0
+            }
+            None => false,
+        };
         self.dev.net_rx_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
@@ -1309,59 +1315,126 @@ impl Machine {
                 rng.reset();
             }
         }
+        self.asserted_virtio_spis = 0;
         if self.gic.is_some() {
-            let sync_spi = |intid: u32, level: bool| -> Result<()> {
-                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid;
-                self.vm
-                    .set_irq_line(spi, level)
-                    .with_context(|| format!("syncing ARM64 VirtIO SPI {intid}"))
+            let defer_all = self.dev.deferred_irq && self.guest_irqs_masked()?;
+            let mut one_asserted = self.dev.deferred_irq && self.irq_pending;
+            let mut sync_spi = |vm: &kvm_ioctls::VmFd,
+                                asserted: &mut u16,
+                                intid: u32,
+                                pending: bool,
+                                apply: bool|
+             -> Result<()> {
+                let assert = if !pending || defer_all {
+                    false
+                } else if self.dev.deferred_irq {
+                    if one_asserted {
+                        false
+                    } else {
+                        one_asserted = true;
+                        true
+                    }
+                } else {
+                    true
+                };
+                if assert {
+                    *asserted |= 1u16 << (intid - 32);
+                }
+                if apply {
+                    let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid;
+                    vm.set_irq_line(spi, assert)
+                        .with_context(|| format!("syncing ARM64 VirtIO SPI {intid}"))?;
+                }
+                Ok(())
             };
-            if let Some(vfs) = self.virtio_fs.as_ref()
-                && (!restored_gic || d.virtio.fs.is_none())
-            {
-                sync_spi(VIRTIO_FS_SPI_INTID, vfs.irq_pending())?;
+            if let Some(vfs) = self.virtio_fs.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_FS_SPI_INTID,
+                    vfs.irq_pending(),
+                    !restored_gic || d.virtio.fs.is_none(),
+                )?;
             }
-            if let Some(vsock) = self.virtio_vsock.as_ref()
-                && (!restored_gic || d.virtio.vsock.is_none())
-            {
-                sync_spi(VIRTIO_VSOCK_SPI_INTID, vsock.irq_pending())?;
+            if let Some(vsock) = self.virtio_vsock.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_VSOCK_SPI_INTID,
+                    vsock.irq_pending(),
+                    !restored_gic || d.virtio.vsock.is_none(),
+                )?;
             }
-            if let Some(vnet) = self.virtio_net.as_ref()
-                && (!restored_gic || d.virtio.net.is_none())
-            {
-                sync_spi(VIRTIO_NET_SPI_INTID, vnet.irq_pending())?;
+            if let Some(vnet) = self.virtio_net.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_NET_SPI_INTID,
+                    vnet.irq_pending(),
+                    !restored_gic || d.virtio.net.is_none(),
+                )?;
             }
-            if let Some(gpu) = self.virtio_gpu.as_ref()
-                && (!restored_gic || d.virtio.gpu.is_none())
-            {
-                sync_spi(VIRTIO_GPU_SPI_INTID, gpu.irq_pending())?;
+            if let Some(gpu) = self.virtio_gpu.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_GPU_SPI_INTID,
+                    gpu.irq_pending(),
+                    !restored_gic || d.virtio.gpu.is_none(),
+                )?;
             }
-            if let Some(ptr) = self.virtio_input_ptr.as_ref()
-                && (!restored_gic || d.virtio.input_ptr.is_none())
-            {
-                sync_spi(VIRTIO_INPUT_PTR_SPI_INTID, ptr.irq_pending())?;
+            if let Some(ptr) = self.virtio_input_ptr.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_INPUT_PTR_SPI_INTID,
+                    ptr.irq_pending(),
+                    !restored_gic || d.virtio.input_ptr.is_none(),
+                )?;
             }
-            if let Some(kbd) = self.virtio_input_kbd.as_ref()
-                && (!restored_gic || d.virtio.input_kbd.is_none())
-            {
-                sync_spi(VIRTIO_INPUT_KBD_SPI_INTID, kbd.irq_pending())?;
+            if let Some(kbd) = self.virtio_input_kbd.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_INPUT_KBD_SPI_INTID,
+                    kbd.irq_pending(),
+                    !restored_gic || d.virtio.input_kbd.is_none(),
+                )?;
             }
-            if let Some(blk) = self.virtio_blk.as_ref()
-                && (!restored_gic || d.virtio.blk.is_none())
-            {
-                sync_spi(VIRTIO_BLK_SPI_INTID, blk.irq_pending())?;
+            if let Some(blk) = self.virtio_blk.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_BLK_SPI_INTID,
+                    blk.irq_pending(),
+                    !restored_gic || d.virtio.blk.is_none(),
+                )?;
             } else if had_blk && !restored_gic {
-                sync_spi(VIRTIO_BLK_SPI_INTID, false)?;
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_BLK_SPI_INTID,
+                    false,
+                    true,
+                )?;
             }
-            if let Some(con) = self.virtio_console.as_ref()
-                && (!restored_gic || d.virtio.console.is_none())
-            {
-                sync_spi(VIRTIO_CONSOLE_SPI_INTID, con.irq_pending())?;
+            if let Some(con) = self.virtio_console.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_CONSOLE_SPI_INTID,
+                    con.irq_pending(),
+                    !restored_gic || d.virtio.console.is_none(),
+                )?;
             }
-            if let Some(rng) = self.virtio_rng.as_ref()
-                && (!restored_gic || d.virtio.rng.is_none())
-            {
-                sync_spi(VIRTIO_RNG_SPI_INTID, rng.irq_pending())?;
+            if let Some(rng) = self.virtio_rng.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_RNG_SPI_INTID,
+                    rng.irq_pending(),
+                    !restored_gic || d.virtio.rng.is_none(),
+                )?;
             }
         }
         Ok(())

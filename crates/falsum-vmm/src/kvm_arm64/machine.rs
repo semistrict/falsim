@@ -288,6 +288,8 @@ pub struct Machine {
     pub(crate) virtio_blk: Option<crate::virtio_blk::VirtioBlk>,
     pub(crate) virtio_console: Option<crate::virtio_console::VirtioConsole>,
     pub(crate) virtio_rng: Option<crate::virtio_rng::VirtioRng>,
+    /// Bitmask (`1 << (intid - 32)`) of VirtIO GIC SPIs currently asserted.
+    pub(crate) asserted_virtio_spis: u16,
     pub(crate) static_ram_slots: Vec<(u32, u64, u64)>,
     pub(crate) dax_slots: Vec<KvmDaxSlot>,
 }
@@ -556,6 +558,7 @@ impl Machine {
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == crate::ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
+                deferred_irq: false,
                 poisoned: None,
             },
             _tlbi_trampoline: tlbi_trampoline,
@@ -587,6 +590,7 @@ impl Machine {
             virtio_blk,
             virtio_console,
             virtio_rng,
+            asserted_virtio_spis: 0,
             static_ram_slots,
             dax_slots,
         })
@@ -867,10 +871,7 @@ impl Machine {
             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
         }
         if outcome.irq_level {
-            let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_VSOCK_SPI_INTID;
-            self.vm
-                .set_irq_line(spi, true)
-                .context("setting ARM64 virtio-vsock SPI")?;
+            self.set_virtio_spi_level(VIRTIO_VSOCK_SPI_INTID, true)?;
         }
         if outcome.woke {
             self.dev.idle = false;
@@ -885,10 +886,7 @@ impl Machine {
                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
             }
             if outcome.irq_level {
-                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_NET_SPI_INTID;
-                self.vm
-                    .set_irq_line(spi, true)
-                    .context("setting ARM64 virtio-net SPI")?;
+                self.set_virtio_spi_level(VIRTIO_NET_SPI_INTID, true)?;
                 self.dev.idle = false;
             }
             return Ok(delivered);
@@ -948,14 +946,11 @@ impl Machine {
                     self.checkpoints.since.insert(page as u32);
                 }
             }
+            let con_pending = con.irq_pending();
             if outcome.irq_level {
-                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                    | VIRTIO_CONSOLE_SPI_INTID;
-                self.vm
-                    .set_irq_line(spi, true)
-                    .context("setting ARM64 virtio-console SPI")?;
+                self.set_virtio_spi_level(VIRTIO_CONSOLE_SPI_INTID, true)?;
             }
-            self.dev.virtio_console_pending = con.irq_pending();
+            self.dev.virtio_console_pending = con_pending;
             self.dev.idle = false;
             return Ok(());
         }
@@ -1001,11 +996,7 @@ impl Machine {
                         self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                     }
                     if outcome.irq_level {
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_INPUT_PTR_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, true)
-                            .context("setting ARM64 virtio-input pointer SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_INPUT_PTR_SPI_INTID, true)?;
                     }
                 }
             }
@@ -1017,11 +1008,7 @@ impl Machine {
                         self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                     }
                     if outcome.irq_level {
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_INPUT_KBD_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, true)
-                            .context("setting ARM64 virtio-input keyboard SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_INPUT_KBD_SPI_INTID, true)?;
                     }
                 }
             }
@@ -1175,6 +1162,9 @@ impl Machine {
                                 .set_irq_line(self.falsum_irq_line(), false)
                                 .context("deasserting ARM64 virtual IRQ")?;
                             None
+                        } else if port == pv::HVC_IRQ_POLL {
+                            self.handle_irq_poll()?;
+                            None
                         } else {
                             let val = read_le_u64(data);
                             self.dev.step += 1;
@@ -1232,11 +1222,7 @@ impl Machine {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
                         if let Some(level) = outcome.irq_level {
-                            let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                                | VIRTIO_FS_SPI_INTID;
-                            self.vm
-                                .set_irq_line(spi, level)
-                                .context("setting ARM64 virtio-fs SPI")?;
+                            self.set_virtio_spi_level(VIRTIO_FS_SPI_INTID, level)?;
                         }
                         None
                     } else if (VIRTIO_VSOCK_MMIO_BASE
@@ -1252,11 +1238,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_VSOCK_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-vsock SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_VSOCK_SPI_INTID, outcome.irq_level)?;
                         None
                     } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
                         .contains(&addr)
@@ -1269,11 +1251,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_NET_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-net SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_NET_SPI_INTID, outcome.irq_level)?;
                         None
                     } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
                         .contains(&addr)
@@ -1285,11 +1263,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_GPU_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-gpu SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_GPU_SPI_INTID, outcome.irq_level)?;
                         None
                     } else if (VIRTIO_INPUT_PTR_MMIO_BASE
                         ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
@@ -1302,11 +1276,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_INPUT_PTR_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-input ptr SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_INPUT_PTR_SPI_INTID, outcome.irq_level)?;
                         None
                     } else if (VIRTIO_INPUT_KBD_MMIO_BASE
                         ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
@@ -1319,11 +1289,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_INPUT_KBD_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-input kbd SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_INPUT_KBD_SPI_INTID, outcome.irq_level)?;
                         None
                     } else if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
                         .contains(&addr)
@@ -1340,11 +1306,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_BLK_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-blk SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_BLK_SPI_INTID, outcome.irq_level)?;
                         if outcome.delay_ns > 0 {
                             self.dev.clock.now =
                                 self.dev.clock.now.saturating_add(outcome.delay_ns);
@@ -1377,12 +1339,9 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_CONSOLE_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-console SPI")?;
-                        self.dev.virtio_console_pending = con.irq_pending();
+                        let con_pending = con.irq_pending();
+                        self.set_virtio_spi_level(VIRTIO_CONSOLE_SPI_INTID, outcome.irq_level)?;
+                        self.dev.virtio_console_pending = con_pending;
                         None
                     } else if (VIRTIO_RNG_MMIO_BASE..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
                         .contains(&addr)
@@ -1398,11 +1357,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                            | VIRTIO_RNG_SPI_INTID;
-                        self.vm
-                            .set_irq_line(spi, outcome.irq_level)
-                            .context("setting ARM64 virtio-rng SPI")?;
+                        self.set_virtio_spi_level(VIRTIO_RNG_SPI_INTID, outcome.irq_level)?;
                         None
                     } else {
                         // Unmapped MMIO write: ignore.
@@ -1801,14 +1756,11 @@ impl Machine {
                     self.checkpoints.since.insert(page as u32);
                 }
             }
+            let con_pending = con.irq_pending();
             if outcome.irq_level {
-                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT)
-                    | VIRTIO_CONSOLE_SPI_INTID;
-                self.vm
-                    .set_irq_line(spi, true)
-                    .context("setting ARM64 virtio-console SPI")?;
+                self.set_virtio_spi_level(VIRTIO_CONSOLE_SPI_INTID, true)?;
             }
-            self.dev.virtio_console_pending = con.irq_pending();
+            self.dev.virtio_console_pending = con_pending;
             return Ok(false);
         }
         if self.dev.input_sent {
@@ -1849,6 +1801,107 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn guest_irqs_masked(&self) -> Result<bool> {
+        let pstate = cpu::get_u64(&self.vcpu, cpu::REG_PSTATE)?;
+        Ok((pstate & (1 << 7)) != 0)
+    }
+
+    fn mark_shared_page_dirty(&mut self, shared: u64) {
+        if self.dirty_log == DirtyLog::On
+            && let Some(off) = shared.checked_sub(RAM_BASE)
+        {
+            let page = (off as usize) / PAGE_SIZE;
+            self.dev.monitor_dirty_pages.insert(page);
+            self.checkpoints.since.insert(page as u32);
+        }
+    }
+
+    pub(crate) fn set_virtio_spi_level(&mut self, intid: u32, level: bool) -> Result<()> {
+        if self.gic.is_none() {
+            return Ok(());
+        }
+        let bit = 1u16 << (intid - 32);
+        let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid;
+        if !level {
+            self.asserted_virtio_spis &= !bit;
+            return self
+                .vm
+                .set_irq_line(spi, false)
+                .with_context(|| format!("deasserting ARM64 VirtIO SPI {intid}"));
+        }
+        let other_asserted = self.irq_pending || (self.asserted_virtio_spis & !bit) != 0;
+        if self.dev.deferred_irq && (self.guest_irqs_masked()? || other_asserted) {
+            if let Some(shared) = self.dev.shared {
+                let at = shared + pv::SHARED_PENDING;
+                let mut pending = [0u8; 4];
+                self.dev.ram_read(at, &mut pending)?;
+                let next = u32::from_le_bytes(pending) | pv::PENDING_VIRTIO;
+                self.dev.ram_write(at, &next.to_le_bytes())?;
+                self.mark_shared_page_dirty(shared);
+            }
+            return Ok(());
+        }
+        self.asserted_virtio_spis |= bit;
+        self.vm
+            .set_irq_line(spi, true)
+            .with_context(|| format!("setting ARM64 VirtIO SPI {intid}"))
+    }
+
+    fn handle_irq_poll(&mut self) -> Result<()> {
+        if self.guest_irqs_masked()? || self.irq_pending || self.asserted_virtio_spis != 0 {
+            return Ok(());
+        }
+        let Some(shared) = self.dev.shared else {
+            return Ok(());
+        };
+        let at = shared + pv::SHARED_PENDING;
+        let mut raw = [0u8; 4];
+        self.dev.ram_read(at, &mut raw)?;
+        let pending = u32::from_le_bytes(raw);
+        let has_virtio = (pending & pv::PENDING_VIRTIO) != 0;
+        let falsum_bits = pending & !pv::PENDING_VIRTIO;
+        if falsum_bits != 0 {
+            self.vm
+                .set_irq_line(self.falsum_irq_line(), true)
+                .context("asserting ARM64 virtual IRQ")?;
+            self.irq_pending = true;
+            return Ok(());
+        }
+        if has_virtio && self.gic.is_some() {
+            let spis = [
+                (VIRTIO_FS_SPI_INTID, self.virtio_fs.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_VSOCK_SPI_INTID, self.virtio_vsock.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_NET_SPI_INTID, self.virtio_net.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_GPU_SPI_INTID, self.virtio_gpu.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_INPUT_PTR_SPI_INTID, self.virtio_input_ptr.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_INPUT_KBD_SPI_INTID, self.virtio_input_kbd.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_BLK_SPI_INTID, self.virtio_blk.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_CONSOLE_SPI_INTID, self.virtio_console.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_RNG_SPI_INTID, self.virtio_rng.as_ref().is_some_and(|d| d.irq_pending())),
+            ];
+            let mut active = spis.into_iter().filter_map(|(spi, on)| on.then_some(spi));
+            if let Some(first_intid) = active.next() {
+                let more_virtio = active.next().is_some();
+                if !more_virtio {
+                    self.dev.ram_write(at, &0u32.to_le_bytes())?;
+                    self.mark_shared_page_dirty(shared);
+                }
+                let spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | first_intid;
+                self.asserted_virtio_spis |= 1u16 << (first_intid - 32);
+                self.vm
+                    .set_irq_line(spi, true)
+                    .with_context(|| format!("setting ARM64 VirtIO SPI {first_intid}"))?;
+            } else {
+                self.dev.ram_write(at, &0u32.to_le_bytes())?;
+                self.mark_shared_page_dirty(shared);
+            }
+        } else if has_virtio {
+            self.dev.ram_write(at, &0u32.to_le_bytes())?;
+            self.mark_shared_page_dirty(shared);
+        }
+        Ok(())
+    }
+
     fn inject(&mut self, reasons: u32) -> Result<bool> {
         let Some(shared) = self.dev.shared else {
             return Ok(false);
@@ -1858,6 +1911,13 @@ impl Machine {
         self.dev.ram_read(at, &mut pending)?;
         let pending = u32::from_le_bytes(pending) | reasons;
         self.dev.ram_write(at, &pending.to_le_bytes())?;
+        self.mark_shared_page_dirty(shared);
+        if self.dev.deferred_irq
+            && (self.guest_irqs_masked()? || self.asserted_virtio_spis != 0)
+        {
+            self.dev.idle = false;
+            return Ok(true);
+        }
         self.vm
             .set_irq_line(self.falsum_irq_line(), true)
             .context("asserting ARM64 virtual IRQ")?;

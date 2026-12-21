@@ -2661,3 +2661,188 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         "cluster run with clock striding, buffered switches, and checkpoint/falsum must replay identically: {replayed:?}"
     );
 }
+
+#[test]
+fn non_zero_schedule_keyframe_replay_determinism() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const GUEST_SCRIPT: &str = include_str!("guest/schedule_irq_determinism.sh");
+
+    // Non-zero schedules inject PENDING_PREEMPT and PENDING_STALL on exits
+    // where DAIF.I == 1 (falsum_emit, falsum_hvc_timer). Verify both multi-run
+    // trace equivalence and repeated CompareMachine::Every replays across
+    // multiple non-zero schedules (catching both ELR_EL1 drift and IRQ-stack
+    // RAM page diffs).
+    for schedule in [1u64, 2] {
+        let tmp_a = TempHome::new(&format!("sched-irq-det-a-{schedule}"));
+        let tmp_b = TempHome::new(&format!("sched-irq-det-b-{schedule}"));
+        let mut n0 = node_spec("driver", "10.0.0.1", "driver", "true", 0, 0);
+        n0.command = vec!["/bin/sh".into(), "/tmp/schedule_irq_determinism.sh".into()];
+        n0.files = vec![falsum_trace::cluster::NodeFileSpec {
+            path: "/tmp/schedule_irq_determinism.sh".into(),
+            contents: GUEST_SCRIPT.into(),
+        }];
+        let spec = ClusterSpecFile {
+            name: format!("sched-irq-det-{schedule}"),
+            mem_mib: Some(64),
+            cores: Some(1),
+            stop_when: Some("driver".into()),
+            max_virtual_ms: Some(3_000),
+            slice_us: None,
+            packages: Vec::new(),
+            network: NetworkSpecFile::default(),
+            faults: Vec::new(),
+            nemesis: None,
+            nodes: vec![n0],
+        };
+        let spec_src = serde_json::to_string(&spec).unwrap();
+        let opts = ClusterRunOptions {
+            seed: 1,
+            schedule,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            ..ClusterRunOptions::default()
+        };
+
+        let prep_a = prepare_cluster(
+            &tmp_a.home,
+            &guest,
+            &spec,
+            PathBuf::from(".").as_path(),
+            &spec_src,
+            &opts,
+        )
+        .expect("prepare run_a under non-zero schedule");
+        let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None)
+            .expect("record run_a under non-zero schedule");
+        let prep_b = prepare_cluster(
+            &tmp_b.home,
+            &guest,
+            &spec,
+            PathBuf::from(".").as_path(),
+            &spec_src,
+            &opts,
+        )
+        .expect("prepare run_b under non-zero schedule");
+        let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None)
+            .expect("record run_b under non-zero schedule");
+        assert_eq!(
+            run_a.manifest.trace_hash, run_b.manifest.trace_hash,
+            "two fresh schedule={schedule} runs must produce identical trace_hash"
+        );
+
+        for attempt in 1..=5 {
+            let rep = run_a
+                .replay(&tmp_a.home, CompareMachine::Every)
+                .expect("replay under non-zero schedule");
+            assert!(
+                rep.identical,
+                "schedule={schedule} replay attempt {attempt}/5 diverged: {rep:?}"
+            );
+            assert!(
+                rep.keyframes_compared >= 2,
+                "expected >= 2 keyframes compared for schedule={schedule}, got {}",
+                rep.keyframes_compared
+            );
+        }
+    }
+
+    // Two-node virtio-net RPC workload under schedule=1 with mid-run snapshot
+    // restore and repeated CompareMachine::Every replays: exercises concurrent
+    // Falsum SPI and VirtIO-NET SPI arrival (single-SPI-in-flight serialization).
+    const PEER_SCRIPT: &str = include_str!("guest/schedule_irq_net_peer.sh");
+    const DRIVER_SCRIPT: &str = include_str!("guest/schedule_irq_net_driver.sh");
+    let net_tmp = TempHome::new("sched-irq-net-det");
+    let mut svc = node_spec("svc", "10.0.0.1", "service", "true", 0, 0);
+    svc.command = vec!["/bin/sh".into(), "/tmp/schedule_irq_net_peer.sh".into()];
+    svc.files = vec![falsum_trace::cluster::NodeFileSpec {
+        path: "/tmp/schedule_irq_net_peer.sh".into(),
+        contents: PEER_SCRIPT.into(),
+    }];
+    let mut drv = node_spec("driver", "10.0.0.2", "driver", "true", 0, 0);
+    drv.command = vec!["/bin/sh".into(), "/tmp/schedule_irq_net_driver.sh".into()];
+    drv.files = vec![falsum_trace::cluster::NodeFileSpec {
+        path: "/tmp/schedule_irq_net_driver.sh".into(),
+        contents: DRIVER_SCRIPT.into(),
+    }];
+    let net_spec = ClusterSpecFile {
+        name: "sched-irq-net-det".into(),
+        mem_mib: Some(96),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(2),
+            latency_us: None,
+            jitter_ms: Some(1),
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![svc, drv],
+    };
+    let net_opts = ClusterRunOptions {
+        seed: 1,
+        schedule: 1,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        net_tmp.home.clone(),
+        &guest,
+        &net_spec,
+        PathBuf::from(".").as_path(),
+        &net_opts,
+    )
+    .expect("start 2-node net schedule=1 session");
+    session
+        .advance(Some(400_000_000), None, None)
+        .expect("advance 400ms before snapshot");
+    let snap = session
+        .snapshot(Some("mid-sched-net".into()))
+        .expect("capture mid-run snapshot under schedule=1");
+    let exit1 = session
+        .wait_exit(Some("driver"), Some(10_000_000_000), None)
+        .expect("wait driver exit before restore");
+    assert!(exit1.exited && exit1.exit_code == Some(0), "{exit1:?}");
+    let (logs1, _) = session
+        .logs("driver", falsum_core::cluster_session::LogStream::Output, 0)
+        .expect("read driver logs before restore");
+    assert!(
+        logs1.iter().any(|l| l.contains("SCHEDULE_IRQ_NET_OK")),
+        "missing marker in logs1: {logs1:?}"
+    );
+    session
+        .restore(&snap.0)
+        .expect("restore mid-run snapshot under schedule=1");
+    let exit2 = session
+        .wait_exit(Some("driver"), Some(10_000_000_000), None)
+        .expect("wait driver exit after restore");
+    assert!(exit2.exited && exit2.exit_code == Some(0), "{exit2:?}");
+    let (logs2, _) = session
+        .logs("driver", falsum_core::cluster_session::LogStream::Output, 0)
+        .expect("read driver logs after restore");
+    assert_eq!(logs1, logs2, "mid-run snapshot restore diverged under schedule=1");
+    let net_run = session.finish(None, None).expect("finish 2-node net session");
+    for attempt in 1..=5 {
+        let rep = net_run
+            .replay(&net_tmp.home, CompareMachine::Every)
+            .expect("replay 2-node net schedule=1");
+        assert!(
+            rep.identical,
+            "2-node net schedule=1 replay attempt {attempt}/5 diverged: {rep:?}"
+        );
+    }
+}
