@@ -1131,8 +1131,8 @@ mod tests {
         assert_eq!(v3::L1, 0x2008_0140);
         assert_eq!(v3::L2, 0x0200_6140);
         assert_eq!(v3::L3, 0x0080_8140);
-        assert_eq!(&v3::BRAND[..31], b"Falsum x86-64-v3 virtual CPU");
-        assert!(v3::BRAND[31..].iter().all(|&b| b == 0));
+        assert_eq!(&v3::BRAND[..28], b"Falsum x86-64-v3 virtual CPU");
+        assert!(v3::BRAND[28..].iter().all(|&b| b == 0));
         assert_eq!(Features::V3.leaf7_ebx & ERMS, ERMS);
 
         // The leaves the v3 model builds carry those values.
@@ -1187,9 +1187,10 @@ mod tests {
             }
         }
         assert_eq!(
-            &v3_compat::BRAND[..38],
+            &v3_compat::BRAND[..35],
             b"Falsum x86-64-v3-compat virtual CPU"
         );
+        assert!(v3_compat::BRAND[35..].iter().all(|&b| b == 0));
     }
 
     #[test]
