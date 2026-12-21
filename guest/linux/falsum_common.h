@@ -178,7 +178,9 @@ static_assert(offsetof(struct falsum_shared, trace_flags) == 3668);
  * switches on an older monitor that cannot decode FALSUM_IO_SWITCH (#3019).
  */
 #define FALSUM_TRACE_FLAG_BUFFER_SWITCH		BIT(0)
+#define FALSUM_TRACE_FLAG_DEFERRED_IRQ		BIT(1)
 #define FALSUM_TRACE_CAP_BUFFER_SWITCH		BIT(16)
+#define FALSUM_TRACE_CAP_DEFERRED_IRQ		BIT(17)
 
 /*
  * Presence-only syscall coverage shared-memory table.
@@ -241,6 +243,7 @@ static_assert(offsetof(struct falsum_syscall_cov, l2) == 64 + FALSUM_SYSCALL_L1_
 /* BIT(3) was legacy PV console input; console I/O now uses virtio-console. */
 #define FALSUM_PENDING_STALL	BIT(4)	/* stall the running task stall_ns */
 #define FALSUM_PENDING_RESEED	BIT(5)	/* reseed the RNG from reseed */
+#define FALSUM_PENDING_VIRTIO	BIT(8)	/* one or more deferred VirtIO SPIs pending */
 
 #define FALSUM_IO_BUF_SIZE	(1024 * 1024)
 

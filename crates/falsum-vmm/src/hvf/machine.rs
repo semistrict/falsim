@@ -48,6 +48,7 @@ const HVC_EXIT: u16 = pv::PORT_EXIT;
 const HVC_SETUP: u16 = pv::PORT_SETUP;
 const HVC_SERIAL: u16 = pv::PORT_COM1;
 const HVC_IRQ_ACK: u16 = pv::HVC_IRQ_ACK;
+const HVC_IRQ_POLL: u16 = pv::HVC_IRQ_POLL;
 
 /// Whether a run on this Apple Silicon host reserves the extras slot.
 pub fn extras_for(cpu: crate::CpuModel) -> Result<crate::Extras> {
@@ -98,6 +99,11 @@ pub struct Machine {
     pub(crate) virtio_blk: Option<crate::virtio_blk::VirtioBlk>,
     pub(crate) virtio_console: Option<crate::virtio_console::VirtioConsole>,
     pub(crate) virtio_rng: Option<crate::virtio_rng::VirtioRng>,
+    /// Bitmask (`1 << (intid - 32)`) of VirtIO GIC SPIs currently asserted.
+    /// Used under `deferred_irq` to guarantee at most one SPI is asserted in
+    /// the GIC at a time so a second SPI can never remain asserted across a
+    /// softirq `MSR DAIFClr` unmask.
+    pub(crate) asserted_virtio_spis: u16,
 }
 
 impl Drop for Machine {
@@ -288,6 +294,7 @@ impl Machine {
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == crate::ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
+                deferred_irq: false,
                 poisoned: None,
             },
             _tlbi_trampoline: tlbi_trampoline,
@@ -318,6 +325,7 @@ impl Machine {
             virtio_blk,
             virtio_console,
             virtio_rng,
+            asserted_virtio_spis: 0,
         })
     }
 
@@ -562,7 +570,7 @@ impl Machine {
             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
         }
         if outcome.irq_level {
-            self.vm.set_gic_spi(VIRTIO_VSOCK_SPI_INTID, true)?;
+            self.set_virtio_spi_level(VIRTIO_VSOCK_SPI_INTID, true)?;
         }
         if outcome.woke {
             self.dev.idle = false;
@@ -577,7 +585,7 @@ impl Machine {
                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
             }
             if outcome.irq_level {
-                self.vm.set_gic_spi(VIRTIO_NET_SPI_INTID, true)?;
+                self.set_virtio_spi_level(VIRTIO_NET_SPI_INTID, true)?;
                 self.dev.idle = false;
             }
             return Ok(delivered);
@@ -637,10 +645,11 @@ impl Machine {
                     self.checkpoints.since.insert(page as u32);
                 }
             }
+            let con_pending = con.irq_pending();
             if outcome.irq_level {
-                self.vm.set_gic_spi(VIRTIO_CONSOLE_SPI_INTID, true)?;
+                self.set_virtio_spi_level(VIRTIO_CONSOLE_SPI_INTID, true)?;
             }
-            self.dev.virtio_console_pending = con.irq_pending();
+            self.dev.virtio_console_pending = con_pending;
             self.dev.idle = false;
             return Ok(());
         }
@@ -703,7 +712,7 @@ impl Machine {
                         self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                     }
                     if outcome.irq_level {
-                        self.vm.set_gic_spi(VIRTIO_INPUT_PTR_SPI_INTID, true)?;
+                        self.set_virtio_spi_level(VIRTIO_INPUT_PTR_SPI_INTID, true)?;
                     }
                 }
             }
@@ -715,7 +724,7 @@ impl Machine {
                         self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                     }
                     if outcome.irq_level {
-                        self.vm.set_gic_spi(VIRTIO_INPUT_KBD_SPI_INTID, true)?;
+                        self.set_virtio_spi_level(VIRTIO_INPUT_KBD_SPI_INTID, true)?;
                     }
                 }
             }
@@ -953,9 +962,13 @@ impl Machine {
                 let imm = (ex.syndrome & 0xffff) as u16;
                 if imm == HVC_IRQ_ACK {
                     self.irq_pending = false;
-                    if self.vm.el2_enabled() {
+                    if self.vm.gic_enabled() {
                         self.vm.set_gic_spi(FALSUM_GIC_SPI_INTID, false)?;
                     }
+                    return Ok(ExitAction::Continue);
+                }
+                if imm == HVC_IRQ_POLL {
+                    self.handle_irq_poll()?;
                     return Ok(ExitAction::Continue);
                 }
                 let arg = self.vcpu.get_reg(sys::HV_REG_X0)?;
@@ -1024,6 +1037,10 @@ impl Machine {
                         if self.vm.gic_enabled() {
                             self.vm.set_gic_spi(FALSUM_GIC_SPI_INTID, false)?;
                         }
+                        return Ok(ExitAction::Continue);
+                    }
+                    if is_write && port == HVC_IRQ_POLL {
+                        self.handle_irq_poll()?;
                         return Ok(ExitAction::Continue);
                     }
                     self.dev.step += 1;
@@ -1116,7 +1133,7 @@ impl Machine {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
                         if let Some(level) = outcome.irq_level {
-                            self.vm.set_gic_spi(VIRTIO_FS_SPI_INTID, level)?;
+                            self.set_virtio_spi_level(VIRTIO_FS_SPI_INTID, level)?;
                         }
                     } else if srt < 31
                         && let Some(vfs) = self.virtio_fs.as_ref()
@@ -1150,7 +1167,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                         }
-                        self.vm.set_gic_spi(VIRTIO_VSOCK_SPI_INTID, outcome.irq_level)?;
+                        self.set_virtio_spi_level(VIRTIO_VSOCK_SPI_INTID, outcome.irq_level)?;
                     } else if srt < 31
                         && let Some(vsock) = self.virtio_vsock.as_ref()
                     {
@@ -1331,7 +1348,7 @@ impl Machine {
                         if self.dev.dirty_log_enabled {
                             self.dev.monitor_dirty_pages.extend(dirty);
                         }
-                        self.vm.set_gic_spi(spi, level)?;
+                        self.set_virtio_spi_level(spi, level)?;
                         if blk_delay_ns > 0 {
                             self.dev.clock.now =
                                 self.dev.clock.now.saturating_add(blk_delay_ns);
@@ -1635,10 +1652,11 @@ impl Machine {
                     self.checkpoints.since.insert(page as u32);
                 }
             }
+            let con_pending = con.irq_pending();
             if outcome.irq_level {
-                self.vm.set_gic_spi(VIRTIO_CONSOLE_SPI_INTID, true)?;
+                self.set_virtio_spi_level(VIRTIO_CONSOLE_SPI_INTID, true)?;
             }
-            self.dev.virtio_console_pending = con.irq_pending();
+            self.dev.virtio_console_pending = con_pending;
             return Ok(false);
         }
         if self.dev.input_sent {
@@ -1679,6 +1697,109 @@ impl Machine {
         Ok(())
     }
 
+    pub(crate) fn guest_irqs_masked(&self) -> Result<bool> {
+        let cpsr = self.vcpu.get_reg(sys::HV_REG_CPSR)?;
+        Ok((cpsr & (1 << 7)) != 0)
+    }
+
+    fn mark_shared_page_dirty(&mut self, shared: u64) {
+        if self.dirty_log == DirtyLog::On
+            && let Some(off) = shared.checked_sub(RAM_BASE)
+        {
+            let page = (off as usize) / PAGE_SIZE;
+            self.dev.monitor_dirty_pages.insert(page);
+            self.checkpoints.since.insert(page as u32);
+        }
+    }
+
+    /// Asserts or deasserts a VirtIO GIC SPI. Under `deferred_irq`, assertions
+    /// are deferred into `falsum_shared.pending` (`PENDING_VIRTIO`) whenever
+    /// `DAIF.I == 1` or another SPI is already asserted in the GIC, so at most
+    /// one SPI is ever asserted at once and none can linger across `MSR DAIF`.
+    pub(crate) fn set_virtio_spi_level(&mut self, spi: u32, level: bool) -> Result<()> {
+        if !self.vm.gic_enabled() {
+            return Ok(());
+        }
+        let bit = 1u16 << (spi - 32);
+        if !level {
+            self.asserted_virtio_spis &= !bit;
+            return self.vm.set_gic_spi(spi, false);
+        }
+        let other_asserted = self.irq_pending || (self.asserted_virtio_spis & !bit) != 0;
+        if self.dev.deferred_irq && (self.guest_irqs_masked()? || other_asserted) {
+            if let Some(shared) = self.dev.shared {
+                let at = shared + pv::SHARED_PENDING;
+                let mut pending = [0u8; 4];
+                self.dev.ram_read(at, &mut pending)?;
+                let next = u32::from_le_bytes(pending) | pv::PENDING_VIRTIO;
+                self.dev.ram_write(at, &next.to_le_bytes())?;
+                self.mark_shared_page_dirty(shared);
+            }
+            return Ok(());
+        }
+        self.asserted_virtio_spis |= bit;
+        self.vm.set_gic_spi(spi, true)
+    }
+
+    /// Delivers at most one deferred Falsum or VirtIO interrupt once the guest
+    /// unmasks IRQs (`DAIF.I == 0`) and writes `MMIO_IRQ_POLL`. Any remaining
+    /// pending SPI stays recorded in `falsum_shared.pending` until the first
+    /// IRQ completes and the guest polls again.
+    fn handle_irq_poll(&mut self) -> Result<()> {
+        if self.guest_irqs_masked()? || self.irq_pending || self.asserted_virtio_spis != 0 {
+            return Ok(());
+        }
+        let Some(shared) = self.dev.shared else {
+            return Ok(());
+        };
+        let at = shared + pv::SHARED_PENDING;
+        let mut raw = [0u8; 4];
+        self.dev.ram_read(at, &mut raw)?;
+        let pending = u32::from_le_bytes(raw);
+        let has_virtio = (pending & pv::PENDING_VIRTIO) != 0;
+        let falsum_bits = pending & !pv::PENDING_VIRTIO;
+        if falsum_bits != 0 {
+            // Assert only the Falsum SPI now; keep PENDING_VIRTIO set if any
+            // VirtIO SPI is also pending so it is delivered cleanly after this
+            // IRQ finishes without racing across softirq MSR DAIFClr.
+            self.irq_pending = true;
+            if self.vm.gic_enabled() {
+                self.vm.set_gic_spi(FALSUM_GIC_SPI_INTID, true)?;
+            }
+            return Ok(());
+        }
+        if has_virtio && self.vm.gic_enabled() {
+            let spis = [
+                (VIRTIO_FS_SPI_INTID, self.virtio_fs.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_VSOCK_SPI_INTID, self.virtio_vsock.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_NET_SPI_INTID, self.virtio_net.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_GPU_SPI_INTID, self.virtio_gpu.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_INPUT_PTR_SPI_INTID, self.virtio_input_ptr.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_INPUT_KBD_SPI_INTID, self.virtio_input_kbd.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_BLK_SPI_INTID, self.virtio_blk.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_CONSOLE_SPI_INTID, self.virtio_console.as_ref().is_some_and(|d| d.irq_pending())),
+                (VIRTIO_RNG_SPI_INTID, self.virtio_rng.as_ref().is_some_and(|d| d.irq_pending())),
+            ];
+            let mut active = spis.into_iter().filter_map(|(spi, on)| on.then_some(spi));
+            if let Some(first_spi) = active.next() {
+                let more_virtio = active.next().is_some();
+                if !more_virtio {
+                    self.dev.ram_write(at, &0u32.to_le_bytes())?;
+                    self.mark_shared_page_dirty(shared);
+                }
+                self.asserted_virtio_spis |= 1u16 << (first_spi - 32);
+                self.vm.set_gic_spi(first_spi, true)?;
+            } else {
+                self.dev.ram_write(at, &0u32.to_le_bytes())?;
+                self.mark_shared_page_dirty(shared);
+            }
+        } else if has_virtio {
+            self.dev.ram_write(at, &0u32.to_le_bytes())?;
+            self.mark_shared_page_dirty(shared);
+        }
+        Ok(())
+    }
+
     fn inject(&mut self, reasons: u32) -> Result<bool> {
         let Some(shared) = self.dev.shared else {
             return Ok(false);
@@ -1688,6 +1809,13 @@ impl Machine {
         self.dev.ram_read(at, &mut pending)?;
         let pending = u32::from_le_bytes(pending) | reasons;
         self.dev.ram_write(at, &pending.to_le_bytes())?;
+        self.mark_shared_page_dirty(shared);
+        if self.dev.deferred_irq
+            && (self.guest_irqs_masked()? || self.asserted_virtio_spis != 0)
+        {
+            self.dev.idle = false;
+            return Ok(true);
+        }
         self.irq_pending = true;
         if self.vm.gic_enabled() {
             self.vm.set_gic_spi(FALSUM_GIC_SPI_INTID, true)?;

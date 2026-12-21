@@ -1111,6 +1111,11 @@ pub(crate) struct Devices {
     /// True when this recording/config opts into negotiated cluster exit
     /// fast-path hints (`clock_stride` and buffered `FALSUM_IO_SWITCH`).
     pub fast_cluster_exits: bool,
+    /// True when ARM64 deferred IRQ polling (`TRACE_FLAG_DEFERRED_IRQ`) was
+    /// negotiated with the guest during `PORT_SETUP` (or restored from a
+    /// keyframe). When true, the monitor defers asserting IRQ lines while
+    /// `DAIF.I == 1` and raises them synchronously on `HVC_IRQ_POLL`.
+    pub deferred_irq: bool,
     /// Set if an unrecoverable rollback failure left vCPU/device state
     /// inconsistent with RAM; blocks all subsequent execution or capture (#3021).
     pub poisoned: Option<String>,
@@ -1574,6 +1579,7 @@ impl Machine {
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
+                deferred_irq: false,
                 poisoned: None,
             },
             pmem,
@@ -3528,24 +3534,27 @@ impl Devices {
                 self.ram_write(shared + pv::SHARED_COV_ADDR, &cov_addr.to_le_bytes())?;
                 self.ram_write(shared + pv::SHARED_COV_SIZE, &cov_size.to_le_bytes())?;
                 let guest_caps = self.guest_trace_flags(shared)?;
+                let mut active_flags = 0u32;
+                let mut clock_stride = 0u32;
                 if self.fast_cluster_exits
                     && self.cluster_mode
                     && self.clock_is_exits
                     && (guest_caps & pv::TRACE_CAP_BUFFER_SWITCH != 0)
                 {
-                    self.ram_write(
-                        shared + pv::SHARED_CLOCK_STRIDE,
-                        &pv::CLUSTER_EXITS_CLOCK_STRIDE.to_le_bytes(),
-                    )?;
-                    self.ram_write(
-                        shared + pv::SHARED_TRACE_FLAGS,
-                        &pv::TRACE_FLAG_BUFFER_SWITCH.to_le_bytes(),
-                    )?;
-                } else if guest_caps != 0 {
-                    // Clear guest-advertised capability bits when fast exits are
-                    // off, without modifying reserved bytes on legacy v8 guests.
-                    self.ram_write(shared + pv::SHARED_CLOCK_STRIDE, &0u32.to_le_bytes())?;
-                    self.ram_write(shared + pv::SHARED_TRACE_FLAGS, &0u32.to_le_bytes())?;
+                    clock_stride = pv::CLUSTER_EXITS_CLOCK_STRIDE;
+                    active_flags |= pv::TRACE_FLAG_BUFFER_SWITCH;
+                }
+                #[cfg(target_arch = "aarch64")]
+                if guest_caps & pv::TRACE_CAP_DEFERRED_IRQ != 0 {
+                    active_flags |= pv::TRACE_FLAG_DEFERRED_IRQ;
+                }
+                self.deferred_irq = active_flags & pv::TRACE_FLAG_DEFERRED_IRQ != 0;
+                if active_flags != 0 || guest_caps != 0 {
+                    // Always write both knobs when the guest advertised any
+                    // capability bits so unused capability bits are cleared
+                    // without modifying reserved bytes on legacy v8 guests.
+                    self.ram_write(shared + pv::SHARED_CLOCK_STRIDE, &clock_stride.to_le_bytes())?;
+                    self.ram_write(shared + pv::SHARED_TRACE_FLAGS, &active_flags.to_le_bytes())?;
                 }
                 self.shared = Some(shared);
                 self.io = Some(falsum_trace::io_records::Encoder::new());
@@ -3999,6 +4008,7 @@ mod tests {
             virtio_blk_enabled: false,
             clock_is_exits: false,
             fast_cluster_exits: false,
+            deferred_irq: false,
             poisoned: None,
         }
     }

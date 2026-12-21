@@ -110,7 +110,11 @@ void __init falsum_common_init_shared(void)
 	 * unless a capable monitor explicitly enables FALSUM_TRACE_FLAG_BUFFER_SWITCH
 	 * during PORT_SETUP (#3019).
 	 */
-	falsum_shared.trace_flags = FALSUM_TRACE_CAP_BUFFER_SWITCH;
+	falsum_shared.trace_flags = FALSUM_TRACE_CAP_BUFFER_SWITCH
+#ifdef CONFIG_ARM64
+				  | FALSUM_TRACE_CAP_DEFERRED_IRQ
+#endif
+				  ;
 }
 
 enum falsum_io_kind {

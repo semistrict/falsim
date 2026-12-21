@@ -2235,6 +2235,8 @@ fn warm_root_cache_key_with_digests(
     h.update(serde_json::to_string(&base_config.network)?.as_bytes());
     h.update(&falsum_vmm::pv::CLUSTER_EXITS_CLOCK_STRIDE.to_le_bytes());
     h.update(&falsum_vmm::pv::TRACE_FLAG_BUFFER_SWITCH.to_le_bytes());
+    #[cfg(target_arch = "aarch64")]
+    h.update(&falsum_vmm::pv::TRACE_FLAG_DEFERRED_IRQ.to_le_bytes());
     if base_config
         .nodes
         .iter()
