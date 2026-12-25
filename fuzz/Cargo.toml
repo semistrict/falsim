@@ -3,7 +3,7 @@
 # the ELF files it maps. A workspace of its own, outside the engine's, so
 # its dependencies and builds stay out of the engine's (see README.md).
 [package]
-name = "falsum-fuzz"
+name = "falsim-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -15,8 +15,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-falsum-core = { path = "../crates/falsum-core" }
-falsum-trace = { path = "../crates/falsum-trace" }
+falsim-core = { path = "../crates/falsim-core" }
+falsim-trace = { path = "../crates/falsim-trace" }
 
 [[bin]]
 name = "trace"

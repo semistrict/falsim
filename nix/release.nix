@@ -1,10 +1,10 @@
 # `nix build .#release`: the command's release asset, for people without
-# Nix. It holds a static falsum, the guest kernel (its vmlinux, which the
-# VM boots and `falsum gdb` reads) and initramfs, the kernel's gdb
+# Nix. It holds a static falsim, the guest kernel (its vmlinux, which the
+# VM boots and `falsim gdb` reads) and initramfs, the kernel's gdb
 # scripts, static mkfs.erofs and
-# GNU tar for building input images, static dump.erofs for `falsum gdb` to
-# read files out of them, and a launcher that points falsum at all of
-# them. The host needs only /dev/kvm; `falsum nix` also needs nix on PATH.
+# GNU tar for building input images, static dump.erofs for `falsim gdb` to
+# read files out of them, and a launcher that points falsim at all of
+# them. The host needs only /dev/kvm; `falsim nix` also needs nix on PATH.
 #
 # The file and the directory it unpacks to carry no version, so the
 # release workflow's assets have the same URL under releases/latest.
@@ -26,18 +26,18 @@ let
   static = rust.craneLibStatic.buildPackage (
     rust.engine
     // {
-      pname = "falsum-static";
+      pname = "falsim-static";
       cargoArtifacts = rust.craneLibStatic.buildDepsOnly (
         rust.engine
         // {
-          pname = "falsum-static";
+          pname = "falsim-static";
           doCheck = false;
         }
       );
       # The unit tests run in the dynamically linked package.
       doCheck = false;
-      # The commit, for `falsum --version`, as in nix/falsum.nix.
-      FALSUM_COMMIT = commit;
+      # The commit, for `falsim --version`, as in nix/falsim.nix.
+      FALSIM_COMMIT = commit;
     }
   );
 
@@ -47,7 +47,7 @@ let
   # files larger than a CI runner's free disk, so the tests are skipped.
   staticTar = (pkgs.pkgsStatic.gnutar.override { acl = null; }).overrideAttrs { doCheck = false; };
 
-  # Named for `falsum gdb` without being shipped: on a host with Nix, the
+  # Named for `falsim gdb` without being shipped: on a host with Nix, the
   # kernel's DWARF and the debuginfod server are fetched from the binary
   # caches the first time someone debugs. Without Nix, the kernel's DWARF
   # and sources are a release asset of their own (nix/release-debug.nix),
@@ -55,49 +55,49 @@ let
   kernelDebug = builtins.unsafeDiscardStringContext "${kernel.debug}";
   debuginfod = builtins.unsafeDiscardStringContext (lib.getExe nixseparatedebuginfod2);
 
-  launcher = pkgs.writeText "falsum" ''
+  launcher = pkgs.writeText "falsim" ''
     #!/bin/sh
-    # Points falsum at the guest shipped next to it, unless the environment
+    # Points falsim at the guest shipped next to it, unless the environment
     # already names one, and puts the shipped tools first on PATH. The
     # kernel's DWARF is the debug release unpacked next to this one when
     # it is there, else the kernel's debug output in the store.
     here=$(dirname "$(readlink -f "$0")")
-    PATH="$here/../libexec/falsum-tools:$PATH"
+    PATH="$here/../libexec/falsim-tools:$PATH"
     export PATH
-    : "''${FALSUM_KERNEL:=$here/../share/falsum/${bootImage}}"
-    : "''${FALSUM_INITRD:=$here/../share/falsum/initrd}"
-    debug=$(readlink -f "$here/../../falsum-debug-${system}")
-    if [ -z "''${FALSUM_KERNEL_DEBUG:-}" ] && [ -e "$debug/lib/debug/vmlinux" ]; then
-      FALSUM_KERNEL_DEBUG=$debug
+    : "''${FALSIM_KERNEL:=$here/../share/falsim/${bootImage}}"
+    : "''${FALSIM_INITRD:=$here/../share/falsim/initrd}"
+    debug=$(readlink -f "$here/../../falsim-debug-${system}")
+    if [ -z "''${FALSIM_KERNEL_DEBUG:-}" ] && [ -e "$debug/lib/debug/vmlinux" ]; then
+      FALSIM_KERNEL_DEBUG=$debug
     fi
-    : "''${FALSUM_KERNEL_DEBUG:=${kernelDebug}}"
-    : "''${FALSUM_DEBUGINFOD:=${debuginfod}}"
-    export FALSUM_KERNEL FALSUM_INITRD FALSUM_KERNEL_DEBUG FALSUM_DEBUGINFOD
-    exec "$here/../libexec/falsum" "$@"
+    : "''${FALSIM_KERNEL_DEBUG:=${kernelDebug}}"
+    : "''${FALSIM_DEBUGINFOD:=${debuginfod}}"
+    export FALSIM_KERNEL FALSIM_INITRD FALSIM_KERNEL_DEBUG FALSIM_DEBUGINFOD
+    exec "$here/../libexec/falsim" "$@"
   '';
 in
-pkgs.runCommand "falsum-release" { } ''
-  dir=falsum-${system}
-  mkdir -p $dir/bin $dir/libexec $dir/share/falsum
-  cp ${static}/bin/falsum $dir/libexec/falsum
-  mkdir -p $dir/libexec/falsum-tools
+pkgs.runCommand "falsim-release" { } ''
+  dir=falsim-${system}
+  mkdir -p $dir/bin $dir/libexec $dir/share/falsim
+  cp ${static}/bin/falsim $dir/libexec/falsim
+  mkdir -p $dir/libexec/falsim-tools
   cp ${pkgs.pkgsStatic.erofs-utils}/bin/mkfs.erofs ${pkgs.pkgsStatic.erofs-utils}/bin/dump.erofs \
-    ${staticTar}/bin/tar $dir/libexec/falsum-tools/
-  install -m 755 ${launcher} $dir/bin/falsum
+    ${staticTar}/bin/tar $dir/libexec/falsim-tools/
+  install -m 755 ${launcher} $dir/bin/falsim
   cp -r ${kernel}/vmlinux ${lib.optionalString (bootImage != "vmlinux") "${kernel}/${bootImage}"} \
     ${kernel}/vmlinux-gdb.py ${kernel}/scripts \
-    ${guest.initrd}/initrd $dir/share/falsum/
-  chmod -R u+w $dir/share/falsum
+    ${guest.initrd}/initrd $dir/share/falsim/
+  chmod -R u+w $dir/share/falsim
   cp ${../LICENSE} $dir/LICENSE
 
   # Completions and man pages where a prefix keeps them, which man finds
   # from bin on PATH.
   mkdir -p $dir/share/man/man1 $dir/share/bash-completion/completions \
     $dir/share/zsh/site-functions $dir/share/fish/vendor_completions.d
-  ${static}/bin/falsum generate man $dir/share/man/man1
-  ${static}/bin/falsum generate completions bash > $dir/share/bash-completion/completions/falsum
-  ${static}/bin/falsum generate completions zsh > $dir/share/zsh/site-functions/_falsum
-  ${static}/bin/falsum generate completions fish > $dir/share/fish/vendor_completions.d/falsum.fish
+  ${static}/bin/falsim generate man $dir/share/man/man1
+  ${static}/bin/falsim generate completions bash > $dir/share/bash-completion/completions/falsim
+  ${static}/bin/falsim generate completions zsh > $dir/share/zsh/site-functions/_falsim
+  ${static}/bin/falsim generate completions fish > $dir/share/fish/vendor_completions.d/falsim.fish
 
   mkdir -p $out
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1 \

@@ -1,4 +1,4 @@
-# Falsum documentation
+# Falsim documentation
 
 1. [Tutorial: a flaky Nix build](tutorial-nix.md): install, find the
    interleaving that breaks a derivation's tests, look at it step by step,
@@ -6,14 +6,14 @@
 2. [Tutorial: a flaky test in a container](tutorial-container.md): the same
    with a Docker image and no Nix.
 3. [Tutorial: property-based testing](tutorial-properties.md): properties,
-   assertions from inside the program with the Falsum SDK, and seeds.
+   assertions from inside the program with the Falsim SDK, and seeds.
 4. [Tutorial: schedule points](tutorial-points.md): one line that puts a
    thread switch where no system call is.
 5. [Tutorial: reproducible builds](tutorial-repro.md): build under several
    seeds and directory orders, see what differs, and find the program that
    wrote it.
 6. [Tutorial: deterministic derivations](tutorial-derivations.md): have Nix
-   pin a build's environment with `inFalsum` and check that a rebuild
+   pin a build's environment with `inFalsim` and check that a rebuild
    produces the same bytes.
 7. [Tutorial: advanced features](tutorial-advanced.md): the rest of the tools,
    recipe by recipe.

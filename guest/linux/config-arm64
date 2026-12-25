@@ -1,17 +1,17 @@
-# Minimal, deterministic kernel configuration for the ARM64 Falsum guest
+# Minimal, deterministic kernel configuration for the ARM64 Falsim guest
 # (shared by macOS Hypervisor.framework and Linux ARM64 KVM), merged over
 # `make allnoconfig` so no board/SoC drivers or host-time peripherals sneak in.
 
 CONFIG_EXPERT=y
 CONFIG_64BIT=y
 
-# 4 KiB guest pages (matches Falsum's 4 KiB page store and page-table walker).
+# 4 KiB guest pages (matches Falsim's 4 KiB page store and page-table walker).
 CONFIG_ARM64_4K_PAGES=y
 CONFIG_ARM64_VA_BITS_48=y
 # CONFIG_RANDOMIZE_BASE is not set
 
-# Falsum ARM64 paravirtual platform (MMIO at 0x0900_0000 + virtual IRQ).
-CONFIG_FALSUM_GUEST=y
+# Falsim ARM64 paravirtual platform (MMIO at 0x0900_0000 + virtual IRQ).
+CONFIG_FALSIM_GUEST=y
 CONFIG_OF=y
 CONFIG_PRINTK=y
 CONFIG_BUG=y
@@ -29,7 +29,7 @@ CONFIG_INPUT=y
 CONFIG_INPUT_EVDEV=y
 # CONFIG_FRAMEBUFFER_CONSOLE is not set
 
-# Tracing infrastructure required by Falsum's sched/signal/syscall tracepoints
+# Tracing infrastructure required by Falsim's sched/signal/syscall tracepoints
 # and Go GC uprobes (kernel/events/uprobes.c requires PERF_EVENTS; ARM_PMU stays off).
 CONFIG_PERF_EVENTS=y
 CONFIG_FTRACE=y
@@ -156,7 +156,7 @@ CONFIG_NFT_FIB_IPV6=y
 CONFIG_CMDLINE="sysctl.vm.compaction_proactiveness=0 sysctl.vm.overcommit_memory=1"
 
 # Everything built in, no PMU/ACPI/PCI/watchdogs, and no kexec (a derivation
-# with falsumBoot runs its builder as root and must not replace the guest
+# with falsimBoot runs its builder as root and must not replace the guest
 # kernel).
 # CONFIG_MODULES is not set
 # CONFIG_KEXEC is not set

@@ -4,7 +4,7 @@
 Runs inside the `client` VM (10.0.0.2):
   1. Waits for the `server` VM (10.0.0.1:8000) to come up.
   2. Starts seatd + labwc on /dev/dri/card0 when `display=True` so Chromium paints
-     deterministically into Falsum's framebuffer (or falls back to headless).
+     deterministically into Falsim's framebuffer (or falls back to headless).
   3. Opens `http://10.0.0.1:8000/client`, waits for fonts + initial paint, and
      parks at `dispatch` so the host snapshots once.
   4. When released with a scenario payload (`buggy` or `fixed`), sends wheel
@@ -31,7 +31,7 @@ from guest_common import (
     bootstrap_playwright_env,
     chromium_launch_args,
     pack_dir_to_tar,
-    falsum_barrier,
+    falsim_barrier,
     start_wayland_compositor,
     wait_for_http,
 )
@@ -75,7 +75,7 @@ def main() -> None:
         page.evaluate("() => window.__scrollClient.waitReady()")
         print("CLIENT_CHROMIUM_READY", flush=True)
 
-        cfg = falsum_barrier("dispatch")
+        cfg = falsim_barrier("dispatch")
         if isinstance(cfg, str):
             cfg = json.loads(cfg) if cfg.strip() else {}
         cfg = cfg or {}
@@ -195,7 +195,7 @@ def main() -> None:
             f"final_srv_y={sync_summary['final_srv_y']}",
             flush=True,
         )
-        falsum_barrier(
+        falsim_barrier(
             "client_done",
             {
                 "mode": mode,

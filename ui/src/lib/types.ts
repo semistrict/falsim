@@ -31,10 +31,10 @@ export interface OciCachedImage {
 
 export interface HostEnvironment {
   version: string;
-  falsumBin: string;
+  falsimBin: string;
   kernelPath: string | null;
   initrdPath: string | null;
-  falsumHome: string;
+  falsimHome: string;
   repoRoot: string;
   grpcAddress: string | null;
   grpcOk: boolean;

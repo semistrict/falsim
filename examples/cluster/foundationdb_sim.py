@@ -2,13 +2,13 @@
 """Deterministic FoundationDB 8.0.1 cluster simulation & real historical bug repros.
 
 Boots unmodified official FoundationDB 8.0.1 binaries (`fdbserver`, `fdbcli`,
-`libfdb_c.so`) inside multi-VM Falsum clusters across availability zones and
+`libfdb_c.so`) inside multi-VM Falsim clusters across availability zones and
 runs three real-world scenarios:
 
   1. `stale-peer` (default) - FoundationDB commit `eb5639a90e` (PR #13912 / #14050):
      7-VM cluster (`fdb1..fdb6` + `libfdb_c.so` client). Crashes the active
      Storage Server and compares `location_cache_peer_evictor_enabled=0` (buggy)
-     vs `1` (fixed) using Falsum's L2 switch trace (`c.net_events()`) and FDB
+     vs `1` (fixed) using Falsim's L2 switch trace (`c.net_events()`) and FDB
      client XML traces.
 
   2. `globalconfig-crash` - FoundationDB commit `f8e1e90a40` (PR #14196):
@@ -28,7 +28,7 @@ runs three real-world scenarios:
      (`--knob_peek_using_streaming=0`), clogs TLog <-> Storage Server links via
      `c.clog_link()`, and compares `--knob_peek_reply_timeout=0` (pre-fix
      wait-forever) against `--knob_peek_reply_timeout=2` (post-fix sender-side
-     peek retries observed directly on Falsum's virtual switch).
+     peek retries observed directly on Falsim's virtual switch).
 
   5. `subnet-prefix-bypass` - FoundationDB commit `be737227dc`:
      4-VM cluster (`fdb1..fdb3` + `client`). Starts `fdbserver` with invalid
@@ -67,11 +67,11 @@ SDK_DIR = REPO_ROOT / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("foundationdb")
 sys.path.insert(0, str(SDK_DIR))
 
-from falsum import Cluster
+from falsim import Cluster
 
 
 def resolve_fdb_erofs() -> str:
-    env_path = os.environ.get("FALSUM_FDB_EROFS")
+    env_path = os.environ.get("FALSIM_FDB_EROFS")
     if env_path:
         return env_path
     arch = platform.machine().lower()
@@ -82,7 +82,7 @@ def resolve_fdb_erofs() -> str:
     raise FileNotFoundError(
         f"FoundationDB EROFS image not found at {candidate}.\n"
         f"Build it with `examples/cluster/foundationdb/build_image.sh` or set "
-        f"`FALSUM_FDB_EROFS=/path/to/fdb.erofs`."
+        f"`FALSIM_FDB_EROFS=/path/to/fdb.erofs`."
     )
 
 
@@ -93,8 +93,8 @@ def guest_files(client_script: str) -> dict[str, str]:
             encoding="utf-8"
         ),
     }
-    for py in sorted((SDK_DIR / "falsum").glob("*.py")):
-        files[f"/build/falsum__{py.name}"] = py.read_text(encoding="utf-8")
+    for py in sorted((SDK_DIR / "falsim").glob("*.py")):
+        files[f"/build/falsim__{py.name}"] = py.read_text(encoding="utf-8")
     return files
 
 
@@ -765,7 +765,7 @@ async def scenario_subnet_prefix_bypass(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run FoundationDB 8.0.1 deterministic simulation examples in Falsum."
+        description="Run FoundationDB 8.0.1 deterministic simulation examples in Falsim."
     )
     parser.add_argument(
         "--scenario",

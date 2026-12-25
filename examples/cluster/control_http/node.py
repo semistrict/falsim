@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Guest workload using the Falsum SDK (`from falsum.guest import meta, signal, barrier`)."""
+"""Guest workload using the Falsim SDK (`from falsim.guest import meta, signal, barrier`)."""
 
 import asyncio
 import sys
 from pathlib import Path
 
 BUILD_DIR = Path(__file__).resolve().parent
-PKG_DIR = BUILD_DIR / "falsum"
+PKG_DIR = BUILD_DIR / "falsim"
 if not PKG_DIR.exists():
     PKG_DIR.mkdir(exist_ok=True)
-    for src in BUILD_DIR.glob("falsum__*.py"):
-        (PKG_DIR / src.name.removeprefix("falsum__")).write_bytes(src.read_bytes())
+    for src in BUILD_DIR.glob("falsim__*.py"):
+        (PKG_DIR / src.name.removeprefix("falsim__")).write_bytes(src.read_bytes())
 sys.path.insert(0, str(BUILD_DIR))
 
-from falsum.guest import barrier, meta, signal
+from falsim.guest import barrier, meta, signal
 
 
 async def main() -> None:

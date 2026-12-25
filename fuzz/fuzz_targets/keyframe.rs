@@ -4,5 +4,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let _ = falsum_core::keyframes::decode(data);
+    let _ = falsim_core::keyframes::decode(data);
 });

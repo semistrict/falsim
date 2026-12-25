@@ -1,5 +1,5 @@
 name: alpine-live
-x-falsum:
+x-falsim:
   mem_mib: 128
   max_virtual_ms: 10000
   stop_when: driver
@@ -17,5 +17,5 @@ services:
     volumes:
       - ./client.sh:/usr/local/bin/client.sh:ro
     labels:
-      falsum.role: driver
+      falsim.role: driver
     command: ["/bin/sh", "/usr/local/bin/client.sh"]

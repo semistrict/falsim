@@ -1,6 +1,6 @@
 /* Draws a hardware random number with rdrand, sleeps, and exits with a
  * status of 0 to 199 picked from the number: on a CPU that runs rdrand,
- * nearly every run ends differently, which `falsum check` sees as
+ * nearly every run ends differently, which `falsim check` sees as
  * schedules that end differently. */
 #include <immintrin.h>
 #include <unistd.h>

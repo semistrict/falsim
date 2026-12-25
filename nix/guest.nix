@@ -1,4 +1,4 @@
-# The guest's user space: falsum-init, built static against musl so the
+# The guest's user space: falsim-init, built static against musl so the
 # initramfs needs nothing else, and the initramfs itself.
 #
 # The initramfs is laid out like the Nix build sandbox: /bin/sh is the
@@ -20,11 +20,11 @@ let
   # The init is a workspace of its own, so nothing else in the tree
   # changes its source.
   src = lib.fileset.toSource {
-    root = ../crates/falsum-init;
+    root = ../crates/falsim-init;
     fileset = lib.fileset.unions [
-      ../crates/falsum-init/Cargo.toml
-      ../crates/falsum-init/Cargo.lock
-      ../crates/falsum-init/src
+      ../crates/falsim-init/Cargo.toml
+      ../crates/falsim-init/Cargo.lock
+      ../crates/falsim-init/src
     ];
   };
 
@@ -34,11 +34,11 @@ let
   # hash is part of every run's id, would change. The init has four
   # dependencies and is rebuilt only when the init itself changes.
   init = staticPkgs.rustPlatform.buildRustPackage {
-    pname = "falsum-init";
+    pname = "falsim-init";
     version = "0.1.0";
     inherit src;
-    cargoLock.lockFile = ../crates/falsum-init/Cargo.lock;
-    meta.mainProgram = "falsum-init";
+    cargoLock.lockFile = ../crates/falsim-init/Cargo.lock;
+    meta.mainProgram = "falsim-init";
   };
 
   # The init's lints (its Cargo.toml's [lints]), checked in a build of
@@ -46,10 +46,10 @@ let
   # new initramfs, and every recording's guest with it, whenever clippy
   # changed. The init and its four dependencies compile in seconds.
   clippy = linuxPkgs.rustPlatform.buildRustPackage {
-    pname = "falsum-init-clippy";
+    pname = "falsim-init-clippy";
     version = "0.1.0";
     inherit src;
-    cargoLock.lockFile = ../crates/falsum-init/Cargo.lock;
+    cargoLock.lockFile = ../crates/falsim-init/Cargo.lock;
     nativeBuildInputs = [ linuxPkgs.clippy ];
 
     # The engine's clippy.toml, which lets tests unwrap.
@@ -70,20 +70,20 @@ let
   # The shell Nix bind-mounts at /bin/sh in its sandbox, so builders see
   # the same one here. The static binary is copied in rather than linked
   # to its store path, so a run needs nothing from the store beyond the
-  # derivation's own inputs, and a falsum installed without Nix works.
+  # derivation's own inputs, and a falsim installed without Nix works.
   sandboxShell = linuxPkgs.busybox-sandbox-shell;
 
-  # For `falsum shell`: a static busybox whose ash has line editing,
+  # For `falsim shell`: a static busybox whose ash has line editing,
   # history and completion, and its applets, which stand in for tools a
-  # job's PATH lacks. falsum-init's TOOLS_DIR.
+  # job's PATH lacks. falsim-init's TOOLS_DIR.
   tools = staticPkgs.busybox;
 
   # Minimal static mke2fs for formatting blank virtual disks (`disk_mib`) as
-  # deterministic ext4 on first boot (falsum-init's MKE2FS_BIN). Built with
+  # deterministic ext4 on first boot (falsim-init's MKE2FS_BIN). Built with
   # e2fsprogs's bundled libuuid/libblkid and no fuse/libarchive/nls deps so
   # cross and static builds stay fast and self-contained.
   mke2fs = staticPkgs.stdenv.mkDerivation {
-    pname = "falsum-mke2fs";
+    pname = "falsim-mke2fs";
     inherit (linuxPkgs.e2fsprogs) version src;
     depsBuildBuild = [ pkgs.buildPackages.stdenv.cc ];
     configureFlags = [
@@ -119,7 +119,7 @@ let
   # ELF shared object loads inside glibc, musl, distroless, and NixOS guest
   # containers with zero DT_NEEDED dependencies.
   libvoidstar = linuxPkgs.stdenv.mkDerivation {
-    pname = "falsum-libvoidstar";
+    pname = "falsim-libvoidstar";
     version = "0.1.0";
     src = lib.fileset.toSource {
       root = ../sdk/c;
@@ -180,20 +180,20 @@ let
   '';
 
   initrd =
-    pkgs.runCommand "falsum-initrd"
+    pkgs.runCommand "falsim-initrd"
       {
         nativeBuildInputs = [ pkgs.buildPackages.cpio ];
       }
       ''
-        mkdir -p root/{dev,proc,sys,tmp,build,etc,bin,nix,falsum,usr/lib}
-        cp ${init}/bin/falsum-init root/init
-        mkdir -p root/falsum/tools/bin root/falsum/lib
-        cp ${tools}/bin/busybox root/falsum/tools/busybox
-        cp ${mke2fs}/bin/mke2fs root/falsum/tools/mke2fs
-        cp ${libvoidstar}/lib/libvoidstar.so root/falsum/lib/libvoidstar.so
-        ln -s /falsum/lib/libvoidstar.so root/usr/lib/libvoidstar.so
+        mkdir -p root/{dev,proc,sys,tmp,build,etc,bin,nix,falsim,usr/lib}
+        cp ${init}/bin/falsim-init root/init
+        mkdir -p root/falsim/tools/bin root/falsim/lib
+        cp ${tools}/bin/busybox root/falsim/tools/busybox
+        cp ${mke2fs}/bin/mke2fs root/falsim/tools/mke2fs
+        cp ${libvoidstar}/lib/libvoidstar.so root/falsim/lib/libvoidstar.so
+        ln -s /falsim/lib/libvoidstar.so root/usr/lib/libvoidstar.so
         for applet in $(${hostBusybox}/bin/busybox --list); do
-          ln -s ../busybox root/falsum/tools/bin/$applet
+          ln -s ../busybox root/falsim/tools/bin/$applet
         done
         cp ${sandboxShell}/bin/busybox root/bin/sh
         cp ${passwd} root/etc/passwd

@@ -1,5 +1,5 @@
 name: oci-e2e
-x-falsum:
+x-falsim:
   mem_mib: 128
   max_virtual_ms: 8000
   stop_when: driver
@@ -26,8 +26,8 @@ services:
       - ./run.sh:/app/run.sh
       - ./secret.key:/app/secret.key
     labels:
-      falsum.role: driver
-      falsum.disk_mib: "16"
+      falsim.role: driver
+      falsim.disk_mib: "16"
   optional_tool:
     image: oci-archive:./test-app.tar
     profiles:

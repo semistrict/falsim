@@ -4,11 +4,11 @@ Covers:
 1. Hermetic offline multi-layer gzipped `oci-archive:` image with whiteouts,
    opaque directories, `/etc/passwd` user resolution, `Entrypoint`/`Cmd`/`Env`/
    `WorkingDir` defaults, Compose named volumes -> ext4 disk, relative file bind
-   mounts -> inline `files`, `falsum cluster from-compose`, `falsum cluster pull`,
-   `falsum cluster run docker-compose.yml`, `falsum cluster explore`,
-   `falsum cluster replay --machine every`, and Python SDK parity.
+   mounts -> inline `files`, `falsim cluster from-compose`, `falsim cluster pull`,
+   `falsim cluster run docker-compose.yml`, `falsim cluster explore`,
+   `falsim cluster replay --machine every`, and Python SDK parity.
 2. Optional live Docker Hub `alpine:3.21` 2-node Compose run + offline cache hit
-   + `--machine every` replay when `FALSUM_OCI_LIVE_TESTS=1`.
+   + `--machine every` replay when `FALSIM_OCI_LIVE_TESTS=1`.
 """
 
 import asyncio
@@ -28,24 +28,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from falsum import Cluster
+from falsim import Cluster
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _find_falsum_bin() -> str:
-    env_bin = os.environ.get("FALSUM_BIN")
+def _find_falsim_bin() -> str:
+    env_bin = os.environ.get("FALSIM_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
-    for rel in ("target/debug/falsum", "target/release/falsum"):
+    for rel in ("target/debug/falsim", "target/release/falsim"):
         cand = REPO_ROOT / rel
         if cand.is_file():
             return str(cand)
-    found = shutil.which("falsum")
+    found = shutil.which("falsim")
     if found:
         return found
-    raise FileNotFoundError("falsum binary not found; set FALSUM_BIN or build target/debug/falsum")
+    raise FileNotFoundError("falsim binary not found; set FALSIM_BIN or build target/debug/falsim")
 
 
 def _oci_arch() -> str:
@@ -231,9 +231,9 @@ class OciAndComposeE2ETest(unittest.TestCase):
     def setUp(self) -> None:
         if shutil.which("mkfs.erofs") is None:
             self.skipTest("mkfs.erofs not on PATH")
-        if not (os.environ.get("FALSUM_KERNEL") and os.environ.get("FALSUM_INITRD")):
-            self.skipTest("FALSUM_KERNEL and FALSUM_INITRD must be set for E2E VM tests")
-        self.falsum_bin = _find_falsum_bin()
+        if not (os.environ.get("FALSIM_KERNEL") and os.environ.get("FALSIM_INITRD")):
+            self.skipTest("FALSIM_KERNEL and FALSIM_INITRD must be set for E2E VM tests")
+        self.falsim_bin = _find_falsim_bin()
 
     def test_offline_oci_archive_compose_cli_and_sdk_e2e(self) -> None:
         if platform.system() != "Linux":
@@ -242,13 +242,13 @@ class OciAndComposeE2ETest(unittest.TestCase):
         if cc is None:
             self.skipTest("no C compiler found to build static guest probe")
 
-        with tempfile.TemporaryDirectory(prefix="falsum-oci-e2e-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsim-oci-e2e-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
             env = os.environ.copy()
-            env["FALSUM_HOME"] = str(home)
-            env["FALSUM_OCI_OFFLINE"] = "1"
+            env["FALSIM_HOME"] = str(home)
+            env["FALSIM_OCI_OFFLINE"] = "1"
             env.pop("COMPOSE_PROFILES", None)
 
             # 1. Build static Linux guest probe and pack into 2-layer gzipped OCI archive.
@@ -273,7 +273,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             # 3. CLI: `from-compose` -> JSON file (profiled `optional_tool` excluded by default).
             converted_json = tmp / "converted.json"
             _run_cmd(
-                [self.falsum_bin, "cluster", "from-compose", str(compose_path), "-o", str(converted_json)],
+                [self.falsim_bin, "cluster", "from-compose", str(compose_path), "-o", str(converted_json)],
                 env=env,
             )
             spec_obj = json.loads(converted_json.read_text(encoding="utf-8"))
@@ -285,9 +285,9 @@ class OciAndComposeE2ETest(unittest.TestCase):
             self.assertEqual(spec_obj["nodes"][0]["aliases"], ["probe-host.local", "probe.alias"])
             self.assertEqual(spec_obj["nodes"][0]["extra_hosts"], ["peer.ext:10.0.0.99"])
 
-            # 4. CLI: `pull` pre-caches the OCI archive into $FALSUM_HOME/images/oci-*.erofs.
+            # 4. CLI: `pull` pre-caches the OCI archive into $FALSIM_HOME/images/oci-*.erofs.
             pull_out = _run_cmd(
-                [self.falsum_bin, "cluster", "pull", str(compose_path), "--json"],
+                [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
                 env=env,
             )
             pulled = json.loads(pull_out.stdout)["images"]
@@ -296,7 +296,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             # 5. CLI: `run docker-compose.yml` directly + verify guest output & replay.
             run_out = _run_cmd(
-                [self.falsum_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
                 env=env,
             )
             manifest = json.loads(run_out.stdout)
@@ -304,19 +304,19 @@ class OciAndComposeE2ETest(unittest.TestCase):
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
-                [self.falsum_bin, "cluster", "logs", run_id, "--node", "probe"],
+                [self.falsim_bin, "cluster", "logs", run_id, "--node", "probe"],
                 env=env,
             )
             self.assertIn("ARG1=custom-arg", logs_out.stdout)
             self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", logs_out.stdout)
             logs_pos = _run_cmd(
-                [self.falsum_bin, "cluster", "logs", run_id, "probe"],
+                [self.falsim_bin, "cluster", "logs", run_id, "probe"],
                 env=env,
             )
             self.assertEqual(logs_pos.stdout, logs_out.stdout)
 
             replay_out = _run_cmd(
-                [self.falsum_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
+                [self.falsim_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
                 env=env,
             )
             replay = json.loads(replay_out.stdout)
@@ -325,7 +325,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             # 6. CLI: `explore docker-compose.yml` directly.
             explore_out = _run_cmd(
                 [
-                    self.falsum_bin,
+                    self.falsim_bin,
                     "cluster",
                     "explore",
                     str(compose_path),
@@ -347,17 +347,17 @@ class OciAndComposeE2ETest(unittest.TestCase):
             self.assertEqual(explore_report["passed"], 2)
 
             # 7. Python SDK parity: from_compose(), pull(), add_node(image=...), start(), replay().
-            old_home = os.environ.get("FALSUM_HOME")
-            old_offline = os.environ.get("FALSUM_OCI_OFFLINE")
-            os.environ["FALSUM_HOME"] = str(home)
-            os.environ["FALSUM_OCI_OFFLINE"] = "1"
+            old_home = os.environ.get("FALSIM_HOME")
+            old_offline = os.environ.get("FALSIM_OCI_OFFLINE")
+            os.environ["FALSIM_HOME"] = str(home)
+            os.environ["FALSIM_OCI_OFFLINE"] = "1"
             try:
                 async def _sdk_roundtrip() -> None:
                     async with Cluster(
                         "sdk-oci",
                         max_virtual_ms=8000,
                         stop_when="driver",
-                        falsum_bin=self.falsum_bin,
+                        falsim_bin=self.falsim_bin,
                         dedicated=True,
                     ) as c:
                         conv = await c.from_compose(compose_path)
@@ -395,25 +395,25 @@ class OciAndComposeE2ETest(unittest.TestCase):
                 asyncio.run(_sdk_roundtrip())
             finally:
                 if old_home is None:
-                    os.environ.pop("FALSUM_HOME", None)
+                    os.environ.pop("FALSIM_HOME", None)
                 else:
-                    os.environ["FALSUM_HOME"] = old_home
+                    os.environ["FALSIM_HOME"] = old_home
                 if old_offline is None:
-                    os.environ.pop("FALSUM_OCI_OFFLINE", None)
+                    os.environ.pop("FALSIM_OCI_OFFLINE", None)
                 else:
-                    os.environ["FALSUM_OCI_OFFLINE"] = old_offline
+                    os.environ["FALSIM_OCI_OFFLINE"] = old_offline
 
     def test_live_docker_hub_alpine_compose_and_replay_e2e(self) -> None:
-        if os.environ.get("FALSUM_OCI_LIVE_TESTS") != "1":
-            self.skipTest("set FALSUM_OCI_LIVE_TESTS=1 to run live Docker Hub registry E2E test")
+        if os.environ.get("FALSIM_OCI_LIVE_TESTS") != "1":
+            self.skipTest("set FALSIM_OCI_LIVE_TESTS=1 to run live Docker Hub registry E2E test")
 
-        with tempfile.TemporaryDirectory(prefix="falsum-oci-live-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsim-oci-live-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
             env = os.environ.copy()
-            env["FALSUM_HOME"] = str(home)
-            env.pop("FALSUM_OCI_OFFLINE", None)
+            env["FALSIM_HOME"] = str(home)
+            env.pop("FALSIM_OCI_OFFLINE", None)
 
             (tmp / "greeting.txt").write_text("hello-from-compose\n", encoding="utf-8")
             shutil.copyfile(FIXTURES / "oci_alpine_server.sh", tmp / "server.sh")
@@ -423,7 +423,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             # Pull from Docker Hub (no Docker daemon!).
             pull_out = _run_cmd(
-                [self.falsum_bin, "cluster", "pull", str(compose_path), "--json"],
+                [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
                 env=env,
             )
             pulled = json.loads(pull_out.stdout)["images"]
@@ -432,9 +432,9 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             # Run completely offline using the cached Docker Hub image!
             offline_env = env.copy()
-            offline_env["FALSUM_OCI_OFFLINE"] = "1"
+            offline_env["FALSIM_OCI_OFFLINE"] = "1"
             run_out = _run_cmd(
-                [self.falsum_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
                 env=offline_env,
             )
             manifest = json.loads(run_out.stdout)
@@ -442,36 +442,36 @@ class OciAndComposeE2ETest(unittest.TestCase):
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
-                [self.falsum_bin, "cluster", "logs", run_id, "--node", "client"],
+                [self.falsim_bin, "cluster", "logs", run_id, "--node", "client"],
                 env=offline_env,
             )
             self.assertIn("GOT:hello-from-compose", logs_out.stdout)
 
             replay_out = _run_cmd(
-                [self.falsum_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
+                [self.falsim_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
                 env=offline_env,
             )
             replay = json.loads(replay_out.stdout)
             self.assertTrue(replay["identical"], f"live alpine replay diverged: {replay}")
 
     def test_live_docker_hub_valkey_compose_and_replay_e2e(self) -> None:
-        if os.environ.get("FALSUM_OCI_LIVE_TESTS") != "1":
-            self.skipTest("set FALSUM_OCI_LIVE_TESTS=1 to run live Docker Hub Valkey E2E test")
+        if os.environ.get("FALSIM_OCI_LIVE_TESTS") != "1":
+            self.skipTest("set FALSIM_OCI_LIVE_TESTS=1 to run live Docker Hub Valkey E2E test")
 
-        with tempfile.TemporaryDirectory(prefix="falsum-oci-valkey-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsim-oci-valkey-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
             env = os.environ.copy()
-            env["FALSUM_HOME"] = str(home)
-            env.pop("FALSUM_OCI_OFFLINE", None)
+            env["FALSIM_HOME"] = str(home)
+            env.pop("FALSIM_OCI_OFFLINE", None)
 
             shutil.copyfile(FIXTURES / "oci_valkey_client.sh", tmp / "valkey_client.sh")
             compose_path = tmp / "docker-compose.yml"
             shutil.copyfile(FIXTURES / "oci_valkey_live.compose.yml", compose_path)
 
             run_out = _run_cmd(
-                [self.falsum_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
                 env=env,
             )
             manifest = json.loads(run_out.stdout)
@@ -479,13 +479,13 @@ class OciAndComposeE2ETest(unittest.TestCase):
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
-                [self.falsum_bin, "cluster", "logs", run_id, "--node", "client"],
+                [self.falsim_bin, "cluster", "logs", run_id, "--node", "client"],
                 env=env,
             )
             self.assertIn("VALKEY_OK", logs_out.stdout)
 
             replay_out = _run_cmd(
-                [self.falsum_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
+                [self.falsim_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
                 env=env,
             )
             replay = json.loads(replay_out.stdout)

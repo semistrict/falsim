@@ -37,13 +37,13 @@ jobs:
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
 
       - name: Guest init clippy
-        run: (cd crates/falsum-init && cargo clippy --locked --all-targets -- -D warnings)
+        run: (cd crates/falsim-init && cargo clippy --locked --all-targets -- -D warnings)
 
       - name: Unit tests
         run: cargo test --locked --workspace --lib --bins
 
       - name: Format parity test
-        run: cargo test --locked -p falsum-core --test formats -- --nocapture
+        run: cargo test --locked -p falsim-core --test formats -- --nocapture
 
   macos-clippy:
     runs-on: macos-15

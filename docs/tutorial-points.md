@@ -1,17 +1,17 @@
 # Tutorial: schedule points
 
-`falsum check` switches threads where the program makes a system call, and
+`falsim check` switches threads where the program makes a system call, and
 nowhere else. A race between two system calls is in its reach, as the
 [properties tutorial](tutorial-properties.md)'s `bank` is: each deposit
 writes a ledger line between reading the balance and storing it. A race
 with nothing between the read and the store is not, and no number of
-schedules finds it. A schedule point is one line from the Falsum SDK that
+schedules finds it. A schedule point is one line from the Falsim SDK that
 puts a switch there.
 
 The example is `counter` from
-[examples](https://github.com/semistrict/falsum/tree/main/examples): two
+[examples](https://github.com/semistrict/falsim/tree/main/examples): two
 threads count hits on one counter, and each hit reads the count and stores
-the count plus one. Install Falsum as the [Nix tutorial](tutorial-nix.md)
+the count plus one. Install Falsim as the [Nix tutorial](tutorial-nix.md)
 does.
 
 ## The race no schedule reaches
@@ -20,7 +20,7 @@ does.
 run by the `sdk` property. Under 64 schedules, every run holds:
 
 ```console
-$ falsum check --epoch 1790985600 github:semistrict/falsum#counter
+$ falsim check --epoch 1790985600 github:semistrict/falsim#counter
 ...
 schedule  64: exited:0             5781 steps  e3f96e451c97  run 3fc0080272f39ba4  holds
 every property held under all 65 schedules
@@ -38,8 +38,8 @@ twenty.
 Clone the repository to edit `counter`:
 
 ```console
-$ git clone https://github.com/semistrict/falsum
-$ cd falsum
+$ git clone https://github.com/semistrict/falsim
+$ cd falsim
 ```
 
 In `examples/counter/counter.c`, put a schedule point between the read and
@@ -50,23 +50,23 @@ the store:
  static void hit(void)
  {
  	long seen = atomic_load(&hits);
-+	/* A schedule point: `falsum check` can switch threads here. */
-+	falsum_point();
++	/* A schedule point: `falsim check` can switch threads here. */
++	falsim_point();
  	atomic_store(&hits, seen + 1);
  }
 
 ```
 
-`falsum_point()` makes one exit from the VM, where a schedule can switch to
+`falsim_point()` makes one exit from the VM, where a schedule can switch to
 another thread or hold this one up, as at any system call. It writes
-nothing to the run, and outside Falsum it does nothing.
+nothing to the run, and outside Falsim it does nothing.
 
 Now check finds a schedule that loses hits, and narrows it to the point
 that decides it:
 
 ```console
-$ falsum check --epoch 1790985600 .#counter | grep -E 'decides it|passing:|failing:|failing run violates sdk'
-falsum: packing 62 store paths for counter-0.1.0
+$ falsim check --epoch 1790985600 .#counter | grep -E 'decides it|passing:|failing:|failing run violates sdk'
+falsim: packing 62 store paths for counter-0.1.0
 schedule 1 violates same-outcome, sdk; finding the step that decides it
 step 3387 decides it: a request to switch threads there makes the run violate same-outcome, sdk
 passing: run 1441ffb61ee20daa, schedule 1 over steps 3230..3387
@@ -75,19 +75,19 @@ failing run violates sdk: step 3410: always "hits-add-up" failed: 10 hits, expec
 ```
 
 The run violates `same-outcome` too, since the job's build fails where
-schedule 0's passed. `falsum threads` shows which thread held the CPU from
+schedule 0's passed. `falsim threads` shows which thread held the CPU from
 the stretch the deciding step falls in, in the failing run and in the
 passing one it was forked from:
 
 ```console
-$ falsum threads bf3dbf53 --from 3377 --to 3402
+$ falsim threads bf3dbf53 --from 3377 --to 3402
       3377       3388       139/140  counter
       3389       3401       139/141  counter
       3402       3402     kernel 11  ksoftirqd/0
 ```
 
 ```console
-$ falsum threads 1441ffb6 --from 3377 --to 3402
+$ falsim threads 1441ffb6 --from 3377 --to 3402
       3377       3390       139/140  counter
       3391       3402       139/141  counter
 ```
@@ -102,7 +102,7 @@ them. Open the failing run beside the passing one, at the point, with the
 thread lanes shown and zoomed in on the window around it:
 
 ```console
-$ falsum open bf3dbf53 3387 --compare 1441ffb6
+$ falsim open bf3dbf53 3387 --compare 1441ffb6
 ```
 
 ![The app at step 3387 of the failing counter run, compared with the passing one, with the Threads panel open: a lane per thread, the playhead at the deciding step, thread 139/140 on the CPU until one step past it and the other counter thread from step 3389](../site/img/app-point.png)
@@ -127,8 +127,8 @@ Store only if the count is still what was read, and read it again if not:
  static void hit(void)
  {
  	long seen = atomic_load(&hits);
- 	/* A schedule point: `falsum check` can switch threads here. */
- 	falsum_point();
+ 	/* A schedule point: `falsim check` can switch threads here. */
+ 	falsim_point();
 -	atomic_store(&hits, seen + 1);
 +	while (!atomic_compare_exchange_weak(&hits, &seen, seen + 1))
 +		;
@@ -141,8 +141,8 @@ The point stays. A switch there now finds the count changed, and the
 compare and exchange reads it again instead of storing over it:
 
 ```console
-$ falsum check --epoch 1790985600 .#counter | tail -1
-falsum: packing 62 store paths for counter-0.1.0
+$ falsim check --epoch 1790985600 .#counter | tail -1
+falsim: packing 62 store paths for counter-0.1.0
 every property held under all 65 schedules
 ```
 
@@ -154,10 +154,10 @@ push or pop, at the top of a retry loop. A codebase that wraps its atomics
 in macros of its own gets a point at every atomic by adding one line to
 that header. Each point costs one exit per visit, so a run with a point in
 a hot loop is longer and slower, and a point in code that runs outside
-Falsum costs one failed `open` the first time and nothing after.
+Falsim costs one failed `open` the first time and nothing after.
 
-The call is `falsum_point()` in C and C++, `falsum_sdk::point()` in Rust,
-`falsum.Point()` in Go and `falsum_sdk.point()` in Python. The VM has one
+The call is `falsim_point()` in C and C++, `falsim_sdk::point()` in Rust,
+`falsim.Point()` in Go and `falsim_sdk.point()` in Python. The VM has one
 CPU, so points find the orders of operations that lose an update or act on
 a stale check. A bug that needs two CPUs to reorder memory is out of reach.
 
@@ -165,6 +165,6 @@ a stale check. A bug that needs two CPUs to reorder memory is out of reach.
 
 - [The properties tutorial](tutorial-properties.md): the `sdk` property and
   the assertions `counter` makes.
-- [The SDK](https://github.com/semistrict/falsum/tree/main/sdk): every
+- [The SDK](https://github.com/semistrict/falsim/tree/main/sdk): every
   call, in every language.
 - [Design](design.md#limits): where the VM switches threads and why.

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export PATH=/falsum/tools/bin:/bin:/usr/bin
+export PATH=/falsim/tools/bin:/bin:/usr/bin
 mkdir -p /data
 BOOT_LOG=/data/boots.txt
 echo "boot-pid=$$" >> "$BOOT_LOG"

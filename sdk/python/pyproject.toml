@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "falsum"
+name = "falsim"
 version = "0.1.0"
-description = "Async gRPC cluster SDK, assertions, and test marks for Falsum"
+description = "Async gRPC cluster SDK, assertions, and test marks for Falsim"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
@@ -14,10 +14,10 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/semistrict/falsum"
+Repository = "https://github.com/semistrict/falsim"
 
 [project.entry-points.pytest11]
-falsum = "falsum_sdk.pytest_plugin"
+falsim = "falsim_sdk.pytest_plugin"
 
 [tool.setuptools]
-packages = ["falsum", "falsum._proto", "falsum_sdk"]
+packages = ["falsim", "falsim._proto", "falsim_sdk"]

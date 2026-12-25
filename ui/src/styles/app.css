@@ -66,7 +66,7 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.falsum-grid-bg {
+.falsim-grid-bg {
   background-image:
     radial-gradient(circle at 20% 0%, rgba(255, 77, 38, 0.08), transparent 42%),
     linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
@@ -74,7 +74,7 @@ body {
   background-size: 100% 100%, 28px 28px, 28px 28px;
 }
 
-.falsum-glow-bar {
+.falsim-glow-bar {
   background: linear-gradient(90deg, #ff3d1f 0%, #ff632e 50%, #ff8c3b 100%);
 }
 

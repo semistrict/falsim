@@ -1,8 +1,8 @@
 # bank-java: bank in Java, with a JUnit 5 suite that marks its tests for
-# Falsum. JUNIT is JUnit's console launcher, the standalone jar.
+# Falsim. JUNIT is JUnit's console launcher, the standalone jar.
 JUNIT ?= junit-platform-console-standalone.jar
 PREFIX ?= /usr/local
-SDK = dev/falsum/sdk/Falsum.java dev/falsum/sdk/FalsumExtension.java
+SDK = dev/falsim/sdk/Falsim.java dev/falsim/sdk/FalsimExtension.java
 
 all: classes
 

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Demonstrates `http://falsum` virtual coordinator signaling, barriers,
+"""Demonstrates `http://falsim` virtual coordinator signaling, barriers,
 partition-immunity, and snapshot branching using the async Python SDK.
 
-Guest workloads talk plain HTTP to `http://falsum` (10.0.0.254):
-  - `GET  http://falsum/meta`             -> node identity & peer list
-  - `POST http://falsum/signal/<name>`    -> one-way structured signal
-  - `GET  http://falsum/barrier/<name>`   -> synchronous host-released barrier
+Guest workloads talk plain HTTP to `http://falsim` (10.0.0.254):
+  - `GET  http://falsim/meta`             -> node identity & peer list
+  - `POST http://falsim/signal/<name>`    -> one-way structured signal
+  - `GET  http://falsim/barrier/<name>`   -> synchronous host-released barrier
 
-No character devices, no `/dev/falsum-console`, works for non-root processes,
+No character devices, no `/dev/falsim-console`, works for non-root processes,
 stays reachable even across `c.partition(...)`, and replays bit-for-bit via
-`falsum cluster replay`.
+`falsim cluster replay`.
 """
 
 import asyncio
@@ -20,7 +20,7 @@ from pathlib import Path
 SDK_DIR = Path(__file__).resolve().parents[2] / "sdk" / "python"
 sys.path.insert(0, str(SDK_DIR))
 
-from falsum import Cluster
+from falsim import Cluster
 
 GUEST_DIR = Path(__file__).with_name("control_http")
 NODE_SCRIPT = (GUEST_DIR / "node.py").read_text(encoding="utf-8")
@@ -28,13 +28,13 @@ NODE_SCRIPT = (GUEST_DIR / "node.py").read_text(encoding="utf-8")
 
 def guest_files() -> dict[str, str]:
     files = {"/build/node.py": NODE_SCRIPT}
-    for py in sorted((SDK_DIR / "falsum").glob("*.py")):
-        files[f"/build/falsum__{py.name}"] = py.read_text(encoding="utf-8")
+    for py in sorted((SDK_DIR / "falsim").glob("*.py")):
+        files[f"/build/falsim__{py.name}"] = py.read_text(encoding="utf-8")
     return files
 
 
 async def main() -> None:
-    py_erofs = os.environ.get("FALSUM_PYTHON_EROFS")
+    py_erofs = os.environ.get("FALSIM_PYTHON_EROFS")
     node_kwargs = {"root": py_erofs} if py_erofs else {"packages": ["nixpkgs#python3"]}
 
     async with Cluster(
@@ -59,7 +59,7 @@ async def main() -> None:
 
         await c.start()
 
-        # 1. Wait until all 3 nodes report `ready` via `POST http://falsum/signal/ready`
+        # 1. Wait until all 3 nodes report `ready` via `POST http://falsim/signal/ready`
         #    (simple user-code loop on top of `wait_signal`).
         ready_nodes = {}
         while len(ready_nodes) < 3:
@@ -68,7 +68,7 @@ async def main() -> None:
             ready_nodes[sig.node] = sig.json()
         print(f"[host] all 3 nodes signaled ready: {sorted(ready_nodes)}", flush=True)
 
-        # 2. Partition n1 from n2/n3 BEFORE the barrier - prove http://falsum stays reachable!
+        # 2. Partition n1 from n2/n3 BEFORE the barrier - prove http://falsim stays reachable!
         await c.partition(["n1"], ["n2", "n3"])
 
         waiting = set()
@@ -81,7 +81,7 @@ async def main() -> None:
             flush=True,
         )
 
-        # 3. Snapshot while all 3 nodes are parked inside `GET http://falsum/barrier/dispatch`!
+        # 3. Snapshot while all 3 nodes are parked inside `GET http://falsim/barrier/dispatch`!
         snap = await c.snapshot("at-barrier")
 
         # Branch A: release with structured JSON payload

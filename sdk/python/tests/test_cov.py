@@ -1,6 +1,6 @@
-"""The guest side of the coverage region (falsum/cov.py) against an anonymous
+"""The guest side of the coverage region (falsim/cov.py) against an anonymous
 mapping laid out as the monitor boots one, so the numbers here are checked
-against the layout crates/falsum-vmm/src/coverage.rs reads.
+against the layout crates/falsim-vmm/src/coverage.rs reads.
 
 Run with ``python3 -m unittest discover -s sdk/python/tests``.
 """
@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from falsum import cov  # noqa: E402
+from falsim import cov  # noqa: E402
 
 
 def booted_region(enabled: bool = False, seed: int = 0) -> mmap.mmap:
@@ -133,7 +133,7 @@ class CovTest(unittest.TestCase):
         self.use(m)
         fired = {f"site-{i}": cov.buggify(f"site-{i}", p=1.0) for i in range(1000)}
         # The first 1000 of the 4000 sites whose 1006 active ones under seed
-        # 7 crates/falsum-vmm/src/coverage.rs pins.
+        # 7 crates/falsim-vmm/src/coverage.rs pins.
         self.assertEqual(sum(fired.values()), 254)
         for name, f in fired.items():
             e = self.site(m, name)

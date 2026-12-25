@@ -1,5 +1,5 @@
 # A root filesystem for checks.sdk-languages: a program in each of C,
-# Rust, Go, shell and Python that makes the Falsum SDK's calls, a pytest
+# Rust, Go, shell and Python that makes the Falsim SDK's calls, a pytest
 # suite with the SDK's plugin, and a JUnit 5 suite with its extension, run
 # one after another by /bin/sdk-demos. Each library is built from sdk/ at
 # the repository's root, as a program that copies or depends on it would.
@@ -25,8 +25,8 @@ let
       }
       ''
         mkdir -p $out/bin
-        rustc --edition 2021 --crate-type rlib --crate-name falsum_sdk ${sdk}/rust/src/lib.rs -o libfalsum_sdk.rlib
-        rustc --edition 2021 ${./demo.rs} --extern falsum_sdk=libfalsum_sdk.rlib -o $out/bin/demo-rust
+        rustc --edition 2021 --crate-type rlib --crate-name falsim_sdk ${sdk}/rust/src/lib.rs -o libfalsim_sdk.rlib
+        rustc --edition 2021 ${./demo.rs} --extern falsim_sdk=libfalsim_sdk.rlib -o $out/bin/demo-rust
       '';
 
   go =
@@ -44,8 +44,8 @@ let
 
         go 1.21
 
-        require github.com/semistrict/falsum/sdk/go v0.0.0
-        replace github.com/semistrict/falsum/sdk/go => ${sdk}/go
+        require github.com/semistrict/falsim/sdk/go v0.0.0
+        replace github.com/semistrict/falsim/sdk/go => ${sdk}/go
         EOF
         go build -o $out/bin/demo-go .
       '';
@@ -60,8 +60,8 @@ let
       ''
         mkdir -p $out/classes
         javac -Werror -d $out/classes -cp ${junit} \
-          ${sdk}/java/dev/falsum/sdk/Falsum.java \
-          ${sdk}/java/dev/falsum/sdk/FalsumExtension.java \
+          ${sdk}/java/dev/falsim/sdk/Falsim.java \
+          ${sdk}/java/dev/falsim/sdk/FalsimExtension.java \
           ${./DemoTest.java}
       '';
 
@@ -71,11 +71,11 @@ let
     ${c}/bin/demo-c
     ${rust}/bin/demo-rust
     ${go}/bin/demo-go
-    ${pkgs.bash}/bin/sh ${./demo.sh} ${sdk}/sh/falsum.sh
+    ${pkgs.bash}/bin/sh ${./demo.sh} ${sdk}/sh/falsim.sh
     PYTHONPATH=${sdk}/python ${python}/bin/python3 ${./demo.py}
     cd ${./.}
     PYTHONPATH=${sdk}/python PYTHONDONTWRITEBYTECODE=1 \
-      ${python}/bin/python3 -m pytest -q -p no:cacheprovider -p falsum_sdk.pytest_plugin test_demo.py || true
+      ${python}/bin/python3 -m pytest -q -p no:cacheprovider -p falsim_sdk.pytest_plugin test_demo.py || true
     JAVA_TOOL_OPTIONS='-Xmx256m -XX:+UseSerialGC' ${pkgs.jdk_headless}/bin/java -jar ${junit} \
       execute --disable-banner --details=none --class-path ${java}/classes --select-class DemoTest || true
   '';
@@ -84,7 +84,7 @@ let
 in
 {
   inherit demos;
-  root = pkgs.runCommand "falsum-sdk-languages-root" { } ''
+  root = pkgs.runCommand "falsim-sdk-languages-root" { } ''
     mkdir -p $out/bin $out/nix/store
     while read -r path; do
       cp -a "$path" $out/nix/store/

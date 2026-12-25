@@ -5,8 +5,8 @@ set -euo pipefail
 
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
-export FALSUM_HOME="$scratch/store"
-falsum=${FALSUM_BIN:-target/release/falsum}
+export FALSIM_HOME="$scratch/store"
+falsim=${FALSIM_BIN:-target/release/falsim}
 before_first_timer=718
 rounds=96
 increment=12345
@@ -15,16 +15,16 @@ limit=90
 mkdir "$scratch/root"
 nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc \
     -static -pthread -O2 -DPREEMPT_ROUNDS="$rounds" tests/preempt.c -o "$scratch/root/preempt"
-if [[ -z ${FALSUM_BIN:-} ]]; then
-    cargo build --release -p falsum
+if [[ -z ${FALSIM_BIN:-} ]]; then
+    cargo build --release -p falsim
 fi
 
 # Establish the reference before attaching to a fresh fork.
-"$falsum" run --root "$scratch/root" --clock branches --preempt --seed 42 \
+"$falsim" run --root "$scratch/root" --clock branches --preempt --seed 42 \
     --epoch 1700000000 --timeout "$limit" -- /preempt >"$scratch/counts"
 test "$(wc -l <"$scratch/counts")" -eq "$rounds"
-timeout "$limit" "$falsum" replay @
-timeout "$limit" "$falsum" gdb @ "$before_first_timer" -- -batch -ex continue \
+timeout "$limit" "$falsim" replay @
+timeout "$limit" "$falsim" gdb @ "$before_first_timer" -- -batch -ex continue \
     2>&1 | tee "$scratch/gdb"
 grep -F 'exited normally' "$scratch/gdb"
 
@@ -32,7 +32,7 @@ grep -F 'exited normally' "$scratch/gdb"
 read -r first <"$scratch/counts"
 # GDB reads the register name literally.
 # shellcheck disable=SC2016
-timeout "$limit" "$falsum" gdb @ "$before_first_timer" -- -batch \
+timeout "$limit" "$falsim" gdb @ "$before_first_timer" -- -batch \
     -ex "set {unsigned long}&spins = $increment" -ex 'break printf' -ex continue \
     -ex 'printf "edited count %lu\n", $rsi' -ex detach 2>&1 | tee "$scratch/edit"
 grep -F 'in printf' "$scratch/edit"

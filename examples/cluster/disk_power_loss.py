@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Demonstrate Falsum's deterministic crash-consistent paravirtual disk (`falsum-blk` / `/dev/rwd0`).
+"""Demonstrate Falsim's deterministic crash-consistent paravirtual disk (`falsim-blk` / `/dev/rwd0`).
 
 Boots a single Linux node with a 16 MiB ext4 disk mounted at `/data`:
   1. Boot 1 writes `/data/durable.txt` + `sync` (issues `REQ_OP_FLUSH`, committing
@@ -21,7 +21,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-from falsum import Cluster
+from falsim import Cluster
 
 GUEST_SCRIPT = r"""#!/bin/sh
 set -eu
@@ -30,14 +30,14 @@ if [ ! -f /data/durable.txt ]; then
   printf 'HELLO_DURABLE\n' > /data/durable.txt
   sync
   printf 'SHOULD_BE_LOST\n' > /data/volatile.txt
-  wget -qO- "http://falsum/signal/written" >/dev/null 2>&1 || true
+  wget -qO- "http://falsim/signal/written" >/dev/null 2>&1 || true
   sleep 30
 else
   durable=$(cat /data/durable.txt 2>/dev/null || echo MISSING)
   volatile=$(cat /data/volatile.txt 2>/dev/null || echo LOST)
   echo "BOOT2: durable=$durable"
   echo "BOOT2: volatile=$volatile"
-  wget -qO- "http://falsum/signal/recovered?durable=${durable}&volatile=${volatile}" >/dev/null 2>&1 || true
+  wget -qO- "http://falsim/signal/recovered?durable=${durable}&volatile=${volatile}" >/dev/null 2>&1 || true
 fi
 """
 

@@ -1,5 +1,5 @@
 {
-  description = "Falsum: deterministic Linux VMs and multi-node clusters you can replay, branch, and test";
+  description = "Falsim: deterministic Linux VMs and multi-node clusters you can replay, branch, and test";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -8,7 +8,7 @@
     # nixpkgs input to follow.
     crane.url = "github:ipetkov/crane";
     # Any version of any nixpkgs package from one input, fetched only when
-    # used: `falsum gdb` needs a newer gdb than nixpkgs above ships.
+    # used: `falsim gdb` needs a newer gdb than nixpkgs above ships.
     multiverse.url = "github:fzakaria/nixpkgs-multiverse";
   };
 
@@ -32,7 +32,7 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
-      # The commit the packages are built from, for `falsum --version` and
+      # The commit the packages are built from, for `falsim --version` and
       # the manifests of the runs it records: 12 hex digits, marked dirty
       # for a tree with uncommitted changes, and null outside git.
       commit =
@@ -55,7 +55,7 @@
           guest = import ./nix/guest.nix { inherit pkgs; };
           nixseparatedebuginfod2 = if isLinux then pkgs.nixseparatedebuginfod2 else null;
           # gdb 17 or later, which finds thread-local variables itself
-          # where `falsum gdb`'s stub lists the libraries: Hydra's build on
+          # where `falsim gdb`'s stub lists the libraries: Hydra's build on
           # x86_64-linux, pkgs.gdb on aarch64-linux, and null on darwin.
           gdb =
             if isX86Linux then
@@ -64,7 +64,7 @@
               pkgs.gdb
             else
               null;
-          falsum = import ./nix/falsum.nix {
+          falsim = import ./nix/falsim.nix {
             inherit
               pkgs
               rust
@@ -86,7 +86,7 @@
             guest
             nixseparatedebuginfod2
             gdb
-            falsum
+            falsim
             ;
           release =
             if isLinux then
@@ -116,14 +116,14 @@
           p = per system;
         in
         {
-          # the falsum command with its guest (nix/falsum.nix)
-          falsum = p.falsum;
-          default = p.falsum;
+          # the falsim command with its guest (nix/falsim.nix)
+          falsim = p.falsim;
+          default = p.falsim;
 
-          # the guest kernel with the Falsum platform (nix/kernel.nix)
+          # the guest kernel with the Falsim platform (nix/kernel.nix)
           kernel = p.kernel;
 
-          # the same kernel's DWARF, by build ID, for `falsum gdb`
+          # the same kernel's DWARF, by build ID, for `falsim gdb`
           kernel-debug = p.kernel.debug;
 
           # the guest's init, initramfs, and universal libvoidstar.so shim (nix/guest.nix)
@@ -144,7 +144,7 @@
           # store, reached only with a schedule point (nix/examples.nix)
           counter = p.examples.counter;
 
-          # bank as a JUnit 5 suite marked with the Falsum SDK's extension
+          # bank as a JUnit 5 suite marked with the Falsim SDK's extension
           # (nix/examples.nix)
           bank-java = p.examples.bank-java;
 
@@ -169,7 +169,7 @@
           plugins = p.examples.plugins;
 
           # a program stamped with a random id and the time of its build,
-          # another on every build outside Falsum (nix/examples.nix)
+          # another on every build outside Falsim (nix/examples.nix)
           stamp = p.examples.stamp;
 
           # Apache Cassandra 6.0-alpha2 with CEP-15 Accord transactions
@@ -181,11 +181,11 @@
           # (nix/release.nix)
           release = p.release;
 
-          # the kernel's debug symbols and sources for `falsum gdb`, a
+          # the kernel's debug symbols and sources for `falsim gdb`, a
           # release asset next to the command's (nix/release-debug.nix)
           release-debug = p.releaseDebug;
 
-          # the debuginfod server `falsum gdb` starts
+          # the debuginfod server `falsim gdb` starts
           debuginfod = p.nixseparatedebuginfod2;
 
           # the programs and data tools/bench.py measures every build
@@ -193,7 +193,7 @@
           bench-inputs = p.benchInputs;
 
           # a replicated key-value store with bugs planted in it, with its
-          # edges counted in Falsum's coverage region, and without, for
+          # edges counted in Falsim's coverage region, and without, for
           # tools/explore_bench.py (nix/quorum.nix)
           quorum = p.quorum.quorum;
           quorum-plain = p.quorum.quorum-plain;
@@ -208,7 +208,7 @@
         {
           default = {
             type = "app";
-            program = "${p.falsum}/bin/falsum";
+            program = "${p.falsim}/bin/falsim";
           };
         }
         // nixpkgs.lib.optionalAttrs p.isLinux {
@@ -221,7 +221,7 @@
                 inherit (p) pkgs;
                 inputs = p.benchInputs;
               }
-            }/bin/falsum-bench";
+            }/bin/falsim-bench";
           };
         }
       );
@@ -235,18 +235,18 @@
           import ./nix/checks.nix {
             inherit (p)
               pkgs
-              falsum
+              falsim
               kernel
               guest
               gdb
               ;
             module = self.nixosModules.default;
-            falsumLib = self.lib.${system};
+            falsimLib = self.lib.${system};
           }
         ))
 
         # The tutorials' examples (nix/examples.nix) have tests that fail
-        # under some interleavings or seeds on purpose, for Falsum to find,
+        # under some interleavings or seeds on purpose, for Falsim to find,
         # so their checks build them with those tests off.
         // {
           formatting = self.formatter.${system}.check self;
@@ -275,26 +275,26 @@
         }
       );
 
-      # `lib.<system>.inFalsum { epoch = 1790985600; } drv`: any derivation
-      # with its builder running inside Falsum, and the clock, the seed and
-      # the schedule among its attributes; `onFalsum` asks Nix for the
+      # `lib.<system>.inFalsim { epoch = 1790985600; } drv`: any derivation
+      # with its builder running inside Falsim, and the clock, the seed and
+      # the schedule among its attributes; `onFalsim` asks Nix for the
       # platform instead (nix/lib.nix)
       lib = forAllSystems (
         system:
         let
           p = per system;
         in
-        import ./nix/lib.nix { inherit (p) pkgs falsum; }
+        import ./nix/lib.nix { inherit (p) pkgs falsim; }
       );
 
-      # `programs.falsum` for NixOS (nix/module.nix)
+      # `programs.falsim` for NixOS (nix/module.nix)
       nixosModules.default = import ./nix/module.nix {
-        falsum = self.packages.x86_64-linux.default;
+        falsim = self.packages.x86_64-linux.default;
       };
 
-      # For a NixOS system that a derivation boots with `falsumBoot`
+      # For a NixOS system that a derivation boots with `falsimBoot`
       # (nix/nixos-boot.nix)
-      nixosModules.falsumBoot = ./nix/nixos-boot.nix;
+      nixosModules.falsimBoot = ./nix/nixos-boot.nix;
 
       formatter = forAllSystems (
         system: import ./nix/formatter.nix { pkgs = nixpkgs.legacyPackages.${system}; }

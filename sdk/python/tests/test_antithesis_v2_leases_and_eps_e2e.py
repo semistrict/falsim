@@ -24,14 +24,14 @@ def _e2e_prereqs():
     is_macos_hvf = sys.platform == "darwin" and platform.machine() == "arm64"
     if not (is_linux_kvm or is_macos_hvf):
         return None
-    falsum_bin = os.environ.get("FALSUM_BIN")
-    kernel = os.environ.get("FALSUM_KERNEL")
-    initrd = os.environ.get("FALSUM_INITRD")
-    if not (falsum_bin and kernel and initrd):
+    falsim_bin = os.environ.get("FALSIM_BIN")
+    kernel = os.environ.get("FALSIM_KERNEL")
+    initrd = os.environ.get("FALSIM_INITRD")
+    if not (falsim_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsim_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return falsum_bin
+    return falsim_bin
 
 
 def _copy_ldd_deps(binary: Path, rootfs: Path) -> None:
@@ -49,12 +49,12 @@ def _copy_ldd_deps(binary: Path, rootfs: Path) -> None:
 
 
 def _build_v2_guest_erofs(tmp: Path) -> Path:
-    prebuilt = os.environ.get("FALSUM_ANTITHESIS_V2_EROFS")
+    prebuilt = os.environ.get("FALSIM_ANTITHESIS_V2_EROFS")
     if prebuilt and os.path.isfile(prebuilt):
         return Path(prebuilt)
     if sys.platform != "linux":
         raise unittest.SkipTest(
-            "building Linux EROFS requires Linux host or FALSUM_ANTITHESIS_V2_EROFS"
+            "building Linux EROFS requires Linux host or FALSIM_ANTITHESIS_V2_EROFS"
         )
     cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
     mkfs = shutil.which("mkfs.erofs")
@@ -113,9 +113,9 @@ def _build_v2_guest_erofs(tmp: Path) -> Path:
 class AntithesisV2LeasesUnitTest(unittest.TestCase):
     def test_sdk_explore_forwards_edge_pause_ppm(self) -> None:
         try:
-            from falsum import Cluster
+            from falsim import Cluster
         except Exception as exc:
-            self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
+            self.skipTest(f"Python falsim SDK dependencies unavailable: {exc}")
 
         cluster = Cluster("unit-edge-pause")
         cluster.add_node("n0", command=["/bin/true"])
@@ -143,7 +143,7 @@ class AntithesisV2LeasesUnitTest(unittest.TestCase):
         self.assertEqual(captured["params"]["edge_pause_mode"], "adaptive")
         self.assertEqual(res["edge_pauses"], 42)
 
-        from falsum.cluster import ClusterError
+        from falsim.cluster import ClusterError
 
         with self.assertRaises(ClusterError):
             asyncio.run(cluster.explore(branches=1, edge_pause_mode="bogus"))
@@ -151,19 +151,19 @@ class AntithesisV2LeasesUnitTest(unittest.TestCase):
 
 class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
     def test_v2_leases_revocation_eps_and_deterministic_replay(self) -> None:
-        falsum_bin = _e2e_prereqs()
-        if falsum_bin is None:
+        falsim_bin = _e2e_prereqs()
+        if falsim_bin is None:
             self.skipTest(
-                "requires /dev/kvm or Apple Silicon HVF, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD"
+                "requires /dev/kvm or Apple Silicon HVF, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD"
             )
 
-        with tempfile.TemporaryDirectory(prefix="falsum-antithesis-v2-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsim-antithesis-v2-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
             erofs = _build_v2_guest_erofs(tmp)
             env = os.environ.copy()
-            env["FALSUM_HOME"] = str(home)
+            env["FALSIM_HOME"] = str(home)
 
             def _write_spec(name: str, extra_env=None) -> Path:
                 spec_path = tmp / f"{name}.json"
@@ -189,14 +189,14 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
                 return spec_path
 
             pass_spec = _write_spec("v2-pass", extra_env=["EXPECT_LEASE_CACHE=1"])
-            eps_spec = _write_spec("v2-eps", extra_env=["FALSUM_EDGE_PAUSE_PPM=0"])
+            eps_spec = _write_spec("v2-eps", extra_env=["FALSIM_EDGE_PAUSE_PPM=0"])
             fail_spec = _write_spec("v2-fail", extra_env=["FAIL_AFTER_PAUSE=1"])
 
             # 1. Default (edge-pause-ppm=0): v2 ABI negotiated, hot loop cached,
             #    AFL bucket 3 preserved, lease revoked on branch reset, zero pauses.
             res = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(pass_spec),
@@ -227,11 +227,11 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             self.assertEqual(report.get("edge_pauses", 0), 0, report)
 
             # 2. EPS-lite enabled (--edge-pause-ppm 1000000): host HDR_EDGE_PAUSE_PPM
-            #    overrides guest env FALSUM_EDGE_PAUSE_PPM=0, and warm-up pauses (303)
+            #    overrides guest env FALSIM_EDGE_PAUSE_PPM=0, and warm-up pauses (303)
             #    are counted once + 37 per branch across 2 branches == 377 exact!
             eps_res = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(eps_spec),
@@ -268,7 +268,7 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             #     post-branch edge (37 per branch == 74+ total).
             adap_res = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(eps_spec),
@@ -308,7 +308,7 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             #     forks, yielding non-zero pauses even with base ppm == 0.
             guided_adap_res = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(eps_spec),
@@ -347,7 +347,7 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             #    and verify bit-for-bit deterministic replay (`--machine every`).
             rec_res = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(fail_spec),
@@ -379,7 +379,7 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             self.assertTrue(recorded_id, rec_report)
 
             replay = subprocess.run(
-                [falsum_bin, "cluster", "replay", str(recorded_id), "--machine", "every"],
+                [falsim_bin, "cluster", "replay", str(recorded_id), "--machine", "every"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -393,17 +393,17 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
 
             # 4. Python SDK parity via Cluster.explore(..., edge_pause_ppm=1000000).
             try:
-                from falsum import Cluster
+                from falsim import Cluster
             except Exception as exc:
-                self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
+                self.skipTest(f"Python falsim SDK dependencies unavailable: {exc}")
 
-            prev_home = os.environ.get("FALSUM_HOME")
-            os.environ["FALSUM_HOME"] = str(home)
+            prev_home = os.environ.get("FALSIM_HOME")
+            os.environ["FALSIM_HOME"] = str(home)
             try:
                 async def _run_sdk() -> dict:
                     async with Cluster(
                         "v2-sdk",
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                         max_virtual_ms=5000,
                         dedicated=True,
                     ) as cluster:
@@ -429,9 +429,9 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
                 self.assertLess(sdk_report.get("edge_pauses", 0), 150, sdk_report)
             finally:
                 if prev_home is None:
-                    os.environ.pop("FALSUM_HOME", None)
+                    os.environ.pop("FALSIM_HOME", None)
                 else:
-                    os.environ["FALSUM_HOME"] = prev_home
+                    os.environ["FALSIM_HOME"] = prev_home
 
 
 if __name__ == "__main__":

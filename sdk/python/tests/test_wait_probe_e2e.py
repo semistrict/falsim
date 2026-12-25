@@ -1,8 +1,8 @@
 """Unit and end-to-end Python SDK tests for Cluster.wait_probe and
-NodeHandle.wait_probe over `falsum cluster serve`.
+NodeHandle.wait_probe over `falsim cluster serve`.
 
 The unit tests run anywhere with `grpclib` + `protobuf`; the live KVM test
-runs when `/dev/kvm`, `FALSUM_BIN`, `FALSUM_KERNEL`, `FALSUM_INITRD`, and a
+runs when `/dev/kvm`, `FALSIM_BIN`, `FALSIM_KERNEL`, `FALSIM_INITRD`, and a
 C compiler (`cc`) are available.
 """
 
@@ -22,19 +22,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def _e2e_prereqs():
     if not os.path.exists("/dev/kvm"):
         return None
-    falsum_bin = os.environ.get("FALSUM_BIN")
-    kernel = os.environ.get("FALSUM_KERNEL")
-    initrd = os.environ.get("FALSUM_INITRD")
+    falsim_bin = os.environ.get("FALSIM_BIN")
+    kernel = os.environ.get("FALSIM_KERNEL")
+    initrd = os.environ.get("FALSIM_INITRD")
     cc = os.environ.get("CC") or shutil.which("cc")
-    if not (falsum_bin and kernel and initrd and cc):
+    if not (falsim_bin and kernel and initrd and cc):
         return None
     if not (
-        os.path.isfile(falsum_bin)
+        os.path.isfile(falsim_bin)
         and os.path.isfile(kernel)
         and os.path.isfile(initrd)
     ):
         return None
-    return falsum_bin, cc
+    return falsim_bin, cc
 
 
 class _FakeGrpc:
@@ -49,7 +49,7 @@ class _FakeGrpc:
 
             async def WaitProbe(self, req):
                 self._outer.requests.append(req)
-                from falsum._proto import cluster_pb2
+                from falsim._proto import cluster_pb2
 
                 return cluster_pb2.JsonResponse(
                     json=json.dumps(self._outer.reply_payload)
@@ -60,7 +60,7 @@ class _FakeGrpc:
 
 class WaitProbeUnitTest(unittest.TestCase):
     def test_wait_probe_request_and_event_parsing(self) -> None:
-        from falsum import Cluster, ProbeEvent
+        from falsim import Cluster, ProbeEvent
 
         fake = _FakeGrpc(
             {
@@ -109,7 +109,7 @@ class WaitProbeUnitTest(unittest.TestCase):
         self.assertFalse(req.detect_deadlock)
 
     def test_wait_probe_timeout_and_deadlock_handling(self) -> None:
-        from falsum import Cluster, DeadlockError
+        from falsim import Cluster, DeadlockError
 
         c = Cluster("unit-timeout")
         c._grpc = _FakeGrpc(
@@ -149,17 +149,17 @@ class WaitProbeE2ETest(unittest.TestCase):
         prereqs = _e2e_prereqs()
         if prereqs is None:
             self.skipTest(
-                "requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD, and cc"
+                "requires /dev/kvm, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD, and cc"
             )
-        falsum_bin, cc = prereqs
+        falsim_bin, cc = prereqs
         repo_root = Path(__file__).resolve().parents[3]
-        guest_src = repo_root / "crates/falsum-core/tests/guest/cov_probes.c"
+        guest_src = repo_root / "crates/falsim-core/tests/guest/cov_probes.c"
         sdk_c = repo_root / "sdk/c"
 
-        from falsum import Cluster, ClusterError
+        from falsim import Cluster, ClusterError
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="falsum-sdk-wait-probe-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="falsim-sdk-wait-probe-") as tmp:
                 tmp_path = Path(tmp)
                 root_dir = tmp_path / "root"
                 root_dir.mkdir()
@@ -177,8 +177,8 @@ class WaitProbeE2ETest(unittest.TestCase):
                     check=True,
                 )
 
-                prev_home = os.environ.get("FALSUM_HOME")
-                os.environ["FALSUM_HOME"] = str(tmp_path / "home")
+                prev_home = os.environ.get("FALSIM_HOME")
+                os.environ["FALSIM_HOME"] = str(tmp_path / "home")
                 try:
                     c = Cluster(
                         "sdk-wait-probe",
@@ -189,7 +189,7 @@ class WaitProbeE2ETest(unittest.TestCase):
                         seed=11,
                         epoch=1_700_000_000,
                         keyframes=True,
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                     )
                     c.add_node(
                         "n1",
@@ -243,9 +243,9 @@ class WaitProbeE2ETest(unittest.TestCase):
                         )
                 finally:
                     if prev_home is None:
-                        os.environ.pop("FALSUM_HOME", None)
+                        os.environ.pop("FALSIM_HOME", None)
                     else:
-                        os.environ["FALSUM_HOME"] = prev_home
+                        os.environ["FALSIM_HOME"] = prev_home
 
         asyncio.run(_run())
 

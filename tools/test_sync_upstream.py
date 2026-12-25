@@ -27,20 +27,20 @@ def _git(cwd: Path, *args: str) -> str:
 class SyncUpstreamUnitTest(unittest.TestCase):
     def test_translate_paths(self) -> None:
         cases = {
-            "crates/rewind-core/src/cluster.rs": "crates/falsum-core/src/cluster.rs",
-            "crates/rewind-vmm/src/hvf/mod.rs": "crates/falsum-vmm/src/hvf/mod.rs",
-            "crates/rewind/src/main.rs": "crates/falsum/src/main.rs",
-            "crates/rewind-init/src/main.rs": "crates/falsum-init/src/main.rs",
-            "proto/rewind/cluster/v1/cluster.proto": "proto/falsum/cluster/v1/cluster.proto",
-            "sdk/python/rewind/cluster.py": "sdk/python/falsum/cluster.py",
-            "sdk/python/rewind_sdk/__init__.py": "sdk/python/falsum_sdk/__init__.py",
-            "sdk/go/rewind.go": "sdk/go/falsum.go",
-            "sdk/java/dev/rewindvm/sdk/Rewind.java": "sdk/java/dev/falsum/sdk/Falsum.java",
-            "guest/linux/arm64/rewind.c": "guest/linux/arm64/falsum.c",
-            "guest/linux/rewind-arm64.patch": "guest/linux/falsum-arm64.patch",
-            "nix/rewind.nix": "nix/falsum.nix",
-            "nix/in-rewind.sh": "nix/in-falsum.sh",
-            "examples/cluster/nested_rewind_hvf.py": "examples/cluster/nested_falsum_hvf.py",
+            "crates/rewind-core/src/cluster.rs": "crates/falsim-core/src/cluster.rs",
+            "crates/rewind-vmm/src/hvf/mod.rs": "crates/falsim-vmm/src/hvf/mod.rs",
+            "crates/rewind/src/main.rs": "crates/falsim/src/main.rs",
+            "crates/rewind-init/src/main.rs": "crates/falsim-init/src/main.rs",
+            "proto/rewind/cluster/v1/cluster.proto": "proto/falsim/cluster/v1/cluster.proto",
+            "sdk/python/rewind/cluster.py": "sdk/python/falsim/cluster.py",
+            "sdk/python/rewind_sdk/__init__.py": "sdk/python/falsim_sdk/__init__.py",
+            "sdk/go/rewind.go": "sdk/go/falsim.go",
+            "sdk/java/dev/rewindvm/sdk/Rewind.java": "sdk/java/dev/falsim/sdk/Falsim.java",
+            "guest/linux/arm64/rewind.c": "guest/linux/arm64/falsim.c",
+            "guest/linux/rewind-arm64.patch": "guest/linux/falsim-arm64.patch",
+            "nix/rewind.nix": "nix/falsim.nix",
+            "nix/in-rewind.sh": "nix/in-falsim.sh",
+            "examples/cluster/nested_rewind_hvf.py": "examples/cluster/nested_falsim_hvf.py",
             "docs/design.md": "docs/design.md",
         }
         for src, expected in cases.items():
@@ -85,14 +85,28 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             "// Rewind VM boots /dev/rewind and /usr/lib/libvoidstar.so\n"
         )
         got = sync_upstream.translate_text(sample)
-        self.assertIn("use falsum_core::Home;", got)
-        self.assertIn('"FALSUM_KERNEL"', got)
+        self.assertIn("use falsim_core::Home;", got)
+        self.assertIn('"FALSIM_KERNEL"', got)
         self.assertIn('"ANTITHESIS_OUTPUT_DIR"', got)
         self.assertIn("cluster.rewind(cp)?;", got)
         self.assertIn("cluster.rewind_with_branch(cp, cfg)?;", got)
         self.assertIn("stats.rewind_apply_state_ns;", got)
         self.assertIn("RewindRequest::default()", got)
-        self.assertIn("Falsum boots /dev/falsum and /usr/lib/libvoidstar.so", got)
+        self.assertIn("Falsim boots /dev/falsim and /usr/lib/libvoidstar.so", got)
+
+    def test_names_recordings_hold_keep_the_old_name(self) -> None:
+        sample = (
+            'pub const SIGNATURE: &[u8; 12] = b"RewindRewind";\n'
+            'fdt.prop_str("compatible", "rewind,arm64-vm");\n'
+            'const CORES_PARAM: &str = "rewind.cpus";\n'
+            'a.dir("/rewind", 0o755);\n'
+            'pub const JOB_PATH: &str = "/rewind/job.json";\n'
+            'blake3::Hasher::new_derive_key("rewind-vm guest rng seed");\n'
+        )
+        self.assertEqual(
+            sync_upstream.translate_text(sample),
+            sample.replace("RewindRewind", "FalsumFalsum").replace("rewind", "falsum"),
+        )
 
     def test_translates_every_compose_extension_key_and_label(self) -> None:
         labels = (
@@ -102,11 +116,11 @@ class SyncUpstreamUnitTest(unittest.TestCase):
         for label in labels:
             self.assertEqual(
                 sync_upstream.translate_text(f"      rewind.{label}: x"),
-                f"      falsum.{label}: x",
+                f"      falsim.{label}: x",
             )
         self.assertEqual(
             sync_upstream.translate_text("`x-rewind` / `rewind.*` via svc.x_rewind"),
-            "`x-falsum` / `falsum.*` via svc.x_falsum",
+            "`x-falsim` / `falsim.*` via svc.x_falsim",
         )
         self.assertEqual(
             sync_upstream.translate_text("cluster.rewind(cp).ip"), "cluster.rewind(cp).ip"
@@ -135,7 +149,7 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             )
 
     def test_end_to_end_git_sync(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="falsum-sync-test-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsim-sync-test-") as td:
             root = Path(td)
             upstream = root / "upstream"
             downstream = root / "downstream"
@@ -175,17 +189,17 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             _git(upstream, "add", "-A")
             _git(upstream, "commit", "-m", "Update commercial site")
 
-            # Initialize downstream Falsum repo with translated layout.
+            # Initialize downstream Falsim repo with translated layout.
             _git(downstream, "init", "-b", "main")
             _git(downstream, "config", "user.email", "dev@example.com")
             _git(downstream, "config", "user.name", "Dev")
-            (downstream / "crates" / "falsum-core" / "src").mkdir(parents=True)
-            (downstream / "crates" / "falsum-core" / "src" / "lib.rs").write_text(
-                'pub const ENV: &str = "FALSUM_HOME";\n'
+            (downstream / "crates" / "falsim-core" / "src").mkdir(parents=True)
+            (downstream / "crates" / "falsim-core" / "src" / "lib.rs").write_text(
+                'pub const ENV: &str = "FALSIM_HOME";\n'
                 "pub fn rewind_to(x: u64) -> u64 { x }\n"
             )
             _git(downstream, "add", "-A")
-            _git(downstream, "commit", "-m", "Initial Falsum fork")
+            _git(downstream, "commit", "-m", "Initial Falsim fork")
 
             # Run sync_upstream.py against the local upstream repo.
             res = subprocess.run(
@@ -206,8 +220,8 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
 
             # Verify translated OSS file landed cleanly, verb preserved, and no proprietary files exist.
-            lib_text = (downstream / "crates" / "falsum-core" / "src" / "lib.rs").read_text()
-            self.assertIn('pub const KERNEL: &str = "FALSUM_KERNEL";', lib_text)
+            lib_text = (downstream / "crates" / "falsim-core" / "src" / "lib.rs").read_text()
+            self.assertIn('pub const KERNEL: &str = "FALSIM_KERNEL";', lib_text)
             self.assertIn("pub fn rewind_to(x: u64) -> u64 { x + 1 }", lib_text)
             self.assertFalse((downstream / "crates" / "rewind-app").exists())
             self.assertFalse((downstream / "site").exists())
@@ -217,18 +231,18 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             self.assertIn(f"Synced-From: {c1_sha}", log_msg)
             self.assertIn("Omitted-Paths: crates/rewind-app/src/secret.rs", log_msg)
 
-    def test_merges_three_ways_around_a_falsum_only_change(self) -> None:
-        """A Falsum edit inside an upstream hunk's context must not stop a sync."""
-        with tempfile.TemporaryDirectory(prefix="falsum-sync-test-") as td:
+    def test_merges_three_ways_around_a_falsim_only_change(self) -> None:
+        """A Falsim edit inside an upstream hunk's context must not stop a sync."""
+        with tempfile.TemporaryDirectory(prefix="falsim-sync-test-") as td:
             upstream, downstream = Path(td) / "upstream", Path(td) / "downstream"
             old = 'const HOME: &str = "REWIND_HOME";\nconst B: u8 = 1;\nconst C: u8 = 1;\nconst D: u8 = 1;\n'
-            for repo, crate in ((upstream, "rewind-core"), (downstream, "falsum-core")):
+            for repo, crate in ((upstream, "rewind-core"), (downstream, "falsim-core")):
                 (repo / "crates" / crate).mkdir(parents=True)
                 _git(repo, "init", "-b", "main")
                 _git(repo, "config", "user.email", "dev@example.com")
                 _git(repo, "config", "user.name", "Dev")
             theirs = upstream / "crates" / "rewind-core" / "lib.rs"
-            ours = downstream / "crates" / "falsum-core" / "lib.rs"
+            ours = downstream / "crates" / "falsim-core" / "lib.rs"
             theirs.write_text(old)
             _git(upstream, "add", "-A")
             _git(upstream, "commit", "-m", "base")
@@ -236,9 +250,9 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             theirs.write_text(old.replace("D: u8 = 1", "D: u8 = 2"))
             _git(upstream, "commit", "-am", "Change D")
 
-            ours.write_text(old.replace("REWIND", "FALSUM").replace("B: u8 = 1", "B: u8 = 9"))
+            ours.write_text(old.replace("REWIND", "FALSIM").replace("B: u8 = 1", "B: u8 = 9"))
             _git(downstream, "add", "-A")
-            _git(downstream, "commit", "-m", "Falsum with its own B")
+            _git(downstream, "commit", "-m", "Falsim with its own B")
 
             script = Path(__file__).resolve().parent / "sync_upstream.py"
             res = subprocess.run(
@@ -249,7 +263,7 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
             text = ours.read_text()
-            self.assertIn("FALSUM_HOME", text)
+            self.assertIn("FALSIM_HOME", text)
             self.assertIn("B: u8 = 9", text)
             self.assertIn("D: u8 = 2", text)
 

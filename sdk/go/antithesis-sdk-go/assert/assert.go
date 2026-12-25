@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-// Package assert is a zero-dependency drop-in Falsum bridge for
+// Package assert is a zero-dependency drop-in Falsim bridge for
 // github.com/antithesishq/antithesis-sdk-go/assert. Add a single replace
-// directive in go.mod to route embedded Antithesis assertions to /dev/falsum:
+// directive in go.mod to route embedded Antithesis assertions to /dev/falsim:
 //
-//	replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsum/sdk/go/antithesis-sdk-go
+//	replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsim/sdk/go/antithesis-sdk-go
 package assert
 
 import "github.com/antithesishq/antithesis-sdk-go/internal/wire"

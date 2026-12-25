@@ -8,7 +8,7 @@ import type {
   StandaloneRunEntry,
   WorkspaceSpecEntry,
 } from "@/lib/types";
-import { buildFalsumEnv, dirSizeBytes, getFalsumPaths, isPathWithin } from "./falsum-env";
+import { buildFalsimEnv, dirSizeBytes, getFalsimPaths, isPathWithin } from "./falsim-env";
 
 export interface CliResult {
   code: number;
@@ -16,12 +16,12 @@ export interface CliResult {
   stderr: string;
 }
 
-export function runFalsumCli(args: string[], timeoutMs = 120_000, cwd?: string): Promise<CliResult> {
-  const paths = getFalsumPaths();
+export function runFalsimCli(args: string[], timeoutMs = 120_000, cwd?: string): Promise<CliResult> {
+  const paths = getFalsimPaths();
   return new Promise((resolve, reject) => {
-    const child = spawn(paths.falsumBin, args, {
+    const child = spawn(paths.falsimBin, args, {
       cwd: cwd ?? paths.repoRoot,
-      env: buildFalsumEnv(paths),
+      env: buildFalsimEnv(paths),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -29,7 +29,7 @@ export function runFalsumCli(args: string[], timeoutMs = 120_000, cwd?: string):
     let stderr = "";
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
-      reject(new Error(`falsum ${args.join(" ")} timed out after ${timeoutMs}ms`));
+      reject(new Error(`falsim ${args.join(" ")} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -54,13 +54,13 @@ export async function runDoctor(): Promise<{
   findings: DoctorFinding[];
   canRecord: boolean;
 }> {
-  const res = await runFalsumCli(["doctor"], 20_000);
+  const res = await runFalsimCli(["doctor"], 20_000);
   const lines = res.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  let version = "falsum";
+  let version = "falsim";
   const findings: DoctorFinding[] = [];
 
   for (const line of lines) {
-    if (line.startsWith("falsum ")) {
+    if (line.startsWith("falsim ")) {
       version = line.trim();
       continue;
     }
@@ -78,8 +78,8 @@ export async function runDoctor(): Promise<{
 }
 
 export function computeDiskBreakdown(): DiskBreakdown {
-  const paths = getFalsumPaths();
-  const home = paths.falsumHome;
+  const paths = getFalsimPaths();
+  const home = paths.falsimHome;
   const runsBytes = dirSizeBytes(path.join(home, "runs"));
   const clustersBytes = dirSizeBytes(path.join(home, "clusters"));
   const imagesBytes = dirSizeBytes(path.join(home, "images"));
@@ -101,8 +101,8 @@ export function computeDiskBreakdown(): DiskBreakdown {
 }
 
 export function listOciCache(): OciCachedImage[] {
-  const paths = getFalsumPaths();
-  const ociDir = path.join(paths.falsumHome, "cache", "oci");
+  const paths = getFalsimPaths();
+  const ociDir = path.join(paths.falsimHome, "cache", "oci");
   if (!fs.existsSync(ociDir)) return [];
 
   const images: OciCachedImage[] = [];
@@ -152,13 +152,13 @@ export function listOciCache(): OciCachedImage[] {
 }
 
 export async function runGc(): Promise<{ ok: boolean; output: string }> {
-  const res = await runFalsumCli(["gc"], 60_000);
+  const res = await runFalsimCli(["gc"], 60_000);
   const output = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n") || "GC completed.";
   return { ok: res.code === 0, output };
 }
 
 export async function listStandaloneRuns(): Promise<StandaloneRunEntry[]> {
-  const res = await runFalsumCli(["ls", "--json"], 20_000);
+  const res = await runFalsimCli(["ls", "--json"], 20_000);
   if (res.code !== 0) return [];
   const runs: StandaloneRunEntry[] = [];
   for (const line of res.stdout.split(/\r?\n/)) {
@@ -174,9 +174,9 @@ export async function listStandaloneRuns(): Promise<StandaloneRunEntry[]> {
 }
 
 export async function showStandaloneRun(runId: string): Promise<Record<string, unknown>> {
-  const res = await runFalsumCli(["show", runId, "--json"], 20_000);
+  const res = await runFalsimCli(["show", runId, "--json"], 20_000);
   if (res.code !== 0) {
-    throw new Error(res.stderr.trim() || `falsum show failed with code ${res.code}`);
+    throw new Error(res.stderr.trim() || `falsim show failed with code ${res.code}`);
   }
   return JSON.parse(res.stdout) as Record<string, unknown>;
 }
@@ -185,7 +185,7 @@ export async function replayStandaloneRun(
   runId: string,
   machine: "every" | "last" | "none" = "every",
 ): Promise<{ identical: boolean; output: string; code: number }> {
-  const res = await runFalsumCli(["replay", runId, "--machine", machine], 180_000);
+  const res = await runFalsimCli(["replay", runId, "--machine", machine], 180_000);
   return {
     identical: res.code === 0,
     output: [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n"),
@@ -205,7 +205,7 @@ export async function diffRuns(params: {
   } else if (params.outputs) {
     args.push("--outputs");
   }
-  const res = await runFalsumCli(args, 120_000);
+  const res = await runFalsimCli(args, 120_000);
   return {
     identical: res.code === 0,
     output: [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n"),
@@ -218,7 +218,7 @@ export async function blameFile(params: {
   right: string;
   filePath: string;
 }): Promise<{ output: string; code: number }> {
-  const res = await runFalsumCli(["blame", params.left, params.right, params.filePath], 120_000);
+  const res = await runFalsimCli(["blame", params.left, params.right, params.filePath], 120_000);
   return {
     output: [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n"),
     code: res.code,
@@ -226,7 +226,7 @@ export async function blameFile(params: {
 }
 
 export function listWorkspaceSpecs(): WorkspaceSpecEntry[] {
-  const paths = getFalsumPaths();
+  const paths = getFalsimPaths();
   const entries: WorkspaceSpecEntry[] = [];
 
   // 1. Curated built-in presets in ui/presets/
@@ -258,7 +258,7 @@ export function listWorkspaceSpecs(): WorkspaceSpecEntry[] {
     }
   }
 
-  // 2. Saved specs in $FALSUM_HOME/ui-specs/ (ignore any legacy ephemeral files)
+  // 2. Saved specs in $FALSIM_HOME/ui-specs/ (ignore any legacy ephemeral files)
   if (fs.existsSync(paths.uiSpecsDir)) {
     for (const file of fs.readdirSync(paths.uiSpecsDir).sort()) {
       if (
@@ -299,7 +299,7 @@ export function listWorkspaceSpecs(): WorkspaceSpecEntry[] {
 }
 
 export function readTextFileAtPath(rawPath: string): { path: string; content: string } {
-  const paths = getFalsumPaths();
+  const paths = getFalsimPaths();
   const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(paths.repoRoot, rawPath);
   if (!fs.existsSync(resolved)) {
     throw new Error(`File not found: ${resolved}`);
@@ -311,7 +311,7 @@ export function readTextFileAtPath(rawPath: string): { path: string; content: st
 }
 
 export function saveSpecFile(filename: string, content: string): { path: string; name: string } {
-  const paths = getFalsumPaths();
+  const paths = getFalsimPaths();
   const clean = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, "_");
   if (!clean) throw new Error("Invalid spec filename");
   const finalName =

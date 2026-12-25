@@ -1,0 +1,46 @@
+{
+  "name": "@semistrict/falsim",
+  "version": "0.1.0",
+  "description": "Deterministic Linux VMs and multi-node clusters for simulation testing, replay, and branching exploration",
+  "license": "MIT",
+  "homepage": "https://github.com/semistrict/falsim",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/semistrict/falsim.git"
+  },
+  "bugs": {
+    "url": "https://github.com/semistrict/falsim/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "vm",
+    "determinism",
+    "simulation",
+    "testing",
+    "kvm",
+    "hvf",
+    "distributed-systems"
+  ],
+  "bin": {
+    "falsim": "bin/falsim.js"
+  },
+  "files": [
+    "bin/falsim.js",
+    "checksums.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ]
+}

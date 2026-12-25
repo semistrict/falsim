@@ -1,26 +1,26 @@
-# `lib.<system>`: derivations built inside Falsum, with the machine written
+# `lib.<system>`: derivations built inside Falsim, with the machine written
 # down in the derivation (docs/nix-builds.md).
 #
 # Both functions take the machine first and a derivation second, and return
 # the derivation with its builder running in the VM. The machine lands in
-# the derivation as the `falsumFlags` attribute, the options `falsum run`
+# the derivation as the `falsimFlags` attribute, the options `falsim run`
 # takes for one, so the derivation's hash covers the clock, the seed and
-# the schedule as it covers the compiler. `falsum build` reads the
+# the schedule as it covers the compiler. `falsim build` reads the
 # attribute and takes its machine from nowhere else.
 #
-#   inFalsum { epoch = 1790985600; } pkgs.hello
+#   inFalsim { epoch = 1790985600; } pkgs.hello
 #
 # A `layers` list in the first argument names store layers (`storeLayer`)
 # for the VM to mount below the build's own image. It is not part of the
-# machine: the layers go into `falsumLayers`, not `falsumFlags`.
+# machine: the layers go into `falsimLayers`, not `falsimFlags`.
 #
 # A `kernelConfig` string in the first argument is a Kconfig fragment for
-# the guest kernel (nix/kernel.nix). The derivation then pins a Falsum
-# package with that kernel in `falsumRuntime`.
+# the guest kernel (nix/kernel.nix). The derivation then pins a Falsim
+# package with that kernel in `falsimRuntime`.
 #
 # Import the file with another `pkgs` to take bash, jq and closureInfo
 # from that nixpkgs instead of this flake's.
-{ pkgs, falsum }:
+{ pkgs, falsim }:
 let
   inherit (pkgs) lib;
 
@@ -39,7 +39,7 @@ let
   # Whether `drv` asks for the uid-range sandbox, as a NixOS test with
   # containers does. The VM gives `drv`'s builder that sandbox whatever the
   # host's Nix can do, so both routes move the request from the features
-  # the host must have to the `falsumSandbox` attribute.
+  # the host must have to the `falsimSandbox` attribute.
   uidRangeAsked = drv: lib.elem uidRange (drv.drvAttrs.requiredSystemFeatures or [ ]);
 
   # The features `drv` asks of the host, less uid-range.
@@ -49,7 +49,7 @@ let
   machineOf =
     {
       # The VM's wall clock at boot, in seconds since the Unix epoch.
-      # Required: falsum's own default is the start of today.
+      # Required: falsim's own default is the start of today.
       epoch,
       # Seeds the VM's randomness.
       seed ? 0,
@@ -71,7 +71,7 @@ let
       # kept in memory too.
       mem ? 1024,
     }:
-    assert lib.assertMsg (builtins.isInt epoch) "falsum: epoch is seconds since the Unix epoch";
+    assert lib.assertMsg (builtins.isInt epoch) "falsim: epoch is seconds since the Unix epoch";
     assert lib.assertOneOf "clock" clock [
       "branches"
       "exits"
@@ -94,15 +94,15 @@ let
         ;
     };
 
-  # The script `inFalsum` makes the builder, as a store path of its own: a
+  # The script `inFalsim` makes the builder, as a store path of its own: a
   # path into this repository's source would make the whole source an
   # input of every derivation the function rewrites.
   script = builtins.path {
-    name = "in-falsum.sh";
-    path = ./in-falsum.sh;
+    name = "in-falsim.sh";
+    path = ./in-falsim.sh;
   };
 
-  # The machine, the layers and the Falsum package of a function's first
+  # The machine, the layers and the Falsim package of a function's first
   # argument.
   split = args: {
     machine = machineOf (
@@ -113,19 +113,19 @@ let
     );
     layers = args.layers or [ ];
     pkg =
-      if (args.kernelConfig or "") == "" then falsum else falsum.withKernelConfig args.kernelConfig;
+      if (args.kernelConfig or "") == "" then falsim else falsim.withKernelConfig args.kernelConfig;
   };
 
-  # The layers as `falsum build` reads them, or no attribute at all, so a
+  # The layers as `falsim build` reads them, or no attribute at all, so a
   # derivation with no layers keeps the hash it had before layers.
   layersAttr =
     layers:
     lib.optionalAttrs (layers != [ ]) {
-      falsumLayers = lib.concatMapStringsSep " " toString layers;
+      falsimLayers = lib.concatMapStringsSep " " toString layers;
     };
 
-  # A machine as the options `falsum run` takes for one. Every option is
-  # written out, so a default that changes in falsum changes no build.
+  # A machine as the options `falsim run` takes for one. Every option is
+  # written out, so a default that changes in falsim changes no build.
   flagsOf =
     machine:
     lib.concatStringsSep " " [
@@ -140,7 +140,7 @@ let
 in
 {
   # `storeLayer name rootPaths` is an image of the closure of `rootPaths`,
-  # packed as `falsum` packs a run's own image. Give it in `layers` to the
+  # packed as `falsim` packs a run's own image. Give it in `layers` to the
   # builds that share the closure: each build then packs only the paths
   # that the layer does not hold. Paths that change often belong in the
   # build's own image, not in a layer that many builds share.
@@ -159,16 +159,16 @@ in
         closure = pkgs.closureInfo { inherit rootPaths; };
       }
       ''
-        ${lib.getExe falsum} layer --paths-from "$closure/store-paths" "$out"
+        ${lib.getExe falsim} layer --paths-from "$closure/store-paths" "$out"
       '';
 
-  # The function route: `inFalsum machine drv` is `drv` with a builder that
+  # The function route: `inFalsim machine drv` is `drv` with a builder that
   # starts the VM inside Nix's sandbox and runs `drv`'s own builder there.
   # The result is an ordinary x86_64-linux derivation, which a stock
-  # nix-daemon builds on a machine with the `kvm` and `falsum-<vendor>`
-  # system features. Falsum is an input of the derivation, so the hash
+  # nix-daemon builds on a machine with the `kvm` and `falsim-<vendor>`
+  # system features. Falsim is an input of the derivation, so the hash
   # covers the VM and its guest kernel too.
-  inFalsum =
+  inFalsim =
     args: drv:
     let
       inherit (split args) machine layers pkg;
@@ -179,7 +179,7 @@ in
       closure = pkgs.closureInfo { rootPaths = [ inputs ]; };
     in
     assert lib.assertMsg (!(drv.drvAttrs ? outputHash)) ''
-      inFalsum: ${drv.name} is a fixed-output derivation, which Nix builds with the network, and a build in Falsum has none.
+      inFalsim: ${drv.name} is a fixed-output derivation, which Nix builds with the network, and a build in Falsim has none.
     '';
     lib.overrideDerivation drv (
       _:
@@ -197,33 +197,33 @@ in
         ++ (drv.drvAttrs.args or [ ]);
 
         # A builder with KVM whose Nix says its CPU is this vendor's
-        # (`programs.falsum.systemFeature` in the NixOS module). The VM gives
+        # (`programs.falsim.systemFeature` in the NixOS module). The VM gives
         # `drv`'s builder the uid-range sandbox, so the host needs no
-        # uid-range of its own: `falsumSandbox` asks the VM for the sandbox.
+        # uid-range of its own: `falsimSandbox` asks the VM for the sandbox.
         requiredSystemFeatures = hostFeatures drv ++ [
           "kvm"
-          "falsum-${machine.vendor}"
+          "falsim-${machine.vendor}"
         ];
-        ${if uidRangeAsked drv then "falsumSandbox" else null} = uidRange;
+        ${if uidRangeAsked drv then "falsimSandbox" else null} = uidRange;
 
-        # The machine, and the vendor for `falsum build` to hold the builder
+        # The machine, and the vendor for `falsim build` to hold the builder
         # to, whatever its Nix says.
-        falsumFlags = "${flagsOf machine} --vendor ${machine.vendor}";
-        falsumRuntime = toString pkg;
+        falsimFlags = "${flagsOf machine} --vendor ${machine.vendor}";
+        falsimRuntime = toString pkg;
       }
       // layersAttr layers
     );
 
-  # The platform route: `onFalsum machine drv` is `drv` asking for the
-  # platform x86_64-falsum-<vendor> in place of x86_64-linux. Nix hands a
+  # The platform route: `onFalsim machine drv` is `drv` asking for the
+  # platform x86_64-falsim-<vendor> in place of x86_64-linux. Nix hands a
   # build for that platform to the program its external-builders setting
-  # names, `falsum build --external-builder`, with no sandbox of its own
-  # around the VM. `falsumRuntime` pins the Falsum package, including its
+  # names, `falsim build --external-builder`, with no sandbox of its own
+  # around the VM. `falsimRuntime` pins the Falsim package, including its
   # kernel and initrd. The configured external builder must match. A
   # derivation that asks for uid-range asks the VM for it in
-  # `falsumSandbox` instead, as `inFalsum`'s does; other derivations keep
+  # `falsimSandbox` instead, as `inFalsim`'s does; other derivations keep
   # their features as they are.
-  onFalsum =
+  onFalsim =
     args: drv:
     let
       inherit (split args) machine layers pkg;
@@ -231,11 +231,11 @@ in
     lib.overrideDerivation drv (
       _:
       {
-        system = "x86_64-falsum-${machine.vendor}";
-        falsumFlags = flagsOf machine;
-        falsumRuntime = toString pkg;
+        system = "x86_64-falsim-${machine.vendor}";
+        falsimFlags = flagsOf machine;
+        falsimRuntime = toString pkg;
         ${if uidRangeAsked drv then "requiredSystemFeatures" else null} = hostFeatures drv;
-        ${if uidRangeAsked drv then "falsumSandbox" else null} = uidRange;
+        ${if uidRangeAsked drv then "falsimSandbox" else null} = uidRange;
       }
       // layersAttr layers
     );

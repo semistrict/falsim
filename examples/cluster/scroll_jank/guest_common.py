@@ -1,4 +1,4 @@
-"""Shared in-guest helpers for the Falsum scroll-jank Playwright nodes."""
+"""Shared in-guest helpers for the Falsim scroll-jank Playwright nodes."""
 
 from __future__ import annotations
 
@@ -20,15 +20,15 @@ _BUILD_DIR = Path(__file__).resolve().parent
 
 
 def _ensure_rewind_guest_sdk() -> Any:
-    """Unpacks staged `/build/falsum__*.py` SDK modules and imports `falsum.guest`."""
-    pkg_dir = _BUILD_DIR / "falsum"
+    """Unpacks staged `/build/falsim__*.py` SDK modules and imports `falsim.guest`."""
+    pkg_dir = _BUILD_DIR / "falsim"
     if not pkg_dir.exists():
         pkg_dir.mkdir(exist_ok=True)
-        for src in sorted(_BUILD_DIR.glob("falsum__*.py")):
-            (pkg_dir / src.name.removeprefix("falsum__")).write_bytes(src.read_bytes())
+        for src in sorted(_BUILD_DIR.glob("falsim__*.py")):
+            (pkg_dir / src.name.removeprefix("falsim__")).write_bytes(src.read_bytes())
     if str(_BUILD_DIR) not in sys.path:
         sys.path.insert(0, str(_BUILD_DIR))
-    from falsum import guest  # type: ignore[import-not-found]
+    from falsim import guest  # type: ignore[import-not-found]
 
     return guest
 
@@ -81,12 +81,12 @@ def bootstrap_playwright_env() -> None:
                 break
 
 
-def falsum_signal(name: str, payload: Any = None, *, timeout: float = 30.0) -> Any:
+def falsim_signal(name: str, payload: Any = None, *, timeout: float = 30.0) -> Any:
     guest = _ensure_rewind_guest_sdk()
     return _run_coro_sync(guest.signal(name, payload, timeout=timeout))
 
 
-def falsum_barrier(name: str, payload: Any = None, *, timeout: float | None = 300.0) -> Any:
+def falsim_barrier(name: str, payload: Any = None, *, timeout: float | None = 300.0) -> Any:
     guest = _ensure_rewind_guest_sdk()
     return _run_coro_sync(guest.barrier(name, payload, timeout=timeout))
 

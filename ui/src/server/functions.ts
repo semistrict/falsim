@@ -20,14 +20,14 @@ import type {
 
 export const getHostEnvironmentFn = createServerFn({ method: "GET", strict: false }).handler(
   async (): Promise<HostEnvironment> => {
-    const [{ getFalsumPaths }, { runDoctor, computeDiskBreakdown, listOciCache, listStandaloneRuns }, { getGrpcBridge }] =
+    const [{ getFalsimPaths }, { runDoctor, computeDiskBreakdown, listOciCache, listStandaloneRuns }, { getGrpcBridge }] =
       await Promise.all([
-        import("./falsum-env"),
+        import("./falsim-env"),
         import("./cli-runner"),
         import("./grpc-client"),
       ]);
 
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     const [doctor, standaloneRuns] = await Promise.all([
       runDoctor(),
       listStandaloneRuns().catch(() => [] as StandaloneRunEntry[]),
@@ -52,10 +52,10 @@ export const getHostEnvironmentFn = createServerFn({ method: "GET", strict: fals
 
     return {
       version: doctor.version,
-      falsumBin: paths.falsumBin,
+      falsimBin: paths.falsimBin,
       kernelPath: paths.kernelPath,
       initrdPath: paths.initrdPath,
-      falsumHome: paths.falsumHome,
+      falsimHome: paths.falsimHome,
       repoRoot: paths.repoRoot,
       grpcAddress,
       grpcOk,
@@ -111,9 +111,9 @@ export const readSpecFileFn = createServerFn({ method: "POST", strict: false })
   .validator((d: { path: string; hydratePreset?: boolean }) => d)
   .handler(async ({ data }) => {
     const { readTextFileAtPath, hydratePresetSpec } = await import("./cli-runner");
-    const { getFalsumPaths } = await import("./falsum-env");
+    const { getFalsimPaths } = await import("./falsim-env");
     const res = readTextFileAtPath(data.path);
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     if (data.hydratePreset !== false && res.path.startsWith(paths.presetsDir)) {
       return { path: res.path, content: hydratePresetSpec(res.path) };
     }
@@ -135,8 +135,8 @@ export const fromComposeFn = createServerFn({ method: "POST", strict: false })
     const fs = await import("node:fs");
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
-    const paths = getFalsumPaths();
+    const { getFalsimPaths } = await import("./falsim-env");
+    const paths = getFalsimPaths();
 
     let composePath = data.path?.trim() ?? "";
     let ephemeralFile: string | null = null;
@@ -194,9 +194,9 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
     const fs = await import("node:fs");
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
+    const { getFalsimPaths } = await import("./falsim-env");
     const { hydratePresetSpec } = await import("./cli-runner");
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
 
     let resolvedPath = data.specPath?.trim() ?? "";
     let ephemeralFile: string | null = null;
@@ -340,9 +340,9 @@ export const startLiveClusterFn = createServerFn({ method: "POST", strict: false
   .handler(async ({ data }): Promise<LiveSessionStatus> => {
     const { getGrpcBridge } = await import("./grpc-client");
     const { readTextFileAtPath, hydratePresetSpec } = await import("./cli-runner");
-    const { getFalsumPaths } = await import("./falsum-env");
+    const { getFalsimPaths } = await import("./falsim-env");
     const bridge = getGrpcBridge();
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
 
     let specObj: Record<string, unknown>;
     if (data.specJson && data.specJson.trim()) {
@@ -650,9 +650,9 @@ export const checkpointActionFn = createServerFn({ method: "POST", strict: false
   .handler(async ({ data }) => {
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
+    const { getFalsimPaths } = await import("./falsim-env");
     const bridge = getGrpcBridge();
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
 
     let result: Record<string, unknown>;
     if (data.action === "checkpoint") {
@@ -718,8 +718,8 @@ export const captureScreenshotFn = createServerFn({ method: "POST", strict: fals
   .handler(async ({ data }) => {
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
-    const paths = getFalsumPaths();
+    const { getFalsimPaths } = await import("./falsim-env");
+    const paths = getFalsimPaths();
     const outPath = path.join(paths.uiExportsDir, `screen-${data.node}-${Date.now()}.png`);
     const bridge = getGrpcBridge();
     const res = await bridge.callJson<Record<string, unknown>>("Screenshot", {
@@ -806,8 +806,8 @@ export const minimizeReproducerFn = createServerFn({ method: "POST", strict: fal
   .handler(async ({ data }) => {
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
-    const paths = getFalsumPaths();
+    const { getFalsimPaths } = await import("./falsim-env");
+    const paths = getFalsimPaths();
     const outPath = path.join(paths.uiExportsDir, `minimized-${Date.now()}-repro.json`);
     const bridge = getGrpcBridge();
     const req: Record<string, unknown> = {
@@ -974,10 +974,10 @@ export const exportAndParsePcapFn = createServerFn({ method: "POST", strict: fal
   .handler(async ({ data }): Promise<PcapSummary> => {
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
+    const { getFalsimPaths } = await import("./falsim-env");
     const { parsePcapFile } = await import("./pcap-parser");
 
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     const outPath = path.join(paths.uiExportsDir, `capture-${data.cluster}-${Date.now()}.pcap`);
     const req: Record<string, unknown> = {
       cluster: data.cluster,
@@ -1241,8 +1241,8 @@ export const exportVideoFn = createServerFn({ method: "POST", strict: false })
   .handler(async ({ data }) => {
     const path = await import("node:path");
     const { getGrpcBridge } = await import("./grpc-client");
-    const { getFalsumPaths } = await import("./falsum-env");
-    const paths = getFalsumPaths();
+    const { getFalsimPaths } = await import("./falsim-env");
+    const paths = getFalsimPaths();
     const ext = data.ext ?? "png";
     const outPath = path.join(paths.uiExportsDir, `video-${data.cluster}-${data.node}-${Date.now()}.${ext}`);
     const bridge = getGrpcBridge();
@@ -1302,9 +1302,9 @@ export const resolveClusterNodeDirFn = createServerFn({ method: "POST", strict: 
   .validator((d: { cluster: string; node: string }) => d)
   .handler(async ({ data }) => {
     const path = await import("node:path");
-    const { getFalsumPaths } = await import("./falsum-env");
-    const paths = getFalsumPaths();
+    const { getFalsimPaths } = await import("./falsim-env");
+    const paths = getFalsimPaths();
     return {
-      nodeDir: path.join(paths.falsumHome, "clusters", data.cluster, "nodes", data.node),
+      nodeDir: path.join(paths.falsimHome, "clusters", data.cluster, "nodes", data.node),
     };
   });

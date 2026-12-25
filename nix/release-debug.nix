@@ -1,24 +1,24 @@
 # `nix build .#release-debug`: the guest kernel's debug symbols for
-# `falsum gdb`, a release asset next to the command's for people without
-# Nix. On a host with Nix, `falsum gdb` fetches the kernel's `debug` output
+# `falsim gdb`, a release asset next to the command's for people without
+# Nix. On a host with Nix, `falsim gdb` fetches the kernel's `debug` output
 # from the binary cache and its source files through nixseparatedebuginfod2;
-# this tarball holds both instead. It unpacks to falsum-debug-x86_64-linux/
-# next to falsum-x86_64-linux/, whose launcher then names it, with no
+# this tarball holds both instead. It unpacks to falsim-debug-x86_64-linux/
+# next to falsim-x86_64-linux/, whose launcher then names it, with no
 # version in the name so the asset has the same URL under releases/latest.
 #
-# The layout is the `debug` output's, so `falsum gdb` reads either the same
+# The layout is the `debug` output's, so `falsim gdb` reads either the same
 # way: vmlinux's DWARF under lib/debug, and under src/overlay/<source root>
-# the source files that DWARF names, with the Falsum patch applied.
+# the source files that DWARF names, with the Falsim patch applied.
 {
   pkgs,
   kernel,
 }:
-pkgs.runCommand "falsum-debug-release"
+pkgs.runCommand "falsim-debug-release"
   {
     nativeBuildInputs = [ pkgs.llvm ];
   }
   ''
-    dir=falsum-debug-${pkgs.stdenv.hostPlatform.system}
+    dir=falsim-debug-${pkgs.stdenv.hostPlatform.system}
     mkdir -p $dir/lib $dir/src/overlay
     cp -r ${kernel.debug}/lib/debug $dir/lib/
 
@@ -38,7 +38,7 @@ pkgs.runCommand "falsum-debug-release"
         fi
       done
 
-    # The files the Falsum patch adds or changes, over the upstream ones.
+    # The files the Falsim patch adds or changes, over the upstream ones.
     cp -r --no-preserve=mode ${kernel.debug}/src/overlay/$root/. $sources/
     chmod -R a-w,u+w $dir
 

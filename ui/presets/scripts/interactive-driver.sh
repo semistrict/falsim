@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export PATH=/falsum/tools/bin:/bin:/usr/bin
+export PATH=/falsim/tools/bin:/bin:/usr/bin
 echo "DRIVER_READY ip=10.0.0.2"
 echo "state=initial" > /tmp/driver-state.txt
 

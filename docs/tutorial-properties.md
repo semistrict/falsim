@@ -1,6 +1,6 @@
 # Tutorial: property-based testing
 
-By default `falsum check` judges a run by how it ends. It runs the job
+By default `falsim check` judges a run by how it ends. It runs the job
 under many thread schedules and calls a schedule failing when it ends
 differently from schedule 0, the run with nothing perturbed: another exit
 status, a signal, or an output with another hash. A test that exits 0 on
@@ -8,14 +8,14 @@ schedule 0 and 1 on schedule 5 is the bug the [Nix tutorial](tutorial-nix.md)
 finds.
 
 You can also state properties that every run must have, and check judges
-each schedule by them. A property can be one of Falsum's built-in checks on
+each schedule by them. A property can be one of Falsim's built-in checks on
 the files and processes a run touched, an assertion the program makes about
-itself with the Falsum SDK, or a script of your own. Check can also vary the
+itself with the Falsim SDK, or a script of your own. Check can also vary the
 program's randomness with seeds, as well as its schedule.
 
 The examples are three small programs from
-[examples](https://github.com/semistrict/falsum/tree/main/examples):
-`config-reload`, `bank` and `hash-order`. Install Falsum as the
+[examples](https://github.com/semistrict/falsim/tree/main/examples):
+`config-reload`, `bank` and `hash-order`. Install Falsim as the
 [Nix tutorial](tutorial-nix.md) does.
 
 ## Catch a bug on the first run
@@ -31,14 +31,14 @@ property looks at what the program did, not at how the run ended, so
 schedule 0 already violates it and check finds the bug with no search:
 
 ```console
-$ falsum check --epoch 1790985600 --schedules 8 --property 'atomic-replace=*.conf' github:semistrict/falsum#config-reload
-falsum: packing 62 store paths for config-reload-0.1.0
+$ falsim check --epoch 1790985600 --schedules 8 --property 'atomic-replace=*.conf' github:semistrict/falsim#config-reload
+falsim: packing 62 store paths for config-reload-0.1.0
 schedule   0: exited:0             4493 steps  f7b1c7741aba  run 213d6280f14863b4  violates atomic-replace
   atomic-replace: step 3317: process 139 (config) truncated /build/config-reload/app.conf in place, which the run wrote at step 3312; a reader can see it empty or half written
 ...
 schedule   8: exited:0             5673 steps  f7b1c7741aba  run 04936107b9332786  violates atomic-replace
 every schedule violated a property, as schedule 0 did
-open it at the step: falsum open 213d6280f14863b4 3317
+open it at the step: falsim open 213d6280f14863b4 3317
 ```
 
 `atomic-replace` flags the unsafe write whether or not a reader saw the
@@ -48,14 +48,14 @@ open for writing. Only some schedules do that, so check searches for one and
 narrows it to the step that decides it:
 
 ```console
-$ falsum check --epoch 1790985600 --property 'no-read-while-written=*.conf' github:semistrict/falsum#config-reload | grep -E 'decides it|failing run'
+$ falsim check --epoch 1790985600 --property 'no-read-while-written=*.conf' github:semistrict/falsim#config-reload | grep -E 'decides it|failing run'
 schedule 4 violates no-read-while-written; finding the step that decides it
 step 3346 decides it: a request to switch threads there makes the run violate no-read-while-written
 failing run violates no-read-while-written: step 3351: process 140 (config) opened /build/config-reload/app.conf for reading while process 139 (config), which opened it for writing at step 3346, had not closed it
 ```
 
 `--property` replaces the default, and you can repeat it to judge runs by
-several properties. Falsum includes these:
+several properties. Falsim includes these:
 
 | Property                     | A run violates it when                                                 |
 | ---------------------------- | ---------------------------------------------------------------------- |
@@ -67,32 +67,32 @@ several properties. Falsum includes these:
 | `atomic-replace=GLOB`        | a matching file the run wrote is truncated or recreated in place       |
 | `no-read-while-written=GLOB` | a matching file is opened for reading while another process writes it  |
 | `writes-within=DIR:DIR`      | the job writes outside these directories                               |
-| `sdk`                        | an assertion made with the Falsum SDK fails                            |
+| `sdk`                        | an assertion made with the Falsim SDK fails                            |
 | `junit=GLOB`                 | a test that passed on schedule 0 fails, by the job's JUnit XML reports |
 | `script=PATH`                | a program of yours exits 1                                             |
 
-`falsum check --help` describes each in full.
+`falsim check --help` describes each in full.
 
 ## Assert from inside the program
 
 `bank` has two threads deposit into one balance without a lock, so one
-deposit can overwrite another. It includes `falsum.h`, the C header of the
-Falsum SDK, and makes two assertions:
+deposit can overwrite another. It includes `falsim.h`, the C header of the
+Falsim SDK, and makes two assertions:
 
 ```c
 /* Another teller is mid-deposit: the case a lock around the read and
  * store has to handle, and the only way to lose a deposit without one. */
 int others = atomic_fetch_add(&depositing, 1);
-FALSUM_SOMETIMES(others > 0, "deposits-concurrent");
+FALSIM_SOMETIMES(others > 0, "deposits-concurrent");
 ...
-FALSUM_ALWAYS(balance == expected, "balance-adds-up", "balance %ld, expected %ld", balance,
+FALSIM_ALWAYS(balance == expected, "balance-adds-up", "balance %ld, expected %ld", balance,
 	      expected);
 ```
 
-`FALSUM_ALWAYS` must be true every time the program reaches it. A run where
+`FALSIM_ALWAYS` must be true every time the program reaches it. A run where
 it is false violates the `sdk` property, and check prints the message.
 
-`FALSUM_SOMETIMES` tests the search, not the program: its condition must be
+`FALSIM_SOMETIMES` tests the search, not the program: its condition must be
 true in at least one of the runs check tries. It never fails a run. Here it
 asks whether any run had both tellers mid-deposit at once.
 
@@ -101,7 +101,7 @@ finished its deposit before the other started, and check reports the
 `sometimes` that never came true:
 
 ```console
-$ falsum check --epoch 1790985600 --schedules 0 github:semistrict/falsum#bank
+$ falsim check --epoch 1790985600 --schedules 0 github:semistrict/falsim#bank
 ...
 schedule   0: exited:0             4518 steps  2ffd6b62eb30  run e708a22e92e58ec4  holds
 never true in any run: sometimes "deposits-concurrent"
@@ -112,7 +112,7 @@ With its default 64 schedules, check puts both tellers mid-deposit and finds
 a run that loses a deposit:
 
 ```console
-$ falsum check --epoch 1790985600 github:semistrict/falsum#bank | grep -E 'decides it|passing:|failing:|failing run violates sdk|^true in'
+$ falsim check --epoch 1790985600 github:semistrict/falsim#bank | grep -E 'decides it|passing:|failing:|failing run violates sdk|^true in'
 true in 15 of 17 runs that checked it: sometimes "deposits-concurrent"
 schedule 1 violates same-outcome, sdk; finding the step that decides it
 step 3360 decides it: a request to switch threads there makes the run violate same-outcome, sdk
@@ -121,8 +121,8 @@ failing: run 5e413e76841c00f3, schedule 1 over steps 3360..3361
 failing run violates sdk: step 3402: always "balance-adds-up" failed: balance 370, expected 400
 ```
 
-Outside Falsum the SDK's calls do nothing, so they can stay in the program.
-The [SDK](https://github.com/semistrict/falsum/tree/main/sdk) has a small
+Outside Falsim the SDK's calls do nothing, so they can stay in the program.
+The [SDK](https://github.com/semistrict/falsim/tree/main/sdk) has a small
 library for C, Rust, Go, Python, Java and shell, and a pytest plugin and a
 JUnit 5 extension that mark each test's result.
 
@@ -131,8 +131,8 @@ JUnit 5 extension that mark each test's result.
 Clone the repository to edit `bank`:
 
 ```console
-$ git clone https://github.com/semistrict/falsum
-$ cd falsum
+$ git clone https://github.com/semistrict/falsim
+$ cd falsim
 ```
 
 In `examples/bank/bank.c`, hold a mutex from each deposit's read of the
@@ -151,7 +151,7 @@ balance to its store:
  {
 @@ -33,6 +36,7 @@
  	int others = atomic_fetch_add(&depositing, 1);
- 	FALSUM_SOMETIMES(others > 0, "deposits-concurrent");
+ 	FALSIM_SOMETIMES(others > 0, "deposits-concurrent");
 
 +	pthread_mutex_lock(&lock);
  	long seen = balance;
@@ -168,8 +168,8 @@ balance to its store:
 ```
 
 ```console
-$ falsum check --epoch 1790985600 .#bank | grep -E '^true in|^every property'
-falsum: packing 62 store paths for bank-0.1.0
+$ falsim check --epoch 1790985600 .#bank | grep -E '^true in|^every property'
+falsim: packing 62 store paths for bank-0.1.0
 true in 61 of 65 runs that checked it: sometimes "deposits-concurrent"
 every property held under all 65 schedules
 ```
@@ -193,8 +193,8 @@ every schedule, every schedule passes, and no number of schedules finds the
 bug. `--seeds 8` runs the job under 8 seeds:
 
 ```console
-$ falsum check --epoch 1790985600 --seeds 8 --schedules 0 github:semistrict/falsum#hash-order | grep -E '^seed|decides it|passing:|failing:'
-falsum: packing 67 store paths for hash-order-0.1.0
+$ falsim check --epoch 1790985600 --seeds 8 --schedules 0 github:semistrict/falsim#hash-order | grep -E '^seed|decides it|passing:|failing:'
+falsim: packing 67 store paths for hash-order-0.1.0
 seed  0 schedule   0: exited:0             4715 steps  83f239c2e313  run fee2bba5c5468b75
 seed  1 schedule   0: exited:0             4715 steps  83f239c2e313  run edd78227d443ab1a
 seed  2 schedule   0: exited:2             3611 steps    run 55c2587900f42e0f
@@ -212,7 +212,7 @@ seed, so one search varies the randomness and the timing together.
 Open the failing `bank` run beside the passing one, at the assertion:
 
 ```console
-$ falsum open 5e413e76 3402 --compare e708a22e
+$ falsim open 5e413e76 3402 --compare e708a22e
 ```
 
 ![The app zoomed in around step 3402 of the failing bank run: a red mark above the track where always "balance-adds-up" failed, the test's span under the track in red, and the event card naming it](../site/img/app-assertion.png)
@@ -235,7 +235,7 @@ test failed:
 
 - [The advanced tutorial](tutorial-advanced.md): a property as a script, a
   file of properties, and seeds from a step of a recorded run.
-- [The SDK](https://github.com/semistrict/falsum/tree/main/sdk): what each
+- [The SDK](https://github.com/semistrict/falsim/tree/main/sdk): what each
   call is for, in every language.
 - [Design](design.md#exploring-interleavings): how the search and narrowing
   work.

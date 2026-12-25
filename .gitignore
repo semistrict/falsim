@@ -12,8 +12,8 @@ result-*
 target/
 __pycache__/
 .direnv/
-npm/falsum-*/bin/
-npm/falsum-*/share/
+npm/falsim-*/bin/
+npm/falsim-*/share/
 npm/*/node_modules/
 ui/node_modules/
 ui/.tanstack/

@@ -52,8 +52,8 @@ def main() -> None:
     threading.Thread(target=ssh_srv.serve_forever, daemon=True).start()
 
     # Signal host that both services are listening, then park on a barrier.
-    urllib.request.urlopen("http://falsum/signal/ready").read()
-    urllib.request.urlopen("http://falsum/barrier/shutdown").read()
+    urllib.request.urlopen("http://falsim/signal/ready").read()
+    urllib.request.urlopen("http://falsim/barrier/shutdown").read()
 
 
 if __name__ == "__main__":

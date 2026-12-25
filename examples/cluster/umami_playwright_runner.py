@@ -8,7 +8,7 @@ Lifecycle:
   2. Launches headless Chromium, logs in as `admin` / `umami`, and waits for
      the authenticated dashboard.
   3. Prints `READY_LOGGED_IN` and blocks reading a test name from
-     `/dev/falsum-console` (so the host can `c.snapshot("logged-in")` once and
+     `/dev/falsim-console` (so the host can `c.snapshot("logged-in")` once and
      branch into many isolated Playwright specs via `c.restore` + `send_input`).
 """
 
@@ -24,7 +24,7 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 APP_URL = os.environ.get("UMAMI_URL", "http://10.0.0.2:3000")
-CONSOLE_DEV = "/dev/falsum-console"
+CONSOLE_DEV = "/dev/falsim-console"
 
 
 def start_wayland_compositor() -> tuple[list[subprocess.Popen], dict[str, str]]:
@@ -32,7 +32,7 @@ def start_wayland_compositor() -> tuple[list[subprocess.Popen], dict[str, str]]:
 
     Returns `(background_procs, extra_env)` so Chromium can run headed as a
     native Wayland client (`--ozone-platform=wayland`), painting deterministically
-    into the guest's `simpledrm` framebuffer for `falsum cluster video`.
+    into the guest's `simpledrm` framebuffer for `falsim cluster video`.
     """
     if not os.path.exists("/dev/dri/card0"):
         return [], {}
@@ -141,9 +141,9 @@ def wait_for_http(url: str, timeout_s: float = 120.0) -> None:
     raise RuntimeError(f"timed out waiting for {url}: {last_err}")
 
 
-def falsum_signal(name: str, payload: str = "") -> None:
+def falsim_signal(name: str, payload: str = "") -> None:
     req = urllib.request.Request(
-        f"http://falsum/signal/{name}",
+        f"http://falsim/signal/{name}",
         data=payload.encode("utf-8"),
         method="POST",
         headers={"Content-Type": "text/plain"},
@@ -152,8 +152,8 @@ def falsum_signal(name: str, payload: str = "") -> None:
         pass
 
 
-def falsum_barrier(name: str) -> str:
-    with urllib.request.urlopen(f"http://falsum/barrier/{name}", timeout=120.0) as resp:
+def falsim_barrier(name: str) -> str:
+    with urllib.request.urlopen(f"http://falsim/barrier/{name}", timeout=120.0) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 
@@ -193,13 +193,13 @@ def create_website_via_ui(page, name: str, domain: str) -> None:
 
 
 def test_create_website(page, token: str) -> None:
-    create_website_via_ui(page, "Falsum Demo", "falsum.local")
+    create_website_via_ui(page, "Falsim Demo", "falsim.local")
     # Reload from scratch to verify persistence in PostgreSQL (db VM).
     page.reload(wait_until="networkidle")
-    page.get_by_text("Falsum Demo").first.wait_for(state="visible", timeout=15_000)
+    page.get_by_text("Falsim Demo").first.wait_for(state="visible", timeout=15_000)
     sites = list_websites(page, token)
     names = [s["name"] for s in sites]
-    assert "Falsum Demo" in names, f"expected Falsum Demo in Postgres websites: {names}"
+    assert "Falsim Demo" in names, f"expected Falsim Demo in Postgres websites: {names}"
 
 
 def test_track_pageview(page, context, token: str) -> None:
@@ -283,7 +283,7 @@ def test_update_and_delete_website(page, token: str) -> None:
 
 def test_db_partition_and_recover(page, token: str) -> None:
     # Park at `db_partition` barrier so the host partitions app <-> db cleanly.
-    falsum_barrier("db_partition")
+    falsim_barrier("db_partition")
 
     # With app partitioned from PostgreSQL, writes MUST fail (never silently succeed).
     failed = False
@@ -304,7 +304,7 @@ def test_db_partition_and_recover(page, token: str) -> None:
     assert failed, "write succeeded even though app <-> db was partitioned!"
 
     # Park at `db_heal` barrier until the host heals app <-> db.
-    falsum_barrier("db_heal")
+    falsim_barrier("db_heal")
 
     # Retry until Postgres connection pool reconnects after heal.
     last_err = None
@@ -328,7 +328,7 @@ def test_clean_isolation(page, token: str) -> None:
     sites = list_websites(page, token)
     assert len(sites) == 0, f"STATE LEAKED ACROSS RESTORE: expected 0 websites, got {sites}"
     page.goto(f"{APP_URL}/websites", wait_until="networkidle")
-    assert page.get_by_text("Falsum Demo").count() == 0
+    assert page.get_by_text("Falsim Demo").count() == 0
     assert page.get_by_text("Tracked App").count() == 0
     assert page.get_by_text("Post-Heal Site").count() == 0
 
@@ -393,8 +393,8 @@ def main() -> None:
             dialog = page.get_by_role("dialog").first
             inputs = dialog.locator('input[type="password"]')
             inputs.nth(0).fill("umami")
-            inputs.nth(1).fill("falsum-secure-pass")
-            inputs.nth(2).fill("falsum-secure-pass")
+            inputs.nth(1).fill("falsim-secure-pass")
+            inputs.nth(2).fill("falsim-secure-pass")
             dialog.get_by_role("button", name="Save").first.click()
             dialog.wait_for(state="hidden", timeout=15_000)
         except Exception:
@@ -413,10 +413,10 @@ def main() -> None:
                     token = parsed
             except Exception:
                 token = stored_auth
-        # Park on `http://falsum/barrier/dispatch` so the host snapshots all 3 VMs
+        # Park on `http://falsim/barrier/dispatch` so the host snapshots all 3 VMs
         # right here (PostgreSQL migrated, Next.js warm, Chromium already logged in)
         # and dispatches each isolated test spec via `browser.release("dispatch", spec)`.
-        spec = falsum_barrier("dispatch")
+        spec = falsim_barrier("dispatch")
         print(f"RUNNING:{spec}", flush=True)
         if spec == "create_website":
             test_create_website(page, token)
@@ -430,7 +430,7 @@ def main() -> None:
             test_clean_isolation(page, token)
         else:
             raise ValueError(f"unknown Playwright test spec: {spec!r}")
-        falsum_signal("pass", spec)
+        falsim_signal("pass", spec)
 
         browser.close()
     for proc in reversed(wl_procs):

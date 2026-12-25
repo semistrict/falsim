@@ -1,6 +1,6 @@
 {
   pkgs,
-  falsum,
+  falsim,
 }:
 pkgs.testers.nixosTest {
   name = "home-on-nfs";
@@ -22,7 +22,7 @@ pkgs.testers.nixosTest {
 
     client = { ... }: {
       users.users.alice.isNormalUser = true;
-      environment.systemPackages = [ falsum ];
+      environment.systemPackages = [ falsim ];
       virtualisation.fileSystems = {
         "/home" = {
           device = "server:/";
@@ -40,8 +40,8 @@ pkgs.testers.nixosTest {
     client.wait_for_unit("home.mount")
     client.succeed("mkdir -p /home/alice && chown alice /home/alice")
 
-    with subtest("falsum should work with $HOME on NFS"):
-        out = client.fail("su alice -c 'falsum export does-not-exist' 2>&1")
-        assert 'no run matches "does-not-exist";' in out, f"falsum failed for another reason:\n{out}"
+    with subtest("falsim should work with $HOME on NFS"):
+        out = client.fail("su alice -c 'falsim export does-not-exist' 2>&1")
+        assert 'no run matches "does-not-exist";' in out, f"falsim failed for another reason:\n{out}"
   '';
 }

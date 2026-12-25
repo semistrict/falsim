@@ -201,7 +201,7 @@ function HostOverviewPage() {
           </div>
           <p className="mt-1 font-mono text-xs text-muted-foreground">
             {env
-              ? `${env.version} | home ${env.falsumHome}`
+              ? `${env.version} | home ${env.falsimHome}`
               : "Inspecting hypervisor, guest images, and store..."}
           </p>
         </div>
@@ -322,9 +322,9 @@ function HostOverviewPage() {
             </CardTitle>
             <span
               className="font-mono text-[10px] text-muted-foreground truncate max-w-[320px]"
-              title={env?.falsumBin}
+              title={env?.falsimBin}
             >
-              {env?.falsumBin}
+              {env?.falsimBin}
             </span>
           </CardHeader>
           <CardContent className="space-y-2 p-3">
@@ -358,11 +358,11 @@ function HostOverviewPage() {
             {env ? (
               <div className="mt-3 grid grid-cols-1 gap-2 rounded-md border border-border/60 bg-[#0b0d13] p-3 font-mono text-[11px] text-muted-foreground">
                 <div className="break-words">
-                  <span className="text-slate-400">FALSUM_KERNEL:</span>{" "}
+                  <span className="text-slate-400">FALSIM_KERNEL:</span>{" "}
                   <span className="text-foreground">{env.kernelPath ?? "(unset)"}</span>
                 </div>
                 <div className="break-words">
-                  <span className="text-slate-400">FALSUM_INITRD:</span>{" "}
+                  <span className="text-slate-400">FALSIM_INITRD:</span>{" "}
                   <span className="text-foreground">{env.initrdPath ?? "(unset)"}</span>
                 </div>
               </div>

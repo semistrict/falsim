@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Boot an unmodified stock ARM64 Linux kernel inside /dev/kvm on Apple Silicon HVF.
 
-Demonstrates nested KVM determinism in Falsum:
-  1. Boots an L1 Falsum at EL2h with HVF's platform GICv3 (`nested_kvm=True`).
+Demonstrates nested KVM determinism in Falsim:
+  1. Boots an L1 Falsim at EL2h with HVF's platform GICv3 (`nested_kvm=True`).
   2. Inside L1, `l2_vmm` opens `/dev/kvm` and loads an unmodified stock ARM64
      Linux `Image` + busybox `initrd` with a completely standard ARM64 DT
      (L1 KVM's stage-2 executable-page rewriter handles `CNTV* -> CNTP*`,
@@ -12,8 +12,8 @@ Demonstrates nested KVM determinism in Falsum:
      `snapshot()` / `restore()` equivalence.
 
 Usage:
-    FALSUM_KERNEL=target/arm64-guest/Image-nested \\
-    FALSUM_INITRD=target/arm64-guest/initrd \\
+    FALSIM_KERNEL=target/arm64-guest/Image-nested \\
+    FALSIM_INITRD=target/arm64-guest/initrd \\
     uv run --directory sdk/python python ../../examples/cluster/nested_kvm_hvf.py
 """
 
@@ -27,17 +27,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-from falsum import Cluster
+from falsim import Cluster
 
 DEFAULT_IMAGE = REPO_ROOT / "target" / "arm64-erofs" / "nested-l2.erofs"
-DEFAULT_BIN = REPO_ROOT / "target" / "release" / "falsum"
+DEFAULT_BIN = REPO_ROOT / "target" / "release" / "falsim"
 L2_CMD = ["/usr/local/bin/l2_vmm", "/opt/l2/Image", "/opt/l2/initrd.cpio", "128"]
 
 
 async def main() -> None:
-    image = os.environ.get("FALSUM_NESTED_IMAGE", str(DEFAULT_IMAGE))
-    falsum_bin = os.environ.get("FALSUM_BIN") or (
-        str(DEFAULT_BIN) if DEFAULT_BIN.exists() else "falsum"
+    image = os.environ.get("FALSIM_NESTED_IMAGE", str(DEFAULT_IMAGE))
+    falsim_bin = os.environ.get("FALSIM_BIN") or (
+        str(DEFAULT_BIN) if DEFAULT_BIN.exists() else "falsim"
     )
 
     async with Cluster(
@@ -45,7 +45,7 @@ async def main() -> None:
         seed=42,
         epoch=1700000000,
         keyframes=True,
-        falsum_bin=falsum_bin,
+        falsim_bin=falsim_bin,
     ) as c:
         n1 = c.add_node(
             "n1",

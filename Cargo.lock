@@ -463,7 +463,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "falsum"
+name = "falsim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -471,10 +471,10 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
- "falsum-core",
- "falsum-init",
- "falsum-trace",
- "falsum-vmm",
+ "falsim-core",
+ "falsim-init",
+ "falsim-trace",
+ "falsim-vmm",
  "libc",
  "roxmltree",
  "serde",
@@ -482,17 +482,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "falsum-core"
+name = "falsim-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bincode",
  "blake3",
- "falsum-init",
- "falsum-store",
- "falsum-trace",
- "falsum-vmm",
+ "falsim-init",
+ "falsim-store",
+ "falsim-trace",
+ "falsim-vmm",
  "flate2",
  "gdbstub",
  "gdbstub_arch",
@@ -515,7 +515,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "falsum-init"
+name = "falsim-init"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -525,27 +525,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "falsum-mapped"
+name = "falsim-mapped"
 version = "0.1.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
-name = "falsum-store"
+name = "falsim-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "falsum-mapped",
+ "falsim-mapped",
  "zstd",
 ]
 
 [[package]]
-name = "falsum-trace"
+name = "falsim-trace"
 version = "0.1.0"
 dependencies = [
- "falsum-init",
+ "falsim-init",
  "serde",
  "serde_json",
  "tar",
@@ -553,14 +553,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "falsum-vmm"
+name = "falsim-vmm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "bincode",
  "blake3",
- "falsum-store",
- "falsum-trace",
+ "falsim-store",
+ "falsim-trace",
  "iced-x86",
  "kvm-bindings",
  "kvm-ioctls",

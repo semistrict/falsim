@@ -1,6 +1,6 @@
 (ns jepsen.nats.core
   "CLI entrypoint running real Jepsen (`jepsen.core/run!`) against NATS 2.12.1
-  JetStream inside a deterministic Falsum cluster."
+  JetStream inside a deterministic Falsim cluster."
   (:gen-class)
   (:require [clojure.pprint :refer [pprint]]
             [clojure.string :as str]
@@ -13,7 +13,7 @@
                     [tests :as tests]]
             [jepsen.nemesis.combined :as nc]
             [jepsen.nats.queue :as queue]
-            [jepsen.falsum :as falsum]))
+            [jepsen.falsim :as falsim]))
 
 (defn parse-args
   [args]
@@ -76,13 +76,13 @@
     (nc/compose-packages
       [(nc/partition-package pkg-opts)
        (nc/db-package pkg-opts)
-       (falsum/clock-package pkg-opts)])))
+       (falsim/clock-package pkg-opts)])))
 
 (defn nats-test
   [opts]
   (let [workload     (queue/workload opts)
-        db           (falsum/db)
-        net          (falsum/net)
+        db           (falsim/db)
+        net          (falsim/net)
         nem-pkg      (build-nemesis-package db opts)
         nem-gen      (:generator nem-pkg)
         workload-gen (->> (:generator workload)
@@ -110,7 +110,7 @@
         wrapped-gen  ((:wrap-generator workload) full-gen)]
     (merge tests/noop-test
            opts
-           {:name            (str "nats-2.12.1-falsum-"
+           {:name            (str "nats-2.12.1-falsim-"
                                   (if (seq (:nemesis opts))
                                     (str/join "," (sort (map name (:nemesis opts))))
                                     "none"))
@@ -134,7 +134,7 @@
   (try
     (let [opts    (parse-args args)
           test    (nats-test opts)
-          _       (info "Starting Jepsen test on Falsum:" (:name test))
+          _       (info "Starting Jepsen test on Falsim:" (:name test))
           result  (jepsen/run! test)
           res     (:results result)
           wl      (:workload res)
@@ -152,11 +152,11 @@
                    :stats              (:stats res)}]
       (println "\n=== JEPSEN RESULTS ===")
       (pprint res)
-      (falsum/signal! "jepsen-result" summary)
+      (falsim/signal! "jepsen-result" summary)
       (System/exit 0))
     (catch Throwable t
       (.printStackTrace t)
       (try
-        (falsum/signal! "jepsen-error" {:error (str t)})
+        (falsim/signal! "jepsen-error" {:error (str t)})
         (catch Throwable _))
       (System/exit 1))))

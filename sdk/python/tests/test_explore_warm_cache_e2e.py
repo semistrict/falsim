@@ -1,8 +1,8 @@
 """End-to-end Python SDK test for Cluster.explore warm-root caching over
-`falsum cluster serve`.
+`falsim cluster serve`.
 
-Skips cleanly unless `/dev/kvm`, `FALSUM_BIN`, `FALSUM_KERNEL`, and
-`FALSUM_INITRD` are available.
+Skips cleanly unless `/dev/kvm`, `FALSIM_BIN`, `FALSIM_KERNEL`, and
+`FALSIM_INITRD` are available.
 """
 
 import asyncio
@@ -18,28 +18,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def _e2e_prereqs():
     if not os.path.exists("/dev/kvm"):
         return None
-    falsum_bin = os.environ.get("FALSUM_BIN")
-    kernel = os.environ.get("FALSUM_KERNEL")
-    initrd = os.environ.get("FALSUM_INITRD")
-    if not (falsum_bin and kernel and initrd):
+    falsim_bin = os.environ.get("FALSIM_BIN")
+    kernel = os.environ.get("FALSIM_KERNEL")
+    initrd = os.environ.get("FALSIM_INITRD")
+    if not (falsim_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsim_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return falsum_bin
+    return falsim_bin
 
 
 class ExploreWarmCacheE2ETest(unittest.TestCase):
     def test_warm_cache_matches_cold_boot_end_to_end(self) -> None:
-        falsum_bin = _e2e_prereqs()
-        if falsum_bin is None:
-            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
+        falsim_bin = _e2e_prereqs()
+        if falsim_bin is None:
+            self.skipTest("requires /dev/kvm, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD")
 
-        from falsum import Cluster
+        from falsim import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="falsum-sdk-warm-cache-") as tmp:
-                prev_home = os.environ.get("FALSUM_HOME")
-                os.environ["FALSUM_HOME"] = tmp
+            with tempfile.TemporaryDirectory(prefix="falsim-sdk-warm-cache-") as tmp:
+                prev_home = os.environ.get("FALSIM_HOME")
+                os.environ["FALSIM_HOME"] = tmp
                 try:
                     c = Cluster(
                         "sdk-warm-cache",
@@ -49,7 +49,7 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                         max_virtual_ms=2000,
                         seed=42,
                         epoch=1_700_000_000,
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                     )
                     c.add_node(
                         "srv",
@@ -188,9 +188,9 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                         )
                 finally:
                     if prev_home is None:
-                        os.environ.pop("FALSUM_HOME", None)
+                        os.environ.pop("FALSIM_HOME", None)
                     else:
-                        os.environ["FALSUM_HOME"] = prev_home
+                        os.environ["FALSIM_HOME"] = prev_home
 
         asyncio.run(_run())
 

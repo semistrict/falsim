@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Zero-Playwright, zero-CDP native Wayland Chromium demo driven purely by
-Falsum's deterministic paravirtual HID devices (`/dev/input/event0` pointer
+Falsim's deterministic paravirtual HID devices (`/dev/input/event0` pointer
 + `/dev/input/event1` keyboard).
 
 Boots a full 3-VM web stack on Apple Silicon HVF or Linux KVM:
@@ -15,8 +15,8 @@ Guest scripts live in `examples/cluster/wayland_hid/` and are injected into
 `/build/` inside each VM.
 
 Every mouse move, click, and keystroke is recorded as a deterministic cluster
-fault so `falsum cluster replay` reproduces the exact pixel-for-pixel execution
-and `falsum cluster video --show-input --timestamp` renders a screencast with
+fault so `falsim cluster replay` reproduces the exact pixel-for-pixel execution
+and `falsim cluster video --show-input --timestamp` renders a screencast with
 cursor, click ripples, and keycast HUD overlaid retroactively.
 """
 
@@ -28,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
-from falsum import Cluster
+from falsim import Cluster
 
 GUEST_DIR = Path(__file__).with_name("wayland_hid")
 
@@ -38,9 +38,9 @@ def read_guest_file(name: str) -> str:
 
 
 async def main() -> None:
-    pg_erofs = os.environ.get("FALSUM_POSTGRES_EROFS")
-    umami_erofs = os.environ.get("FALSUM_UMAMI_EROFS")
-    pw_erofs = os.environ.get("FALSUM_PLAYWRIGHT_EROFS")
+    pg_erofs = os.environ.get("FALSIM_POSTGRES_EROFS")
+    umami_erofs = os.environ.get("FALSIM_UMAMI_EROFS")
+    pw_erofs = os.environ.get("FALSIM_PLAYWRIGHT_EROFS")
 
     t0 = time.perf_counter()
     async with Cluster(
@@ -78,7 +78,7 @@ async def main() -> None:
             mem_mib=1024,
             env=[
                 "DATABASE_URL=postgresql://umami:umami@10.0.0.1:5432/umami",
-                "APP_SECRET=falsum-deterministic-secret-0123456789",
+                "APP_SECRET=falsim-deterministic-secret-0123456789",
                 "HOSTNAME=0.0.0.0",
                 "PORT=3000",
                 "HOME=/tmp",

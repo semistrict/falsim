@@ -6,7 +6,7 @@ PREFIX ?= /usr/local
 
 all: counter
 
-counter: counter.c falsum.h
+counter: counter.c falsim.h
 	$(CC) $(CFLAGS) -o $@ counter.c $(LDLIBS)
 
 check: counter

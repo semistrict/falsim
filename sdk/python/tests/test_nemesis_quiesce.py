@@ -9,21 +9,21 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from falsum.types import Nemesis
+from falsim.types import Nemesis
 from tests.test_cluster_paths import _import_cluster
 
 
 def _e2e_prereqs():
     if not os.path.exists("/dev/kvm"):
         return None
-    falsum_bin = os.environ.get("FALSUM_BIN")
-    kernel = os.environ.get("FALSUM_KERNEL")
-    initrd = os.environ.get("FALSUM_INITRD")
-    if not (falsum_bin and kernel and initrd):
+    falsim_bin = os.environ.get("FALSIM_BIN")
+    kernel = os.environ.get("FALSIM_KERNEL")
+    initrd = os.environ.get("FALSIM_INITRD")
+    if not (falsim_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsim_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return falsum_bin
+    return falsim_bin
 
 
 class NemesisAndQuiesceUnitTests(unittest.TestCase):
@@ -108,16 +108,16 @@ class NemesisAndQuiesceUnitTests(unittest.TestCase):
 
 class NemesisAndQuiesceE2ETest(unittest.TestCase):
     def test_quiesce_heals_and_restarts_nemesis_faults_end_to_end(self) -> None:
-        falsum_bin = _e2e_prereqs()
-        if falsum_bin is None:
-            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
+        falsim_bin = _e2e_prereqs()
+        if falsim_bin is None:
+            self.skipTest("requires /dev/kvm, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD")
 
-        from falsum import Cluster
+        from falsim import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="falsum-sdk-quiesce-") as tmp:
-                prev_home = os.environ.get("FALSUM_HOME")
-                os.environ["FALSUM_HOME"] = tmp
+            with tempfile.TemporaryDirectory(prefix="falsim-sdk-quiesce-") as tmp:
+                prev_home = os.environ.get("FALSIM_HOME")
+                os.environ["FALSIM_HOME"] = tmp
                 try:
                     nem = Nemesis(
                         tick_ms=50,
@@ -142,7 +142,7 @@ class NemesisAndQuiesceE2ETest(unittest.TestCase):
                         nemesis=nem,
                         seed=7,
                         epoch=1_700_000_000,
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                     )
                     c.add_node("n0", ip="10.0.0.1", role="service", command=["/bin/sh", "-c", "sleep 10"])
                     c.add_node("n1", ip="10.0.0.2", role="service", command=["/bin/sh", "-c", "sleep 10"])
@@ -176,23 +176,23 @@ class NemesisAndQuiesceE2ETest(unittest.TestCase):
                         self.assertEqual(report["passed"], 4)
                 finally:
                     if prev_home is None:
-                        os.environ.pop("FALSUM_HOME", None)
+                        os.environ.pop("FALSIM_HOME", None)
                     else:
-                        os.environ["FALSUM_HOME"] = prev_home
+                        os.environ["FALSIM_HOME"] = prev_home
 
         asyncio.run(_run())
 
     def test_recorded_quiesce_failure_replays_bit_for_bit(self) -> None:
-        falsum_bin = _e2e_prereqs()
-        if falsum_bin is None:
-            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
+        falsim_bin = _e2e_prereqs()
+        if falsim_bin is None:
+            self.skipTest("requires /dev/kvm, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD")
 
-        from falsum import Cluster
+        from falsim import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="falsum-sdk-quiesce-replay-") as tmp:
-                prev_home = os.environ.get("FALSUM_HOME")
-                os.environ["FALSUM_HOME"] = tmp
+            with tempfile.TemporaryDirectory(prefix="falsim-sdk-quiesce-replay-") as tmp:
+                prev_home = os.environ.get("FALSIM_HOME")
+                os.environ["FALSIM_HOME"] = tmp
                 try:
                     nem = Nemesis(
                         tick_ms=50,
@@ -212,7 +212,7 @@ class NemesisAndQuiesceE2ETest(unittest.TestCase):
                         nemesis=nem,
                         seed=9,
                         epoch=1_700_000_000,
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                     )
                     c.add_node("n0", ip="10.0.0.1", role="service", command=["/bin/sh", "-c", "sleep 10"])
                     # Fail deterministically AFTER quiesce_at_ns (1200ms) so the
@@ -246,9 +246,9 @@ class NemesisAndQuiesceE2ETest(unittest.TestCase):
                         self.assertGreaterEqual(rep["keyframes_compared"], 1)
                 finally:
                     if prev_home is None:
-                        os.environ.pop("FALSUM_HOME", None)
+                        os.environ.pop("FALSIM_HOME", None)
                     else:
-                        os.environ["FALSUM_HOME"] = prev_home
+                        os.environ["FALSIM_HOME"] = prev_home
 
         asyncio.run(_run())
 

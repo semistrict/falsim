@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-export PATH=/falsum/tools/bin:/bin:/usr/bin
-OUT="${ANTITHESIS_SDK_LOCAL_OUTPUT:-/dev/falsum}"
+export PATH=/falsim/tools/bin:/bin:/usr/bin
+OUT="${ANTITHESIS_SDK_LOCAL_OUTPUT:-/dev/falsim}"
 
 # Register Antithesis property catalog at startup.
 printf '%s\n' '{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"server_reachable_after_quiesce","message":"server responds after quiesce"}}' > "$OUT"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build an EROFS root image containing unmodified official FoundationDB 8.0.1
-# (`fdbserver`, `fdbcli`, `libfdb_c.so`) plus `python3` for Falsum clusters.
+# (`fdbserver`, `fdbcli`, `libfdb_c.so`) plus `python3` for Falsim clusters.
 #
 # Usage:
 #   examples/cluster/foundationdb/build_image.sh [output.erofs]

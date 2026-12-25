@@ -5,7 +5,7 @@ import { fromThisMachine } from "@/server/local-only";
 // it served itself.
 const localOnly = createMiddleware().server(({ request, next }) => {
   if (!fromThisMachine(request)) {
-    return new Response("Falsum's UI answers only requests made to this machine", { status: 403 });
+    return new Response("Falsim's UI answers only requests made to this machine", { status: 403 });
   }
   return next();
 });

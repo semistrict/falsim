@@ -1,6 +1,6 @@
 [
  {
-  "text": "$ falsum check --epoch 1790985600 --schedules 8 --property 'atomic-replace=*.conf' github:semistrict/falsum#config-reload\nfalsum: packing 62 store paths for config-reload-0.1.0\nschedule   0: exited:0             4493 steps  f7b1c7741aba  run 213d6280f14863b4  violates atomic-replace\n  atomic-replace: step 3317: process 139 (config) truncated /build/config-reload/app.conf in place, which the run wrote at step 3312; a reader can see it empty or half written\n...\nschedule   8: exited:0             5673 steps  f7b1c7741aba  run 04936107b9332786  violates atomic-replace\nevery schedule violated a property, as schedule 0 did\nopen it at the step: falsum open 213d6280f14863b4 3317",
+  "text": "$ falsim check --epoch 1790985600 --schedules 8 --property 'atomic-replace=*.conf' github:semistrict/falsim#config-reload\nfalsim: packing 62 store paths for config-reload-0.1.0\nschedule   0: exited:0             4493 steps  f7b1c7741aba  run 213d6280f14863b4  violates atomic-replace\n  atomic-replace: step 3317: process 139 (config) truncated /build/config-reload/app.conf in place, which the run wrote at step 3312; a reader can see it empty or half written\n...\nschedule   8: exited:0             5673 steps  f7b1c7741aba  run 04936107b9332786  violates atomic-replace\nevery schedule violated a property, as schedule 0 did\nopen it at the step: falsim open 213d6280f14863b4 3317",
   "spans": [
    [
     1,
@@ -41,7 +41,7 @@
   ]
  },
  {
-  "text": "$ falsum check --epoch 1790985600 --schedules 0 github:semistrict/falsum#bank\n...\nschedule   0: exited:0             4518 steps  2ffd6b62eb30  run e708a22e92e58ec4  holds\nnever true in any run: sometimes \"deposits-concurrent\"\nevery property held under the one schedule tried",
+  "text": "$ falsim check --epoch 1790985600 --schedules 0 github:semistrict/falsim#bank\n...\nschedule   0: exited:0             4518 steps  2ffd6b62eb30  run e708a22e92e58ec4  holds\nnever true in any run: sometimes \"deposits-concurrent\"\nevery property held under the one schedule tried",
   "spans": [
    [
     2,

@@ -290,7 +290,7 @@ function SpecsAndOciStudioPage() {
         setSaveFilename(entry.name.replace(/\.ya?ml$/, ".json"));
         setStatusMsg({
           kind: "ok",
-          text: `Converted Docker Compose ${entry.name} into Falsum cluster spec`,
+          text: `Converted Docker Compose ${entry.name} into Falsim cluster spec`,
         });
       } else {
         const f = await readSpecFileFn({ data: { path: entry.path, hydratePreset: true } });

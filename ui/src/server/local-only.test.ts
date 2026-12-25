@@ -7,7 +7,7 @@ function request(headers: Record<string, string>): Request {
 }
 
 afterEach(() => {
-  delete process.env.FALSUM_UI_URL;
+  delete process.env.FALSIM_UI_URL;
 });
 
 test("pages this machine served pass", () => {
@@ -30,7 +30,7 @@ test("another site's page does not pass", () => {
 });
 
 test("the advertised address passes", () => {
-  process.env.FALSUM_UI_URL = "https://mac.tailnet.example";
+  process.env.FALSIM_UI_URL = "https://mac.tailnet.example";
   const host = "mac.tailnet.example";
   assert.ok(fromThisMachine(request({ host, origin: `https://${host}` })));
   assert.ok(!fromThisMachine(request({ host: "evil.example" })));

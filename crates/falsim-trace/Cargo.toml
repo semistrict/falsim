@@ -1,0 +1,22 @@
+[package]
+name = "falsim-trace"
+description = "Reading and querying the event traces of Falsim runs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The marks the guest's init writes into every trace.
+falsim-init = { version = "0.1.0", path = "../falsim-init", default-features = false }
+serde = { version = "1", features = ["derive"] }
+# Manifests, read by their version first.
+serde_json = "1"
+# .fls exports: a tar archive, which falsim import walks here.
+tar = "0.4"
+thiserror = "2"
