@@ -127,7 +127,7 @@ impl ProbeCost {
     /// recorded, when that is known.
     fn seconds(&self, steps: u64) -> Option<f64> {
         let ms = self.wall_ms?;
-        (self.steps > 0).then(|| steps as f64 * ms as f64 / self.steps as f64 / 1000.0)
+        (self.steps > 0).then_some(steps as f64 * ms as f64 / self.steps as f64 / 1000.0)
     }
 }
 
