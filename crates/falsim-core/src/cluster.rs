@@ -3871,7 +3871,13 @@ impl ClusterRun {
                     &recorded_mem,
                     &replayed_mem,
                 )? {
-                    machine_diff = Some(diff);
+                    let pages = self.describe_differing_pages(
+                        home,
+                        &mut cluster,
+                        &recorded_mem,
+                        &replayed_mem,
+                    )?;
+                    machine_diff = Some(diff + &pages);
                 }
             }
             if !cluster_ended {
@@ -3938,6 +3944,46 @@ impl ClusterRun {
             total_events: observer.actual_nodes.iter().map(Vec::len).sum(),
             net_events: observer.actual_net.len(),
         })
+    }
+
+    /// The first pages of guest RAM that differ on each live node, a line
+    /// each: where the replayed node has the page, and the bytes on both
+    /// sides. Empty when no node's RAM differs.
+    fn describe_differing_pages(
+        &self,
+        home: &Home,
+        cluster: &mut Cluster,
+        recorded: &[crate::keyframes::Memory],
+        replayed: &[crate::keyframes::Memory],
+    ) -> Result<String> {
+        const SHOWN_PAGES: usize = 4;
+        let store = Store::open(&home.store()).ok();
+        let mut out = String::new();
+        for (idx, node) in self.manifest.nodes.iter().enumerate() {
+            let pages: Vec<(u32, [u8; 32])> = recorded[idx]
+                .differing(&replayed[idx])
+                .into_iter()
+                .take(SHOWN_PAGES)
+                .map(|(page, recorded, _)| (page, recorded))
+                .collect();
+            if pages.is_empty() {
+                continue;
+            }
+            let Some(machine) = cluster.node_machine_mut(idx) else {
+                continue;
+            };
+            let describer = crate::state::PageDescriber {
+                store: store.as_ref(),
+                system_map: fs::read_to_string(
+                    node.spec.kernel.with_file_name(crate::run::SYSTEM_MAP),
+                )
+                .ok(),
+            };
+            for page in describer.describe(machine, &pages)? {
+                out.push_str(&format!("\n  node {} page {page}", node.name));
+            }
+        }
+        Ok(out)
     }
 
     /// Restores the cluster to the exact causal point where `node_name` reaches

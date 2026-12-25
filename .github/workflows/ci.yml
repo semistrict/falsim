@@ -45,6 +45,65 @@ jobs:
       - name: Format parity test
         run: cargo test --locked -p falsim-core --test formats -- --nocapture
 
+  # A Falsim node that runs KVM guests of its own, on this runner's KVM. Every
+  # other job skips these tests, since they need the guest kernel. Here a
+  # missing requirement fails: see FALSIM_REQUIRE_NESTED_KVM in the tests.
+  nested-kvm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y cpio erofs-utils musl-tools
+
+      - name: Open /dev/kvm to the build user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Show the host's CPU and nested virtualization
+        run: |
+          lscpu | grep -E 'Model name|Virtualization|Hypervisor'
+          grep -H . /sys/module/kvm_*/parameters/nested
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # Main's kernel comes from the cache. A pull request that changes the
+      # kernel compiles its own.
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          skipPush: true
+
+      - name: Build the guest kernel and initramfs
+        run: |
+          nix build -L .#kernel -o guest-kernel
+          nix build -L .#initrd -o guest-initrd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build the static falsim that runs inside the node
+        run: cargo build --locked --release -p falsim --target x86_64-unknown-linux-musl
+
+      - name: Nested KVM tests
+        env:
+          FALSIM_REQUIRE_NESTED_KVM: "1"
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          export FALSIM_LINUX_BIN="$PWD/target/x86_64-unknown-linux-musl/release/falsim"
+          cargo test --locked --no-fail-fast -p falsim-vmm -p falsim-core \
+            --lib --test nested_kvm_x86 -- --nocapture nested_
+
   macos-clippy:
     runs-on: macos-15
     timeout-minutes: 30

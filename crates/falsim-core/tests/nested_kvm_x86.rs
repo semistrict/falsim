@@ -14,7 +14,8 @@
 //!
 //! Tests require Linux x86_64 with `/dev/kvm`, nested virtualization enabled
 //! (`kvm_amd.nested=1` or `kvm_intel.nested=1`), `FALSIM_KERNEL`, `FALSIM_INITRD`,
-//! and a static C compiler (`cc`). Skipped cleanly otherwise.
+//! and a static C compiler (`cc`). A test skips when one is missing, or fails
+//! when `FALSIM_REQUIRE_NESTED_KVM=1` is set, as CI does.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -24,7 +25,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use falsim_core::cluster::ClusterRunOptions;
+use falsim_core::cluster::{ClusterRun, ClusterRunOptions};
 use falsim_core::cluster_session::{ClusterSession, LogStream};
 use falsim_core::run::{CompareMachine, Keyframes};
 use falsim_core::{Guest, Home};
@@ -54,20 +55,27 @@ impl Drop for TempDir {
     }
 }
 
+/// Notes that a test cannot run here, and why. Where the tests are meant to
+/// run, `FALSIM_REQUIRE_NESTED_KVM=1` makes that a failure, so that a host that
+/// lost a requirement does not pass by running nothing.
+fn skip<T>(reason: &str) -> Option<T> {
+    let required = std::env::var("FALSIM_REQUIRE_NESTED_KVM").is_ok_and(|v| v == "1");
+    assert!(!required, "FALSIM_REQUIRE_NESTED_KVM=1, but {reason}");
+    eprintln!("skipped: {reason}");
+    None
+}
+
 fn require_x86_nested_kvm_and_guest() -> Option<(Guest, CpuModel)> {
     let Ok(kvm) = falsim_vmm::kvm::open() else {
-        eprintln!("skipped: /dev/kvm unavailable");
-        return None;
+        return skip("/dev/kvm is unavailable");
     };
     let Ok(guest) = Guest::from_env() else {
-        eprintln!("skipped: FALSIM_KERNEL / FALSIM_INITRD not set");
-        return None;
+        return skip("FALSIM_KERNEL and FALSIM_INITRD do not name a guest");
     };
     let host_cpuid = match falsim_vmm::cpu::cpuid(&kvm, CpuModel::Host, true) {
         Ok(cpuid) => cpuid,
         Err(err) => {
-            eprintln!("skipped: host does not support x86_64 nested KVM: {err}");
-            return None;
+            return skip(&format!("the host does not support x86_64 nested KVM: {err}"));
         }
     };
     let is_amd = host_cpuid
@@ -215,6 +223,17 @@ fn assert_probe_lines(lines: &[String]) {
     );
 }
 
+/// Replays `run` from boot and compares the whole machine at each of its
+/// keyframes.
+fn assert_replays_identically(run: &ClusterRun, home: &Home, what: &str) {
+    let replayed = run.replay(home, CompareMachine::Every).expect("replay");
+    assert!(replayed.identical, "the replay of {what} differs: {replayed:?}");
+    assert!(
+        replayed.keyframes_compared > 0,
+        "the replay of {what} compared no keyframe"
+    );
+}
+
 #[test]
 fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
     let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
@@ -318,17 +337,7 @@ fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
     drop(reopened);
 
     // Whole-machine bit-for-bit replay across every L0 keyframe (including nested_state).
-    let replayed = run1
-        .replay(&home1, CompareMachine::Every)
-        .expect("replay run 1");
-    assert!(
-        replayed.identical,
-        "x86_64 nested_kvm replay(Every) diverged: {replayed:?}"
-    );
-    assert!(
-        replayed.keyframes_compared > 0,
-        "expected keyframes compared during replay"
-    );
+    assert_replays_identically(&run1, &home1, "a run restored in place");
 
     // Run 2: completely independent run with identical seed/epoch must match bit-for-bit.
     let home2_dir = TempDir::new("home2");
@@ -352,6 +361,7 @@ fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
         run1.manifest.trace_hash, run2.manifest.trace_hash,
         "independent x86_64 nested_kvm runs had different trace hashes"
     );
+    assert_replays_identically(&run2, &home2, "a run that was never restored");
 }
 
 fn install_busybox_from_initrd(initrd: &Path, root_dir: &Path) {
@@ -389,8 +399,10 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
     let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
         return;
     };
-    let Ok(linux_bin) = std::env::var("FALSIM_LINUX_BIN").map(PathBuf::from) else {
-        eprintln!("skipped: FALSIM_LINUX_BIN not set (path to static x86_64 falsim binary)");
+    let Some(linux_bin) = std::env::var_os("FALSIM_LINUX_BIN")
+        .map(PathBuf::from)
+        .or_else(|| skip("FALSIM_LINUX_BIN does not name a static x86_64 falsim binary"))
+    else {
         return;
     };
     assert!(

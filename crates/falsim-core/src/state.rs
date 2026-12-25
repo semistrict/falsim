@@ -96,6 +96,49 @@ pub struct PageDifference {
     pub bytes: Vec<Bytes>,
 }
 
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Place::Process { pid, name, address } => {
+                write!(f, "process {pid} ({name}) at {address:#x}")
+            }
+            Place::KernelImage {
+                address,
+                symbol: Some(symbol),
+            } => write!(f, "the kernel at {address:#x}: {symbol}"),
+            Place::KernelImage {
+                address,
+                symbol: None,
+            } => write!(f, "the kernel at {address:#x}"),
+            Place::Kernel => write!(f, "kernel memory"),
+        }
+    }
+}
+
+/// On one line: the page, where it is, and each run of bytes that differs.
+impl std::fmt::Display for PageDifference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#x}", self.page)?;
+        for place in &self.places {
+            write!(f, " in {place}")?;
+        }
+        for run in &self.bytes {
+            write!(f, ", at {:#x} recorded ", run.offset)?;
+            match &run.recorded {
+                Some(bytes) => write_hex(f, bytes)?,
+                None => write!(f, "(not in the page store)")?,
+            }
+            write!(f, " replayed ")?;
+            write_hex(f, &run.replayed)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_hex(f: &mut std::fmt::Formatter<'_>, bytes: &[u8]) -> std::fmt::Result {
+    bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
+}
+
 /// Where a replay's machine first differs from the recording's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MachineDifference {
@@ -124,9 +167,7 @@ pub struct Compared {
 #[derive(Debug)]
 pub struct Watch<'a> {
     layers: &'a Layers,
-    store: Option<&'a Store>,
-    /// The System.map of the run's kernel, which names kernel addresses.
-    system_map: Option<String>,
+    describer: PageDescriber<'a>,
     /// The keyframe the replay last captured, as recording names a
     /// keyframe's parent, and memory as the replay's captures leave it.
     parent: Option<u64>,
@@ -174,8 +215,7 @@ impl<'a> Watch<'a> {
     ) -> Result<Watch<'a>> {
         let mut watch = Watch {
             layers,
-            store,
-            system_map,
+            describer: PageDescriber { store, system_map },
             parent: start,
             replayed: Memory::new(ram_pages),
             recorded: Memory::new(ram_pages),
@@ -233,7 +273,7 @@ impl<'a> Watch<'a> {
             .map(|(page, recorded, _)| (*page, *recorded))
             .collect();
         let pages_differing = pages.len();
-        let pages = self.describe(machine, &shown)?;
+        let pages = self.describer.describe(machine, &shown)?;
         self.compared.first = Some(MachineDifference {
             step,
             matched,
@@ -249,9 +289,68 @@ impl<'a> Watch<'a> {
         self.compared
     }
 
+    /// Brings `recorded` to the recording's memory at the keyframe at
+    /// `step`: from the memory it holds when that is the keyframe's
+    /// parent, else from the chain's full keyframe.
+    fn recorded_memory(&mut self, step: u64) -> Result<()> {
+        let chain = self.chain(step)?;
+        let parent = self.loaded[&step].parent;
+        let from = match (parent, self.recorded_at) {
+            (Some(p), Some(at)) if p == at => chain.len() - 1,
+            _ => {
+                self.written = Written::Any;
+                0
+            }
+        };
+        for kf in &chain[from..] {
+            let kf = &self.loaded[kf];
+            self.recorded.apply(kf.parent, &kf.pages)?;
+            self.written.add(&kf.pages);
+        }
+        self.recorded_at = Some(step);
+        Ok(())
+    }
+
+    /// The steps of the chain of keyframes that rebuilds the one at
+    /// `step`, full one first, each loaded once.
+    fn chain(&mut self, step: u64) -> Result<Vec<u64>> {
+        let mut steps = vec![step];
+        let mut at = step;
+        loop {
+            if !self.loaded.contains_key(&at) {
+                let kf = self.layers.load(at)?;
+                self.loaded.insert(at, kf);
+            }
+            let Some(parent) = self.loaded[&at].parent else {
+                break;
+            };
+            if parent >= at {
+                bail!("the keyframe at step {at} names step {parent} as its parent");
+            }
+            steps.push(parent);
+            at = parent;
+        }
+        steps.reverse();
+        Ok(steps)
+    }
+}
+
+/// Says where the pages a replay finds different are in the replayed
+/// machine, and which of their bytes differ. A standalone replay and a
+/// cluster's both read their pages through it.
+#[derive(Debug)]
+pub struct PageDescriber<'a> {
+    /// The recording's pages; a page it no longer has shows without its
+    /// recorded bytes.
+    pub store: Option<&'a Store>,
+    /// The System.map of the run's kernel, which names kernel addresses.
+    pub system_map: Option<String>,
+}
+
+impl PageDescriber<'_> {
     /// Each page of `pages`, with the hash the recording gives it, named
     /// where the replayed machine has it, with the bytes that differ.
-    fn describe(
+    pub fn describe(
         &self,
         machine: &Machine,
         pages: &[(u32, [u8; 32])],
@@ -309,51 +408,6 @@ impl<'a> Watch<'a> {
             },
             _ => Place::Kernel,
         }
-    }
-
-    /// Brings `recorded` to the recording's memory at the keyframe at
-    /// `step`: from the memory it holds when that is the keyframe's
-    /// parent, else from the chain's full keyframe.
-    fn recorded_memory(&mut self, step: u64) -> Result<()> {
-        let chain = self.chain(step)?;
-        let parent = self.loaded[&step].parent;
-        let from = match (parent, self.recorded_at) {
-            (Some(p), Some(at)) if p == at => chain.len() - 1,
-            _ => {
-                self.written = Written::Any;
-                0
-            }
-        };
-        for kf in &chain[from..] {
-            let kf = &self.loaded[kf];
-            self.recorded.apply(kf.parent, &kf.pages)?;
-            self.written.add(&kf.pages);
-        }
-        self.recorded_at = Some(step);
-        Ok(())
-    }
-
-    /// The steps of the chain of keyframes that rebuilds the one at
-    /// `step`, full one first, each loaded once.
-    fn chain(&mut self, step: u64) -> Result<Vec<u64>> {
-        let mut steps = vec![step];
-        let mut at = step;
-        loop {
-            if !self.loaded.contains_key(&at) {
-                let kf = self.layers.load(at)?;
-                self.loaded.insert(at, kf);
-            }
-            let Some(parent) = self.loaded[&at].parent else {
-                break;
-            };
-            if parent >= at {
-                bail!("the keyframe at step {at} names step {parent} as its parent");
-            }
-            steps.push(parent);
-            at = parent;
-        }
-        steps.reverse();
-        Ok(steps)
     }
 }
 

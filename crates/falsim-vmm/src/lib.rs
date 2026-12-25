@@ -4681,21 +4681,29 @@ mod machine_tests {
         );
     }
 
-    /// Exercises a live x86_64 AMD SVM vCPU actively stopped inside L2 guest
-    /// mode (`KVM_STATE_NESTED_GUEST_MODE`, 4224-byte `vmcb12` payload):
-    ///   - live `GUEST_MODE` -> `GUEST_MODE` in-place `rewind()` (`rewind_local`)
-    ///   - live `GUEST_MODE` -> non-nested `pre_l2` in-place `rewind()`
-    ///   - stage-then-commit rejection of cross-vendor / missing `nested_state`
-    ///     while live in `GUEST_MODE` without mutating live vCPU state.
-    #[test]
-    fn nested_svm_live_guest_mode_in_place_restore_and_rewind() {
+    /// Notes that a nested KVM test cannot run here, and why, or fails where
+    /// such tests must run (see `skip` in falsim-core's nested_kvm_x86 tests).
+    fn skip_nested<T>(reason: &str) -> Option<T> {
+        let required = std::env::var("FALSIM_REQUIRE_NESTED_KVM").is_ok_and(|v| v == "1");
+        assert!(!required, "FALSIM_REQUIRE_NESTED_KVM=1, but {reason}");
+        eprintln!("skipped: {reason}");
+        None
+    }
+
+    const SVM_HSAVE_GPA: u64 = 0x20000;
+    const SVM_VMCB12_GPA: u64 = 0x21000;
+    const SVM_L1_CODE_GPA: u64 = 0x30000;
+    const SVM_L2_CODE_GPA: u64 = 0x31000;
+    const SVM_L2_STACK_GPA: u64 = 0x38ff0;
+
+    /// A machine whose L1 code runs `l2_code` under AMD SVM: `vmrun`, then
+    /// `out 0xe9, 0xee`. None, having said why, on a host without it.
+    fn svm_machine(l2_code: &[u8]) -> Option<Machine> {
         let Ok(kvm) = kvm::open() else {
-            eprintln!("skipped: /dev/kvm does not open");
-            return;
+            return skip_nested("/dev/kvm does not open");
         };
         if cpu::cpuid(&kvm, CpuModel::Host, true).is_err() {
-            eprintln!("skipped: host does not support x86_64 nested KVM");
-            return;
+            return skip_nested("the host does not support x86_64 nested KVM");
         }
 
         let mut cfg = config(CpuModel::Host);
@@ -4705,15 +4713,11 @@ mod machine_tests {
             panic!("nested_kvm=true machine must capture blank_nested_state");
         };
         if blank.format != KVM_STATE_NESTED_FORMAT_SVM {
-            eprintln!("skipped: bare-metal VMRUN test requires AMD SVM host");
-            return;
+            // Not a requirement that can go missing: Intel has no VMRUN.
+            eprintln!("skipped: the host is not AMD");
+            return None;
         }
 
-        const HSAVE_GPA: u64 = 0x20000;
-        const VMCB12_GPA: u64 = 0x21000;
-        const L1_CODE_GPA: u64 = 0x30000;
-        const L2_CODE_GPA: u64 = 0x31000;
-        const L2_STACK_GPA: u64 = 0x38ff0;
         const MSR_VM_HSAVE_PA: u32 = 0xc001_0117;
         const EFER_SVME: u64 = 1 << 12;
 
@@ -4730,22 +4734,18 @@ mod machine_tests {
                 .unwrap();
         }
 
-        // L1 code: mov eax, VMCB12_GPA; vmrun; mov al, 0xee; out 0xe9, al
+        // L1 code: mov eax, SVM_VMCB12_GPA; vmrun; mov al, 0xee; out 0xe9, al
         let l1_code: [u8; 12] = [
             0xb8, 0x00, 0x10, 0x02, 0x00, 0x0f, 0x01, 0xd8, 0xb0, 0xee, 0xe6, 0xe9,
         ];
-        m.dev.ram_write(L1_CODE_GPA, &l1_code).unwrap();
+        m.dev.ram_write(SVM_L1_CODE_GPA, &l1_code).unwrap();
 
-        // L2 code: out 0xe9, 0x42; out 0xe9, 0x43; vmmcall
-        // Because VMCB12 clears IOIO intercept, each `out 0xe9` exits straight
-        // to L0 KVM_RUN while `is_guest_mode(vcpu)` is true.
-        let l2_code: [u8; 11] = [
-            0xb0, 0x42, 0xe6, 0xe9, 0xb0, 0x43, 0xe6, 0xe9, 0x0f, 0x01, 0xd9,
-        ];
-        m.dev.ram_write(L2_CODE_GPA, &l2_code).unwrap();
+        // VMCB12 clears the IOIO intercept, so each `out` of the L2 code exits
+        // straight to L0 KVM_RUN while `is_guest_mode(vcpu)` is true.
+        m.dev.ram_write(SVM_L2_CODE_GPA, l2_code).unwrap();
 
         cpu::setup_sregs(&m.vcpu).unwrap();
-        cpu::setup_regs(&m.vcpu, L1_CODE_GPA).unwrap();
+        cpu::setup_regs(&m.vcpu, SVM_L1_CODE_GPA).unwrap();
         cpu::setup_fpu(&m.vcpu).unwrap();
         cpu::setup_msrs(&m.vcpu).unwrap();
 
@@ -4754,7 +4754,7 @@ mod machine_tests {
         m.vcpu.set_sregs(&sregs).unwrap();
         let hsave_msr = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
             index: MSR_VM_HSAVE_PA,
-            data: HSAVE_GPA,
+            data: SVM_HSAVE_GPA,
             ..Default::default()
         }])
         .unwrap();
@@ -4793,10 +4793,28 @@ mod machine_tests {
         put_u64(&mut vmcb, 0x560, 0x400); // DR7
         put_u64(&mut vmcb, 0x568, 0xffff_0ff0); // DR6
         put_u64(&mut vmcb, 0x570, 0x2); // RFLAGS
-        put_u64(&mut vmcb, 0x578, L2_CODE_GPA); // RIP
-        put_u64(&mut vmcb, 0x5d8, L2_STACK_GPA); // RSP
+        put_u64(&mut vmcb, 0x578, SVM_L2_CODE_GPA); // RIP
+        put_u64(&mut vmcb, 0x5d8, SVM_L2_STACK_GPA); // RSP
         put_u64(&mut vmcb, 0x668, 0x0007_0406_0007_0406); // g_pat
-        m.dev.ram_write(VMCB12_GPA, &vmcb).unwrap();
+        m.dev.ram_write(SVM_VMCB12_GPA, &vmcb).unwrap();
+        Some(m)
+    }
+
+    /// Exercises a live x86_64 AMD SVM vCPU actively stopped inside L2 guest
+    /// mode (`KVM_STATE_NESTED_GUEST_MODE`, 4224-byte `vmcb12` payload):
+    ///   - live `GUEST_MODE` -> `GUEST_MODE` in-place `rewind()` (`rewind_local`)
+    ///   - live `GUEST_MODE` -> non-nested `pre_l2` in-place `rewind()`
+    ///   - stage-then-commit rejection of cross-vendor / missing `nested_state`
+    ///     while live in `GUEST_MODE` without mutating live vCPU state.
+    #[test]
+    fn nested_svm_live_guest_mode_in_place_restore_and_rewind() {
+        // out 0xe9, 0x42; out 0xe9, 0x43; vmmcall
+        let l2_code: [u8; 11] = [
+            0xb0, 0x42, 0xe6, 0xe9, 0xb0, 0x43, 0xe6, 0xe9, 0x0f, 0x01, 0xd9,
+        ];
+        let Some(mut m) = svm_machine(&l2_code) else {
+            return;
+        };
 
         let nested_flags_and_len = |machine: &Machine| -> (u16, usize) {
             let (cpu_s, _, _) = machine.state().unwrap();
@@ -4875,12 +4893,72 @@ mod machine_tests {
         let (flags_after_pre, len_after_pre) = nested_flags_and_len(&m);
         assert_eq!(flags_after_pre & KVM_STATE_NESTED_GUEST_MODE, 0);
         assert_eq!(len_after_pre, X86_NESTED_STATE_HDR_LEN);
-        assert_eq!(m.vcpu.get_regs().unwrap().rip, L1_CODE_GPA);
+        assert_eq!(m.vcpu.get_regs().unwrap().rip, SVM_L1_CODE_GPA);
         let exit1_again = m.vcpu.run().unwrap();
         assert!(matches!(exit1_again, VcpuExit::IoOut(0xe9, data) if data == [0x42]));
         let (flags_reentered, len_reentered) = nested_flags_and_len(&m);
         assert_ne!(flags_reentered & KVM_STATE_NESTED_GUEST_MODE, 0);
         assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
+    }
+
+    /// A guest that loads segments whose attributes KVM_GET_SREGS changes
+    /// as it reads them, then a restore to where it is: the state of the
+    /// machine before the restore and after it must compare as the same.
+    #[test]
+    fn nested_svm_restore_in_guest_mode_changes_no_compared_state() {
+        const L2_GDT_GPA: u64 = 0x39000;
+        const TSS: u16 = 0x18;
+        const SMALL_LIMIT_WITH_G: u16 = 0x28;
+        // The boot GDT's entries, with a 64-bit TSS that no LTR has marked
+        // busy, and data with G set and a limit that does not need it.
+        let mut gdt = [0u64; 6];
+        gdt[..3].copy_from_slice(&cpu::GDT_ENTRIES[..3]);
+        gdt[usize::from(TSS / 8)] = 0x0000_8900_0000_0067;
+        gdt[usize::from(SMALL_LIMIT_WITH_G / 8)] = 0x00c0_9200_0000_0000;
+
+        // lgdt [rel pointer]; mov ax, TSS; ltr ax;
+        // mov ax, SMALL_LIMIT_WITH_G; mov fs, ax; xor eax, eax; mov gs, ax;
+        // out 0xe9, 0x42; hlt; pointer: limit, base
+        let mut l2_code = vec![0x0f, 0x01, 0x15, 0, 0, 0, 0];
+        l2_code.extend([0x66, 0xb8]);
+        l2_code.extend(TSS.to_le_bytes());
+        l2_code.extend([0x0f, 0x00, 0xd8]);
+        l2_code.extend([0x66, 0xb8]);
+        l2_code.extend(SMALL_LIMIT_WITH_G.to_le_bytes());
+        l2_code.extend([0x8e, 0xe0, 0x31, 0xc0, 0x8e, 0xe8]);
+        l2_code.extend([0xb0, 0x42, 0xe6, 0xe9, 0xf4]);
+        let pointer = u32::try_from(l2_code.len() - 7).unwrap();
+        l2_code[3..7].copy_from_slice(&pointer.to_le_bytes());
+        l2_code.extend(u16::try_from(size_of_val(&gdt) - 1).unwrap().to_le_bytes());
+        l2_code.extend(L2_GDT_GPA.to_le_bytes());
+
+        let Some(mut m) = svm_machine(&l2_code) else {
+            return;
+        };
+        for (i, entry) in gdt.iter().enumerate() {
+            m.dev
+                .ram_write(L2_GDT_GPA + i as u64 * 8, &entry.to_le_bytes())
+                .unwrap();
+        }
+        let exit = m.vcpu.run().unwrap();
+        assert!(matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0x42]));
+
+        let captured = |m: &Machine| {
+            let mut keyframe = snapshot::Keyframe::default();
+            (keyframe.cpu, keyframe.irqchips, keyframe.devices) = m.state().unwrap();
+            keyframe
+        };
+        let here = m.checkpoint().unwrap();
+        let before = captured(&m);
+        m.rewind_local(here).unwrap();
+        let after = captured(&m);
+
+        // The guest is in L2, and its TR shows that the restore did change
+        // what KVM holds; that alone must not count as a difference.
+        let raw = |k: &snapshot::Keyframe| k.nested_state().unwrap().to_vec();
+        assert_eq!(raw(&before).len(), X86_NESTED_STATE_VMCS12_LEN);
+        assert_ne!(raw(&before), raw(&after), "the CPU kept what KVM showed");
+        assert_eq!(before.state_differences(&after).unwrap(), []);
     }
 
     #[test]
