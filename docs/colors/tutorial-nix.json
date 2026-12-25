@@ -1,6 +1,6 @@
 [
  {
-  "text": "$ falsum nix --epoch 1790985600 github:semistrict/falsum#mylib\nfalsum: packing 62 store paths for mylib-0.3.0\n...\nrewind: run c689bdc8858b767b exited:0 after 6030 steps, 0.215s virtual, 0.571s wall (poweroff)\n/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches your store, falsum.cachix.org",
+  "text": "$ falsum nix --epoch 1790985600 github:semistrict/falsum#mylib\nfalsum: packing 62 store paths for mylib-0.3.0\n...\nrewind: run c689bdc8858b767b exited:0 after 6030 steps, 0.215s virtual, 0.571s wall (poweroff)\n/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches your store, semistrict-falsum.cachix.org",
   "spans": [
    [
     1,
@@ -23,7 +23,7 @@
    [
     4,
     74,
-    113,
+    122,
     "green"
    ]
   ]
