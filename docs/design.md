@@ -1113,8 +1113,6 @@ these keep the old name, in new runs too:
 What guests write has the new name: marks start with `falsim-`, and a reader
 takes `falsum-` too, for the runs that hold it.
 
-The binary cache is still `semistrict-falsum`, since a cache cannot be renamed.
-
 ## Keyframes
 
 A keyframe captures everything that decides what the machine does next:

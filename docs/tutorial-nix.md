@@ -24,7 +24,7 @@ crw-rw-rw- 1 root kvm 10, 232 Oct  1 20:16 /dev/kvm
 Nix builds it from source. The desktop app is
 `github:semistrict/falsim#app`. On NixOS, use the module instead, which
 also fetches the VM's kernel and initramfs from
-`semistrict-falsum.cachix.org`:
+`falsim.cachix.org`:
 
 ```nix
 inputs.falsim.url = "github:semistrict/falsim";
@@ -69,7 +69,7 @@ $ falsim nix --epoch 1790985600 github:semistrict/falsim#mylib
 falsim: packing 62 store paths for mylib-0.3.0
 ...
 falsim: run c689bdc8858b767b exited:0 after 6030 steps, 0.215s virtual, 0.571s wall (poweroff)
-/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches your store, semistrict-falsum.cachix.org
+/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches your store, falsim.cachix.org
 ```
 
 It passes, in the same 6030 steps every time. A step is a point

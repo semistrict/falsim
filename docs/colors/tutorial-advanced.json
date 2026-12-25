@@ -277,7 +277,7 @@
   ]
  },
  {
-  "text": "$ falsim nix --cores 4 --epoch 1790985600 github:semistrict/falsim#mylib\n...\nfalsim: run 5e862af037a329f0 exited:0 after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)\n/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches semistrict-falsum.cachix.org",
+  "text": "$ falsim nix --cores 4 --epoch 1790985600 github:semistrict/falsim#mylib\n...\nfalsim: run 5e862af037a329f0 exited:0 after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)\n/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches falsim.cachix.org",
   "spans": [
    [
     2,
@@ -294,7 +294,7 @@
    [
     3,
     74,
-    110,
+    99,
     "green"
    ]
   ]

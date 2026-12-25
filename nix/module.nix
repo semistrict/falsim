@@ -21,8 +21,8 @@ let
 
   # The cache CI pushes main's guest kernel and initramfs to
   # (.github/workflows/ci.yml).
-  cache = "https://semistrict-falsum.cachix.org";
-  cacheKey = "semistrict-falsum.cachix.org-1:CiaiDJ7s7ByIRZHsZUPJNF3yxOLmt8bS7NGV2nd2NmI=";
+  cache = "https://falsim.cachix.org";
+  cacheKey = "falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs=";
 in
 {
   options.programs.falsim = {
