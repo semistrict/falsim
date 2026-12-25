@@ -1,6 +1,8 @@
+diff --git a/arch/x86/kernel/fpu/xstate.c b/arch/x86/kernel/fpu/xstate.c
+index da303714379c..572d1eb0457d 100644
 --- a/arch/x86/kernel/fpu/xstate.c
 +++ b/arch/x86/kernel/fpu/xstate.c
-@@ -416,6 +416,16 @@
+@@ -416,6 +416,16 @@ static void __init setup_init_fpu_buf(void)
  	 * here.
  	 */
  	fxsave(&init_fpstate.regs.fxsave);
@@ -17,12 +19,15 @@
  }
  
  int xfeature_size(int xfeature_nr)
+diff --git a/arch/x86/kernel/fpu/xstate.h b/arch/x86/kernel/fpu/xstate.h
+index 1ea762e93086..e33c0237c5e2 100644
 --- a/arch/x86/kernel/fpu/xstate.h
 +++ b/arch/x86/kernel/fpu/xstate.h
-@@ -208,6 +208,56 @@
+@@ -207,6 +207,56 @@ static inline int __xfd_enable_feature(u64 which, struct fpu_guest *guest_fpu) {
+ }
  #endif
  
- /*
++/*
 + * Falsim: mark x87 and SSE in use in a saved area, filling in their init
 + * values where the save left them out.
 + *
@@ -72,11 +77,10 @@
 +	xsave->header.xfeatures |= missing;
 +}
 +
-+/*
+ /*
   * Save processor xstate to xsave area.
   *
-  * Uses either XSAVE or XSAVEOPT or XSAVES depending on the CPU features
-@@ -227,6 +277,8 @@
+@@ -227,6 +277,8 @@ static inline void os_xsave(struct fpstate *fpstate)
  
  	/* We should never fault when copying to a kernel buffer: */
  	WARN_ON_FPU(err);

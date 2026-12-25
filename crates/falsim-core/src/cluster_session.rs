@@ -517,6 +517,26 @@ impl ClusterObserver for WaitSignalObserver<'_> {
     }
 }
 
+/// Each watched probe's total hits over the nodes counted in `per_node`, in
+/// the order the probes were named, plus its legacy HTTP `/probe/` hits when
+/// `include_legacy` is set.
+fn probe_totals<'a>(
+    per_node: &'a [Vec<(usize, u64)>],
+    legacy: &'a [u64],
+    include_legacy: bool,
+) -> impl Iterator<Item = u64> + 'a {
+    per_node.iter().enumerate().map(move |(p, nodes)| {
+        let legacy_hits = if include_legacy {
+            legacy.get(p).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        nodes
+            .iter()
+            .fold(legacy_hits, |acc, &(_, hits)| acc.saturating_add(hits))
+    })
+}
+
 /// Evaluates whether any watched probe has reached its hit threshold and
 /// constructs a canonical [`ProbeHit`] when matched.
 #[allow(
@@ -534,15 +554,7 @@ fn evaluate_probe_match(
     per_node: &[Vec<(usize, u64)>],
     legacy: &[u64],
 ) -> Option<ProbeHit> {
-    for p in 0..names.len() {
-        let node_sum: u64 = per_node[p]
-            .iter()
-            .fold(0u64, |acc, &(_, h)| acc.saturating_add(h));
-        let total = if include_legacy {
-            node_sum.saturating_add(legacy.get(p).copied().unwrap_or(0))
-        } else {
-            node_sum
-        };
+    for (p, total) in probe_totals(per_node, legacy, include_legacy).enumerate() {
         if total < targets[p] {
             continue;
         }
@@ -650,17 +662,10 @@ impl ClusterObserver for WaitProbeObserver<'_> {
         legacy: &[u64],
     ) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
-        for p in 0..self.names.len() {
-            let node_sum: u64 = per_node[p]
-                .iter()
-                .fold(0u64, |acc, &(_, h)| acc.saturating_add(h));
-            let total = if self.include_legacy {
-                node_sum.saturating_add(legacy.get(p).copied().unwrap_or(0))
-            } else {
-                node_sum
-            };
-            if total > self.last_totals[p] {
-                self.last_totals[p] = total;
+        let totals = probe_totals(per_node, legacy, self.include_legacy);
+        for (last_total, total) in self.last_totals.iter_mut().zip(totals) {
+            if total > *last_total {
+                *last_total = total;
                 self.deadlock.note_progress(cluster_ns);
             }
         }
@@ -2877,25 +2882,16 @@ impl ClusterSession {
         let (baseline_per_node, baseline_legacy) =
             self.cluster
                 .probe_hits_by_node(names, node_indices.as_deref())?;
-        let mut initial_totals = Vec::with_capacity(names.len());
-        let mut targets = Vec::with_capacity(names.len());
-        for p in 0..names.len() {
-            let node_sum: u64 = baseline_per_node[p]
-                .iter()
-                .fold(0u64, |acc, &(_, h)| acc.saturating_add(h));
-            let total = if include_legacy {
-                node_sum.saturating_add(baseline_legacy[p])
-            } else {
-                node_sum
-            };
-            initial_totals.push(total);
-            let target = match min_hits {
+        let initial_totals: Vec<u64> =
+            probe_totals(&baseline_per_node, &baseline_legacy, include_legacy).collect();
+        let targets: Vec<u64> = initial_totals
+            .iter()
+            .map(|total| match min_hits {
                 Some(k) => k,
                 None if from_start => 1,
                 None => total.saturating_add(1),
-            };
-            targets.push(target);
-        }
+            })
+            .collect();
 
         if let Some(hit) = evaluate_probe_match(
             &self.node_names,

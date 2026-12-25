@@ -1,6 +1,7 @@
-diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
---- a/arch/arm64/kvm/arch_timer.c	2026-09-25 14:37:14.000000000 +0000
-+++ b/arch/arm64/kvm/arch_timer.c	2026-12-01 23:57:02.758499519 +0000
+diff --git a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
+index b2c5ba499aa5..6622946f01e8 100644
+--- a/arch/arm64/kvm/arch_timer.c
++++ b/arch/arm64/kvm/arch_timer.c
 @@ -16,6 +16,7 @@
  #include <asm/arch_timer.h>
  #include <asm/kvm_emulate.h>
@@ -9,7 +10,7 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  #include <asm/kvm_nested.h>
  
  #include <kvm/arm_vgic.h>
-@@ -159,6 +160,10 @@
+@@ -159,6 +160,10 @@ static void timer_set_cval(struct arch_timer_context *ctxt, u64 cval)
  
  u64 kvm_phys_timer_read(void)
  {
@@ -20,7 +21,7 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  	return timecounter->cc->read(timecounter->cc);
  }
  
-@@ -653,6 +658,12 @@
+@@ -649,6 +654,12 @@ static void timer_restore_state(struct arch_timer_context *ctx)
  		}
  		write_sysreg_el0(cval, SYS_CNTV_CVAL);
  		isb();
@@ -33,8 +34,8 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  		write_sysreg_el0(timer_get_ctl(ctx), SYS_CNTV_CTL);
  		break;
  	case TIMER_PTIMER:
-@@ -663,6 +674,12 @@
- 		cval += offset;
+@@ -660,6 +671,12 @@ static void timer_restore_state(struct arch_timer_context *ctx)
+ 			cval = timer_apply_offset(cval, offset, kvm_phys_timer_read());
  		write_sysreg_el0(cval, SYS_CNTP_CVAL);
  		isb();
 +#ifdef CONFIG_FALSIM_GUEST
@@ -46,7 +47,7 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  		write_sysreg_el0(timer_get_ctl(ctx), SYS_CNTP_CTL);
  		break;
  	case NR_KVM_TIMERS:
-@@ -1127,10 +1144,23 @@
+@@ -1129,6 +1146,15 @@ void kvm_timer_init_vm(struct kvm *kvm)
  	 */
  	for (int i = 0; i < NR_KVM_TIMERS; i++)
  		kvm->arch.timer_data.ppi[i] = get_vgic_ppi(kvm, default_ppi[i]);
@@ -59,7 +60,10 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
 +			get_vgic_ppi(kvm, default_ppi[TIMER_PTIMER]);
 +	}
 +#endif
- }
+ 
+ 	/*
+ 	 * Protected VMs don't allow the userspace to set counter offsets,
+@@ -1142,6 +1168,10 @@ void kvm_timer_init_vm(struct kvm *kvm)
  
  void kvm_timer_cpu_up(void)
  {
@@ -70,7 +74,7 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  	enable_percpu_irq(host_vtimer_irq, host_vtimer_irq_flags);
  	if (host_ptimer_irq)
  		enable_percpu_irq(host_ptimer_irq, host_ptimer_irq_flags);
-@@ -1656,10 +1686,18 @@
+@@ -1668,10 +1698,18 @@ int kvm_arm_timer_set_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
  
  	switch (attr->attr) {
  	case KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
@@ -89,7 +93,7 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  		break;
  	case KVM_ARM_VCPU_TIMER_IRQ_HVTIMER:
  		idx = TIMER_HVTIMER;
-@@ -1689,10 +1727,18 @@
+@@ -1701,10 +1739,18 @@ int kvm_arm_timer_get_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
  
  	switch (attr->attr) {
  	case KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
@@ -108,9 +112,10 @@ diff -ruN a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
  		break;
  	case KVM_ARM_VCPU_TIMER_IRQ_HVTIMER:
  		timer = vcpu_hvtimer(vcpu);
-diff -ruN a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
---- a/arch/arm64/kvm/arm.c	2026-09-25 14:37:14.000000000 +0000
-+++ b/arch/arm64/kvm/arm.c	2026-12-01 23:57:02.756866436 +0000
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index a6d6c39a10f0..e2a76b2a3ff7 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
 @@ -37,6 +37,7 @@
  #include <asm/kvm_arm.h>
  #include <asm/kvm_asm.h>
@@ -119,17 +124,17 @@ diff -ruN a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
  #include <asm/kvm_hyp.h>
  #include <asm/kvm_mmu.h>
  #include <asm/kvm_nested.h>
-@@ -1307,6 +1308,9 @@
- 		if (kvm_vcpu_has_pmu(vcpu))
- 			kvm_pmu_flush_hwstate(vcpu);
+@@ -1459,6 +1460,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
+ 
+ 		kvm_nested_flush_hwstate(vcpu);
  
 +#ifdef CONFIG_FALSIM_GUEST
 +		falsim_sync_irq();
 +#endif
  		local_irq_disable();
  
- 		kvm_vgic_flush_hwstate(vcpu);
-@@ -1397,6 +1401,9 @@
+ 		/*
+@@ -1557,6 +1561,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
  		guest_timing_exit_irqoff();
  
  		local_irq_enable();
@@ -139,10 +144,11 @@ diff -ruN a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
  
  		trace_kvm_exit(ret, kvm_vcpu_trap_get_class(vcpu), *vcpu_pc(vcpu));
  
-diff -ruN a/arch/arm64/kvm/hyp/include/hyp/switch.h b/arch/arm64/kvm/hyp/include/hyp/switch.h
---- a/arch/arm64/kvm/hyp/include/hyp/switch.h	2026-09-25 14:37:14.000000000 +0000
-+++ b/arch/arm64/kvm/hyp/include/hyp/switch.h	2026-12-01 23:57:02.757201228 +0000
-@@ -945,6 +945,23 @@
+diff --git a/arch/arm64/kvm/hyp/include/hyp/switch.h b/arch/arm64/kvm/hyp/include/hyp/switch.h
+index ec619d1049c7..eeb287460a6a 100644
+--- a/arch/arm64/kvm/hyp/include/hyp/switch.h
++++ b/arch/arm64/kvm/hyp/include/hyp/switch.h
+@@ -969,6 +969,23 @@ static inline bool __fixup_guest_exit(struct kvm_vcpu *vcpu, u64 *exit_code,
  	if (*exit_code != ARM_EXCEPTION_TRAP)
  		goto exit;
  
@@ -166,18 +172,19 @@ diff -ruN a/arch/arm64/kvm/hyp/include/hyp/switch.h b/arch/arm64/kvm/hyp/include
  	/* Check if there's an exit handler and allow it to handle the exit. */
  	if (kvm_hyp_handle_exit(vcpu, exit_code, handlers))
  		goto guest;
-diff -ruN a/arch/arm64/kvm/hyp/nvhe/timer-sr.c b/arch/arm64/kvm/hyp/nvhe/timer-sr.c
---- a/arch/arm64/kvm/hyp/nvhe/timer-sr.c	2026-09-25 14:37:14.000000000 +0000
-+++ b/arch/arm64/kvm/hyp/nvhe/timer-sr.c	2026-12-01 23:57:02.757438686 +0000
-@@ -48,11 +48,15 @@
- 	 * or running protected (we don't offset anything in this case).
+diff --git a/arch/arm64/kvm/hyp/nvhe/timer-sr.c b/arch/arm64/kvm/hyp/nvhe/timer-sr.c
+index 993065716913..4b46d640fa63 100644
+--- a/arch/arm64/kvm/hyp/nvhe/timer-sr.c
++++ b/arch/arm64/kvm/hyp/nvhe/timer-sr.c
+@@ -48,11 +48,15 @@ void __timer_enable_traps(struct kvm_vcpu *vcpu)
+ 	 * or running a protected VM (we don't offset anything in this case).
  	 */
  	clr = CNTHCTL_EL1PCEN;
 +#ifdef CONFIG_FALSIM_GUEST
 +	clr |= CNTHCTL_EL1PCTEN;
 +#else
- 	if (is_protected_kvm_enabled() ||
- 	    !kern_hyp_va(vcpu->kvm)->arch.timer_data.poffset)
+ 	if (vcpu_is_protected(vcpu) ||
+ 	    !timer_get_offset(vcpu_ptimer(vcpu)))
  		set |= CNTHCTL_EL1PCTEN;
  	else
  		clr |= CNTHCTL_EL1PCTEN;
@@ -185,10 +192,11 @@ diff -ruN a/arch/arm64/kvm/hyp/nvhe/timer-sr.c b/arch/arm64/kvm/hyp/nvhe/timer-s
  
  	if (has_hvhe()) {
  		clr <<= 10;
-diff -ruN a/arch/arm64/kvm/hyp/vgic-v3-sr.c b/arch/arm64/kvm/hyp/vgic-v3-sr.c
---- a/arch/arm64/kvm/hyp/vgic-v3-sr.c	2026-09-25 14:37:14.000000000 +0000
-+++ b/arch/arm64/kvm/hyp/vgic-v3-sr.c	2026-12-01 23:57:02.761789603 +0000
-@@ -212,6 +212,13 @@
+diff --git a/arch/arm64/kvm/hyp/vgic-v3-sr.c b/arch/arm64/kvm/hyp/vgic-v3-sr.c
+index 2dfb5ff9db57..2410cf7a7c15 100644
+--- a/arch/arm64/kvm/hyp/vgic-v3-sr.c
++++ b/arch/arm64/kvm/hyp/vgic-v3-sr.c
+@@ -212,6 +212,13 @@ void __vgic_v3_save_state(struct vgic_v3_cpu_if *cpu_if)
  	 * are now visible to the system register interface when reading the
  	 * LRs, and when reading back the VMCR on non-VHE systems.
  	 */
@@ -202,7 +210,7 @@ diff -ruN a/arch/arm64/kvm/hyp/vgic-v3-sr.c b/arch/arm64/kvm/hyp/vgic-v3-sr.c
  	if (used_lrs || !has_vhe()) {
  		if (!cpu_if->vgic_sre) {
  			dsb(sy);
-@@ -258,6 +265,19 @@
+@@ -258,6 +265,19 @@ void __vgic_v3_restore_state(struct vgic_v3_cpu_if *cpu_if)
  	u64 used_lrs = cpu_if->used_lrs;
  	int i;
  
@@ -210,7 +218,7 @@ diff -ruN a/arch/arm64/kvm/hyp/vgic-v3-sr.c b/arch/arm64/kvm/hyp/vgic-v3-sr.c
 +	if (!(cpu_if->vgic_hcr & ICH_HCR_EL2_En)) {
 +		struct kvm_vcpu *vcpu = container_of(cpu_if, struct kvm_vcpu,
 +						     arch.vgic_cpu.vgic_v3);
-+		if (vcpu->arch.hcr_el2 & HCR_VI) {
++		if (vcpu->arch.hcr_el2 & HCR_EL2_VI) {
 +			write_gicreg((0xf0ULL << 24) | ICH_VMCR_EL2_VENG1_MASK, ICH_VMCR_EL2);
 +			__gic_v3_set_lr(ICH_LR_PENDING_BIT | ICH_LR_GROUP | 33ULL, 0);
 +			write_gicreg(ICH_HCR_EL2_En, ICH_HCR_EL2);
@@ -222,7 +230,7 @@ diff -ruN a/arch/arm64/kvm/hyp/vgic-v3-sr.c b/arch/arm64/kvm/hyp/vgic-v3-sr.c
  	write_gicreg(compute_ich_hcr(cpu_if), ICH_HCR_EL2);
  
  	for (i = 0; i < used_lrs; i++)
-@@ -332,9 +352,16 @@
+@@ -332,9 +352,16 @@ void __vgic_v3_activate_traps(struct vgic_v3_cpu_if *cpu_if)
  	 * also applies if we don't expect any system register access (no
  	 * vgic at all). In any case, no need to provide MI configuration.
  	 */
@@ -239,10 +247,11 @@ diff -ruN a/arch/arm64/kvm/hyp/vgic-v3-sr.c b/arch/arm64/kvm/hyp/vgic-v3-sr.c
  }
  
  void __vgic_v3_deactivate_traps(struct vgic_v3_cpu_if *cpu_if)
-diff -ruN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
---- a/arch/arm64/kvm/mmu.c	2026-09-25 14:37:14.000000000 +0000
-+++ b/arch/arm64/kvm/mmu.c	2026-12-01 23:57:02.760838186 +0000
-@@ -20,7 +20,9 @@
+diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+index c46d3193d3d2..44dc0031ade8 100644
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -22,7 +22,9 @@
  #include <asm/kvm_pkvm.h>
  #include <asm/kvm_asm.h>
  #include <asm/kvm_emulate.h>
@@ -252,7 +261,7 @@ diff -ruN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
  
  #include "trace.h"
  
-@@ -1774,13 +1776,91 @@
+@@ -1909,13 +1911,91 @@ dec_account:
  	return ret;
  }
  
@@ -345,17 +354,17 @@ diff -ruN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
  		s2vi->max_map_size = PAGE_SIZE;
  		vma_shift = PAGE_SHIFT;
  	} else {
-@@ -1909,9 +1989,16 @@
+@@ -2039,9 +2119,16 @@ static int kvm_s2_fault_pin_pfn(const struct kvm_s2_fault_desc *s2fd,
  	if (ret)
  		return ret;
  
 -	s2vi->pfn = __kvm_faultin_pfn(s2fd->memslot, get_canonical_gfn(s2fd, s2vi),
--				      kvm_is_write_fault(s2fd->vcpu) ? FOLL_WRITE : 0,
+-				      kvm_s2_fault_is_write(s2fd) ? FOLL_WRITE : 0,
 -				      &s2vi->map_writable, &s2vi->page);
 +	{
-+		unsigned int foll = kvm_is_write_fault(s2fd->vcpu) ? FOLL_WRITE : 0;
++		unsigned int foll = kvm_s2_fault_is_write(s2fd) ? FOLL_WRITE : 0;
 +#ifdef CONFIG_FALSIM_GUEST
-+		if (falsim_running && kvm_vcpu_trap_is_exec_fault(s2fd->vcpu) &&
++		if (falsim_running && kvm_s2_fault_is_exec(s2fd) &&
 +		    !(s2fd->memslot->flags & KVM_MEM_READONLY))
 +			foll = FOLL_WRITE;
 +#endif
@@ -363,9 +372,9 @@ diff -ruN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
 +					      foll, &s2vi->map_writable, &s2vi->page);
 +	}
  	if (unlikely(is_error_noslot_pfn(s2vi->pfn))) {
- 		if (s2vi->pfn == KVM_PFN_ERR_HWPOISON) {
- 			kvm_send_hwpoison_signal(s2fd->hva, __ffs(s2vi->vma_pagesize));
-@@ -1998,7 +2085,11 @@
+ 		if (s2vi->pfn == KVM_PFN_ERR_HWPOISON)
+ 			return -EHWPOISON;
+@@ -2116,7 +2203,11 @@ static int kvm_s2_fault_compute_prot(const struct kvm_s2_fault_desc *s2fd,
  	if (s2vi->map_non_cacheable)
  		*prot |= (s2vi->vm_flags & VM_ALLOW_ANY_UNCACHED) ?
  			KVM_PGTABLE_PROT_NORMAL_NC : KVM_PGTABLE_PROT_DEVICE;
@@ -378,7 +387,7 @@ diff -ruN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
  		*prot |= KVM_PGTABLE_PROT_X;
  
  	if (s2fd->nested)
-@@ -2137,6 +2228,13 @@
+@@ -2282,6 +2373,14 @@ static int user_mem_abort(const struct kvm_s2_fault_desc *s2fd,
  		return ret;
  	}
  
@@ -386,9 +395,10 @@ diff -ruN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
 +	if (falsim_running && (prot & KVM_PGTABLE_PROT_X) &&
 +	    !s2vi.device && s2vi.page && s2vi.map_writable) {
 +		if (falsim_kvm_rewrite_exec_page(s2vi.page))
-+			mark_page_dirty_in_slot(s2fd->vcpu->kvm, s2fd->memslot, s2vi.gfn);
++			mark_page_dirty_in_slot(s2fd->vcpu->kvm, s2fd->memslot,
++						get_canonical_gfn(s2fd, &s2vi));
 +	}
 +#endif
- 	return kvm_s2_fault_map(s2fd, &s2vi, prot, memcache);
+ 	return kvm_s2_fault_map(s2fd, &s2vi, prot, memcache, result);
  }
  

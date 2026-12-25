@@ -1,5 +1,5 @@
-# `nix build .#kernel`: the guest kernel. Upstream Linux from nixpkgs, with
-# the Falsim platform patches and a config of our own:
+# `nix build .#kernel`: the guest kernel. Upstream Linux from kernel.org,
+# with the Falsim platform patches and a config of our own:
 #   - x86_64: `guest/linux/config` merged over `x86_64_defconfig` (boots `vmlinux`)
 #   - aarch64: `guest/linux/config-arm64` merged over `allnoconfig` with the
 #     ARM64 Falsim platform (`guest/linux/arm64/falsim.c`, boots `Image` and
@@ -48,9 +48,16 @@ let
     )
   );
 
-  # A named series rather than linux_latest, so updating nixpkgs never
-  # moves the guest to a new major version without the patch being ported.
-  upstream = kernelPkgs.linux_7_2;
+  # Our own pin rather than nixpkgs' kernel, so updating nixpkgs never moves
+  # the guest to another Linux without the patches being ported, and a new
+  # Linux needs no new nixpkgs. `guest/linux/arm64/build-guest.sh` reads the
+  # version from the same file. The hash is the one kernel.org signs in
+  # https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc.
+  version = lib.fileContents ../guest/linux/version;
+  src = pkgs.fetchurl {
+    url = "mirror://kernel/linux/kernel/v${lib.versions.major version}.x/linux-${version}.tar.xz";
+    hash = "sha256-WeSkSScQEgwru7QwiiMBN9QOXDrd/aZW70QxU/AsXbY=";
+  };
 
   # Arch-independent kernel patches shared by both x86_64 and ARM64.
   sharedPatches = [
@@ -110,7 +117,7 @@ in
 kernelPkgs.stdenv.mkDerivation {
   pname = "falsim-guest-kernel";
   separateDebugInfo = true;
-  inherit (upstream) version src;
+  inherit version src;
   patches = appliedPatches;
 
   depsBuildBuild = [ kernelPkgs.buildPackages.stdenv.cc ];
@@ -204,7 +211,13 @@ kernelPkgs.stdenv.mkDerivation {
     # that would mean a kernel that boots somewhere else than intended, so
     # every symbol the fragments set must come out exactly as written.
     # merge_config also skips a line it cannot read, such as an indented
-    # one, so such a line fails too rather than set nothing.
+    # one, so such a line fails too rather than set nothing. A line that
+    # turns off a symbol this Linux does not have fails as well: Linux
+    # renames symbols, and the new name would keep its default unseen, as
+    # CHECK_WX did when Linux 7.4 took it from DEBUG_WX.
+    find . -name 'Kconfig*' -type f -exec \
+      sed -nE 's/^[[:space:]]*(menu)?config[[:space:]]+([A-Za-z0-9_]+).*/\2/p' {} + |
+      sort -u > .falsim-symbols
     failed=0
     while IFS= read -r line; do
       case "$line" in
@@ -212,7 +225,11 @@ kernelPkgs.stdenv.mkDerivation {
           grep -qxF "$line" .config || { echo "config did not take: $line"; failed=1; } ;;
         "# CONFIG_"*" is not set")
           sym=''${line#\# }; sym=''${sym%% *}
-          if grep -q "^$sym=" .config; then echo "config did not take: $line"; failed=1; fi ;;
+          if ! grep -qxF "''${sym#CONFIG_}" .falsim-symbols; then
+            echo "no such symbol: $line"; failed=1
+          elif grep -q "^$sym=" .config; then
+            echo "config did not take: $line"; failed=1
+          fi ;;
         "" | "#"*) ;;
         *)
           echo "not a Kconfig line: $line"; failed=1 ;;

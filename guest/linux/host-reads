@@ -24,6 +24,7 @@
 #   boot          run only at boot, before the first job, with a result
 #                 that nothing keeps
 #   patched       given the guest's clock by guest/linux/falsim-guest.patch
+#                 or falsim-x86-nested-kvm.patch
 #   alternative   another form of an instruction counted on its own line
 #
 # An instruction in none of them needs a change to the patch or to
@@ -72,7 +73,7 @@ pit_hpet_ptimer_calibrate_cpu rdtsc 2 cpuid: TSC calibration, whose callers test
 tsc_read_refs rdtsc 2 cpuid: TSC calibration, whose callers test the TSC bit
 tsc_enable_sched_clock rdtsc 1 cpuid: called by tsc_early_init() and tsc_init() past the TSC bit
 delay_tsc rdtsc 2 cpuid: the delay function only after use_tsc_delay(), which tsc_init() calls past the TSC bit
-read_current_timer rdtsc 1 cpuid: reads the TSC only while delay_tsc is the delay function
+delay_read_timer rdtsc 1 cpuid: reads the TSC only while delay_tsc is the delay function
 delay_halt rdtsc 2 cpuid: the delay function only with WAITPKG or MWAITX in CPUID
 
 # get_cycles() returns 0 without the TSC's CPUID bit.
@@ -115,3 +116,28 @@ amd_uncore_read rdpmc 1 unregistered: no uncore PMU without TOPOEXT
 # The instruction stays for a kernel booted on another platform.
 # checks.guest-trace-clock replays a run that selects the clock.
 trace_clock_x86_tsc rdtsc 1 patched: returns falsim_sched_clock() in a Falsim guest
+
+# KVM, for the nodes with nested KVM. falsim-x86-nested-kvm.patch defines
+# rdtsc() as kvm_host_tsc() in arch/x86/kvm/x86.h, for all of KVM, and that
+# returns the guest's clock. The instruction stays for a kernel booted on
+# another platform.
+__kvm_wait_lapic_expire rdtsc 2 patched: rdtsc() is kvm_host_tsc()
+kvm_arch_enable_virtualization_cpu rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_arch_vcpu_ioctl rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_arch_vcpu_ioctl_run rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_arch_vcpu_load rdtsc 2 patched: rdtsc() is kvm_host_tsc()
+kvm_arch_vcpu_put rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_emulate_rdtsc rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_emulate_rdtscp rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_get_msr_common rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_guest_time_update rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_pmu_rdpmc rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_set_msr_common rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_synchronize_tsc rdtsc 2 patched: rdtsc() is kvm_host_tsc()
+nested_vmx_enter_non_root_mode rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+ns_to_tsc_deadline rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+start_sw_timer rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+vmx_set_hv_timer rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+vmx_vcpu_run rdtsc 1 patched: rdtsc() is kvm_host_tsc()
+kvm_mediated_pmu_load rdpmc 2 unregistered: the patch turns KVM's PMU off in a Falsim guest
+kvm_mediated_pmu_put rdpmc 2 unregistered: the patch turns KVM's PMU off in a Falsim guest

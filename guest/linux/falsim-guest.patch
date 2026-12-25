@@ -1,7 +1,8 @@
-diff -ruN a/drivers/char/random.c b/drivers/char/random.c
---- a/drivers/char/random.c	2026-10-13 09:00:00.000000000 -0700
-+++ b/drivers/char/random.c	2026-10-13 09:00:00.000000000 -0700
-@@ -242,7 +242,17 @@
+diff --git a/drivers/char/random.c b/drivers/char/random.c
+index b4da1fb976c1..66f911acf8a1 100644
+--- a/drivers/char/random.c
++++ b/drivers/char/random.c
+@@ -242,7 +242,17 @@ static void extract_entropy(void *buf, size_t len);
  /* This extracts a new crng key from the input pool. */
  static void crng_reseed(struct work_struct *work)
  {
@@ -19,7 +20,7 @@ diff -ruN a/drivers/char/random.c b/drivers/char/random.c
  	unsigned long flags;
  	unsigned long next_gen;
  	u8 key[CHACHA_KEY_SIZE];
-@@ -937,6 +947,20 @@
+@@ -937,6 +947,20 @@ void add_device_randomness(const void *buf, size_t len)
  }
  EXPORT_SYMBOL(add_device_randomness);
  
@@ -40,7 +41,7 @@ diff -ruN a/drivers/char/random.c b/drivers/char/random.c
  /*
   * Interface for in-kernel drivers of true hardware RNGs. Those devices
   * may produce endless random bits, so this function will sleep for
-@@ -951,8 +975,25 @@
+@@ -951,8 +975,25 @@ void add_hwgenerator_randomness(const void *buf, size_t len, size_t entropy, boo
  	 * Throttle writing to once every reseed interval, unless we're not yet
  	 * initialized or no entropy is credited.
  	 */
@@ -67,7 +68,8 @@ diff -ruN a/drivers/char/random.c b/drivers/char/random.c
  }
  EXPORT_SYMBOL_GPL(add_hwgenerator_randomness);
  
-@@ -1099,5 +1140,14 @@
+@@ -1098,6 +1139,15 @@ static void mix_interrupt_randomness(struct timer_list *work)
+ 
  void add_interrupt_randomness(int irq)
  {
 +#ifdef CONFIG_FALSIM_GUEST
@@ -82,10 +84,33 @@ diff -ruN a/drivers/char/random.c b/drivers/char/random.c
  	enum { MIX_INFLIGHT = 1U << 31 };
  	unsigned long entropy = random_get_entropy();
  	struct fast_pool *fast_pool = this_cpu_ptr(&irq_randomness);
-diff -ruN a/fs/fs-writeback.c b/fs/fs-writeback.c
---- a/fs/fs-writeback.c	2026-09-25 07:37:14.000000000 -0700
-+++ b/fs/fs-writeback.c	2026-11-10 00:00:00.000000000 -0700
-@@ -2588,7 +2588,17 @@
+diff --git a/drivers/nvdimm/pmem.c b/drivers/nvdimm/pmem.c
+index 852a5937b2ca..6b5c326efd35 100644
+--- a/drivers/nvdimm/pmem.c
++++ b/drivers/nvdimm/pmem.c
+@@ -512,7 +512,7 @@ static int pmem_attach_disk(struct device *dev,
+ 	}
+ 	if (fua)
+ 		lim.features |= BLK_FEAT_FUA;
+-	if (is_nd_pfn(dev) || pmem_should_map_pages(dev))
++	if (is_nd_pfn(dev) || (!IS_ENABLED(CONFIG_FALSIM_GUEST) && pmem_should_map_pages(dev)))
+ 		lim.features |= BLK_FEAT_DAX;
+ 
+ 	if (!devm_request_mem_region(dev, res->start, resource_size(res),
+@@ -537,7 +537,7 @@ static int pmem_attach_disk(struct device *dev,
+ 			range_len(&pmem->pgmap.range);
+ 		bb_range = pmem->pgmap.range;
+ 		bb_range.start += pmem->data_offset;
+-	} else if (pmem_should_map_pages(dev)) {
++	} else if (!IS_ENABLED(CONFIG_FALSIM_GUEST) && pmem_should_map_pages(dev)) {
+ 		pmem->pgmap.range.start = res->start;
+ 		pmem->pgmap.range.end = res->end;
+ 		pmem->pgmap.nr_range = 1;
+diff --git a/fs/fs-writeback.c b/fs/fs-writeback.c
+index 122a02cc446d..baabea22f0fe 100644
+--- a/fs/fs-writeback.c
++++ b/fs/fs-writeback.c
+@@ -2635,7 +2635,17 @@ void wakeup_flusher_threads(enum wb_reason reason)
   * eventually gets pushed out to disk.
   */
  static void wakeup_dirtytime_writeback(struct work_struct *w);
@@ -103,9 +128,10 @@ diff -ruN a/fs/fs-writeback.c b/fs/fs-writeback.c
  
  static void wakeup_dirtytime_writeback(struct work_struct *w)
  {
-diff -ruN a/include/linux/random.h b/include/linux/random.h
---- a/include/linux/random.h	2026-10-13 09:00:00.000000000 -0700
-+++ b/include/linux/random.h	2026-10-13 09:00:00.000000000 -0700
+diff --git a/include/linux/random.h b/include/linux/random.h
+index 8a8064dc3970..2b33c745a46f 100644
+--- a/include/linux/random.h
++++ b/include/linux/random.h
 @@ -12,6 +12,10 @@
  struct notifier_block;
  
@@ -117,10 +143,11 @@ diff -ruN a/include/linux/random.h b/include/linux/random.h
  void __init add_bootloader_randomness(const void *buf, size_t len);
  void add_input_randomness(unsigned int type, unsigned int code,
  			  unsigned int value) __latent_entropy;
-diff -ruN a/include/linux/sched.h b/include/linux/sched.h
---- a/include/linux/sched.h	2026-09-25 07:37:14.000000000 -0700
-+++ b/include/linux/sched.h	2026-10-26 00:00:00.000000000 -0700
-@@ -932,6 +932,22 @@
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index adde12445b41..ea23ff153256 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -944,6 +944,22 @@ struct task_struct {
  	const cpumask_t			*cpus_ptr;
  	cpumask_t			*user_cpus_ptr;
  	cpumask_t			cpus_mask;
@@ -143,11 +170,12 @@ diff -ruN a/include/linux/sched.h b/include/linux/sched.h
  	void				*migration_pending;
  	unsigned short			migration_disabled;
  	unsigned short			migration_flags;
-diff -ruN a/io_uring/sqpoll.c b/io_uring/sqpoll.c
---- a/io_uring/sqpoll.c	2026-09-25 07:37:14.000000000 -0700
-+++ b/io_uring/sqpoll.c	2026-10-25 20:25:01.351617323 -0700
-@@ -15,6 +15,9 @@
- #include <linux/io_uring.h>
+diff --git a/io_uring/sqpoll.c b/io_uring/sqpoll.c
+index 144688e08225..ef306b8ffed8 100644
+--- a/io_uring/sqpoll.c
++++ b/io_uring/sqpoll.c
+@@ -16,6 +16,9 @@
+ #include <linux/kcov.h>
  
  #include <uapi/linux/io_uring.h>
 +#ifdef CONFIG_FALSIM_GUEST
@@ -156,7 +184,7 @@ diff -ruN a/io_uring/sqpoll.c b/io_uring/sqpoll.c
  
  #include "io_uring.h"
  #include "tctx.h"
-@@ -352,6 +355,14 @@
+@@ -393,6 +396,14 @@ static int io_sq_thread(void *data)
  		if (sqt_spin || !time_after(jiffies, timeout)) {
  			if (sqt_spin)
  				timeout = jiffies + sqd->sq_thread_idle;
@@ -171,9 +199,10 @@ diff -ruN a/io_uring/sqpoll.c b/io_uring/sqpoll.c
  			if (unlikely(need_resched())) {
  				mutex_unlock(&sqd->lock);
  				cond_resched();
-diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
---- a/kernel/sched/syscalls.c	2026-09-25 07:37:14.000000000 -0700
-+++ b/kernel/sched/syscalls.c	2026-10-02 15:54:32.286596879 -0700
+diff --git a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
+index 0ec401af80d1..c9e2e25cfe32 100644
+--- a/kernel/sched/syscalls.c
++++ b/kernel/sched/syscalls.c
 @@ -12,6 +12,9 @@
  #include <linux/sched/debug.h>
  
@@ -184,7 +213,7 @@ diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
  
  #include "sched.h"
  #include "autogroup.h"
-@@ -1200,6 +1203,16 @@
+@@ -1204,6 +1207,16 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
  	struct cpumask *user_mask;
  	int retval;
  
@@ -201,7 +230,7 @@ diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
  	CLASS(find_get_task, p)(pid);
  	if (!p)
  		return -ESRCH;
-@@ -1236,6 +1249,10 @@
+@@ -1240,6 +1253,10 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
  
  	retval = __sched_setaffinity(p, &ac);
  	kfree(ac.user_mask);
@@ -212,7 +241,7 @@ diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
  
  	return retval;
  }
-@@ -1291,6 +1308,10 @@
+@@ -1295,6 +1312,10 @@ long sched_getaffinity(pid_t pid, struct cpumask *mask)
  
  	guard(raw_spinlock_irqsave)(&p->pi_lock);
  	cpumask_and(mask, &p->cpus_mask, cpu_active_mask);
@@ -223,7 +252,7 @@ diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
  
  	return 0;
  }
-@@ -1337,6 +1358,11 @@
+@@ -1341,6 +1362,11 @@ static void do_sched_yield(void)
  	struct rq_flags rf;
  	struct rq *rq;
  
@@ -235,10 +264,11 @@ diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
  	rq = this_rq_lock_irq(&rf);
  
  	schedstat_inc(rq->yld_count);
-diff -ruN a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
---- a/net/netfilter/nf_conntrack_core.c	2026-09-25 07:37:14.000000000 -0700
-+++ b/net/netfilter/nf_conntrack_core.c	2026-11-10 00:00:00.000000000 -0700
-@@ -1642,7 +1642,17 @@
+diff --git a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
+index 0cb5320883bd..608987fa8d91 100644
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -1640,7 +1640,17 @@ early_exit:
  
  static void conntrack_gc_work_init(struct conntrack_gc_work *gc_work)
  {
@@ -256,24 +286,3 @@ diff -ruN a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.
  	gc_work->exiting = false;
  }
  
-diff -ruN a/drivers/nvdimm/pmem.c b/drivers/nvdimm/pmem.c
---- a/drivers/nvdimm/pmem.c	2026-09-25 07:37:14.000000000 -0700
-+++ b/drivers/nvdimm/pmem.c	2026-11-10 00:00:00.000000000 -0700
-@@ -506,7 +506,7 @@
- 	}
- 	if (fua)
- 		lim.features |= BLK_FEAT_FUA;
--	if (is_nd_pfn(dev) || pmem_should_map_pages(dev))
-+	if (is_nd_pfn(dev) || (!IS_ENABLED(CONFIG_FALSIM_GUEST) && pmem_should_map_pages(dev)))
- 		lim.features |= BLK_FEAT_DAX;
- 
- 	if (!devm_request_mem_region(dev, res->start, resource_size(res),
-@@ -531,7 +531,7 @@
- 			range_len(&pmem->pgmap.range);
- 		bb_range = pmem->pgmap.range;
- 		bb_range.start += pmem->data_offset;
--	} else if (pmem_should_map_pages(dev)) {
-+	} else if (!IS_ENABLED(CONFIG_FALSIM_GUEST) && pmem_should_map_pages(dev)) {
- 		pmem->pgmap.range.start = res->start;
- 		pmem->pgmap.range.end = res->end;
- 		pmem->pgmap.nr_range = 1;

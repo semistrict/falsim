@@ -10871,16 +10871,9 @@ mod tests {
     /// before returning so zero zombies remain.
     #[test]
     fn failed_worker_startup_reaps_child_without_leaving_zombies() {
-        let true_bin = ["/usr/bin/true", "/bin/true"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-            .expect("system `true` binary");
-        let sleep_bin = ["/bin/sleep", "/usr/bin/sleep"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-            .expect("system `sleep` binary");
+        // Both from PATH: a Nix build has neither in /bin or /usr/bin.
+        let true_bin = PathBuf::from("true");
+        let sleep_bin = PathBuf::from("sleep");
 
         // Case 1: `WorkerHandle::spawn_and_init` against a process that exits
         // immediately with EOF returns Err and leaves no unreaped handle.

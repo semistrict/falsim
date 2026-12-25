@@ -26,9 +26,27 @@ let
     }
   );
 
+  # The C compiler the tests build guest programs with, some of them static.
+  # The static C library is given to those links alone: anywhere else on the
+  # linker's path, it is linked into the falsim command as well.
+  testCc = pkgs.writeShellScript "falsim-test-cc" ''
+    for arg; do
+      if [ "$arg" = -static ]; then
+        set -- "$@" -L${pkgs.glibc.static}/lib
+        break
+      fi
+    done
+    exec ${pkgs.stdenv.cc}/bin/cc "$@"
+  '';
+
   unwrapped = rust.craneLib.buildPackage (
     rust.engine
     // rust.clippy
+    // lib.optionalAttrs (!isDarwin) {
+      # Set as cargo starts each test, since a CC that differs from the
+      # dependencies' build would compile them again.
+      "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUNNER" = "env CC=${testCc}";
+    }
     // {
       pname = "falsim";
       inherit cargoArtifacts;
@@ -56,9 +74,11 @@ let
         $out/bin/falsim generate man man
         installManPage man/*.1
       '';
-      # erofs-utils for the test that reads a file out of an image.
+      # erofs-utils for the test that reads a file out of an image, and a home
+      # for the virtual disks' tests, which keep their files under it.
       nativeCheckInputs = [
         pkgs.cpio
+        pkgs.writableTmpDirAsHomeHook
       ]
       ++ lib.optionals (!isDarwin) [ pkgs.erofs-utils ];
       meta = {

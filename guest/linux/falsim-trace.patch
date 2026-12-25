@@ -1,6 +1,8 @@
+diff --git a/kernel/trace/trace.c b/kernel/trace/trace.c
+index f3d603b80a6e..4ee9fb01cc02 100644
 --- a/kernel/trace/trace.c
 +++ b/kernel/trace/trace.c
-@@ -9161,6 +9161,23 @@
+@@ -9258,6 +9258,23 @@ static int __init trace_eval_init(void)
  		return -ENOMEM;
  	}
  

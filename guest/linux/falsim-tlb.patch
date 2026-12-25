@@ -1,6 +1,8 @@
+diff --git a/arch/x86/mm/pgtable.c b/arch/x86/mm/pgtable.c
+index 4a105f283cfb..c9dbc4e36708 100644
 --- a/arch/x86/mm/pgtable.c
 +++ b/arch/x86/mm/pgtable.c
-@@ -383,8 +383,26 @@
+@@ -383,8 +383,26 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
  {
  	int changed = !pte_same(*ptep, entry);
  
