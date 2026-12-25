@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Measure Falsum builds on one machine and keep the history the site's
+"""Measure Falsim builds on one machine and keep the history the site's
 benchmark page (site/bench/) draws.
 
     nix run .#bench -- run --release v0.9.0 --release v0.10.0
-    nix run .#bench -- run --build main=result/falsum-x86_64-linux.tar.gz
-    nix run .#bench -- run --falsum wip=target/release/falsum --rounds 3 \\
+    nix run .#bench -- run --build main=result/falsim-x86_64-linux.tar.gz
+    nix run .#bench -- run --falsim wip=target/release/falsim --rounds 3 \\
         --only echo,hello --history /tmp/wip.json
     nix run .#bench -- compare --history /tmp/wip.json v0.10.0 wip
     nix run .#bench -- merge --history site/bench/history.json a.json b.json
 
 A build is named LABEL=PATH, where PATH is a release tarball, the
-directory it unpacks to, or a falsum executable whose guest the
-environment names (FALSUM_KERNEL, FALSUM_INITRD). --release TAG downloads
+directory it unpacks to, or a falsim executable whose guest the
+environment names (FALSIM_KERNEL, FALSIM_INITRD). --release TAG downloads
 that tag's release asset from GitHub. Every build runs the same
 workloads against the same inputs, `nix build .#bench-inputs`
 (nix/bench), which `nix run .#bench` passes as --inputs.
@@ -21,12 +21,12 @@ cost, and long ones, where the cost per step is: a program that only
 computes, one that starts 2000 processes, one that unpacks 63 MiB into
 the VM's memory, GNU hello's full nixpkgs build with and without
 keyframes, and the commands that look at a run afterwards (replay, cat
-at a late step) or explore one (check). The ones that need no Falsum run
+at a late step) or explore one (check). The ones that need no Falsim run
 natively too, so the page can say how much slower each is in the VM.
 Each sample is wall, user and system seconds and peak RSS from GNU time,
 plus the steps, keyframes and disk the run took.
 
-Noise: a round measures every build once, in a fresh FALSUM_HOME, in an
+Noise: a round measures every build once, in a fresh FALSIM_HOME, in an
 order shuffled per round, so a slow hour of the machine falls on every
 build alike. Each build's round is pinned to the NUMA node that was
 idlest as it started, and --workers runs that many at once, each on a
@@ -83,14 +83,14 @@ import time
 import urllib.request
 
 DESCRIPTION = (
-    "Falsum builds measured on one machine by tools/bench.py: one record per "
+    "Falsim builds measured on one machine by tools/bench.py: one record per "
     "build, each workload's samples one per round, every round in a fresh "
-    "FALSUM_HOME. See site/bench/."
+    "FALSIM_HOME. See site/bench/."
 )
 
-RELEASE_URL = "https://github.com/semistrict/falsum/releases/download/{tag}/falsum-x86_64-linux.tar.gz"
-RELEASE_DIR = "falsum-x86_64-linux"
-LAUNCHER = os.path.join("bin", "falsum")
+RELEASE_URL = "https://github.com/semistrict/falsim/releases/download/{tag}/falsim-x86_64-linux.tar.gz"
+RELEASE_DIR = "falsim-x86_64-linux"
+LAUNCHER = os.path.join("bin", "falsim")
 
 # Options every run is given, so every build records the same machine.
 # The epoch fixes the guest's clock, which otherwise starts at today, UTC.
@@ -137,7 +137,7 @@ TIME_FORMAT = "%e %U %S %M"
 KIB_PER_MIB = 1024
 BYTES_PER_MIB = 1 << 20
 
-# The line falsum ends a run with, which every release prints.
+# The line falsim ends a run with, which every release prints.
 SUMMARY = re.compile(r"run ([0-9a-f]{16}) .*?after (\d+) steps, ([\d.]+)s virtual")
 
 # compare's bar for a difference: the medians must differ by more than
@@ -155,7 +155,7 @@ class Group(enum.Enum):
 
 
 class Home(enum.Enum):
-    """Whether a workload starts with FALSUM_HOME emptied."""
+    """Whether a workload starts with FALSIM_HOME emptied."""
 
     FRESH = "fresh"
     KEPT = "kept"
@@ -163,7 +163,7 @@ class Home(enum.Enum):
 
 class Workload:
     """One command a build is measured on. `argv` takes the context of
-    the round so far and returns falsum's arguments; `native` is the same
+    the round so far and returns falsim's arguments; `native` is the same
     work run on the host, when it has one."""
 
     def __init__(
@@ -229,7 +229,7 @@ def run_argv(ctx, *command, seed=0, extra=()):
 
 
 def nix_argv(ctx, seed=0, extra=()):
-    # Since 0.5.0 `falsum nix` asks the binary caches about the outputs;
+    # Since 0.5.0 `falsim nix` asks the binary caches about the outputs;
     # the network is not what is measured.
     compare = ["--no-compare"] if ctx.build.has("nix", "--no-compare") else []
     return ["nix", *RUN_OPTIONS, "--seed", str(seed), *compare, *extra, ctx.hello]
@@ -240,7 +240,7 @@ WORKLOADS = [
         "echo-cold",
         Group.SHORT,
         "First run",
-        "`echo hi` in a FALSUM_HOME emptied first: boot and teardown, plus packing the root into an image.",
+        "`echo hi` in a FALSIM_HOME emptied first: boot and teardown, plus packing the root into an image.",
         lambda ctx: run_argv(ctx, "/bin/echo", "hi"),
         home=Home.FRESH,
     ),
@@ -295,7 +295,7 @@ WORKLOADS = [
         "cat",
         Group.LOOK,
         "Late seek",
-        f"`falsum cat` of a file at {int(CAT_AT * 100)}% of the unpacking run: restore the last keyframe before it and run forward.",
+        f"`falsim cat` of a file at {int(CAT_AT * 100)}% of the unpacking run: restore the last keyframe before it and run forward.",
         lambda ctx: [
             "cat",
             ctx.runs["untar"]["run"],
@@ -308,7 +308,7 @@ WORKLOADS = [
         "check",
         Group.EXPLORE,
         "Exploring",
-        f"`falsum check` of {PINGPONG_THREADS} threads passing a token {PINGPONG_PASSES:,} times, {CHECK_SCHEDULES} schedules {CHECK_JOBS} at a time.",
+        f"`falsim check` of {PINGPONG_THREADS} threads passing a token {PINGPONG_PASSES:,} times, {CHECK_SCHEDULES} schedules {CHECK_JOBS} at a time.",
         lambda ctx: [
             "check",
             *RUN_OPTIONS,
@@ -328,7 +328,7 @@ WORKLOADS = [
         "hello-cold",
         Group.RECORD,
         "First Nix build",
-        "`falsum nix` of GNU hello in a FALSUM_HOME emptied first: packing the build's inputs into an image, then the full nixpkgs build.",
+        "`falsim nix` of GNU hello in a FALSIM_HOME emptied first: packing the build's inputs into an image, then the full nixpkgs build.",
         lambda ctx: nix_argv(ctx),
         home=Home.FRESH,
     ),
@@ -350,7 +350,7 @@ WORKLOADS = [
         "replay",
         Group.LOOK,
         "Replay",
-        "`falsum replay` of the Nix build: run its inputs again from boot and check the trace comes out the same.",
+        "`falsim replay` of the Nix build: run its inputs again from boot and check the trace comes out the same.",
         lambda ctx: ["replay", ctx.runs["hello"]["run"]],
         needs="hello",
     ),
@@ -358,7 +358,7 @@ WORKLOADS = [
         "check-nix",
         Group.EXPLORE,
         "Exploring a Nix build",
-        f"`falsum check` of GNU hello's build in a FALSUM_HOME emptied first: its unperturbed run, then {CHECK_NIX_SCHEDULES} schedules {CHECK_JOBS} at a time.",
+        f"`falsim check` of GNU hello's build in a FALSIM_HOME emptied first: its unperturbed run, then {CHECK_NIX_SCHEDULES} schedules {CHECK_JOBS} at a time.",
         lambda ctx: [
             "check",
             *RUN_OPTIONS,
@@ -376,7 +376,7 @@ WORKLOADS_BY_NAME = {w.name: w for w in WORKLOADS}
 
 
 class Build:
-    """A falsum binary to measure: its launcher and what its --help offers."""
+    """A falsim binary to measure: its launcher and what its --help offers."""
 
     def __init__(self, label, launcher, env):
         self.label = label
@@ -637,7 +637,7 @@ def expand_cpulist(cpulist):
 
 def measure(argv, worker, env, workdir):
     """Run argv under GNU time on the worker; return the sample and
-    falsum's standard error."""
+    falsim's standard error."""
     timing = os.path.join(workdir, "time")
     stdout = os.path.join(workdir, "stdout")
     stderr = os.path.join(workdir, "stderr")
@@ -697,11 +697,11 @@ def mib(n):
 
 
 def run_round(build, workloads, inputs, worker, log):
-    """Every workload once, for one build, in a FALSUM_HOME of its own.
+    """Every workload once, for one build, in a FALSIM_HOME of its own.
     Returns samples by workload and the home's size at the end."""
-    scratch = tempfile.mkdtemp(prefix="falsum-bench-")
+    scratch = tempfile.mkdtemp(prefix="falsim-bench-")
     home = os.path.join(scratch, "home")
-    env = {**build.env, "FALSUM_HOME": home, "FALSUM_PROGRESS": "off", "NO_COLOR": "1"}
+    env = {**build.env, "FALSIM_HOME": home, "FALSIM_PROGRESS": "off", "NO_COLOR": "1"}
     ctx = Context(build, inputs, scratch)
     samples = {}
     try:
@@ -754,7 +754,7 @@ def run_round(build, workloads, inputs, worker, log):
 def run_native(workloads, inputs, worker):
     """The workloads that have a native form, run on the host."""
     scratch = tempfile.mkdtemp(
-        prefix="falsum-bench-native-",
+        prefix="falsim-bench-native-",
         dir="/dev/shm" if os.path.isdir("/dev/shm") else None,
     )
     ctx = Context(None, inputs, scratch)
@@ -775,7 +775,7 @@ def run_native(workloads, inputs, worker):
 
 def cache_dir():
     base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    path = os.path.join(base, "falsum-bench")
+    path = os.path.join(base, "falsim-bench")
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -806,9 +806,9 @@ def unpack(tarball, label):
 def release_env():
     """The environment for a release's launcher, which uses the guest
     shipped next to it only when the environment names none: a dev
-    shell's FALSUM_KERNEL would otherwise boot every release on one
+    shell's FALSIM_KERNEL would otherwise boot every release on one
     kernel."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("FALSUM_")}
+    return {k: v for k, v in os.environ.items() if not k.startswith("FALSIM_")}
 
 
 def resolve(label, path):
@@ -907,13 +907,13 @@ def save_history(path, history):
 
 def cmd_run(args):
     builds = []
-    for spec in args.falsum or []:
+    for spec in args.falsim or []:
         label, _, path = spec.partition("=")
         builds.append(resolve(label, path))
     for tag in args.release or []:
         builds.append(download_release(tag))
     if not builds:
-        sys.exit("name a build: --release TAG or --falsum LABEL=PATH")
+        sys.exit("name a build: --release TAG or --falsim LABEL=PATH")
     workloads = (
         [WORKLOADS_BY_NAME[name] for name in args.only.split(",")]
         if args.only
@@ -1137,7 +1137,7 @@ def main():
 
     run = sub.add_parser("run", help="measure builds into a history file")
     run.add_argument(
-        "--falsum",
+        "--falsim",
         action="append",
         metavar="LABEL=PATH",
         help="a build to measure (repeatable)",

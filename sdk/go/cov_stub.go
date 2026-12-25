@@ -2,7 +2,7 @@
 
 //go:build !unix
 
-package falsum
+package falsim
 
 import "time"
 

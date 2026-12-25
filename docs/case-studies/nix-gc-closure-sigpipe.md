@@ -1,11 +1,11 @@
 # Case study: a SIGPIPE in Nix's gc-closure test
 
-Nix's functional test `gc-closure.sh` can fail with exit status 141. Falsum
+Nix's functional test `gc-closure.sh` can fail with exit status 141. Falsim
 failed it on the first run; the host passed it 200 times. We reported it as
 [NixOS/nix#16546](https://github.com/NixOS/nix/issues/16546), and the fix
 below was merged as [NixOS/nix#16547](https://github.com/NixOS/nix/pull/16547).
 
-Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsum/viewer/?url=examples/nix-gc-closure.fls).
+Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsim/viewer/?url=examples/nix-gc-closure.fls).
 
 ## The test
 
@@ -29,12 +29,12 @@ The derivation is the functional tests of
 narrowed to this one test
 ([flake](../../examples/case-studies/flake.nix)). `--epoch` fixes the VM's
 clock, which seeds its randomness, so these are the runs you get. The
-unperturbed run passes. `falsum check` runs the test under other thread
+unperturbed run passes. `falsim check` runs the test under other thread
 schedules and stops at the first that ends differently:
 
 ```console
-$ falsum check --epoch 1793664000 'github:semistrict/falsum?dir=examples/case-studies#nix-git-gc-closure'
-falsum: packing 217 store paths for nix-functional-gc-closure-2.36pre20260912_203f85b2
+$ falsim check --epoch 1793664000 'github:semistrict/falsim?dir=examples/case-studies#nix-git-gc-closure'
+falsim: packing 217 store paths for nix-functional-gc-closure-2.36pre20260912_203f85b2
 ...
 schedule  38: exited:1            64395 steps    run 10541c83a7215120
 ...
@@ -60,7 +60,7 @@ where /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u 
   passing       81762   535/535   exit_group(bash) exited:0
   passing       81764   359/359   SIGCHLD code=1 addr=0x0
 
-open both in the desktop app: falsum open 8c158ae8607c232f 81672 --compare 98515113b420f6be
+open both in the desktop app: falsim open 8c158ae8607c232f 81672 --compare 98515113b420f6be
 ```
 
 Schedule 38 fails, and `check` narrows its perturbations to the one
@@ -68,7 +68,7 @@ step that decides it, 64390. The failing run's log has the test's last
 lines:
 
 ```console
-$ falsum log 8c158ae8
+$ falsim log 8c158ae8
 ...
 ++(gc-closure.sh:14) nix build -f dependencies2.nix input2_drv --no-link --print-out-paths
 ...
@@ -89,7 +89,7 @@ $ falsum log 8c158ae8
 ```
 
 ```console
-$ falsum replay 8c158ae8
+$ falsim replay 8c158ae8
 identical to the recording: 10721 events, 10397 context switches and 20155 read and write records over 81849 steps, and the whole machine at its 12 keyframes
 ```
 
@@ -100,7 +100,7 @@ identical to the recording: 10721 events, 10397 context switches and 20155 read 
 The events around the failure, and the processes just before it:
 
 ```console
-$ falsum events 8c158ae8 --from 81597 --to 81697
+$ falsim events 8c158ae8 --from 81597 --to 81697
      81609   359/359   fork() = 535
      81613   535/535   fork() = 536
      81616   535/535   fork() = 537
@@ -113,7 +113,7 @@ $ falsum events 8c158ae8 --from 81597 --to 81697
      81681   359/359   SIGCHLD code=1 addr=0x0
      81695   359/359   exit_group(bash) exited:141
 
-$ falsum ps 8c158ae8 81656
+$ falsim ps 8c158ae8 81656
      1 /init
     34   bash -e /nix/store/l622p70vy8k5sh7y5wizi5f2mic6ynpg-source-stdenv.sh /nix/store/shkw4qm9qcw5sc5n1k5jznc83ny02r39-default-builder.sh
    358     /nix/store/lb41b0anx1f98y9y5s9mdv97gjgsq740-python3-3.14.7/bin/python3.14 /nix/store/r72868g8znkk4m8pmwsn3cf8v3h84mr0-meson-1.12.1/bin/meson test --no-rebuild --print-errorlogs gc-closure
@@ -129,11 +129,11 @@ exits 141.
 
 ## Count the writes
 
-`falsum cat` reads a file in a fork of the run at any step. `/proc/<pid>/io`
+`falsim cat` reads a file in a fork of the run at any step. `/proc/<pid>/io`
 counts each process's writes:
 
 ```console
-$ for step in 81661 81664 81672; do echo "step $step"; falsum cat 8c158ae8 $step /proc/536/io | grep -E '^(wchar|syscw)' | sed 's/^/  536 /'; falsum cat 8c158ae8 $step /proc/537/io | grep -E '^(wchar|syscw)' | sed 's/^/  537 /'; done
+$ for step in 81661 81664 81672; do echo "step $step"; falsim cat 8c158ae8 $step /proc/536/io | grep -E '^(wchar|syscw)' | sed 's/^/  536 /'; falsim cat 8c158ae8 $step /proc/537/io | grep -E '^(wchar|syscw)' | sed 's/^/  537 /'; done
 step 81661
   536 wchar: 224
   536 syscw: 1
@@ -147,7 +147,7 @@ step 81664
 step 81672
   536 wchar: 316
   536 syscw: 3
-falsum: /proc/537/io: no such file at this step
+falsim: /proc/537/io: no such file at this step
 ```
 
 The first write of each is its `bash -x` trace line. At 81661 both
@@ -178,11 +178,11 @@ and `-e` ends the test.
 
 ## Who had the CPU
 
-`falsum threads` prints which process held the CPU through each stretch of
+`falsim threads` prints which process held the CPU through each stretch of
 steps:
 
 ```console
-$ falsum threads 8c158ae8 --from 81650 --to 81677
+$ falsim threads 8c158ae8 --from 81650 --to 81677
      81650      81661       537/537  head
      81662      81662       536/536  bash
      81663      81663     kernel 11  ksoftirqd/0
@@ -204,7 +204,7 @@ and `printf` only gets the CPU back at 81671; its next write, at
 ## How often it fails
 
 ```console
-$ falsum check --epoch 1793664000 --all --schedules 256 'github:semistrict/falsum?dir=examples/case-studies#nix-git-gc-closure'
+$ falsim check --epoch 1793664000 --all --schedules 256 'github:semistrict/falsim?dir=examples/case-studies#nix-git-gc-closure'
 schedule   0: exited:0            79650 steps  a50a5ab6d992  run d2b1b04250dea053
 schedule   1: exited:0            94537 steps  a50a5ab6d992  run a900750e4fcc9464
 ...
@@ -237,13 +237,13 @@ where /nix/store/10dxp0qxqxxsyiljrh2kp0xqhz6arhcx-bash-5.3p15/bin/bash -x -e -u 
   passing       81762   535/535   exit_group(bash) exited:0
   passing       81764   359/359   SIGCHLD code=1 addr=0x0
 
-open both in the desktop app: falsum open 8c158ae8607c232f 81672 --compare 98515113b420f6be
+open both in the desktop app: falsim open 8c158ae8607c232f 81672 --compare 98515113b420f6be
 ```
 
 3 of the 257 schedules fail, 38, 100 and 144; the other 254 pass, the unperturbed one among them.
 
 ```console
-$ falsum check --run 8c158ae8 --schedule-from 81613 --schedules 1024 --all --no-narrow
+$ falsim check --run 8c158ae8 --schedule-from 81613 --schedules 1024 --all --no-narrow
 schedule   0: exited:1            81849 steps    run 8c158ae8607c232f
 schedule   1: exited:0            91911 steps  a50a5ab6d992  run abbbb421ad9ec635
 schedule   2: exited:0            91809 steps  a50a5ab6d992  run fb63e16b220f9ab8
@@ -270,8 +270,8 @@ moves 1018 of 1024 schedules off the failing order. Schedule
 writes, and `printf`, process 536, dies of SIGPIPE.
 
 ```console
-$ falsum check --epoch 1793664000 --all --schedules 1024 'github:semistrict/falsum?dir=examples/case-studies#nix-gc-closure'
-falsum: packing 217 store paths for nix-functional-gc-closure-2.35.2
+$ falsim check --epoch 1793664000 --all --schedules 1024 'github:semistrict/falsim?dir=examples/case-studies#nix-gc-closure'
+falsim: packing 217 store paths for nix-functional-gc-closure-2.35.2
 ...
 schedule  55: exited:1            82600 steps    run 92e3a8b9c2476eb4
 ...
@@ -315,7 +315,7 @@ Line 16 needs no change: `tail` reads to the end. With the fix, all 65
 schedules pass:
 
 ```console
-$ falsum check --epoch 1793664000 --all 'github:semistrict/falsum?dir=examples/case-studies#nix-git-gc-closure-fixed'
+$ falsim check --epoch 1793664000 --all 'github:semistrict/falsim?dir=examples/case-studies#nix-git-gc-closure-fixed'
 schedule   0: exited:0            79608 steps  a50a5ab6d992  run d03a5f42e9ce7a31
 schedule   1: exited:0            94102 steps  a50a5ab6d992  run 103ff1af4ad550e8
 ...
@@ -326,20 +326,20 @@ same result under all 65 schedules
 ## The recording
 
 Both files are in the
-[case-studies release](https://github.com/semistrict/falsum/releases/tag/case-studies):
+[case-studies release](https://github.com/semistrict/falsim/releases/tag/case-studies):
 
-- [nix-gc-closure-sigpipe.fls](https://github.com/semistrict/falsum/releases/download/case-studies/nix-gc-closure-sigpipe.fls)
-  (330.7 KB), the trace, for `falsum events`, `falsum log` and the app; the
-  [viewer](https://github.com/semistrict/falsum/viewer/?url=examples/nix-gc-closure.fls) opens it in a browser.
-- [nix-gc-closure-sigpipe-replayable.fls](https://github.com/semistrict/falsum/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.fls)
-  (612.2 MB), with the kernel, input image and keyframes, for `falsum replay`
-  and `falsum shell` on an AMD Zen 2 or later.
+- [nix-gc-closure-sigpipe.fls](https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe.fls)
+  (330.7 KB), the trace, for `falsim events`, `falsim log` and the app; the
+  [viewer](https://github.com/semistrict/falsim/viewer/?url=examples/nix-gc-closure.fls) opens it in a browser.
+- [nix-gc-closure-sigpipe-replayable.fls](https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.fls)
+  (612.2 MB), with the kernel, input image and keyframes, for `falsim replay`
+  and `falsim shell` on an AMD Zen 2 or later.
 
 ```console
-$ falsum import https://github.com/semistrict/falsum/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.fls
-$ falsum replay 8c158ae8
-$ falsum shell 8c158ae8 <step>
-$ falsum-app https://github.com/semistrict/falsum/releases/download/case-studies/nix-gc-closure-sigpipe.fls
+$ falsim import https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.fls
+$ falsim replay 8c158ae8
+$ falsim shell 8c158ae8 <step>
+$ falsim-app https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe.fls
 ```
 
 The run ids above come from the derivations in the

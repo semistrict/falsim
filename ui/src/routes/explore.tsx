@@ -1058,7 +1058,7 @@ function ExploreCampaignsPage() {
                       </div>
                       <div className="h-2 w-full overflow-hidden rounded-full bg-[#151925]">
                         <div
-                          className="h-full falsum-glow-bar transition-all duration-300"
+                          className="h-full falsim-glow-bar transition-all duration-300"
                           style={{ width: `${Math.max(4, livePct)}%` }}
                         />
                       </div>

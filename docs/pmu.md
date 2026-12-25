@@ -1,37 +1,37 @@
 # Time inside the VM
 
-Falsum replays a run exactly, so the programs inside the VM cannot read your
+Falsim replays a run exactly, so the programs inside the VM cannot read your
 machine's real clock: two runs would see different times and could go
-different ways. Falsum keeps a clock of its own for the VM instead, in one of
+different ways. Falsim keeps a clock of its own for the VM instead, in one of
 two ways. This page explains both, and the one setting AMD machines need. The
-site publishes it at <https://github.com/semistrict/falsum/blob/main/docs/pmu.md>, the link
-`falsum` prints.
+site publishes it at <https://github.com/semistrict/falsim/blob/main/docs/pmu.md>, the link
+`falsim` prints.
 
 ## The short version
 
-- **Intel:** nothing to do. Falsum uses counter time. On a hybrid Intel CPU,
+- **Intel:** nothing to do. Falsim uses counter time. On a hybrid Intel CPU,
   with performance and efficient cores, it counts on every kind of core and
   adds the counts up, and the self-test runs on each kind: they must all
   count the same for runs to use counter time.
-- **AMD Ryzen or EPYC:** run `sudo falsum pmu enable` once after each boot,
-  or turn on the NixOS setting below. Until then Falsum records with exit
+- **AMD Ryzen or EPYC:** run `sudo falsim pmu enable` once after each boot,
+  or turn on the NixOS setting below. Until then Falsim records with exit
   time and prints:
 
   ```console
-  falsum: recording with exit time: this AMD CPU's branch counter is not exact until rr's workaround is set. ...
+  falsim: recording with exit time: this AMD CPU's branch counter is not exact until rr's workaround is set. ...
   ```
 
   Runs still work and still replay exactly. What changes is how the VM's
   clock moves.
 
-- `falsum pmu status` says which clock your runs will use.
+- `falsim pmu status` says which clock your runs will use.
 - **A job that hangs because one thread computes and never yields**, such
   as Go with `GOMAXPROCS` above 1: add
   [`--preempt`](#preempting-a-computing-thread). It needs counter time.
 
 ## What the two clocks do
 
-By default, Falsum advances time when the VM hands control back to the
+By default, Falsim advances time when the VM hands control back to the
 monitor. A clock read or a system call that reports a file or a process
 counts as one step. With the same inputs, each step occurs at the same
 point in the program.
@@ -44,7 +44,7 @@ a second of real time sees a few microseconds pass.
 
 **Counter time** also adds the work done since the last step. Your CPU's
 performance counter counts the conditional branches the VM's programs run,
-and each one adds a nanosecond. Falsum adds the count to the clock at
+and each one adds a nanosecond. Falsim adds the count to the clock at
 each step. An exact counter gives the same count on every run.
 
 Building GNU hello in the VM shows the difference:
@@ -61,7 +61,7 @@ code a clock close to the real one.
 
 ## Preempting a computing thread
 
-Even with counter time, Falsum delivers a timer only when the VM hands
+Even with counter time, Falsim delivers a timer only when the VM hands
 control back to the monitor. Locks, sleeps and I/O that make system calls
 are fine, but a thread that spins on a lock keeps the VM's one CPU while
 the thread that would release the lock waits. Go's garbage collector does
@@ -72,7 +72,7 @@ On x86_64, `--preempt` lets the timer interrupt such a loop. It needs
 counter time, and ARM64 hosts refuse it:
 
 ```console
-$ falsum run --root ./root --cores 4 --clock branches --preempt -- /bin/job
+$ falsim run --root ./root --cores 4 --clock branches --preempt -- /bin/job
 ```
 
 The interrupt lands at the same point on every run, so two fresh
@@ -97,26 +97,26 @@ debugger, has the same problem and documents the same fix: set bit 54 of the
 model-specific register `0xc0011020` on every CPU, which turns that
 speculation off.
 
-`sudo falsum pmu enable` makes that change:
+`sudo falsim pmu enable` makes that change:
 
 ```console
-$ sudo falsum pmu enable
+$ sudo falsim pmu enable
 set the branch counter workaround on 16 CPUs, until reboot
 ```
 
 It needs root, because it writes the register through `/dev/cpu/*/msr`, and
 it lasts until you reboot. It changes how the CPU speculates for every
-program on the machine; Falsum has not measured what that costs them. It
-also leaves a note in `/run/falsum/amd-branch-workaround`. Reading the
-register back needs root too, and the note is how Falsum, running as you,
+program on the machine; Falsim has not measured what that costs them. It
+also leaves a note in `/run/falsim/amd-branch-workaround`. Reading the
+register back needs root too, and the note is how Falsim, running as you,
 knows the setting is on.
 
 ## Checking
 
 ```console
-$ falsum pmu status
+$ falsim pmu status
 cpu: AMD Zen (family 25)
-amd workaround (MSR 0xc0011020 bit 54): set by `falsum pmu enable` this boot
+amd workaround (MSR 0xc0011020 bit 54): set by `falsim pmu enable` this boot
 perf_event_paranoid: 2
 probe branches: 3000000 branches, as built
 probe locked: 2000000 branches, as built
@@ -132,36 +132,36 @@ branch count at every step. It also runs four probes, loops whose branch
 counts are known from how they are written, and the counter must read
 exactly those counts. A counter can agree with itself and still count the
 wrong branches; a run recorded with it would replay differently on another
-machine. Falsum uses counter time when the self-test
+machine. Falsim uses counter time when the self-test
 passes and, on AMD, the setting is on. On AMD the self-test alone is not
-enough: without the setting, its two runs sometimes agree by chance. Falsum
-remembers the verdict until the next boot, and `falsum pmu status` runs the
+enough: without the setting, its two runs sometimes agree by chance. Falsim
+remembers the verdict until the next boot, and `falsim pmu status` runs the
 test again.
 
 ## Every boot on NixOS
 
-Use the flake's `programs.falsum` module:
+Use the flake's `programs.falsim` module:
 
 ```nix
-inputs.falsum.url = "github:semistrict/falsum";
+inputs.falsim.url = "github:semistrict/falsim";
 
-# in your configuration, with inputs.falsum.nixosModules.default imported
-programs.falsum.enable = true;
-programs.falsum.amdBranchCounterWorkaround = true;
+# in your configuration, with inputs.falsim.nixosModules.default imported
+programs.falsim.enable = true;
+programs.falsim.amdBranchCounterWorkaround = true;
 ```
 
-The module loads the `msr` kernel module and runs `falsum pmu enable` at
-boot. It also puts `/run/falsum`, where `falsum pmu enable` notes the
-setting, in Nix's build sandbox, so a derivation that runs Falsum in its
-build gets counter time too. With `programs.falsum.systemFeature` set, it
-also runs `falsum pmu selftest` at boot, which keeps the verdict of the
-self-test in `/run/falsum/pmu-selftest` for every user, so builds do not
+The module loads the `msr` kernel module and runs `falsim pmu enable` at
+boot. It also puts `/run/falsim`, where `falsim pmu enable` notes the
+setting, in Nix's build sandbox, so a derivation that runs Falsim in its
+build gets counter time too. With `programs.falsim.systemFeature` set, it
+also runs `falsim pmu selftest` at boot, which keeps the verdict of the
+self-test in `/run/falsim/pmu-selftest` for every user, so builds do not
 run the self-test again.
 
 ## Choosing yourself
 
-`--clock exits` or `--clock branches` on `falsum run`, `nix` or `check`
-overrides Falsum's choice. `--clock branches` refuses where the counter is
+`--clock exits` or `--clock branches` on `falsim run`, `nix` or `check`
+overrides Falsim's choice. `--clock branches` refuses where the counter is
 not exact this boot, rather than record a run that would not replay. A run
 remembers its clock and replays with it. A
 run recorded with counter time replays exactly only on a machine whose

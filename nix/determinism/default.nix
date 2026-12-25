@@ -2,7 +2,7 @@
 # probe for each source of difference a guest might reach past the
 # monitor, built with their symbols.
 { pkgs }:
-pkgs.runCommand "falsum-determinism-root"
+pkgs.runCommand "falsim-determinism-root"
   {
     nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
     dontStrip = true;

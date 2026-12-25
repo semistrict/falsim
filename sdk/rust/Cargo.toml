@@ -1,18 +1,18 @@
 [package]
-name = "falsum-sdk"
+name = "falsim-sdk"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Assertions and test marks for Falsum's falsum check"
-repository = "https://github.com/semistrict/falsum"
+description = "Assertions and test marks for Falsim's falsim check"
+repository = "https://github.com/semistrict/falsim"
 
 [features]
 # `__sanitizer_cov_8bit_counters_init`, which maps a program's sanitizer
-# edge counters onto Falsum's coverage region (see src/cov.rs).
+# edge counters onto Falsim's coverage region (see src/cov.rs).
 sancov = []
 
 [lib]
-name = "falsum_sdk"
+name = "falsim_sdk"
 path = "src/lib.rs"
 
 # Not part of the engine's workspace: a program depends on it alone.

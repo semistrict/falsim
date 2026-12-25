@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect a recorded Falsum cluster's Chromium browser from outside host
+"""Inspect a recorded Falsim cluster's Chromium browser from outside host
 Python using Playwright over a read-only in-memory fork.
 
 The original recorded cluster on disk is never modified. Every byte between
@@ -20,7 +20,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
-from falsum import Cluster
+from falsim import Cluster
 
 
 async def inspect_cluster_cdp(cluster_id: str, at_ms: int, cdp_port: int) -> dict:
@@ -64,7 +64,7 @@ async def inspect_cluster_cdp(cluster_id: str, at_ms: int, cdp_port: int) -> dic
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Inspect a recorded Falsum Chromium VM via outside Playwright over CDP in a read-only fork."
+        description="Inspect a recorded Falsim Chromium VM via outside Playwright over CDP in a read-only fork."
     )
     parser.add_argument("cluster", help="Recorded cluster id, prefix, name, or @N.")
     parser.add_argument(

@@ -1,8 +1,8 @@
-# The NixOS module for a system that a derivation boots with `falsumBoot`
-# (docs/nix-builds.md). The flake gives it as `nixosModules.falsumBoot`.
+# The NixOS module for a system that a derivation boots with `falsimBoot`
+# (docs/nix-builds.md). The flake gives it as `nixosModules.falsimBoot`.
 { lib, ... }:
 {
-  # Falsum's initramfs takes the place of the system's, so the system has
+  # Falsim's initramfs takes the place of the system's, so the system has
   # no initramfs. Without one, the `init` of the system is stage 2, which
   # activates the system and sets up `/etc`. A systemd initramfs does
   # that in place of stage 2, and without it systemd finds no
@@ -16,6 +16,6 @@
     "nosuid"
   ];
 
-  # Falsum gives the kernel, so the system installs no boot loader.
+  # Falsim gives the kernel, so the system installs no boot loader.
   boot.loader.grub.enable = lib.mkDefault false;
 }

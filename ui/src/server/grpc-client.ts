@@ -4,7 +4,7 @@ import readline from "node:readline";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import type { InspectionSession } from "@/lib/types";
-import { buildFalsumEnv, getFalsumPaths } from "./falsum-env";
+import { buildFalsimEnv, getFalsimPaths } from "./falsim-env";
 
 type GrpcMethod = (
   req: Record<string, unknown>,
@@ -14,7 +14,7 @@ type GrpcMethod = (
 
 type ClusterServiceClient = grpc.Client & Record<string, GrpcMethod>;
 
-class FalsumGrpcBridge {
+class FalsimGrpcBridge {
   private child: ChildProcess | null = null;
   private client: ClusterServiceClient | null = null;
   private address: string | null = null;
@@ -41,8 +41,8 @@ class FalsumGrpcBridge {
 
   private writeUiDiscovery(address: string): void {
     try {
-      const paths = getFalsumPaths();
-      const url = (process.env.FALSUM_UI_URL?.trim() || "http://127.0.0.1:3180").replace(/\/+$/, "");
+      const paths = getFalsimPaths();
+      const url = (process.env.FALSIM_UI_URL?.trim() || "http://127.0.0.1:3180").replace(/\/+$/, "");
       const payload = {
         url,
         grpc: address,
@@ -59,7 +59,7 @@ class FalsumGrpcBridge {
 
   private clearUiDiscovery(): void {
     try {
-      const paths = getFalsumPaths();
+      const paths = getFalsimPaths();
       if (!fs.existsSync(paths.uiInfoPath)) return;
       const existing = JSON.parse(fs.readFileSync(paths.uiInfoPath, "utf8")) as { pid?: number };
       if (existing.pid === process.pid) {
@@ -112,15 +112,15 @@ class FalsumGrpcBridge {
 
   private async startDaemon(): Promise<ClusterServiceClient> {
     this.stop();
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     this.stderrTail = [];
 
     const child = spawn(
-      paths.falsumBin,
+      paths.falsimBin,
       ["cluster", "serve", "--listen", "127.0.0.1:0", "--exit-on-stdin-eof"],
       {
         cwd: paths.repoRoot,
-        env: buildFalsumEnv(paths),
+        env: buildFalsimEnv(paths),
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -136,7 +136,7 @@ class FalsumGrpcBridge {
       const timer = setTimeout(() => {
         reject(
           new Error(
-            `Timed out waiting for falsum cluster serve to start. stderr: ${this.stderrTail.join(" | ")}`,
+            `Timed out waiting for falsim cluster serve to start. stderr: ${this.stderrTail.join(" | ")}`,
           ),
         );
       }, 15_000);
@@ -153,7 +153,7 @@ class FalsumGrpcBridge {
           }
           resolve(addr);
         } catch (err) {
-          reject(new Error(`Failed to parse falsum cluster serve ready line "${line}": ${String(err)}`));
+          reject(new Error(`Failed to parse falsim cluster serve ready line "${line}": ${String(err)}`));
         }
       });
 
@@ -164,7 +164,7 @@ class FalsumGrpcBridge {
         this.address = null;
         reject(
           new Error(
-            `falsum cluster serve exited early (code=${code}, sig=${sig}): ${this.stderrTail.join(" | ")}`,
+            `falsim cluster serve exited early (code=${code}, sig=${sig}): ${this.stderrTail.join(" | ")}`,
           ),
         );
       });
@@ -188,7 +188,7 @@ class FalsumGrpcBridge {
       oneofs: true,
     });
     const grpcObj = grpc.loadPackageDefinition(pkgDef) as unknown as {
-      falsum: {
+      falsim: {
         cluster: {
           v1: {
             ClusterService: new (
@@ -201,7 +201,7 @@ class FalsumGrpcBridge {
       };
     };
 
-    const client = new grpcObj.falsum.cluster.v1.ClusterService(
+    const client = new grpcObj.falsim.cluster.v1.ClusterService(
       address,
       grpc.credentials.createInsecure(),
       {
@@ -253,11 +253,11 @@ class FalsumGrpcBridge {
   }
 }
 
-const globalForBridge = globalThis as unknown as { __falsumGrpcBridge?: FalsumGrpcBridge };
+const globalForBridge = globalThis as unknown as { __falsimGrpcBridge?: FalsimGrpcBridge };
 
-export function getGrpcBridge(): FalsumGrpcBridge {
-  if (!globalForBridge.__falsumGrpcBridge) {
-    globalForBridge.__falsumGrpcBridge = new FalsumGrpcBridge();
+export function getGrpcBridge(): FalsimGrpcBridge {
+  if (!globalForBridge.__falsimGrpcBridge) {
+    globalForBridge.__falsimGrpcBridge = new FalsimGrpcBridge();
   }
-  return globalForBridge.__falsumGrpcBridge;
+  return globalForBridge.__falsimGrpcBridge;
 }

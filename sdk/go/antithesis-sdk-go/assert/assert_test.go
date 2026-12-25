@@ -22,7 +22,7 @@ func TestSanitizeIDAndFormatDetails(t *testing.T) {
 	}
 }
 
-func TestAssertNoopOutsideFalsum(t *testing.T) {
+func TestAssertNoopOutsideFalsim(t *testing.T) {
 	Always(true, "always ok", map[string]any{"n": 1})
 	AlwaysOrUnreachable(false, "always fail", nil)
 	Sometimes(true, "sometimes hit", nil)

@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Run real Jepsen (`jepsen 0.3.10` + `jepsen-io/nats` queue workload/checker)
-against unmodified NATS 2.12.1 inside a deterministic Falsum cluster,
+against unmodified NATS 2.12.1 inside a deterministic Falsim cluster,
 reproducing Kyle Kingsbury's December 8, 2025 Jepsen NATS 2.12.1 analysis.
 
-Cluster layout (4 VMs on Falsum's deterministic L2 virtual switch):
+Cluster layout (4 VMs on Falsim's deterministic L2 virtual switch):
   - `n1`, `n2`, `n3` (10.0.0.1..3): unmodified NATS 2.12.1 JetStream cluster
                                     backed by persistent crash-consistent ext4
                                     disks (`/dev/rwd0` mounted at `/data`)
   - `control`        (10.0.0.10):   OpenJDK 21 + AOT Jepsen uberjar with
-                                    `jepsen.falsum` (`FalsumNet`, `FalsumDB`,
+                                    `jepsen.falsim` (`FalsimNet`, `FalsimDB`,
                                     `clock-package`)
 
 Every Jepsen nemesis action (`partition`, `pause`, `kill`, `clock`) flows over
-`POST http://falsum/barrier/jepsen-fault` to this host script, which executes
-the matching Falsum hypervisor fault (`asymmetric_partition`, `heal`, `pause`,
+`POST http://falsim/barrier/jepsen-fault` to this host script, which executes
+the matching Falsim hypervisor fault (`asymmetric_partition`, `heal`, `pause`,
 `resume`, `crash`, `restart`, `step_clock`, `set_clock_drift`) and releases the
 barrier.
 
@@ -41,18 +41,18 @@ SDK_DIR = REPO_ROOT / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("jepsen_nats")
 sys.path.insert(0, str(SDK_DIR))
 
-from falsum import Cluster
+from falsim import Cluster
 
 
 def resolve_images() -> tuple[str, str]:
     arch = platform.machine().lower()
     subdir = "arm64-erofs" if arch in ("arm64", "aarch64") else "x86_64-erofs"
     nats_erofs = os.environ.get(
-        "FALSUM_NATS_EROFS",
+        "FALSIM_NATS_EROFS",
         str(REPO_ROOT / "target" / subdir / "nats-2.12.1.erofs"),
     )
     jepsen_erofs = os.environ.get(
-        "FALSUM_JEPSEN_NATS_EROFS",
+        "FALSIM_JEPSEN_NATS_EROFS",
         str(REPO_ROOT / "target" / subdir / "jepsen-nats.erofs"),
     )
     for label, path in [("NATS", nats_erofs), ("Jepsen", jepsen_erofs)]:
@@ -231,7 +231,7 @@ async def run_jepsen_scenario(
         paused_nodes: set[str] = set()
         jepsen_summary: dict | None = None
 
-        # Relay loop: wait for either a `jepsen-fault` barrier from `jepsen.falsum`,
+        # Relay loop: wait for either a `jepsen-fault` barrier from `jepsen.falsim`,
         # `jepsen-result`, or `jepsen-error`.
         while True:
             sig = await c.wait_signal(
@@ -305,7 +305,7 @@ async def run_jepsen_scenario(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run real Jepsen against NATS 2.12.1 on Falsum."
+        description="Run real Jepsen against NATS 2.12.1 on Falsim."
     )
     parser.add_argument(
         "--scenario",

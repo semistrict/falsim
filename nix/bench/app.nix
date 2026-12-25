@@ -1,10 +1,10 @@
 # `nix run .#bench -- ...`: tools/bench.py with GNU time and taskset on
 # PATH and the benchmark inputs (nix/bench) passed as its
-# --inputs. Nix stays the host's own: `falsum nix` asks it to evaluate and
+# --inputs. Nix stays the host's own: `falsim nix` asks it to evaluate and
 # realise, as it does for anyone.
 { pkgs, inputs }:
 pkgs.writeShellApplication {
-  name = "falsum-bench";
+  name = "falsim-bench";
   runtimeInputs = [
     pkgs.python3
     pkgs.time

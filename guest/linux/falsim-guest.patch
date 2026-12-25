@@ -1,0 +1,279 @@
+diff -ruN a/drivers/char/random.c b/drivers/char/random.c
+--- a/drivers/char/random.c	2026-10-13 09:00:00.000000000 -0700
++++ b/drivers/char/random.c	2026-10-13 09:00:00.000000000 -0700
+@@ -242,7 +242,17 @@
+ /* This extracts a new crng key from the input pool. */
+ static void crng_reseed(struct work_struct *work)
+ {
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * Falsim: the reseed every minute waits for the CPU to wake for
++	 * something else. Nothing draws random numbers while the CPU is
++	 * idle, and a timer the idle CPU must wake for would keep a guest
++	 * idle for good from ever being seen as one.
++	 */
++	static DECLARE_DEFERRABLE_WORK(next_reseed, crng_reseed);
++#else
+ 	static DECLARE_DELAYED_WORK(next_reseed, crng_reseed);
++#endif
+ 	unsigned long flags;
+ 	unsigned long next_gen;
+ 	u8 key[CHACHA_KEY_SIZE];
+@@ -937,6 +947,20 @@
+ }
+ EXPORT_SYMBOL(add_device_randomness);
+ 
++#ifdef CONFIG_FALSIM_GUEST
++/*
++ * Falsim: mixes bytes from the monitor into the input pool and rekeys
++ * the crng from it at once, so a fork of a run given another seed draws
++ * other random numbers from that step on. Called from the monitor's
++ * interrupt, at a step the run's spec names.
++ */
++void falsim_rng_reseed(const void *buf, size_t len)
++{
++	add_device_randomness(buf, len);
++	crng_reseed(NULL);
++}
++#endif
++
+ /*
+  * Interface for in-kernel drivers of true hardware RNGs. Those devices
+  * may produce endless random bits, so this function will sleep for
+@@ -951,8 +975,25 @@
+ 	 * Throttle writing to once every reseed interval, unless we're not yet
+ 	 * initialized or no entropy is credited.
+ 	 */
+-	if (sleep_after && !kthread_should_stop() && (crng_ready() || !entropy))
++	if (sleep_after && !kthread_should_stop() && (crng_ready() || !entropy)) {
++#ifdef CONFIG_FALSIM_GUEST
++		/*
++		 * Falsim: once the CRNG is initialized, park the background
++		 * hwrng filler without arming a periodic timer so an idle-for-
++		 * good guest is still detected as stalled. Explicit /dev/hwrng
++		 * reads pull from virtio-rng on demand, and fork reseeds rekey
++		 * the CRNG via falsim_rng_reseed().
++		 */
++		while (!kthread_should_stop()) {
++			set_current_state(TASK_INTERRUPTIBLE);
++			if (!kthread_should_stop())
++				schedule();
++		}
++		__set_current_state(TASK_RUNNING);
++#else
+ 		schedule_timeout_interruptible(crng_reseed_interval());
++#endif
++	}
+ }
+ EXPORT_SYMBOL_GPL(add_hwgenerator_randomness);
+ 
+@@ -1099,5 +1140,14 @@
+ void add_interrupt_randomness(int irq)
+ {
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * Falsim: the RNG is seeded deterministically from the monitor
++	 * seed and reseeded via falsim_rng_reseed(). Mixing interrupted PCs
++	 * from hardware IRQ delivery would inject delivery-skid jitter into
++	 * the CRNG on ARM64 GICv3 and VirtIO IRQs.
++	 */
++	return;
++#endif
+ 	enum { MIX_INFLIGHT = 1U << 31 };
+ 	unsigned long entropy = random_get_entropy();
+ 	struct fast_pool *fast_pool = this_cpu_ptr(&irq_randomness);
+diff -ruN a/fs/fs-writeback.c b/fs/fs-writeback.c
+--- a/fs/fs-writeback.c	2026-09-25 07:37:14.000000000 -0700
++++ b/fs/fs-writeback.c	2026-11-10 00:00:00.000000000 -0700
+@@ -2588,7 +2588,17 @@
+  * eventually gets pushed out to disk.
+  */
+ static void wakeup_dirtytime_writeback(struct work_struct *w);
++#ifdef CONFIG_FALSIM_GUEST
++/*
++ * Falsim: the writeback of inodes whose times alone changed, every
++ * 12 hours, waits for the CPU to wake for something else. A timer the
++ * idle CPU must wake for would keep a guest idle for good from ever
++ * being seen as one.
++ */
++static DECLARE_DEFERRABLE_WORK(dirtytime_work, wakeup_dirtytime_writeback);
++#else
+ static DECLARE_DELAYED_WORK(dirtytime_work, wakeup_dirtytime_writeback);
++#endif
+ 
+ static void wakeup_dirtytime_writeback(struct work_struct *w)
+ {
+diff -ruN a/include/linux/random.h b/include/linux/random.h
+--- a/include/linux/random.h	2026-10-13 09:00:00.000000000 -0700
++++ b/include/linux/random.h	2026-10-13 09:00:00.000000000 -0700
+@@ -12,6 +12,10 @@
+ struct notifier_block;
+ 
+ void add_device_randomness(const void *buf, size_t len);
++#ifdef CONFIG_FALSIM_GUEST
++/* Mixes buf in and rekeys the crng from it, at a step the monitor names. */
++void falsim_rng_reseed(const void *buf, size_t len);
++#endif
+ void __init add_bootloader_randomness(const void *buf, size_t len);
+ void add_input_randomness(unsigned int type, unsigned int code,
+ 			  unsigned int value) __latent_entropy;
+diff -ruN a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h	2026-09-25 07:37:14.000000000 -0700
++++ b/include/linux/sched.h	2026-10-26 00:00:00.000000000 -0700
+@@ -932,6 +932,22 @@
+ 	const cpumask_t			*cpus_ptr;
+ 	cpumask_t			*user_cpus_ptr;
+ 	cpumask_t			cpus_mask;
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * The CPUs user space pinned the task to, of those a Falsim guest
++	 * tells it of, or 0 for all of them. A child inherits them.
++	 */
++	unsigned long			falsim_pinned;
++	/*
++	 * Scratch state captured on sys_enter for zero-exit presence-only
++	 * syscall coverage in falsim_common.c, consumed on sys_exit so
++	 * blocking syscalls and arch register clobbering never lose arguments.
++	 */
++	s32				falsim_sc_nr;
++	u8				falsim_sc_count;
++	u8				falsim_sc_kind[2];
++	u64				falsim_sc_val[2];
++#endif
+ 	void				*migration_pending;
+ 	unsigned short			migration_disabled;
+ 	unsigned short			migration_flags;
+diff -ruN a/io_uring/sqpoll.c b/io_uring/sqpoll.c
+--- a/io_uring/sqpoll.c	2026-09-25 07:37:14.000000000 -0700
++++ b/io_uring/sqpoll.c	2026-10-25 20:25:01.351617323 -0700
+@@ -15,6 +15,9 @@
+ #include <linux/io_uring.h>
+ 
+ #include <uapi/linux/io_uring.h>
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ 
+ #include "io_uring.h"
+ #include "tctx.h"
+@@ -352,6 +355,14 @@
+ 		if (sqt_spin || !time_after(jiffies, timeout)) {
+ 			if (sqt_spin)
+ 				timeout = jiffies + sqd->sq_thread_idle;
++#ifdef CONFIG_FALSIM_GUEST
++			/*
++			 * Virtual time moves only at exits, and a poll makes
++			 * none: without one here the idle time never passes and
++			 * no tick asks this thread to give up the CPU.
++			 */
++			falsim_yield();
++#endif
+ 			if (unlikely(need_resched())) {
+ 				mutex_unlock(&sqd->lock);
+ 				cond_resched();
+diff -ruN a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
+--- a/kernel/sched/syscalls.c	2026-09-25 07:37:14.000000000 -0700
++++ b/kernel/sched/syscalls.c	2026-10-02 15:54:32.286596879 -0700
+@@ -12,6 +12,9 @@
+ #include <linux/sched/debug.h>
+ 
+ #include <uapi/linux/sched/types.h>
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ 
+ #include "sched.h"
+ #include "autogroup.h"
+@@ -1200,6 +1203,16 @@
+ 	struct cpumask *user_mask;
+ 	int retval;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * A Falsim guest may tell user space of more CPUs than it has. The
++	 * mask as asked for is what sched_getaffinity reports back.
++	 */
++	const struct cpumask *requested = in_mask;
++
++	in_mask = falsim_fold_cpus(in_mask);
++#endif
++
+ 	CLASS(find_get_task, p)(pid);
+ 	if (!p)
+ 		return -ESRCH;
+@@ -1236,6 +1249,10 @@
+ 
+ 	retval = __sched_setaffinity(p, &ac);
+ 	kfree(ac.user_mask);
++#ifdef CONFIG_FALSIM_GUEST
++	if (!retval)
++		falsim_remember_cpus(p, requested);
++#endif
+ 
+ 	return retval;
+ }
+@@ -1291,6 +1308,10 @@
+ 
+ 	guard(raw_spinlock_irqsave)(&p->pi_lock);
+ 	cpumask_and(mask, &p->cpus_mask, cpu_active_mask);
++#ifdef CONFIG_FALSIM_GUEST
++	/* A Falsim guest may tell user space of more CPUs than it has. */
++	falsim_report_cpus(p, mask);
++#endif
+ 
+ 	return 0;
+ }
+@@ -1337,6 +1358,11 @@
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/* Virtual time moves only at exits; a yield makes one. */
++	falsim_yield();
++#endif
++
+ 	rq = this_rq_lock_irq(&rf);
+ 
+ 	schedstat_inc(rq->yld_count);
+diff -ruN a/net/netfilter/nf_conntrack_core.c b/net/netfilter/nf_conntrack_core.c
+--- a/net/netfilter/nf_conntrack_core.c	2026-09-25 07:37:14.000000000 -0700
++++ b/net/netfilter/nf_conntrack_core.c	2026-11-10 00:00:00.000000000 -0700
+@@ -1642,7 +1642,17 @@
+ 
+ static void conntrack_gc_work_init(struct conntrack_gc_work *gc_work)
+ {
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * Falsim: the scan for expired connections, at least once a
++	 * minute, waits for the CPU to wake for something else. A timer the
++	 * idle CPU must wake for would keep a guest idle for good from ever
++	 * being seen as one.
++	 */
++	INIT_DEFERRABLE_WORK(&gc_work->dwork, gc_worker);
++#else
+ 	INIT_DELAYED_WORK(&gc_work->dwork, gc_worker);
++#endif
+ 	gc_work->exiting = false;
+ }
+ 
+diff -ruN a/drivers/nvdimm/pmem.c b/drivers/nvdimm/pmem.c
+--- a/drivers/nvdimm/pmem.c	2026-09-25 07:37:14.000000000 -0700
++++ b/drivers/nvdimm/pmem.c	2026-11-10 00:00:00.000000000 -0700
+@@ -506,7 +506,7 @@
+ 	}
+ 	if (fua)
+ 		lim.features |= BLK_FEAT_FUA;
+-	if (is_nd_pfn(dev) || pmem_should_map_pages(dev))
++	if (is_nd_pfn(dev) || (!IS_ENABLED(CONFIG_FALSIM_GUEST) && pmem_should_map_pages(dev)))
+ 		lim.features |= BLK_FEAT_DAX;
+ 
+ 	if (!devm_request_mem_region(dev, res->start, resource_size(res),
+@@ -531,7 +531,7 @@
+ 			range_len(&pmem->pgmap.range);
+ 		bb_range = pmem->pgmap.range;
+ 		bb_range.start += pmem->data_offset;
+-	} else if (pmem_should_map_pages(dev)) {
++	} else if (!IS_ENABLED(CONFIG_FALSIM_GUEST) && pmem_should_map_pages(dev)) {
+ 		pmem->pgmap.range.start = res->start;
+ 		pmem->pgmap.range.end = res->end;
+ 		pmem->pgmap.nr_range = 1;

@@ -26,7 +26,7 @@ export const Route = createRootRoute({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "Falsum - Deterministic Simulation Workbench" },
+      { title: "Falsim - Deterministic Simulation Workbench" },
     ],
     links: [
       { rel: "stylesheet", href: appCss },
@@ -116,11 +116,11 @@ function RootLayout() {
     const onStatusChanged = () => {
       void poll();
     };
-    window.addEventListener("falsum:status-changed", onStatusChanged);
+    window.addEventListener("falsim:status-changed", onStatusChanged);
     const id = setInterval(poll, 4000);
     return () => {
       mounted = false;
-      window.removeEventListener("falsum:status-changed", onStatusChanged);
+      window.removeEventListener("falsim:status-changed", onStatusChanged);
       clearInterval(id);
     };
   }, []);
@@ -134,20 +134,17 @@ function RootLayout() {
         <div className="flex min-h-screen">
           {/* Persistent Obsidian Rail */}
           <aside className="sticky top-0 flex h-screen w-56 shrink-0 flex-col border-r border-border bg-[#0b0d13]">
-            <div className="h-0.5 w-full falsum-glow-bar" />
+            <div className="h-0.5 w-full falsim-glow-bar" />
             <div className="flex items-center gap-2.5 border-b border-border px-3.5 py-3">
               <img
                 src="/icon.svg"
-                alt="Falsum"
+                alt="Falsim"
                 className="h-8 w-8 rounded-md shadow-md shadow-primary/20"
               />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <span className="text-sm font-bold tracking-tight text-foreground">
-                    FALSUM
-                  </span>
-                  <span className="rounded bg-primary/15 px-1 py-0.5 font-mono text-[9px] font-semibold text-[#ff8657]">
-                    SIM
+                    FALSIM
                   </span>
                 </div>
                 <p className="truncate font-mono text-[10px] text-muted-foreground">
@@ -250,7 +247,7 @@ function RootLayout() {
           <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
 
           {/* Main Workspace */}
-          <main className="flex-1 min-w-0 falsum-grid-bg">
+          <main className="flex-1 min-w-0 falsim-grid-bg">
             <div className="mx-auto max-w-[1520px] px-5 py-5">
               <Outlet />
             </div>

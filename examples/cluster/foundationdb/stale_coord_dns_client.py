@@ -16,16 +16,16 @@ import sys
 import threading
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsum_pkg/falsum")
+pkg_dir = Path("/tmp/falsim_pkg/falsim")
 pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsum__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsum__")
+for src in sorted(Path("/build").glob("falsim__*.py")):
+    dst = pkg_dir / src.name.removeprefix("falsim__")
     dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsum_pkg")
+sys.path.insert(0, "/tmp/falsim_pkg")
 
-from falsum.guest import signal
+from falsim.guest import signal
 
-LIVE_CLUSTER = "falsum:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500"
+LIVE_CLUSTER = "falsim:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500"
 LIVE_FILE = "/tmp/fdb-live.cluster"
 Path(LIVE_FILE).write_text(LIVE_CLUSTER + "\n", encoding="utf-8")
 Path("/tmp/client-log").mkdir(parents=True, exist_ok=True)

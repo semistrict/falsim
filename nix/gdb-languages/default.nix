@@ -2,7 +2,7 @@
 # Rust and Go, built with their DWARF, and a Python and a Ruby script, run
 # one after another by /bin/languages. The store paths they need are copied
 # into the root's /nix/store, where the VM finds them at the same paths as
-# this machine, so `falsum gdb` loads them from the store as it would a
+# this machine, so `falsim gdb` loads them from the store as it would a
 # Nix build's.
 { pkgs }:
 let
@@ -48,7 +48,7 @@ let
 
   closure = pkgs.closureInfo { rootPaths = [ languages ]; };
 in
-pkgs.runCommand "falsum-gdb-languages-root" { } ''
+pkgs.runCommand "falsim-gdb-languages-root" { } ''
   mkdir -p $out/bin $out/nix/store
   while read -r path; do
     cp -a "$path" $out/nix/store/

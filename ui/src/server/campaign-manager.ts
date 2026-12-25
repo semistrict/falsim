@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import readline from "node:readline";
 import type { CampaignJob, ExploreConfig, ExploreReport } from "@/lib/types";
-import { buildFalsumEnv, getFalsumPaths } from "./falsum-env";
+import { buildFalsimEnv, getFalsimPaths } from "./falsim-env";
 import { hydratePresetSpec } from "./cli-runner";
 
 interface RunningCampaign {
@@ -61,7 +61,7 @@ class CampaignManager {
   private running = new Map<string, RunningCampaign>();
 
   private syncFromDisk(): void {
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     const seenIds = new Set<string>(this.running.keys());
 
     const dirs: Array<{ dir: string; defaultSource: "ui" | "cli" }> = [
@@ -123,7 +123,7 @@ class CampaignManager {
   }
 
   private persist(job: CampaignJob): void {
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     const target = path.join(paths.uiCampaignsDir, `${job.id}.campaign.json`);
     const tmp = `${target}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(job, null, 2), "utf8");
@@ -165,7 +165,7 @@ class CampaignManager {
       this.cancel(id);
     }
     this.jobs.delete(id);
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     for (const dir of [paths.uiCampaignsDir, paths.campaignsDir]) {
       const f = path.join(dir, `${id}.campaign.json`);
       if (fs.existsSync(f)) {
@@ -181,7 +181,7 @@ class CampaignManager {
     reproPath?: string;
   }): CampaignJob {
     this.syncFromDisk();
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     const rawPath = params.reportPath.trim();
     if (!rawPath) throw new Error("Provide a path to a CLI explore --json report file");
     const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(paths.repoRoot, rawPath);
@@ -190,7 +190,7 @@ class CampaignManager {
     }
     const parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as ExploreReport;
     if (!parsed || typeof parsed.total_branches !== "number" || !Array.isArray(parsed.outcomes)) {
-      throw new Error("File is not a valid falsum cluster explore --json report");
+      throw new Error("File is not a valid falsim cluster explore --json report");
     }
     if (params.reproPath?.trim() && !parsed.reproducer_path) {
       parsed.reproducer_path = params.reproPath.trim();
@@ -225,7 +225,7 @@ class CampaignManager {
       finishedAt: st.mtimeMs,
       config,
       specPath: params.specPath?.trim() || resolved,
-      commandPreview: `falsum cluster explore ${params.specPath?.trim() || "<spec>"} --json > ${resolved}`,
+      commandPreview: `falsim cluster explore ${params.specPath?.trim() || "<spec>"} --json > ${resolved}`,
       progressLines: [
         `[import] Loaded CLI explore report from ${resolved}`,
         `[import] ${parsed.total_branches} branches (${parsed.passed} passed / ${parsed.failed} failed), ${parsed.features} features, ${parsed.corpus_size} corpus entries`,
@@ -249,7 +249,7 @@ class CampaignManager {
 
   public start(config: ExploreConfig): CampaignJob {
     this.syncFromDisk();
-    const paths = getFalsumPaths();
+    const paths = getFalsimPaths();
     const id = `cmp-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
 
     let resolvedSpecPath: string;
@@ -390,7 +390,7 @@ class CampaignManager {
       finishedAt: null,
       config,
       specPath: resolvedSpecPath,
-      commandPreview: `falsum ${args.filter((a, i) => !(a === "--progress" || (i > 0 && args[i - 1] === "--progress"))).join(" ")}`,
+      commandPreview: `falsim ${args.filter((a, i) => !(a === "--progress" || (i > 0 && args[i - 1] === "--progress"))).join(" ")}`,
       progressLines: [`[ui] Warming cluster root (${config.warmUntilSignal ? `signal:${config.warmUntilSignal}` : `${config.warmMs}ms`})...`],
       liveProgress: {
         phase: "warming",
@@ -404,11 +404,11 @@ class CampaignManager {
       report: null,
     };
 
-    const child = spawn(paths.falsumBin, args, {
+    const child = spawn(paths.falsimBin, args, {
       cwd: paths.repoRoot,
       env: {
-        ...buildFalsumEnv(paths),
-        FALSUM_UI_MANAGED: "1",
+        ...buildFalsimEnv(paths),
+        FALSIM_UI_MANAGED: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -512,7 +512,7 @@ class CampaignManager {
           const tail = job.progressLines.slice(-8).join("\n");
           job.error =
             job.error ??
-            `falsum cluster explore exited with code=${code} signal=${signal ?? "none"}\n${tail}`;
+            `falsim cluster explore exited with code=${code} signal=${signal ?? "none"}\n${tail}`;
         }
       }
       this.persist(job);
@@ -523,12 +523,12 @@ class CampaignManager {
 }
 
 const globalForCampaigns = globalThis as unknown as {
-  __falsumCampaignManager?: CampaignManager;
+  __falsimCampaignManager?: CampaignManager;
 };
 
 export function getCampaignManager(): CampaignManager {
-  if (!globalForCampaigns.__falsumCampaignManager) {
-    globalForCampaigns.__falsumCampaignManager = new CampaignManager();
+  if (!globalForCampaigns.__falsimCampaignManager) {
+    globalForCampaigns.__falsimCampaignManager = new CampaignManager();
   }
-  return globalForCampaigns.__falsumCampaignManager;
+  return globalForCampaigns.__falsimCampaignManager;
 }

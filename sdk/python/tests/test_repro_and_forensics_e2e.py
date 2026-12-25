@@ -16,14 +16,14 @@ from tests.test_cluster_paths import _import_cluster
 def _e2e_prereqs():
     if not os.path.exists("/dev/kvm"):
         return None
-    falsum_bin = os.environ.get("FALSUM_BIN")
-    kernel = os.environ.get("FALSUM_KERNEL")
-    initrd = os.environ.get("FALSUM_INITRD")
-    if not (falsum_bin and kernel and initrd):
+    falsim_bin = os.environ.get("FALSIM_BIN")
+    kernel = os.environ.get("FALSIM_KERNEL")
+    initrd = os.environ.get("FALSIM_INITRD")
+    if not (falsim_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsim_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return falsum_bin
+    return falsim_bin
 
 
 class ReproAndForensicsUnitTests(unittest.TestCase):
@@ -99,16 +99,16 @@ class ReproAndForensicsUnitTests(unittest.TestCase):
 
 class ReproAndForensicsE2ETest(unittest.TestCase):
     def test_export_replay_minimize_branch_meta_and_inspect_keep_alive(self) -> None:
-        falsum_bin = _e2e_prereqs()
-        if falsum_bin is None:
-            self.skipTest("requires /dev/kvm, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD")
+        falsim_bin = _e2e_prereqs()
+        if falsim_bin is None:
+            self.skipTest("requires /dev/kvm, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD")
 
-        from falsum import Cluster
+        from falsim import Cluster
 
         async def _run() -> None:
-            with tempfile.TemporaryDirectory(prefix="falsum-sdk-repro-") as tmp:
-                prev_home = os.environ.get("FALSUM_HOME")
-                os.environ["FALSUM_HOME"] = tmp
+            with tempfile.TemporaryDirectory(prefix="falsim-sdk-repro-") as tmp:
+                prev_home = os.environ.get("FALSIM_HOME")
+                os.environ["FALSIM_HOME"] = tmp
                 try:
                     repro_path = os.path.join(tmp, "raw-repro.json")
                     min_path = os.path.join(tmp, "min-repro.json")
@@ -123,7 +123,7 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                         stop_when="driver",
                         seed=5,
                         epoch=1_700_000_000,
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                     )
                     c.add_node(
                         "svc",
@@ -132,7 +132,7 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                         command=[
                             "/bin/sh",
                             "-c",
-                            "while true; do /falsum/tools/bin/nc -l -p 8080 -e /bin/sh -c 'echo pong-keepalive'; done",
+                            "while true; do /falsim/tools/bin/nc -l -p 8080 -e /bin/sh -c 'echo pong-keepalive'; done",
                         ],
                     )
                     c.add_node(
@@ -159,8 +159,8 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
 
                         # Show reports branch coordinates alongside base seed/schedule.
                         show = subprocess.run(
-                            [falsum_bin, "cluster", "show", rec_id],
-                            env={**os.environ, "FALSUM_HOME": tmp},
+                            [falsim_bin, "cluster", "show", rec_id],
+                            env={**os.environ, "FALSIM_HOME": tmp},
                             capture_output=True,
                             text=True,
                             check=True,
@@ -181,8 +181,8 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
 
                         # CLI replay-repro on minimized file exits 0.
                         cli_rep = subprocess.run(
-                            [falsum_bin, "cluster", "replay-repro", min_path, "--json"],
-                            env={**os.environ, "FALSUM_HOME": tmp},
+                            [falsim_bin, "cluster", "replay-repro", min_path, "--json"],
+                            env={**os.environ, "FALSIM_HOME": tmp},
                             capture_output=True,
                             text=True,
                             check=False,
@@ -196,7 +196,7 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                         rec_id,
                         at_ms=240,
                         keep_alive=True,
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                     ) as insp:
                         await asyncio.sleep(0.2)
                         reader, writer = await insp.open_connection("svc", 8080)
@@ -205,9 +205,9 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                         writer.close()
                 finally:
                     if prev_home is None:
-                        os.environ.pop("FALSUM_HOME", None)
+                        os.environ.pop("FALSIM_HOME", None)
                     else:
-                        os.environ["FALSUM_HOME"] = prev_home
+                        os.environ["FALSIM_HOME"] = prev_home
 
         asyncio.run(_run())
 

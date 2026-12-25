@@ -11,8 +11,8 @@ import (
 	"time"
 	"unsafe"
 
-	falsum "github.com/semistrict/falsum/sdk/go"
-	_ "github.com/semistrict/falsum/sdk/go/autocov"
+	falsim "github.com/semistrict/falsim/sdk/go"
+	_ "github.com/semistrict/falsim/sdk/go/autocov"
 )
 
 func branchWork(n int) int {
@@ -28,8 +28,8 @@ func branchWork(n int) int {
 }
 
 func main() {
-	falsum.Probe("go-cov-start")
-	falsum.ProbeMax("go-cov-work", uint64(branchWork(16)))
+	falsim.Probe("go-cov-start")
+	falsim.ProbeMax("go-cov-work", uint64(branchWork(16)))
 	// Write unflushed data straight to the virtual block device's volatile
 	// write cache (O_DIRECT bypasses Linux page cache without issuing FLUSH)
 	// so a sudden crash exercises NetEvent::DiskPowerLoss.
@@ -49,7 +49,7 @@ func main() {
 		_ = f.Close()
 		break
 	}
-	// Do NOT call falsum.FlushCoverage() explicitly here: verify that the
+	// Do NOT call falsim.FlushCoverage() explicitly here: verify that the
 	// blank `autocov` import alone bridges `-cover` counters after Go's main
 	// coverage init hook runs.
 	fmt.Println("go-cov-ready")

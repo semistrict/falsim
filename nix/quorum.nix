@@ -2,7 +2,7 @@
 # bugs planted in it that examples/cluster/quorum_explore.py and
 # tools/explore_bench.py explore. `quorum` counts every edge of the
 # program and of its crates (not the standard library's, which comes
-# built) in Falsum's coverage region, with rustc's inline 8-bit sanitizer
+# built) in Falsim's coverage region, with rustc's inline 8-bit sanitizer
 # counters and the Rust SDK's `sancov` feature; `quorum-plain` has only its
 # probes and BUGGIFY sites.
 { pkgs }:
@@ -36,7 +36,7 @@ let
           "-Cllvm-args=-sanitizer-coverage-level=3"
           "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters"
           "-Cllvm-args=-sanitizer-coverage-pc-table"
-          "-Clink-arg=-Wl,-T,${../sdk/c/falsum-cov.ld}"
+          "-Clink-arg=-Wl,-T,${../sdk/c/falsim-cov.ld}"
         ];
       };
       meta = {

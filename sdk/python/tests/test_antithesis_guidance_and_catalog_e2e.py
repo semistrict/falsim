@@ -21,22 +21,22 @@ def _e2e_prereqs():
     is_macos_hvf = sys.platform == "darwin" and platform.machine() == "arm64"
     if not (is_linux_kvm or is_macos_hvf):
         return None
-    falsum_bin = os.environ.get("FALSUM_BIN")
-    kernel = os.environ.get("FALSUM_KERNEL")
-    initrd = os.environ.get("FALSUM_INITRD")
-    if not (falsum_bin and kernel and initrd):
+    falsim_bin = os.environ.get("FALSIM_BIN")
+    kernel = os.environ.get("FALSIM_KERNEL")
+    initrd = os.environ.get("FALSIM_INITRD")
+    if not (falsim_bin and kernel and initrd):
         return None
-    if not (os.path.isfile(falsum_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
+    if not (os.path.isfile(falsim_bin) and os.path.isfile(kernel) and os.path.isfile(initrd)):
         return None
-    return falsum_bin
+    return falsim_bin
 
 
 class AntithesisGuidanceUnitTest(unittest.TestCase):
     def test_sdk_explore_forwards_strict_properties(self) -> None:
         try:
-            from falsum import Cluster
+            from falsim import Cluster
         except Exception as exc:
-            self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
+            self.skipTest(f"Python falsim SDK dependencies unavailable: {exc}")
 
         cluster = Cluster("unit-strict-props")
         cluster.add_node("n0", command=["/bin/true"])
@@ -82,24 +82,24 @@ class AntithesisGuidanceUnitTest(unittest.TestCase):
 
 class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
     def test_guidance_and_strict_properties_cli_and_sdk(self) -> None:
-        falsum_bin = _e2e_prereqs()
-        if falsum_bin is None:
+        falsim_bin = _e2e_prereqs()
+        if falsim_bin is None:
             self.skipTest(
-                "requires /dev/kvm or Apple Silicon HVF, FALSUM_BIN, FALSUM_KERNEL, FALSUM_INITRD"
+                "requires /dev/kvm or Apple Silicon HVF, FALSIM_BIN, FALSIM_KERNEL, FALSIM_INITRD"
             )
 
         guest_script = (FIXTURES / "antithesis_guidance_guest.sh").read_text(encoding="utf-8")
 
-        with tempfile.TemporaryDirectory(prefix="falsum-antithesis-guidance-") as td:
+        with tempfile.TemporaryDirectory(prefix="falsim-antithesis-guidance-") as td:
             tmp = Path(td)
             home = tmp / "home"
             home.mkdir()
             env = os.environ.copy()
-            env["FALSUM_HOME"] = str(home)
+            env["FALSIM_HOME"] = str(home)
 
             def _write_spec(name: str, satisfy_all: bool) -> Path:
                 spec_path = tmp / f"{name}.json"
-                node_env = ["ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/falsum"]
+                node_env = ["ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/falsim"]
                 if satisfy_all:
                     node_env.append("SATISFY_ALL=1")
                 spec_path.write_text(
@@ -130,7 +130,7 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             cli_html = tmp / "cli-scorecard.html"
             base_res = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(unmet_spec),
@@ -210,7 +210,7 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             # 2. With --strict-properties and unmet properties: exits non-zero.
             strict_fail = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(unmet_spec),
@@ -240,7 +240,7 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             # 3. With --strict-properties and all required properties satisfied: exits 0.
             strict_ok = subprocess.run(
                 [
-                    falsum_bin,
+                    falsim_bin,
                     "cluster",
                     "explore",
                     str(ok_spec),
@@ -273,24 +273,24 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
 
             # 4. Python SDK parity via Cluster.explore(..., strict_properties=True).
             try:
-                from falsum import Cluster
+                from falsim import Cluster
             except Exception as exc:
-                self.skipTest(f"Python falsum SDK dependencies unavailable: {exc}")
+                self.skipTest(f"Python falsim SDK dependencies unavailable: {exc}")
 
-            prev_home = os.environ.get("FALSUM_HOME")
-            os.environ["FALSUM_HOME"] = str(home)
+            prev_home = os.environ.get("FALSIM_HOME")
+            os.environ["FALSIM_HOME"] = str(home)
             try:
                 async def _run_sdk() -> dict:
                     async with Cluster(
                         "guidance-sdk",
-                        falsum_bin=falsum_bin,
+                        falsim_bin=falsim_bin,
                         max_virtual_ms=5000,
                         dedicated=True,
                     ) as cluster:
                         cluster.add_node(
                             "n0",
                             command=["/bin/sh", "/guest.sh"],
-                            env={"ANTITHESIS_SDK_LOCAL_OUTPUT": "/dev/falsum"},
+                            env={"ANTITHESIS_SDK_LOCAL_OUTPUT": "/dev/falsim"},
                             files={"/guest.sh": guest_script},
                             role="driver",
                         )
@@ -320,9 +320,9 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
                 )
             finally:
                 if prev_home is None:
-                    os.environ.pop("FALSUM_HOME", None)
+                    os.environ.pop("FALSIM_HOME", None)
                 else:
-                    os.environ["FALSUM_HOME"] = prev_home
+                    os.environ["FALSIM_HOME"] = prev_home
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-// Package wire implements the minimal /dev/falsum and http://falsum/signal
+// Package wire implements the minimal /dev/falsim and http://falsim/signal
 // protocol using only the Go standard library so sdk/go/antithesis-sdk-go has
 // zero external module dependencies and works with a single go.mod replace.
 package wire
@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	device  = "/dev/falsum"
-	prefix  = "falsum-sdk 1"
+	device  = "/dev/falsim"
+	prefix  = "falsim-sdk 1"
 	lineMax = 4000
 )
 
@@ -51,7 +51,7 @@ func say(words string) {
 	_, _ = f.Write([]byte(line + "\n"))
 }
 
-// SayOnce writes a /dev/falsum mark line once per (key, process).
+// SayOnce writes a /dev/falsim mark line once per (key, process).
 func SayOnce(key string, line func() string) {
 	if dev() == nil {
 		return
@@ -65,13 +65,13 @@ func SayOnce(key string, line func() string) {
 	}
 }
 
-// Signal posts a deterministic control signal to http://falsum/signal/<name>
-// when running inside a Falsum guest (/dev/falsum present).
+// Signal posts a deterministic control signal to http://falsim/signal/<name>
+// when running inside a Falsim guest (/dev/falsim present).
 func Signal(name string, payload string) {
 	if dev() == nil || strings.TrimSpace(name) == "" {
 		return
 	}
-	target := "http://falsum/signal/" + url.PathEscape(name)
+	target := "http://falsim/signal/" + url.PathEscape(name)
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Post(target, "text/plain; charset=utf-8", strings.NewReader(payload))
 	if err != nil {
@@ -82,7 +82,7 @@ func Signal(name string, payload string) {
 }
 
 // SanitizeID normalizes a human-readable assertion or signal message into a
-// space-free /dev/falsum identifier.
+// space-free /dev/falsim identifier.
 func SanitizeID(message, fallback string) string {
 	trimmed := strings.TrimSpace(message)
 	if trimmed == "" {

@@ -1,7 +1,7 @@
 # FoundationDB 8.0.1 Deterministic Cluster Examples
 
 Runs unmodified official FoundationDB 8.0.1 binaries (`fdbserver`, `fdbcli`, and
-`libfdb_c.so`) inside multi-VM Falsum clusters on Apple Silicon HVF or Linux KVM.
+`libfdb_c.so`) inside multi-VM Falsim clusters on Apple Silicon HVF or Linux KVM.
 
 ## 1. Build the Guest Root Image
 
@@ -12,7 +12,7 @@ examples/cluster/foundationdb/build_image.sh
 ```
 
 This writes `target/<arch>-erofs/fdb.erofs` (auto-detected by `foundationdb_sim.py`,
-or override with `FALSUM_FDB_EROFS=/path/to/fdb.erofs`).
+or override with `FALSIM_FDB_EROFS=/path/to/fdb.erofs`).
 
 ## 2. Run the Scenarios
 
@@ -43,7 +43,7 @@ python3 examples/cluster/foundationdb_sim.py --scenario all --replay
 
 1. **`stale-peer`** - FDB `eb5639a90e` (PR #13912 / #14050) (7 VMs: `fdb1..fdb6` across `az-1..az-6` + `libfdb_c.so` client):
    Compares `location_cache_peer_evictor_enabled=0` (`buggy`) against `1` (`fixed`)
-   after permanently crashing the active Storage Server. Falsum's switch trace
+   after permanently crashing the active Storage Server. Falsim's switch trace
    (`c.net_events()`) catches the buggy client spamming TCP SYN/ARP reconnects to
    the dead peer indefinitely, while the fixed client evicts the dead peer and
    drops new TCP SYN/ARP reconnects to zero.
@@ -61,7 +61,7 @@ python3 examples/cluster/foundationdb_sim.py --scenario all --replay
    Runs non-streaming peeks (`--knob_peek_using_streaming=0`), clogs both TLogs <->
    Storage Server `fdb4` via `c.clog_link()`, and compares `--knob_peek_reply_timeout=0`
    (pre-fix wait-forever) against `--knob_peek_reply_timeout=2` (post-fix sender-side
-   peek retries observed directly on Falsum's virtual L2 switch).
+   peek retries observed directly on Falsim's virtual L2 switch).
 5. **`subnet-prefix-bypass`** - FDB `be737227dc` (4 VMs: `fdb1..fdb3` + `client`):
    Starts `fdbserver` with invalid `--trusted-subnet-1` CIDR prefixes (`10.0.0.1/-1`,
    `10.0.0.1/33`, `10.0.0.1/8junk`) and proves unmodified FDB 8.0.1 accepts them
@@ -75,9 +75,9 @@ python3 examples/cluster/foundationdb_sim.py --scenario all --replay
 
 ## Simulation Primitives Demo (No FDB Image Required)
 
-To exercise all six FoundationDB-inspired Falsum simulation primitives (clogging,
+To exercise all six FoundationDB-inspired Falsim simulation primitives (clogging,
 pause/resume, dynamic clock faults, quiet/settle nemesis, fault-domain locality,
-and `BUGGIFY` + `CODE_PROBE`, plain stores into `/dev/falsum-cov`) using only Python:
+and `BUGGIFY` + `CODE_PROBE`, plain stores into `/dev/falsim-cov`) using only Python:
 
 ```bash
 python3 examples/cluster/fdb_sim_primitives.py

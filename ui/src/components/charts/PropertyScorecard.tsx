@@ -42,7 +42,7 @@ export function PropertyScorecard({
   if (rows.length === 0) {
     return (
       <div className="rounded-md border border-border bg-[#090b10] p-5 text-center font-mono text-xs text-muted-foreground">
-        No Antithesis or Falsum properties reported in this campaign.
+        No Antithesis or Falsim properties reported in this campaign.
       </div>
     );
   }

@@ -69,7 +69,7 @@ export function pluralize(count: number, singular: string, plural?: string): str
 
 export function notifyStatusChanged(): void {
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("falsum:status-changed"));
+    window.dispatchEvent(new CustomEvent("falsim:status-changed"));
   }
 }
 

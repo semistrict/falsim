@@ -13,14 +13,14 @@
       <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Warm vermilion ambient glow behind the falsum base -->
+    <!-- Warm vermilion ambient glow behind the falsim base -->
     <radialGradient id="emberGlow" cx="50%" cy="74%" r="44%">
       <stop offset="0%" stop-color="#FF4D26" stop-opacity="0.34"/>
       <stop offset="55%" stop-color="#FF4D26" stop-opacity="0.10"/>
       <stop offset="100%" stop-color="#FF4D26" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Vermilion-amber gradient for the falsum base bar -->
+    <!-- Vermilion-amber gradient for the falsim base bar -->
     <linearGradient id="vermilion" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#FF3D1F"/>
       <stop offset="50%" stop-color="#FF632E"/>
@@ -66,7 +66,7 @@
     <line x1="224" y1="548" x2="800" y2="548"/>
   </g>
 
-  <!-- Main Falsum emblem: crisp architectural ⊥ with parallel forked execution lanes -->
+  <!-- Main Falsim emblem: crisp architectural ⊥ with parallel forked execution lanes -->
   <g filter="url(#shadow)">
     <!-- Left parallel forked lane (explored/pruned branch) -->
     <path d="M 512 400 L 348 400 Q 312 400 312 364 L 312 248" fill="none" stroke="url(#branchSlate)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
@@ -83,7 +83,7 @@
     <circle cx="512" cy="400" r="32" fill="#0F1117" stroke="#F8FAFC" stroke-width="14"/>
     <circle cx="512" cy="400" r="11" fill="#FF5A2B"/>
 
-    <!-- Bold geometric horizontal base bar of ⊥ (falsum floor) -->
+    <!-- Bold geometric horizontal base bar of ⊥ (falsim floor) -->
     <rect x="220" y="692" width="584" height="88" rx="22" fill="url(#vermilion)"/>
 
     <!-- Subtle crisp top-edge specular accent on the base bar -->

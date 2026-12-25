@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-export PATH=/falsum/tools/bin:/bin:/usr/bin
+export PATH=/falsim/tools/bin:/bin:/usr/bin
 mkdir -p /data
 STATE_FILE=/data/store.log
 touch "$STATE_FILE"

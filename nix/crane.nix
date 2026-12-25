@@ -8,7 +8,7 @@
 #
 # The workspace's sources, and the arguments its dependency build and its
 # package build must agree on, are here, so the files that build the
-# packages (nix/falsum.nix and nix/release.nix) cannot drift apart. The
+# packages (nix/falsim.nix and nix/release.nix) cannot drift apart. The
 # guest's init stays on buildRustPackage; nix/guest.nix says why.
 { pkgs, crane }:
 let
@@ -43,7 +43,7 @@ rec {
     CARGO_BUILD_WARNINGS = "deny";
   };
 
-  # The engine's workspace without build directories. Only the falsum command
+  # The engine's workspace without build directories. Only the falsim command
   # is built; it depends on every crate in the workspace.
   engine = skipCheck // {
     inherit version;
@@ -54,9 +54,9 @@ rec {
         ../Cargo.toml
         ../Cargo.lock
         ../clippy.toml
-        (fs.difference ../crates (fs.maybeMissing ../crates/falsum-init/target))
+        (fs.difference ../crates (fs.maybeMissing ../crates/falsim-init/target))
       ];
     };
-    cargoBuildExtraArgs = "-p falsum";
+    cargoBuildExtraArgs = "-p falsim";
   };
 }

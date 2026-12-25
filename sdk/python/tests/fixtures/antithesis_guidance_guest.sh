@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-OUT="${ANTITHESIS_SDK_LOCAL_OUTPUT:-/dev/falsum}"
+OUT="${ANTITHESIS_SDK_LOCAL_OUTPUT:-/dev/falsim}"
 
 # Startup property catalog declarations (hit: false).
 printf '%s\n' '{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"always_required","message":"always_required"}}' > "$OUT"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `falsum cluster explore`'s modes on the same workloads under the
+"""Compare `falsim cluster explore`'s modes on the same workloads under the
 same wall-clock budget and worker count.
 
     python3 tools/explore_bench.py --workload maze --budget-s 300 --seeds 1,2,3 \\
@@ -67,14 +67,14 @@ def guest(out: Path) -> dict:
         cwd=REPO,
     )
     return {
-        "FALSUM_KERNEL": str(out / "result" / "vmlinux"),
-        "FALSUM_INITRD": str(out / "result-1" / "initrd"),
+        "FALSIM_KERNEL": str(out / "result" / "vmlinux"),
+        "FALSIM_INITRD": str(out / "result-1" / "initrd"),
     }
 
 
 def this_build() -> Path:
-    run(["cargo", "build", "--release", "-p", "falsum"], cwd=REPO)
-    return REPO / "target" / "release" / "falsum"
+    run(["cargo", "build", "--release", "-p", "falsim"], cwd=REPO)
+    return REPO / "target" / "release" / "falsim"
 
 
 def baseline_build(rev: str, work: Path) -> Path:
@@ -83,10 +83,10 @@ def baseline_build(rev: str, work: Path) -> Path:
         run(["git", "worktree", "add", "--detach", str(src), rev], cwd=REPO)
     target = work / f"target-{rev}"
     run(
-        ["cargo", "build", "--release", "-p", "falsum", "--target-dir", str(target)],
+        ["cargo", "build", "--release", "-p", "falsim", "--target-dir", str(target)],
         cwd=src,
     )
-    return target / "release" / "falsum"
+    return target / "release" / "falsim"
 
 
 def write_spec(args, out: Path, repo: Path = REPO) -> Path:
@@ -122,7 +122,7 @@ def explore(
 ):
     """Runs one search; returns its report, or None when `timeout` stopped
     it, and keeps the whole report at `report_path`."""
-    env = {**os.environ, **env, "FALSUM_HOME": str(home)}
+    env = {**os.environ, **env, "FALSIM_HOME": str(home)}
     cmd = [
         "timeout",
         str(timeout_s),

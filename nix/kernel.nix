@@ -1,21 +1,21 @@
 # `nix build .#kernel`: the guest kernel. Upstream Linux from nixpkgs, with
-# the Falsum platform patches and a config of our own:
+# the Falsim platform patches and a config of our own:
 #   - x86_64: `guest/linux/config` merged over `x86_64_defconfig` (boots `vmlinux`)
 #   - aarch64: `guest/linux/config-arm64` merged over `allnoconfig` with the
-#     ARM64 Falsum platform (`guest/linux/arm64/falsum.c`, boots `Image` and
-#     ships `vmlinux` alongside it for `falsum gdb`)
+#     ARM64 Falsim platform (`guest/linux/arm64/falsim.c`, boots `Image` and
+#     ships `vmlinux` alongside it for `falsim gdb`)
 #
 # A plain derivation rather than nixpkgs' kernel builder: that builder is
 # shaped around distribution configs with thousands of modules, and this
 # kernel has no modules at all.
 #
 # Two outputs of one build, so they describe the same code. `out` is what
-# runs and `falsum gdb` start from: `vmlinux` (and `Image` on aarch64),
+# runs and `falsim gdb` start from: `vmlinux` (and `Image` on aarch64),
 # `System.map`, `.config` and the kernel's gdb scripts (`lx-ps`, `lx-dmesg`
 # and the rest). `debug` is nixpkgs' separateDebugInfo output: `vmlinux`'s
 # DWARF under `lib/debug/.build-id`, which gdb and debuginfod servers such as
 # nixseparatedebuginfod2 find by build ID, with links to the source and
-# the files the Falsum patch changes. Runs depend on `out` only, so the
+# the files the Falsim patch changes. Runs depend on `out` only, so the
 # DWARF is fetched only by someone who debugs.
 #
 # `extraConfig` is a Kconfig fragment merged after the base config. It
@@ -43,7 +43,7 @@ let
     baseConfig
   ]
   ++ lib.optional (extraConfig != "") (
-    pkgs.writeText "falsum-extra-config" (
+    pkgs.writeText "falsim-extra-config" (
       if lib.hasSuffix "\n" extraConfig then extraConfig else extraConfig + "\n"
     )
   );
@@ -54,49 +54,49 @@ let
 
   # Arch-independent kernel patches shared by both x86_64 and ARM64.
   sharedPatches = [
-    ../guest/linux/falsum-guest.patch
+    ../guest/linux/falsim-guest.patch
     # falsum.dirents=N: directories listed in the order of a SipHash of
     # each name keyed by N, as an ext4 made with another hash seed would
-    ../guest/linux/falsum-dirents.patch
+    ../guest/linux/falsim-dirents.patch
     # A record, and so an exit, at every context switch, and the
     # scheduler's hrtick off, which read the clock at every switch
-    ../guest/linux/falsum-switch.patch
+    ../guest/linux/falsim-switch.patch
     # The trace events' formats left as compiled, rather than rewritten
     # for tracefs readers in a boot step that took more than half of a
     # short run's guest time
-    ../guest/linux/falsum-trace.patch
-    # For falsum time: why the thread that left the CPU left it, and a
+    ../guest/linux/falsim-trace.patch
+    # For falsim time: why the thread that left the CPU left it, and a
     # wake record for every wakeup, in the buffer the monitor drains
-    ../guest/linux/falsum-time.patch
+    ../guest/linux/falsim-time.patch
     # falsum.cpus=N in /proc/cpuinfo and sysfs's online, possible,
     # present and enabled lists, so every proc and sysfs a job mounts
     # says N, in any user namespace
-    ../guest/linux/falsum-cpus.patch
+    ../guest/linux/falsim-cpus.patch
   ];
 
   x86Patches = [
-    ../guest/linux/falsum-x86.patch
+    ../guest/linux/falsim-x86.patch
     # x87 and SSE marked in use in the init state and in every save, so
     # every kind of core saves the same bytes
-    ../guest/linux/falsum-xstate.patch
+    ../guest/linux/falsim-xstate.patch
     # A TLB flush where a write fault makes a page writable, so every kind
     # of core takes the same page faults
-    ../guest/linux/falsum-tlb.patch
+    ../guest/linux/falsim-tlb.patch
     # Deterministic L1 x86_64 KVM (RDTSC/RDTSCP trapping on SVM and VMX,
     # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling)
-    ../guest/linux/falsum-x86-nested-kvm.patch
+    ../guest/linux/falsim-x86-nested-kvm.patch
   ];
 
   arm64Patches = [
-    ../guest/linux/falsum-arm64.patch
+    ../guest/linux/falsim-arm64.patch
     # Deterministic L1 ARM64 KVM (stage-2 exec binary rewriter, timer routing,
     # and synthetic ICH_LR0_EL2 delivery for no-vGIC L2 guests)
-    ../guest/linux/falsum-arm64-nested-kvm.patch
+    ../guest/linux/falsim-arm64-nested-kvm.patch
   ];
 
   appliedPatches = sharedPatches ++ (if isAarch64 then arm64Patches else x86Patches);
 
-  # Only the guest/linux/ subtree is needed to copy Falsum's standalone C
+  # Only the guest/linux/ subtree is needed to copy Falsim's standalone C
   # sources, keeping the derivation hash independent of Rust edits.
   guestLinuxSrc = lib.fileset.toSource {
     root = ../.;
@@ -104,7 +104,7 @@ let
   };
 in
 kernelPkgs.stdenv.mkDerivation {
-  pname = "falsum-guest-kernel";
+  pname = "falsim-guest-kernel";
   separateDebugInfo = true;
   inherit (upstream) version src;
   patches = appliedPatches;
@@ -125,14 +125,14 @@ kernelPkgs.stdenv.mkDerivation {
   # The kernel's own Makefiles hardcode /bin/pwd and friends.
   postPatch = ''
     ${if isAarch64 then ''
-      cp ${guestLinuxSrc}/guest/linux/arm64/hypervisor.h arch/arm64/include/asm/falsum.h
-      cp ${guestLinuxSrc}/guest/linux/falsum_common.h arch/arm64/kernel/falsum_common.h
-      cp ${guestLinuxSrc}/guest/linux/falsum_common.c arch/arm64/kernel/falsum_common.c
-      cp ${guestLinuxSrc}/guest/linux/arm64/falsum.c arch/arm64/kernel/falsum.c
+      cp ${guestLinuxSrc}/guest/linux/arm64/hypervisor.h arch/arm64/include/asm/falsim.h
+      cp ${guestLinuxSrc}/guest/linux/falsim_common.h arch/arm64/kernel/falsim_common.h
+      cp ${guestLinuxSrc}/guest/linux/falsim_common.c arch/arm64/kernel/falsim_common.c
+      cp ${guestLinuxSrc}/guest/linux/arm64/falsim.c arch/arm64/kernel/falsim.c
     '' else ''
-      cp ${guestLinuxSrc}/guest/linux/falsum_common.h arch/x86/kernel/cpu/falsum_common.h
-      cp ${guestLinuxSrc}/guest/linux/falsum_common.c arch/x86/kernel/cpu/falsum_common.c
-      cp ${guestLinuxSrc}/guest/linux/x86/falsum.c arch/x86/kernel/cpu/falsum.c
+      cp ${guestLinuxSrc}/guest/linux/falsim_common.h arch/x86/kernel/cpu/falsim_common.h
+      cp ${guestLinuxSrc}/guest/linux/falsim_common.c arch/x86/kernel/cpu/falsim_common.c
+      cp ${guestLinuxSrc}/guest/linux/x86/falsim.c arch/x86/kernel/cpu/falsim.c
     ''}
     patchShebangs scripts
   '';
@@ -152,11 +152,11 @@ kernelPkgs.stdenv.mkDerivation {
   # which the build IDs of the vDSOs and of vmlinux are hashes of:
   # NIX_OUTPATH_USED_AS_RANDOM_SEED gives the seed a fixed name instead.
   env = {
-    KBUILD_BUILD_USER = "falsum";
-    KBUILD_BUILD_HOST = "falsum";
+    KBUILD_BUILD_USER = "falsim";
+    KBUILD_BUILD_HOST = "falsim";
     KBUILD_BUILD_TIMESTAMP = "1970-01-01";
     NIX_NO_SELF_RPATH = "1";
-    NIX_OUTPATH_USED_AS_RANDOM_SEED = "falsum-guest-kernel";
+    NIX_OUTPATH_USED_AS_RANDOM_SEED = "falsim-guest-kernel";
 
     # zstd compiles some functions with `target("bmi2")`. In such a
     # function, GCC reads the stack protector canary at `%gs:0x28`, not at
@@ -187,7 +187,7 @@ kernelPkgs.stdenv.mkDerivation {
       scripts/kconfig/merge_config.sh -m .config ${lib.escapeShellArgs fragments}
       make $makeFlags olddefconfig
 
-      grep -qxF "CONFIG_FALSUM_GUEST=y" .config
+      grep -qxF "CONFIG_FALSIM_GUEST=y" .config
       grep -qxF "CONFIG_OF_PMEM=y" .config
       grep -qxF "CONFIG_EVENT_TRACING=y" .config
     '' else ''
@@ -283,17 +283,17 @@ kernelPkgs.stdenv.mkDerivation {
     rm -rf "$overlay"
     ${if isAarch64 then ''
       for file in \
-        arch/arm64/include/asm/falsum.h \
-        arch/arm64/kernel/falsum.c \
-        arch/arm64/kernel/falsum_common.c \
-        arch/arm64/kernel/falsum_common.h; do
+        arch/arm64/include/asm/falsim.h \
+        arch/arm64/kernel/falsim.c \
+        arch/arm64/kernel/falsim_common.c \
+        arch/arm64/kernel/falsim_common.h; do
         install -D -m 444 "$file" "$overlay/$file"
       done
     '' else ''
       for file in \
-        arch/x86/kernel/cpu/falsum.c \
-        arch/x86/kernel/cpu/falsum_common.c \
-        arch/x86/kernel/cpu/falsum_common.h; do
+        arch/x86/kernel/cpu/falsim.c \
+        arch/x86/kernel/cpu/falsim_common.c \
+        arch/x86/kernel/cpu/falsim_common.h; do
         install -D -m 444 "$file" "$overlay/$file"
       done
     ''}
@@ -315,7 +315,7 @@ kernelPkgs.stdenv.mkDerivation {
   };
 
   meta = {
-    description = "Linux for the Falsum guest";
+    description = "Linux for the Falsim guest";
     license = lib.licenses.gpl2Only;
     platforms = [
       "x86_64-linux"

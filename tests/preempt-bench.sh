@@ -5,7 +5,7 @@ set -euo pipefail
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
 mkdir "$scratch/root"
-cargo build --release -p falsum
+cargo build --release -p falsim
 nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc \
     -static -pthread -O2 tests/preempt.c -o "$scratch/root/preempt"
 busybox=$(nix build --no-link --print-out-paths nixpkgs#pkgsStatic.busybox)
@@ -51,7 +51,7 @@ for iteration in range(trials):
                 continue
             limit = 3 if control else 30
             command = [
-                "target/release/falsum", "run", "--root", str(root),
+                "target/release/falsim", "run", "--root", str(root),
                 "--clock", *flags, "--seed", str(seed), "--cpu", "v3-compat",
                 "--epoch", str(epoch), "--no-keyframes", "--timeout", str(limit),
             ]
@@ -62,7 +62,7 @@ for iteration in range(trials):
             with tempfile.TemporaryDirectory(dir=root.parent) as home:
                 result = subprocess.run(
                     [*command, "--", *argv],
-                    env=dict(os.environ, FALSUM_HOME=home),
+                    env=dict(os.environ, FALSIM_HOME=home),
                     capture_output=True, text=True,
                 )
                 paths = list(Path(home).glob("runs/*/manifest.json"))

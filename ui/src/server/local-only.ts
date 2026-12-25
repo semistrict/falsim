@@ -12,10 +12,10 @@ function hostnameOf(url: string): string | null {
  * Whether a request names this machine and comes from a page it served. A
  * website whose name was made to resolve to 127.0.0.1 still sends its own name
  * as the host, and any other website sends its own as the origin. The host of
- * FALSUM_UI_URL, where a proxy such as Tailscale Serve puts the UI, passes too.
+ * FALSIM_UI_URL, where a proxy such as Tailscale Serve puts the UI, passes too.
  */
 export function fromThisMachine(request: Request): boolean {
-  const advertised = hostnameOf(process.env.FALSUM_UI_URL ?? "");
+  const advertised = hostnameOf(process.env.FALSIM_UI_URL ?? "");
   const allowed = (url: string) => {
     const hostname = hostnameOf(url);
     return hostname !== null && (LOOPBACK.has(hostname) || hostname === advertised);

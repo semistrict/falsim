@@ -3,26 +3,26 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/falsum",
-    "crates/falsum-core",
-    "crates/falsum-mapped",
-    "crates/falsum-store",
-    "crates/falsum-trace",
-    "crates/falsum-vmm",
+    "crates/falsim",
+    "crates/falsim-core",
+    "crates/falsim-mapped",
+    "crates/falsim-store",
+    "crates/falsim-trace",
+    "crates/falsim-vmm",
 ]
-exclude = ["crates/falsum-init"]
+exclude = ["crates/falsim-init"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/semistrict/falsum"
+repository = "https://github.com/semistrict/falsim"
 keywords = ["vm", "determinism", "testing", "simulation", "kvm"]
 categories = ["development-tools::testing", "virtualization"]
 
 # Every crate of the workspace takes these through `[lints] workspace =
 # true`. The package build runs clippy and fails on any warning
-# (nix/falsum.nix); a local `cargo build` only warns.
+# (nix/falsim.nix); a local `cargo build` only warns.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 # An item marked pub that nothing outside its crate can reach. rustc

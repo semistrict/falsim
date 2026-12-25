@@ -4,19 +4,19 @@
  * another's read and store has its hit written over. The check counts
  * hits from both threads and fails when the total comes up short.
  *
- * Nothing between the read and the store makes a system call. Falsum
+ * Nothing between the read and the store makes a system call. Falsim
  * switches threads only where a program makes one, so no schedule reaches
  * this race until the schedule points tutorial marks the place with the
- * Falsum SDK's falsum_point. falsum.h is the SDK's header, copied from
- * sdk/c in Falsum's repository; it also tells `falsum check` that the
- * total must add up and marks the test's start and result. Outside Falsum
+ * Falsim SDK's falsim_point. falsim.h is the SDK's header, copied from
+ * sdk/c in Falsim's repository; it also tells `falsim check` that the
+ * total must add up and marks the test's start and result. Outside Falsim
  * its calls do nothing.
  */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 
-#include "falsum.h"
+#include "falsim.h"
 
 #define THREADS 2
 #define HITS 10
@@ -37,7 +37,7 @@ static void *count(void *arg)
 	return NULL;
 }
 
-/* The test's name, as the Falsum SDK marks it. */
+/* The test's name, as the Falsim SDK marks it. */
 #define TEST "two threads count"
 
 int main(void)
@@ -45,7 +45,7 @@ int main(void)
 	pthread_t threads[THREADS];
 	long expected = THREADS * HITS;
 
-	falsum_test_begin(TEST);
+	falsim_test_begin(TEST);
 	for (int i = 0; i < THREADS; i++)
 		pthread_create(&threads[i], NULL, count, NULL);
 	for (int i = 0; i < THREADS; i++)
@@ -53,7 +53,7 @@ int main(void)
 
 	long total = atomic_load(&hits);
 	printf("%ld hits, expected %ld\n", total, expected);
-	FALSUM_ALWAYS(total == expected, "hits-add-up", "%ld hits, expected %ld", total, expected);
-	falsum_test_end(TEST, total == expected ? FALSUM_PASS : FALSUM_FAIL);
+	FALSIM_ALWAYS(total == expected, "hits-add-up", "%ld hits, expected %ld", total, expected);
+	falsim_test_end(TEST, total == expected ? FALSIM_PASS : FALSIM_FAIL);
 	return total == expected ? 0 : 1;
 }

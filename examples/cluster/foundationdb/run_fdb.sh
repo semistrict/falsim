@@ -7,7 +7,7 @@ CLASS="$4"
 shift 4
 
 mkdir -p /tmp/fdb-data /tmp/fdb-log
-printf '%s\n' 'falsum:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500' > /tmp/fdb.cluster
+printf '%s\n' 'falsim:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500' > /tmp/fdb.cluster
 
 exec /usr/local/bin/fdbserver \
   --cluster-file /tmp/fdb.cluster \

@@ -1,7 +1,7 @@
 {
-  description = "Falsum case studies: the derivations docs/case-studies runs, and the candidates tried on the way";
+  description = "Falsim case studies: the derivations docs/case-studies runs, and the candidates tried on the way";
 
-  # The same nixpkgs as the falsum flake pins, so everything comes from the cache.
+  # The same nixpkgs as the falsim flake pins, so everything comes from the cache.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/b4fd65b198c599cbe814fcb9f42d25d021595ec9";
 
   # Nix master just before and at the merge of NixOS/nix#16088, which fixed
@@ -50,7 +50,7 @@
 
       # Nix's functional test suite, configured but not built, running only
       # the named tests, each `iterations` times in a row. To have the tests
-      # see 4 CPUs, run them with `falsum check --cores 4`.
+      # see 4 CPUs, run them with `falsim check --cores 4`.
       nixFunctionalTest =
         {
           components ? pkgs.nixVersions.nixComponents_2_35,
@@ -68,7 +68,7 @@
             export LD_PRELOAD="''${LD_PRELOAD:+$LD_PRELOAD }${chaosDelay}/lib/libchaosdelay.so" CHAOS_SEED=${toString chaosSeed}
           '';
           postPatch = (old.postPatch or "") + postPatch;
-          # Tools to have in the VM's closure for `falsum shell`, unused by the build.
+          # Tools to have in the VM's closure for `falsim shell`, unused by the build.
           nativeBuildInputs = old.nativeBuildInputs ++ extraInputs;
           # The scripts we run by name need nothing that ninja would build;
           # the whole suite does (plugins, a libstore consumer).
@@ -85,7 +85,7 @@
 
       # One of Nix's unit test binaries, run as nixpkgs runs it, optionally
       # with a gtest filter. To size its thread pools for 4 CPUs, run it with
-      # `falsum check --cores 4`.
+      # `falsim check --cores 4`.
       nixUnitTest =
         {
           components ? pkgs.nixVersions.nixComponents_2_35,

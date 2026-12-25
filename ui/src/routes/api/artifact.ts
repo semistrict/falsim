@@ -6,7 +6,7 @@ export const Route = createFileRoute("/api/artifact")({
       GET: async ({ request }) => {
         const fs = await import("node:fs");
         const path = await import("node:path");
-        const { getFalsumPaths, isPathWithin } = await import("@/server/falsum-env");
+        const { getFalsimPaths, isPathWithin } = await import("@/server/falsim-env");
 
         const url = new URL(request.url);
         const target = url.searchParams.get("path");
@@ -16,13 +16,13 @@ export const Route = createFileRoute("/api/artifact")({
           return new Response("Missing path query parameter", { status: 400 });
         }
 
-        const paths = getFalsumPaths();
+        const paths = getFalsimPaths();
         const resolved = path.resolve(target);
         const allowed = [
           paths.uiExportsDir,
           paths.uiCampaignsDir,
           paths.uiSpecsDir,
-          path.join(paths.falsumHome, "clusters"),
+          path.join(paths.falsimHome, "clusters"),
         ];
 
         if (!isPathWithin(resolved, allowed)) {

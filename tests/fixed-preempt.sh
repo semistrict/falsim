@@ -7,14 +7,14 @@ set -euo pipefail
 export FIXED_VENDOR
 FIXED_VENDOR=$(awk '/^vendor_id/ { print $3; exit }' /proc/cpuinfo)
 if [[ $FIXED_VENDOR == AuthenticAMD ]] &&
-    ! cmp -s /proc/sys/kernel/random/boot_id /run/falsum/amd-branch-workaround; then
-    echo "Check the AMD workaround with falsum pmu status first" >&2
+    ! cmp -s /proc/sys/kernel/random/boot_id /run/falsim/amd-branch-workaround; then
+    echo "Check the AMD workaround with falsim pmu status first" >&2
     exit 1
 fi
 
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
-mkdir "$scratch/falsum"
+mkdir "$scratch/falsim"
 
 # Each trial boots the same archive independently. Pass probe names to
 # run a subset, e.g. FIXED_SCHEDULE=3 nix develop -c bash tests/fixed-preempt.sh gc
@@ -84,9 +84,9 @@ JOB
 
     # Hold the archive timestamps fixed across separate invocations.
     touch -d @1 "$scratch"/{falsum,falsum/job.json,probe}
-    cp "$FALSUM_INITRD" "$FIXED_INITRD"
+    cp "$FALSIM_INITRD" "$FIXED_INITRD"
     chmod u+w "$FIXED_INITRD"
     (cd "$scratch" && printf '%s\n' falsum falsum/job.json probe |
         cpio --quiet --reproducible --owner=0:0 -o -H newc >> "$FIXED_INITRD")
-    timeout 180 cargo test -p falsum-vmm fixed_preemption -- --ignored --nocapture
+    timeout 180 cargo test -p falsim-vmm fixed_preemption -- --ignored --nocapture
 done

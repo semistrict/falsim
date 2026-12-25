@@ -1,10 +1,10 @@
 # The Python SDK's calls, for checks.sdk-languages.
-import falsum_sdk as falsum
+import falsim_sdk as falsim
 
-falsum.test_begin("python demo")
-falsum.always(True, "python-holds")
+falsim.test_begin("python demo")
+falsim.always(True, "python-holds")
 for _ in range(2):
-    falsum.always(False, "python-fails", "python said so")
-falsum.sometimes(False, "python-sometimes")
-falsum.unreachable("python-unreachable", "reached")
-falsum.test_end("python demo", falsum.FAIL)
+    falsim.always(False, "python-fails", "python said so")
+falsim.sometimes(False, "python-sometimes")
+falsim.unreachable("python-unreachable", "reached")
+falsim.test_end("python demo", falsim.FAIL)

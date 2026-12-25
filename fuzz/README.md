@@ -23,7 +23,7 @@ instrumented builds stay out of the engine's builds.
 ```
 nix develop .#fuzz
 cd fuzz
-cargo fuzz run -s none trace corpus/trace ../crates/falsum-core/tests/formats
+cargo fuzz run -s none trace corpus/trace ../crates/falsim-core/tests/formats
 ```
 
 The first directory is where libFuzzer keeps the inputs it finds; the

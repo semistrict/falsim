@@ -7,14 +7,14 @@ trap 'rm -r "$scratch"' EXIT
 mkdir "$scratch/root"
 nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc \
     -static -pthread -O2 tests/preempt.c -o "$scratch/root/preempt"
-if [[ -z ${FALSUM_BIN:-} ]]; then
-    cargo build -p falsum
-    FALSUM_BIN="$PWD/target/debug/falsum"
+if [[ -z ${FALSIM_BIN:-} ]]; then
+    cargo build -p falsim
+    FALSIM_BIN="$PWD/target/debug/falsim"
 fi
-falsum=$FALSUM_BIN
+falsim=$FALSIM_BIN
 for home in first second; do
-    export FALSUM_HOME="$scratch/$home"
-    "$falsum" run --root "$scratch/root" --clock branches --preempt \
+    export FALSIM_HOME="$scratch/$home"
+    "$falsim" run --root "$scratch/root" --clock branches --preempt \
         --seed 42 --epoch 1700000000 --timeout 20 -- /preempt
 done
 cmp "$scratch"/{first,second}/runs/*/trace.bin
@@ -32,21 +32,21 @@ assert first["spec"] == second["spec"]
 assert first["id"] == second["id"]
 assert first["trace_hash"] and first["trace_hash"] == second["trace_hash"]
 PY
-"$falsum" show @ | grep -F -- '--preempt'
-timeout 40 "$falsum" replay @
-timeout 40 "$falsum" replay @ --from 720
+"$falsim" show @ | grep -F -- '--preempt'
+timeout 40 "$falsim" replay @
+timeout 40 "$falsim" replay @ --from 720
 # Attach just before the spin loop. Continue across a timer first with
 # no traps and then with a breakpoint that must still reach gdb.
 debug_step=718
-timeout 40 "$falsum" gdb @ "$debug_step" -- -batch -ex continue 2>&1 | tee "$scratch/continue"
+timeout 40 "$falsim" gdb @ "$debug_step" -- -batch -ex continue 2>&1 | tee "$scratch/continue"
 grep -F 'exited normally' "$scratch/continue"
-timeout 40 "$falsum" gdb @ "$debug_step" -- -batch -ex 'break printf' \
+timeout 40 "$falsim" gdb @ "$debug_step" -- -batch -ex 'break printf' \
     -ex continue -ex detach 2>&1 | tee "$scratch/break"
 grep -F 'in printf' "$scratch/break"
 
-"$falsum" fork @ 720 --schedule 3 --timeout 20
-timeout 40 "$falsum" replay @
-"$falsum" export @ --replayable -o "$scratch/fork.fls"
-export FALSUM_HOME="$scratch/import"
-"$falsum" import "$scratch/fork.fls"
-timeout 40 "$falsum" replay @
+"$falsim" fork @ 720 --schedule 3 --timeout 20
+timeout 40 "$falsim" replay @
+"$falsim" export @ --replayable -o "$scratch/fork.fls"
+export FALSIM_HOME="$scratch/import"
+"$falsim" import "$scratch/fork.fls"
+timeout 40 "$falsim" replay @

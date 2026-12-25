@@ -5,9 +5,9 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(records) = falsum_trace::records_from(data) else {
+    let Ok(records) = falsim_trace::records_from(data) else {
         return;
     };
-    let _ = falsum_trace::Trace::decode(&records);
-    let _ = falsum_trace::io_records::decode(&records);
+    let _ = falsim_trace::Trace::decode(&records);
+    let _ = falsim_trace::io_records::decode(&records);
 });

@@ -1,12 +1,12 @@
-# `nix build .#bench-inputs`: what tools/bench.py runs every Falsum build
+# `nix build .#bench-inputs`: what tools/bench.py runs every Falsim build
 # against. The inputs are fixed by this checkout, not by the build being
 # measured, so every release and every commit runs the same programs on
 # the same data.
 #
-# root/ is a root filesystem for `falsum run`: static busybox, pingpong
+# root/ is a root filesystem for `falsim run`: static busybox, pingpong
 # (nix/bench/pingpong.c) and a source tarball to unpack. hello.drv names
-# GNU hello's derivation for `falsum nix`; the closure holds the
-# derivation's inputs, built, so that a benchmark of `falsum nix` never
+# GNU hello's derivation for `falsim nix`; the closure holds the
+# derivation's inputs, built, so that a benchmark of `falsim nix` never
 # waits on a download.
 { pkgs }:
 let
@@ -24,7 +24,7 @@ let
   ];
 
   root =
-    pkgs.runCommand "falsum-bench-root"
+    pkgs.runCommand "falsim-bench-root"
       {
         nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
       }
@@ -43,7 +43,7 @@ let
   helloPackage = pkgs.hello.overrideAttrs { __structuredAttrs = false; };
   hello = builtins.unsafeDiscardOutputDependency helloPackage.drvPath;
 in
-pkgs.runCommand "falsum-bench-inputs" { } ''
+pkgs.runCommand "falsim-bench-inputs" { } ''
   mkdir -p $out
   ln -s ${root} $out/root
   echo ${hello} > $out/hello.drv

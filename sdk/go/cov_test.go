@@ -2,7 +2,7 @@
 
 //go:build unix
 
-package falsum
+package falsim
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ import (
 func setupFakeCovRegion(t *testing.T) (string, []byte) {
 	t.Helper()
 	dir := t.TempDir()
-	p := filepath.Join(dir, "falsum-cov")
+	p := filepath.Join(dir, "falsim-cov")
 	buf := make([]byte, covSize)
 	binary.LittleEndian.PutUint32(buf[0:4], covMagic)
 	binary.LittleEndian.PutUint32(buf[4:8], covVersion)
@@ -66,7 +66,7 @@ func TestProbeProbeMaxAndBuggifyMatchCRegionABI(t *testing.T) {
 	if evCount != 3 {
 		t.Fatalf("expected 3 bucket-crossing events (counts 1,2,3), got %d", evCount)
 	}
-	wantHash := falsumHash("raft-election")
+	wantHash := falsimHash("raft-election")
 	ev0Hash := binary.LittleEndian.Uint64(region[covEventsOffset : covEventsOffset+8])
 	ev0Time := binary.LittleEndian.Uint64(region[covEventsOffset+8 : covEventsOffset+16])
 	ev0Bucket := region[covEventsOffset+16]
@@ -78,7 +78,7 @@ func TestProbeProbeMaxAndBuggifyMatchCRegionABI(t *testing.T) {
 	ProbeMax("commit-index", 10)
 	ProbeMax("commit-index", 4)
 	ProbeMax("commit-index", 42)
-	maxHash := falsumMaxHash("commit-index")
+	maxHash := falsimMaxHash("commit-index")
 	maxOff := covSite(region, maxHash, "commit-index", kindMax)
 	if maxOff < 0 {
 		t.Fatalf("missing ProbeMax site")
@@ -213,9 +213,9 @@ func TestLiveRuntimeCoverageWriteCountersBridge(t *testing.T) {
 }
 
 func TestSignalHelper(t *testing.T) {
-	// Outside Falsum (/dev/falsum absent), Signal is a no-op.
+	// Outside Falsim (/dev/falsim absent), Signal is a no-op.
 	if err := Signal("ready", "payload"); err != nil {
-		t.Fatalf("Signal outside Falsum returned error: %v", err)
+		t.Fatalf("Signal outside Falsim returned error: %v", err)
 	}
 	var gotPath, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measure peak RSS of a parallel batch and compare each schedule's trace
 # across two fresh stores. Run under nix develop on a host with KVM and
-# an exact counter. Set FALSUM_BIN to compare another build.
+# an exact counter. Set FALSIM_BIN to compare another build.
 set -euo pipefail
 
 scratch=$(mktemp -d)
@@ -10,23 +10,23 @@ mkdir "$scratch/root"
 busybox=$(nix build --no-link --print-out-paths nixpkgs#pkgsStatic.busybox)
 cp "$busybox/bin/busybox" "$scratch/root/busybox"
 timer=$(nix build --no-link --print-out-paths nixpkgs#time)
-if [[ -z ${FALSUM_BIN:-} ]]; then
-    cargo build --release -p falsum
-    FALSUM_BIN="$PWD/target/release/falsum"
+if [[ -z ${FALSIM_BIN:-} ]]; then
+    cargo build --release -p falsim
+    FALSIM_BIN="$PWD/target/release/falsim"
 fi
 
 # Alternate the order. Each invocation also runs the unperturbed job.
 jobs=4
 schedules=4
 for batch in branches1 fixed1 fixed2 branches2; do
-    export FALSUM_HOME="$scratch/$batch"
+    export FALSIM_HOME="$scratch/$batch"
     flags=()
     if [[ $batch == fixed* ]]; then
         flags+=(--preempt)
     fi
 
     "$timer/bin/time" -f "$batch peak_kib=%M seconds=%e" \
-        "$FALSUM_BIN" check --root "$scratch/root" --clock branches "${flags[@]}" \
+        "$FALSIM_BIN" check --root "$scratch/root" --clock branches "${flags[@]}" \
         --jobs "$jobs" --schedules "$schedules" --seed 42 --epoch 1700000000 \
         --timeout 30 -- /busybox awk 'BEGIN { for (i=0; i<1000000; i++) s+=i; print s }'
 done

@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use falsum_sdk::{buggify, probe, probe_max};
+use falsim_sdk::{buggify, probe, probe_max};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 

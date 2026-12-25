@@ -257,12 +257,12 @@ def run_with_retry(fn, attempts: int = 10, delay: float = 0.5):
     raise RuntimeError(f"operation failed after {attempts} attempts: {last_err}")
 
 
-def falsum_signal(name: str, payload: str = "") -> None:
+def falsim_signal(name: str, payload: str = "") -> None:
     import urllib.request
 
     data = payload.encode("utf-8")
     req = urllib.request.Request(
-        f"http://falsum/signal/{name}",
+        f"http://falsim/signal/{name}",
         data=data,
         method="POST",
         headers={"Content-Type": "application/json" if payload.startswith("{") else "text/plain"},
@@ -271,10 +271,10 @@ def falsum_signal(name: str, payload: str = "") -> None:
         pass
 
 
-def falsum_barrier(name: str) -> str:
+def falsim_barrier(name: str) -> str:
     import urllib.request
 
-    with urllib.request.urlopen(f"http://falsum/barrier/{name}", timeout=120.0) as resp:
+    with urllib.request.urlopen(f"http://falsim/barrier/{name}", timeout=120.0) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 
@@ -283,7 +283,7 @@ def main() -> None:
     print("DRIVER_CONNECTING", flush=True)
     conns = [connect_with_retry(ip, deadline) for ip in NODES]
     wait_cluster_ready(conns, deadline)
-    falsum_signal("cluster_3_nodes_joined")
+    falsim_signal("cluster_3_nodes_joined")
 
     c1, c2, c3 = conns
     c1.query(
@@ -320,7 +320,7 @@ def main() -> None:
         c.close()
 
     # Park at barrier so the host snapshots the warm 3-node Accord cluster cleanly.
-    falsum_barrier("cluster_ready")
+    falsim_barrier("cluster_ready")
 
     # Concurrent conflicting multi-partition Accord storm:
     # 3 workers targeting node1, node2, node3 simultaneously + 1 linearizable auditor.
@@ -375,10 +375,10 @@ def main() -> None:
                     cur = committed_count
                     if cur >= 3 and not in_flight_emitted:
                         in_flight_emitted = True
-                        falsum_signal("storm_in_flight", str(cur))
+                        falsim_signal("storm_in_flight", str(cur))
                     if cur >= 15 and not mid_emitted:
                         mid_emitted = True
-                        falsum_signal("storm_mid", str(cur))
+                        falsim_signal("storm_mid", str(cur))
         except BaseException as e:
             with lock:
                 errors.append(e)
@@ -456,7 +456,7 @@ def main() -> None:
     )
     import json
 
-    falsum_signal(
+    falsim_signal(
         "convergence",
         json.dumps(
             {
@@ -467,7 +467,7 @@ def main() -> None:
             }
         ),
     )
-    falsum_signal("accord_all_ok")
+    falsim_signal("accord_all_ok")
 
 
 if __name__ == "__main__":

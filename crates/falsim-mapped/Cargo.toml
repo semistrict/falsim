@@ -1,0 +1,15 @@
+[package]
+name = "falsim-mapped"
+description = "Files mapped read-only into memory for Falsim's page store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "0.2"

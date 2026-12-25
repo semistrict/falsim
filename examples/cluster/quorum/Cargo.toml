@@ -3,16 +3,16 @@ name = "quorum"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "A small replicated key-value store with bugs planted in it, for comparing falsum cluster explore's modes"
+description = "A small replicated key-value store with bugs planted in it, for comparing falsim cluster explore's modes"
 publish = false
 
 [features]
-# Count the program's sanitizer edge counters in Falsum's coverage region
+# Count the program's sanitizer edge counters in Falsim's coverage region
 # (see sdk/rust/src/cov.rs); build with the flags nix/examples.nix passes.
-sancov = ["falsum-sdk/sancov"]
+sancov = ["falsim-sdk/sancov"]
 
 [dependencies]
-falsum-sdk = { version = "0.1.0", path = "../../../sdk/rust" }
+falsim-sdk = { version = "0.1.0", path = "../../../sdk/rust" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "macros"] }

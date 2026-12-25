@@ -1,6 +1,6 @@
 # The examples the tutorials use. mylib is a small C thread pool whose
 # shutdown test fails only under some thread interleavings: the Nix
-# tutorial builds it with `falsum check` and scrubs the failure.
+# tutorial builds it with `falsim check` and scrubs the failure.
 # philosophers is the dining philosophers, whose check deadlocks under
 # some interleavings and is ended by a timeout. bank loses a deposit to
 # two threads racing on one balance, config-reload has a reader process
@@ -8,7 +8,7 @@
 # signal that should wake it; each fails only under some interleavings.
 # hash-order's test expects a HashSet's order, which Rust draws from the
 # system's randomness, so it fails only under some seeds. bank-java is bank
-# as a JUnit 5 suite marked with the Falsum SDK's extension. counter loses
+# as a JUnit 5 suite marked with the Falsim SDK's extension. counter loses
 # a hit to two threads racing with no system call between read and store,
 # which only a schedule point reaches. tiles writes its pkg-config file's
 # Requires line from a Python set, in an order drawn from the hash seed,
@@ -25,7 +25,7 @@
     src = ../examples/mylib;
     makeFlags = [ "PREFIX=$(out)" ];
     doCheck = true;
-    meta.description = "A thread pool with a shutdown race, for the Falsum tutorials";
+    meta.description = "A thread pool with a shutdown race, for the Falsim tutorials";
   };
 
   philosophers = pkgs.stdenv.mkDerivation {

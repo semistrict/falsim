@@ -1,7 +1,7 @@
-# Kernel configuration for the Falsum guest, merged over x86_64_defconfig by
+# Kernel configuration for the Falsim guest, merged over x86_64_defconfig by
 # nix/kernel.nix. Most of it serves one of two ends: the run must be
 # deterministic, and a boot should cost as few exits as possible. The rest
-# is what a job needs of the kernel: debug information for `falsum gdb`,
+# is what a job needs of the kernel: debug information for `falsim gdb`,
 # and namespaces and networking for builds that start containers.
 
 # One vCPU, and a uniprocessor kernel: no other CPU to race with, and
@@ -9,10 +9,10 @@
 # another processor.
 # CONFIG_SMP is not set
 
-# The Falsum platform, and no other hypervisor's: KVM's paravirtual clock
+# The Falsim platform, and no other hypervisor's: KVM's paravirtual clock
 # reads host time.
 CONFIG_HYPERVISOR_GUEST=y
-CONFIG_FALSUM_GUEST=y
+CONFIG_FALSIM_GUEST=y
 # CONFIG_PARAVIRT is not set
 # CONFIG_KVM_GUEST is not set
 # CONFIG_XEN is not set
@@ -87,7 +87,7 @@ CONFIG_KVM_IOAPIC=y
 # CONFIG_KVM_XEN is not set
 # CONFIG_KVM_AMD_SEV is not set
 
-# The early serial console, for debugging a boot before the Falsum console
+# The early serial console, for debugging a boot before the Falsim console
 # registers.
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
@@ -120,7 +120,7 @@ CONFIG_PREEMPT_LAZY=y
 # No way for a root process to reach past the guest kernel: ioperm and
 # iopl would let it write the monitor's ports, and so records of its own
 # making into the trace, /dev/port the same, and kexec would replace the
-# guest kernel. A derivation with falsumBoot runs its builder as root.
+# guest kernel. A derivation with falsimBoot runs its builder as root.
 # Nothing in the guest's user space needs any of them.
 # CONFIG_X86_IOPL_IOPERM is not set
 # CONFIG_DEVPORT is not set
@@ -134,7 +134,7 @@ CONFIG_PREEMPT_LAZY=y
 # APIC's registers and arms the APIC's timer, which KVM runs on host
 # time: the count the process reads back differs from run to run, and so
 # does the instruction the timer's interrupt arrives at. Every job of
-# `falsum run` is root. Nothing in the guest's user space needs either
+# `falsim run` is root. Nothing in the guest's user space needs either
 # device.
 # CONFIG_X86_MSR is not set
 # CONFIG_DEVMEM is not set
@@ -168,7 +168,7 @@ CONFIG_CMDLINE="sysctl.vm.compaction_proactiveness=0 sysctl.vm.overcommit_memory
 
 # Paravirtual DRM/KMS framebuffer (/dev/dri/card0 + /dev/fb0) via mainline
 # simpledrm (supports both Wayland compositors and fbdev/X11 clients).
-# Kernel console stays on falsum_console (no framebuffer console).
+# Kernel console stays on falsim_console (no framebuffer console).
 CONFIG_DRM=y
 CONFIG_DRM_SIMPLEDRM=y
 CONFIG_DRM_FBDEV_EMULATION=y
@@ -178,7 +178,7 @@ CONFIG_INPUT_EVDEV=y
 # CONFIG_SOUND is not set
 # CONFIG_USB_SUPPORT is not set
 
-# DWARF and the kernel's gdb scripts, for `falsum gdb`. nix/kernel.nix
+# DWARF and the kernel's gdb scripts, for `falsim gdb`. nix/kernel.nix
 # moves them to the `debug` output; the vmlinux the VM boots carries none
 # of it.
 CONFIG_DEBUG_INFO_DWARF5=y
@@ -228,7 +228,7 @@ CONFIG_IP_NF_TARGET_REJECT=y
 CONFIG_IP6_NF_MATCH_RPFILTER=y
 CONFIG_IP6_NF_TARGET_REJECT=y
 
-# Docker in such a container, or on a system that falsumBoot boots. Its
+# Docker in such a container, or on a system that falsimBoot boots. Its
 # default bridge network writes the nat table through `iptables-nft`,
 # which needs the nat chain type of NFT_NAT: without it, `dockerd` cannot
 # make the network and does not start. The MASQUERADE rule of the network
@@ -257,7 +257,7 @@ CONFIG_CGROUP_BPF=y
 CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
 
 # Tools that NixOS tests use. bpftrace attaches to the system call trace
-# events of FTRACE_SYSCALLS. envfs is a FUSE file system; Falsum's init
+# events of FTRACE_SYSCALLS. envfs is a FUSE file system; Falsim's init
 # leaves /dev/fuse to root.
 CONFIG_FTRACE_SYSCALLS=y
 CONFIG_FUSE_FS=y

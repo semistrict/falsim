@@ -735,9 +735,9 @@ function LiveClusterPage() {
               <code className="text-sky-300">{status.grpcAddress}</code>
               <button
                 type="button"
-                title="Copy FALSUM_GRPC_TARGET env var for Python SDK / agent co-driving"
+                title="Copy FALSIM_GRPC_TARGET env var for Python SDK / agent co-driving"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(`FALSUM_GRPC_TARGET=${status.grpcAddress}`);
+                  void navigator.clipboard?.writeText(`FALSIM_GRPC_TARGET=${status.grpcAddress}`);
                   setCopiedAttach(true);
                   setTimeout(() => setCopiedAttach(false), 1600);
                 }}
@@ -1967,7 +1967,7 @@ function LiveClusterPage() {
                   <div className="max-h-72 overflow-auto rounded-md border border-border bg-[#08090d] divide-y divide-border/50 font-mono text-[11px]">
                     {journal.length === 0 ? (
                       <div className="p-6 text-center text-muted-foreground">
-                        No actions recorded yet. Drive the cluster from this UI or attach via FALSUM_GRPC_TARGET.
+                        No actions recorded yet. Drive the cluster from this UI or attach via FALSIM_GRPC_TARGET.
                       </div>
                     ) : (
                       journal.map((entry) => (

@@ -1,9 +1,9 @@
 # Nix build reference
 
-The flake exports `lib.x86_64-linux.inFalsum` and
-`lib.x86_64-linux.onFalsum`. Both take machine settings followed by a
+The flake exports `lib.x86_64-linux.inFalsim` and
+`lib.x86_64-linux.onFalsim`. Both take machine settings followed by a
 derivation. Start with the [deterministic derivations
-tutorial](tutorial-derivations.md) for an `inFalsum` example.
+tutorial](tutorial-derivations.md) for an `inFalsim` example.
 
 ## Machine settings
 
@@ -25,29 +25,29 @@ not count a source file dated after the VM's clock when it sets
 `SOURCE_DATE_EPOCH`.
 
 The `"branches"` clock needs an exact branch counter that the build can
-see inside Nix's sandbox. On NixOS, the `programs.falsum` module [sets
+see inside Nix's sandbox. On NixOS, the `programs.falsim` module [sets
 that up](pmu.md#every-boot-on-nixos). On another distribution, add the
 host's counter paths to `nix.conf`:
 
 ```
-extra-sandbox-paths = /run/falsum? /sys/bus/event_source? /sys/devices/cpu? /sys/devices/cpu_core? /sys/devices/cpu_atom? /sys/devices/cpu_lowpower?
+extra-sandbox-paths = /run/falsim? /sys/bus/event_source? /sys/devices/cpu? /sys/devices/cpu_core? /sys/devices/cpu_atom? /sys/devices/cpu_lowpower?
 ```
 
-On AMD, also run `sudo falsum pmu enable` after each boot. Running
-`sudo falsum pmu selftest` after that saves each build the self-test of
+On AMD, also run `sudo falsim pmu enable` after each boot. Running
+`sudo falsim pmu selftest` after that saves each build the self-test of
 the counter, which takes about one second.
 
-The settings are stored in the derivation's `falsumFlags`, with defaults
-written out. `falsum build` refuses a missing epoch, an automatic clock, a
+The settings are stored in the derivation's `falsimFlags`, with defaults
+written out. `falsim build` refuses a missing epoch, an automatic clock, a
 host CPU model, or an unspecified CPU vendor.
 
 ## Runtime identity
 
-Both functions add `falsumRuntime`, the store path of the Falsum package,
+Both functions add `falsimRuntime`, the store path of the Falsim package,
 to the derivation. The package pins the VM executable, kernel and initrd,
-so upgrading it changes the derivation and its output paths. `falsum
+so upgrading it changes the derivation and its output paths. `falsim
 build` refuses to run from another package and ignores the
-`FALSUM_KERNEL` and `FALSUM_INITRD` overrides.
+`FALSIM_KERNEL` and `FALSIM_INITRD` overrides.
 
 ## Store layers
 
@@ -57,9 +57,9 @@ layer:
 
 ```nix
 let
-  base = falsumLib.storeLayer "base" [ pkgs.python3 pkgs.coreutils ];
+  base = falsimLib.storeLayer "base" [ pkgs.python3 pkgs.coreutils ];
 in
-falsumLib.inFalsum { epoch = 1790985600; layers = [ base ]; } drv
+falsimLib.inFalsim { epoch = 1790985600; layers = [ base ]; } drv
 ```
 
 `storeLayer name rootPaths` packs the closure of `rootPaths` into an
@@ -67,9 +67,9 @@ image. The build's own image then holds only the paths that no layer
 holds. The builder sees every path of its layers in `/nix/store`,
 including paths its derivation does not name.
 
-`falsum nix`, `falsum run --store-path` and `falsum check` take the same
+`falsim nix`, `falsim run --store-path` and `falsim check` take the same
 images with `--layer IMAGE`. A run's identity includes the hash of each
-layer, and `falsum export` packs the layers with the run.
+layer, and `falsim export` packs the layers with the run.
 
 ## Containers
 
@@ -93,7 +93,7 @@ A build that needs more of the kernel gives a Kconfig fragment in
 `kernelConfig`, next to the machine settings:
 
 ```nix
-inFalsum {
+inFalsim {
   epoch = 1790985600;
   kernelConfig = ''
     CONFIG_WIREGUARD=y
@@ -101,23 +101,23 @@ inFalsum {
 } drv
 ```
 
-The fragment is merged over Falsum's own config, which it cannot change.
+The fragment is merged over Falsim's own config, which it cannot change.
 The guest has no modules, so a driver must be built in (`=y`), and the
-kernel build fails if a line does not take. Falsum tests only its own
+kernel build fails if a line does not take. Falsim tests only its own
 config, so the author of a fragment tests that the guest stays
-deterministic with it. For `onFalsum`, configure the external builder
-with `falsum.packages.x86_64-linux.falsum.withKernelConfig` of the same
+deterministic with it. For `onFalsim`, configure the external builder
+with `falsim.packages.x86_64-linux.falsim.withKernelConfig` of the same
 fragment.
 
 ## Boot a system
 
-A derivation can name a program in `falsumBoot`, by absolute path. The
+A derivation can name a program in `falsimBoot`, by absolute path. The
 program runs as PID 1 of the VM, and the builder runs as root next to it,
 so the builder can control the services of that system. For a NixOS
-system, import the flake's `nixosModules.falsumBoot` and set:
+system, import the flake's `nixosModules.falsimBoot` and set:
 
 ```nix
-falsumBoot = "${system.config.system.build.toplevel}/init";
+falsimBoot = "${system.config.system.build.toplevel}/init";
 ```
 
 The run ends when the builder does. A system that shuts down or reboots
@@ -126,15 +126,15 @@ without the builder's exit status.
 
 The builder is root of the VM, so it can forge what the host reports
 about the build: the exit status, the output hashes, and the answers of
-`falsum files` and `falsum cat`. [Design](design.md#root-in-a-build)
-lists what root can and cannot reach. A derivation with `falsumBoot`
+`falsim files` and `falsim cat`. [Design](design.md#root-in-a-build)
+lists what root can and cannot reach. A derivation with `falsimBoot`
 cannot also ask for the `uid-range` sandbox.
 
 ## The builder wrapper
 
-`inFalsum machine drv` replaces `drv`'s builder with a script that runs
-`falsum build` inside Nix's sandbox. The derivation remains `x86_64-linux`
-and asks for the `kvm` and `falsum-<vendor>` system features.
+`inFalsim machine drv` replaces `drv`'s builder with a script that runs
+`falsim build` inside Nix's sandbox. The derivation remains `x86_64-linux`
+and asks for the `kvm` and `falsim-<vendor>` system features.
 
 The guest store holds the input closure of the original builder.
 Host-specific `sandbox-paths` stay outside the guest. The build directory
@@ -144,14 +144,14 @@ because the VM has no network.
 
 ## The external builder
 
-`onFalsum machine drv` keeps the original builder and changes `system` to
-`x86_64-falsum-<vendor>`. Nix hands the build to the program configured in
+`onFalsim machine drv` keeps the original builder and changes `system` to
+`x86_64-falsim-<vendor>`. Nix hands the build to the program configured in
 its experimental
 [external-builders](https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-external-builders)
 setting, without its usual sandbox.
 
 ```nix
-falsum.lib.x86_64-linux.onFalsum {
+falsim.lib.x86_64-linux.onFalsim {
   epoch = 1790985600;
   clock = "exits";
   vendor = "amd";
@@ -159,40 +159,40 @@ falsum.lib.x86_64-linux.onFalsum {
 ```
 
 The daemon's administrator configures `nix.conf` with the store path of
-the Falsum package that the client's flake uses:
+the Falsim package that the client's flake uses:
 
 ```
 extra-experimental-features = external-builders
-external-builders = [{"systems":["x86_64-falsum-amd"],"program":"/nix/store/<hash>-falsum/bin/falsum","args":["build","--external-builder"]}]
+external-builders = [{"systems":["x86_64-falsim-amd"],"program":"/nix/store/<hash>-falsim/bin/falsim","args":["build","--external-builder"]}]
 ```
 
-If that package differs from the recipe's `falsumRuntime`, the build
+If that package differs from the recipe's `falsimRuntime`, the build
 fails with both paths in the error.
 
-Use `inFalsum` with a stock daemon. `onFalsum` requires the experimental
-interface on every builder, and nixpkgs does not treat the Falsum systems
+Use `inFalsim` with a stock daemon. `onFalsim` requires the experimental
+interface on every builder, and nixpkgs does not treat the Falsim systems
 as native platforms.
 
 ## Inspect and export a recorded build
 
-Nix removes an `inFalsum` build's recording with its sandbox. `falsum nix`
+Nix removes an `inFalsim` build's recording with its sandbox. `falsim nix`
 records a separate run that you can inspect:
 
 ```console
-$ falsum nix .#my-package --epoch 1790985600 --cpu v3-compat --clock exits
+$ falsim nix .#my-package --epoch 1790985600 --cpu v3-compat --clock exits
 ```
 
 This builds the original derivation. Its output paths and environment
-differ from the wrapped derivation's, so a failure in `inFalsum` may need
+differ from the wrapped derivation's, so a failure in `inFalsim` may need
 more work to reproduce here.
 
-`falsum files RUN STEP PATH` lists a directory of the run, and
-`falsum cat RUN STEP PATH --archive tar` streams its tree:
+`falsim files RUN STEP PATH` lists a directory of the run, and
+`falsim cat RUN STEP PATH --archive tar` streams its tree:
 
 ```sh
 set -o pipefail
 mkdir -p ./extracted
-falsum cat "$run" "$step" "$output" --archive tar | tar -xf - -C ./extracted
+falsim cat "$run" "$step" "$output" --archive tar | tar -xf - -C ./extracted
 ```
 
 The tar holds the path under its last component, with the VM's

@@ -1,5 +1,5 @@
 # The shell behind `nix develop`: the Rust toolchain from nixpkgs for
-# iterating with `cargo build` and `cargo test`, the tools falsum calls to
+# iterating with `cargo build` and `cargo test`, the tools falsim calls to
 # build input images, and the guest it boots, so `cargo run -- run ...`
 # works from a checkout exactly as the packaged command does.
 {
@@ -29,15 +29,15 @@ in
       ]
       ++ lib.optionals isLinux [ pkgs.erofs-utils ];
 
-      FALSUM_KERNEL = "${kernel}/${bootImage}";
-      FALSUM_INITRD = "${guest.initrd}/initrd";
-      FALSUM_KERNEL_DEBUG = "${kernel.debug}";
+      FALSIM_KERNEL = "${kernel}/${bootImage}";
+      FALSIM_INITRD = "${guest.initrd}/initrd";
+      FALSIM_KERNEL_DEBUG = "${kernel.debug}";
     }
     // lib.optionalAttrs (nixseparatedebuginfod2 != null) {
-      FALSUM_DEBUGINFOD = lib.getExe nixseparatedebuginfod2;
+      FALSIM_DEBUGINFOD = lib.getExe nixseparatedebuginfod2;
     }
     // lib.optionalAttrs (gdb != null) {
-      FALSUM_GDB = "${gdb}/bin/gdb";
+      FALSIM_GDB = "${gdb}/bin/gdb";
     }
   );
 

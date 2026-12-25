@@ -2,9 +2,9 @@
 """Guest workload for `examples/cluster/fdb_sim_primitives.py`.
 
 Exercises fault-domain metadata (`meta()`), clogged UDP burst delivery, vCPU
-pause/resume and dynamic monotonic clock stepping via `http://falsum`, and
+pause/resume and dynamic monotonic clock stepping via `http://falsim`, and
 two-stage `BUGGIFY` (`buggify()`) and `CODE_PROBE` (`probe()`), which are plain
-stores into the node's coverage region (`/dev/falsum-cov`), with no exit.
+stores into the node's coverage region (`/dev/falsim-cov`), with no exit.
 """
 
 import asyncio
@@ -13,14 +13,14 @@ import sys
 import time
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsum_pkg/falsum")
+pkg_dir = Path("/tmp/falsim_pkg/falsim")
 pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsum__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsum__")
+for src in sorted(Path("/build").glob("falsim__*.py")):
+    dst = pkg_dir / src.name.removeprefix("falsim__")
     dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsum_pkg")
+sys.path.insert(0, "/tmp/falsim_pkg")
 
-from falsum.guest import barrier, buggify, meta, probe, signal
+from falsim.guest import barrier, buggify, meta, probe, signal
 
 
 async def run_n1() -> None:
