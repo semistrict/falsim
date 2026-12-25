@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Pull commits from the semistrict/rewindvm fork into Falsum.
+"""Pull commits from upstream fzakaria/rewindvm into Falsum.
 
-Fetches commits from the source fork, strips any non-open-source or
-Falsum-owned packaging paths, translates file paths and identifiers to
-Falsum's layout while preserving checkpoint-rollback verbs and Antithesis
-symbols, and applies each commit via `git am` with a `Synced-From: <sha>`
-trailer.
+Fetches commits, strips any non-open-source or Falsum-owned packaging paths,
+translates file paths and identifiers to Falsum's layout while preserving
+checkpoint-rollback verbs and Antithesis symbols, and applies each commit via
+`git am --3way` with a `Synced-From: <sha>` trailer. The translated files a
+patch starts from are stored as Git blobs, so a commit that touches code
+Falsum changed too merges like any other, with conflict markers where needed.
+
+The first syncs came from the semistrict/rewindvm fork, which Falsum replaced
+and which is archived. Pass `--url` to read it.
 
 Examples:
-    # Preview new commits since the last synced commit (or fork base):
+    # Preview new commits since the last synced commit:
     python3 tools/sync_upstream.py --dry-run
 
-    # Pull all new commits from semistrict/rewindvm main onto the current branch:
+    # Pull all new commits from upstream main onto the current branch:
     python3 tools/sync_upstream.py
 
     # Pull a specific branch or commit range:
@@ -32,14 +36,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-DEFAULT_URL = "https://github.com/semistrict/rewindvm.git"
+DEFAULT_URL = "https://github.com/fzakaria/rewindvm.git"
 DEFAULT_BRANCH = "main"
-# Commit on semistrict/rewindvm from which Falsum hard-forked.
-DEFAULT_FORK_BASE = "b89d206409972b9b0159e64c77ad50166839717b"
+# Last upstream commit merged into the fork that Falsum started from.
+DEFAULT_FORK_BASE = "32f6f8b3"
 
+INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)( [0-7]+)?$")
 SYNCED_FROM_RE = re.compile(r"^Synced-From:\s*([0-9a-fA-F]{7,40})\s*$", re.MULTILINE)
 
 # Proprietary / commercial desktop-app / marketing-site paths that must NEVER
@@ -459,6 +466,32 @@ def translate_text(text: str) -> str:
     return text
 
 
+def translate_blob(content: bytes) -> bytes:
+    """Translate a whole file exactly as its lines are translated in a hunk."""
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return content
+    return "\n".join(translate_text(line) for line in text.split("\n")).encode("utf-8")
+
+
+def store_translated_blob(repo: Path, sha: str) -> str:
+    """Store the translation of blob `sha` in `repo` and return its object ID."""
+    if set(sha) == {"0"}:
+        return sha
+    content = subprocess.run(
+        ["git", "cat-file", "blob", sha], cwd=repo, capture_output=True, check=True
+    ).stdout
+    stored = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=repo,
+        input=translate_blob(content),
+        capture_output=True,
+        check=True,
+    ).stdout
+    return stored.decode("ascii").strip()
+
+
 def _unquote_git_path(raw: str) -> str:
     if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
         return raw[1:-1]
@@ -482,6 +515,7 @@ def _translate_diff_section(
     section_lines: list[str],
     *,
     include_packaging: bool,
+    store_blob: Callable[[str], str] | None = None,
 ) -> tuple[list[str] | None, str | None, str | None, list[str]]:
     """Translate one `diff --git ...` file section.
 
@@ -564,9 +598,16 @@ def _translate_diff_section(
                 else:
                     out.append(line)
                 continue
-            # Drop upstream `index <old>..<new>` lines because translated hunks
-            # target Falsum's tree rather than upstream's untranslated blobs.
-            if line.startswith("index "):
+            index = INDEX_RE.match(line)
+            if index:
+                # A binary patch needs the blobs upstream has. A text patch
+                # names translated blobs, which `git am --3way` merges from,
+                # and names none when there is no repository to store them in.
+                if is_binary:
+                    out.append(line)
+                elif store_blob is not None:
+                    old, new, mode = index.groups()
+                    out.append(f"index {store_blob(old)}..{store_blob(new)}{mode or ''}")
                 continue
             out.append(line)
             continue
@@ -608,8 +649,13 @@ def transform_mbox_patch(
     sha: str,
     *,
     include_packaging: bool,
+    store_blob: Callable[[str], str] | None = None,
 ) -> TransformedCommit:
-    """Transform a single `git format-patch` mbox string for Falsum."""
+    """Transform a single `git format-patch` mbox string for Falsum.
+
+    `store_blob` maps an upstream blob's ID to its translation's ID, so the
+    patch can be merged three ways.
+    """
     lines = mbox.splitlines()
 
     # Locate the separator line `---` between commit message and diff/stat.
@@ -702,7 +748,7 @@ def transform_mbox_patch(
 
     for sec in sections:
         translated_sec, kept, dropped, sec_warnings = _translate_diff_section(
-            sec, include_packaging=include_packaging
+            sec, include_packaging=include_packaging, store_blob=store_blob
         )
         warnings.extend(sec_warnings)
         if dropped is not None:
@@ -765,7 +811,7 @@ def fetch_upstream_tip(repo: Path, source: str, branch: str) -> str:
     target_ref = "refs/sync-upstream/tip"
     run_git(
         repo,
-        ["fetch", "--no-tags", source, f"refs/heads/{branch}:{target_ref}"],
+        ["fetch", "--no-tags", source, f"+refs/heads/{branch}:{target_ref}"],
         capture=False,
     )
     return run_git(repo, ["rev-parse", target_ref]).stdout.strip()
@@ -826,12 +872,12 @@ def ensure_clean_worktree(repo: Path) -> None:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Pull and translate commits from the semistrict/rewindvm fork into Falsum."
+        description="Pull and translate commits from upstream fzakaria/rewindvm into Falsum."
     )
     p.add_argument(
         "--url",
         default=DEFAULT_URL,
-        help=f"Upstream fork URL to fetch from (default: {DEFAULT_URL})",
+        help=f"Repository URL to fetch from (default: {DEFAULT_URL})",
     )
     p.add_argument(
         "--remote",
@@ -925,10 +971,13 @@ def main(argv: list[str]) -> int:
     for sha in shas:
         mbox = run_git(
             repo,
-            ["format-patch", "-1", "--binary", "--stdout", sha],
+            ["format-patch", "-1", "--binary", "--full-index", "--stdout", sha],
         ).stdout
         tc = transform_mbox_patch(
-            mbox, sha, include_packaging=args.include_packaging
+            mbox,
+            sha,
+            include_packaging=args.include_packaging,
+            store_blob=None if args.dry_run else partial(store_translated_blob, repo),
         )
         transformed.append(tc)
 
@@ -977,9 +1026,7 @@ def main(argv: list[str]) -> int:
             p.write_text(tc.patch_text, encoding="utf-8")
             patch_files.append(str(p))
 
-        am_args = ["am"]
-        if args.reject:
-            am_args.append("--reject")
+        am_args = ["am", "--reject" if args.reject else "--3way"]
         am_args.extend(patch_files)
         print(f"Applying {len(patch_files)} translated commit(s) via git {' '.join(am_args[:2])} ...")
         am = run_git(repo, am_args, check=False, capture=False)
