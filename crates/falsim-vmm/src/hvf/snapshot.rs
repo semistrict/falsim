@@ -661,8 +661,9 @@ impl Machine {
     }
 
     /// Invalidates all guest Stage-1 (and EL2/Stage-2 when `el2_enabled`) TLB
-    /// entries for this VMID by running the read-only monitor-private `TLBI`
-    /// trampoline with MMU disabled and DAIF masked before restoring registers.
+    /// entries for this VMID, and the instruction cache, by running the
+    /// read-only monitor-private `TLBI` trampoline with MMU disabled and DAIF
+    /// masked before restoring registers.
     fn flush_guest_tlb(&mut self) -> Result<()> {
         use crate::hvf::cpu::{
             CPSR_EL1H_DAIF_MASKED, CPSR_EL2H_DAIF_MASKED, HCR_EL2_RW, SCTLR_EL1_RESET,

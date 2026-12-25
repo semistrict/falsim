@@ -2327,6 +2327,39 @@ mod tests {
         assert_eq!(read_dist_u32(cold_gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
     }
 
+    #[test]
+    fn kvm_arm64_in_place_restore_runs_the_restored_code() {
+        const SYS_MAIR_EL1: u64 = cpu::sys_reg(3, 0, 10, 2, 0);
+        const fn general(n: u32) -> u64 {
+            cpu::core_reg(n as u64 * 2)
+        }
+
+        crate::arm64::icache_tests::in_place_restore_runs_the_restored_code(
+            &test_config(),
+            |m, regs| {
+                cpu::setup_boot_vcpu(&m.vcpu, regs.entry, 0).unwrap();
+                let system = [
+                    (SYS_MAIR_EL1, regs.mair),
+                    (cpu::SYS_TCR_EL1, regs.tcr),
+                    (cpu::SYS_TTBR0_EL1, regs.ttbr0),
+                    (cpu::SYS_TTBR1_EL1, 0),
+                    (cpu::SYS_SCTLR_EL1, regs.sctlr),
+                ];
+                let general = regs.general.map(|(n, value)| (general(n), value));
+                for (reg, value) in system.into_iter().chain(general) {
+                    m.vcpu.set_one_reg(reg, &value.to_le_bytes()).unwrap();
+                }
+                let _ = m.drain_dirty_log().unwrap();
+            },
+            |m| {
+                let mut x8 = [0; 8];
+                m.vcpu.get_one_reg(general(8), &mut x8).unwrap();
+                u64::from_le_bytes(x8)
+            },
+        )
+        .unwrap();
+    }
+
     /// Rewinding or restoring an ARM64 KVM guest in place reuses the VMID, and
     /// `KVM_SET_ONE_REG` does not issue `TLBI VMALLE1IS`. When the dirty log is
     /// empty at falsim time (for example after an intermediate checkpoint and
