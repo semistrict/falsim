@@ -4,7 +4,7 @@
 //! The first lookup on a machine can wait a minute while the session's
 //! debuginfod server fetches a library's DWARF or its sources from a
 //! binary cache. gdb says "Downloading ..." only once the server answers,
-//! after that wait, so rewind reads the client's own log instead: with
+//! after that wait, so falsim reads the client's own log instead: with
 //! `DEBUGINFOD_VERBOSE` set, libdebuginfod writes each URL it asks to
 //! standard error before it waits, whatever gdb is capturing at the time.
 //! A file already in the client's cache is never asked for, so nothing is

@@ -69,7 +69,7 @@ struct Cli {
         value_name = "HOW"
     )]
     progress: progress::Format,
-    /// Whether to color what rewind prints: verdicts green when the same
+    /// Whether to color what falsim prints: verdicts green when the same
     /// and red when they differ, the left run amber and the right blue.
     ///
     /// Auto colors a terminal, unless NO_COLOR is set or TERM is dumb, and
@@ -124,7 +124,7 @@ enum Generate {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// A man page for rewind and one for each of its commands, in DIR.
+    /// A man page for falsim and one for each of its commands, in DIR.
     Man { dir: PathBuf },
 }
 
@@ -189,7 +189,7 @@ enum Command {
     /// source files cached for runs that are gone, and the debug info and
     /// sources `falsim gdb` sessions downloaded, which the next session
     /// fetches again as it needs. Refused, removing nothing, while another
-    /// rewind process is packing an image, executing a run, has a shell
+    /// falsim process is packing an image, executing a run, has a shell
     /// open or has the page store open.
     Gc(cmd::remove::GcArgs),
     /// Print a file as it was at a step of a run.
@@ -306,7 +306,7 @@ enum Command {
     /// host's CPU, kernel and KVM, and what `falsim doctor` and `falsim
     /// replay` find, with the paths under your home directory left out;
     /// and the run's trace-only .fls, small enough to attach, which holds
-    /// its command, environment and output. rewind uploads nothing: attach
+    /// its command, environment and output. falsim uploads nothing: attach
     /// what you choose to share. --replayable also writes the export
     /// another machine can replay, for when a maintainer asks for it.
     Bugreport(cmd::bugreport::BugreportArgs),

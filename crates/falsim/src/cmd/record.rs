@@ -2053,7 +2053,7 @@ fn resolve_clock(home: &Home, guest: &Guest, arg: ClockArg) -> Result<falsim_vmm
         vendor
             .event()
             .map(ClockSource::Branches)
-            .context("this CPU has no branch counter rewind knows")
+            .context("this CPU has no branch counter falsim knows")
     };
     match arg {
         ClockArg::Exits => Ok(ClockSource::Exits),

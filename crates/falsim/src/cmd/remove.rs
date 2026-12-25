@@ -215,7 +215,7 @@ pub(crate) fn gc(home: &Home, args: GcArgs) -> Result<ExitCode> {
     );
     if garbage.unreadable_keyframes > 0 {
         eprintln!(
-            "{} {} keyframes do not read back, as from another build of rewind; \
+            "{} {} keyframes do not read back, as from another build of falsim; \
                  the pages only they name were not kept",
             crate::color::stderr().prefix(),
             garbage.unreadable_keyframes

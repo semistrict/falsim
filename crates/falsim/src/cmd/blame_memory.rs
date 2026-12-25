@@ -159,7 +159,7 @@ pub(crate) fn blame(home: &Home, asked: Asked<'_>) -> Result<ExitCode> {
             .values
             .iter()
             .map(|w| Value {
-                address: parse_hex(&w.address).expect("an address rewind wrote"),
+                address: parse_hex(&w.address).expect("an address falsim wrote"),
                 len: w.size,
             })
             .collect(),

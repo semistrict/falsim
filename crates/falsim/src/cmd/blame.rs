@@ -159,7 +159,7 @@ const PROBE_OVERHEAD_SECS: f64 = 1.0;
 const LONG_REPLAYS: (f64, f64) = (3.0, 5.0);
 
 /// How to avoid replaying, for the last line of the warning.
-const RECORD_AGAIN: &str = "Runs recorded with this version of rewind have the records, but a \
+const RECORD_AGAIN: &str = "Runs recorded with this version of falsim have the records, but a \
      new recording may not show the same difference.";
 
 /// The warning `blame` prints before it forks runs that have no read and
@@ -1755,7 +1755,7 @@ mod tests {
         assert!(warning.contains("about 2 to 3 min"), "{warning}");
         // Records are not a run input: new runs have them, with no flag.
         assert!(
-            warning.contains("recorded with this version of rewind"),
+            warning.contains("recorded with this version of falsim"),
             "{warning}"
         );
         assert!(!warning.contains("--record-io"), "{warning}");

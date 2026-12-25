@@ -665,7 +665,7 @@ pub(crate) fn end_step(run: &Run) -> Result<u64> {
 
 /// The command that runs property script `path` on `run`: the run, the
 /// unperturbed run and the step to read files at in its environment, the
-/// same Falsim home, and this rewind first on PATH, so the `falsim` it
+/// same Falsim home, and this falsim first on PATH, so the `falsim` it
 /// calls reads the same runs.
 fn script_command(path: &Path, home: &Home, run: &Run, base_id: &str, end: u64) -> Result<Command> {
     let mut command = Command::new(path);
@@ -677,7 +677,7 @@ fn script_command(path: &Path, home: &Home, run: &Run, base_id: &str, end: u64) 
         .stdin(Stdio::null());
 
     // This falsim's directory first on PATH.
-    let exe = std::env::current_exe().context("finding this rewind")?;
+    let exe = std::env::current_exe().context("finding this falsim")?;
     if let Some(dir) = exe.parent() {
         let rest = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(

@@ -307,7 +307,7 @@ pub struct Manifest {
     /// For a fork, the step where its trace first differs from its
     /// parent's; absent when the two are identical.
     pub first_difference: Option<u64>,
-    /// The rewind that recorded the run, as [`crate::VERSION`] names it.
+    /// The falsim that recorded the run, as [`crate::VERSION`] names it.
     pub recorded_by: String,
 }
 
