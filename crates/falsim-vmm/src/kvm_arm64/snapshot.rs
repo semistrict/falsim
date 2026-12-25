@@ -1059,9 +1059,9 @@ impl Machine {
         self.apply_state_with_shared(cpu, irqchips, devices, None)
     }
 
-    /// Invalidates all guest Stage-1 TLB entries cached under this VMID by
-    /// running the read-only monitor-private `TLBI` trampoline with MMU off and
-    /// DAIF masked before restoring vCPU registers.
+    /// Invalidates all guest Stage-1 TLB entries cached under this VMID, and
+    /// the instruction cache, by running the read-only monitor-private `TLBI`
+    /// trampoline with MMU off and DAIF masked before restoring vCPU registers.
     fn flush_guest_tlb(&mut self) -> Result<()> {
         use crate::arm64::layout::{TLBI_EXIT_IPA, TLBI_TRAMPOLINE_IPA};
         use crate::kvm_arm64::cpu::{
