@@ -1,7 +1,8 @@
-diff -ruN a/fs/file_table.c b/fs/file_table.c
---- a/fs/file_table.c	2026-10-21 18:17:25.227597226 -0700
-+++ b/fs/file_table.c	2026-10-21 18:17:43.464994687 -0700
-@@ -215,6 +215,9 @@
+diff --git a/fs/file_table.c b/fs/file_table.c
+index 666104f6ef4c..8fff1861bc13 100644
+--- a/fs/file_table.c
++++ b/fs/file_table.c
+@@ -215,6 +215,9 @@ static int init_file(struct file *f, int flags, const struct cred *cred)
  #ifdef CONFIG_EPOLL
  	f->f_ep		= NULL;
  #endif
@@ -11,7 +12,7 @@ diff -ruN a/fs/file_table.c b/fs/file_table.c
  
  	f->f_iocb_flags = 0;
  	f->f_pos	= 0;
-@@ -502,6 +505,7 @@
+@@ -502,6 +505,7 @@ static void __fput(struct file *file)
  	 */
  	eventpoll_release(file);
  	locks_remove_file(file);
@@ -19,10 +20,11 @@ diff -ruN a/fs/file_table.c b/fs/file_table.c
  
  	security_file_release(file);
  	if (unlikely(file->f_flags & FASYNC)) {
-diff -ruN a/fs/readdir.c b/fs/readdir.c
---- a/fs/readdir.c	2026-10-21 18:17:25.227550649 -0700
-+++ b/fs/readdir.c	2026-10-21 18:18:06.790771661 -0700
-@@ -118,6 +118,194 @@
+diff --git a/fs/readdir.c b/fs/readdir.c
+index f2288841337a..67cf808c7c42 100644
+--- a/fs/readdir.c
++++ b/fs/readdir.c
+@@ -123,6 +123,194 @@ out:
  }
  EXPORT_SYMBOL(iterate_dir);
  
@@ -217,7 +219,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  /*
   * POSIX says that a dirent name cannot contain NULL or a '/'.
   *
-@@ -226,7 +414,7 @@
+@@ -231,7 +419,7 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
  	if (fd_empty(f))
  		return -EBADF;
  
@@ -226,7 +228,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (buf.result)
  		error = buf.result;
  
-@@ -316,7 +504,7 @@
+@@ -321,7 +509,7 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
  	if (fd_empty(f))
  		return -EBADF;
  
@@ -235,7 +237,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (error >= 0)
  		error = buf.error;
  	if (buf.prev_reclen) {
-@@ -396,7 +584,7 @@
+@@ -401,7 +589,7 @@ SYSCALL_DEFINE3(getdents64, unsigned int, fd,
  	if (fd_empty(f))
  		return -EBADF;
  
@@ -244,7 +246,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (error >= 0)
  		error = buf.error;
  	if (buf.prev_reclen) {
-@@ -473,7 +661,7 @@
+@@ -478,7 +666,7 @@ COMPAT_SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
  	if (fd_empty(f))
  		return -EBADF;
  
@@ -253,7 +255,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (buf.result)
  		error = buf.result;
  
-@@ -556,7 +744,7 @@
+@@ -561,7 +749,7 @@ COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,
  	if (fd_empty(f))
  		return -EBADF;
  
@@ -262,21 +264,22 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (error >= 0)
  		error = buf.error;
  	if (buf.prev_reclen) {
-diff -ruN a/include/linux/fs.h b/include/linux/fs.h
---- a/include/linux/fs.h	2026-10-21 18:17:25.225479895 -0700
-+++ b/include/linux/fs.h	2026-10-21 18:17:25.246402242 -0700
-@@ -1284,6 +1284,10 @@
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 016eeea5da5b..7c8710655183 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1288,6 +1288,10 @@ struct file {
+ 	errseq_t			f_sb_err;
  #ifdef CONFIG_EPOLL
  	struct hlist_head		*f_ep;
- #endif
++#endif
 +#ifdef CONFIG_FALSIM_GUEST
 +	/* A directory's entries in the order falsum.dirents= gives them. */
 +	struct falsim_dirents		*f_falsim_dirents;
-+#endif
+ #endif
  	union {
  		struct callback_head	f_task_work;
- 		struct llist_node	f_llist;
-@@ -3207,6 +3211,11 @@
+@@ -3241,6 +3245,11 @@ const char *simple_get_link(struct dentry *, struct inode *,
  extern const struct inode_operations simple_symlink_inode_operations;
  
  extern int iterate_dir(struct file *, struct dir_context *);

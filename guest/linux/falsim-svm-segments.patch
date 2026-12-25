@@ -1,6 +1,6 @@
 --- a/arch/x86/kvm/svm/svm.c	2026-12-25 21:47:30
 +++ b/arch/x86/kvm/svm/svm.c	2026-12-25 21:47:30
-@@ -1454,6 +1454,70 @@
+@@ -1495,6 +1495,70 @@
  #else
  static void svm_srso_vm_init(void) { }
  static void svm_srso_vm_destroy(void) { }
@@ -71,7 +71,7 @@
  #endif
  
  static void svm_prepare_switch_to_guest(struct kvm_vcpu *vcpu)
-@@ -1472,6 +1536,10 @@
+@@ -1513,6 +1577,10 @@
  	 * or subsequent vmload of host save area.
  	 */
  	vmsave(sd->save_area_pa);
@@ -82,7 +82,7 @@
  	if (is_sev_es_guest(vcpu))
  		sev_es_prepare_switch_to_guest(svm, sev_es_host_save_area(sd));
  
-@@ -4602,6 +4670,12 @@
+@@ -4748,6 +4816,12 @@
  		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
  
  	svm_vcpu_enter_exit(vcpu, enter_flags);
@@ -93,5 +93,5 @@
 +	}
 +#endif
  
- 	if (!static_cpu_has(X86_FEATURE_V_SPEC_CTRL))
+ 	if (!cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
  		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);

@@ -57,7 +57,7 @@ CONFIG_MEMORY_HOTREMOVE=y
 CONFIG_ZONE_DEVICE=y
 CONFIG_DAX=y
 CONFIG_FS_DAX=y
-CONFIG_FUSE_DAX=y
+CONFIG_FUSE_VDAX=y
 CONFIG_USERFAULTFD=y
 CONFIG_PTE_MARKER_UFFD_WP=y
 CONFIG_CROSS_MEMORY_ATTACH=y
@@ -106,7 +106,7 @@ CONFIG_PREEMPT_LAZY=y
 # table entry looking for a page both writable and executable, and warns
 # of any. The walk is a check on the kernel's own page tables, which do
 # not change between boots, and costs host time on every one.
-# CONFIG_DEBUG_WX is not set
+# CONFIG_CHECK_WX is not set
 
 # kexec_file_load would replace the guest kernel. x86_64_defconfig
 # leaves it out. The line says so here, so that a fragment merged over

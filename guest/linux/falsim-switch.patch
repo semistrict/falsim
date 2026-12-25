@@ -1,6 +1,33 @@
---- a/kernel/sched/features.h	2026-09-25 07:37:14.000000000 -0700
-+++ b/kernel/sched/features.h	2026-11-07 17:36:44.240884054 -0800
-@@ -65,7 +65,14 @@
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 4fa1c4b37a67..ef513f1ff0db 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -13,6 +13,9 @@
+ #include <linux/hrtimer_api.h>
+ #include <linux/ktime_api.h>
+ #include <linux/sched/signal.h>
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ #include <linux/syscalls_api.h>
+ #include <linux/debug_locks.h>
+ #include <linux/prefetch.h>
+@@ -5458,6 +5461,10 @@ static struct rq *finish_task_switch(struct task_struct *prev)
+ 	finish_task(prev);
+ 	tick_nohz_task_switch();
+ 	finish_lock_switch(rq);
++#ifdef CONFIG_FALSIM_GUEST
++	/* The switch is an exit: the monitor and the trace see every one. */
++	falsim_switch(current);
++#endif
+ 	finish_arch_post_lock_switch();
+ 	kcov_finish_switch(current);
+ 	/*
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 8f0dee8fc475..2afe576902a4 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -65,7 +65,14 @@ SCHED_FEAT(PARANOID_AVG, false)
   */
  SCHED_FEAT(WAKEUP_PREEMPTION, true)
  
@@ -16,26 +43,3 @@
  SCHED_FEAT(HRTICK, true)
  SCHED_FEAT(HRTICK_DL, true)
  #else
---- a/kernel/sched/core.c	2026-09-25 07:37:14.000000000 -0700
-+++ b/kernel/sched/core.c	2026-11-07 17:36:44.242077058 -0800
-@@ -13,6 +13,9 @@
- #include <linux/hrtimer_api.h>
- #include <linux/ktime_api.h>
- #include <linux/sched/signal.h>
-+#ifdef CONFIG_FALSIM_GUEST
-+#include <asm/hypervisor.h>
-+#endif
- #include <linux/syscalls_api.h>
- #include <linux/debug_locks.h>
- #include <linux/prefetch.h>
-@@ -5381,6 +5384,10 @@
- 	finish_task(prev);
- 	tick_nohz_task_switch();
- 	finish_lock_switch(rq);
-+#ifdef CONFIG_FALSIM_GUEST
-+	/* The switch is an exit: the monitor and the trace see every one. */
-+	falsim_switch(current);
-+#endif
- 	finish_arch_post_lock_switch();
- 	kcov_finish_switch(current);
- 	/*

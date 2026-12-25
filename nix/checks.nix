@@ -1574,11 +1574,11 @@ in
       # Fragments the configure phase must refuse, each with a line its
       # log must hold: one that turns on SMP, which guest/linux/config
       # turns off, one that asks for a module in a kernel without
-      # modules, a misspelt symbol on a last line without a newline,
-      # lines that are not Kconfig (one in the form of nixpkgs' kernel
-      # `extraConfig`, and an indented one), and two that would let a
-      # root process replace or write the guest kernel: kexec_file_load,
-      # and /dev/mem.
+      # modules, a misspelt symbol on a last line without a newline, a
+      # symbol to leave off that Linux renamed, lines that are not Kconfig
+      # (one in the form of nixpkgs' kernel `extraConfig`, and an indented
+      # one), and two that would let a root process replace or write the
+      # guest kernel: kexec_file_load, and /dev/mem.
       refused = {
         smp = {
           fragment = "CONFIG_SMP=y\n";
@@ -1591,6 +1591,10 @@ in
         last-line = {
           fragment = "CONFIG_WIREGAURD=y";
           says = "config did not take: CONFIG_WIREGAURD=y";
+        };
+        renamed = {
+          fragment = "# CONFIG_DEBUG_WX is not set\n";
+          says = "no such symbol: # CONFIG_DEBUG_WX is not set";
         };
         nixpkgs-form = {
           fragment = "WIREGUARD y\n";

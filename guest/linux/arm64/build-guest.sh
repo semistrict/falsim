@@ -2,7 +2,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-LINUX_SRC="${1:-/work/linux-build/linux-7.2.15}"
+LINUX_VERSION="$(cat "$REPO_ROOT/guest/linux/version")"
+LINUX_SRC="${1:-/work/linux-build/linux-$LINUX_VERSION}"
 OUT_DIR="${2:-/work/linux-build/arm64-out}"
 
 mkdir -p "$OUT_DIR"
@@ -26,7 +27,7 @@ cp "$REPO_ROOT/guest/linux/falsim_common.h" "$LINUX_SRC/arch/arm64/kernel/falsim
 cp "$REPO_ROOT/guest/linux/falsim_common.c" "$LINUX_SRC/arch/arm64/kernel/falsim_common.c"
 cp "$REPO_ROOT/guest/linux/arm64/falsim.c" "$LINUX_SRC/arch/arm64/kernel/falsim.c"
 
-echo "=== 2. Configuring & building ARM64 Linux 7.2.15 Image ==="
+echo "=== 2. Configuring & building ARM64 Linux $LINUX_VERSION Image ==="
 cd "$LINUX_SRC"
 export KBUILD_BUILD_USER=falsim
 export KBUILD_BUILD_HOST=falsim

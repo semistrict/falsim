@@ -16,7 +16,7 @@ Linux 7.1.
 
 | Piece              | Where                            | What it does                                                                                      |
 | ------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Guest kernel patch | `guest/linux/falsim-guest.patch` | A "Falsim" x86 hypervisor platform in Linux 7.2: virtual clock and timer, idle as an exit, events |
+| Guest kernel patch | `guest/linux/falsim-guest.patch` | A "Falsim" x86 hypervisor platform in Linux 7.4: virtual clock and timer, idle as an exit, events |
 | Guest init         | `crates/falsim-init`             | PID 1: mounts the input image, runs the job, reports its exit status and output hashes            |
 | Monitor            | `crates/falsim-vmm`              | One vCPU on KVM: boots the kernel, handles exits, owns time and interrupts, takes keyframes       |
 | Trace              | `crates/falsim-trace`            | Decodes guest records into events and answers questions about a run at a step                     |
@@ -193,7 +193,7 @@ stops when either does not replay exactly, since then no schedule does.
 
 ### The guest kernel
 
-The kernel is upstream Linux 7.2 with the patches in `guest/linux/` and a
+The kernel is upstream Linux 7.4 with the patches in `guest/linux/` and a
 small config, built by `nix/kernel.nix`, which says what each patch is for.
 `falsim-dirents.patch` changes the order directories list in when the
 command line asks for it (see [Directory order](#directory-order)).
@@ -1778,7 +1778,7 @@ test suite wakes thousands of timers, 18%.
 Before interface 5, switches were not recorded, and `falsim threads`
 replayed the window one step at a time, reading `current_task` from guest
 memory at each exit. That saw a switch only when an exit followed it, and
-most switches made an exit only by accident: Linux 7.2 turns the
+most switches made an exit only by accident: upstream Linux turns the
 scheduler's high-resolution tick on by default, and `hrtick_schedule_exit`
 reads the clock at the end of every switch once the hrtimer subsystem is in
 high-resolution mode, which it enters at the first periodic tick, 10 ms of
