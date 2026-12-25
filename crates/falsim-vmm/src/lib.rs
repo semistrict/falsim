@@ -4951,11 +4951,15 @@ mod machine_tests {
         m.rewind_local(here).unwrap();
         let after = captured(&m);
 
-        // The guest is in L2, and its TR shows that the restore did change
-        // what KVM holds; that alone must not count as a difference.
-        let raw = |k: &snapshot::Keyframe| k.nested_state().unwrap().to_vec();
-        assert_eq!(raw(&before).len(), X86_NESTED_STATE_VMCS12_LEN);
-        assert_ne!(raw(&before), raw(&after), "the CPU kept what KVM showed");
+        // The guest is in L2, and the restore did mark its TR busy in the
+        // save area KVM holds; that alone must not count as a difference.
+        const TR_ATTRIBUTES: usize = X86_NESTED_STATE_HDR_LEN + 0x492;
+        let tr = |k: &snapshot::Keyframe| {
+            let nested = k.nested_state().unwrap();
+            assert_eq!(nested.len(), X86_NESTED_STATE_VMCS12_LEN);
+            nested[TR_ATTRIBUTES]
+        };
+        assert_eq!((tr(&before), tr(&after)), (0x89, 0x8b));
         assert_eq!(before.state_differences(&after).unwrap(), []);
     }
 

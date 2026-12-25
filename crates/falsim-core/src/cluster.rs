@@ -3871,12 +3871,11 @@ impl ClusterRun {
                     &recorded_mem,
                     &replayed_mem,
                 )? {
-                    let pages = self.describe_differing_pages(
-                        home,
-                        &mut cluster,
-                        &recorded_mem,
-                        &replayed_mem,
-                    )?;
+                    let pages = self
+                        .describe_differing_pages(home, &mut cluster, &recorded_mem, &replayed_mem)
+                        .unwrap_or_else(|e| {
+                            format!("\n  the bytes that differ cannot be shown: {e:#}")
+                        });
                     machine_diff = Some(diff + &pages);
                 }
             }
@@ -3946,9 +3945,13 @@ impl ClusterRun {
         })
     }
 
-    /// The first pages of guest RAM that differ on each live node, a line
-    /// each: where the replayed node has the page, and the bytes on both
-    /// sides. Empty when no node's RAM differs.
+    /// The first pages of guest RAM that differ on each node, a line each,
+    /// with the bytes on both sides. Empty when no node's RAM differs.
+    ///
+    /// The replay's captures keep only hashes, so this captures the cluster
+    /// once more for the contents. Every node stays where it runs, and the
+    /// replay goes on as it would have; its later captures would lack a
+    /// parent, but a replay compares nothing after its first difference.
     fn describe_differing_pages(
         &self,
         home: &Home,
@@ -3957,30 +3960,32 @@ impl ClusterRun {
         replayed: &[crate::keyframes::Memory],
     ) -> Result<String> {
         const SHOWN_PAGES: usize = 4;
+        let differing: Vec<_> = recorded
+            .iter()
+            .zip(replayed)
+            .map(|(recorded, replayed)| {
+                let mut pages = recorded.differing(replayed);
+                pages.truncate(SHOWN_PAGES);
+                pages
+            })
+            .collect();
+        if differing.iter().all(Vec::is_empty) {
+            return Ok(String::new());
+        }
+
+        let wanted = differing.iter().flatten().map(|(_, _, replayed)| *replayed);
+        let mut captured = crate::state::CollectPages::wanting(wanted);
+        cluster.keyframe(&mut captured, None, &vec![None; self.manifest.nodes.len()])?;
         let store = Store::open(&home.store()).ok();
         let mut out = String::new();
-        for (idx, node) in self.manifest.nodes.iter().enumerate() {
-            let pages: Vec<(u32, [u8; 32])> = recorded[idx]
-                .differing(&replayed[idx])
-                .into_iter()
-                .take(SHOWN_PAGES)
-                .map(|(page, recorded, _)| (page, recorded))
-                .collect();
-            if pages.is_empty() {
-                continue;
-            }
-            let Some(machine) = cluster.node_machine_mut(idx) else {
-                continue;
-            };
-            let describer = crate::state::PageDescriber {
-                store: store.as_ref(),
-                system_map: fs::read_to_string(
-                    node.spec.kernel.with_file_name(crate::run::SYSTEM_MAP),
-                )
-                .ok(),
-            };
-            for page in describer.describe(machine, &pages)? {
-                out.push_str(&format!("\n  node {} page {page}", node.name));
+        for (node, pages) in self.manifest.nodes.iter().zip(&differing) {
+            for (page, recorded, replayed) in pages {
+                out.push_str(&format!("\n  node {} page {page:#x}", node.name));
+                let runs =
+                    crate::state::differing_bytes(store.as_ref(), recorded, &captured, replayed);
+                for run in runs.iter().flatten() {
+                    out.push_str(&format!(", {run}"));
+                }
             }
         }
         Ok(out)

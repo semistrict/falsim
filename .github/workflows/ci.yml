@@ -48,6 +48,8 @@ jobs:
   # A Falsim node that runs KVM guests of its own, on this runner's KVM. Every
   # other job skips these tests, since they need the guest kernel. Here a
   # missing requirement fails: see FALSIM_REQUIRE_NESTED_KVM in the tests.
+  # GitHub gives no choice of CPU. The tests of a cluster run on AMD and Intel,
+  # the two that write their own VMCB on AMD only; the job warns without it.
   nested-kvm:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -68,6 +70,9 @@ jobs:
         run: |
           lscpu | grep -E 'Model name|Virtualization|Hypervisor'
           grep -H . /sys/module/kvm_*/parameters/nested
+          if [ ! -e /sys/module/kvm_amd ]; then
+            echo "::warning::This runner is not AMD, so the SVM tests skip. Rerun this job for a change to nested SVM."
+          fi
 
       - uses: cachix/install-nix-action@v31
         with:
