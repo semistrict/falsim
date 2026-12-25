@@ -83,10 +83,10 @@ for probe in "$@"; do
 JOB
 
     # Hold the archive timestamps fixed across separate invocations.
-    touch -d @1 "$scratch"/{rewind,rewind/job.json,probe}
+    touch -d @1 "$scratch"/{falsum,falsum/job.json,probe}
     cp "$FALSUM_INITRD" "$FIXED_INITRD"
     chmod u+w "$FIXED_INITRD"
-    (cd "$scratch" && printf '%s\n' rewind rewind/job.json probe |
+    (cd "$scratch" && printf '%s\n' falsum falsum/job.json probe |
         cpio --quiet --reproducible --owner=0:0 -o -H newc >> "$FIXED_INITRD")
     timeout 180 cargo test -p falsum-vmm fixed_preemption -- --ignored --nocapture
 done

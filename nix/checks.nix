@@ -3367,7 +3367,7 @@ in
     pkgs.runCommand "falsum-store-path-command"
       {
         nativeBuildInputs = [
-          rewind
+          falsum
           pkgs.nix
           pkgs.jq
         ];
