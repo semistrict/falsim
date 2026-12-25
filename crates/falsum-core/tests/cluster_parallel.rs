@@ -2686,6 +2686,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         n0.files = vec![falsum_trace::cluster::NodeFileSpec {
             path: "/tmp/schedule_irq_determinism.sh".into(),
             contents: GUEST_SCRIPT.into(),
+            mode: None,
         }];
         let spec = ClusterSpecFile {
             name: format!("sched-irq-det-{schedule}"),
@@ -2765,12 +2766,14 @@ fn non_zero_schedule_keyframe_replay_determinism() {
     svc.files = vec![falsum_trace::cluster::NodeFileSpec {
         path: "/tmp/schedule_irq_net_peer.sh".into(),
         contents: PEER_SCRIPT.into(),
+        mode: None,
     }];
     let mut drv = node_spec("driver", "10.0.0.2", "driver", "true", 0, 0);
     drv.command = vec!["/bin/sh".into(), "/tmp/schedule_irq_net_driver.sh".into()];
     drv.files = vec![falsum_trace::cluster::NodeFileSpec {
         path: "/tmp/schedule_irq_net_driver.sh".into(),
         contents: DRIVER_SCRIPT.into(),
+        mode: None,
     }];
     let net_spec = ClusterSpecFile {
         name: "sched-irq-net-det".into(),
