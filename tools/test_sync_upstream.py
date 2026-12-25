@@ -217,6 +217,42 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             self.assertIn(f"Synced-From: {c1_sha}", log_msg)
             self.assertIn("Omitted-Paths: crates/rewind-app/src/secret.rs", log_msg)
 
+    def test_merges_three_ways_around_a_falsum_only_change(self) -> None:
+        """A Falsum edit inside an upstream hunk's context must not stop a sync."""
+        with tempfile.TemporaryDirectory(prefix="falsum-sync-test-") as td:
+            upstream, downstream = Path(td) / "upstream", Path(td) / "downstream"
+            old = 'const HOME: &str = "REWIND_HOME";\nconst B: u8 = 1;\nconst C: u8 = 1;\nconst D: u8 = 1;\n'
+            for repo, crate in ((upstream, "rewind-core"), (downstream, "falsum-core")):
+                (repo / "crates" / crate).mkdir(parents=True)
+                _git(repo, "init", "-b", "main")
+                _git(repo, "config", "user.email", "dev@example.com")
+                _git(repo, "config", "user.name", "Dev")
+            theirs = upstream / "crates" / "rewind-core" / "lib.rs"
+            ours = downstream / "crates" / "falsum-core" / "lib.rs"
+            theirs.write_text(old)
+            _git(upstream, "add", "-A")
+            _git(upstream, "commit", "-m", "base")
+            base = _git(upstream, "rev-parse", "HEAD").strip()
+            theirs.write_text(old.replace("D: u8 = 1", "D: u8 = 2"))
+            _git(upstream, "commit", "-am", "Change D")
+
+            ours.write_text(old.replace("REWIND", "FALSUM").replace("B: u8 = 1", "B: u8 = 9"))
+            _git(downstream, "add", "-A")
+            _git(downstream, "commit", "-m", "Falsum with its own B")
+
+            script = Path(__file__).resolve().parent / "sync_upstream.py"
+            res = subprocess.run(
+                [sys.executable, str(script), "--url", str(upstream), "--since", base],
+                cwd=downstream,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            text = ours.read_text()
+            self.assertIn("FALSUM_HOME", text)
+            self.assertIn("B: u8 = 9", text)
+            self.assertIn("D: u8 = 2", text)
+
 
 if __name__ == "__main__":
     unittest.main()
