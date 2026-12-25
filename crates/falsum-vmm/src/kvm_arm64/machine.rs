@@ -332,9 +332,7 @@ impl Machine {
                 "branch-counter virtual time is not supported on ARM64 KVM; use `--clock exits`"
             );
         }
-        if config.preemption != crate::Preemption::AtExits {
-            bail!("branch-count preemption is not supported on ARM64 KVM");
-        }
+        crate::no_preempt::validate(config)?;
 
         // Pin to homogeneous cores (e.g. P-cores on Apple Silicon Linux) before
         // querying KVM_ARM_PREFERRED_TARGET so MIDR_EL1 is deterministic.

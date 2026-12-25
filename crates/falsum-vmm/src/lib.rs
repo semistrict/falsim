@@ -42,19 +42,22 @@ pub mod kvm_arm64;
 pub mod layout;
 pub mod memory;
 pub mod net;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod no_preempt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod pmu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod preempt;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use preempt::Skid;
 pub mod profile_stats;
 pub mod pv;
+mod skid;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod snapshot;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod state;
 mod watchdog;
+
+pub use skid::Skid;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use hvf::machine::{Machine, extras_for};

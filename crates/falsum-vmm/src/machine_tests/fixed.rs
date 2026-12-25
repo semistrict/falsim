@@ -200,7 +200,8 @@ fn control(cfg: &Config, step: u64, mode: Control) -> Result<(Trial, u64)> {
     }
     assert_eq!(m.run(Some(step), &mut result)?, Outcome::Paused);
     result.frames.push(m.keyframe(&mut result.pages, None)?);
-    Ok((result, m.branch_count()?.unwrap()))
+    let count = m.branch_count()?.context("missing branch counter")?;
+    Ok((result, count))
 }
 
 fn compare(reference: &Trial, other: &Trial) -> Result<()> {
@@ -319,7 +320,7 @@ fn trial(cfg: &Config, first: Option<u64>) -> Result<Trial> {
     assert_eq!(
         falsum_trace::Trace::decode(&result.records)?
             .job_exit()
-            .unwrap()
+            .context("the job did not exit")?
             .status,
         0
     );

@@ -132,9 +132,7 @@ impl Machine {
                  use `--clock exits`"
             );
         }
-        if config.preemption != crate::Preemption::AtExits {
-            bail!("branch-count preemption is not supported on macOS Hypervisor.framework");
-        }
+        crate::no_preempt::validate(config)?;
 
         let vm = HvfVm::create_with_options(config.nested_kvm, config.virtio_devices)?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
