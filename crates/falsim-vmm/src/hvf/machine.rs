@@ -2837,6 +2837,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hvf_in_place_restore_runs_the_restored_code() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+
+        crate::arm64::icache_tests::in_place_restore_runs_the_restored_code(
+            &test_config(),
+            |m, regs| {
+                crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, regs.entry, 0).unwrap();
+                for (reg, value) in [
+                    (sys::HV_SYS_REG_MAIR_EL1, regs.mair),
+                    (sys::HV_SYS_REG_TCR_EL1, regs.tcr),
+                    (sys::HV_SYS_REG_TTBR0_EL1, regs.ttbr0),
+                    (sys::HV_SYS_REG_TTBR1_EL1, 0),
+                    (sys::HV_SYS_REG_SCTLR_EL1, regs.sctlr),
+                ] {
+                    m.vcpu.set_sys_reg(reg, value).unwrap();
+                }
+                for (n, value) in regs.general {
+                    m.vcpu.set_reg(n, value).unwrap();
+                }
+                m.dirty.arm_all(&m.vm).unwrap();
+            },
+            |m| m.vcpu.get_reg(8).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Rewinding or restoring an ARM64 HVF guest in place reuses the same VMID
     /// and vCPU. If the guest remaps a virtual page to a second frame, drains
     /// dirty tracking, repopulates the Stage-1 TLB with pure reads, and is

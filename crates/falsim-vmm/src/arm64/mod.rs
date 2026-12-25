@@ -4,5 +4,7 @@
 pub mod boot;
 pub mod debug;
 pub mod fdt;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod icache_tests;
 pub mod layout;
 pub mod pagetable;
