@@ -1,5 +1,5 @@
 name: valkey-compose
-x-rewind:
+x-falsum:
   mem_mib: 256
   max_virtual_ms: 15000
   stop_when: driver
@@ -15,5 +15,5 @@ services:
     volumes:
       - ./valkey_client.sh:/usr/local/bin/valkey_client.sh:ro
     labels:
-      rewind.role: driver
+      falsum.role: driver
     command: ["/bin/sh", "/usr/local/bin/valkey_client.sh"]

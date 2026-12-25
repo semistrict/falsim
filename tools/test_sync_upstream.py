@@ -94,6 +94,24 @@ class SyncUpstreamUnitTest(unittest.TestCase):
         self.assertIn("RewindRequest::default()", got)
         self.assertIn("Falsum boots /dev/falsum and /usr/lib/libvoidstar.so", got)
 
+    def test_translates_every_compose_extension_key_and_label(self) -> None:
+        labels = (
+            "role", "zone", "rack", "dc", "ip", "disk_mib", "mem_mib",
+            "cores", "clock_skew_ms", "clock_drift_ppm",
+        )
+        for label in labels:
+            self.assertEqual(
+                sync_upstream.translate_text(f"      rewind.{label}: x"),
+                f"      falsum.{label}: x",
+            )
+        self.assertEqual(
+            sync_upstream.translate_text("`x-rewind` / `rewind.*` via svc.x_rewind"),
+            "`x-falsum` / `falsum.*` via svc.x_falsum",
+        )
+        self.assertEqual(
+            sync_upstream.translate_text("cluster.rewind(cp).ip"), "cluster.rewind(cp).ip"
+        )
+
     def test_rejects_forbidden_proprietary_strings(self) -> None:
         mbox = (
             "From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001\n"

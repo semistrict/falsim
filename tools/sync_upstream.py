@@ -200,6 +200,11 @@ PROTECTED_TOKENS: tuple[str, ...] = (
 
 # Exact ordered string replacements applied to diff hunks and commit messages.
 EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("application/x-rewind-empty", "application/x-falsum-empty"),
+    ("x-rewind", "x-falsum"),
+    ("x_rewind", "x_falsum"),
+    ("ComposeClusterRewind", "ComposeClusterFalsum"),
+    ("ComposeNodeRewind", "ComposeNodeFalsum"),
     ("https://github.com/fzakaria/rewindvm", "https://github.com/semistrict/falsum"),
     ("https://github.com/semistrict/rewindvm", "https://github.com/semistrict/falsum"),
     ("github.com/fzakaria/rewindvm", "github.com/semistrict/falsum"),
@@ -242,7 +247,6 @@ EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("rewind_sites", "falsum_sites"),
     ("rewind.cluster.v1", "falsum.cluster.v1"),
     ("http://rewind", "http://falsum"),
-    ("application/x-rewind-empty", "application/x-falsum-empty"),
     ("rewind.sock", "falsum.sock"),
     ("rewind.properties", "falsum.properties"),
     ("rewind.dirents", "falsum.dirents"),
@@ -344,6 +348,12 @@ EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 )
 
 BRAND_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Compose service labels. The `rewind.c`/`rewind.h` filename rules above
+    # already cover labels that start with those letters.
+    (
+        re.compile(r"\brewind\.(?=\*|(?:role|zone|rack|dc|ip|disk_mib|mem_mib)\b)"),
+        "falsum.",
+    ),
     (re.compile(r"\bstruct rewind_([a-z0-9_]+)\b"), r"struct falsum_\1"),
     (re.compile(r"\benum rewind_([a-z0-9_]+)\b"), r"enum falsum_\1"),
     (re.compile(r"`rewind(\s+[^`]*)`"), r"`falsum\1`"),

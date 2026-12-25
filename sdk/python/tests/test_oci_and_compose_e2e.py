@@ -45,7 +45,7 @@ def _find_falsum_bin() -> str:
     found = shutil.which("falsum")
     if found:
         return found
-    raise FileNotFoundError("rewind binary not found; set FALSUM_BIN or build target/debug/falsum")
+    raise FileNotFoundError("falsum binary not found; set FALSUM_BIN or build target/debug/falsum")
 
 
 def _oci_arch() -> str:
