@@ -209,44 +209,6 @@ impl ValueClass {
 /// The bytes of the widest value shown as a number.
 const WORD: usize = 8;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A value's bytes print by their class: a pointer in hex, a signed
-    /// int with its sign, a bool as a word, and a struct as bytes.
-    #[test]
-    fn values_show_by_their_class() {
-        assert_eq!(ValueClass::Pointer.show(&[0; 8]), "0x0");
-        assert_eq!(
-            ValueClass::Pointer.show(&0x5556_f833_d2a0u64.to_le_bytes()),
-            "0x5556f833d2a0"
-        );
-        assert_eq!(ValueClass::Signed.show(&(-3i32).to_le_bytes()), "-3");
-        assert_eq!(ValueClass::Unsigned.show(&[0xff]), "255");
-        assert_eq!(ValueClass::Bool.show(&[1]), "true");
-        assert_eq!(ValueClass::Bytes.show(&[1, 0xab]), "01 ab");
-    }
-
-    /// Locations read from what the gdb script prints, and only one in
-    /// memory and small enough can be watched.
-    #[test]
-    fn a_location_in_memory_is_watchable() {
-        let memory: Location = serde_json::from_str(
-            r#"{"kind":"memory","address":"0x5556f833c068","size":8,"class":"pointer","type":"struct queue *"}"#,
-        )
-        .unwrap();
-        assert_eq!(memory.watchable(), Some((0x5556_f833_c068, 8)));
-        assert_eq!(memory.why_not(), None);
-        let register: Location =
-            serde_json::from_str(r#"{"kind":"register","register":"rbx"}"#).unwrap();
-        assert_eq!(register.watchable(), None);
-        assert!(register.why_not().unwrap().contains("rbx"));
-        let gone: Location = serde_json::from_str(r#"{"kind":"optimized-out"}"#).unwrap();
-        assert_eq!(gone, Location::OptimizedOut);
-    }
-}
-
 impl Frame {
     /// The frame's function, or its address when it has no name.
     pub fn function_label(&self) -> String {
@@ -292,5 +254,43 @@ impl SourceFile {
             first: 1,
             text: text.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value's bytes print by their class: a pointer in hex, a signed
+    /// int with its sign, a bool as a word, and a struct as bytes.
+    #[test]
+    fn values_show_by_their_class() {
+        assert_eq!(ValueClass::Pointer.show(&[0; 8]), "0x0");
+        assert_eq!(
+            ValueClass::Pointer.show(&0x5556_f833_d2a0u64.to_le_bytes()),
+            "0x5556f833d2a0"
+        );
+        assert_eq!(ValueClass::Signed.show(&(-3i32).to_le_bytes()), "-3");
+        assert_eq!(ValueClass::Unsigned.show(&[0xff]), "255");
+        assert_eq!(ValueClass::Bool.show(&[1]), "true");
+        assert_eq!(ValueClass::Bytes.show(&[1, 0xab]), "01 ab");
+    }
+
+    /// Locations read from what the gdb script prints, and only one in
+    /// memory and small enough can be watched.
+    #[test]
+    fn a_location_in_memory_is_watchable() {
+        let memory: Location = serde_json::from_str(
+            r#"{"kind":"memory","address":"0x5556f833c068","size":8,"class":"pointer","type":"struct queue *"}"#,
+        )
+        .unwrap();
+        assert_eq!(memory.watchable(), Some((0x5556_f833_c068, 8)));
+        assert_eq!(memory.why_not(), None);
+        let register: Location =
+            serde_json::from_str(r#"{"kind":"register","register":"rbx"}"#).unwrap();
+        assert_eq!(register.watchable(), None);
+        assert!(register.why_not().unwrap().contains("rbx"));
+        let gone: Location = serde_json::from_str(r#"{"kind":"optimized-out"}"#).unwrap();
+        assert_eq!(gone, Location::OptimizedOut);
     }
 }
