@@ -4900,10 +4900,10 @@ mod machine_tests {
     }
 
     /// A guest that loads segments whose attributes KVM_GET_SREGS changes
-    /// as it reads them, then a restore to where it is: the state of the
-    /// machine before the restore and after it must compare as the same.
+    /// as it reads them, then a restore to where it is: the machine must hold
+    /// the state it held, those attributes included.
     #[test]
-    fn nested_svm_restore_in_guest_mode_changes_no_compared_state() {
+    fn nested_svm_restore_in_guest_mode_keeps_segment_attributes() {
         const L2_GDT_GPA: u64 = 0x39000;
         const TSS: u16 = 0x18;
         const SMALL_LIMIT_WITH_G: u16 = 0x28;
@@ -4951,16 +4951,35 @@ mod machine_tests {
         m.rewind_local(here).unwrap();
         let after = captured(&m);
 
-        // The guest is in L2, and the restore did mark its TR busy in the
-        // save area KVM holds; that alone must not count as a difference.
-        const TR_ATTRIBUTES: usize = X86_NESTED_STATE_HDR_LEN + 0x492;
-        let tr = |k: &snapshot::Keyframe| {
+        // The guest is in L2, where KVM's save area has its TR available, FS
+        // not accessed and with G set, and GS null, as sregs do not show them.
+        const SAVE_AREA: usize = X86_NESTED_STATE_HDR_LEN + 0x400;
+        let attributes = |k: &snapshot::Keyframe, segment: usize| {
             let nested = k.nested_state().unwrap();
             assert_eq!(nested.len(), X86_NESTED_STATE_VMCS12_LEN);
-            nested[TR_ATTRIBUTES]
+            let at = SAVE_AREA + segment + 2;
+            u16::from_le_bytes([nested[at], nested[at + 1]])
         };
-        assert_eq!((tr(&before), tr(&after)), (0x89, 0x8b));
+        for k in [&before, &after] {
+            assert_eq!(attributes(k, 0x90), 0x89, "TR");
+        }
+        for segment in [0x40, 0x50, 0x70] {
+            assert_eq!(attributes(&before, segment), attributes(&after, segment));
+        }
         assert_eq!(before.state_differences(&after).unwrap(), []);
+
+        // The comparison sees a TR that a restore marked busy.
+        let mut busy = after.nested_state().unwrap().to_vec();
+        busy[SAVE_AREA + 0x92] = 0x8b;
+        let mut marked = after;
+        marked.set_nested_state(Some(busy));
+        let names: Vec<String> = before
+            .state_differences(&marked)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, ["nested KVM state"]);
     }
 
     #[test]

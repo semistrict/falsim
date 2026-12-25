@@ -325,9 +325,7 @@ impl<'a> Watch<'a> {
             let frame = falsim_vmm::layout::RAM_BASE + *page as u64 * PAGE_SIZE as u64;
             let mut replayed = vec![0u8; PAGE_SIZE];
             machine.read_physical(frame, &mut replayed)?;
-            let recorded = self
-                .store
-                .and_then(|store| page_contents(&ReadPages(store), recorded_hash));
+            let recorded = recorded_contents(self.store, recorded_hash);
             let here = places
                 .remove(&frame)
                 .unwrap_or_else(|| vec![kernel_place(self.system_map.as_deref(), frame)]);
@@ -448,6 +446,15 @@ fn page_contents(pages: &dyn Pages, hash: &[u8; 32]) -> Option<Vec<u8>> {
     Some(page)
 }
 
+/// The recorded page with this hash, when the recording's store is there and
+/// still has it. The zero page needs no store.
+fn recorded_contents(store: Option<&Store>, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    match store {
+        Some(store) => page_contents(&ReadPages(store), hash),
+        None => (*hash == ZERO_PAGE).then(|| vec![0u8; PAGE_SIZE]),
+    }
+}
+
 /// The bytes that differ between the recorded page with one hash and the
 /// replayed page with another, or None when `replayed` lacks its page.
 pub fn differing_bytes(
@@ -456,7 +463,7 @@ pub fn differing_bytes(
     replayed: &CollectPages,
     replayed_hash: &[u8; 32],
 ) -> Option<Vec<Bytes>> {
-    let recorded = recorded.and_then(|store| page_contents(&ReadPages(store), recorded_hash));
+    let recorded = recorded_contents(recorded, recorded_hash);
     let replayed = page_contents(replayed, replayed_hash)?;
     Some(byte_runs(recorded.as_deref(), &replayed))
 }
@@ -596,6 +603,11 @@ mod tests {
         let runs = differing_bytes(Some(&store), &ZERO_PAGE, &captured, &hash).unwrap();
         let lines: Vec<String> = runs.iter().map(Bytes::to_string).collect();
         assert_eq!(lines, ["at 0x492 recorded 00 replayed 89"]);
+        // The zero page is known without a store.
+        assert_eq!(
+            differing_bytes(None, &ZERO_PAGE, &captured, &hash).unwrap(),
+            runs
+        );
         // A recorded page the store lost, and a replayed one never captured.
         let lost = differing_bytes(Some(&store), &[1; 32], &captured, &hash).unwrap();
         assert_eq!(lost[0].recorded, None);

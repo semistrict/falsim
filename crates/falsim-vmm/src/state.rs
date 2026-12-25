@@ -245,7 +245,7 @@ impl Keyframe {
         let mp = unpod::<kvm_mp_state>(&c.mp_state)?;
         fields.push(("run state".into(), mp.mp_state.to_le_bytes().to_vec()));
         if let Some(nested) = c.nested_state.as_deref() {
-            fields.push(("nested KVM state".into(), settled_nested_state(nested)));
+            fields.push(("nested KVM state".into(), nested.to_vec()));
         }
 
         // The interrupt controllers, as KVM lays them out.
@@ -271,63 +271,6 @@ impl Keyframe {
         fields.extend(v.virtio.state_fields());
         Ok(fields)
     }
-}
-
-/// An x86 nested state with the attributes of FS, GS, LDTR and TR as a
-/// restore leaves them.
-///
-/// In guest mode, AMD's state holds the save area KVM keeps those four
-/// segments in, with the attributes as the CPU wrote them. A restore sets
-/// them from [`kvm_sregs`] instead, whose attributes KVM works out: it
-/// shows a loaded TR busy, where the CPU keeps it available, sets the
-/// accessed bit of FS and GS, and takes the G bit from the limit. So the
-/// state of a VM that was restored has other bits here than that of one
-/// that was not, with the same segments in both.
-///
-/// Outside guest mode KVM shows none of these bits, so no comparison there
-/// has ever seen them either. A guest can still read them, by having the CPU
-/// save the segments to its memory, and that memory is compared as it is: a
-/// guest kernel without falsim-svm-segments.patch shows the difference there,
-/// from the first keyframe after it reads it.
-fn settled_nested_state(nested: &[u8]) -> Vec<u8> {
-    const SAVE_AREA: usize = crate::X86_NESTED_STATE_HDR_LEN + 0x400;
-    const FS: usize = SAVE_AREA + 0x40;
-    const GS: usize = SAVE_AREA + 0x50;
-    const LDTR: usize = SAVE_AREA + 0x70;
-    const TR: usize = SAVE_AREA + 0x90;
-    const PRESENT: u16 = 1 << 7;
-    const GRANULARITY: u16 = 1 << 11;
-    const ACCESSED: u16 = 1 << 0;
-    const BUSY: u16 = 1 << 1;
-
-    let mut settled = nested.to_vec();
-    let format = nested.get(2..4).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    if format != Some(crate::KVM_STATE_NESTED_FORMAT_SVM)
-        || nested.len() != crate::X86_NESTED_STATE_VMCS12_LEN
-    {
-        return settled;
-    }
-    // A segment is its selector, attributes, limit and base.
-    for segment in [FS, GS, LDTR, TR] {
-        let at = segment + 2;
-        let mut attributes = u16::from_le_bytes([settled[at], settled[at + 1]]);
-        let limit = u32::from_le_bytes(
-            settled[segment + 4..segment + 8]
-                .try_into()
-                .expect("four bytes"),
-        );
-        attributes &= !GRANULARITY;
-        if limit > 0xf_ffff {
-            attributes |= GRANULARITY;
-        }
-        match segment {
-            TR => attributes |= BUSY,
-            FS | GS if attributes & PRESENT != 0 => attributes |= ACCESSED,
-            _ => {}
-        }
-        settled[at..at + 2].copy_from_slice(&attributes.to_le_bytes());
-    }
-    settled
 }
 
 /// Whether state of this name is left out of the comparison.
@@ -604,48 +547,6 @@ mod tests {
             .map(|d| d.name)
             .collect();
         assert_eq!(names, ["pending exception", "pending exception error code"]);
-    }
-
-    #[test]
-    fn only_the_attributes_a_restore_changes_are_settled_in_a_nested_state() {
-        // A nested state of SVM in guest mode, as the CPU left it: TR (0x490
-        // in the VMCB) available, FS (0x440) not accessed and with G set on
-        // a limit that does not need it, GS (0x450) unusable. The attributes
-        // are two bytes in, then come the limit and the base.
-        const HEADER: usize = crate::X86_NESTED_STATE_HDR_LEN;
-        let mut raw = vec![0u8; crate::X86_NESTED_STATE_VMCS12_LEN];
-        raw[2..4].copy_from_slice(&crate::KVM_STATE_NESTED_FORMAT_SVM.to_le_bytes());
-        raw[HEADER + 0x492..][..6].copy_from_slice(&[0x89, 0, 0x67, 0, 0, 0]);
-        raw[HEADER + 0x442..][..6].copy_from_slice(&[0x92, 0x0c, 0, 0, 0, 0]);
-
-        // Those bits, and no other byte, change.
-        let mut restored = raw.clone();
-        restored[HEADER + 0x492] = 0x8b;
-        restored[HEADER + 0x442..][..2].copy_from_slice(&[0x93, 0x04]);
-        assert_eq!(settled_nested_state(&raw), restored);
-        assert_eq!(settled_nested_state(&restored), restored);
-
-        // Every other bit of those segments still counts, as does every
-        // other byte of the state.
-        for (at, bit) in [
-            (0x490, 1 << 3), // TR's selector
-            (0x492, 1 << 7), // TR present
-            (0x494, 1),      // TR's limit
-            (0x498, 1),      // TR's base
-            (0x442, 1 << 1), // FS writable
-            (0x452, 1),      // the accessed bit of GS, which is not present
-            (0x402, 1),      // the attributes of ES
-            (0x578, 1),      // RIP
-        ] {
-            let mut other = raw.clone();
-            other[HEADER + at] ^= bit;
-            assert_ne!(settled_nested_state(&other), restored, "at {at:#x}");
-        }
-
-        // VMX lays its state out in another way, so nothing in it is.
-        let mut vmx = raw;
-        vmx[2..4].copy_from_slice(&0u16.to_le_bytes());
-        assert_eq!(settled_nested_state(&vmx), vmx);
     }
 
     #[test]

@@ -3872,7 +3872,12 @@ impl ClusterRun {
                     &replayed_mem,
                 )? {
                     let pages = self
-                        .describe_differing_pages(home, &mut cluster, &recorded_mem, &replayed_mem)
+                        .describe_differing_pages(
+                            home,
+                            &mut cluster,
+                            (ckf, &recorded_mem),
+                            (&actual, &replayed_mem),
+                        )
                         .unwrap_or_else(|e| {
                             format!("\n  the bytes that differ cannot be shown: {e:#}")
                         });
@@ -3946,7 +3951,8 @@ impl ClusterRun {
     }
 
     /// The first pages of guest RAM that differ on each node, a line each,
-    /// with the bytes on both sides. Empty when no node's RAM differs.
+    /// with the bytes on both sides. Empty when no node's RAM differs. A node
+    /// that is down on either side has no RAM there to show.
     ///
     /// The replay's captures keep only hashes, so this captures the cluster
     /// once more for the contents. Every node stays where it runs, and the
@@ -3956,19 +3962,15 @@ impl ClusterRun {
         &self,
         home: &Home,
         cluster: &mut Cluster,
-        recorded: &[crate::keyframes::Memory],
-        replayed: &[crate::keyframes::Memory],
+        (recorded, recorded_mem): (&ClusterKeyframe, &[crate::keyframes::Memory]),
+        (replayed, replayed_mem): (&ClusterKeyframe, &[crate::keyframes::Memory]),
     ) -> Result<String> {
         const SHOWN_PAGES: usize = 4;
-        let differing: Vec<_> = recorded
-            .iter()
-            .zip(replayed)
-            .map(|(recorded, replayed)| {
-                let mut pages = recorded.differing(replayed);
-                pages.truncate(SHOWN_PAGES);
-                pages
-            })
-            .collect();
+        let differing = differing_pages_of_live_nodes(
+            (recorded, recorded_mem),
+            (replayed, replayed_mem),
+            SHOWN_PAGES,
+        );
         if differing.iter().all(Vec::is_empty) {
             return Ok(String::new());
         }
@@ -4711,6 +4713,34 @@ fn apply_cluster_keyframe_memory(
         }
     }
     Ok(())
+}
+
+/// The first `most` differing pages of each node, as [`Memory::differing`]
+/// gives them, and none for a node that is down on either side: its memory
+/// reads as zeros there, which no machine held.
+///
+/// [`Memory::differing`]: crate::keyframes::Memory::differing
+fn differing_pages_of_live_nodes(
+    (recorded, recorded_mem): (&ClusterKeyframe, &[crate::keyframes::Memory]),
+    (replayed, replayed_mem): (&ClusterKeyframe, &[crate::keyframes::Memory]),
+    most: usize,
+) -> Vec<Vec<crate::keyframes::DifferingPage>> {
+    let live = |ckf: &ClusterKeyframe, i: usize| {
+        ckf.nodes.get(i).is_some_and(|node| node.keyframe.is_some())
+    };
+    recorded_mem
+        .iter()
+        .zip(replayed_mem)
+        .enumerate()
+        .map(|(i, (ours, theirs))| {
+            if !live(recorded, i) || !live(replayed, i) {
+                return Vec::new();
+            }
+            let mut pages = ours.differing(theirs);
+            pages.truncate(most);
+            pages
+        })
+        .collect()
 }
 
 /// Compares a recorded [`ClusterKeyframe`] against a replayed one: virtual
@@ -8425,6 +8455,8 @@ mod keyframe_file_tests {
         use falsim_vmm::net::{NetSwitch, NetSwitchConfig};
         use falsim_vmm::snapshot::Keyframe;
 
+        use crate::keyframes::Memory;
+
         let ram_pages = vec![64usize, 64usize];
         let names = vec!["n0".to_string(), "n1".to_string()];
 
@@ -8503,8 +8535,8 @@ mod keyframe_file_tests {
             dynamic_faults: Vec::new(),
         };
 
-        let mut rec_mem = vec![crate::keyframes::Memory::new(64), crate::keyframes::Memory::new(64)];
-        let mut act_mem = vec![crate::keyframes::Memory::new(64), crate::keyframes::Memory::new(64)];
+        let mut rec_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut act_mem = vec![Memory::new(64), Memory::new(64)];
         let mut rec_boots = vec![0u32; 2];
         let mut act_boots = vec![0u32; 2];
 
@@ -8523,7 +8555,7 @@ mod keyframe_file_tests {
         );
 
         // 2. Negative control: 1-page RAM hash difference on node 0 must fail.
-        let mut bad_ram_mem = vec![crate::keyframes::Memory::new(64), crate::keyframes::Memory::new(64)];
+        let mut bad_ram_mem = vec![Memory::new(64), Memory::new(64)];
         let mut bad_ram_boots = vec![0u32; 2];
         let mut bad_ram_kf = rec_kf1.clone();
         bad_ram_kf.nodes[0].keyframe.as_mut().unwrap().pages = vec![(2, h_a)];
@@ -8562,6 +8594,19 @@ mod keyframe_file_tests {
                 .unwrap()
                 .expect("crashed mismatch must be detected");
         assert!(crash_diff.contains("crashed in replay"), "{crash_diff}");
+
+        // Only a node that is up on both sides has differing pages to show:
+        // a crashed one's memory reads as zeros here.
+        let pages_of = |replayed: &ClusterKeyframe, replayed_mem: &[Memory]| -> Vec<usize> {
+            differing_pages_of_live_nodes((&rec_kf1, &rec_mem), (replayed, replayed_mem), 4)
+                .iter()
+                .map(Vec::len)
+                .collect()
+        };
+        assert_eq!(pages_of(&bad_ram_kf, &bad_ram_mem), [1, 0]);
+        let blank_mem = [Memory::new(ram_pages[0]), Memory::new(ram_pages[1])];
+        assert!(!rec_mem[1].differing(&blank_mem[1]).is_empty());
+        assert_eq!(pages_of(&bad_crashed_kf, &blank_mem)[1], 0);
 
         // 5. Negative control: node VM step difference must fail.
         let mut bad_step_kf = rec_kf1.clone();

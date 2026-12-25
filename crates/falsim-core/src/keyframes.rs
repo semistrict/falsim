@@ -634,6 +634,10 @@ impl Layers {
     }
 }
 
+/// A page whose contents differ between two memories: its number, and the hash
+/// each side has for it.
+pub type DifferingPage = (u32, [u8; 32], [u8; 32]);
+
 /// The page hashes a chain of keyframes has set guest memory to.
 ///
 /// Guest pages are numbered from 0 to the end of the guest's memory, and a
@@ -728,7 +732,7 @@ impl Memory {
     /// The pages whose contents differ between this memory and `other`,
     /// in page order, with each side's hash: the zero page's where a
     /// side holds none.
-    pub fn differing(&self, other: &Memory) -> Vec<(u32, [u8; 32], [u8; 32])> {
+    pub fn differing(&self, other: &Memory) -> Vec<DifferingPage> {
         let pages = self.pages.len().max(other.pages.len());
         (0..pages)
             .filter_map(|page| {
@@ -745,7 +749,7 @@ impl Memory {
     /// were alike can differ since only at the pages either wrote, so a
     /// list of those pages finds every difference without reading the
     /// rest. `pages` may name a page twice and in any order.
-    pub fn differing_among(&self, other: &Memory, pages: &[u32]) -> Vec<(u32, [u8; 32], [u8; 32])> {
+    pub fn differing_among(&self, other: &Memory, pages: &[u32]) -> Vec<DifferingPage> {
         let mut pages = pages.to_vec();
         pages.sort_unstable();
         pages.dedup();
