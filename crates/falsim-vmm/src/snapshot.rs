@@ -39,6 +39,46 @@ pub trait Pages {
     }
 }
 
+/// Puts the attributes of FS, GS, LDTR and TR in `sregs` back as the CPU had
+/// them, when `nested`, captured with it, shows them.
+///
+/// AMD's KVM works out the attributes it reports in [`kvm_sregs`]: it shows a
+/// loaded TR busy, where the CPU keeps it available, sets the accessed bit of
+/// FS and GS, and takes the G bit from the limit. Setting those would leave
+/// other bits in the CPU than it had, and a guest hypervisor's VMSAVE copies
+/// them to memory. In guest mode the nested state holds KVM's save area, with
+/// the bits as they were, and KVM sets a segment to just what it is given.
+/// Outside it nothing shows them, so the guest kernel settles what it saves
+/// (see guest/linux/falsim-svm-segments.patch).
+fn restore_raw_attributes(sregs: &mut kvm_sregs, nested: &[u8]) {
+    const SAVE_AREA: usize = crate::X86_NESTED_STATE_HDR_LEN + 0x400;
+    let format = nested.get(2..4).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if format != Some(crate::KVM_STATE_NESTED_FORMAT_SVM)
+        || nested.len() != crate::X86_NESTED_STATE_VMCS12_LEN
+    {
+        return;
+    }
+    for (segment, at) in [
+        (&mut sregs.fs, 0x40),
+        (&mut sregs.gs, 0x50),
+        (&mut sregs.ldt, 0x70),
+        (&mut sregs.tr, 0x90),
+    ] {
+        // A segment there is its selector, attributes, limit and base.
+        let at = SAVE_AREA + at + 2;
+        let [low, high] = [nested[at], nested[at + 1]];
+        segment.type_ = low & 0xf;
+        segment.s = (low >> 4) & 1;
+        segment.dpl = (low >> 5) & 3;
+        segment.present = low >> 7;
+        segment.avl = high & 1;
+        segment.l = (high >> 1) & 1;
+        segment.db = (high >> 2) & 1;
+        segment.g = (high >> 3) & 1;
+        segment.unusable = u8::from(segment.present == 0);
+    }
+}
+
 /// The hash the all-zero page goes by; see falsim-store.
 pub const ZERO_PAGE: [u8; 32] = [0; 32];
 
@@ -736,7 +776,10 @@ impl Machine {
         }
         v.set_mp_state(unpod::<kvm_mp_state>(&c.mp_state)?)?;
         v.set_regs(&unpod::<kvm_regs>(&c.regs)?)?;
-        let sregs = unpod::<kvm_sregs>(&c.sregs)?;
+        let mut sregs = unpod::<kvm_sregs>(&c.sregs)?;
+        if let Some(nested) = c.nested_state.as_deref() {
+            restore_raw_attributes(&mut sregs, nested);
+        }
         // Upstream Linux KVM's `__set_sregs` skips `kvm_mmu_reset_context` and
         // `KVM_REQ_TLB_FLUSH_GUEST` when CR0, CR3, CR4, and EFER all match the
         // live vCPU's values. An in-place restore or checkpoint rewind back to

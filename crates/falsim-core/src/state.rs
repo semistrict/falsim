@@ -14,7 +14,7 @@
 //! the processes whose memory holds them, at which address, or the
 //! kernel's image and the symbol there.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use falsim_store::Store;
@@ -23,7 +23,7 @@ use falsim_vmm::snapshot::{Keyframe, Pages, ZERO_PAGE};
 use falsim_vmm::state::StateDifference;
 use serde::Serialize;
 
-use crate::keyframes::{Layers, Memory};
+use crate::keyframes::{Layers, Memory, ReadPages};
 
 /// A page store that only hashes: a replay compares its pages' hashes with
 /// the recording's, and keeps none of them.
@@ -36,6 +36,44 @@ impl Pages for HashPages {
     }
     fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
         bail!("a replay's captured pages are hashes only")
+    }
+}
+
+/// A page store that hashes, and keeps the contents of the pages whose hashes
+/// it was asked for: what a second capture of a machine that differs reads its
+/// differing pages with, wherever that machine runs.
+#[derive(Debug, Default)]
+pub struct CollectPages {
+    wanted: HashSet<[u8; 32]>,
+    found: HashMap<[u8; 32], Vec<u8>>,
+}
+
+impl CollectPages {
+    pub fn wanting(hashes: impl IntoIterator<Item = [u8; 32]>) -> CollectPages {
+        CollectPages {
+            wanted: hashes.into_iter().collect(),
+            found: HashMap::new(),
+        }
+    }
+}
+
+impl Pages for CollectPages {
+    fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+        let hashes = Store::hash_all(pages);
+        for (hash, page) in hashes.iter().zip(pages) {
+            if self.wanted.contains(hash) && !self.found.contains_key(hash) {
+                self.found.insert(*hash, page.to_vec());
+            }
+        }
+        Ok(hashes)
+    }
+    fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+        match self.found.get(hash) {
+            Some(page) if page.len() == out.len() => out.copy_from_slice(page),
+            Some(page) => bail!("a page of {} bytes was read as {}", page.len(), out.len()),
+            None => bail!("the page was not captured"),
+        }
+        Ok(())
     }
 }
 
@@ -85,6 +123,23 @@ pub struct Bytes {
     pub offset: usize,
     pub recorded: Option<Vec<u8>>,
     pub replayed: Vec<u8>,
+}
+
+/// On one line: where the bytes are in the page, and both sides of them.
+impl std::fmt::Display for Bytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "at {:#x} recorded ", self.offset)?;
+        match &self.recorded {
+            Some(bytes) => write_hex(f, bytes)?,
+            None => write!(f, "(not in the page store)")?,
+        }
+        write!(f, " replayed ")?;
+        write_hex(f, &self.replayed)
+    }
+}
+
+fn write_hex(f: &mut std::fmt::Formatter<'_>, bytes: &[u8]) -> std::fmt::Result {
+    bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
 }
 
 /// A page whose contents differ at a keyframe.
@@ -270,10 +325,10 @@ impl<'a> Watch<'a> {
             let frame = falsim_vmm::layout::RAM_BASE + *page as u64 * PAGE_SIZE as u64;
             let mut replayed = vec![0u8; PAGE_SIZE];
             machine.read_physical(frame, &mut replayed)?;
-            let recorded = self.recorded_page(recorded_hash);
+            let recorded = recorded_contents(self.store, recorded_hash);
             let here = places
                 .remove(&frame)
-                .unwrap_or_else(|| vec![self.kernel_place(frame)]);
+                .unwrap_or_else(|| vec![kernel_place(self.system_map.as_deref(), frame)]);
             described.push(PageDifference {
                 page: *page,
                 places: here,
@@ -281,34 +336,6 @@ impl<'a> Watch<'a> {
             });
         }
         Ok(described)
-    }
-
-    /// A page's recorded bytes, when the store has them.
-    fn recorded_page(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-        if *hash == ZERO_PAGE {
-            return Some(vec![0; PAGE_SIZE]);
-        }
-        let store = self.store?;
-        let mut page = vec![0u8; PAGE_SIZE];
-        store.get(hash, &mut page).ok()?;
-        Some(page)
-    }
-
-    /// Where a frame no process maps is in the kernel: in its image, at
-    /// the symbol there, or elsewhere.
-    fn kernel_place(&self, frame: u64) -> Place {
-        let Some(map) = &self.system_map else {
-            return Place::Kernel;
-        };
-        let address = frame + START_KERNEL_MAP;
-        let bound = |name: &str| crate::run::kernel_symbol_address(map, name);
-        match (bound("_text"), bound("_end")) {
-            (Some(start), Some(end)) if (start..end).contains(&address) => Place::KernelImage {
-                address,
-                symbol: crate::run::kernel_symbol(map, address),
-            },
-            _ => Place::Kernel,
-        }
     }
 
     /// Brings `recorded` to the recording's memory at the keyframe at
@@ -391,6 +418,54 @@ fn process_places(machine: &Machine, frames: &BTreeSet<u64>) -> Vec<(u64, Place)
         }
     }
     found
+}
+
+/// Where a frame no process maps is in the kernel: in its image, at the
+/// symbol `system_map` has there, or elsewhere.
+fn kernel_place(system_map: Option<&str>, frame: u64) -> Place {
+    // A frame past the 2 GiB the kernel maps its image in is not of the image.
+    let (Some(map), Some(address)) = (system_map, frame.checked_add(START_KERNEL_MAP)) else {
+        return Place::Kernel;
+    };
+    let bound = |name: &str| crate::run::kernel_symbol_address(map, name);
+    match (bound("_text"), bound("_end")) {
+        (Some(start), Some(end)) if (start..end).contains(&address) => Place::KernelImage {
+            address,
+            symbol: crate::run::kernel_symbol(map, address),
+        },
+        _ => Place::Kernel,
+    }
+}
+
+/// The page with this hash, when `pages` has it.
+fn page_contents(pages: &dyn Pages, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    let mut page = vec![0u8; PAGE_SIZE];
+    if *hash != ZERO_PAGE {
+        pages.get(hash, &mut page).ok()?;
+    }
+    Some(page)
+}
+
+/// The recorded page with this hash, when the recording's store is there and
+/// still has it. The zero page needs no store.
+fn recorded_contents(store: Option<&Store>, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    match store {
+        Some(store) => page_contents(&ReadPages(store), hash),
+        None => (*hash == ZERO_PAGE).then(|| vec![0u8; PAGE_SIZE]),
+    }
+}
+
+/// The bytes that differ between the recorded page with one hash and the
+/// replayed page with another, or None when `replayed` lacks its page.
+pub fn differing_bytes(
+    recorded: Option<&Store>,
+    recorded_hash: &[u8; 32],
+    replayed: &CollectPages,
+    replayed_hash: &[u8; 32],
+) -> Option<Vec<Bytes>> {
+    let recorded = recorded_contents(recorded, recorded_hash);
+    let replayed = page_contents(replayed, replayed_hash)?;
+    Some(byte_runs(recorded.as_deref(), &replayed))
 }
 
 /// The stretches of bytes that differ between a page as recorded, when
@@ -490,6 +565,57 @@ mod tests {
         assert_eq!(left.differing_among(&right, &[7, 6, 5, 7]), differing);
         assert_eq!(left.differing(&right), differing);
         assert!(left.differing_among(&right, &[1, 2, 7]).is_empty());
+    }
+
+    #[test]
+    fn a_frame_past_the_kernels_image_is_kernel_memory() {
+        // The image's mapping ends 2 GiB up, so the address of a frame there
+        // does not fit in 64 bits.
+        let map = "ffffffff81000000 T _text\nffffffff82000000 B _end\n";
+        let place = |frame| kernel_place(Some(map), frame);
+        assert!(matches!(
+            place(0x100_0000),
+            Place::KernelImage {
+                address: 0xffff_ffff_8100_0000,
+                ..
+            }
+        ));
+        assert_eq!(place(0x200_0000), Place::Kernel);
+        assert_eq!(place(0x8000_0000), Place::Kernel);
+    }
+
+    #[test]
+    fn a_second_capture_shows_the_bytes_that_differ() {
+        // Of three captured pages only the one asked for is kept, and its
+        // bytes show beside the zero page the recording has there.
+        let mut differs = vec![0u8; PAGE_SIZE];
+        differs[0x492] = 0x89;
+        let other = vec![7u8; PAGE_SIZE];
+        let hash = Store::hash_all(&[&differs])[0];
+        let mut captured = CollectPages::wanting([hash]);
+        let zero = vec![0u8; PAGE_SIZE];
+        captured.put_all(&[&other, &differs, &zero]).unwrap();
+        assert_eq!(captured.found.len(), 1);
+
+        let store_dir =
+            std::env::temp_dir().join(format!("falsim-state-differing-{}", std::process::id()));
+        let store = Store::open(&store_dir).unwrap();
+        let runs = differing_bytes(Some(&store), &ZERO_PAGE, &captured, &hash).unwrap();
+        let lines: Vec<String> = runs.iter().map(Bytes::to_string).collect();
+        assert_eq!(lines, ["at 0x492 recorded 00 replayed 89"]);
+        // The zero page is known without a store.
+        assert_eq!(
+            differing_bytes(None, &ZERO_PAGE, &captured, &hash).unwrap(),
+            runs
+        );
+        // A recorded page the store lost, and a replayed one never captured.
+        let lost = differing_bytes(Some(&store), &[1; 32], &captured, &hash).unwrap();
+        assert_eq!(lost[0].recorded, None);
+        assert_eq!(
+            differing_bytes(Some(&store), &ZERO_PAGE, &captured, &[1; 32]),
+            None
+        );
+        std::fs::remove_dir_all(store_dir).unwrap();
     }
 
     #[test]

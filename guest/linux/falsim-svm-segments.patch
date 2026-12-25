@@ -1,0 +1,97 @@
+--- a/arch/x86/kvm/svm/svm.c	2026-12-25 21:47:30
++++ b/arch/x86/kvm/svm/svm.c	2026-12-25 21:47:30
+@@ -1454,6 +1454,70 @@
+ #else
+ static void svm_srso_vm_init(void) { }
+ static void svm_srso_vm_destroy(void) { }
++#endif
++
++#ifdef CONFIG_FALSIM_GUEST
++/*
++ * Falsim: give every segment in a saved area the attributes it would have
++ * after KVM_GET_SREGS and KVM_SET_SREGS.
++ *
++ * A CPU keeps segment attributes that the two calls do not carry over. LTR
++ * leaves TR an available TSS on AMD, and svm_get_segment() reports a busy
++ * one; it also works out G from the limit, sets a data segment's accessed
++ * bit, clears DB in an unusable SS and takes SS.DPL from the CPL. Falsim
++ * restores a VM with those calls, so the attributes in the CPU are others
++ * after a restore than in a run that never had one. VMSAVE and #VMEXIT
++ * write them to memory, where a replay would find them different.
++ *
++ * None of these bits changes what the CPU does in a 64-bit guest or host,
++ * and this KVM already changes them the same way whenever its user sets
++ * the registers it read. Keep the cases those of svm_get_segment().
++ */
++static void falsim_settle_segment(struct vmcb_seg *s, int seg, u8 cpl)
++{
++	bool present = s->attrib & SVM_SELECTOR_P_MASK;
++
++	s->attrib &= ~SVM_SELECTOR_G_MASK;
++	if (s->limit > 0xfffff)
++		s->attrib |= SVM_SELECTOR_G_MASK;
++
++	switch (seg) {
++	case VCPU_SREG_TR:
++		s->attrib |= 0x2;
++		break;
++	case VCPU_SREG_DS:
++	case VCPU_SREG_ES:
++	case VCPU_SREG_FS:
++	case VCPU_SREG_GS:
++		if (present)
++			s->attrib |= 0x1;
++		break;
++	case VCPU_SREG_SS:
++		if (!present)
++			s->attrib &= ~SVM_SELECTOR_DB_MASK;
++		s->attrib &= ~SVM_SELECTOR_DPL_MASK;
++		s->attrib |= (cpl & 3) << SVM_SELECTOR_DPL_SHIFT;
++		break;
++	}
++}
++
++/* The segments VMSAVE writes. */
++static void falsim_settle_vmsave_segments(struct vmcb_save_area *save)
++{
++	falsim_settle_segment(&save->fs, VCPU_SREG_FS, 0);
++	falsim_settle_segment(&save->gs, VCPU_SREG_GS, 0);
++	falsim_settle_segment(&save->ldtr, VCPU_SREG_LDTR, 0);
++	falsim_settle_segment(&save->tr, VCPU_SREG_TR, 0);
++}
++
++/* The segments #VMEXIT writes. */
++static void falsim_settle_vmexit_segments(struct vmcb_save_area *save)
++{
++	falsim_settle_segment(&save->es, VCPU_SREG_ES, save->cpl);
++	falsim_settle_segment(&save->cs, VCPU_SREG_CS, save->cpl);
++	falsim_settle_segment(&save->ss, VCPU_SREG_SS, save->cpl);
++	falsim_settle_segment(&save->ds, VCPU_SREG_DS, save->cpl);
++}
+ #endif
+ 
+ static void svm_prepare_switch_to_guest(struct kvm_vcpu *vcpu)
+@@ -1472,6 +1536,10 @@
+ 	 * or subsequent vmload of host save area.
+ 	 */
+ 	vmsave(sd->save_area_pa);
++#ifdef CONFIG_FALSIM_GUEST
++	if (falsim_running)
++		falsim_settle_vmsave_segments(&sd->save_area->save);
++#endif
+ 	if (is_sev_es_guest(vcpu))
+ 		sev_es_prepare_switch_to_guest(svm, sev_es_host_save_area(sd));
+ 
+@@ -4602,6 +4670,12 @@
+ 		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
+ 
+ 	svm_vcpu_enter_exit(vcpu, enter_flags);
++#ifdef CONFIG_FALSIM_GUEST
++	if (falsim_running) {
++		falsim_settle_vmexit_segments(&svm->vmcb->save);
++		falsim_settle_vmsave_segments(&svm->vmcb01.ptr->save);
++	}
++#endif
+ 
+ 	if (!static_cpu_has(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);
