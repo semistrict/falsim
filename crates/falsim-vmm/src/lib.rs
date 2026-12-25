@@ -4698,67 +4698,65 @@ mod machine_tests {
 
     /// A machine whose L1 code runs `l2_code` under AMD SVM: `vmrun`, then
     /// `out 0xe9, 0xee`. None, having said why, on a host without it.
-    fn svm_machine(l2_code: &[u8]) -> Option<Machine> {
+    fn svm_machine(l2_code: &[u8]) -> Result<Option<Machine>> {
         let Ok(kvm) = kvm::open() else {
-            return skip_nested("/dev/kvm does not open");
+            return Ok(skip_nested("/dev/kvm does not open"));
         };
         if cpu::cpuid(&kvm, CpuModel::Host, true).is_err() {
-            return skip_nested("the host does not support x86_64 nested KVM");
+            return Ok(skip_nested("the host does not support x86_64 nested KVM"));
         }
 
         let mut cfg = config(CpuModel::Host);
         cfg.nested_kvm = true;
-        let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+        let mut m = Machine::create(&cfg, DirtyLog::On)?;
         let Some(blank) = m.blank_nested_state.as_ref() else {
             panic!("nested_kvm=true machine must capture blank_nested_state");
         };
         if blank.format != KVM_STATE_NESTED_FORMAT_SVM {
             // Not a requirement that can go missing: Intel has no VMRUN.
             eprintln!("skipped: the host is not AMD");
-            return None;
+            return Ok(None);
         }
 
         const MSR_VM_HSAVE_PA: u32 = 0xc001_0117;
         const EFER_SVME: u64 = 1 << 12;
 
         // Identity-map the first 1 GiB (2 MiB pages) and install the boot GDT.
-        m.dev.ram_write(PML4, &(PDPT | 0x3).to_le_bytes()).unwrap();
-        m.dev.ram_write(PDPT, &(PD | 0x3).to_le_bytes()).unwrap();
+        m.dev.ram_write(PML4, &(PDPT | 0x3).to_le_bytes())?;
+        m.dev.ram_write(PDPT, &(PD | 0x3).to_le_bytes())?;
         for i in 0u64..512 {
             let pde = (i << 21) | 0x83;
-            m.dev.ram_write(PD + i * 8, &pde.to_le_bytes()).unwrap();
+            m.dev.ram_write(PD + i * 8, &pde.to_le_bytes())?;
         }
         for (i, &entry) in cpu::GDT_ENTRIES.iter().enumerate() {
             m.dev
-                .ram_write(GDT + (i as u64) * 8, &entry.to_le_bytes())
-                .unwrap();
+                .ram_write(GDT + (i as u64) * 8, &entry.to_le_bytes())?;
         }
 
         // L1 code: mov eax, SVM_VMCB12_GPA; vmrun; mov al, 0xee; out 0xe9, al
         let l1_code: [u8; 12] = [
             0xb8, 0x00, 0x10, 0x02, 0x00, 0x0f, 0x01, 0xd8, 0xb0, 0xee, 0xe6, 0xe9,
         ];
-        m.dev.ram_write(SVM_L1_CODE_GPA, &l1_code).unwrap();
+        m.dev.ram_write(SVM_L1_CODE_GPA, &l1_code)?;
 
         // VMCB12 clears the IOIO intercept, so each `out` of the L2 code exits
         // straight to L0 KVM_RUN while `is_guest_mode(vcpu)` is true.
-        m.dev.ram_write(SVM_L2_CODE_GPA, l2_code).unwrap();
+        m.dev.ram_write(SVM_L2_CODE_GPA, l2_code)?;
 
-        cpu::setup_sregs(&m.vcpu).unwrap();
-        cpu::setup_regs(&m.vcpu, SVM_L1_CODE_GPA).unwrap();
-        cpu::setup_fpu(&m.vcpu).unwrap();
-        cpu::setup_msrs(&m.vcpu).unwrap();
+        cpu::setup_sregs(&m.vcpu)?;
+        cpu::setup_regs(&m.vcpu, SVM_L1_CODE_GPA)?;
+        cpu::setup_fpu(&m.vcpu)?;
+        cpu::setup_msrs(&m.vcpu)?;
 
-        let mut sregs = m.vcpu.get_sregs().unwrap();
+        let mut sregs = m.vcpu.get_sregs()?;
         sregs.efer |= EFER_SVME;
-        m.vcpu.set_sregs(&sregs).unwrap();
+        m.vcpu.set_sregs(&sregs)?;
         let hsave_msr = kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
             index: MSR_VM_HSAVE_PA,
             data: SVM_HSAVE_GPA,
             ..Default::default()
-        }])
-        .unwrap();
-        assert_eq!(m.vcpu.set_msrs(&hsave_msr).unwrap(), 1);
+        }])?;
+        assert_eq!(m.vcpu.set_msrs(&hsave_msr)?, 1);
 
         // Populate minimal architectural 4 KiB VMCB12 for 64-bit L2 guest.
         let mut vmcb = vec![0u8; 4096];
@@ -4796,8 +4794,8 @@ mod machine_tests {
         put_u64(&mut vmcb, 0x578, SVM_L2_CODE_GPA); // RIP
         put_u64(&mut vmcb, 0x5d8, SVM_L2_STACK_GPA); // RSP
         put_u64(&mut vmcb, 0x668, 0x0007_0406_0007_0406); // g_pat
-        m.dev.ram_write(SVM_VMCB12_GPA, &vmcb).unwrap();
-        Some(m)
+        m.dev.ram_write(SVM_VMCB12_GPA, &vmcb)?;
+        Ok(Some(m))
     }
 
     /// Exercises a live x86_64 AMD SVM vCPU actively stopped inside L2 guest
@@ -4812,7 +4810,7 @@ mod machine_tests {
         let l2_code: [u8; 11] = [
             0xb0, 0x42, 0xe6, 0xe9, 0xb0, 0x43, 0xe6, 0xe9, 0x0f, 0x01, 0xd9,
         ];
-        let Some(mut m) = svm_machine(&l2_code) else {
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
             return;
         };
 
@@ -4932,7 +4930,7 @@ mod machine_tests {
         l2_code.extend(u16::try_from(size_of_val(&gdt) - 1).unwrap().to_le_bytes());
         l2_code.extend(L2_GDT_GPA.to_le_bytes());
 
-        let Some(mut m) = svm_machine(&l2_code) else {
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
             return;
         };
         for (i, entry) in gdt.iter().enumerate() {

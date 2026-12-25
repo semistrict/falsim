@@ -2059,6 +2059,13 @@ trace.
   `0x8000000a` (`rev=1`, 8 ASIDs, `NPT|NRIPS|VMCBCLEAN|FLUSHBYASID`), while
   Intel VMX currently requires `--cpu host` because VMX capability MSRs are not
   yet pinned across Intel generations.
+  On AMD, the guest kernel rewrites the segment attributes in each VMCB as
+  `KVM_GET_SREGS` reports them, since a restore of the node sets those in the
+  CPU and `VMSAVE` copies them to guest memory
+  (`guest/linux/falsim-svm-segments.patch`). A nested run recorded with a kernel
+  from before that patch, and restored while it was recorded, still replays with
+  a page of guest RAM different under `--machine every`. An L1 VMCS on Intel is
+  written by the host's KVM; no test has compared one after a restore.
 
 ### Counter time
 

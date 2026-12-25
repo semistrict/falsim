@@ -85,6 +85,10 @@ let
     # Deterministic L1 x86_64 KVM (RDTSC/RDTSCP trapping on SVM and VMX,
     # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling)
     ../guest/linux/falsim-x86-nested-kvm.patch
+    # The segment attributes an L1 KVM's VMCBs hold, as a restore of the VM
+    # sets them, so a run that was restored writes the same bytes as its
+    # replay
+    ../guest/linux/falsim-svm-segments.patch
   ];
 
   arm64Patches = [

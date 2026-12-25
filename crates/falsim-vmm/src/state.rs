@@ -245,7 +245,7 @@ impl Keyframe {
         let mp = unpod::<kvm_mp_state>(&c.mp_state)?;
         fields.push(("run state".into(), mp.mp_state.to_le_bytes().to_vec()));
         if let Some(nested) = c.nested_state.as_deref() {
-            fields.push(("nested KVM state".into(), nested.to_vec()));
+            fields.push(("nested KVM state".into(), settled_nested_state(nested)));
         }
 
         // The interrupt controllers, as KVM lays them out.
@@ -271,6 +271,59 @@ impl Keyframe {
         fields.extend(v.virtio.state_fields());
         Ok(fields)
     }
+}
+
+/// An x86 nested state with the attributes of FS, GS, LDTR and TR as a
+/// restore leaves them.
+///
+/// In guest mode, AMD's state holds the save area KVM keeps those four
+/// segments in, with the attributes as the CPU wrote them. A restore sets
+/// them from [`kvm_sregs`] instead, whose attributes KVM works out: it
+/// shows a loaded TR busy, where the CPU keeps it available, sets the
+/// accessed bit of FS and GS, and takes the G bit from the limit. So the
+/// state of a VM that was restored has other bits here than that of one
+/// that was not, with the same segments in both. What the guest can read
+/// of them, its kernel settles in the same way before it reads it (see
+/// guest/linux/falsim-svm-segments.patch).
+fn settled_nested_state(nested: &[u8]) -> Vec<u8> {
+    const SAVE_AREA: usize = crate::X86_NESTED_STATE_HDR_LEN + 0x400;
+    const FS: usize = SAVE_AREA + 0x40;
+    const GS: usize = SAVE_AREA + 0x50;
+    const LDTR: usize = SAVE_AREA + 0x70;
+    const TR: usize = SAVE_AREA + 0x90;
+    const PRESENT: u16 = 1 << 7;
+    const GRANULARITY: u16 = 1 << 11;
+    const ACCESSED: u16 = 1 << 0;
+    const BUSY: u16 = 1 << 1;
+
+    let mut settled = nested.to_vec();
+    let format = nested.get(2..4).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if format != Some(crate::KVM_STATE_NESTED_FORMAT_SVM)
+        || nested.len() != crate::X86_NESTED_STATE_VMCS12_LEN
+    {
+        return settled;
+    }
+    // A segment is its selector, attributes, limit and base.
+    for segment in [FS, GS, LDTR, TR] {
+        let at = segment + 2;
+        let mut attributes = u16::from_le_bytes([settled[at], settled[at + 1]]);
+        let limit = u32::from_le_bytes(
+            settled[segment + 4..segment + 8]
+                .try_into()
+                .expect("four bytes"),
+        );
+        attributes &= !GRANULARITY;
+        if limit > 0xf_ffff {
+            attributes |= GRANULARITY;
+        }
+        match segment {
+            TR => attributes |= BUSY,
+            FS | GS if attributes & PRESENT != 0 => attributes |= ACCESSED,
+            _ => {}
+        }
+        settled[at..at + 2].copy_from_slice(&attributes.to_le_bytes());
+    }
+    settled
 }
 
 /// Whether state of this name is left out of the comparison.
