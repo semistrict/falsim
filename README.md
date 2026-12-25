@@ -104,19 +104,6 @@ $ python3 tools/check-prose.py
 
 Falsim is an independent open-source hard fork originally based on [Rewind VM](https://github.com/fzakaria/rewindvm) by Farid Zakaria (MIT-licensed engine and GPL-2.0-only Linux guest kernel patches). Falsim contains no proprietary or closed-source code.
 
-### Formerly Falsum
-
-Falsim was called Falsum until December 2026.
-To bring an existing setup along:
-
-- To keep using old recordings, which still replay, set `FALSIM_HOME=~/.local/share/falsum`.
-  Don't move that directory: runs hold absolute paths into it.
-- Rename `FALSUM_*` environment variables to `FALSIM_*`, and `x-falsum` and `falsum.*` keys in Compose files to `x-falsim` and `falsim.*`.
-- Rebuild guest programs against the renamed SDK, whose device is `/dev/falsim` and whose control host is `http://falsim`.
-- On AMD, run `sudo falsim pmu enable` again.
-
-A few names inside the guest stay `falsum`, because recordings hold them; [the design notes](docs/design.md#names-that-stay-falsum) list them.
-
 ## License
 
 | Path            | License                                                                   |
