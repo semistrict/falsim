@@ -2610,6 +2610,8 @@ fn prepare_store_command(
         },
         sandbox: falsum_init::Sandbox::Shared,
         layers: u32::try_from(layers.len()).context("too many store layers")?,
+        net: None,
+        disk_mount: None,
     };
     let source = Source::Store {
         paths: paths.iter().map(|p| p.display().to_string()).collect(),
