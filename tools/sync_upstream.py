@@ -220,7 +220,13 @@ EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("github:semistrict/rewindvm", "github:semistrict/falsum"),
     ("https://rewindvm.dev/counter-time.html", "https://github.com/semistrict/falsum/blob/main/docs/pmu.md"),
     ("https://rewindvm.dev", "https://github.com/semistrict/falsum"),
-    ("rewindvm.cachix.org", "falsum.cachix.org"),
+    # The cache's name and its signing key go together, the key first: it
+    # starts with the name.
+    (
+        "rewindvm.cachix.org-1:N5gL5fQTxBxim2HQNlYVWNYLK1ttOmMU1GP43eo4V5g=",
+        "semistrict-falsum.cachix.org-1:CiaiDJ7s7ByIRZHsZUPJNF3yxOLmt8bS7NGV2nd2NmI=",
+    ),
+    ("rewindvm.cachix.org", "semistrict-falsum.cachix.org"),
     ("dev.rewindvm.sdk", "dev.falsum.sdk"),
     ("dev/rewindvm/sdk", "dev/falsum/sdk"),
     ("rewindvm.dev", "github.com/semistrict/falsum"),

@@ -19,10 +19,10 @@ let
   # the same inputs.
   feature = vendor: "falsum-${vendor}";
 
-  # The cache CI pushes every build to, the same one the flake's nixConfig
-  # names.
-  cache = "https://falsum.cachix.org";
-  cacheKey = "falsum.cachix.org-1:N5gL5fQTxBxim2HQNlYVWNYLK1ttOmMU1GP43eo4V5g=";
+  # The cache CI pushes main's guest kernel and initramfs to
+  # (.github/workflows/ci.yml).
+  cache = "https://semistrict-falsum.cachix.org";
+  cacheKey = "semistrict-falsum.cachix.org-1:CiaiDJ7s7ByIRZHsZUPJNF3yxOLmt8bS7NGV2nd2NmI=";
 in
 {
   options.programs.falsum = {
@@ -38,8 +38,8 @@ in
       type = lib.types.bool;
       default = true;
       description = ''
-        Add ${cache} to Nix's substituters. It holds Falsum's own
-        builds, among them the VM kernel's debug output, which
+        Add ${cache} to Nix's substituters. It holds the VM kernel
+        and initramfs, and the kernel's debug output, which
         `falsum gdb` fetches the first time it runs; nothing else has it.
       '';
     };

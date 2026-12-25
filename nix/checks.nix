@@ -6974,7 +6974,7 @@ in
     in
     assert builtins.elem falsum.name installed;
     assert builtins.elem "msr" config.boot.kernelModules;
-    assert builtins.elem "https://falsum.cachix.org" config.nix.settings.extra-substituters;
+    assert builtins.elem "https://semistrict-falsum.cachix.org" config.nix.settings.extra-substituters;
     assert config.nix.settings.extra-system-features == [ "falsum-amd" ];
     # The marker's directory, the directory of PMUs that Falsum lists, and
     # the optional directories its entries link to.
