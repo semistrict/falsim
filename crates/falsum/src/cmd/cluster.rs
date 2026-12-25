@@ -22,6 +22,7 @@ use falsum_vmm::disk::DiskFaultConfig;
 use falsum_vmm::net::NetEvent;
 use falsum_vmm::{ClockSource, CpuModel};
 
+use crate::cmd::ui;
 use crate::cmd::view::MachineArg;
 use crate::color;
 use crate::exit;
@@ -699,11 +700,15 @@ impl ClusterArgs {
     }
 }
 
-pub(crate) fn dispatch(home: &Home, args: ClusterArgs) -> Result<ExitCode> {
+pub(crate) fn dispatch(
+    home: &Home,
+    args: ClusterArgs,
+    progress: crate::progress::Format,
+) -> Result<ExitCode> {
     match args.action {
         ClusterAction::Serve(a) => cmd_serve(home, a),
         ClusterAction::Check(a) => cmd_check(home, a),
-        ClusterAction::Explore(a) => cmd_explore(home, *a),
+        ClusterAction::Explore(a) => cmd_explore(home, *a, progress),
         ClusterAction::Run(a) => cmd_run(home, a),
         ClusterAction::FromCompose(a) => cmd_from_compose(a),
         ClusterAction::Pull(a) => cmd_pull(home, a),
@@ -1252,7 +1257,11 @@ fn build_options(
     })
 }
 
-fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
+fn cmd_explore(
+    home: &Home,
+    args: ClusterExploreArgs,
+    progress: crate::progress::Format,
+) -> Result<ExitCode> {
     falsum_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
     let spec_file = parse_spec_file(&args.spec)?;
@@ -1354,7 +1363,10 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
     let mut progress_done = 0usize;
     let mut progress_failed = 0usize;
     let mut progress_errors = 0usize;
-    let report = explore_cluster_spec(
+    let json_progress = progress == crate::progress::Format::Json;
+    let total = ui::branch_total(&opts);
+    let mut campaign = ui::Campaign::start(home, &spec_file.name, &args.spec, &opts);
+    let explore_result = explore_cluster_spec(
         home,
         &guest,
         &spec_file,
@@ -1368,7 +1380,12 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
             } else if !o.passed {
                 progress_failed += 1;
             }
-            if print_progress && !o.passed {
+            if let Some(campaign) = campaign.as_mut() {
+                campaign.branch(progress_done, o);
+            }
+            if json_progress {
+                eprintln!("{}", ui::branch_event(progress_done, total, o));
+            } else if print_progress && !o.passed {
                 let reason = o
                     .failure_reasons
                     .first()
@@ -1382,7 +1399,10 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                     reason
                 );
             }
-            if print_progress && last_progress.elapsed() >= Duration::from_secs(5) {
+            if print_progress
+                && !json_progress
+                && last_progress.elapsed() >= Duration::from_secs(5)
+            {
                 eprintln!(
                     "  [explore {:.1}s] branches={} failed={} errors={}",
                     progress_started.elapsed().as_secs_f64(),
@@ -1393,7 +1413,11 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
                 last_progress = Instant::now();
             }
         },
-    )?;
+    );
+    if let Some(campaign) = campaign.as_mut() {
+        campaign.finish(&explore_result);
+    }
+    let report = explore_result?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1639,6 +1663,14 @@ fn cmd_explore(home: &Home, args: ClusterExploreArgs) -> Result<ExitCode> {
         if let Some(ref err) = report.report_html_error {
             eprintln!("  warning: failed to write HTML scorecard: {err}");
         }
+        if let Some(ui_url) = ui::active_url(home) {
+            if let Some(ref campaign) = campaign {
+                println!("  ui: {ui_url}/explore?campaign={}", campaign.id());
+            }
+            if let Some(ref run_id) = report.recorded_run_id {
+                println!("  ui run: {ui_url}/forensics/{run_id}");
+            }
+        }
     }
 
     Ok(explore_exit_code(
@@ -1794,7 +1826,7 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&run.manifest)?);
     } else {
-        print_cluster_summary(&run);
+        print_cluster_summary(home, &run);
     }
     if run.manifest.verdict.failed() {
         return Ok(ExitCode::from(exit::DIFFERS));
@@ -1881,6 +1913,9 @@ fn cmd_replay_repro(home: &Home, args: ClusterReplayReproArgs) -> Result<ExitCod
         }
         if let Some(id) = &report.recorded_run_id {
             println!("  recorded: {id} (inspect with `falsum cluster show {id}` or `falsum cluster replay {id}`)");
+            if let Some(ui_url) = ui::active_url(home) {
+                println!("  ui: {ui_url}/forensics/{id}");
+            }
         }
     }
     if report.reproduced {
@@ -1963,6 +1998,9 @@ fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
         }
         if let Some(id) = &report.recorded_run_id {
             println!("  recorded: {id}");
+            if let Some(ui_url) = ui::active_url(home) {
+                println!("  ui: {ui_url}/forensics/{id}");
+            }
         }
         if let Some(err) = &report.error {
             eprintln!("  warning: {err}");
@@ -1987,7 +2025,7 @@ fn cmd_fork(home: &Home, args: ClusterForkArgs) -> Result<ExitCode> {
         keyframes,
         !args.quiet,
     )?;
-    print_cluster_summary(&forked);
+    print_cluster_summary(home, &forked);
     if forked.manifest.verdict.failed() {
         return Ok(ExitCode::from(exit::DIFFERS));
     }
@@ -2022,7 +2060,7 @@ fn cmd_show(home: &Home, args: ClusterShowArgs) -> Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&run.manifest)?);
         return Ok(ExitCode::SUCCESS);
     }
-    print_cluster_summary(&run);
+    print_cluster_summary(home, &run);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -2425,7 +2463,7 @@ fn verdict_tag(v: &ClusterVerdict) -> String {
     }
 }
 
-fn print_cluster_summary(run: &ClusterRun) {
+fn print_cluster_summary(home: &Home, run: &ClusterRun) {
     let m = &run.manifest;
     println!("cluster {} ({})", m.id, m.name);
     println!(
@@ -2498,6 +2536,9 @@ fn print_cluster_summary(run: &ClusterRun) {
     if let Some(hash) = &m.trace_hash {
         println!("  trace:   {}", &hash[..12.min(hash.len())]);
     }
+    if let Some(ui_url) = ui::active_url(home) {
+        println!("  ui:      {ui_url}/forensics/{}", m.id);
+    }
 }
 
 /// Resolves either a single-node `Run` (when `node` is `None`) or one node's
@@ -2535,4 +2576,5 @@ mod tests {
             format!("{:?}", ExitCode::from(exit::DIFFERS))
         );
     }
+
 }
