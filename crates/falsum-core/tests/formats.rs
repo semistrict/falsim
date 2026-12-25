@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use falsum_core::keyframes::{self, KEYFRAME_VERSION};
 use falsum_store::{STORE_VERSION, Store, hex};
-use falsum_trace::manifest::{MANIFEST_VERSION, Manifest};
+use falsum_trace::manifest::{MANIFEST_VERSION, Manifest, OLDEST_MANIFEST_VERSION};
 use falsum_trace::{TRACE_VERSION, TraceWriter};
 use falsum_vmm::snapshot::Keyframe;
 
@@ -62,7 +62,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ),
     (
         "manifest-7.json",
-        "c5e2590096f3cfbf53da694f4891231f6da2a4cb8fe31c2e2b8395b14774412d",
+        "64f8a355505cf0650c2771f52a70bb1e3c9492ff4775e95f8eb9718fdda4ff50",
     ),
     (
         "store-1/format",
@@ -98,11 +98,7 @@ fn samples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats")
 }
 
-fn manifest_sample() -> PathBuf {
-    manifest_sample_of(MANIFEST_VERSION)
-}
-
-fn manifest_sample_of(version: u32) -> PathBuf {
+fn manifest_sample(version: u32) -> PathBuf {
     samples().join(format!("manifest-{version}.json"))
 }
 
@@ -222,14 +218,16 @@ fn samples_are_as_they_were_checked_in() {
     );
 }
 
-/// The manifest sample reads, and writes back as the same bytes, and
-/// carries a verdict the engine judged.
+/// The manifest sample of each version this build reads reads, and writes
+/// back as the same bytes, and carries a verdict the engine judged.
 #[test]
-fn the_manifest_sample_reads_and_writes_back() {
-    let bytes = fs::read(manifest_sample()).expect("a manifest sample of the current version");
-    let manifest = Manifest::parse(&bytes).unwrap();
-    assert_eq!(serde_json::to_vec_pretty(&manifest).unwrap(), bytes);
-    assert!(manifest.verdict.is_final());
+fn the_manifest_samples_read_and_write_back() {
+    for version in OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION {
+        let bytes = fs::read(manifest_sample(version)).expect("a manifest sample");
+        let manifest = Manifest::parse(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec_pretty(&manifest).unwrap(), bytes);
+        assert!(manifest.verdict.is_final());
+    }
 }
 
 /// The trace sample's records read, and write back as the same bytes.
