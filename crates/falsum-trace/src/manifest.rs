@@ -49,6 +49,10 @@ pub fn executing(dir: &Path) -> bool {
 /// and 7 adds a command over store paths to what a run's source can be.
 pub const MANIFEST_VERSION: u32 = 7;
 
+/// The oldest format this build reads. Format 7 only adds a source to
+/// format 6, so every manifest of format 6 reads as one of format 7.
+pub const OLDEST_MANIFEST_VERSION: u32 = 6;
+
 /// The version every manifest before falsum 1.0 named.
 const BEFORE_1_0: u32 = 1;
 
@@ -57,15 +61,18 @@ const BEFORE_1_0: u32 = 1;
 pub enum ManifestError {
     #[error("a manifest from before falsum 1.0, which this build does not read")]
     BeforeFormats,
-    #[error("a manifest of format {0}; this build of falsum reads format {MANIFEST_VERSION}")]
+    #[error(
+        "a manifest of format {0}; this build of falsum reads formats \
+         {OLDEST_MANIFEST_VERSION} to {MANIFEST_VERSION}"
+    )]
     Version(u32),
     #[error("{0}")]
     Json(#[from] serde_json::Error),
 }
 
 impl Manifest {
-    /// The manifest in `bytes`, read only when it names this build's
-    /// version of the format.
+    /// The manifest in `bytes`, read only when it names a version of the
+    /// format this build reads.
     pub fn parse(bytes: &[u8]) -> Result<Manifest, ManifestError> {
         #[derive(Deserialize)]
         struct Version {
@@ -73,7 +80,7 @@ impl Manifest {
         }
         let Version { version } = serde_json::from_slice(bytes)?;
         match version {
-            MANIFEST_VERSION => Ok(serde_json::from_slice(bytes)?),
+            OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION => Ok(serde_json::from_slice(bytes)?),
             BEFORE_1_0 => Err(ManifestError::BeforeFormats),
             other => Err(ManifestError::Version(other)),
         }
@@ -451,8 +458,8 @@ impl Spec {
 #[cfg(test)]
 mod version_tests {
     // A manifest's version is read before the rest of it: one of another
-    // version is refused, naming it, and one of this version goes on to be
-    // read whole.
+    // version is refused, naming it, and one of a version this build reads
+    // goes on to be read whole.
     use super::*;
 
     #[test]
@@ -469,15 +476,17 @@ mod version_tests {
         let err = Manifest::parse(before).unwrap_err();
         assert!(err.to_string().contains("before falsum 1.0"), "{err}");
 
-        let current = format!(r#"{{"version": {MANIFEST_VERSION}}}"#);
-        let err = Manifest::parse(current.as_bytes()).unwrap_err();
-        assert!(matches!(err, ManifestError::Json(_)), "{err}");
+        for read in OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION {
+            let read = format!(r#"{{"version": {read}}}"#);
+            let err = Manifest::parse(read.as_bytes()).unwrap_err();
+            assert!(matches!(err, ManifestError::Json(_)), "{err}");
+        }
 
-        // The format before this one is refused by its version alone.
-        let before = format!(r#"{{"version": {}}}"#, MANIFEST_VERSION - 1);
+        // The format before the oldest is refused by its version alone.
+        let before = format!(r#"{{"version": {}}}"#, OLDEST_MANIFEST_VERSION - 1);
         let err = Manifest::parse(before.as_bytes()).unwrap_err();
         assert!(
-            matches!(err, ManifestError::Version(v) if v == MANIFEST_VERSION - 1),
+            matches!(err, ManifestError::Version(v) if v == OLDEST_MANIFEST_VERSION - 1),
             "{err}"
         );
         let err = Manifest::parse(b"not json").unwrap_err();
