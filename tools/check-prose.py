@@ -45,6 +45,11 @@ SKIP_DIRS = {
     "result",
     "__pycache__",
     ".mypy_cache",
+    "node_modules",
+    ".output",
+    ".tanstack",
+    ".nitro",
+    "dist",
 }
 
 # The loudest signal of machine written text. Matched case insensitively on a

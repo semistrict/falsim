@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep obsidian squircle tile -->
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1A1D26"/>
+      <stop offset="55%" stop-color="#101218"/>
+      <stop offset="100%" stop-color="#08090D"/>
+    </linearGradient>
+
+    <!-- Subtle top specular sheen -->
+    <radialGradient id="sheen" cx="30%" cy="16%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Warm vermilion ambient glow behind the falsum base -->
+    <radialGradient id="emberGlow" cx="50%" cy="74%" r="44%">
+      <stop offset="0%" stop-color="#FF4D26" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#FF4D26" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FF4D26" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Vermilion-amber gradient for the falsum base bar -->
+    <linearGradient id="vermilion" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF3D1F"/>
+      <stop offset="50%" stop-color="#FF632E"/>
+      <stop offset="100%" stop-color="#FF8C3B"/>
+    </linearGradient>
+
+    <!-- Crisp platinum gradient for the primary ⊥ stem -->
+    <linearGradient id="stem" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#DCE4EE"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+
+    <!-- Secondary explored branch (subtle cool slate) -->
+    <linearGradient id="branchSlate" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#64748B" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#475569" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Active counterexample branch (vermilion) -->
+    <linearGradient id="branchHot" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FF9447" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FF4D26" stop-opacity="0.85"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Rounded-square icon base -->
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#sheen)"/>
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#emberGlow)"/>
+
+  <!-- Subtle inner border bevel -->
+  <rect x="36" y="36" width="952" height="952" rx="212" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="4"/>
+
+  <!-- Precision timeline grid lines -->
+  <g stroke="#334155" stroke-opacity="0.28" stroke-width="3">
+    <line x1="224" y1="252" x2="800" y2="252"/>
+    <line x1="224" y1="400" x2="800" y2="400"/>
+    <line x1="224" y1="548" x2="800" y2="548"/>
+  </g>
+
+  <!-- Main Falsum emblem: crisp architectural ⊥ with parallel forked execution lanes -->
+  <g filter="url(#shadow)">
+    <!-- Left parallel forked lane (explored/pruned branch) -->
+    <path d="M 512 400 L 348 400 Q 312 400 312 364 L 312 248" fill="none" stroke="url(#branchSlate)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="312" cy="248" r="20" fill="#1E293B" stroke="#94A3B8" stroke-width="10"/>
+
+    <!-- Right parallel forked lane (divergent branch heading upward/exploring) -->
+    <path d="M 512 400 L 676 400 Q 712 400 712 364 L 712 248" fill="none" stroke="url(#branchHot)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="712" cy="248" r="20" fill="#2A120D" stroke="#FF7A38" stroke-width="10"/>
+
+    <!-- Bold geometric vertical stem of ⊥ -->
+    <rect x="472" y="216" width="80" height="516" rx="20" fill="url(#stem)"/>
+
+    <!-- Branching checkpoint intersection ring -->
+    <circle cx="512" cy="400" r="32" fill="#0F1117" stroke="#F8FAFC" stroke-width="14"/>
+    <circle cx="512" cy="400" r="11" fill="#FF5A2B"/>
+
+    <!-- Bold geometric horizontal base bar of ⊥ (falsum floor) -->
+    <rect x="220" y="692" width="584" height="88" rx="22" fill="url(#vermilion)"/>
+
+    <!-- Subtle crisp top-edge specular accent on the base bar -->
+    <rect x="242" y="700" width="540" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.25"/>
+  </g>
+</svg>

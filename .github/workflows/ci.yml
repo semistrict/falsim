@@ -59,6 +59,38 @@ jobs:
       - name: Workspace clippy (macOS)
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
 
+  web-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The build writes the route tree the typecheck reads.
+      - name: Build
+        run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+
   # Pushes the guest kernel, its debug output and the initramfs to the binary
   # cache nix/module.nix names, so that users need not compile a kernel. Only
   # main's builds go there: a pull request gets no token.

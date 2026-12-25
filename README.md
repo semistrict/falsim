@@ -82,6 +82,10 @@ $ falsum cluster explore cluster.json --jobs 4 --budget 60s
 $ falsum cluster serve
 ```
 
+## Web UI
+
+A local web app builds clusters, steps live ones, follows explorations and takes failed runs apart. See [ui/README.md](ui/README.md) to run it.
+
 ## Develop
 
 ```console
@@ -105,6 +109,7 @@ $ python3 tools/check-prose.py
 - `sdk/`: guest and host SDKs (Python, C, Rust, Go, Java, shell) and `libvoidstar.so`.
 - `nix/`: Nix derivations for the guest kernel, initrd, CLI, and checks.
 - `docs/`: tutorials, time reference, and design notes.
+- `ui/`: the local web UI (TypeScript, TanStack Start).
 
 ## Credits
 
