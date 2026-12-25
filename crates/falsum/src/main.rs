@@ -553,7 +553,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     match command {
         Command::Run(args) => cmd::record::run_command(&home, args),
-        Command::Cluster(args) => cmd::cluster::dispatch(&home, args),
+        Command::Cluster(args) => cmd::cluster::dispatch(&home, args, progress),
         Command::Nix(args) => cmd::record::nix(&home, args),
         Command::Build(args) => cmd::build::build(args),
         Command::Layer(args) => cmd::build::layer(&args),

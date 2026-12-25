@@ -12,4 +12,5 @@ pub(crate) mod remove;
 pub(crate) mod setup;
 pub(crate) mod time;
 pub(crate) mod transfer;
+pub(crate) mod ui;
 pub(crate) mod view;
