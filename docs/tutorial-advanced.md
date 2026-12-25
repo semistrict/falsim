@@ -482,7 +482,7 @@ Thread 1 hit Breakpoint 1, force_sig_fault (sig=11, code=1, addr=0x108) at kerne
 [Inferior 1 (process 1) detached]
 ```
 
-The kernel's DWARF comes from `semistrict-falsum.cachix.org` with Nix, and from the
+The kernel's DWARF comes from `falsim.cachix.org` with Nix, and from the
 debug tarball next to `falsim` without. The app's build log shows the kernel's
 messages beside the program's with kernel console on:
 
@@ -531,7 +531,7 @@ interleave on the one vCPU:
 $ falsim nix --cores 4 --epoch 1790985600 github:semistrict/falsim#mylib
 ...
 falsim: run 5e862af037a329f0 exited:0 after 6031 steps, 0.215s virtual, 0.485s wall (poweroff)
-/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches semistrict-falsum.cachix.org
+/nix/store/f6a9gy362szw6nxx3ikrklr8glr6rdln-mylib-0.3.0 a9d703ba89774f3d  matches falsim.cachix.org
 ```
 
 ```console

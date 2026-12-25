@@ -108,8 +108,8 @@ jobs:
 
       - uses: cachix/cachix-action@v18
         with:
-          name: semistrict-falsum
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          name: falsim
+          authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
 
       - name: Build the guest kernel and initramfs
         run: nix build -L --no-link .#kernel .#initrd

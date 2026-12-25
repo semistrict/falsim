@@ -250,9 +250,9 @@ EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     # starts with the name.
     (
         "rewindvm.cachix.org-1:N5gL5fQTxBxim2HQNlYVWNYLK1ttOmMU1GP43eo4V5g=",
-        "semistrict-falsum.cachix.org-1:CiaiDJ7s7ByIRZHsZUPJNF3yxOLmt8bS7NGV2nd2NmI=",
+        "falsim.cachix.org-1:+n9joRvdEo7M4Yxs7zy2JjxEk2p/MAdKpaCUplkFoDs=",
     ),
-    ("rewindvm.cachix.org", "semistrict-falsum.cachix.org"),
+    ("rewindvm.cachix.org", "falsim.cachix.org"),
     ("dev.rewindvm.sdk", "dev.falsim.sdk"),
     ("dev/rewindvm/sdk", "dev/falsim/sdk"),
     ("rewindvm.dev", "github.com/semistrict/falsim"),
