@@ -1,0 +1,41 @@
+{
+  "name": "kv-interactive-cluster",
+  "mem_mib": 128,
+  "cores": 1,
+  "stop_when": "driver",
+  "max_virtual_ms": 30000,
+  "network": {
+    "subnet": "10.0.0.0/24",
+    "latency_ms": 2
+  },
+  "nodes": [
+    {
+      "name": "peer",
+      "ip": "10.0.0.1",
+      "role": "service",
+      "zone": "az-a",
+      "disk_mib": 16,
+      "disk_mount": "/data",
+      "command": ["/bin/sh", "/tmp/interactive-peer.sh"],
+      "files": [
+        {
+          "path": "/tmp/interactive-peer.sh",
+          "source_file": "./scripts/interactive-peer.sh"
+        }
+      ]
+    },
+    {
+      "name": "driver",
+      "ip": "10.0.0.2",
+      "role": "driver",
+      "zone": "az-b",
+      "command": ["/bin/sh", "/tmp/interactive-driver.sh"],
+      "files": [
+        {
+          "path": "/tmp/interactive-driver.sh",
+          "source_file": "./scripts/interactive-driver.sh"
+        }
+      ]
+    }
+  ]
+}
