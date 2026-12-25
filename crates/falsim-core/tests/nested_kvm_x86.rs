@@ -13,9 +13,10 @@
 //!   - Optional full Linux L2 boot (Nested Falsim) when `FALSIM_LINUX_BIN` is set
 //!
 //! Tests require Linux x86_64 with `/dev/kvm`, nested virtualization enabled
-//! (`kvm_amd.nested=1` or `kvm_intel.nested=1`), `FALSIM_KERNEL`, `FALSIM_INITRD`,
-//! and a static C compiler (`cc`). A test skips when one is missing, or fails
-//! when `FALSIM_REQUIRE_NESTED_KVM=1` is set, as CI does.
+//! (`kvm_amd.nested=1` or `kvm_intel.nested=1`), `FALSIM_KERNEL` and
+//! `FALSIM_INITRD`. A test skips when one is missing, or fails when
+//! `FALSIM_REQUIRE_NESTED_KVM=1` is set, as CI does. Past those, a missing C
+//! compiler (`cc`, linking statically) or `mkfs.erofs` always fails.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
