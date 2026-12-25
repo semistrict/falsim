@@ -2380,7 +2380,7 @@ fn cmd_prune(home: &Home, args: ClusterPruneArgs) -> Result<ExitCode> {
     }
     for skipped in &report.skipped_newer {
         eprintln!(
-            "{} skipped {} (newer format; upgrade rewind): {}",
+            "{} skipped {} (newer format; upgrade falsim): {}",
             color::stderr().prefix(),
             skipped.id,
             skipped.reason

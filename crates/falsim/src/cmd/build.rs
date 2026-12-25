@@ -316,7 +316,7 @@ fn vendor_asked(system: &str, flag: Option<VendorArg>) -> Result<VendorArg> {
         .find(|v| v.name() == name)
     else {
         bail!(
-            "the system {system} names no CPU vendor rewind knows: {SYSTEM_PREFIX}amd or {SYSTEM_PREFIX}intel"
+            "the system {system} names no CPU vendor falsim knows: {SYSTEM_PREFIX}amd or {SYSTEM_PREFIX}intel"
         );
     };
     match flag {
@@ -474,8 +474,8 @@ mod tests {
     fn a_build_requires_the_pinned_runtime() {
         // A description must name the running package. Missing metadata,
         // an unwrapped executable and another package are all refused.
-        const PINNED: &str = "/nix/store/pinned-rewind";
-        const OTHER: &str = "/nix/store/other-rewind";
+        const PINNED: &str = "/nix/store/pinned-falsim";
+        const OTHER: &str = "/nix/store/other-falsim";
         let mut description = described("runtime", "x86_64-linux", None);
         let missing = pinned_runtime(&description, Some(PINNED)).unwrap_err();
         assert!(missing.to_string().contains("has no falsimRuntime"));
@@ -562,7 +562,7 @@ mod tests {
     fn the_vendor_comes_from_the_system_or_the_flag() {
         // A system that asks for Falsim ends with the vendor, and an
         // ordinary one leaves the vendor to --vendor. The two together
-        // must agree, and a system for a vendor rewind does not know is
+        // must agree, and a system for a vendor falsim does not know is
         // refused. A build for one vendor is refused on the other's CPU.
         let intel = Some(VendorArg::Intel);
         assert_eq!(

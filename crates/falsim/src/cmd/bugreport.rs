@@ -7,7 +7,7 @@
 //! out of every path. Beside it goes the run's trace-only .fls, small
 //! enough to attach, and with --replayable the export another machine can
 //! replay, which carries the guest's kernel and memory and is far past
-//! what an issue takes. A link cannot attach a file, and rewind uploads
+//! what an issue takes. A link cannot attach a file, and falsim uploads
 //! nothing: the person attaches what they choose to share.
 
 use std::fmt::Write as _;
@@ -20,7 +20,7 @@ use falsim_trace::ending;
 
 use crate::{RUN_HELP, RUN_LONG_HELP, color, show};
 
-/// Where issues about rewind go.
+/// Where issues about falsim go.
 pub(crate) const NEW_ISSUE: &str = "https://github.com/semistrict/falsim/issues/new";
 
 /// What a replay's verdict says when it found a difference.
@@ -78,7 +78,7 @@ pub(crate) struct BugreportArgs {
     #[arg(long, conflicts_with = "no_run")]
     pub(crate) replayable: bool,
     /// Leave out the run's .fls, which holds its command, environment,
-    /// events and output: the report then says only what rewind found.
+    /// events and output: the report then says only what falsim found.
     #[arg(long)]
     pub(crate) no_run: bool,
     /// Open the issue's page in the browser, filled in with the report.
@@ -101,7 +101,7 @@ pub(crate) fn bugreport(home: &Home, args: BugreportArgs) -> Result<ExitCode> {
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let paint = color::stderr();
 
-    // What rewind finds, each from a command of its own, without color.
+    // What falsim finds, each from a command of its own, without color.
     eprintln!("{} replaying run {id}", paint.prefix());
     let mut replay = vec!["replay".to_string(), id.clone()];
     if bisect {
@@ -204,7 +204,7 @@ impl Homes {
     }
 }
 
-/// What this rewind prints for `args`, its standard output then its
+/// What this falsim prints for `args`, its standard output then its
 /// standard error, without color, whatever it exits with.
 fn falsim_output(args: &[String]) -> Result<String> {
     let exe = std::env::current_exe().context("finding falsim's own program")?;
@@ -236,12 +236,12 @@ fn report_text(run: &Run, command: &str, replayed: &str, doctor: &str) -> String
     );
     let _ = writeln!(
         out,
-        "## Replay\n\n```console\n$ rewind {command}\n{replayed}```\n"
+        "## Replay\n\n```console\n$ falsim {command}\n{replayed}```\n"
     );
     let _ = writeln!(out, "## The run\n");
     let _ = writeln!(out, "- id: {}", m.id);
-    let _ = writeln!(out, "- recorded by: rewind {}", m.recorded_by);
-    let _ = writeln!(out, "- reported by: rewind {}", falsim_core::VERSION);
+    let _ = writeln!(out, "- recorded by: falsim {}", m.recorded_by);
+    let _ = writeln!(out, "- reported by: falsim {}", falsim_core::VERSION);
     let _ = writeln!(out, "- CPU model: {}", m.spec.cpu.cli_name());
     let _ = writeln!(out, "- clock: {}", clock_words(m.spec.clock));
     let _ = writeln!(out, "- kernel: {}", m.spec.kernel.display());

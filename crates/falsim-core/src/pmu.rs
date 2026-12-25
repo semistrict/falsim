@@ -315,7 +315,7 @@ fn cached_verdict(
 
 /// Where `falsim pmu selftest` keeps its verdict for every user of the
 /// host. /run is cleared at boot and anyone can read it; the NixOS module
-/// puts /run/rewind in the Nix sandbox.
+/// puts /run/falsim in the Nix sandbox.
 pub const HOST_SELFTEST: &str = "/run/falsim/pmu-selftest";
 
 /// A self-test verdict for this boot, as the cache files hold it.
@@ -535,7 +535,7 @@ impl Observer for ProbeMarks {
 pub fn selftest(guest: &Guest) -> Result<SelfTest> {
     let event = Vendor::detect()?
         .event()
-        .context("this CPU has no retired conditional branch counter rewind knows")?;
+        .context("this CPU has no retired conditional branch counter falsim knows")?;
     let config = selftest_spec(guest).config()?;
     let kinds = falsim_vmm::pmu::kinds_of_core()?;
     let mut runs = Vec::new();

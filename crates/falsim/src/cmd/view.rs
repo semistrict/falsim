@@ -99,7 +99,7 @@ pub(crate) struct ShowArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
     /// Print one JSON object on standard output, for programs: the
-    /// run's id, whether this rewind boots the guest the run booted, and
+    /// run's id, whether this falsim boots the guest the run booted, and
     /// oldest first each command with the id of the run it makes, as
     /// arguments after `falsim` and as a line for a shell.
     #[arg(long)]
@@ -173,7 +173,7 @@ pub(crate) fn show(home: &Home, args: ShowArgs) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     println!("{}", show::summary(&run, color::stdout()));
-    println!("recorded by rewind {}", run.manifest.recorded_by);
+    println!("recorded by falsim {}", run.manifest.recorded_by);
     let paint = color::stderr();
     if let Some(parent) = gone {
         eprintln!(
@@ -183,7 +183,7 @@ pub(crate) fn show(home: &Home, args: ShowArgs) -> Result<ExitCode> {
     }
     if same_guest == Some(false) {
         eprintln!(
-            "{} this rewind boots another kernel or initrd than the run did, so \
+            "{} this falsim boots another kernel or initrd than the run did, so \
                  these commands make other runs",
             paint.prefix()
         );

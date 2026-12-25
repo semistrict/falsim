@@ -911,7 +911,7 @@ impl Drop for ReplayTrace {
 }
 
 /// The recording an execution kept the keyframes of: its trace's hash and
-/// the build of rewind that recorded it.
+/// the build of falsim that recorded it.
 struct Kept<'a> {
     hash: &'a str,
     recorded_by: &'a str,
@@ -1056,7 +1056,7 @@ impl Run {
         )
         .with_context(|| {
             format!(
-                "run {} was recorded by another build of rewind, and this one cannot read \
+                "run {} was recorded by another build of falsim, and this one cannot read \
                  its manifest; record it again with this build to replay it",
                 dir.display()
             )
@@ -1161,7 +1161,7 @@ impl Run {
 
     /// The run's read and write records, decoded from its trace. A run
     /// whose guest kernel buffered none, as every run recorded before
-    /// rewind made them, has an empty log.
+    /// falsim made them, has an empty log.
     pub fn io(&self) -> Result<falsim_trace::io_records::IoLog> {
         let path = self.dir.join(TRACE);
         falsim_trace::io_records::decode(self.records()?)
@@ -1764,7 +1764,7 @@ impl Run {
         if trace.switches.is_empty() {
             bail!(
                 "run {} was recorded by a guest kernel that did not record context switches; \
-                 record it again with this rewind",
+                 record it again with this falsim",
                 self.manifest.id
             );
         }
@@ -1884,7 +1884,7 @@ impl Run {
 
         // On the way to the step, the replay must make the records the run
         // made after where it starts. One that differs means this build of
-        // rewind runs the inputs another way than the build that recorded
+        // falsim runs the inputs another way than the build that recorded
         // them, and the machine at the step is not the run's.
         let made: Vec<(u64, Vec<u8>)> = self
             .records()?
@@ -2677,7 +2677,7 @@ fn stop_of(
     })
 }
 
-/// The build of rewind replaying a run, beside the one that recorded it.
+/// The build of falsim replaying a run, beside the one that recorded it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Builds {
@@ -2707,7 +2707,7 @@ impl Builds {
 pub fn another_way_cause(recorded_by: &str, this_build: &str) -> String {
     match Builds::of(recorded_by, this_build) {
         Builds::Same => format!(
-            "the same build of rewind, {this_build}, recorded the run, so the run is not \
+            "the same build of falsim, {this_build}, recorded the run, so the run is not \
              deterministic on this host: something it read came from the host rather than \
              from its inputs"
         ),
@@ -4304,7 +4304,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_manifest_names_the_rewind_that_recorded_it() {
-        // A run's manifest names the rewind that recorded it by its
+        // A run's manifest names the falsim that recorded it by its
         // version and the commit it was built from; one without that name
         // does not read.
         assert!(crate::VERSION.starts_with(env!("CARGO_PKG_VERSION")));

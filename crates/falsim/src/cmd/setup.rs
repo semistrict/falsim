@@ -1,5 +1,5 @@
 //! The `falsim` subcommands about this machine: its performance counters,
-//! what rewind needs of it, and the completions and man pages the packages
+//! what falsim needs of it, and the completions and man pages the packages
 //! install.
 
 use std::process::ExitCode;

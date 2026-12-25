@@ -53,10 +53,10 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         return fork_command(m, parent);
     }
 
-    // Inputs this rewind always sets one way.
+    // Inputs this falsim always sets one way.
     if spec.quantum != DEFAULT_QUANTUM {
         return Err(Unset(format!(
-            "its quantum of {} ns, where this rewind takes {DEFAULT_QUANTUM}",
+            "its quantum of {} ns, where this falsim takes {DEFAULT_QUANTUM}",
             spec.quantum
         )));
     }
@@ -249,7 +249,7 @@ fn timed_out_after(m: &Manifest) -> Option<u64> {
     Some(o.wall_ms.div_ceil(1000))
 }
 
-/// An input of a run that no command line of this rewind sets.
+/// An input of a run that no command line of this falsim sets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unset(pub String);
 

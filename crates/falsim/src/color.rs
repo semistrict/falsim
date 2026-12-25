@@ -1,4 +1,4 @@
-//! `--color`: whether rewind colors what it prints. A verdict reads green
+//! `--color`: whether falsim colors what it prints. A verdict reads green
 //! when two things are the same and red when they differ, the left run of
 //! two (or the recording) amber and the right one (or the replay) blue, as
 //! in the desktop app's Compare view, and falsim's own `falsim:` lines dim
@@ -19,7 +19,7 @@ pub(crate) const ENV: &str = "FALSIM_COLOR";
 /// The option itself, which [`asked`] finds before clap parses.
 const OPTION: &str = "--color";
 
-/// The argument after which every other is the job's, not rewind's.
+/// The argument after which every other is the job's, not falsim's.
 const END_OF_OPTIONS: &str = "--";
 
 /// Set to anything but empty, no program colors its output
@@ -222,7 +222,7 @@ impl Style {
     }
 }
 
-/// The prefix of every line rewind prints about itself.
+/// The prefix of every line falsim prints about itself.
 const PREFIX: &str = "falsim:";
 
 /// How text for one stream is painted.
@@ -286,7 +286,7 @@ impl From<bool> for Same {
 
 #[cfg(test)]
 mod tests {
-    // How rewind decides to color each stream, finds --color before clap
+    // How falsim decides to color each stream, finds --color before clap
     // parses, and writes the escapes.
     use super::*;
 

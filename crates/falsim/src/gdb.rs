@@ -972,7 +972,7 @@ impl Symbols {
     }
 }
 
-/// gdb's arguments to style its output as `paint` paints rewind's. They
+/// gdb's arguments to style its output as `paint` paints falsim's. They
 /// run before gdb's files load, so every line gdb prints follows them.
 fn style_arguments(paint: Paint) -> [String; 2] {
     let style = match paint {
@@ -1171,7 +1171,7 @@ impl KernelSymbols {
 
     /// The best symbols for the kernel `run` booted: its DWARF, else its
     /// symbol table. The DWARF is looked for where the run was recorded
-    /// with it, then where this rewind would record it, which on a host
+    /// with it, then where this falsim would record it, which on a host
     /// without Nix is the debug release unpacked after the run was made.
     fn find(run: &Run) -> KernelSymbols {
         let dir = run.manifest.spec.kernel.parent().unwrap_or(Path::new("/"));
@@ -2263,12 +2263,12 @@ impl Debuginfod {
             .stderr(Stdio::null())
             .process_group(0);
 
-        // The server ends with rewind however rewind ends, even by a signal
+        // The server ends with falsim however falsim ends, even by a signal
         // that skips Drop, as when the app cancels a lookup by stopping
         // its process group, which the server is not in. The kernel ties
         // that death signal to the thread that forks, so the server is
         // forked by `spawn_lasting`'s thread, which lasts as long as
-        // rewind does, and not by this one, which may be a scoped thread
+        // falsim does, and not by this one, which may be a scoped thread
         // that ends as soon as the symbols are loaded.
         let parent = std::process::id();
         // SAFETY: prctl, getppid, dup2 and fcntl are async-signal-safe.
@@ -2329,15 +2329,15 @@ impl Drop for Debuginfod {
 /// the child back.
 type SpawnRequest = (Command, std::sync::mpsc::Sender<std::io::Result<Child>>);
 
-/// Spawns `command` from a thread that runs until rewind exits, so a child
-/// that asks with PR_SET_PDEATHSIG to die with its parent dies with rewind
+/// Spawns `command` from a thread that runs until falsim exits, so a child
+/// that asks with PR_SET_PDEATHSIG to die with its parent dies with falsim
 /// and not with the thread that called this. The thread is started on the
 /// first call.
 fn spawn_lasting(command: Command) -> std::io::Result<Child> {
     static SPAWNER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<SpawnRequest>>> =
         std::sync::OnceLock::new();
 
-    // The spawning thread, which waits for commands for as long as rewind
+    // The spawning thread, which waits for commands for as long as falsim
     // runs, since the sender it waits on is never dropped.
     let spawner = SPAWNER.get_or_init(|| {
         let (requests, waiting) = std::sync::mpsc::channel::<SpawnRequest>();
@@ -2391,8 +2391,8 @@ mod tests {
 
     #[test]
     fn gdb_styles_its_output_as_rewind_colors_its_own() {
-        // gdb's -batch turns its styling off, so rewind sets the style
-        // before any command runs: on when rewind paints standard output,
+        // gdb's -batch turns its styling off, so falsim sets the style
+        // before any command runs: on when falsim paints standard output,
         // off when it does not.
         assert_eq!(
             style_arguments(Paint::Ansi),

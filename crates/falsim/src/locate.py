@@ -1,6 +1,6 @@
 # gdb's side of `falsim where`, sourced after the symbols are loaded.
 #
-# Prints one line, MARKER and then a JSON object, for rewind to read out of
+# Prints one line, MARKER and then a JSON object, for falsim to read out of
 # whatever else gdb prints. With $falsim_tid set, gdb is connected to a fork
 # of the run, and the object lists that thread's frames, innermost first,
 # each with its arguments and locals.
@@ -350,7 +350,7 @@ def expressions_of(frame, fullname, line):
 
 
 def frame_entry(frame, asked=(), bare=False):
-    """frame as rewind reads it: where it is, and unless bare, its
+    """frame as falsim reads it: where it is, and unless bare, its
     variables, the expressions on the lines around its line and those in
     asked, each with what it is there."""
     pc = frame.pc()

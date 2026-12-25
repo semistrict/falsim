@@ -2027,7 +2027,7 @@ mod tests {
         assert!(msg.contains("2 artifact(s) failed validation"), "got: {msg}");
         assert!(msg.contains("2222222222222222"), "missing legacy cluster in: {msg}");
         assert!(msg.contains("3333333333333333"), "missing newer cluster in: {msg}");
-        assert!(msg.contains("upgrade rewind"), "missing upgrade hint in: {msg}");
+        assert!(msg.contains("upgrade falsim"), "missing upgrade hint in: {msg}");
         assert!(
             msg.contains("falsim cluster prune --invalid --dry-run"),
             "missing prune hint in: {msg}"

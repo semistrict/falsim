@@ -91,6 +91,27 @@ jobs:
       - name: Test
         run: pnpm test
 
+  python-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install
+        run: pip install ./sdk/python pytest
+
+      # Out of the checkout, so that it imports the installed package.
+      - name: Import the client and its generated protobuf code
+        working-directory: /tmp
+        run: python -c 'from falsim import Cluster; from falsim._proto import cluster_grpc'
+
+      - name: Test
+        run: python -m pytest sdk/python/tests
+
   # Pushes the guest kernel, its debug output and the initramfs to the binary
   # cache nix/module.nix names, so that users need not compile a kernel. Only
   # main's builds go there: a pull request gets no token.

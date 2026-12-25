@@ -2235,7 +2235,7 @@ fn open_terminal(path: &str, job: &Job) -> Result<File> {
 }
 
 /// Writes a mark to the timeline. Best effort.
-/// Writes `mark` to /dev/rewind in one write, which the device records as
+/// Writes `mark` to /dev/falsim in one write, which the device records as
 /// one mark.
 fn mark(mark: &Mark) {
     if let Ok(mut f) = open_device(MARK_DEVICE) {

@@ -1,4 +1,4 @@
-//! How rewind says why a command failed: in words for a person, or as a
+//! How falsim says why a command failed: in words for a person, or as a
 //! line of JSON for a program (see [`falsim_trace::failure`]).
 
 use falsim_core::run::WentAnotherWay;

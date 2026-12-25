@@ -101,7 +101,7 @@ impl std::fmt::Display for NewerFormatVersionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} version {} is newer than this build supports (max {}); upgrade rewind",
+            "{} version {} is newer than this build supports (max {}); upgrade falsim",
             self.kind, self.found, self.max_supported
         )
     }
@@ -8242,7 +8242,7 @@ mod keyframe_file_tests {
         let gc_err = crate::gc::collect(&home, crate::gc::Act::DryRun).unwrap_err();
         let gc_msg = format!("{gc_err:#}");
         assert!(
-            gc_msg.contains("upgrade rewind"),
+            gc_msg.contains("upgrade falsim"),
             "gc must recommend upgrading rewind on newer-schema manifest, got: {gc_msg}"
         );
         assert!(

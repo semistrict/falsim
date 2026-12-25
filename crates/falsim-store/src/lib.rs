@@ -2516,7 +2516,7 @@ mod tests {
 
     #[test]
     fn stores_open_side_by_side_share_pages() {
-        // Two stores open on one directory at once, as two rewind
+        // Two stores open on one directory at once, as two falsim
         // processes would have them: opening the second does not wait for
         // the first to close, each writes to a pack of its own, and a page
         // one puts is there for the other to read, and for any store
