@@ -55,6 +55,8 @@ rec {
         ../Cargo.lock
         ../clippy.toml
         (fs.difference ../crates (fs.maybeMissing ../crates/falsim-init/target))
+        # The coverage tests build guest programs with the C SDK.
+        ../sdk/c
       ];
     };
     cargoBuildExtraArgs = "-p falsim";
