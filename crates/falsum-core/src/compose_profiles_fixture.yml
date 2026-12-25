@@ -4,6 +4,17 @@ services:
     image: alpine:3.21
     hostname: etcd-1.internal
     restart: unless-stopped
+    labels:
+      falsum.ip: 10.0.0.7
+      falsum.role: service
+      falsum.zone: z1
+      falsum.rack: r1
+      falsum.dc: dc1
+      falsum.mem_mib: "192"
+      falsum.cores: "2"
+      falsum.clock_skew_ms: "-25"
+      falsum.clock_drift_ppm: "40"
+      falsum.disk_mib: "64"
     networks:
       sim:
         aliases:

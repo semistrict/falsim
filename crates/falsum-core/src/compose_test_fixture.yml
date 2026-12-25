@@ -1,5 +1,5 @@
 name: valkey-ha
-x-rewind:
+x-falsum:
   mem_mib: 256
   max_virtual_ms: 20000
   stop_when: driver
@@ -32,8 +32,8 @@ services:
       sim:
         ipv4_address: 10.20.0.11
     labels:
-      rewind.zone: us-east-1a
-      rewind.disk_mib: "128"
+      falsum.zone: us-east-1a
+      falsum.disk_mib: "128"
   driver:
     image: oci-archive:./driver.tar
     entrypoint: ["/usr/bin/python3"]

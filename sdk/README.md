@@ -227,7 +227,7 @@ inheriting OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, and `/etc/passwd`
 `User` defaults plus Falsum's writable OverlayFS and auto-injected
 `/usr/lib/libvoidstar.so`. In Compose files, named volumes map to
 crash-consistent persistent ext4 disks, relative UTF-8 file bind mounts map to
-node `files`, and `x-rewind` / `rewind.*` labels configure roles, disk sizes,
+node `files`, and `x-falsum` / `falsum.*` labels configure roles, disk sizes,
 faults, and nemesis settings.
 
 ## The region's layout

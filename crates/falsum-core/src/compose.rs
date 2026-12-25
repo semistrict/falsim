@@ -2,7 +2,7 @@
 //! Falsum [`ClusterSpecFile`].
 //!
 //! Supported Compose constructs:
-//! - `name` and top-level `x-rewind` cluster overrides (`mem_mib`, `cores`,
+//! - `name` and top-level `x-falsum` cluster overrides (`mem_mib`, `cores`,
 //!   `stop_when`, `max_virtual_ms`, `slice_us`, `network`, `faults`,
 //!   `nemesis`, `packages`).
 //! - `networks.<name>.ipam.config[].subnet` -> `network.subnet`.
@@ -11,7 +11,7 @@
 //!   `working_dir`, numeric `user`, `mem_limit` / `deploy.resources.limits.memory`,
 //!   `networks.<name>.ipv4_address`, `volumes` (named/anonymous volumes map to
 //!   crash-consistent ext4 disks; relative UTF-8 file bind mounts map to
-//!   inline `files`), `labels` (`rewind.*`), and per-service `x-rewind`.
+//!   inline `files`), `labels` (`falsum.*`), and per-service `x-falsum`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -146,7 +146,7 @@ fn parse_compose_str_with_profiles(
 
     warn_unsupported_keys("top-level Compose", &compose.extra, &["version", "volumes"]);
 
-    let x_cluster = compose.x_rewind.unwrap_or_default();
+    let x_cluster = compose.x_falsum.unwrap_or_default();
     let cluster_name = compose
         .name
         .as_deref()
@@ -278,14 +278,14 @@ struct ComposeFile {
     services: BTreeMap<String, ComposeService>,
     #[serde(default)]
     networks: BTreeMap<String, Option<ComposeTopNetwork>>,
-    #[serde(default, rename = "x-rewind")]
-    x_rewind: Option<ComposeClusterRewind>,
+    #[serde(default, rename = "x-falsum")]
+    x_falsum: Option<ComposeClusterFalsum>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ComposeClusterRewind {
+struct ComposeClusterFalsum {
     #[serde(default)]
     mem_mib: Option<u64>,
     #[serde(default)]
@@ -358,14 +358,14 @@ struct ComposeService {
     mem_limit: Option<StringOrInt>,
     #[serde(default)]
     deploy: Option<ComposeDeploy>,
-    #[serde(default, rename = "x-rewind")]
-    x_rewind: Option<ComposeNodeRewind>,
+    #[serde(default, rename = "x-falsum")]
+    x_falsum: Option<ComposeNodeFalsum>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ComposeNodeRewind {
+struct ComposeNodeFalsum {
     #[serde(default)]
     ip: Option<String>,
     #[serde(default)]
@@ -551,7 +551,7 @@ fn convert_service(
         );
     }
 
-    let x = svc.x_rewind.as_ref();
+    let x = svc.x_falsum.as_ref();
     let labels = parse_labels(svc.labels.as_ref(), dotenv)?;
 
     let image = match &svc.image {
@@ -569,7 +569,7 @@ fn convert_service(
             );
         }
         bail!(
-            "service {name:?} must specify `image:` (or `x-rewind.root` / `x-rewind.packages`)"
+            "service {name:?} must specify `image:` (or `x-falsum.root` / `x-falsum.packages`)"
         );
     }
 
@@ -627,7 +627,7 @@ fn convert_service(
     let mut disk_mount: Option<String> = x.and_then(|xr| xr.disk_mount.clone());
     let mut disk_mib: Option<u64> = x
         .and_then(|xr| xr.disk_mib)
-        .or(label_parse(&labels, "rewind.disk_mib")?);
+        .or(label_parse(&labels, "falsum.disk_mib")?);
     let disk_image: Option<PathBuf> = x.and_then(|xr| xr.disk_image.clone());
     let mut files: Vec<NodeFileSpec> = x.map(|xr| xr.files.clone()).unwrap_or_default();
 
@@ -645,12 +645,12 @@ fn convert_service(
 
     let ip = x
         .and_then(|xr| xr.ip.clone())
-        .or_else(|| labels.get("rewind.ip").cloned())
+        .or_else(|| labels.get("falsum.ip").cloned())
         .or_else(|| extract_service_ipv4(svc.networks.as_ref()));
 
     let role = x
         .and_then(|xr| xr.role.clone())
-        .or_else(|| labels.get("rewind.role").cloned())
+        .or_else(|| labels.get("falsum.role").cloned())
         .or_else(|| {
             labels
                 .get("com.antithesis.role")
@@ -662,13 +662,13 @@ fn convert_service(
 
     let zone = x
         .and_then(|xr| xr.zone.clone())
-        .or_else(|| labels.get("rewind.zone").cloned());
+        .or_else(|| labels.get("falsum.zone").cloned());
     let rack = x
         .and_then(|xr| xr.rack.clone())
-        .or_else(|| labels.get("rewind.rack").cloned());
+        .or_else(|| labels.get("falsum.rack").cloned());
     let dc = x
         .and_then(|xr| xr.dc.clone())
-        .or_else(|| labels.get("rewind.dc").cloned());
+        .or_else(|| labels.get("falsum.dc").cloned());
 
     let deploy_mem = svc
         .deploy
@@ -693,7 +693,7 @@ fn convert_service(
 
     let mem_mib = x
         .and_then(|xr| xr.mem_mib)
-        .or(label_parse(&labels, "rewind.mem_mib")?)
+        .or(label_parse(&labels, "falsum.mem_mib")?)
         .or(deploy_mem);
     let cores = x
         .and_then(|xr| xr.cores)
@@ -1329,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_multi_service_compose_with_anchors_volumes_and_x_rewind() {
+    fn parses_multi_service_compose_with_anchors_volumes_and_x_falsum() {
         let dir = TestDir::new("multi");
         let conf_path = dir.path().join("valkey.conf");
         fs::write(&conf_path, "appendonly yes\n").unwrap();
@@ -1413,7 +1413,7 @@ mod tests {
         let err = parse_compose_str(dir_mount, dir.path(), "x").unwrap_err();
         assert!(err.to_string().contains("directory bind mount"));
 
-        let bad_disk_mib = "services:\n  app:\n    image: alpine:3.21\n    labels:\n      rewind.disk_mib: not-a-number\n";
+        let bad_disk_mib = "services:\n  app:\n    image: alpine:3.21\n    labels:\n      falsum.disk_mib: not-a-number\n";
         assert!(parse_compose_str(bad_disk_mib, dir.path(), "x").is_err());
     }
 
@@ -1491,6 +1491,17 @@ mod tests {
             vec!["etcd-1.internal", "leader.local", "etcd.cluster"]
         );
         assert_eq!(n1.extra_hosts, vec!["peer.ext:10.0.0.99", "dns.ext=10.0.0.100"]);
+        // Every `falsum.*` label is honored, whatever its first letter.
+        assert_eq!(n1.ip.as_deref(), Some("10.0.0.7"));
+        assert_eq!(n1.role.as_deref(), Some("service"));
+        assert_eq!(n1.zone.as_deref(), Some("z1"));
+        assert_eq!(n1.rack.as_deref(), Some("r1"));
+        assert_eq!(n1.dc.as_deref(), Some("dc1"));
+        assert_eq!(n1.mem_mib, Some(192));
+        assert_eq!(n1.cores, Some(2));
+        assert_eq!(n1.clock_skew_ms, -25);
+        assert_eq!(n1.clock_drift_ppm, 40);
+        assert_eq!(n1.disk_mib, Some(64));
         let by_path: HashMap<&str, Option<u32>> = n1
             .files
             .iter()
