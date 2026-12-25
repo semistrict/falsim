@@ -45,7 +45,7 @@ host CPU model, or an unspecified CPU vendor.
 
 Both functions add `falsumRuntime`, the store path of the Falsum package,
 to the derivation. The package pins the VM executable, kernel and initrd,
-so upgrading it changes the derivation and its output paths. `rewind
+so upgrading it changes the derivation and its output paths. `falsum
 build` refuses to run from another package and ignores the
 `FALSUM_KERNEL` and `FALSUM_INITRD` overrides.
 

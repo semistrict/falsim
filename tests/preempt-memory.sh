@@ -11,7 +11,7 @@ busybox=$(nix build --no-link --print-out-paths nixpkgs#pkgsStatic.busybox)
 cp "$busybox/bin/busybox" "$scratch/root/busybox"
 timer=$(nix build --no-link --print-out-paths nixpkgs#time)
 if [[ -z ${FALSUM_BIN:-} ]]; then
-    cargo build --release -p rewind
+    cargo build --release -p falsum
     FALSUM_BIN="$PWD/target/release/falsum"
 fi
 

@@ -255,6 +255,8 @@ EXACT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("rewind.cluster.v1", "falsum.cluster.v1"),
     ("http://rewind", "http://falsum"),
     ("rewind.sock", "falsum.sock"),
+    ("-p rewind", "-p falsum"),
+    ("rewind/job.json", "falsum/job.json"),
     ("rewind.properties", "falsum.properties"),
     ("rewind.dirents", "falsum.dirents"),
     ("rewind.cpus", "falsum.cpus"),

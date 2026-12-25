@@ -8,13 +8,13 @@ mkdir "$scratch/root"
 nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc \
     -static -pthread -O2 tests/preempt.c -o "$scratch/root/preempt"
 if [[ -z ${FALSUM_BIN:-} ]]; then
-    cargo build -p rewind
+    cargo build -p falsum
     FALSUM_BIN="$PWD/target/debug/falsum"
 fi
-rewind=$FALSUM_BIN
+falsum=$FALSUM_BIN
 for home in first second; do
     export FALSUM_HOME="$scratch/$home"
-    "$rewind" run --root "$scratch/root" --clock branches --preempt \
+    "$falsum" run --root "$scratch/root" --clock branches --preempt \
         --seed 42 --epoch 1700000000 --timeout 20 -- /preempt
 done
 cmp "$scratch"/{first,second}/runs/*/trace.bin
@@ -32,21 +32,21 @@ assert first["spec"] == second["spec"]
 assert first["id"] == second["id"]
 assert first["trace_hash"] and first["trace_hash"] == second["trace_hash"]
 PY
-"$rewind" show @ | grep -F -- '--preempt'
-timeout 40 "$rewind" replay @
-timeout 40 "$rewind" replay @ --from 720
+"$falsum" show @ | grep -F -- '--preempt'
+timeout 40 "$falsum" replay @
+timeout 40 "$falsum" replay @ --from 720
 # Attach just before the spin loop. Continue across a timer first with
 # no traps and then with a breakpoint that must still reach gdb.
 debug_step=718
-timeout 40 "$rewind" gdb @ "$debug_step" -- -batch -ex continue 2>&1 | tee "$scratch/continue"
+timeout 40 "$falsum" gdb @ "$debug_step" -- -batch -ex continue 2>&1 | tee "$scratch/continue"
 grep -F 'exited normally' "$scratch/continue"
-timeout 40 "$rewind" gdb @ "$debug_step" -- -batch -ex 'break printf' \
+timeout 40 "$falsum" gdb @ "$debug_step" -- -batch -ex 'break printf' \
     -ex continue -ex detach 2>&1 | tee "$scratch/break"
 grep -F 'in printf' "$scratch/break"
 
-"$rewind" fork @ 720 --schedule 3 --timeout 20
-timeout 40 "$rewind" replay @
-"$rewind" export @ --replayable -o "$scratch/fork.fls"
+"$falsum" fork @ 720 --schedule 3 --timeout 20
+timeout 40 "$falsum" replay @
+"$falsum" export @ --replayable -o "$scratch/fork.fls"
 export FALSUM_HOME="$scratch/import"
-"$rewind" import "$scratch/fork.fls"
-timeout 40 "$rewind" replay @
+"$falsum" import "$scratch/fork.fls"
+timeout 40 "$falsum" replay @

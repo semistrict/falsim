@@ -5,7 +5,7 @@ set -euo pipefail
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
 mkdir "$scratch/root"
-cargo build --release -p rewind
+cargo build --release -p falsum
 nix shell nixpkgs#pkgsStatic.stdenv.cc -c x86_64-unknown-linux-musl-cc \
     -static -pthread -O2 tests/preempt.c -o "$scratch/root/preempt"
 busybox=$(nix build --no-link --print-out-paths nixpkgs#pkgsStatic.busybox)
