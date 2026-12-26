@@ -275,9 +275,9 @@ impl Keyframe {
 
 /// The fields of a VMX VMCS, as (offset, length) in KVM's layout of one, that
 /// KVM fills in at each exit from an inner VM even when the exit leaves them
-/// undefined: the instruction's length, the instruction's details, and the
-/// guest linear address.
-const VMCS12_EXIT_FIELDS: [(usize, usize); 3] = [(832, 4), (836, 4), (416, 8)];
+/// undefined: the interrupt's information, the instruction's length and its
+/// details, and the guest linear address.
+const VMCS12_EXIT_FIELDS: [(usize, usize); 4] = [(816, 4), (832, 4), (836, 4), (416, 8)];
 
 /// A nested state without [`VMCS12_EXIT_FIELDS`]. What an exit leaves in them
 /// without setting them comes from the exits KVM took for itself before, and
@@ -544,10 +544,10 @@ mod tests {
             !differences.is_empty()
         };
         let vmx = crate::KVM_STATE_NESTED_FORMAT_VMX;
-        for ignored in [416, 423, 832, 835, 836, 839] {
+        for ignored in [416, 423, 816, 819, 832, 835, 836, 839] {
             assert!(!differs(vmx, ignored), "{ignored}");
         }
-        for compared in [415, 424, 831, 840] {
+        for compared in [415, 424, 815, 820, 831, 840] {
             assert!(differs(vmx, compared), "{compared}");
         }
         assert!(differs(crate::KVM_STATE_NESTED_FORMAT_SVM, 416));

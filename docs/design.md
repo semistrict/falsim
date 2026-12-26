@@ -2077,10 +2077,10 @@ trace.
   from before that patch, and restored while it was recorded, still replays with
   a page of guest RAM different under `--machine every`.
   On Intel, the host's KVM keeps the node's VMCS and writes it to guest memory
-  when the node loads another. At every exit it copies the instruction's length
-  and details and the guest linear address into it, also where the exit sets
-  none of them. What they hold then is from an exit that KVM took for itself,
-  and differs from run to run. The guest kernel zeroes them before the VMCS
+  when the node loads another. At every exit it copies the interrupt's
+  information, the instruction's length and details and the guest linear address
+  into it, also where the exit sets none of them. What they hold then is from an
+  exit that KVM took for itself, and differs from run to run. The guest kernel zeroes them before the VMCS
   reaches memory (`falsim_settle_exit_fields` in
   `guest/linux/falsim-x86-nested-kvm.patch`), and a comparison of two machines
   leaves them out of the nested state.
