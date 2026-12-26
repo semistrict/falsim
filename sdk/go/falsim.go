@@ -29,7 +29,9 @@ import (
 
 const (
 	device = "/dev/falsim"
-	prefix = "falsim-sdk 1"
+	// In a VM on a node, which mounts the node's image at /falsim.
+	vmDevice = "/falsim/mark"
+	prefix   = "falsim-sdk 1"
 	// The device keeps a write of up to 4096 bytes as one mark.
 	lineMax = 4000
 )
@@ -53,9 +55,12 @@ var (
 // dev is the device, opened once; nil outside Falsim.
 func dev() *os.File {
 	openOnce.Do(func() {
-		f, err := os.OpenFile(device, os.O_WRONLY|os.O_APPEND, 0)
-		if err == nil {
-			file = f
+		for _, path := range []string{device, vmDevice} {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+			if err == nil {
+				file = f
+				return
+			}
 		}
 	})
 	return file

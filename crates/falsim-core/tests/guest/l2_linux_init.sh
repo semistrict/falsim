@@ -14,22 +14,17 @@ mount -t proc proc /proc
 mount -t devtmpfs dev /dev
 uname -r
 
-mount -t ext4 -o dax /dev/pmem0 /sdk
-ln -s /sdk/cov /dev/falsim-cov
-ln -s /sdk/mark /dev/falsim
+mount -t ext4 -o dax /dev/pmem0 /falsim
 . /falsim.sh
 
 /l2_linux_sdk 1000
 falsim_sometimes l2-linux-sh-mark true
 # A write that does not append would lose marks, so it is refused.
-if (echo overwritten > /dev/falsim) 2>/dev/null; then fail "/dev/falsim was overwritten"; fi
+if (echo overwritten > /falsim/mark) 2>/dev/null; then fail "the marks were overwritten"; fi
 
 # Unmounted and mounted again, it is the same.
-rm /dev/falsim /dev/falsim-cov
-umount /sdk
-mount -t ext4 -o dax /dev/pmem0 /sdk
-ln -s /sdk/cov /dev/falsim-cov
-ln -s /sdk/mark /dev/falsim
+umount /falsim
+mount -t ext4 -o dax /dev/pmem0 /falsim
 /l2_linux_sdk 24
 echo L2_LINUX_OK
 

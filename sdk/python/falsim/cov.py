@@ -38,7 +38,8 @@ import struct
 import threading
 from typing import Dict, Optional
 
-DEVICE = "/dev/falsim-cov"
+# In a node, and in a VM on one, which mounts the node's image at /falsim.
+DEVICES = ("/dev/falsim-cov", "/falsim/cov")
 # The header, the tables and the heap, which probes and BUGGIFY use; the
 # sanitizer's counter space after them is no concern of Python's.
 CONTROL_LEN = 0x28000
@@ -257,10 +258,13 @@ def _get() -> Optional[_Region]:
     with _init_lock:
         if not _tried:
             try:
-                try:
-                    fd = os.open(DEVICE, os.O_RDWR | os.O_CLOEXEC)
-                except OSError:
-                    fd = -1
+                fd = -1
+                for path in DEVICES:
+                    try:
+                        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+                        break
+                    except OSError:
+                        pass
                 if fd >= 0:
                     m = None
                     try:

@@ -20,7 +20,8 @@ and result.
 import os
 import threading
 
-DEVICE = "/dev/falsim"
+# In a node, and in a VM on one, which mounts the node's image at /falsim.
+DEVICES = ("/dev/falsim", "/falsim/mark")
 PREFIX = "falsim-sdk 1"
 # The device keeps a write of up to 4096 bytes as one mark.
 LINE_MAX = 4000
@@ -41,10 +42,12 @@ def _device():
     with _lock:
         if not _opened:
             _opened = True
-            try:
-                _fd = os.open(DEVICE, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
-            except OSError:
-                _fd = None
+            for path in DEVICES:
+                try:
+                    _fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+                    break
+                except OSError:
+                    _fd = None
         return _fd
 
 

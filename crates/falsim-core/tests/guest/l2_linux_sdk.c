@@ -1,6 +1,6 @@
 /*
- * A program of an inner Linux, written as one of the node itself is: it knows
- * /dev/falsim and /dev/falsim-cov, and nothing of the VM it is in.
+ * A program of an inner Linux, written as one of the node itself is: it uses
+ * the library, and knows nothing of the VM it is in.
  */
 #include <falsim.h>
 #include <stdlib.h>

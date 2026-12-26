@@ -46,6 +46,8 @@
 #include <unistd.h>
 
 #define FALSIM_DEVICE "/dev/falsim"
+/* The same in a VM on a node, which mounts the node's image at /falsim. */
+#define FALSIM_VM_DEVICE "/falsim/mark"
 /* The device keeps a write of up to 4096 bytes as one mark. */
 #define FALSIM_LINE_MAX 4000
 /* What every line starts with: the SDK's word and the protocol version. */
@@ -53,7 +55,15 @@
 /* An fd not opened yet, as opposed to -1, not there. */
 #define FALSIM_UNOPENED (-2)
 
-/* /dev/falsim, opened once per program; -1 outside Falsim. */
+/* Opens the first of two paths that is there; -1 if neither is. */
+static inline int falsim_open(const char *node, const char *vm, int flags)
+{
+	int fd = open(node, flags | O_CLOEXEC);
+
+	return fd >= 0 ? fd : open(vm, flags | O_CLOEXEC);
+}
+
+/* The device, opened once per program; -1 outside Falsim. */
 static inline int falsim_fd(void)
 {
 	static int fd = FALSIM_UNOPENED;
@@ -61,7 +71,7 @@ static inline int falsim_fd(void)
 
 	if (seen != FALSIM_UNOPENED)
 		return seen;
-	int opened = open(FALSIM_DEVICE, O_WRONLY | O_APPEND | O_CLOEXEC);
+	int opened = falsim_open(FALSIM_DEVICE, FALSIM_VM_DEVICE, O_WRONLY | O_APPEND);
 	int expected = FALSIM_UNOPENED;
 
 	if (!__atomic_compare_exchange_n(&fd, &expected, opened, 0, __ATOMIC_ACQ_REL,
@@ -202,6 +212,7 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
  * which the monitor reads it with; these numbers must agree with it.
  */
 #define FALSIM_COV_DEVICE "/dev/falsim-cov"
+#define FALSIM_VM_COV_DEVICE "/falsim/cov"
 #define FALSIM_COV_SIZE (4u << 20)
 /* The header, the tables, the heap and the event log; the counter space follows. */
 #define FALSIM_COV_CONTROL_LEN 0x28000u
@@ -276,7 +287,7 @@ static inline unsigned char *falsim_cov(void)
 		return expected == 2 ? region : NULL;
 	}
 	unsigned char *mapped = NULL;
-	int fd = open(FALSIM_COV_DEVICE, O_RDWR | O_CLOEXEC);
+	int fd = falsim_open(FALSIM_COV_DEVICE, FALSIM_VM_COV_DEVICE, O_RDWR);
 
 	if (fd >= 0) {
 		void *p = mmap(NULL, FALSIM_COV_CONTROL_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd,

@@ -244,21 +244,22 @@ virtio-pmem device, as this part of a Firecracker configuration does:
 "pmem": [{ "id": "falsim", "path_on_host": "/dev/falsim-sdk" }]
 ```
 
-In the VM, mount it with DAX and put its two files where the libraries look:
+In the VM, mount it with DAX at `/falsim`:
 
 ```sh
 mkdir -p /falsim
 mount -t ext4 -o dax /dev/pmem0 /falsim
-ln -s /falsim/cov /dev/falsim-cov
-ln -s /falsim/mark /dev/falsim
 ```
+
+The libraries find the region at `/falsim/cov` and write to `/falsim/mark`
+where a VM has no `/dev/falsim-cov` and no `/dev/falsim`.
 
 The VM's kernel needs `CONFIG_VIRTIO_PMEM`, `CONFIG_FS_DAX` and
 `CONFIG_EXT4_FS`, which the kernels Firecracker publishes have. `-o dax` makes
 the mount fail on a kernel without DAX, where the VM would write to its own
 page cache and nothing would reach the node.
 
-Each write to `/dev/falsim` must append, as the libraries' writes do (`>>` in a
+Each write to `/falsim/mark` must append, as the libraries' writes do (`>>` in a
 shell), and is a mark for each line. It has reached the node when it returns,
 so a crash of the VM right after it loses nothing. What the VM prints is the
 VMM's to pass on: the image has no `/dev/falsim-stdout`. An empty write is no

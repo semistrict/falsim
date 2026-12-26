@@ -87,6 +87,8 @@ const (
 
 var (
 	covDevicePath = "/dev/falsim-cov"
+	// In a VM on a node, which mounts the node's image at /falsim.
+	covVMDevicePath = "/falsim/cov"
 
 	covOnce   sync.Once
 	covRegion []byte
@@ -99,10 +101,19 @@ var (
 	goCovStopCh   chan struct{}
 )
 
+// openCov opens the coverage region where the program finds it.
+func openCov() (*os.File, error) {
+	f, err := os.OpenFile(covDevicePath, os.O_RDWR, 0)
+	if err != nil {
+		return os.OpenFile(covVMDevicePath, os.O_RDWR, 0)
+	}
+	return f, nil
+}
+
 // covMap maps /dev/falsim-cov once per process; returns nil outside Falsim.
 func covMap() []byte {
 	covOnce.Do(func() {
-		f, err := os.OpenFile(covDevicePath, os.O_RDWR, 0)
+		f, err := openCov()
 		if err != nil {
 			return
 		}
@@ -350,7 +361,7 @@ func covModuleLock(fd uintptr, lockType int16) error {
 }
 
 func covClaimModule(region []byte, key uint64, tableLen uint32) []byte {
-	f, err := os.OpenFile(covDevicePath, os.O_RDWR, 0)
+	f, err := openCov()
 	if err != nil {
 		return nil
 	}

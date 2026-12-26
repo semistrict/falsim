@@ -489,7 +489,7 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
 
     let l2 = TempDir::new("stock-l2");
     install_busybox_from_initrd(&guest.initrd, &l2.0);
-    for dir in ["dev", "proc", "sdk"] {
+    for dir in ["dev", "proc", "falsim"] {
         fs::create_dir_all(l2.0.join(dir)).expect("create a mount point");
     }
     compile_l2_program(&l2.0, "l2_linux_sdk");
