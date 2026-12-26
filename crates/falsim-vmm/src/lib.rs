@@ -4946,7 +4946,7 @@ mod machine_tests {
 
     #[test]
     fn nested_svm_rewind_drops_the_old_nested_page_tables() {
-        assert_inner_guest_follows_a_rewind(|_| ());
+        assert_inner_guest_follows_a_rewind(|_| Ok(())).unwrap();
     }
 
     /// As on a Hyper-V host, where a second vCPU holds the node's page tables.
@@ -4957,14 +4957,18 @@ mod machine_tests {
             return;
         }
         assert_inner_guest_follows_a_rewind(|m| {
-            let cpuid = m.vcpu.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES).unwrap();
-            m.shadow = Some(shadow::ShadowPages::with_witness(&m.vm, &cpuid).unwrap());
-        });
+            let cpuid = m.vcpu.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
+            m.shadow = Some(shadow::ShadowPages::with_witness(&m.vm, &cpuid)?);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A rewind that changes the nested page tables behind KVM's back: the
     /// inner guest must run on the tables the machine has after it.
-    fn assert_inner_guest_follows_a_rewind(prepare: impl FnOnce(&mut Machine)) {
+    fn assert_inner_guest_follows_a_rewind(
+        prepare: impl FnOnce(&mut Machine) -> Result<()>,
+    ) -> Result<()> {
         const NPT: u64 = 0x22000;
         const NPT_PDPT: u64 = 0x23000;
         const NPT_PD: u64 = 0x24000;
@@ -4976,38 +4980,39 @@ mod machine_tests {
         const LARGE: u64 = 0x80;
         // mov al, [0x200000]; out 0xe9, al
         let l2_code = [0x8a, 0x04, 0x25, 0x00, 0x00, 0x20, 0x00, 0xe6, 0xe9];
-        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
-            return;
+        let Some(mut m) = svm_machine(&l2_code)? else {
+            return Ok(());
         };
-        prepare(&mut m);
+        prepare(&mut m)?;
         let write = |m: &mut Machine, at: u64, value: u64| {
-            m.dev.ram_write(at, &value.to_le_bytes()).unwrap();
+            m.dev.ram_write(at, &value.to_le_bytes())
         };
         // All of the first gigabyte where it is, but the page at 2 MiB, whose
         // entry the test moves.
-        write(&mut m, NPT, NPT_PDPT | TABLE);
-        write(&mut m, NPT_PDPT, NPT_PD | TABLE);
+        write(&mut m, NPT, NPT_PDPT | TABLE)?;
+        write(&mut m, NPT_PDPT, NPT_PD | TABLE)?;
         for i in 0..512 {
-            write(&mut m, NPT_PD + i * 8, (i << 21) | LARGE | TABLE);
+            write(&mut m, NPT_PD + i * 8, (i << 21) | LARGE | TABLE)?;
         }
-        write(&mut m, NPT_PD + 8, NPT_PT | TABLE);
-        write(&mut m, NPT_PT, BEFORE | TABLE);
-        write(&mut m, BEFORE, 0x42);
-        write(&mut m, AFTER, 0x43);
-        write(&mut m, SVM_VMCB12_GPA + 0x90, 1); // NP_ENABLE
-        write(&mut m, SVM_VMCB12_GPA + 0xb0, NPT); // N_CR3
-        let before = m.checkpoint().unwrap();
+        write(&mut m, NPT_PD + 8, NPT_PT | TABLE)?;
+        write(&mut m, NPT_PT, BEFORE | TABLE)?;
+        write(&mut m, BEFORE, 0x42)?;
+        write(&mut m, AFTER, 0x43)?;
+        write(&mut m, SVM_VMCB12_GPA + 0x90, 1)?; // NP_ENABLE
+        write(&mut m, SVM_VMCB12_GPA + 0xb0, NPT)?; // N_CR3
+        let before = m.checkpoint()?;
 
-        write(&mut m, NPT_PT, AFTER | TABLE);
-        let exit = m.vcpu.run().unwrap();
+        write(&mut m, NPT_PT, AFTER | TABLE)?;
+        let exit = m.vcpu.run()?;
         assert!(matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0x43]));
 
-        m.rewind_local(before).unwrap();
-        let exit = m.vcpu.run().unwrap();
+        m.rewind_local(before)?;
+        let exit = m.vcpu.run()?;
         let VcpuExit::IoOut(0xe9, data) = exit else {
             panic!("the inner guest did not write its byte: {exit:?}");
         };
         assert_eq!(data, [0x42], "the inner guest read through the old tables");
+        Ok(())
     }
 
     /// A guest that loads segments whose attributes KVM_GET_SREGS changes
