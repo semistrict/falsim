@@ -773,6 +773,7 @@ impl Machine {
         if let Some(blank) = self.blank_nested_state.as_ref() {
             v.set_nested_state(blank)
                 .context("leaving KVM nested mode before restore")?;
+            crate::forget_shadow_pages(&self.vm, &self.dev.ram)?;
         }
         v.set_mp_state(unpod::<kvm_mp_state>(&c.mp_state)?)?;
         v.set_regs(&unpod::<kvm_regs>(&c.regs)?)?;

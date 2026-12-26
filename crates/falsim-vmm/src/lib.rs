@@ -220,6 +220,9 @@ const SLOT_RAM_HIGH: u32 = 3;
 const SLOT_RAM_TAIL: u32 = 4;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_DAX_BASE: u32 = 8;
+/// A slot that exists only while [`forget_shadow_pages`] runs.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SLOT_SCRATCH: u32 = 5;
 /// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
 /// Placed above the maximum number of dynamic `virtio-fs` DAX memslots
 /// (`SLOT_DAX_BASE + 2 * MAX_DAX_MAPPINGS + 1`).
@@ -274,6 +277,34 @@ fn build_static_ram_slots(
         out.push((slot, start, len));
     }
     out
+}
+
+/// Makes KVM forget every page table it built from the guest's own.
+///
+/// A guest with nested KVM keeps page tables for its inner VMs, and KVM runs
+/// those on copies that it brings up to date as it sees the guest write the
+/// originals. It does not see a restore or a rewind write them, and goes on
+/// with copies of the memory the machine had before. KVM has no call to drop
+/// them, but does when a memory slot goes away, so one comes and goes, at an
+/// address where the guest has no memory. The guest cannot tell: KVM builds
+/// the copies again as the inner VM faults.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn forget_shadow_pages(vm: &VmFd, ram: &Mapping) -> Result<()> {
+    for memory_size in [PAGE_SIZE as u64, 0] {
+        // SAFETY: the page is the first of RAM, which outlives the VM, and the
+        // vCPU does not run before the slot is gone again.
+        unsafe {
+            vm.set_user_memory_region(kvm_userspace_memory_region {
+                slot: SLOT_SCRATCH,
+                flags: 0,
+                guest_phys_addr: RAM_MAX,
+                memory_size,
+                userspace_addr: ram.host_addr(),
+            })
+        }
+        .context("making KVM drop its copies of the inner VMs' page tables")?;
+    }
+    Ok(())
 }
 
 /// Drains KVM's dirty log for all active `dax_slots`, returning canonical 4 KiB
@@ -4923,6 +4954,54 @@ mod machine_tests {
         let (flags_reentered, len_reentered) = nested_flags_and_len(&m);
         assert_ne!(flags_reentered & KVM_STATE_NESTED_GUEST_MODE, 0);
         assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
+    }
+
+    /// A rewind that changes the nested page tables behind KVM's back: the
+    /// inner guest must run on the tables the machine has after it.
+    #[test]
+    fn nested_svm_rewind_drops_the_old_nested_page_tables() {
+        const NPT: u64 = 0x22000;
+        const NPT_PDPT: u64 = 0x23000;
+        const NPT_PD: u64 = 0x24000;
+        const NPT_PT: u64 = 0x25000;
+        const BEFORE: u64 = 0x40000;
+        const AFTER: u64 = 0x41000;
+        /// Present, writable, user.
+        const TABLE: u64 = 0x7;
+        const LARGE: u64 = 0x80;
+        // mov al, [0x200000]; out 0xe9, al
+        let l2_code = [0x8a, 0x04, 0x25, 0x00, 0x00, 0x20, 0x00, 0xe6, 0xe9];
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
+            return;
+        };
+        let write = |m: &mut Machine, at: u64, value: u64| {
+            m.dev.ram_write(at, &value.to_le_bytes()).unwrap();
+        };
+        // All of the first gigabyte where it is, but the page at 2 MiB, whose
+        // entry the test moves.
+        write(&mut m, NPT, NPT_PDPT | TABLE);
+        write(&mut m, NPT_PDPT, NPT_PD | TABLE);
+        for i in 0..512 {
+            write(&mut m, NPT_PD + i * 8, (i << 21) | LARGE | TABLE);
+        }
+        write(&mut m, NPT_PD + 8, NPT_PT | TABLE);
+        write(&mut m, NPT_PT, BEFORE | TABLE);
+        write(&mut m, BEFORE, 0x42);
+        write(&mut m, AFTER, 0x43);
+        write(&mut m, SVM_VMCB12_GPA + 0x90, 1); // NP_ENABLE
+        write(&mut m, SVM_VMCB12_GPA + 0xb0, NPT); // N_CR3
+        let before = m.checkpoint().unwrap();
+
+        write(&mut m, NPT_PT, AFTER | TABLE);
+        let exit = m.vcpu.run().unwrap();
+        assert!(matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0x43]));
+
+        m.rewind_local(before).unwrap();
+        let exit = m.vcpu.run().unwrap();
+        let VcpuExit::IoOut(0xe9, data) = exit else {
+            panic!("the inner guest did not write its byte: {exit:?}");
+        };
+        assert_eq!(data, [0x42], "the inner guest read through the old tables");
     }
 
     /// A guest that loads segments whose attributes KVM_GET_SREGS changes
