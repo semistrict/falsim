@@ -11,6 +11,7 @@
 //!     `kvm_nested_state`, MSRs, registers, and guest RAM)
 //!   - Multi-run bit-for-bit determinism (`trace_hash` and L2 `RDTSC` outputs)
 //!   - L2 vCPUs that spin with PAUSE, for each other or for an L1 thread
+//!   - Probes, marks and output of an L2 guest, by the Falsim hypercalls
 //!   - Optional full Linux L2 boot (Nested Falsim) when `FALSIM_LINUX_BIN` is set
 //!
 //! Tests require Linux x86_64 with `/dev/kvm`, nested virtualization enabled
@@ -110,7 +111,12 @@ fn repo_root() -> PathBuf {
 fn compile_l2_program(root: &Path, name: &str) {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let status = Command::new(&cc)
-        .args(["-O2", "-static", "-pthread", "-Wall", "-Wextra", "-o"])
+        .args(["-O2", "-static", "-pthread", "-Wall", "-Wextra"])
+        .arg("-I")
+        .arg(repo_root().join("sdk/c"))
+        .arg("-I")
+        .arg(repo_root().join("guest/linux"))
+        .arg("-o")
         .arg(root.join(name))
         .arg(repo_root().join(format!("crates/falsim-core/tests/guest/{name}.c")))
         .status()
@@ -239,11 +245,11 @@ fn assert_replays_identically(run: &ClusterRun, home: &Home, what: &str) {
 /// Runs an L2 test program through every way a run can be cut and repeated:
 /// a live snapshot `mid_l2_ns` in, restored in place and from disk, a replay,
 /// and a second run from scratch. All must print the same lines, which
-/// `check_lines` reads.
+/// `check` reads, with the session as the program leaves it.
 fn assert_l2_program_is_deterministic(
     program: &str,
     mid_l2_ns: u64,
-    check_lines: impl Fn(&[String]),
+    check: impl Fn(&ClusterSession, &[String]),
 ) {
     let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
         return;
@@ -314,7 +320,7 @@ fn assert_l2_program_is_deterministic(
         out1.join("\n"),
         con1.join("\n")
     );
-    check_lines(&out1);
+    check(&session, &out1);
 
     // Restore in-memory mid-L2 snapshot and verify identical L2 RDTSC, RDMSR & output.
     session.restore(&snap_label).expect("restore in-memory snapshot");
@@ -375,7 +381,9 @@ fn assert_l2_program_is_deterministic(
 
 #[test]
 fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
-    assert_l2_program_is_deterministic("l2_x86_probe", 20_000_000, assert_probe_lines);
+    assert_l2_program_is_deterministic("l2_x86_probe", 20_000_000, |_, lines| {
+        assert_probe_lines(lines);
+    });
 }
 
 /// An inner guest that spins, for a thread of the node or for another of its
@@ -383,11 +391,32 @@ fn nested_kvm_x86_l2_probe_determinism_snapshot_and_replay() {
 /// waits for gets to run.
 #[test]
 fn nested_kvm_x86_l2_spins_let_the_node_run() {
-    assert_l2_program_is_deterministic("l2_x86_spin", 10_000_000, |lines| {
+    assert_l2_program_is_deterministic("l2_x86_spin", 10_000_000, |_, lines| {
         assert!(
             lines.iter().any(|l| l == "L2_X86_SPIN_OK"),
             "missing L2_X86_SPIN_OK:\n{}",
             lines.join("\n")
+        );
+    });
+}
+
+/// An inner guest reaches the node's SDK by itself: its probe hits count in
+/// the node's coverage, and its marks and output are the node's.
+#[test]
+fn nested_kvm_x86_l2_uses_the_nodes_sdk() {
+    assert_l2_program_is_deterministic("l2_x86_sdk", 2_000_000, |session, lines| {
+        let all = lines.join("\n");
+        assert!(lines.iter().any(|l| l == "L2_SAYS_HELLO"), "missing L2_SAYS_HELLO:\n{all}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("L2_X86_SDK_OK ")),
+            "missing L2_X86_SDK_OK:\n{all}"
+        );
+        let probes = session.probes().expect("probes");
+        assert_eq!(probes.get("l2_sdk_probe"), Some(&1001), "{probes:?}");
+        let (marks, _) = session.logs("l1", LogStream::Mark, 0).expect("marks");
+        assert!(
+            marks.iter().any(|m| m == "falsim-sdk 1 sometimes hit l2_sdk_mark"),
+            "the inner guest's mark is missing: {marks:?}"
         );
     });
 }
