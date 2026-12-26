@@ -63,16 +63,23 @@ impl Capability {
     /// "7.1.2-zen1", knows. A release that does not parse is taken as an
     /// old one.
     fn of_release(release: &str) -> Capability {
-        let mut parts = release
-            .split(|c: char| !c.is_ascii_digit())
-            .map(|p| p.parse::<u32>().ok());
-        match (parts.next().flatten(), parts.next().flatten()) {
-            (Some(major), Some(minor)) if (major, minor) >= PMU_CAPABILITY_SINCE => {
-                Capability::Known
-            }
+        match parse_release(release) {
+            Some(release) if release >= PMU_CAPABILITY_SINCE => Capability::Known,
             _ => Capability::Unknown,
         }
     }
+}
+
+/// The major and minor numbers of a kernel release, or None when it does not
+/// start with two.
+fn parse_release(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The running kernel's major and minor numbers.
+pub(crate) fn release() -> Option<(u32, u32)> {
+    parse_release(&kernel_release())
 }
 
 /// What to do about the counters, given the bits KVM_CAP_PMU_CAPABILITY

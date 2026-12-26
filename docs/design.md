@@ -2083,10 +2083,22 @@ trace.
   exit that KVM took for itself, and differs from run to run. The guest kernel zeroes them before the VMCS
   reaches memory (`falsim_settle_exit_fields` in
   `guest/linux/falsim-x86-nested-kvm.patch`), and a comparison of two machines
-  leaves them out of the nested state.
+  leaves them out of the nested state. The node's KVM also keeps the
+  interrupt's information of the last exit in memory, and stores zero there
+  when it is not valid.
   On both, KVM runs an L2 guest on copies of the page tables the node keeps for
   it, and does not see a restore change those. Each restore and rewind makes KVM
   drop its copies.
+- **Nested KVM on a Hyper-V host, such as an Azure VM, needs Linux 6.15.** KVM
+  there flushes its page tables with a call to Hyper-V, and for each vCPU names
+  only the table it loaded last. A node's vCPU has two, its own and its inner
+  VM's, and could go on writing through the other after KVM made a page
+  read-only: the dirty log missed pages, and an inner VM's page tables went out
+  of date. Falsim gives the node's VM a second vCPU there. It never runs, but
+  has the node's table loaded, so that KVM flushes that too, and Falsim makes
+  KVM drop both tables after each read of the dirty log
+  (`crates/falsim-vmm/src/shadow.rs`). Before Linux 6.15 the second vCPU cannot
+  load a new table when the old one is dropped, and such a node is refused.
 - **An inner VM that never exits stops the node.** An exit of an inner VM goes
   to the node's KVM, not to Falsim's monitor, so by itself it is no step and
   moves no virtual time. On x86_64 the node's KVM makes each one a step: an

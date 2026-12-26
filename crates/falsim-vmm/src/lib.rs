@@ -50,6 +50,8 @@ pub mod pmu;
 mod preempt;
 pub mod profile_stats;
 pub mod pv;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod shadow;
 mod skid;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod snapshot;
@@ -220,7 +222,7 @@ const SLOT_RAM_HIGH: u32 = 3;
 const SLOT_RAM_TAIL: u32 = 4;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_DAX_BASE: u32 = 8;
-/// A slot that exists only while [`forget_shadow_pages`] runs.
+/// A slot that exists only while [`shadow::ShadowPages::forget`] runs.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_SCRATCH: u32 = 5;
 /// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
@@ -277,34 +279,6 @@ fn build_static_ram_slots(
         out.push((slot, start, len));
     }
     out
-}
-
-/// Makes KVM forget every page table it built from the guest's own.
-///
-/// A guest with nested KVM keeps page tables for its inner VMs, and KVM runs
-/// those on copies that it brings up to date as it sees the guest write the
-/// originals. It does not see a restore or a rewind write them, and goes on
-/// with copies of the memory the machine had before. KVM has no call to drop
-/// them, but does when a memory slot goes away, so one comes and goes, at an
-/// address where the guest has no memory. The guest cannot tell: KVM builds
-/// the copies again as the inner VM faults.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn forget_shadow_pages(vm: &VmFd, ram: &Mapping) -> Result<()> {
-    for memory_size in [PAGE_SIZE as u64, 0] {
-        // SAFETY: the page is the first of RAM, which outlives the VM, and the
-        // vCPU does not run before the slot is gone again.
-        unsafe {
-            vm.set_user_memory_region(kvm_userspace_memory_region {
-                slot: SLOT_SCRATCH,
-                flags: 0,
-                guest_phys_addr: RAM_MAX,
-                memory_size,
-                userspace_addr: ram.host_addr(),
-            })
-        }
-        .context("making KVM drop its copies of the inner VMs' page tables")?;
-    }
-    Ok(())
 }
 
 /// Drains KVM's dirty log for all active `dax_slots`, returning canonical 4 KiB
@@ -1238,6 +1212,9 @@ pub struct Machine {
     /// so in-place restores always leave VMXON / L2 guest mode before writing
     /// L1 registers and capability MSRs.
     pub(crate) blank_nested_state: Option<kvm_bindings::nested::KvmNestedStateBuffer>,
+    /// With `config.nested_kvm`, what keeps KVM's page tables for the inner
+    /// VMs true to the guest's memory.
+    pub(crate) shadow: Option<shadow::ShadowPages>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1574,6 +1551,10 @@ impl Machine {
         } else {
             None
         };
+        let shadow = config
+            .nested_kvm
+            .then(|| shadow::ShadowPages::new(&vm, &cpuid))
+            .transpose()?;
         let immediate_exit = std::ptr::addr_of_mut!(vcpu.get_kvm_run().immediate_exit);
         let virtio_fs = config
             .virtio_devices
@@ -1695,6 +1676,7 @@ impl Machine {
             static_ram_slots,
             dax_slots,
             blank_nested_state,
+            shadow,
         })
     }
 
@@ -1793,6 +1775,9 @@ impl Machine {
             && let Some(cov) = self.dev.cov_region
         {
             pages.extend(read_dax_dirty_log(&self.vm, cov.addr, &self.dax_slots)?);
+        }
+        if let Some(shadow) = &self.shadow {
+            shadow.dirty_log_read(&self.vm, &self.dev.ram)?;
         }
         Ok(pages)
     }
@@ -2668,6 +2653,9 @@ impl Machine {
                                     )
                                 },
                             )?;
+                            if let Some(shadow) = &self.shadow {
+                                shadow.slots_changed()?;
+                            }
                             if self.dev.dirty_log_enabled {
                                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                             }
@@ -4956,10 +4944,27 @@ mod machine_tests {
         assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
     }
 
-    /// A rewind that changes the nested page tables behind KVM's back: the
-    /// inner guest must run on the tables the machine has after it.
     #[test]
     fn nested_svm_rewind_drops_the_old_nested_page_tables() {
+        assert_inner_guest_follows_a_rewind(|_| ());
+    }
+
+    /// As on a Hyper-V host, where a second vCPU holds the node's page tables.
+    #[test]
+    fn nested_svm_rewind_with_a_second_vcpu_drops_the_old_nested_page_tables() {
+        if !shadow::renews_roots() {
+            skip_nested::<()>("the host's KVM cannot keep a second vCPU's page tables new");
+            return;
+        }
+        assert_inner_guest_follows_a_rewind(|m| {
+            let cpuid = m.vcpu.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES).unwrap();
+            m.shadow = Some(shadow::ShadowPages::with_witness(&m.vm, &cpuid).unwrap());
+        });
+    }
+
+    /// A rewind that changes the nested page tables behind KVM's back: the
+    /// inner guest must run on the tables the machine has after it.
+    fn assert_inner_guest_follows_a_rewind(prepare: impl FnOnce(&mut Machine)) {
         const NPT: u64 = 0x22000;
         const NPT_PDPT: u64 = 0x23000;
         const NPT_PD: u64 = 0x24000;
@@ -4974,6 +4979,7 @@ mod machine_tests {
         let Some(mut m) = svm_machine(&l2_code).unwrap() else {
             return;
         };
+        prepare(&mut m);
         let write = |m: &mut Machine, at: u64, value: u64| {
             m.dev.ram_write(at, &value.to_le_bytes()).unwrap();
         };

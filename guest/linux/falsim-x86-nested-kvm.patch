@@ -257,6 +257,27 @@ index 2dd05cd6b757..a9f3237cfa0b 100644
  	if (!enable_apicv) {
  		enable_ipiv = false;
  		svm_x86_ops.vcpu_precreate = NULL;
+diff --git a/arch/x86/kvm/vmx/common.h b/arch/x86/kvm/vmx/common.h
+index b03c4afdbe7b..d774fe2f6421 100644
+--- a/arch/x86/kvm/vmx/common.h
++++ b/arch/x86/kvm/vmx/common.h
+@@ -118,6 +118,16 @@ static __always_inline u32 vt_get_intr_info(struct kvm_vcpu *vcpu)
+ 	    !WARN_ON_ONCE(is_td_vcpu(vcpu)))
+ 		vt->exit_intr_info = vmcs_read32(VM_EXIT_INTR_INFO);
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * Without its valid bit the rest is left from an exit that the KVM
++	 * below took for itself (see falsim_settle_exit_fields()), and this
++	 * copy is in memory that a replay compares.
++	 */
++	if (!(vt->exit_intr_info & INTR_INFO_VALID_MASK))
++		vt->exit_intr_info = 0;
++#endif
++
+ 	return vt->exit_intr_info;
+ }
+ 
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 index af52568b551b..111880ef6e1d 100644
 --- a/arch/x86/kvm/vmx/vmx.c

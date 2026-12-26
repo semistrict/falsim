@@ -773,7 +773,9 @@ impl Machine {
         if let Some(blank) = self.blank_nested_state.as_ref() {
             v.set_nested_state(blank)
                 .context("leaving KVM nested mode before restore")?;
-            crate::forget_shadow_pages(&self.vm, &self.dev.ram)?;
+        }
+        if let Some(shadow) = &self.shadow {
+            shadow.forget(&self.vm, &self.dev.ram)?;
         }
         v.set_mp_state(unpod::<kvm_mp_state>(&c.mp_state)?)?;
         v.set_regs(&unpod::<kvm_regs>(&c.regs)?)?;
@@ -922,6 +924,9 @@ impl Machine {
                 &prev_dax,
                 &next_dax,
             )?;
+            if let Some(shadow) = &self.shadow {
+                shadow.slots_changed()?;
+            }
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
