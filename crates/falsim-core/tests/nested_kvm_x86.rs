@@ -74,6 +74,10 @@ fn skip<T>(reason: &str) -> Option<T> {
     None
 }
 
+fn on_intel() -> bool {
+    std::arch::x86_64::__cpuid(0).ebx == u32::from_le_bytes(*b"Genu")
+}
+
 fn require_x86_nested_kvm_and_guest() -> Option<(Guest, CpuModel)> {
     let Ok(kvm) = falsim_vmm::kvm::open() else {
         return skip("/dev/kvm is unavailable");
@@ -416,6 +420,20 @@ fn nested_kvm_x86_l2_spins_let_the_node_run() {
     });
 }
 
+/// An interrupt that waits for an inner guest to allow it comes when the
+/// instruction after the guest's `STI` has run, and the guest is in no shadow
+/// but the ones it cast, wherever an interrupt of the host's stops it.
+#[test]
+fn nested_kvm_x86_l2_takes_interrupts_where_it_allows_them() {
+    assert_l2_program_is_deterministic("l2_x86_window", 10_000_000, |_, lines| {
+        assert!(
+            lines.iter().any(|l| l == "L2_X86_WINDOW_OK"),
+            "missing L2_X86_WINDOW_OK:\n{}",
+            lines.join("\n")
+        );
+    });
+}
+
 /// Asserts that the node's marks are `want`, in order, between those its init
 /// makes of its program's start and end.
 fn assert_marks(session: &ClusterSession, want: &[&str]) {
@@ -492,7 +510,7 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
     for dir in ["dev", "proc", "falsim"] {
         fs::create_dir_all(l2.0.join(dir)).expect("create a mount point");
     }
-    compile_l2_program(&l2.0, "l2_linux_sdk");
+    copy(stock.join("l2_linux_sdk"), l2.0.join("l2_linux_sdk"), 0o755);
     copy(sources.join("l2_linux_init.sh"), l2.0.join("init"), 0o755);
     copy(repo_root().join("sdk/sh/falsim.sh"), l2.0.join("falsim.sh"), 0o644);
 
@@ -502,7 +520,14 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
     copy(stock.join("firecracker"), node.0.join("firecracker"), 0o755);
     copy(stock.join("vmlinux"), node.0.join("vmlinux"), 0o644);
     copy(sources.join("l2_linux_vmm.sh"), node.0.join("vmm.sh"), 0o755);
-    copy(sources.join("l2_linux_vm.json"), node.0.join("vm.json"), 0o644);
+    let mut config = fs::read_to_string(sources.join("l2_linux_vm.json")).expect("the VM's config");
+    if on_intel() {
+        // What XSAVE writes there depends on the host too: see "An inner VM on
+        // Intel can see the host in `XINUSE`" in docs/design.md.
+        config = config.replace(" rdinit=", " noxsave rdinit=");
+        assert!(config.contains("noxsave"), "the VM's config has no rdinit=");
+    }
+    fs::write(node.0.join("vm.json"), config).expect("write the VM's config");
 
     let mut spec = l2_spec("stock-linux", &node.0, "/vmm.sh");
     spec.nodes[0].mem_mib = Some(512);

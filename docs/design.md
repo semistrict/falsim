@@ -2117,6 +2117,28 @@ trace.
   one vCPU has no use for. A KVM below the host does the same to the host's vCPUs,
   out of Falsim's reach. On a busy 7.0 host, about 1 boot in 16 of an inner
   Linux came out different.
+- **Hyper-V on AMD does not keep an inner VM's interrupt shadow.** The CPU takes
+  no interrupt until the instruction after an `STI` has run. A VM on such a
+  host, GitHub's AMD runners among them, that KVM enters between the two has an
+  interrupt that waits at once: 19,980 times out of 20,000, against none on
+  Intel. Its next exit then says it is out of the shadow if it is still there,
+  and in it if it has gone on. Any interrupt of the host's makes KVM enter it
+  again, so replays of an inner Linux differed in up to 9 runs of 10: an
+  interrupt's frame shows where it came, and Linux takes entropy from it. So on
+  AMD the node's KVM goes by the inner VM's code, not by what the exit says: one
+  that exits right after an `STI` is in its shadow, and one that exits after
+  neither that nor a load of `SS` is not. Where an interrupt waits meanwhile,
+  the node's KVM holds it back and runs that one instruction under the trap flag
+  (`falsim_enter_exit` in `guest/linux/falsim-x86-nested-kvm.patch`).
+- **An inner VM on Intel can see the host in `XINUSE`.** The CPU tells which
+  parts of the vector state are in use, and `XSAVE` and its kin write that to
+  memory. On GitHub's Intel runners the x87 bit came to be set by itself while a
+  guest ran that had not used x87, in up to 1 of 400 rounds, and no hypervisor
+  can intercept the read. The node's own kernel sets that bit in all it saves
+  (`guest/linux/falsim-xstate.patch`), but a stock kernel in an inner VM does
+  not. Boot that with `noxsave` where its replays have to be exact on Intel, or
+  give it that patch. `noxsave` costs it AVX, so programs built for x86-64-v3
+  do not run there, and some distributions build their libc that way.
 - **An inner VM that never exits stops the node.** An exit of an inner VM goes
   to the node's KVM, not to Falsim's monitor, so by itself it is no step and
   moves no virtual time. On x86_64 the node's KVM makes each one a step: an
