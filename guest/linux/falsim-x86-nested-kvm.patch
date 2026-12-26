@@ -258,7 +258,7 @@ index 2dd05cd6b757..a9f3237cfa0b 100644
  		enable_ipiv = false;
  		svm_x86_ops.vcpu_precreate = NULL;
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index af52568b551b..72813397b4da 100644
+index af52568b551b..4836fbac7987 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
 @@ -4298,7 +4298,12 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
@@ -274,7 +274,47 @@ index af52568b551b..72813397b4da 100644
  #ifdef CONFIG_X86_64
  	vmx_disable_intercept_for_msr(vcpu, MSR_FS_BASE, MSR_TYPE_RW);
  	vmx_disable_intercept_for_msr(vcpu, MSR_GS_BASE, MSR_TYPE_RW);
-@@ -4656,10 +4661,15 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
+@@ -4455,6 +4460,30 @@ void vmx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
+ 	}
+ }
+ 
++/*
++ * CR4 as a VM exit loads it. A Falsim guest runs with CR4.TSD set and a CPUID
++ * that shows no TSC, for which the KVM below takes TSD for a reserved bit and
++ * fails the VM entry. vmx_restore_host_tsd() sets it again after each exit.
++ */
++static unsigned long vmx_host_cr4(void)
++{
++	unsigned long cr4 = cr4_read_shadow();
++
++#ifdef CONFIG_FALSIM_GUEST
++	if (falsim_running)
++		cr4 &= ~X86_CR4_TSD;
++#endif
++	return cr4;
++}
++
++static __always_inline void vmx_restore_host_tsd(void)
++{
++#ifdef CONFIG_FALSIM_GUEST
++	if (falsim_running && (cr4_read_shadow() & X86_CR4_TSD))
++		__write_cr4(cr4_read_shadow());
++#endif
++}
++
+ /*
+  * Set up the vmcs's constant host-state fields, i.e., host-state fields that
+  * will not change in the lifetime of the guest.
+@@ -4480,7 +4509,7 @@ void vmx_set_constant_host_state(struct vcpu_vmx *vmx)
+ 	vmx->loaded_vmcs->host_state.cr3 = cr3;
+ 
+ 	/* Save the most likely value for this task's CR4 in the VMCS. */
+-	cr4 = cr4_read_shadow();
++	cr4 = vmx_host_cr4();
+ 	vmcs_writel(HOST_CR4, cr4);			/* 22.2.3, 22.2.5 */
+ 	vmx->loaded_vmcs->host_state.cr4 = cr4;
+ 
+@@ -4656,10 +4685,15 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
  	 * Not used by KVM, but fully supported for nesting, i.e. are allowed in
  	 * vmcs12 and propagated to vmcs02 when set in vmcs12.
  	 */
@@ -294,7 +334,7 @@ index af52568b551b..72813397b4da 100644
  
  	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
  	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
-@@ -4789,7 +4799,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
+@@ -4789,7 +4823,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
  	}
  	if (!enable_unrestricted_guest)
  		exec_control &= ~SECONDARY_EXEC_UNRESTRICTED_GUEST;
@@ -304,7 +344,7 @@ index af52568b551b..72813397b4da 100644
  		exec_control &= ~SECONDARY_EXEC_PAUSE_LOOP_EXITING;
  	if (!kvm_vcpu_apicv_active(vcpu))
  		exec_control &= ~(SECONDARY_EXEC_APIC_REGISTER_VIRT |
-@@ -4939,7 +4950,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
+@@ -4939,7 +4974,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
  		vmcs_write16(LAST_PID_POINTER_INDEX, kvm->arch.max_vcpu_ids - 1);
  	}
  
@@ -313,7 +353,7 @@ index af52568b551b..72813397b4da 100644
  		vmcs_write32(PLE_GAP, ple_gap);
  		vmx->ple_window = ple_window;
  		vmx->ple_window_dirty = true;
-@@ -6324,6 +6335,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+@@ -6324,6 +6359,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
  	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
  	[EXIT_REASON_INVLPG]		      = handle_invlpg,
  	[EXIT_REASON_RDPMC]                   = kvm_emulate_rdpmc,
@@ -322,7 +362,24 @@ index af52568b551b..72813397b4da 100644
  	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
  	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
  	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
-@@ -8623,6 +8636,18 @@ __init int vmx_hardware_setup(void)
+@@ -7422,7 +7459,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ 		vmx->loaded_vmcs->host_state.cr3 = cr3;
+ 	}
+ 
+-	cr4 = cr4_read_shadow();
++	cr4 = vmx_host_cr4();
+ 	if (unlikely(cr4 != vmx->loaded_vmcs->host_state.cr4)) {
+ 		vmcs_writel(HOST_CR4, cr4);
+ 		vmx->loaded_vmcs->host_state.cr4 = cr4;
+@@ -7451,6 +7488,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ 
+ 	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
+ 	vmx_vcpu_enter_exit(vcpu, __vmx_vcpu_enter_flags(vmx));
++	vmx_restore_host_tsd();
+ 
+ 	/* All fields are clean at this point */
+ 	if (kvm_is_using_evmcs()) {
+@@ -8623,6 +8661,18 @@ __init int vmx_hardware_setup(void)
  	}
  #endif
  
