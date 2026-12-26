@@ -1,8 +1,8 @@
 diff --git a/arch/x86/mm/pgtable.c b/arch/x86/mm/pgtable.c
-index 4a105f283cfb..c9dbc4e36708 100644
+index 4a105f283cfb..ae8d2db111ad 100644
 --- a/arch/x86/mm/pgtable.c
 +++ b/arch/x86/mm/pgtable.c
-@@ -383,8 +383,26 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
+@@ -383,8 +383,23 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
  {
  	int changed = !pte_same(*ptep, entry);
  
@@ -20,13 +20,40 @@ index 4a105f283cfb..c9dbc4e36708 100644
 +		 * takes an Intel efficient core, a guest CPU model without
 +		 * SMAP, as Falsim's v3 is, and guest memory on 4 KB host
 +		 * pages. With the flush, every core takes the same faults.
-+		 *
-+		 * pmdp_set_access_flags() and pudp_set_access_flags() below
-+		 * skip the flush the same way, and need it too if the guest
-+		 * ever gets transparent huge pages.
++		 * The huge page versions below flush for the same reason.
 +		 */
 +		flush_tlb_page(vma, address);
 +	}
  
  	return changed;
  }
+@@ -401,11 +416,10 @@ int pmdp_set_access_flags(struct vm_area_struct *vma,
+ 	if (changed && dirty) {
+ 		set_pmd(pmdp, entry);
+ 		/*
+-		 * We had a write-protection fault here and changed the pmd
+-		 * to to more permissive. No need to flush the TLB for that,
+-		 * #PF is architecturally guaranteed to do that and in the
+-		 * worst-case we'll generate a spurious fault.
++		 * Falsim: flush, as ptep_set_access_flags() does, so that no
++		 * core takes a spurious fault that another does not.
+ 		 */
++		flush_tlb_range(vma, address, address + HPAGE_PMD_SIZE);
+ 	}
+ 
+ 	return changed;
+@@ -421,11 +435,10 @@ int pudp_set_access_flags(struct vm_area_struct *vma, unsigned long address,
+ 	if (changed && dirty) {
+ 		set_pud(pudp, entry);
+ 		/*
+-		 * We had a write-protection fault here and changed the pud
+-		 * to to more permissive. No need to flush the TLB for that,
+-		 * #PF is architecturally guaranteed to do that and in the
+-		 * worst-case we'll generate a spurious fault.
++		 * Falsim: flush, as ptep_set_access_flags() does, so that no
++		 * core takes a spurious fault that another does not.
+ 		 */
++		flush_tlb_range(vma, address, address + HPAGE_PUD_SIZE);
+ 	}
+ 
+ 	return changed;
