@@ -4957,6 +4957,9 @@ mod machine_tests {
             return;
         }
         assert_inner_guest_follows_a_rewind(|m| {
+            if m.shadow.as_ref().is_some_and(|shadow| shadow.witness.is_some()) {
+                return Ok(()); // This is such a host.
+            }
             let cpuid = m.vcpu.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
             m.shadow = Some(shadow::ShadowPages::with_witness(&m.vm, &cpuid)?);
             Ok(())

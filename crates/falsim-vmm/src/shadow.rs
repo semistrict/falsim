@@ -46,7 +46,7 @@ const ROOT_RENEWAL_SINCE: (u32, u32) = (6, 15);
 pub(crate) struct ShadowPages {
     /// The vCPU that has the node's own root loaded, on a host whose KVM
     /// would not flush it otherwise.
-    witness: Option<VcpuFd>,
+    pub(crate) witness: Option<VcpuFd>,
 }
 
 impl ShadowPages {
