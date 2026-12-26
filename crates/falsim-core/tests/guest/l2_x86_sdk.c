@@ -7,18 +7,24 @@
  *
  * nested_kvm_x86_stock_linux_uses_the_nodes_sdk has a real Linux mount the
  * image. This has what a Linux does rarely: a line across two pages, one left
- * unfinished, and marks that go on at an offset the node does not expect.
+ * unfinished, marks that go on at an offset the node does not expect, and far
+ * more of the image used than the node is to have memory for.
  */
 #define _GNU_SOURCE
 #include <falsim.h>
+#include <sys/sysinfo.h>
 
 #include "l2_x86_vm.h"
 
 #define L2_HITS      1000U
 #define HUGE_PAGE    (2ULL << 20)
-#define SDK_SIZE     (64ULL << 20)
+#define SDK_SIZE     (512ULL << 20)
 #define SDK_COV      (2ULL << 20)
 #define SDK_MARK     (6ULL << 20)
+#define SDK_PAGE     4096ULL
+/* A log of this many pages, of which the node keeps less than KEPT bytes. */
+#define LOG_PAGES    1024ULL
+#define KEPT         (1ULL << 20)
 /* ext4's superblock is at 1024, and its count of mounts at 0x34 in there. */
 #define SDK_MOUNTS   (1024 + 0x34)
 /* Where the guest has the image, and the table for it. */
@@ -29,6 +35,8 @@
 extern const uint8_t l2_count[], l2_count_end[];
 /* Copies RCX bytes from RSI to RDI, then exits. */
 extern const uint8_t l2_copy[], l2_copy_end[];
+/* Reads a byte of each of the RCX pages from RSI on, then exits. */
+extern const uint8_t l2_read[], l2_read_end[];
 
 __asm__(
     ".pushsection .rodata\n"
@@ -42,6 +50,13 @@ __asm__(
     "    rep movsb\n"
     "    outb %al, $0xf4\n"
     "l2_copy_end:\n"
+    "l2_read:\n"
+    "1:  movb (%rsi), %al\n"
+    "    addq $4096, %rsi\n"
+    "    decq %rcx\n"
+    "    jnz 1b\n"
+    "    outb %al, $0xf4\n"
+    "l2_read_end:\n"
     ".popsection\n");
 
 _Static_assert(PORT_EXIT == 0xf4, "the L2 programs spell it out");
@@ -67,6 +82,25 @@ static void write_mark(struct l2_vm *vm, struct l2_vcpu *vcpu, uint64_t offset, 
     run_code(vm, vcpu, l2_copy, l2_copy_end, (struct kvm_regs){
         .rsi = GPA_DATA, .rdi = GPA_SDK + SDK_MARK + offset, .rcx = len,
     });
+}
+
+static uint64_t free_memory(void) {
+    struct sysinfo info;
+
+    if (sysinfo(&info) < 0)
+        die("sysinfo");
+    return (uint64_t)info.freeram * info.mem_unit;
+}
+
+/* Fails if the node has much less memory than the `before` it had. */
+static void check_memory(uint64_t before, const char *after) {
+    uint64_t now = free_memory();
+
+    if (now + KEPT < before) {
+        fprintf(stderr, "%s took %llu KiB of the node's memory\n", after,
+                (unsigned long long)(before - now) >> 10);
+        exit(1);
+    }
 }
 
 /* Opens and maps an image as a VMM does. */
@@ -154,8 +188,29 @@ int main(void) {
     if (memcmp(second + SDK_COV, cov, 64) != 0)
         die("a second image has another coverage region");
 
+    /* A guest that reads the log finds nothing there, and leaves nothing. */
+    uint64_t before = free_memory();
+    run_code(&vm, &vcpu, l2_read, l2_read_end, (struct kvm_regs){
+        .rcx = LOG_PAGES, .rsi = GPA_SDK + SDK_MARK + 16 * SDK_PAGE,
+    });
+    check_memory(before, "a guest that read its log");
+
+    /* Nor do marks once they are read. The last ends where the image does. */
+    char filler[SDK_PAGE + 1];
+    memset(filler, 'x', sizeof filler);
+    memcpy(filler, "l2 page ", 8);
+    filler[SDK_PAGE - 1] = '\n';
+    filler[SDK_PAGE] = '\0';
+    for (uint64_t at = LOG_PAGES; at > 0; at--)
+        write_mark(&vm, &vcpu, SDK_SIZE - SDK_MARK - at * SDK_PAGE, filler);
+    check_memory(before, "a log that was read");
+
+    /* A page that was read and taken back is there again for who needs it. */
+    write_mark(&vm, &vcpu, SDK_SIZE - SDK_MARK - 2 * SDK_PAGE + 7, "l2 once more\n");
+
     /* The guest is gone in the middle of a line, right after a whole one. */
-    write_mark(&vm, &vcpu, 40 + strlen("l2 mounted again\n"), "l2 last words\nl2 torn");
+    write_mark(&vm, &vcpu, SDK_SIZE - SDK_MARK - 2 * SDK_PAGE + 7 + strlen("l2 once more\n"),
+               "l2 last words\nl2 torn");
 
     puts("L2_X86_SDK_OK");
     return 0;

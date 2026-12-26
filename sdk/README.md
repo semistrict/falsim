@@ -267,8 +267,10 @@ schedule point there either, since every exit of the VM is one.
 
 Each time a VMM opens `/dev/falsim-sdk` it gets a new image, so VMs do not
 share one and a restarted VM starts with an empty one. A VM restored from a
-snapshot goes on with a new image where it left the old one. An image holds
-58 MiB of marks.
+snapshot goes on with a new image where it left the old one. An image has
+room for 506 MiB of marks, and then a write fails with `ENOSPC`. The node takes
+the memory of a mark back once it has read it, so a long log costs it nothing.
+The VM's kernel needs 8 MiB of the VM's memory to map the image.
 
 ## The region's layout
 

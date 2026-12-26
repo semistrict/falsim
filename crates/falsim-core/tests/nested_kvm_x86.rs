@@ -457,19 +457,18 @@ fn nested_kvm_x86_l2_uses_the_nodes_sdk() {
         );
         let probes = session.probes().expect("probes");
         assert_eq!(probes.get("l2_sdk_probe"), Some(&1001), "{probes:?}");
-        assert_marks(
-            session,
-            &[
-                "l2 first",
-                "l2 second",
-                "l2 in halves",
-                "l2 long ",
-                "l2 across two pages",
-                "l2 restored",
-                "l2 mounted again",
-                "l2 last words",
-            ],
-        );
+        let small = [
+            "l2 first",
+            "l2 second",
+            "l2 in halves",
+            "l2 long ",
+            "l2 across two pages",
+            "l2 restored",
+            "l2 mounted again",
+        ];
+        let large = ["l2 page "; 1024];
+        let last = ["l2 once more", "l2 last words"];
+        assert_marks(session, &[&small[..], &large, &last].concat());
     });
 }
 
@@ -486,7 +485,8 @@ fn pack_initramfs(root: &Path, to: &Path) {
 
 /// A Linux nobody patched, in a VMM nobody patched, uses the node's SDK with
 /// nothing but a mount: programs in it that know nothing of the VM count
-/// probes and make marks, and a mark made right before a crash still counts.
+/// probes and make marks, and a mark made right before a crash still counts,
+/// up to the last the log has room for.
 #[test]
 fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
     let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
@@ -543,7 +543,9 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
             "falsim-sdk 1 sometimes hit l2_linux_c_mark",
             "falsim-sdk 1 sometimes hit l2-linux-sh-mark",
             "falsim-sdk 1 sometimes hit l2_linux_c_mark",
-            "falsim-sdk 1 sometimes hit l2-linux-last-words",
+            "falsim-sdk 1 sometimes hit l2-linux-again",
+            "falsim-sdk 1 sometimes hit l2_linux_log_end",
+            "falsim-sdk 1 sometimes hit l2_linux_log_end",
         ];
         assert_marks(session, &[marks, marks].concat());
     });
