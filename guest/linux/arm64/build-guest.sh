@@ -23,7 +23,8 @@ for p in \
   fi
 done
 cp "$REPO_ROOT/guest/linux/arm64/hypervisor.h" "$LINUX_SRC/arch/arm64/include/asm/falsim.h"
-cp "$REPO_ROOT/guest/linux/falsim_l2.h" "$LINUX_SRC/include/linux/falsim_l2.h"
+cp "$REPO_ROOT/guest/linux/falsim_sdk.h" "$LINUX_SRC/include/linux/falsim_sdk.h"
+cp "$REPO_ROOT/guest/linux/falsim_sdk.c" "$LINUX_SRC/fs/ext4/falsim_sdk.c"
 cp "$REPO_ROOT/guest/linux/falsim_common.h" "$LINUX_SRC/arch/arm64/kernel/falsim_common.h"
 cp "$REPO_ROOT/guest/linux/falsim_common.c" "$LINUX_SRC/arch/arm64/kernel/falsim_common.c"
 cp "$REPO_ROOT/guest/linux/arm64/falsim.c" "$LINUX_SRC/arch/arm64/kernel/falsim.c"

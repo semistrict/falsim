@@ -425,7 +425,7 @@ FALSIM_NO_COVERAGE static void falsim_cov_map_section(uint8_t *start, uint8_t *s
 	if (first < last) {
 		lost = (uint64_t)(first - (uintptr_t)start) + (uint64_t)((uintptr_t)stop - last);
 		uint32_t len = (uint32_t)(last - first);
-		int fd = open(FALSIM_COV_DEVICE, O_RDWR | O_CLOEXEC);
+		int fd = falsim_open(FALSIM_COV_DEVICE, FALSIM_VM_COV_DEVICE, O_RDWR);
 		unsigned char *e = fd >= 0 ? falsim_cov_module(
 						     cov, fd,
 						     falsim_cov_module_key((uintptr_t)start, len,

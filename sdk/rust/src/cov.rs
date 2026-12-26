@@ -7,7 +7,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-const DEVICE: &str = "/dev/falsim-cov";
+/// A node's, or in a VM on a node the one in the node's image, mounted at
+/// /falsim.
+const DEVICES: [&str; 2] = ["/dev/falsim-cov", "/falsim/cov"];
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
 const SIZE: usize = 4 << 20;
 /// The header, the tables, the heap and the event log, which probes and
@@ -234,13 +236,14 @@ impl Region {
 }
 
 #[cfg(target_os = "linux")]
+fn open_device() -> Option<std::fs::File> {
+    crate::open_first(std::fs::OpenOptions::new().read(true).write(true), DEVICES)
+}
+
+#[cfg(target_os = "linux")]
 fn map_region() -> Option<Region> {
     use std::os::fd::AsRawFd;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(DEVICE)
-        .ok()?;
+    let file = open_device()?;
     // SAFETY: a fresh shared mapping of the device, which aliases nothing
     // in this process.
     let p = unsafe {
@@ -803,11 +806,7 @@ mod sancov {
         if first < last {
             lost = ((first - start) + (stop - last)) as u64;
             let len = (last - first) as u32;
-            let mapped = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(DEVICE)
-                .ok()
+            let mapped = super::open_device()
                 .is_some_and(|file| {
                     let fd = file.as_raw_fd();
                     module(r, fd, module_key(start, u64::from(len), n), len).is_some_and(|e| {

@@ -90,6 +90,7 @@ jobs:
         run: |
           nix build -L .#kernel -o guest-kernel
           nix build -L .#initrd -o guest-initrd
+          nix build -L .#stock-vm -o stock-vm
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -106,6 +107,7 @@ jobs:
           export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
           export FALSIM_INITRD="$PWD/guest-initrd/initrd"
           export FALSIM_LINUX_BIN="$PWD/target/x86_64-unknown-linux-musl/release/falsim"
+          export FALSIM_STOCK_VM="$PWD/stock-vm"
           cargo test --locked --no-fail-fast -p falsim-vmm -p falsim-core \
             --lib --test nested_kvm_x86 -- --nocapture nested_
 

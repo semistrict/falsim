@@ -113,10 +113,18 @@ index b2c5ba499aa5..6622946f01e8 100644
  	case KVM_ARM_VCPU_TIMER_IRQ_HVTIMER:
  		timer = vcpu_hvtimer(vcpu);
 diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
-index a6d6c39a10f0..e2a76b2a3ff7 100644
+index a6d6c39a10f0..fea13d8fcdbf 100644
 --- a/arch/arm64/kvm/arm.c
 +++ b/arch/arm64/kvm/arm.c
-@@ -37,6 +37,7 @@
+@@ -8,6 +8,7 @@
+ #include <linux/bug.h>
+ #include <linux/cpu_pm.h>
+ #include <linux/errno.h>
++#include <linux/falsim_sdk.h>
+ #include <linux/err.h>
+ #include <linux/kvm_host.h>
+ #include <linux/list.h>
+@@ -37,6 +38,7 @@
  #include <asm/kvm_arm.h>
  #include <asm/kvm_asm.h>
  #include <asm/kvm_emulate.h>
@@ -124,7 +132,7 @@ index a6d6c39a10f0..e2a76b2a3ff7 100644
  #include <asm/kvm_hyp.h>
  #include <asm/kvm_mmu.h>
  #include <asm/kvm_nested.h>
-@@ -1459,6 +1460,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
+@@ -1459,6 +1461,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
  
  		kvm_nested_flush_hwstate(vcpu);
  
@@ -134,7 +142,7 @@ index a6d6c39a10f0..e2a76b2a3ff7 100644
  		local_irq_disable();
  
  		/*
-@@ -1557,6 +1561,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
+@@ -1557,6 +1562,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
  		guest_timing_exit_irqoff();
  
  		local_irq_enable();
@@ -144,6 +152,18 @@ index a6d6c39a10f0..e2a76b2a3ff7 100644
  
  		trace_kvm_exit(ret, kvm_vcpu_trap_get_class(vcpu), *vcpu_pc(vcpu));
  
+@@ -1567,6 +1575,11 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
+ 
+ 		preempt_enable();
+ 
++#ifdef CONFIG_FALSIM_GUEST
++		if (falsim_running)
++			falsim_sdk_poll();
++#endif
++
+ 		/*
+ 		 * The ARMv8 architecture doesn't give the hypervisor
+ 		 * a mechanism to prevent a guest from dropping to AArch32 EL0
 diff --git a/arch/arm64/kvm/hyp/include/hyp/switch.h b/arch/arm64/kvm/hyp/include/hyp/switch.h
 index ec619d1049c7..eeb287460a6a 100644
 --- a/arch/arm64/kvm/hyp/include/hyp/switch.h

@@ -18,6 +18,8 @@
 # write costs the VM an exit.
 
 FALSIM_DEVICE=/dev/falsim
+# In a VM on a node, which mounts the node's image at /falsim.
+[ -e "$FALSIM_DEVICE" ] || FALSIM_DEVICE=/falsim/mark
 # The lines written once already, by key. Every variable this file sets
 # starts with FALSIM_ or rewind_, so a script's own are left alone.
 FALSIM_SENT=" "
@@ -25,7 +27,7 @@ FALSIM_SENT=" "
 # Writes one line to the device, when there is one.
 falsim_say() {
   [ -w "$FALSIM_DEVICE" ] || return 0
-  printf 'falsim-sdk 1 %s\n' "$*" > "$FALSIM_DEVICE"
+  printf 'falsim-sdk 1 %s\n' "$*" >> "$FALSIM_DEVICE"
 }
 
 # falsim_say_once KEY WORDS...: writes WORDS the first time KEY is seen.

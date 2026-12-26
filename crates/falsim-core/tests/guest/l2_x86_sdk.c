@@ -1,106 +1,91 @@
 /*
- * An L2 guest that uses the SDK of the node it runs in, through the
- * hypercalls of guest/linux/falsim_l2.h: it counts a probe in the node's
- * coverage region, and writes to the node's /dev/falsim and
- * /dev/falsim-stdout. The VMM, which is this program, does nothing for it.
+ * An L2 guest that uses the SDK of the node it runs in through
+ * /dev/falsim-sdk, which this program gives it as memory, as a VMM's
+ * virtio-pmem device does. The guest does what Linux does with the files in
+ * that image: it counts a probe in `cov`, and copies lines to the end of
+ * `mark`. Nothing is asked of the VMM once the guest runs.
+ *
+ * nested_kvm_x86_stock_linux_uses_the_nodes_sdk has a real Linux mount the
+ * image. This has what a Linux does rarely: a line across two pages, one left
+ * unfinished, and marks that go on at an offset the node does not expect.
  */
 #define _GNU_SOURCE
 #include <falsim.h>
-#include <falsim_l2.h>
-#include <linux/kvm_para.h>
 
 #include "l2_x86_vm.h"
 
-#define L2_HITS     1000U
-#define HUGE_PAGE   (2ULL << 20)
-/* Tables for the region, which is above what l2_setup_tables() maps. */
-#define GPA_PDPT_COV 0x008000ULL
-#define GPA_PD_COV   0x009000ULL
+#define L2_HITS      1000U
+#define HUGE_PAGE    (2ULL << 20)
+#define SDK_SIZE     (64ULL << 20)
+#define SDK_COV      (2ULL << 20)
+#define SDK_MARK     (6ULL << 20)
+/* ext4's superblock is at 1024, and its count of mounts at 0x34 in there. */
+#define SDK_MOUNTS   (1024 + 0x34)
+/* Where the guest has the image, and the table for it. */
+#define GPA_SDK      (1ULL << 30)
+#define GPA_PD_SDK   0x008000ULL
 
-/* Makes the hypercall in the registers, then exits. */
-extern const uint8_t l2_vmcall[], l2_vmcall_end[];
-extern const uint8_t l2_vmmcall[], l2_vmmcall_end[];
 /* Adds one to the counter at RDI, RCX times, then exits. */
 extern const uint8_t l2_count[], l2_count_end[];
+/* Copies RCX bytes from RSI to RDI, then exits. */
+extern const uint8_t l2_copy[], l2_copy_end[];
 
 __asm__(
     ".pushsection .rodata\n"
-    "l2_vmcall:\n"
-    "    vmcall\n"
-    "    outb %al, $0xf4\n"
-    "l2_vmcall_end:\n"
-    "l2_vmmcall:\n"
-    "    vmmcall\n"
-    "    outb %al, $0xf4\n"
-    "l2_vmmcall_end:\n"
     "l2_count:\n"
     "1:  lock incq (%rdi)\n"
     "    decq %rcx\n"
     "    jnz 1b\n"
     "    outb %al, $0xf4\n"
     "l2_count_end:\n"
+    "l2_copy:\n"
+    "    rep movsb\n"
+    "    outb %al, $0xf4\n"
+    "l2_copy_end:\n"
     ".popsection\n");
 
 _Static_assert(PORT_EXIT == 0xf4, "the L2 programs spell it out");
-_Static_assert(FALSIM_L2_COVERAGE_SIZE == FALSIM_COV_SIZE, "the region is mapped whole");
+_Static_assert(SDK_MARK - SDK_COV == FALSIM_COV_SIZE, "`cov` is the whole region");
 
-static bool is_amd(const struct l2_vm *vm) {
-    for (unsigned i = 0; i < vm->cpuid.hdr.nent; i++)
-        if (vm->cpuid.entries[i].function == 0)
-            return memcmp(&vm->cpuid.entries[i].ebx, "Auth", 4) == 0;
-    die("no CPUID leaf 0");
-    return false;
-}
-
-/* Runs `code` in the guest with the registers of `regs`, and gives them back. */
+/* Runs `code` in the guest with the registers of `regs`. */
 static void run_code(struct l2_vm *vm, struct l2_vcpu *vcpu, const uint8_t *code,
-                     const uint8_t *end, struct kvm_regs *regs) {
+                     const uint8_t *end, struct kvm_regs regs) {
     memcpy(vm->ram + GPA_CODE, code, (size_t)(end - code));
-    regs->rflags = 0x2;
-    regs->rip = GPA_CODE;
-    regs->rsp = GPA_STACK;
-    if (ioctl(vcpu->fd, KVM_SET_REGS, regs) < 0)
+    regs.rflags = 0x2;
+    regs.rip = GPA_CODE;
+    regs.rsp = GPA_STACK;
+    if (ioctl(vcpu->fd, KVM_SET_REGS, &regs) < 0)
         die("KVM_SET_REGS");
     l2_run_to_exit(vcpu);
-    if (ioctl(vcpu->fd, KVM_GET_REGS, regs) < 0)
-        die("KVM_GET_REGS");
 }
 
-static int64_t hypercall(struct l2_vm *vm, struct l2_vcpu *vcpu, uint64_t nr, uint64_t a0,
-                         uint64_t a1, uint64_t a2) {
-    struct kvm_regs regs = { .rax = nr, .rbx = a0, .rcx = a1, .rdx = a2 };
-    if (is_amd(vm))
-        run_code(vm, vcpu, l2_vmmcall, l2_vmmcall_end, &regs);
-    else
-        run_code(vm, vcpu, l2_vmcall, l2_vmcall_end, &regs);
-    return (int64_t)regs.rax;
+/* The guest writes `text` at `offset` in `mark`. */
+static void write_mark(struct l2_vm *vm, struct l2_vcpu *vcpu, uint64_t offset, const char *text) {
+    size_t len = strlen(text);
+
+    memcpy(vm->ram + GPA_DATA, text, len);
+    run_code(vm, vcpu, l2_copy, l2_copy_end, (struct kvm_regs){
+        .rsi = GPA_DATA, .rdi = GPA_SDK + SDK_MARK + offset, .rcx = len,
+    });
 }
 
-static void expect(const char *what, int64_t got, int64_t want) {
-    if (got == want)
-        return;
-    fprintf(stderr, "%s returned %lld, not %lld\n", what, (long long)got, (long long)want);
-    exit(1);
-}
-
-static int64_t write_line(struct l2_vm *vm, struct l2_vcpu *vcpu, uint64_t stream,
-                          const char *line) {
-    strcpy((char *)vm->ram + GPA_DATA, line);
-    return hypercall(vm, vcpu, FALSIM_L2_HC_WRITE, stream, GPA_DATA, strlen(line));
-}
-
-/* Maps `len` bytes at `gpa` where they are, in the guest's own tables. */
-static void map_identity(struct l2_vm *vm, uint64_t gpa, uint64_t len) {
-    uint64_t *pml4 = (uint64_t *)(vm->ram + GPA_PML4);
-    uint64_t *pdpt = (uint64_t *)(vm->ram + GPA_PDPT_COV);
-    uint64_t *pd = (uint64_t *)(vm->ram + GPA_PD_COV);
-
-    if (gpa % HUGE_PAGE != 0 || (gpa >> 39) == 0)
-        die("the region is at an address this program cannot map");
-    pml4[(gpa >> 39) & 511] = GPA_PDPT_COV | 0x03ULL;
-    pdpt[(gpa >> 30) & 511] = GPA_PD_COV | 0x03ULL;
-    for (uint64_t at = gpa; at < gpa + len; at += HUGE_PAGE)
-        pd[(at >> 21) & 511] = at | 0x83ULL;
+/* Opens and maps an image as a VMM does. */
+static uint8_t *open_image(void) {
+    int fd = open("/dev/falsim-sdk", O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        die("open /dev/falsim-sdk");
+    if (lseek(fd, 0, SEEK_END) != (off_t)SDK_SIZE)
+        die("the image has another size");
+    uint8_t *image = mmap(NULL, SDK_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (image == MAP_FAILED)
+        die("mmap /dev/falsim-sdk");
+    /* A guest's flush. */
+    if (msync(image, SDK_SIZE, MS_SYNC) < 0)
+        die("msync /dev/falsim-sdk");
+    if (mmap(NULL, SDK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) != MAP_FAILED)
+        die("a private mapping, which would hold no marks, was allowed");
+    close(fd);
+    return image;
 }
 
 int main(void) {
@@ -108,6 +93,19 @@ int main(void) {
     l2_open_kvm(&vm);
     l2_create_vm(&vm);
     struct l2_vcpu vcpu = l2_create_vcpu(&vm, 0, GPA_CODE);
+
+    uint8_t *image = open_image();
+    struct kvm_userspace_memory_region region = {
+        .slot = 1,
+        .guest_phys_addr = GPA_SDK,
+        .memory_size = SDK_SIZE,
+        .userspace_addr = (uint64_t)(uintptr_t)image,
+    };
+    if (ioctl(vm.fd, KVM_SET_USER_MEMORY_REGION, &region) < 0)
+        die("KVM_SET_USER_MEMORY_REGION of the image");
+    ((uint64_t *)(vm.ram + GPA_PDPT))[1] = GPA_PD_SDK | 0x03ULL;
+    for (uint64_t at = 0; at < SDK_SIZE; at += HUGE_PAGE)
+        ((uint64_t *)(vm.ram + GPA_PD_SDK))[at / HUGE_PAGE] = (GPA_SDK + at) | 0x83ULL;
 
     /* The site is the node's, hit once here, and then by the guest. */
     FALSIM_PROBE("l2_sdk_probe");
@@ -117,34 +115,48 @@ int main(void) {
     unsigned char *site =
         falsim_site(cov, falsim_hash("l2_sdk_probe"), "l2_sdk_probe", FALSIM_KIND_PROBE);
     uint64_t *hits = (uint64_t *)(site + FALSIM_SITE_HITS);
-
-    int64_t gpa = hypercall(&vm, &vcpu, FALSIM_L2_HC_COVERAGE, 0, 0, 0);
-    if (gpa <= 0)
-        expect("the coverage hypercall", gpa, 1);
-    expect("a second coverage hypercall",
-           hypercall(&vm, &vcpu, FALSIM_L2_HC_COVERAGE, 0, 0, 0), gpa);
-    map_identity(&vm, (uint64_t)gpa, FALSIM_L2_COVERAGE_SIZE);
-    struct kvm_regs regs = {
+    run_code(&vm, &vcpu, l2_count, l2_count_end, (struct kvm_regs){
         .rcx = L2_HITS,
-        .rdi = (uint64_t)gpa + (uint64_t)((unsigned char *)hits - cov),
-    };
-    run_code(&vm, &vcpu, l2_count, l2_count_end, &regs);
+        .rdi = GPA_SDK + SDK_COV + (uint64_t)((unsigned char *)hits - cov),
+    });
     if (__atomic_load_n(hits, __ATOMIC_ACQUIRE) != 1 + L2_HITS)
         die("the guest's hits did not reach the node's coverage region");
 
-    expect("a mark", write_line(&vm, &vcpu, FALSIM_L2_MARK, "falsim-sdk 1 sometimes hit l2_sdk_mark"), 0);
-    expect("output", write_line(&vm, &vcpu, FALSIM_L2_STDOUT, "L2_SAYS_HELLO\n"), 0);
-    expect("a schedule point", hypercall(&vm, &vcpu, FALSIM_L2_HC_WRITE, FALSIM_L2_MARK, 0, 0), 0);
-    expect("a write to no device", write_line(&vm, &vcpu, 9, "x"), -KVM_EINVAL);
-    expect("a write that is too long",
-           hypercall(&vm, &vcpu, FALSIM_L2_HC_WRITE, FALSIM_L2_MARK, GPA_DATA,
-                     FALSIM_L2_WRITE_MAX + 1),
-           -KVM_E2BIG);
-    expect("a write of memory the guest has not",
-           hypercall(&vm, &vcpu, FALSIM_L2_HC_WRITE, FALSIM_L2_MARK, 1ULL << 32, 1), -KVM_EFAULT);
-    expect("the hypercall after the last",
-           hypercall(&vm, &vcpu, FALSIM_L2_HC_WRITE + 1, 0, 0, 0), -KVM_ENOSYS);
+    /* Two marks of one write, then one in two writes. */
+    uint64_t end = 0;
+    const char *lines[] = { "l2 first\nl2 second\n", "l2 in ", "halves\n" };
+    for (size_t i = 0; i < sizeof lines / sizeof *lines; i++) {
+        write_mark(&vm, &vcpu, end, lines[i]);
+        end += strlen(lines[i]);
+    }
 
-    printf("L2_X86_SDK_OK gpa=%#llx\n", (unsigned long long)gpa);
+    /* A line of nearly a page, and one across the end of that page. */
+    char line[4096];
+    memset(line, 'x', sizeof line);
+    memcpy(line, "l2 long ", 8);
+    size_t len = 4096 - 10 - end;
+    line[len - 1] = '\n';
+    line[len] = '\0';
+    write_mark(&vm, &vcpu, end, line);
+    end += len;
+    write_mark(&vm, &vcpu, end, "l2 across two pages\n");
+
+    /* A guest restored onto this image would go on where it was. */
+    write_mark(&vm, &vcpu, 5 * 4096 + 123, "l2 restored\n");
+    /* One that mounts it again goes on from the size it last wrote back. */
+    image[SDK_MOUNTS]++;
+    write_mark(&vm, &vcpu, 40, "l2 mounted again\n");
+
+    /* Another image is as new, and holds none of that. */
+    uint8_t *second = open_image();
+    if (second[SDK_MOUNTS] != 0 || second[SDK_MARK + 40] != 0)
+        die("a second image holds what was written to the first");
+    if (memcmp(second + SDK_COV, cov, 64) != 0)
+        die("a second image has another coverage region");
+
+    /* The guest is gone in the middle of a line, right after a whole one. */
+    write_mark(&vm, &vcpu, 40 + strlen("l2 mounted again\n"), "l2 last words\nl2 torn");
+
+    puts("L2_X86_SDK_OK");
     return 0;
 }

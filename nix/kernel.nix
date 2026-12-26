@@ -91,8 +91,7 @@ let
     ../guest/linux/falsim-tlb.patch
     # Deterministic L1 x86_64 KVM (RDTSC/RDTSCP trapping on SVM and VMX,
     # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling, and an
-    # exit and a yield at every PAUSE of an L2 guest), and the hypercalls an L2
-    # guest reaches the node's coverage region and SDK devices by
+    # exit and a yield at every PAUSE of an L2 guest)
     ../guest/linux/falsim-x86-nested-kvm.patch
     # The segment attributes an L1 KVM's VMCBs hold, as a restore of the VM
     # sets them, so a run that was restored writes the same bytes as its
@@ -137,7 +136,8 @@ kernelPkgs.stdenv.mkDerivation {
 
   # The kernel's own Makefiles hardcode /bin/pwd and friends.
   postPatch = ''
-    cp ${guestLinuxSrc}/guest/linux/falsim_l2.h include/linux/falsim_l2.h
+    cp ${guestLinuxSrc}/guest/linux/falsim_sdk.h include/linux/falsim_sdk.h
+    cp ${guestLinuxSrc}/guest/linux/falsim_sdk.c fs/ext4/falsim_sdk.c
     ${if isAarch64 then ''
       cp ${guestLinuxSrc}/guest/linux/arm64/hypervisor.h arch/arm64/include/asm/falsim.h
       cp ${guestLinuxSrc}/guest/linux/falsim_common.h arch/arm64/kernel/falsim_common.h
@@ -321,6 +321,9 @@ kernelPkgs.stdenv.mkDerivation {
         install -D -m 444 "$file" "$overlay/$file"
       done
     ''}
+    for file in include/linux/falsim_sdk.h fs/ext4/falsim_sdk.c; do
+      install -D -m 444 "$file" "$overlay/$file"
+    done
     sed -n 's|^+++ b/||p' ${
       lib.concatMapStringsSep " " (patch: "${patch}") appliedPatches
     } | cut -f1 | sort -u |

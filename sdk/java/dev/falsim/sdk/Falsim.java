@@ -4,6 +4,8 @@ package dev.falsim.sdk;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
@@ -26,7 +28,8 @@ import java.util.function.Supplier;
  * result.
  */
 public final class Falsim {
-    private static final String DEVICE = "/dev/falsim";
+    /** In a node, and in a VM on one, which mounts the node's image at /falsim. */
+    private static final String[] DEVICES = {"/dev/falsim", "/falsim/mark"};
     private static final String PREFIX = "falsim-sdk 1";
     /** The device keeps a write of up to 4096 bytes as one mark. */
     private static final int LINE_MAX = 4000;
@@ -53,11 +56,18 @@ public final class Falsim {
     private Falsim() {}
 
     private static FileOutputStream open() {
-        try {
-            return new FileOutputStream(DEVICE);
-        } catch (IOException | SecurityException e) {
-            return null;
+        for (String path : DEVICES) {
+            // Opened to append, a missing file would be made.
+            if (!Files.exists(Path.of(path))) {
+                continue;
+            }
+            try {
+                return new FileOutputStream(path, true);
+            } catch (IOException | SecurityException e) {
+                continue;
+            }
         }
+        return null;
     }
 
     /** Writes {@code words} as one line, in one write. */
