@@ -1868,10 +1868,12 @@ plain store and makes no exit. The other, `mark`, stands for `/dev/falsim`. Its
 blocks are allocated from the start and it can only be appended to, so each
 write is a copy to the next bytes of the image. The node's KVM reads the lines
 there after each exit of the VM, before the exit's step, and once more when the
-VMM is gone, and makes each a mark. ext4 needs no journal for this: the node
-reads the memory, not the file system. The driver knows the region by its
-physical address, so the node's virtio-fs maps each offset of the region's file
-at that offset of the DAX window and never moves it.
+VMM is gone, and makes each a mark. A page of `mark` exists from the VM's first
+use of it until its lines are read, so the image can be far larger than what it
+takes of the node's memory. ext4 needs no journal for this: the node reads the
+memory, not the file system. The driver knows the region by its physical
+address, so the node's virtio-fs maps each offset of the region's file at that
+offset of the DAX window and never moves it.
 
 A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and

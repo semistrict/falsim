@@ -26,8 +26,10 @@ if (echo overwritten > /falsim/mark) 2>/dev/null; then fail "the marks were over
 umount /falsim
 mount -t ext4 -o dax /dev/pmem0 /falsim
 /l2_linux_sdk 24
+falsim_sometimes l2-linux-again true
 echo L2_LINUX_OK
 
-# The kernel crashes right after the last mark, which counts all the same.
-falsim_sometimes l2-linux-last-words true
+# The kernel crashes right after the last marks, at the very end of the log,
+# which count all the same.
+/l2_linux_sdk full
 echo c > /proc/sysrq-trigger
