@@ -258,10 +258,146 @@ index 2dd05cd6b757..a9f3237cfa0b 100644
  		enable_ipiv = false;
  		svm_x86_ops.vcpu_precreate = NULL;
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index af52568b551b..2c5d273e891d 100644
+index af52568b551b..64f56191136b 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -3648,6 +3648,15 @@ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+@@ -810,6 +810,109 @@ void vmx_emergency_disable_virtualization_cpu(void)
+ 	}
+ }
+ 
++#ifdef CONFIG_FALSIM_GUEST
++/* Whether delivering this event runs an instruction, which has a length. */
++static bool falsim_is_soft_event(u32 info)
++{
++	if (!(info & INTR_INFO_VALID_MASK))
++		return false;
++	switch (info & INTR_INFO_INTR_TYPE_MASK) {
++	case INTR_TYPE_SOFT_INTR:
++	case INTR_TYPE_PRIV_SW_EXCEPTION:
++	case INTR_TYPE_SOFT_EXCEPTION:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static void falsim_zero_exit_field(unsigned long field)
++{
++	if (__vmcs_readl(field))
++		__vmcs_writel(field, 0);
++}
++
++/*
++ * Falsim: zero what the last exit left undefined in the current VMCS, which
++ * is about to be written to memory.
++ *
++ * The KVM below copies three fields into this VMCS at every exit from the
++ * CPU's own, whether the exit sets them or not. Where it does not, they are
++ * from an exit that KVM took for itself, such as one that filled in a page
++ * table, and those differ between a run and its replay. Nothing here reads
++ * them after such an exit, but a replay compares the memory.
++ *
++ * The exits an instruction causes set its length, and some of them the
++ * instruction's details. An exit this does not know keeps all three. A field
++ * that an exit does set may still be read when its vCPU runs next.
++ */
++static void falsim_settle_exit_fields(void)
++{
++	bool length = true, details = false, address = false;
++
++	/* A KVM below lets its guest write the fields an exit sets. */
++	if (!(vmcs_config.misc & VMX_MISC_VMWRITE_SHADOW_RO_FIELDS))
++		return;
++
++	switch ((u16)vmcs_read32(VM_EXIT_REASON)) {
++	case EXIT_REASON_EXCEPTION_NMI:
++		length = falsim_is_soft_event(vmcs_read32(VM_EXIT_INTR_INFO)) ||
++			 falsim_is_soft_event(vmcs_read32(IDT_VECTORING_INFO_FIELD));
++		break;
++	case EXIT_REASON_EPT_VIOLATION:
++		address = vmcs_readl(EXIT_QUALIFICATION) &
++			  EPT_VIOLATION_GVA_IS_VALID;
++		fallthrough;
++	case EXIT_REASON_EPT_MISCONFIG:
++	case EXIT_REASON_PML_FULL:
++		length = falsim_is_soft_event(vmcs_read32(IDT_VECTORING_INFO_FIELD));
++		break;
++	case EXIT_REASON_EXTERNAL_INTERRUPT:
++	case EXIT_REASON_TRIPLE_FAULT:
++	case EXIT_REASON_INTERRUPT_WINDOW:
++	case EXIT_REASON_NMI_WINDOW:
++	case EXIT_REASON_TPR_BELOW_THRESHOLD:
++	case EXIT_REASON_PREEMPTION_TIMER:
++		length = false;
++		break;
++	case EXIT_REASON_CR_ACCESS:
++		/* LMSW from memory. */
++		address = ((vmcs_readl(EXIT_QUALIFICATION) >> 4) & 3) == 3;
++		break;
++	case EXIT_REASON_IO_INSTRUCTION:
++		/* INS and OUTS. */
++		address = details = vmcs_readl(EXIT_QUALIFICATION) & 16;
++		break;
++	case EXIT_REASON_CPUID:
++	case EXIT_REASON_HLT:
++	case EXIT_REASON_INVD:
++	case EXIT_REASON_INVLPG:
++	case EXIT_REASON_RDPMC:
++	case EXIT_REASON_RDTSC:
++	case EXIT_REASON_RDTSCP:
++	case EXIT_REASON_VMCALL:
++	case EXIT_REASON_DR_ACCESS:
++	case EXIT_REASON_MSR_READ:
++	case EXIT_REASON_MSR_WRITE:
++	case EXIT_REASON_MWAIT_INSTRUCTION:
++	case EXIT_REASON_MONITOR_INSTRUCTION:
++	case EXIT_REASON_PAUSE_INSTRUCTION:
++	case EXIT_REASON_WBINVD:
++	case EXIT_REASON_XSETBV:
++		break;
++	default:
++		return;
++	}
++
++	if (!length)
++		falsim_zero_exit_field(VM_EXIT_INSTRUCTION_LEN);
++	if (!details)
++		falsim_zero_exit_field(VMX_INSTRUCTION_INFO);
++	if (!address)
++		falsim_zero_exit_field(GUEST_LINEAR_ADDRESS);
++}
++#endif
++
+ static void __loaded_vmcs_clear(void *arg)
+ {
+ 	struct loaded_vmcs *loaded_vmcs = arg;
+@@ -817,8 +920,13 @@ static void __loaded_vmcs_clear(void *arg)
+ 
+ 	if (loaded_vmcs->cpu != cpu)
+ 		return; /* vcpu migration can race with cpu offline */
+-	if (per_cpu(current_vmcs, cpu) == loaded_vmcs->vmcs)
++	if (per_cpu(current_vmcs, cpu) == loaded_vmcs->vmcs) {
++#ifdef CONFIG_FALSIM_GUEST
++		if (falsim_running)
++			falsim_settle_exit_fields();
++#endif
+ 		per_cpu(current_vmcs, cpu) = NULL;
++	}
+ 
+ 	vmcs_clear(loaded_vmcs->vmcs);
+ 	if (loaded_vmcs->shadow_vmcs && loaded_vmcs->launched)
+@@ -1535,6 +1643,10 @@ void vmx_vcpu_load_vmcs(struct kvm_vcpu *vcpu, int cpu)
+ 
+ 	prev = per_cpu(current_vmcs, cpu);
+ 	if (prev != vmx->loaded_vmcs->vmcs) {
++#ifdef CONFIG_FALSIM_GUEST
++		if (falsim_running && prev)
++			falsim_settle_exit_fields();
++#endif
+ 		per_cpu(current_vmcs, cpu) = vmx->loaded_vmcs->vmcs;
+ 		vmcs_load(vmx->loaded_vmcs->vmcs);
+ 	}
+@@ -3648,6 +3760,15 @@ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
  			hw_cr4 &= ~(X86_CR4_SMEP | X86_CR4_SMAP | X86_CR4_PKE);
  	}
  
@@ -277,7 +413,7 @@ index af52568b551b..2c5d273e891d 100644
  	vmcs_writel(CR4_READ_SHADOW, cr4);
  	vmcs_writel(GUEST_CR4, hw_cr4);
  
-@@ -4298,7 +4307,12 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
+@@ -4298,7 +4419,12 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
  	if (!cpu_has_vmx_msr_bitmap())
  		return;
  
@@ -290,7 +426,7 @@ index af52568b551b..2c5d273e891d 100644
  #ifdef CONFIG_X86_64
  	vmx_disable_intercept_for_msr(vcpu, MSR_FS_BASE, MSR_TYPE_RW);
  	vmx_disable_intercept_for_msr(vcpu, MSR_GS_BASE, MSR_TYPE_RW);
-@@ -4455,6 +4469,30 @@ void vmx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
+@@ -4455,6 +4581,30 @@ void vmx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
  	}
  }
  
@@ -321,7 +457,7 @@ index af52568b551b..2c5d273e891d 100644
  /*
   * Set up the vmcs's constant host-state fields, i.e., host-state fields that
   * will not change in the lifetime of the guest.
-@@ -4480,7 +4518,7 @@ void vmx_set_constant_host_state(struct vcpu_vmx *vmx)
+@@ -4480,7 +4630,7 @@ void vmx_set_constant_host_state(struct vcpu_vmx *vmx)
  	vmx->loaded_vmcs->host_state.cr3 = cr3;
  
  	/* Save the most likely value for this task's CR4 in the VMCS. */
@@ -330,7 +466,7 @@ index af52568b551b..2c5d273e891d 100644
  	vmcs_writel(HOST_CR4, cr4);			/* 22.2.3, 22.2.5 */
  	vmx->loaded_vmcs->host_state.cr4 = cr4;
  
-@@ -4563,6 +4601,10 @@ void set_cr4_guest_host_mask(struct vcpu_vmx *vmx)
+@@ -4563,6 +4713,10 @@ void set_cr4_guest_host_mask(struct vcpu_vmx *vmx)
  		vcpu->arch.cr4_guest_owned_bits &= ~X86_CR4_TLBFLUSH_BITS;
  		vcpu->arch.cr4_guest_owned_bits &= ~X86_CR4_PDPTR_BITS;
  	}
@@ -341,7 +477,7 @@ index af52568b551b..2c5d273e891d 100644
  	if (is_guest_mode(&vmx->vcpu))
  		vcpu->arch.cr4_guest_owned_bits &=
  			~get_vmcs12(vcpu)->cr4_guest_host_mask;
-@@ -4656,10 +4698,15 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
+@@ -4656,10 +4810,15 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
  	 * Not used by KVM, but fully supported for nesting, i.e. are allowed in
  	 * vmcs12 and propagated to vmcs02 when set in vmcs12.
  	 */
@@ -361,7 +497,7 @@ index af52568b551b..2c5d273e891d 100644
  
  	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
  	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
-@@ -4789,7 +4836,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
+@@ -4789,7 +4948,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
  	}
  	if (!enable_unrestricted_guest)
  		exec_control &= ~SECONDARY_EXEC_UNRESTRICTED_GUEST;
@@ -371,7 +507,7 @@ index af52568b551b..2c5d273e891d 100644
  		exec_control &= ~SECONDARY_EXEC_PAUSE_LOOP_EXITING;
  	if (!kvm_vcpu_apicv_active(vcpu))
  		exec_control &= ~(SECONDARY_EXEC_APIC_REGISTER_VIRT |
-@@ -4939,7 +4987,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
+@@ -4939,7 +5099,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
  		vmcs_write16(LAST_PID_POINTER_INDEX, kvm->arch.max_vcpu_ids - 1);
  	}
  
@@ -380,7 +516,7 @@ index af52568b551b..2c5d273e891d 100644
  		vmcs_write32(PLE_GAP, ple_gap);
  		vmx->ple_window = ple_window;
  		vmx->ple_window_dirty = true;
-@@ -6324,6 +6372,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+@@ -6324,6 +6484,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
  	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
  	[EXIT_REASON_INVLPG]		      = handle_invlpg,
  	[EXIT_REASON_RDPMC]                   = kvm_emulate_rdpmc,
@@ -389,7 +525,7 @@ index af52568b551b..2c5d273e891d 100644
  	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
  	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
  	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
-@@ -7422,7 +7472,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+@@ -7422,7 +7584,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
  		vmx->loaded_vmcs->host_state.cr3 = cr3;
  	}
  
@@ -398,7 +534,7 @@ index af52568b551b..2c5d273e891d 100644
  	if (unlikely(cr4 != vmx->loaded_vmcs->host_state.cr4)) {
  		vmcs_writel(HOST_CR4, cr4);
  		vmx->loaded_vmcs->host_state.cr4 = cr4;
-@@ -7451,6 +7501,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+@@ -7451,6 +7613,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
  
  	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
  	vmx_vcpu_enter_exit(vcpu, __vmx_vcpu_enter_flags(vmx));
@@ -406,7 +542,7 @@ index af52568b551b..2c5d273e891d 100644
  
  	/* All fields are clean at this point */
  	if (kvm_is_using_evmcs()) {
-@@ -8623,6 +8674,18 @@ __init int vmx_hardware_setup(void)
+@@ -8623,6 +8786,18 @@ __init int vmx_hardware_setup(void)
  	}
  #endif
  

@@ -2075,8 +2075,18 @@ trace.
   nothing shows them, so the guest kernel rewrites them in each VMCB as
   `KVM_GET_SREGS` reports them (`guest/linux/falsim-svm-segments.patch`). A nested run recorded with a kernel
   from before that patch, and restored while it was recorded, still replays with
-  a page of guest RAM different under `--machine every`. An L1 VMCS on Intel is
-  written by the host's KVM; no test has compared one after a restore.
+  a page of guest RAM different under `--machine every`.
+  On Intel, the host's KVM keeps the node's VMCS and writes it to guest memory
+  when the node loads another. At every exit it copies the instruction's length
+  and details and the guest linear address into it, also where the exit sets
+  none of them. What they hold then is from an exit that KVM took for itself,
+  and differs from run to run. The guest kernel zeroes them before the VMCS
+  reaches memory (`falsim_settle_exit_fields` in
+  `guest/linux/falsim-x86-nested-kvm.patch`), and a comparison of two machines
+  leaves them out of the nested state.
+  On both, KVM runs an L2 guest on copies of the page tables the node keeps for
+  it, and does not see a restore change those. Each restore and rewind makes KVM
+  drop its copies.
 - **An inner VM that never exits stops the node.** An exit of an inner VM goes
   to the node's KVM, not to Falsim's monitor, so by itself it is no step and
   moves no virtual time. On x86_64 the node's KVM makes each one a step: an
