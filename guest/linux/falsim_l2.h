@@ -9,7 +9,7 @@
  *
  * FALSIM_L2_HC_COVERAGE() returns the guest physical address of the node's
  * coverage region (/dev/falsim-cov), FALSIM_L2_COVERAGE_SIZE bytes of
- * write-back memory which the first call puts at the top of the guest's
+ * write-back memory which the first call puts near the top of the guest's
  * physical address space. Stores to it make no exit. Its address stays the
  * same for as long as the VM lives, a reset included.
  *

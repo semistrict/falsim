@@ -258,10 +258,26 @@ index 2dd05cd6b757..a9f3237cfa0b 100644
  		enable_ipiv = false;
  		svm_x86_ops.vcpu_precreate = NULL;
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index af52568b551b..4836fbac7987 100644
+index af52568b551b..2c5d273e891d 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -4298,7 +4298,12 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
+@@ -3648,6 +3648,15 @@ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ 			hw_cr4 &= ~(X86_CR4_SMEP | X86_CR4_SMAP | X86_CR4_PKE);
+ 	}
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * As in vmx_host_cr4(). The guest sees its TSD in the read shadow, and
++	 * each of its RDTSCs exits, whatever TSD is.
++	 */
++	if (falsim_running)
++		hw_cr4 &= ~X86_CR4_TSD;
++#endif
++
+ 	vmcs_writel(CR4_READ_SHADOW, cr4);
+ 	vmcs_writel(GUEST_CR4, hw_cr4);
+ 
+@@ -4298,7 +4307,12 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
  	if (!cpu_has_vmx_msr_bitmap())
  		return;
  
@@ -274,7 +290,7 @@ index af52568b551b..4836fbac7987 100644
  #ifdef CONFIG_X86_64
  	vmx_disable_intercept_for_msr(vcpu, MSR_FS_BASE, MSR_TYPE_RW);
  	vmx_disable_intercept_for_msr(vcpu, MSR_GS_BASE, MSR_TYPE_RW);
-@@ -4455,6 +4460,30 @@ void vmx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
+@@ -4455,6 +4469,30 @@ void vmx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
  	}
  }
  
@@ -305,7 +321,7 @@ index af52568b551b..4836fbac7987 100644
  /*
   * Set up the vmcs's constant host-state fields, i.e., host-state fields that
   * will not change in the lifetime of the guest.
-@@ -4480,7 +4509,7 @@ void vmx_set_constant_host_state(struct vcpu_vmx *vmx)
+@@ -4480,7 +4518,7 @@ void vmx_set_constant_host_state(struct vcpu_vmx *vmx)
  	vmx->loaded_vmcs->host_state.cr3 = cr3;
  
  	/* Save the most likely value for this task's CR4 in the VMCS. */
@@ -314,7 +330,18 @@ index af52568b551b..4836fbac7987 100644
  	vmcs_writel(HOST_CR4, cr4);			/* 22.2.3, 22.2.5 */
  	vmx->loaded_vmcs->host_state.cr4 = cr4;
  
-@@ -4656,10 +4685,15 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
+@@ -4563,6 +4601,10 @@ void set_cr4_guest_host_mask(struct vcpu_vmx *vmx)
+ 		vcpu->arch.cr4_guest_owned_bits &= ~X86_CR4_TLBFLUSH_BITS;
+ 		vcpu->arch.cr4_guest_owned_bits &= ~X86_CR4_PDPTR_BITS;
+ 	}
++#ifdef CONFIG_FALSIM_GUEST
++	if (falsim_running)
++		vcpu->arch.cr4_guest_owned_bits &= ~X86_CR4_TSD;
++#endif
+ 	if (is_guest_mode(&vmx->vcpu))
+ 		vcpu->arch.cr4_guest_owned_bits &=
+ 			~get_vmcs12(vcpu)->cr4_guest_host_mask;
+@@ -4656,10 +4698,15 @@ static u32 vmx_exec_control(struct vcpu_vmx *vmx)
  	 * Not used by KVM, but fully supported for nesting, i.e. are allowed in
  	 * vmcs12 and propagated to vmcs02 when set in vmcs12.
  	 */
@@ -334,7 +361,7 @@ index af52568b551b..4836fbac7987 100644
  
  	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
  	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
-@@ -4789,7 +4823,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
+@@ -4789,7 +4836,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
  	}
  	if (!enable_unrestricted_guest)
  		exec_control &= ~SECONDARY_EXEC_UNRESTRICTED_GUEST;
@@ -344,7 +371,7 @@ index af52568b551b..4836fbac7987 100644
  		exec_control &= ~SECONDARY_EXEC_PAUSE_LOOP_EXITING;
  	if (!kvm_vcpu_apicv_active(vcpu))
  		exec_control &= ~(SECONDARY_EXEC_APIC_REGISTER_VIRT |
-@@ -4939,7 +4974,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
+@@ -4939,7 +4987,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
  		vmcs_write16(LAST_PID_POINTER_INDEX, kvm->arch.max_vcpu_ids - 1);
  	}
  
@@ -353,7 +380,7 @@ index af52568b551b..4836fbac7987 100644
  		vmcs_write32(PLE_GAP, ple_gap);
  		vmx->ple_window = ple_window;
  		vmx->ple_window_dirty = true;
-@@ -6324,6 +6359,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+@@ -6324,6 +6372,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
  	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
  	[EXIT_REASON_INVLPG]		      = handle_invlpg,
  	[EXIT_REASON_RDPMC]                   = kvm_emulate_rdpmc,
@@ -362,7 +389,7 @@ index af52568b551b..4836fbac7987 100644
  	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
  	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
  	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
-@@ -7422,7 +7459,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+@@ -7422,7 +7472,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
  		vmx->loaded_vmcs->host_state.cr3 = cr3;
  	}
  
@@ -371,7 +398,7 @@ index af52568b551b..4836fbac7987 100644
  	if (unlikely(cr4 != vmx->loaded_vmcs->host_state.cr4)) {
  		vmcs_writel(HOST_CR4, cr4);
  		vmx->loaded_vmcs->host_state.cr4 = cr4;
-@@ -7451,6 +7488,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+@@ -7451,6 +7501,7 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
  
  	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
  	vmx_vcpu_enter_exit(vcpu, __vmx_vcpu_enter_flags(vmx));
@@ -379,7 +406,7 @@ index af52568b551b..4836fbac7987 100644
  
  	/* All fields are clean at this point */
  	if (kvm_is_using_evmcs()) {
-@@ -8623,6 +8661,18 @@ __init int vmx_hardware_setup(void)
+@@ -8623,6 +8674,18 @@ __init int vmx_hardware_setup(void)
  	}
  #endif
  
@@ -399,7 +426,7 @@ index af52568b551b..4836fbac7987 100644
  		ple_gap = 0;
  		ple_window = 0;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index e2d2f8726367..6e2c1709e26f 100644
+index e2d2f8726367..096bce4638ef 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
 @@ -35,6 +35,9 @@
@@ -531,7 +558,7 @@ index e2d2f8726367..6e2c1709e26f 100644
  		kvm_caps.max_guest_tsc_khz = max;
  	}
  	kvm_caps.default_tsc_scaling_ratio = 1ULL << kvm_caps.tsc_scaling_ratio_frac_bits;
-@@ -7404,6 +7419,85 @@ static int complete_hypercall_exit(struct kvm_vcpu *vcpu)
+@@ -7404,6 +7419,88 @@ static int complete_hypercall_exit(struct kvm_vcpu *vcpu)
  	return kvm_skip_emulated_instruction(vcpu);
  }
  
@@ -539,7 +566,9 @@ index e2d2f8726367..6e2c1709e26f 100644
 +/*
 + * Maps the node's coverage region into the VMM, and that mapping into the
 + * guest at the top of its physical address space, where no VMM puts memory
-+ * or devices. Returns the guest physical address, the same at every call.
++ * or devices, but within 47 bits, which four levels of page tables reach and
++ * a guest can map one to one. Returns the guest physical address, the same at
++ * every call.
 + */
 +static long falsim_map_coverage(struct kvm_vcpu *vcpu)
 +{
@@ -577,8 +606,9 @@ index e2d2f8726367..6e2c1709e26f 100644
 +	}
 +
 +	region.userspace_addr = hva;
-+	region.guest_phys_addr = BIT_ULL(min_t(int, cpuid_maxphyaddr(vcpu),
-+					       boot_cpu_data.x86_phys_bits)) -
++	region.guest_phys_addr = BIT_ULL(min3((int)cpuid_maxphyaddr(vcpu),
++					      (int)boot_cpu_data.x86_phys_bits,
++					      47)) -
 +				 region.memory_size;
 +	if (kvm_set_internal_memslot(kvm, &region)) {
 +		vm_munmap(hva, region.memory_size);
@@ -617,7 +647,7 @@ index e2d2f8726367..6e2c1709e26f 100644
  int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
  			      int (*complete_hypercall)(struct kvm_vcpu *))
  {
-@@ -7498,6 +7592,16 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
+@@ -7498,6 +7595,16 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
  		vcpu->arch.complete_userspace_io = complete_hypercall;
  		return 0;
  	}
@@ -634,7 +664,7 @@ index e2d2f8726367..6e2c1709e26f 100644
  	default:
  		ret = -KVM_ENOSYS;
  		break;
-@@ -8456,6 +8560,11 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+@@ -8456,6 +8563,11 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  		exit_fastpath = kvm_x86_call(vcpu_run)(vcpu, run_flags);
  		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
  			break;
@@ -646,7 +676,7 @@ index e2d2f8726367..6e2c1709e26f 100644
  
  		if (kvm_lapic_enabled(vcpu))
  			kvm_x86_call(sync_pir_to_irr)(vcpu);
-@@ -8734,6 +8843,17 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8734,6 +8846,17 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
  		vcpu->arch.at_instruction_boundary = false;
  		if (kvm_vcpu_running(vcpu)) {
  			r = vcpu_enter_guest(vcpu);
@@ -664,7 +694,7 @@ index e2d2f8726367..6e2c1709e26f 100644
  		} else {
  			r = vcpu_block(vcpu);
  		}
-@@ -9988,7 +10108,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+@@ -9988,7 +10111,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
  	pvclock_update_vm_gtod_copy(kvm);
  	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
  
@@ -673,7 +703,7 @@ index e2d2f8726367..6e2c1709e26f 100644
  	kvm->arch.apic_bus_cycle_ns = APIC_BUS_CYCLE_NS_DEFAULT;
  	kvm->arch.guest_can_read_msr_platform_info = true;
  	kvm->arch.enable_pmu = enable_pmu && !kvm->arch.has_protected_pmu;
-@@ -10132,6 +10252,10 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
+@@ -10132,6 +10255,10 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
  		__x86_set_memory_region(kvm, IDENTITY_PAGETABLE_PRIVATE_MEMSLOT,
  					0, 0);
  		__x86_set_memory_region(kvm, TSS_PRIVATE_MEMSLOT, 0, 0);
