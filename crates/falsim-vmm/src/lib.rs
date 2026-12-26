@@ -1397,6 +1397,9 @@ impl Machine {
         vm.create_irq_chip()
             .context("creating the in-kernel interrupt controller")?;
         kvm::turn_off_counters(&vm)?;
+        if config.nested_kvm {
+            kvm::turn_off_pause_exits(&vm)?;
+        }
 
         // The mapping is indexed by guest physical address, so it spans the
         // MMIO hole too when the RAM goes above it (`ram_span`). The guest
@@ -5016,6 +5019,65 @@ mod machine_tests {
         };
         assert_eq!(data, [0x42], "the inner guest read through the old tables");
         Ok(())
+    }
+
+    /// An inner guest that exits at each `PAUSE` does so also where the host
+    /// takes the CPU from it: another thread here wants the same one.
+    #[test]
+    fn nested_svm_every_pause_exits_on_a_busy_host() {
+        const PAUSES: u32 = 20_000;
+        const INTERCEPT_PAUSE: u32 = 1 << 23;
+        // mov ecx, PAUSES; again: pause; dec ecx; jnz again; vmmcall
+        let mut l2_code = vec![0xb9];
+        l2_code.extend(PAUSES.to_le_bytes());
+        l2_code.extend([0xf3, 0x90, 0xff, 0xc9, 0x75, 0xfa, 0x0f, 0x01, 0xd9]);
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
+            return;
+        };
+        if shadow::host_is_a_kvm_vm() {
+            // Not a requirement that can go missing either: see design.md.
+            eprintln!("skipped: the KVM below this host may lose exits of its own accord");
+            return;
+        }
+        // mov eax, SVM_VMCB12_GPA; xor ebx, ebx
+        // enter: vmrun; cmp dword [rax + EXITCODE], PAUSE; jne done
+        //        inc ebx; add qword [rax + RIP], 2; jmp enter
+        // done: mov eax, ebx; out 0xe9, eax
+        let mut l1_code = vec![0xb8];
+        l1_code.extend(u32::try_from(SVM_VMCB12_GPA).unwrap().to_le_bytes());
+        l1_code.extend([0x31, 0xdb]);
+        l1_code.extend([0x0f, 0x01, 0xd8, 0x83, 0x78, 0x70, 0x77, 0x75, 0x0c]);
+        l1_code.extend([0xff, 0xc3, 0x48, 0x83, 0x80, 0x78, 0x05, 0x00, 0x00, 0x02, 0xeb, 0xeb]);
+        l1_code.extend([0x89, 0xd8, 0xe7, 0xe9]);
+        m.dev.ram_write(SVM_L1_CODE_GPA, &l1_code).unwrap();
+        m.dev
+            .ram_write(SVM_VMCB12_GPA + 0x00c, &INTERCEPT_PAUSE.to_le_bytes())
+            .unwrap();
+        // VMMCALL, which KVM would otherwise take for a hypercall of its own.
+        m.dev
+            .ram_write(SVM_VMCB12_GPA + 0x010, &0b11u32.to_le_bytes())
+            .unwrap();
+
+        // This thread's, so other tests keep their CPUs.
+        let one = affinity::allowed_cpus()[0];
+        assert!(affinity::pin_current_thread(one));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let exits = std::thread::scope(|scope| {
+            // Which a new thread inherits.
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+            let exits = match m.vcpu.run() {
+                Ok(VcpuExit::IoOut(0xe9, data)) => Ok(data.try_into().map(u32::from_le_bytes)),
+                other => Err(format!("{other:?}")),
+            };
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            exits
+        });
+        let exits = exits.expect("the node counts to its end").unwrap();
+        assert_eq!(exits, PAUSES);
     }
 
     /// A guest that loads segments whose attributes KVM_GET_SREGS changes

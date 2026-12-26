@@ -2,7 +2,10 @@
 //! every new VM needs of KVM before its vCPU is made.
 
 use anyhow::{Context, Result, bail};
-use kvm_bindings::{KVM_CAP_PMU_CAPABILITY, KVM_PMU_CAP_DISABLE, kvm_enable_cap};
+use kvm_bindings::{
+    KVM_CAP_PMU_CAPABILITY, KVM_CAP_X86_DISABLE_EXITS, KVM_PMU_CAP_DISABLE,
+    KVM_X86_DISABLE_EXITS_PAUSE, kvm_enable_cap,
+};
 use kvm_ioctls::{Kvm, VmFd};
 
 /// The device every VM is made through.
@@ -143,6 +146,25 @@ pub fn turn_off_counters(vm: &VmFd) -> Result<()> {
             )
         }
     }
+}
+
+/// Keeps KVM from tuning when a guest's `PAUSE` exits, before the VM's vCPU is
+/// made. A node has one vCPU, so nobody waits for the CPU it spins on.
+///
+/// Its inner VMs exit at every `PAUSE`, and each exit is a step. On AMD, a
+/// Linux before 7.1 lifts that when it schedules the vCPU back in: it sets the
+/// count of `PAUSE`s to let pass to its own, 3000, in whichever VMCB is loaded
+/// (`shrink_ple_window` in `arch/x86/kvm/svm/svm.c`). An inner VM the host
+/// preempted then runs on without the steps. KVM leaves the count alone in a
+/// VM that has these exits off, and an inner VM's are its own hypervisor's.
+pub fn turn_off_pause_exits(vm: &VmFd) -> Result<()> {
+    let cap = kvm_enable_cap {
+        cap: KVM_CAP_X86_DISABLE_EXITS,
+        args: [KVM_X86_DISABLE_EXITS_PAUSE.into(), 0, 0, 0],
+        ..Default::default()
+    };
+    vm.enable_cap(&cap)
+        .context("turning off the VM's exits at PAUSE")
 }
 
 #[cfg(test)]

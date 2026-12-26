@@ -148,14 +148,27 @@ pub(crate) fn renews_roots() -> bool {
 
 /// Whether this host's KVM flushes only the page tables each vCPU has loaded.
 fn flushes_loaded_roots_only() -> bool {
-    let hypervisor = __cpuid(1).ecx & (1 << 31) != 0;
-    if !hypervisor {
-        return false;
-    }
-    let vendor = __cpuid(HYPERVISOR_VENDOR);
-    vendor.eax >= HYPERV_NESTED_FEATURES
-        && is_hyperv([vendor.ebx, vendor.ecx, vendor.edx])
-        && has_enlightened_flush(__cpuid(HYPERV_NESTED_FEATURES).eax)
+    hypervisor().is_some_and(|(name, last_leaf)| {
+        last_leaf >= HYPERV_NESTED_FEATURES
+            && is_hyperv(name)
+            && has_enlightened_flush(__cpuid(HYPERV_NESTED_FEATURES).eax)
+    })
+}
+
+/// Whether the host is a VM of KVM's.
+#[cfg(test)]
+pub(crate) fn host_is_a_kvm_vm() -> bool {
+    hypervisor()
+        .is_some_and(|(name, _)| name.map(u32::to_le_bytes).as_flattened() == b"KVMKVMKVM\0\0\0")
+}
+
+/// The name and the last CPUID leaf of the hypervisor the host is a VM of.
+fn hypervisor() -> Option<([u32; 3], u32)> {
+    let present = __cpuid(1).ecx & (1 << 31) != 0;
+    present.then(|| {
+        let vendor = __cpuid(HYPERVISOR_VENDOR);
+        ([vendor.ebx, vendor.ecx, vendor.edx], vendor.eax)
+    })
 }
 
 /// The CPUID leaf with a hypervisor's name and its last leaf.

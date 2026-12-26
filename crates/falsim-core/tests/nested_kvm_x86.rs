@@ -37,6 +37,10 @@ use falsim_trace::cluster::{ClusterSpecFile, NetworkSpecFile, NodeSpecFile};
 use falsim_vmm::cpu::{self, Nested};
 use falsim_vmm::{ClockSource, CpuModel};
 
+/// How long the host may take to come to a point of a run. An inner Linux
+/// boots in seconds of it, and in many more where other tests run too.
+const HOST_DEADLINE: Duration = Duration::from_secs(120);
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDir(PathBuf);
@@ -307,7 +311,7 @@ fn assert_l2_run_is_deterministic(
     // in-place rewind assertions live in
     // falsim_vmm::machine_tests::nested_svm_live_guest_mode_in_place_restore_and_rewind.
     let _ = session
-        .advance(Some(mid_l2_ns), None, Some(Duration::from_secs(30)))
+        .advance(Some(mid_l2_ns), None, Some(HOST_DEADLINE))
         .expect("advance into L2");
     let (snap_label, _, _) = session
         .snapshot(Some("mid-l2".into()))
@@ -321,7 +325,7 @@ fn assert_l2_run_is_deterministic(
         .restore(&pre_l2_label)
         .expect("restore live mid-L2 -> pre-L2 in place");
     let exit_pre = session
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit after mid-L2 -> pre-L2 restore");
     let (out1, _) = session.logs("l1", LogStream::Output, 0).expect("logs 1");
     let (con1, _) = session.logs("l1", LogStream::Console, 0).expect("console 1");
@@ -337,7 +341,7 @@ fn assert_l2_run_is_deterministic(
     // Restore in-memory mid-L2 snapshot and verify identical L2 RDTSC, RDMSR & output.
     session.restore(&snap_label).expect("restore in-memory snapshot");
     let exit2 = session
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit after restore");
     assert_eq!(exit2.exit_code, Some(0), "l1 post-restore failed: {exit2:?}");
     let (out2, _) = session.logs("l1", LogStream::Output, 0).expect("logs 2");
@@ -356,7 +360,7 @@ fn assert_l2_run_is_deterministic(
     )
     .expect("reopen saved v13 snapshot");
     let exit3 = reopened
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit reopened");
     assert_eq!(exit3.exit_code, Some(0), "reopened l1 failed: {exit3:?}");
     let (out3, _) = reopened.logs("l1", LogStream::Output, 0).expect("logs 3");
@@ -378,7 +382,7 @@ fn assert_l2_run_is_deterministic(
     )
     .expect("start second nested_kvm cluster session");
     let exit_b = session2
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit run 2");
     assert_eq!(exit_b.exit_code, Some(0));
     let (out_b, _) = session2.logs("l1", LogStream::Output, 0).expect("logs run 2");
@@ -502,7 +506,8 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
 
     let mut spec = l2_spec("stock-linux", &node.0, "/vmm.sh");
     spec.nodes[0].mem_mib = Some(512);
-    assert_l2_run_is_deterministic(&guest, cpu, &spec, 1_500_000_000, |session, lines| {
+    // By then the first VM is gone, and the second one's Linux boots.
+    assert_l2_run_is_deterministic(&guest, cpu, &spec, 250_000_000, |session, lines| {
         let all = lines.join("\n");
         let said = |what: &str| lines.iter().filter(|l| l.trim_end() == what).count();
         assert_eq!(said("L2_LINUX_OK"), 2, "both VMs should come to their end:\n{all}");
@@ -672,7 +677,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
         .wait_exit(
             Some("l1"),
             Some(90_000_000_000),
-            Some(Duration::from_secs(120)),
+            Some(HOST_DEADLINE),
         )
         .expect("wait_exit nested falsim");
     let (out, _) = session.logs("l1", LogStream::Output, 0).expect("output");
