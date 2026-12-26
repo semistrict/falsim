@@ -2058,7 +2058,9 @@ trace.
   (M3+ EL2). On x86_64, fixed `v3`/`v3-compat` models pin AMD SVM leaf
   `0x8000000a` (`rev=1`, 8 ASIDs, `NPT|NRIPS|VMCBCLEAN|FLUSHBYASID`), while
   Intel VMX currently requires `--cpu host` because VMX capability MSRs are not
-  yet pinned across Intel generations.
+  yet pinned across Intel generations. A nested node on a fixed model sees 43
+  physical address bits, not 39, since Firecracker maps device memory from
+  512 GiB on; one recorded before that keeps its 39.
   On AMD, `KVM_GET_SREGS` reports segment attributes that KVM works out, not
   the ones the CPU holds, so a restore of the node changes them in the CPU, and
   `VMSAVE` copies them to guest memory. A node stopped in its L2 guest has them
@@ -2068,6 +2070,14 @@ trace.
   from before that patch, and restored while it was recorded, still replays with
   a page of guest RAM different under `--machine every`. An L1 VMCS on Intel is
   written by the host's KVM; no test has compared one after a restore.
+- **An inner VM that spins has to say so.** An exit of an inner VM goes to
+  the node's KVM, not to Falsim's monitor, so it is no step and moves no
+  virtual time. On x86_64 the node's KVM therefore stops an inner VM at each
+  `PAUSE`, makes one step and yields the node's CPU, so an inner VM can have
+  several vCPUs: Linux pauses in every loop that waits for another CPU. A VMM
+  cannot turn those exits off, nor the ones at `HLT`. An inner loop with no
+  `PAUSE` in it and no other exit, such as `jmp .`, still stops the node for
+  good.
 
 ### Counter time
 

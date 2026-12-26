@@ -134,7 +134,7 @@ index eef2f792dc9e..6c3261e0e86c 100644
  		memset(&kvm_host_pmu, 0, sizeof(kvm_host_pmu));
  	} else {
 diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
-index 2dd05cd6b757..a62e48945afe 100644
+index 2dd05cd6b757..a9f3237cfa0b 100644
 --- a/arch/x86/kvm/svm/svm.c
 +++ b/arch/x86/kvm/svm/svm.c
 @@ -1070,11 +1070,26 @@ static void svm_recalc_instruction_intercepts(struct kvm_vcpu *vcpu)
@@ -210,15 +210,18 @@ index 2dd05cd6b757..a62e48945afe 100644
  	[SVM_EXIT_WBINVD]                       = kvm_emulate_wbinvd,
  	[SVM_EXIT_MONITOR]			= kvm_emulate_monitor,
  	[SVM_EXIT_MWAIT]			= kvm_emulate_mwait,
-@@ -5799,6 +5830,16 @@ static __init int svm_hardware_setup(void)
+@@ -5799,6 +5830,19 @@ static __init int svm_hardware_setup(void)
  	kvm_caps.supported_xcr0 &= ~(XFEATURE_MASK_BNDREGS |
  				     XFEATURE_MASK_BNDCSR);
  
 +#ifdef CONFIG_FALSIM_GUEST
 +	if (falsim_running) {
 +		tsc_scaling = false;
++		/* With no filter, every PAUSE exits, and must go on doing so. */
 +		pause_filter_count = 0;
 +		pause_filter_thresh = 0;
++		pause_filter_count_grow = 0;
++		pause_filter_count_shrink = 0;
 +		lbrv = false;
 +		nested = false;
 +	}
@@ -227,7 +230,7 @@ index 2dd05cd6b757..a62e48945afe 100644
  	if (tsc_scaling) {
  		if (!boot_cpu_has(X86_FEATURE_TSCRATEMSR) ||
  		    !boot_cpu_has(X86_FEATURE_CONSTANT_TSC)) {
-@@ -5896,6 +5937,10 @@ static __init int svm_hardware_setup(void)
+@@ -5896,6 +5940,10 @@ static __init int svm_hardware_setup(void)
  	svm_hv_hardware_setup();
  
  	enable_apicv = avic_hardware_setup();
@@ -239,7 +242,7 @@ index 2dd05cd6b757..a62e48945afe 100644
  		enable_ipiv = false;
  		svm_x86_ops.vcpu_precreate = NULL;
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index af52568b551b..f7f2abf9a8b9 100644
+index af52568b551b..72813397b4da 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
 @@ -4298,7 +4298,12 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
@@ -261,19 +264,40 @@ index af52568b551b..f7f2abf9a8b9 100644
  	 */
 -	exec_control &= ~(CPU_BASED_RDTSC_EXITING |
 -			  CPU_BASED_USE_IO_BITMAPS |
+-			  CPU_BASED_MONITOR_TRAP_FLAG |
+-			  CPU_BASED_PAUSE_EXITING);
 +	exec_control &= ~(CPU_BASED_USE_IO_BITMAPS |
- 			  CPU_BASED_MONITOR_TRAP_FLAG |
- 			  CPU_BASED_PAUSE_EXITING);
++			  CPU_BASED_MONITOR_TRAP_FLAG);
 +#ifdef CONFIG_FALSIM_GUEST
 +	if (!falsim_running)
-+		exec_control &= ~CPU_BASED_RDTSC_EXITING;
++		exec_control &= ~(CPU_BASED_RDTSC_EXITING |
++				  CPU_BASED_PAUSE_EXITING);
 +#else
-+	exec_control &= ~CPU_BASED_RDTSC_EXITING;
++	exec_control &= ~(CPU_BASED_RDTSC_EXITING | CPU_BASED_PAUSE_EXITING);
 +#endif
  
  	/* INTR_WINDOW_EXITING and NMI_WINDOW_EXITING are toggled dynamically */
  	exec_control &= ~(CPU_BASED_INTR_WINDOW_EXITING |
-@@ -6324,6 +6334,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+@@ -4789,7 +4799,8 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
+ 	}
+ 	if (!enable_unrestricted_guest)
+ 		exec_control &= ~SECONDARY_EXEC_UNRESTRICTED_GUEST;
+-	if (kvm_pause_in_guest(vmx->vcpu.kvm))
++	/* Without PLE, a Falsim guest's L2 exits at every PAUSE instead. */
++	if (kvm_pause_in_guest(vmx->vcpu.kvm) || !ple_gap)
+ 		exec_control &= ~SECONDARY_EXEC_PAUSE_LOOP_EXITING;
+ 	if (!kvm_vcpu_apicv_active(vcpu))
+ 		exec_control &= ~(SECONDARY_EXEC_APIC_REGISTER_VIRT |
+@@ -4939,7 +4950,7 @@ static void init_vmcs(struct kvm_vcpu *vcpu)
+ 		vmcs_write16(LAST_PID_POINTER_INDEX, kvm->arch.max_vcpu_ids - 1);
+ 	}
+ 
+-	if (!kvm_pause_in_guest(kvm)) {
++	if (!kvm_pause_in_guest(kvm) && ple_gap) {
+ 		vmcs_write32(PLE_GAP, ple_gap);
+ 		vmx->ple_window = ple_window;
+ 		vmx->ple_window_dirty = true;
+@@ -6324,6 +6335,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
  	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
  	[EXIT_REASON_INVLPG]		      = handle_invlpg,
  	[EXIT_REASON_RDPMC]                   = kvm_emulate_rdpmc,
@@ -282,7 +306,7 @@ index af52568b551b..f7f2abf9a8b9 100644
  	[EXIT_REASON_VMCALL]                  = kvm_emulate_hypercall,
  	[EXIT_REASON_VMCLEAR]		      = handle_vmx_instruction,
  	[EXIT_REASON_VMLAUNCH]		      = handle_vmx_instruction,
-@@ -8623,6 +8635,18 @@ __init int vmx_hardware_setup(void)
+@@ -8623,6 +8636,18 @@ __init int vmx_hardware_setup(void)
  	}
  #endif
  
@@ -302,7 +326,7 @@ index af52568b551b..f7f2abf9a8b9 100644
  		ple_gap = 0;
  		ple_window = 0;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index e2d2f8726367..efa7fc368ac3 100644
+index e2d2f8726367..65b8c0210be2 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
 @@ -1032,7 +1032,7 @@ static int set_tsc_khz(struct kvm_vcpu *vcpu, u32 user_tsc_khz, bool scale)
@@ -345,7 +369,18 @@ index e2d2f8726367..efa7fc368ac3 100644
  	if (cpu_feature_enabled(X86_FEATURE_CONSTANT_TSC))
  		return tsc_khz;
  	else
-@@ -3732,7 +3736,7 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
+@@ -2165,6 +2169,10 @@ static u64 kvm_get_allowed_disable_exits(void)
+ {
+ 	u64 r = KVM_X86_DISABLE_EXITS_PAUSE;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	if (falsim_running)
++		return 0;
++#endif
+ 	if (boot_cpu_has(X86_FEATURE_APERFMPERF))
+ 		r |= KVM_X86_DISABLE_EXITS_APERFMPERF;
+ 
+@@ -3732,7 +3740,7 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
  			goto out;
  
  		if (user_tsc_khz == 0)
@@ -354,7 +389,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  
  		if (!kvm_set_tsc_khz(vcpu, user_tsc_khz))
  			r = 0;
-@@ -4699,7 +4703,7 @@ set_pit2_out:
+@@ -4699,7 +4707,7 @@ set_pit2_out:
  			goto out;
  
  		if (user_tsc_khz == 0)
@@ -363,7 +398,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  
  		mutex_lock(&kvm->lock);
  		if (!kvm->created_vcpus) {
-@@ -6735,7 +6739,7 @@ static void tsc_khz_changed(void *data)
+@@ -6735,7 +6743,7 @@ static void tsc_khz_changed(void *data)
  	else
  		khz = cpufreq_quick_get(raw_smp_processor_id());
  	if (!khz)
@@ -372,7 +407,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  	__this_cpu_write(cpu_tsc_khz, khz);
  }
  
-@@ -6755,9 +6759,9 @@ static void kvm_hyperv_tsc_notifier(void)
+@@ -6755,9 +6763,9 @@ static void kvm_hyperv_tsc_notifier(void)
  	/* TSC frequency always matches when on Hyper-V */
  	if (!boot_cpu_has(X86_FEATURE_CONSTANT_TSC)) {
  		for_each_present_cpu(cpu)
@@ -384,7 +419,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  
  	list_for_each_entry(kvm, &vm_list, vm_list) {
  		__kvm_start_pvclock_update(kvm);
-@@ -6876,7 +6880,7 @@ static int kvmclock_cpu_online(unsigned int cpu)
+@@ -6876,7 +6884,7 @@ static int kvmclock_cpu_online(unsigned int cpu)
  static void kvm_timer_init(void)
  {
  	if (!boot_cpu_has(X86_FEATURE_CONSTANT_TSC)) {
@@ -393,7 +428,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  
  		if (IS_ENABLED(CONFIG_CPU_FREQ)) {
  			struct cpufreq_policy *policy;
-@@ -7176,6 +7180,10 @@ int kvm_x86_vendor_init(struct kvm_x86_init_ops *ops)
+@@ -7176,6 +7184,10 @@ int kvm_x86_vendor_init(struct kvm_x86_init_ops *ops)
  	 * require unwinding.
  	 */
  	kvm_timer_init();
@@ -404,7 +439,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  
  	if (pi_inject_timer == -1)
  		pi_inject_timer = housekeeping_enabled(HK_TYPE_TIMER);
-@@ -7205,7 +7213,7 @@ int kvm_x86_vendor_init(struct kvm_x86_init_ops *ops)
+@@ -7205,7 +7217,7 @@ int kvm_x86_vendor_init(struct kvm_x86_init_ops *ops)
  		 * be 1 on all machines.
  		 */
  		u64 max = min(0x7fffffffULL,
@@ -413,7 +448,7 @@ index e2d2f8726367..efa7fc368ac3 100644
  		kvm_caps.max_guest_tsc_khz = max;
  	}
  	kvm_caps.default_tsc_scaling_ratio = 1ULL << kvm_caps.tsc_scaling_ratio_frac_bits;
-@@ -9988,7 +9996,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+@@ -9988,7 +10000,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
  	pvclock_update_vm_gtod_copy(kvm);
  	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
  
@@ -423,19 +458,40 @@ index e2d2f8726367..efa7fc368ac3 100644
  	kvm->arch.guest_can_read_msr_platform_info = true;
  	kvm->arch.enable_pmu = enable_pmu && !kvm->arch.has_protected_pmu;
 diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
-index cc9e28f32d1b..0301ba1366c9 100644
+index cc9e28f32d1b..7169dccea42e 100644
 --- a/arch/x86/kvm/x86.h
 +++ b/arch/x86/kvm/x86.h
-@@ -907,6 +907,36 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
+@@ -11,6 +11,9 @@
+ #include "regs.h"
+ #include "kvm_emulate.h"
+ #include "cpuid.h"
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ 
+ #define KVM_MAX_MCE_BANKS 32
+ 
+@@ -748,6 +751,14 @@ static inline u64 nsec_to_cycles(struct kvm_vcpu *vcpu, u64 nsec)
+ 
+ static inline void kvm_disable_exits(struct kvm *kvm, u64 mask)
+ {
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * An L2 guest that halts, spins or reads APERF/MPERF without an exit
++	 * stops virtual time, or reads the host's counters.
++	 */
++	if (falsim_running)
++		return;
++#endif
+ 	kvm->arch.disabled_exits |= mask;
+ }
+ 
+@@ -907,6 +918,32 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
  })
  
  int kvm_emulate_hypercall(struct kvm_vcpu *vcpu);
 +int kvm_emulate_rdtsc(struct kvm_vcpu *vcpu);
 +int kvm_emulate_rdtscp(struct kvm_vcpu *vcpu);
-+
-+#ifdef CONFIG_FALSIM_GUEST
-+#include <asm/hypervisor.h>
-+#endif
 +
 +/*
 + * The TSC as KVM sees it: in a Falsim guest the platform's virtual counter,
@@ -463,3 +519,38 @@ index cc9e28f32d1b..0301ba1366c9 100644
  
  /* Support for PML */
  #define PML_LOG_NR_ENTRIES	512
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index be9f4cc6e2ed..91be1f4f554f 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -54,6 +54,9 @@
+ 
+ #include <asm/processor.h>
+ #include <asm/ioctl.h>
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ #include <linux/uaccess.h>
+ 
+ #include "coalesced_mmio.h"
+@@ -4086,6 +4089,20 @@ void kvm_vcpu_on_spin(struct kvm_vcpu *me, bool yield_to_kernel_mode)
+ 	struct kvm_vcpu *vcpu;
+ 	int try = 3;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * An L2 guest's loop makes no exit to Falsim's monitor, so without
++	 * one here virtual time stands still, no timer or interrupt comes due
++	 * and no tick takes the CPU from this vCPU. There is one CPU, so
++	 * whatever it spins for, another vCPU or a thread of the VMM, has to
++	 * run in its place.
++	 */
++	if (falsim_running) {
++		yield();
++		return;
++	}
++#endif
++
+ 	nr_vcpus = atomic_read(&kvm->online_vcpus);
+ 	if (nr_vcpus < 2)
+ 		return;
