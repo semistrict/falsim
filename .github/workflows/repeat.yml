@@ -6,41 +6,6 @@ permissions:
   contents: read
   actions: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y cpio erofs-utils musl-tools
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - uses: cachix/cachix-action@v18
-        with:
-          name: falsim
-          skipPush: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-      - name: Build
-        run: |
-          (cargo build --locked --release -p falsim --target x86_64-unknown-linux-musl
-           cargo test --locked -p falsim-vmm -p falsim-core --lib --test nested_kvm_x86 --no-run --message-format=json \
-             | jq -r 'select(.executable!=null and .profile.test)|[.target.name,.executable]|@tsv' > bins) > cargo.log 2>&1 &
-          nix build -L .#kernel -o guest-kernel
-          nix build .#initrd -o guest-initrd
-          nix build .#stock-vm -o stock-vm
-          wait; cat bins
-          mkdir -p out/stock-vm
-          cp -L guest-kernel/vmlinux guest-initrd/initrd target/x86_64-unknown-linux-musl/release/falsim out/
-          cp -L stock-vm/* out/stock-vm/
-          while IFS=$'\t' read -r name exe; do cp "$exe" "out/test-$name"; done < bins
-          tar -cf out.tar out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: out
-          path: out.tar
   old-kernel:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -61,32 +26,4 @@ jobs:
         run: |
           sudo chmod 666 /dev/kvm; tar -xf out.tar; o=$PWD/out
           export FALSIM_REQUIRE_NESTED_KVM=1 FALSIM_KERNEL=$o/vmlinux FALSIM_INITRD=$o/initrd
-          for i in 1 2 3; do cargo test --locked -p falsim-core --test nested_kvm_x86 -- --nocapture takes_interrupts 2>&1 | grep -E 'test result|panicked|ELSEWHERE|FAIL' | cut -c1-300 | head -8; done
-  repeat:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [1, 2, 3, 4, 5, 6]
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y cpio erofs-utils musl-tools
-      - uses: actions/download-artifact@v4
-        with:
-          name: out
-      - name: Repeat
-        run: |
-          sudo chmod 666 /dev/kvm; tar -xf out.tar; o=$PWD/out; root=$PWD
-          lscpu | grep -E 'Model name|Hypervisor'; uname -r
-          export FALSIM_REQUIRE_NESTED_KVM=1 FALSIM_KERNEL=$o/vmlinux FALSIM_INITRD=$o/initrd FALSIM_LINUX_BIN=$o/falsim FALSIM_STOCK_VM=$o/stock-vm
-          (cd crates/falsim-vmm; for i in 1 2; do $o/test-falsim_vmm --nocapture every_pause 2>&1 | grep -E 'skipped|left|test result'; done)
-          cd crates/falsim-core
-          for i in 1 2 3; do $o/test-nested_kvm_x86 --nocapture takes_interrupts 2>&1 | grep -E 'test result|panicked|ELSEWHERE|FAIL' | cut -c1-300 | head -8; done
-          end=$((SECONDS+1200)); n=0; bad=0
-          while [ $SECONDS -lt $end ]; do
-            n=$((n+1))
-            if $o/test-nested_kvm_x86 --nocapture stock_linux > log 2>&1; then echo "$n ok"; else bad=$((bad+1)); echo "$n FAILED"; grep -A8 panicked log | cut -c1-1500; fi
-          done
-          echo "RESULT $bad of $n failed"; [ $bad = 0 ]
+          for i in 1 2 3; do cargo test --locked -p falsim-core --test nested_kvm_x86 -- --nocapture takes_interrupts 2>&1 | grep -aoE 'test result.*|L2_WINDOWS=.*|FAIL: .*' | cut -c1-300 | head -8; done
