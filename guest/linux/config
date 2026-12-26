@@ -62,6 +62,12 @@ CONFIG_USERFAULTFD=y
 CONFIG_PTE_MARKER_UFFD_WP=y
 CONFIG_CROSS_MEMORY_ATTACH=y
 
+# Huge pages where a program asks for them, as a distribution's kernel and
+# the arm64 one have. A VMM that asks for them also boots an inner VM much
+# faster: each page of it that is touched first costs exits.
+CONFIG_TRANSPARENT_HUGEPAGE=y
+CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
+
 # Filesystems: the read-only input image, an overlay for writes on top of
 # it, and tmpfs for /build and /tmp.
 CONFIG_EROFS_FS=y

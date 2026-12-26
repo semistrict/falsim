@@ -1859,6 +1859,13 @@ reads it in place, between steps, without asking the guest.
   how many counters it could not, as it does for a module the counter space
   has no room for.
 
+An inner VM of a node with nested KVM counts in the node's region too. The
+node's KVM maps it into the VM at the top of its physical address space when
+the VM's kernel asks by a hypercall, whatever the VMM, and a second hypercall
+writes to the node's `/dev/falsim` (`guest/linux/falsim_l2.h`). The module in
+`guest/l2` makes them the same devices inside the VM, for any kernel it is
+built for, so the SDKs work there as they are.
+
 A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and
 checkpoints and keyframes carry it.
@@ -2058,7 +2065,9 @@ trace.
   (M3+ EL2). On x86_64, fixed `v3`/`v3-compat` models pin AMD SVM leaf
   `0x8000000a` (`rev=1`, 8 ASIDs, `NPT|NRIPS|VMCBCLEAN|FLUSHBYASID`), while
   Intel VMX currently requires `--cpu host` because VMX capability MSRs are not
-  yet pinned across Intel generations.
+  yet pinned across Intel generations. A nested node on a fixed model sees 43
+  physical address bits, not 39, since Firecracker maps device memory from
+  512 GiB on; one recorded before that keeps its 39.
   On AMD, `KVM_GET_SREGS` reports segment attributes that KVM works out, not
   the ones the CPU holds, so a restore of the node changes them in the CPU, and
   `VMSAVE` copies them to guest memory. A node stopped in its L2 guest has them
@@ -2066,8 +2075,40 @@ trace.
   nothing shows them, so the guest kernel rewrites them in each VMCB as
   `KVM_GET_SREGS` reports them (`guest/linux/falsim-svm-segments.patch`). A nested run recorded with a kernel
   from before that patch, and restored while it was recorded, still replays with
-  a page of guest RAM different under `--machine every`. An L1 VMCS on Intel is
-  written by the host's KVM; no test has compared one after a restore.
+  a page of guest RAM different under `--machine every`.
+  On Intel, the host's KVM keeps the node's VMCS and writes it to guest memory
+  when the node loads another. At every exit it copies the interrupt's
+  information, the instruction's length and details and the guest linear address
+  into it, also where the exit sets none of them. What they hold then is from an
+  exit that KVM took for itself, and differs from run to run. The guest kernel zeroes them before the VMCS
+  reaches memory (`falsim_settle_exit_fields` in
+  `guest/linux/falsim-x86-nested-kvm.patch`), and a comparison of two machines
+  leaves them out of the nested state. The node's KVM also keeps the
+  interrupt's information of the last exit in memory, and stores zero there
+  when it is not valid.
+  On both, KVM runs an L2 guest on copies of the page tables the node keeps for
+  it, and does not see a restore change those. Each restore and rewind makes KVM
+  drop its copies.
+- **Nested KVM on a Hyper-V host, such as an Azure VM, needs Linux 6.15.** KVM
+  there flushes its page tables with a call to Hyper-V, and for each vCPU names
+  only the table it loaded last. A node's vCPU has two, its own and its inner
+  VM's, and could go on writing through the other after KVM made a page
+  read-only: the dirty log missed pages, and an inner VM's page tables went out
+  of date. Falsim gives the node's VM a second vCPU there. It never runs, but
+  has the node's table loaded, so that KVM flushes that too, and Falsim makes
+  KVM drop both tables after each read of the dirty log
+  (`crates/falsim-vmm/src/shadow.rs`). Before Linux 6.15 the second vCPU cannot
+  load a new table when the old one is dropped, and such a node is refused.
+- **An inner VM that never exits stops the node.** An exit of an inner VM goes
+  to the node's KVM, not to Falsim's monitor, so by itself it is no step and
+  moves no virtual time. On x86_64 the node's KVM makes each one a step: an
+  inter-processor interrupt, a timer armed, a halt, a device access or the
+  first touch of a page takes 5 µs, and a schedule can put another vCPU or
+  thread of the node in its place. It also stops an inner VM at each `PAUSE`
+  and yields the node's CPU, so an inner VM can have several vCPUs: Linux
+  pauses in every loop that waits for another CPU. A VMM cannot turn those
+  exits off, nor the ones at `HLT`. An inner loop with no exit in it, such as
+  `jmp .`, still stops the node for good.
 
 ### Counter time
 

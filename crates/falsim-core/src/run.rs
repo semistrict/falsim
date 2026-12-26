@@ -183,6 +183,7 @@ impl SpecExt for Spec {
             disk_dir: None,
             disk_attached: false,
             nested_kvm: false,
+            x86_nested_phys_bits: None,
             coverage: false,
             virtio_devices: self.virtio_devices,
             virtio_devices_v2: self.virtio_devices,

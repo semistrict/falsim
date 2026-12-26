@@ -50,6 +50,8 @@ pub mod pmu;
 mod preempt;
 pub mod profile_stats;
 pub mod pv;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod shadow;
 mod skid;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod snapshot;
@@ -220,6 +222,9 @@ const SLOT_RAM_HIGH: u32 = 3;
 const SLOT_RAM_TAIL: u32 = 4;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_DAX_BASE: u32 = 8;
+/// A slot that exists only while [`shadow::ShadowPages::forget`] runs.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SLOT_SCRATCH: u32 = 5;
 /// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
 /// Placed above the maximum number of dynamic `virtio-fs` DAX memslots
 /// (`SLOT_DAX_BASE + 2 * MAX_DAX_MAPPINGS + 1`).
@@ -438,7 +443,7 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         if let Ok(kvm) = kvm::open()
-            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host, false)
+            && let Ok(cpuid) = cpu::cpuid(&kvm, CpuModel::Host, cpu::Nested::No)
             && !cpuid.as_slice().is_empty()
         {
             let hash_cpuid = |hasher: &mut blake3::Hasher, table: &kvm_bindings::CpuId| {
@@ -454,7 +459,7 @@ pub fn host_cpu_fingerprint() -> Result<[u8; 32]> {
             };
             h.update(b"kvm-cpuid");
             hash_cpuid(&mut h, &cpuid);
-            if let Ok(nested) = cpu::cpuid(&kvm, CpuModel::Host, true) {
+            if let Ok(nested) = cpu::cpuid(&kvm, CpuModel::Host, cpu::Nested::NEW) {
                 h.update(b"kvm-cpuid-nested");
                 hash_cpuid(&mut h, &nested);
             }
@@ -748,6 +753,12 @@ pub(crate) fn top_of_ram(
     })
 }
 
+/// The physical address bits a fixed x86 CPU model shows a new `nested_kvm`
+/// guest. An inner VM's memory map has to fit in them, and a VMM puts device
+/// memory past its RAM: Firecracker from 512 GiB, which takes 40. Every AMD
+/// CPU with x86-64-v3 has 43, also with memory encryption on.
+pub const X86_NESTED_PHYS_BITS: u8 = 43;
+
 /// Everything that determines a run. Two machines built from equal configs
 /// run identically.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -806,6 +817,11 @@ pub struct Config {
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
     pub nested_kvm: bool,
+    /// The physical address bits a fixed x86 CPU model shows a `nested_kvm`
+    /// guest: [`X86_NESTED_PHYS_BITS`] in a new run. `None` in one recorded
+    /// when it showed them as few as any other guest.
+    #[serde(default)]
+    pub x86_nested_phys_bits: Option<u8>,
     /// Reserve the coverage region (`/dev/falsim-cov`, see [`coverage`]) at
     /// the top of RAM. Left out of a config made before it existed, so such
     /// a run keeps the memory map it was recorded with.
@@ -828,6 +844,20 @@ pub struct Config {
     /// page layout and exit sequence on replay.
     #[serde(default)]
     pub fast_cluster_exits: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Config {
+    /// The virtualization the guest's CPU shows.
+    fn nested(&self) -> cpu::Nested {
+        if self.nested_kvm {
+            cpu::Nested::Yes {
+                phys_bits: self.x86_nested_phys_bits,
+            }
+        } else {
+            cpu::Nested::No
+        }
+    }
 }
 
 /// Whether KVM logs the pages the guest writes, which keyframes and
@@ -1182,6 +1212,9 @@ pub struct Machine {
     /// so in-place restores always leave VMXON / L2 guest mode before writing
     /// L1 registers and capability MSRs.
     pub(crate) blank_nested_state: Option<kvm_bindings::nested::KvmNestedStateBuffer>,
+    /// With `config.nested_kvm`, what keeps KVM's page tables for the inner
+    /// VMs true to the guest's memory.
+    pub(crate) shadow: Option<shadow::ShadowPages>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1494,7 +1527,7 @@ impl Machine {
             }
         }
         let mut vcpu = vm.create_vcpu(0).context("creating the vCPU")?;
-        let cpuid = cpu::cpuid(&kvm, config.cpu, config.nested_kvm)?;
+        let cpuid = cpu::cpuid(&kvm, config.cpu, config.nested())?;
         vcpu.set_cpuid2(&cpuid)?;
         cpu::setup_capability_msrs(&kvm, &vcpu, cpuid.as_slice())?;
         let blank_nested_state = if config.nested_kvm {
@@ -1518,6 +1551,10 @@ impl Machine {
         } else {
             None
         };
+        let shadow = config
+            .nested_kvm
+            .then(|| shadow::ShadowPages::new(&vm, &cpuid))
+            .transpose()?;
         let immediate_exit = std::ptr::addr_of_mut!(vcpu.get_kvm_run().immediate_exit);
         let virtio_fs = config
             .virtio_devices
@@ -1639,6 +1676,7 @@ impl Machine {
             static_ram_slots,
             dax_slots,
             blank_nested_state,
+            shadow,
         })
     }
 
@@ -1737,6 +1775,9 @@ impl Machine {
             && let Some(cov) = self.dev.cov_region
         {
             pages.extend(read_dax_dirty_log(&self.vm, cov.addr, &self.dax_slots)?);
+        }
+        if let Some(shadow) = &self.shadow {
+            shadow.dirty_log_read(&self.vm, &self.dev.ram)?;
         }
         Ok(pages)
     }
@@ -2612,6 +2653,9 @@ impl Machine {
                                     )
                                 },
                             )?;
+                            if let Some(shadow) = &self.shadow {
+                                shadow.slots_changed()?;
+                            }
                             if self.dev.dirty_log_enabled {
                                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                             }
@@ -4537,6 +4581,7 @@ mod machine_tests {
             disk_dir: None,
             disk_attached: false,
             nested_kvm: false,
+            x86_nested_phys_bits: None,
             coverage: false,
             virtio_devices: false,
             virtio_devices_v2: false,
@@ -4702,7 +4747,7 @@ mod machine_tests {
         let Ok(kvm) = kvm::open() else {
             return Ok(skip_nested("/dev/kvm does not open"));
         };
-        if cpu::cpuid(&kvm, CpuModel::Host, true).is_err() {
+        if cpu::cpuid(&kvm, CpuModel::Host, cpu::Nested::NEW).is_err() {
             return Ok(skip_nested("the host does not support x86_64 nested KVM"));
         }
 
@@ -4897,6 +4942,80 @@ mod machine_tests {
         let (flags_reentered, len_reentered) = nested_flags_and_len(&m);
         assert_ne!(flags_reentered & KVM_STATE_NESTED_GUEST_MODE, 0);
         assert_eq!(len_reentered, X86_NESTED_STATE_VMCS12_LEN);
+    }
+
+    #[test]
+    fn nested_svm_rewind_drops_the_old_nested_page_tables() {
+        assert_inner_guest_follows_a_rewind(|_| Ok(())).unwrap();
+    }
+
+    /// As on a Hyper-V host, where a second vCPU holds the node's page tables.
+    #[test]
+    fn nested_svm_rewind_with_a_second_vcpu_drops_the_old_nested_page_tables() {
+        if !shadow::renews_roots() {
+            skip_nested::<()>("the host's KVM cannot keep a second vCPU's page tables new");
+            return;
+        }
+        assert_inner_guest_follows_a_rewind(|m| {
+            if m.shadow.as_ref().is_some_and(|shadow| shadow.witness.is_some()) {
+                return Ok(()); // This is such a host.
+            }
+            let cpuid = m.vcpu.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
+            m.shadow = Some(shadow::ShadowPages::with_witness(&m.vm, &cpuid)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A rewind that changes the nested page tables behind KVM's back: the
+    /// inner guest must run on the tables the machine has after it.
+    fn assert_inner_guest_follows_a_rewind(
+        prepare: impl FnOnce(&mut Machine) -> Result<()>,
+    ) -> Result<()> {
+        const NPT: u64 = 0x22000;
+        const NPT_PDPT: u64 = 0x23000;
+        const NPT_PD: u64 = 0x24000;
+        const NPT_PT: u64 = 0x25000;
+        const BEFORE: u64 = 0x40000;
+        const AFTER: u64 = 0x41000;
+        /// Present, writable, user.
+        const TABLE: u64 = 0x7;
+        const LARGE: u64 = 0x80;
+        // mov al, [0x200000]; out 0xe9, al
+        let l2_code = [0x8a, 0x04, 0x25, 0x00, 0x00, 0x20, 0x00, 0xe6, 0xe9];
+        let Some(mut m) = svm_machine(&l2_code)? else {
+            return Ok(());
+        };
+        prepare(&mut m)?;
+        let write = |m: &mut Machine, at: u64, value: u64| {
+            m.dev.ram_write(at, &value.to_le_bytes())
+        };
+        // All of the first gigabyte where it is, but the page at 2 MiB, whose
+        // entry the test moves.
+        write(&mut m, NPT, NPT_PDPT | TABLE)?;
+        write(&mut m, NPT_PDPT, NPT_PD | TABLE)?;
+        for i in 0..512 {
+            write(&mut m, NPT_PD + i * 8, (i << 21) | LARGE | TABLE)?;
+        }
+        write(&mut m, NPT_PD + 8, NPT_PT | TABLE)?;
+        write(&mut m, NPT_PT, BEFORE | TABLE)?;
+        write(&mut m, BEFORE, 0x42)?;
+        write(&mut m, AFTER, 0x43)?;
+        write(&mut m, SVM_VMCB12_GPA + 0x90, 1)?; // NP_ENABLE
+        write(&mut m, SVM_VMCB12_GPA + 0xb0, NPT)?; // N_CR3
+        let before = m.checkpoint()?;
+
+        write(&mut m, NPT_PT, AFTER | TABLE)?;
+        let exit = m.vcpu.run()?;
+        assert!(matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0x43]));
+
+        m.rewind_local(before)?;
+        let exit = m.vcpu.run()?;
+        let VcpuExit::IoOut(0xe9, data) = exit else {
+            panic!("the inner guest did not write its byte: {exit:?}");
+        };
+        assert_eq!(data, [0x42], "the inner guest read through the old tables");
+        Ok(())
     }
 
     /// A guest that loads segments whose attributes KVM_GET_SREGS changes

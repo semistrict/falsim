@@ -245,7 +245,7 @@ impl Keyframe {
         let mp = unpod::<kvm_mp_state>(&c.mp_state)?;
         fields.push(("run state".into(), mp.mp_state.to_le_bytes().to_vec()));
         if let Some(nested) = c.nested_state.as_deref() {
-            fields.push(("nested KVM state".into(), nested.to_vec()));
+            fields.push(("nested KVM state".into(), without_undefined_exit_fields(nested)));
         }
 
         // The interrupt controllers, as KVM lays them out.
@@ -271,6 +271,28 @@ impl Keyframe {
         fields.extend(v.virtio.state_fields());
         Ok(fields)
     }
+}
+
+/// The fields of a VMX VMCS, as (offset, length) in KVM's layout of one, that
+/// KVM fills in at each exit from an inner VM even when the exit leaves them
+/// undefined: the interrupt's information, the instruction's length and its
+/// details, and the guest linear address.
+const VMCS12_EXIT_FIELDS: [(usize, usize); 4] = [(816, 4), (832, 4), (836, 4), (416, 8)];
+
+/// A nested state without [`VMCS12_EXIT_FIELDS`]. What an exit leaves in them
+/// without setting them comes from the exits KVM took for itself before, and
+/// changes from run to run. The node's kernel zeroes them before they reach its
+/// memory (`falsim_settle_exit_fields` in `guest/linux`), which is where a
+/// comparison sees the values that an exit does set.
+fn without_undefined_exit_fields(nested: &[u8]) -> Vec<u8> {
+    let mut nested = nested.to_vec();
+    let vmx = nested.get(2..4) == Some(&crate::KVM_STATE_NESTED_FORMAT_VMX.to_le_bytes()[..]);
+    if vmx && nested.len() >= crate::X86_NESTED_STATE_VMCS12_LEN {
+        for (at, len) in VMCS12_EXIT_FIELDS {
+            nested[crate::X86_NESTED_STATE_HDR_LEN + at..][..len].fill(0);
+        }
+    }
+    nested
 }
 
 /// Whether state of this name is left out of the comparison.
@@ -500,6 +522,36 @@ mod tests {
     // Keyframes made from KVM structures without a VM, compared by name.
     use super::*;
     use crate::snapshot::tests::with_cpu;
+
+    /// The fields a VMX exit may leave undefined are not compared, and the
+    /// ones beside them are. An SVM nested state has none there.
+    #[test]
+    fn undefined_vmx_exit_fields_are_not_compared() {
+        let keyframe = |format: u16, at: Option<usize>| {
+            let mut nested = vec![0; crate::X86_NESTED_STATE_VMCS12_LEN];
+            nested[2..4].copy_from_slice(&format.to_le_bytes());
+            if let Some(at) = at {
+                nested[crate::X86_NESTED_STATE_HDR_LEN + at] = 1;
+            }
+            let mut keyframe = with_cpu(&kvm_regs::default(), &[]);
+            keyframe.set_nested_state(Some(nested));
+            keyframe
+        };
+        let differs = |format, at| {
+            let differences = keyframe(format, None)
+                .state_differences(&keyframe(format, Some(at)))
+                .unwrap();
+            !differences.is_empty()
+        };
+        let vmx = crate::KVM_STATE_NESTED_FORMAT_VMX;
+        for ignored in [416, 423, 816, 819, 832, 835, 836, 839] {
+            assert!(!differs(vmx, ignored), "{ignored}");
+        }
+        for compared in [415, 424, 815, 820, 831, 840] {
+            assert!(differs(vmx, compared), "{compared}");
+        }
+        assert!(differs(crate::KVM_STATE_NESTED_FORMAT_SVM, 416));
+    }
 
     #[test]
     fn a_register_that_differs_is_named_with_both_values() {
