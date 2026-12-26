@@ -1920,6 +1920,7 @@ mod tests {
     /// A holder has none of its parent's files open. A lock on one of them,
     /// such as a recording's, would otherwise outlive the parent's hold on
     /// it by as long as the checkpoint lives.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_holder_keeps_no_file_open() {
         if !reads_a_child() {
