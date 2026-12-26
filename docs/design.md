@@ -2117,6 +2117,16 @@ trace.
   one vCPU has no use for. A KVM below the host does the same to the host's vCPUs,
   out of Falsim's reach. On a busy 7.0 host, about 1 boot in 16 of an inner
   Linux came out different.
+- **An interrupt of the host's can cost an inner VM its `STI` shadow.** The CPU
+  takes no interrupt until the instruction after an `STI` has run. On Hyper-V,
+  GitHub's runners among them, an interrupt of the host's that stops an inner VM
+  between the two makes the CPU forget that, and an interrupt that waits for the
+  inner VM comes one instruction early. The interrupt's frame shows where it
+  came, and Linux takes entropy from it. So on AMD the node's KVM looks at the
+  code: an inner VM that exits right after an `STI` is in its shadow
+  (`falsim_keep_sti_shadow` in `guest/linux/falsim-x86-nested-kvm.patch`), and
+  if it was only stopped there to be given the interrupt, it goes on for that
+  instruction without a step.
 - **An inner VM that never exits stops the node.** An exit of an inner VM goes
   to the node's KVM, not to Falsim's monitor, so by itself it is no step and
   moves no virtual time. On x86_64 the node's KVM makes each one a step: an

@@ -210,7 +210,79 @@ index 2dd05cd6b757..a9f3237cfa0b 100644
  	[SVM_EXIT_WBINVD]                       = kvm_emulate_wbinvd,
  	[SVM_EXIT_MONITOR]			= kvm_emulate_monitor,
  	[SVM_EXIT_MWAIT]			= kvm_emulate_mwait,
-@@ -5799,6 +5830,19 @@ static __init int svm_hardware_setup(void)
+@@ -4623,6 +4654,60 @@ static noinstr void svm_vcpu_enter_exit(struct kvm_vcpu *vcpu, unsigned enter_fl
+ 	guest_state_exit_irqoff();
+ }
+ 
++#ifdef CONFIG_FALSIM_GUEST
++/*
++ * After an STI the CPU takes no interrupt until it has run one instruction
++ * more. A hypervisor below this node can lose that interrupt shadow where an
++ * interrupt of its own comes right then, as it does for its guests' guests on
++ * Hyper-V. The guest then has its interrupt one instruction early or not,
++ * depending on the host, and that shows: in the interrupt's frame, and in
++ * Linux's entropy.
++ *
++ * So whatever the exit says, a guest that comes out right after an STI is in
++ * its shadow. For one that is there by another way, the next interrupt waits
++ * an instruction longer than it has to, in every run alike.
++ *
++ * Returns whether the guest is out for an interrupt window that is not open
++ * yet, and has to go on as if it had not been.
++ */
++static bool falsim_keep_sti_shadow(struct kvm_vcpu *vcpu)
++{
++	const u8 sti = 0xfb;
++	struct vcpu_svm *svm = to_svm(vcpu);
++	struct vmcb *vmcb = svm->vmcb;
++	gva_t before = vmcb->save.rip - 1;
++	u8 insn = 0;
++	gpa_t gpa;
++
++	if (svm_is_vmrun_failure(vmcb->control.exit_code) ||
++	    !(vmcb->save.rflags & X86_EFLAGS_IF) ||
++	    (vmcb->control.int_state & SVM_INTERRUPT_SHADOW_MASK) ||
++	    (vmcb->control.exit_int_info & SVM_EXITINTINFO_VALID))
++		return false;
++
++	/* What svm_vcpu_run() reads next, and the walk needs already. */
++	if (!svm_is_intercept(svm, INTERCEPT_CR0_WRITE))
++		vcpu->arch.cr0 = vmcb->save.cr0;
++	if (npt_enabled)
++		vcpu->arch.cr3 = vmcb->save.cr3;
++	if (!(vmcb->save.cs.attrib & SVM_SELECTOR_L_MASK))
++		before = (u32)(before + vmcb->save.cs.base);
++
++	kvm_vcpu_srcu_read_lock(vcpu);
++	pagefault_disable();
++	gpa = kvm_mmu_gva_to_gpa_read(vcpu, before, NULL);
++	if (gpa != INVALID_GPA)
++		kvm_vcpu_read_guest_atomic(vcpu, gpa, &insn, sizeof(insn));
++	pagefault_enable();
++	kvm_vcpu_srcu_read_unlock(vcpu);
++	if (insn != sti)
++		return false;
++
++	vmcb->control.int_state |= SVM_INTERRUPT_SHADOW_MASK;
++	return vmcb->control.exit_code == SVM_EXIT_VINTR;
++}
++#endif
++
+ static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ {
+ 	bool force_immediate_exit = run_flags & KVM_RUN_FORCE_IMMEDIATE_EXIT;
+@@ -4717,6 +4802,10 @@ static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ 		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
+ 
+ 	svm_vcpu_enter_exit(vcpu, enter_flags);
++#ifdef CONFIG_FALSIM_GUEST
++	while (falsim_running && falsim_keep_sti_shadow(vcpu))
++		svm_vcpu_enter_exit(vcpu, enter_flags);
++#endif
+ 
+ 	if (!cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);
+@@ -5799,6 +5888,19 @@ static __init int svm_hardware_setup(void)
  	kvm_caps.supported_xcr0 &= ~(XFEATURE_MASK_BNDREGS |
  				     XFEATURE_MASK_BNDCSR);
  
@@ -230,7 +302,7 @@ index 2dd05cd6b757..a9f3237cfa0b 100644
  	if (tsc_scaling) {
  		if (!boot_cpu_has(X86_FEATURE_TSCRATEMSR) ||
  		    !boot_cpu_has(X86_FEATURE_CONSTANT_TSC)) {
-@@ -5896,6 +5940,10 @@ static __init int svm_hardware_setup(void)
+@@ -5896,6 +5998,10 @@ static __init int svm_hardware_setup(void)
  	svm_hv_hardware_setup();
  
  	enable_apicv = avic_hardware_setup();

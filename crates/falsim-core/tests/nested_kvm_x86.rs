@@ -416,6 +416,20 @@ fn nested_kvm_x86_l2_spins_let_the_node_run() {
     });
 }
 
+/// An interrupt that waits for an inner guest to allow it comes when the
+/// instruction after the guest's `STI` has run, also where an interrupt of the
+/// host's stops the guest between the two.
+#[test]
+fn nested_kvm_x86_l2_takes_interrupts_where_it_allows_them() {
+    assert_l2_program_is_deterministic("l2_x86_window", 10_000_000, |_, lines| {
+        assert!(
+            lines.iter().any(|l| l == "L2_X86_WINDOW_OK"),
+            "missing L2_X86_WINDOW_OK:\n{}",
+            lines.join("\n")
+        );
+    });
+}
+
 /// Asserts that the node's marks are `want`, in order, between those its init
 /// makes of its program's start and end.
 fn assert_marks(session: &ClusterSession, want: &[&str]) {
