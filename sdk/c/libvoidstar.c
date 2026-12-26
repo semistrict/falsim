@@ -40,6 +40,9 @@
 /* Falsim device paths and /dev/falsim-cov v3 layout (matches sdk/c/falsim.h). */
 #define VS_FALSIM_DEV "/dev/falsim"
 #define VS_COV_DEV "/dev/falsim-cov"
+/* The same in a VM on a node, which mounts the node's image at /falsim. */
+#define VS_VM_FALSIM_DEV "/falsim/mark"
+#define VS_VM_COV_DEV "/falsim/cov"
 #define VS_URANDOM_DEV "/dev/urandom"
 
 #define VS_LINE_MAX 4096u
@@ -84,6 +87,7 @@
 #define VS_O_RDONLY 0
 #define VS_O_WRONLY 1
 #define VS_O_RDWR 2
+#define VS_O_APPEND 02000
 #define VS_O_CLOEXEC 02000000
 #define VS_PROT_READ 1
 #define VS_PROT_WRITE 2
@@ -348,6 +352,8 @@ VS_NO_COV static inline long vs_open(const char *path, int flags)
 		posix_flags |= O_RDWR;
 	else
 		posix_flags |= O_RDONLY;
+	if (flags & VS_O_APPEND)
+		posix_flags |= O_APPEND;
 #ifdef O_CLOEXEC
 	if (flags & VS_O_CLOEXEC)
 		posix_flags |= O_CLOEXEC;
@@ -476,6 +482,14 @@ VS_NO_COV static inline uint64_t *vs_u64(unsigned char *base, size_t off)
 
 /* Fork-safe coverage region mapping (MAP_SHARED stays valid across fork). */
 
+/* Opens `node`, or `vm` where that is not there. */
+VS_NO_COV static long vs_open_first(const char *node, const char *vm, int flags)
+{
+	long fd = vs_open(node, flags);
+
+	return fd == -VS_ENOENT ? vs_open(vm, flags) : fd;
+}
+
 /*
  * Maps the full 4 MiB /dev/falsim-cov region once per process; NULL outside
  * Falsim. `state` encodes 0 = unmapped, >0 = PID currently mapping, -1 = done.
@@ -507,7 +521,7 @@ VS_NO_COV static unsigned char *vs_cov_region(void)
 	}
 
 	unsigned char *mapped = NULL;
-	long fd = vs_open(VS_COV_DEV, VS_O_RDWR | VS_O_CLOEXEC);
+	long fd = vs_open_first(VS_COV_DEV, VS_VM_COV_DEV, VS_O_RDWR | VS_O_CLOEXEC);
 
 	if (fd >= 0) {
 		unsigned char *p = (unsigned char *)vs_mmap(VS_COV_SIZE, (int)fd);
@@ -607,7 +621,7 @@ VS_NO_COV static int vs_claim_module(uint64_t key, size_t byte_len, uint32_t *ou
 
 	if (!cov)
 		return 0;
-	long fd_or_err = vs_open(VS_COV_DEV, VS_O_RDWR | VS_O_CLOEXEC);
+	long fd_or_err = vs_open_first(VS_COV_DEV, VS_VM_COV_DEV, VS_O_RDWR | VS_O_CLOEXEC);
 
 	if (fd_or_err < 0)
 		return 0;
@@ -1452,7 +1466,8 @@ VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 	if (len == 0)
 		return;
 
-	long fd_or_err = vs_open(VS_FALSIM_DEV, VS_O_WRONLY | VS_O_CLOEXEC);
+	long fd_or_err = vs_open_first(VS_FALSIM_DEV, VS_VM_FALSIM_DEV,
+				       VS_O_WRONLY | VS_O_APPEND | VS_O_CLOEXEC);
 
 	if (fd_or_err < 0) {
 		if (fd_or_err == -VS_ENOENT)

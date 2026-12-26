@@ -1859,12 +1859,19 @@ reads it in place, between steps, without asking the guest.
   how many counters it could not, as it does for a module the counter space
   has no room for.
 
-An inner VM of a node with nested KVM counts in the node's region too. The
-node's KVM maps it into the VM at the top of its physical address space when
-the VM's kernel asks by a hypercall, whatever the VMM, and a second hypercall
-writes to the node's `/dev/falsim` (`guest/linux/falsim_l2.h`). The module in
-`guest/l2` makes them the same devices inside the VM, for any kernel it is
-built for, so the SDKs work there as they are.
+An inner VM of a node with nested KVM counts in the node's region too, and
+makes marks, with the kernel and the VMM it has. The node's `/dev/falsim-sdk`
+(`guest/linux/falsim_sdk.c`) looks like a file with an ext4 image in it. The
+VMM maps it as a virtio-pmem device, and the VM mounts it with DAX. One file in
+the image, `cov`, is the memory of the region itself, so a probe in the VM is a
+plain store and makes no exit. The other, `mark`, stands for `/dev/falsim`. Its
+blocks are allocated from the start and it can only be appended to, so each
+write is a copy to the next bytes of the image. The node's KVM reads the lines
+there after each exit of the VM, before the exit's step, and once more when the
+VMM is gone, and makes each a mark. ext4 needs no journal for this: the node
+reads the memory, not the file system. The driver knows the region by its
+physical address, so the node's virtio-fs maps each offset of the region's file
+at that offset of the DAX window and never moves it.
 
 A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and
@@ -2099,6 +2106,17 @@ trace.
   KVM drop both tables after each read of the dirty log
   (`crates/falsim-vmm/src/shadow.rs`). Before Linux 6.15 the second vCPU cannot
   load a new table when the old one is dropped, and such a node is refused.
+- **On AMD, a host that is itself a KVM VM needs Linux 7.1 in the host below.**
+  Each `PAUSE` of an inner VM is an exit, and so a step. An older KVM on AMD
+  can lift that while an inner VM runs: when it schedules a vCPU back in, it
+  sets the count of `PAUSE`s that pass without an exit to its own, 3000, in
+  whichever control block is loaded. The inner VM then runs on without the
+  steps, and the run is not the one its seed gives. Falsim keeps the host's
+  KVM from this by turning the node's own exits at `PAUSE` off
+  (`turn_off_pause_exits` in `crates/falsim-vmm/src/kvm.rs`), which a node with
+  one vCPU has no use for. A KVM below the host does the same to the host's vCPUs,
+  out of Falsim's reach. On a busy 7.0 host, about 1 boot in 16 of an inner
+  Linux came out different.
 - **An inner VM that never exits stops the node.** An exit of an inner VM goes
   to the node's KVM, not to Falsim's monitor, so by itself it is no step and
   moves no virtual time. On x86_64 the node's KVM makes each one a step: an

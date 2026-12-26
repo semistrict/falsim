@@ -37,8 +37,9 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
-/// The device the lines go to.
-const DEVICE: &str = "/dev/falsim";
+/// The device the lines go to: a node's, or in a VM on a node the one in the
+/// node's image, mounted at /falsim.
+const DEVICES: [&str; 2] = ["/dev/falsim", "/falsim/mark"];
 
 /// What every line starts with: the SDK's word and the protocol version.
 const PREFIX: &str = "falsim-sdk 1";
@@ -58,8 +59,13 @@ pub enum TestResult {
 fn device() -> Option<&'static File> {
     static DEVICE_FILE: OnceLock<Option<File>> = OnceLock::new();
     DEVICE_FILE
-        .get_or_init(|| OpenOptions::new().write(true).open(DEVICE).ok())
+        .get_or_init(|| open_first(OpenOptions::new().append(true), DEVICES))
         .as_ref()
+}
+
+/// The first of `paths` that opens.
+fn open_first(options: &OpenOptions, paths: [&str; 2]) -> Option<File> {
+    paths.iter().find_map(|path| options.open(path).ok())
 }
 
 /// The lines written once already, so they are not written again.

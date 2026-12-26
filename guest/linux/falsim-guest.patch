@@ -106,6 +106,18 @@ index 852a5937b2ca..6b5c326efd35 100644
  		pmem->pgmap.range.start = res->start;
  		pmem->pgmap.range.end = res->end;
  		pmem->pgmap.nr_range = 1;
+diff --git a/fs/ext4/Makefile b/fs/ext4/Makefile
+index a427f6f361e5..48723ebea704 100644
+--- a/fs/ext4/Makefile
++++ b/fs/ext4/Makefile
+@@ -4,6 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_EXT4_FS) += ext4.o
++obj-$(CONFIG_FALSIM_GUEST) += falsim_sdk.o
+ 
+ ext4-y	:= balloc.o bitmap.o block_validity.o dir.o ext4_jbd2.o extents.o \
+ 		extents_status.o file.o fsmap.o fsync.o hash.o ialloc.o \
 diff --git a/fs/fs-writeback.c b/fs/fs-writeback.c
 index 122a02cc446d..baabea22f0fe 100644
 --- a/fs/fs-writeback.c
@@ -128,6 +140,56 @@ index 122a02cc446d..baabea22f0fe 100644
  
  static void wakeup_dirtytime_writeback(struct work_struct *w)
  {
+diff --git a/fs/fuse/dax.c b/fs/fuse/dax.c
+index e60665bb597e..e99d8f396214 100644
+--- a/fs/fuse/dax.c
++++ b/fs/fuse/dax.c
+@@ -591,6 +591,23 @@ static int fuse_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+ 	iomap->bdev = NULL;
+ 	iomap->dax_dev = fc->vdax->dev;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * Falsim: the window is the memory of the monitor's one file, in
++	 * place, so there is nothing to ask for. Mappings of other offsets
++	 * would move the file under those who know it by its address
++	 * (fs/ext4/falsim_sdk.c).
++	 */
++	if (pos >= i_size_read(inode))
++		goto iomap_hole;
++	iomap->addr = pos;
++	iomap->length = min(length, i_size_read(inode) - pos);
++	if (flags & IOMAP_FAULT)
++		iomap->length = ALIGN(iomap->length, PAGE_SIZE);
++	iomap->type = IOMAP_MAPPED;
++	return 0;
++#endif
++
+ 	/*
+ 	 * Both read/write and mmap path can race here. So we need something
+ 	 * to make sure if we are setting up mapping, then other path waits
+diff --git a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
+index 6ddb2f181a16..67a26f9939fd 100644
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/fs.h>
+ #include <linux/dax.h>
++#include <linux/falsim_sdk.h>
+ #include <linux/pci.h>
+ #include <linux/interrupt.h>
+ #include <linux/group_cpus.h>
+@@ -1171,6 +1172,9 @@ static int virtio_fs_setup_dax(struct virtio_device *vdev, struct virtio_fs *fs)
+ 
+ 	fs->window_phys_addr = (phys_addr_t) cache_reg.addr;
+ 	fs->window_len = (phys_addr_t) cache_reg.len;
++#ifdef CONFIG_FALSIM_GUEST
++	falsim_sdk_set_coverage(cache_reg.addr, cache_reg.len);
++#endif
+ 
+ 	dev_dbg(&vdev->dev, "%s: window kaddr 0x%px phys_addr 0x%llx len 0x%llx\n",
+ 		__func__, fs->window_kaddr, cache_reg.addr, cache_reg.len);
 diff --git a/include/linux/random.h b/include/linux/random.h
 index 8a8064dc3970..2b33c745a46f 100644
 --- a/include/linux/random.h

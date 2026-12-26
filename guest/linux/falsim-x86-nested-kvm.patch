@@ -1,19 +1,3 @@
-diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
-index 1ee4b127004d..aa168f0c5c97 100644
---- a/arch/x86/include/asm/kvm_host.h
-+++ b/arch/x86/include/asm/kvm_host.h
-@@ -75,7 +75,11 @@
- #define KVM_MAX_VCPU_IDS (KVM_MAX_VCPUS * KVM_VCPU_ID_RATIO)
- 
- /* memory slots that are not exposed to userspace */
-+#ifdef CONFIG_FALSIM_GUEST
-+#define KVM_INTERNAL_MEM_SLOTS 4
-+#else
- #define KVM_INTERNAL_MEM_SLOTS 3
-+#endif
- 
- #define KVM_HALT_POLL_NS_DEFAULT 200000
- 
 diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 index 7fc5e210d0d8..349a0e2afd6f 100644
 --- a/arch/x86/kvm/cpuid.c
@@ -589,7 +573,7 @@ index af52568b551b..111880ef6e1d 100644
  		ple_gap = 0;
  		ple_window = 0;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index e2d2f8726367..096bce4638ef 100644
+index e2d2f8726367..caba36ad76dd 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
 @@ -35,6 +35,9 @@
@@ -597,7 +581,7 @@ index e2d2f8726367..096bce4638ef 100644
  
  #include <linux/clocksource.h>
 +#ifdef CONFIG_FALSIM_GUEST
-+#include <linux/falsim_l2.h>
++#include <linux/falsim_sdk.h>
 +#endif
  #include <linux/timekeeping.h>
  #include <linux/interrupt.h>
@@ -721,113 +705,7 @@ index e2d2f8726367..096bce4638ef 100644
  		kvm_caps.max_guest_tsc_khz = max;
  	}
  	kvm_caps.default_tsc_scaling_ratio = 1ULL << kvm_caps.tsc_scaling_ratio_frac_bits;
-@@ -7404,6 +7419,88 @@ static int complete_hypercall_exit(struct kvm_vcpu *vcpu)
- 	return kvm_skip_emulated_instruction(vcpu);
- }
- 
-+#ifdef CONFIG_FALSIM_GUEST
-+/*
-+ * Maps the node's coverage region into the VMM, and that mapping into the
-+ * guest at the top of its physical address space, where no VMM puts memory
-+ * or devices, but within 47 bits, which four levels of page tables reach and
-+ * a guest can map one to one. Returns the guest physical address, the same at
-+ * every call.
-+ */
-+static long falsim_map_coverage(struct kvm_vcpu *vcpu)
-+{
-+	struct kvm_userspace_memory_region2 region = {
-+		.slot = FALSIM_COVERAGE_PRIVATE_MEMSLOT,
-+		.memory_size = FALSIM_L2_COVERAGE_SIZE,
-+	};
-+	struct kvm *kvm = vcpu->kvm;
-+	struct kvm_memory_slot *slot;
-+	struct file *file;
-+	unsigned long hva;
-+	long ret;
-+
-+	/* A change of memslots waits for every reader, this vCPU included. */
-+	kvm_vcpu_srcu_read_unlock(vcpu);
-+	mutex_lock(&kvm->slots_lock);
-+
-+	slot = id_to_memslot(kvm_memslots(kvm), region.slot);
-+	if (slot && slot->npages) {
-+		ret = gfn_to_gpa(slot->base_gfn);
-+		goto unlock;
-+	}
-+
-+	file = falsim_l2_coverage_file();
-+	if (IS_ERR(file)) {
-+		ret = -KVM_ENOSYS;
-+		goto unlock;
-+	}
-+	hva = vm_mmap(file, 0, region.memory_size, PROT_READ | PROT_WRITE,
-+		      MAP_SHARED, 0);
-+	fput(file);
-+	if (IS_ERR_VALUE(hva)) {
-+		ret = -KVM_EFAULT;
-+		goto unlock;
-+	}
-+
-+	region.userspace_addr = hva;
-+	region.guest_phys_addr = BIT_ULL(min3((int)cpuid_maxphyaddr(vcpu),
-+					      (int)boot_cpu_data.x86_phys_bits,
-+					      47)) -
-+				 region.memory_size;
-+	if (kvm_set_internal_memslot(kvm, &region)) {
-+		vm_munmap(hva, region.memory_size);
-+		ret = -KVM_EFAULT;
-+		goto unlock;
-+	}
-+	ret = region.guest_phys_addr;
-+
-+unlock:
-+	mutex_unlock(&kvm->slots_lock);
-+	kvm_vcpu_srcu_read_lock(vcpu);
-+	return ret;
-+}
-+
-+/* Writes guest memory to one of the node's Falsim devices. */
-+static long falsim_write_from_guest(struct kvm_vcpu *vcpu, unsigned long stream,
-+				    gpa_t gpa, unsigned long len)
-+{
-+	long ret = -KVM_EINVAL;
-+	void *buf;
-+
-+	if (len > FALSIM_L2_WRITE_MAX)
-+		return -KVM_E2BIG;
-+	buf = kmalloc(FALSIM_L2_WRITE_MAX, GFP_KERNEL_ACCOUNT);
-+	if (!buf)
-+		return -KVM_EFAULT;
-+	if (kvm_vcpu_read_guest(vcpu, gpa, buf, len))
-+		ret = -KVM_EFAULT;
-+	else if (!falsim_l2_write(stream, buf, len))
-+		ret = 0;
-+	kfree(buf);
-+	return ret;
-+}
-+#endif
-+
- int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
- 			      int (*complete_hypercall)(struct kvm_vcpu *))
- {
-@@ -7498,6 +7595,16 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
- 		vcpu->arch.complete_userspace_io = complete_hypercall;
- 		return 0;
- 	}
-+#ifdef CONFIG_FALSIM_GUEST
-+	case FALSIM_L2_HC_COVERAGE:
-+		if (falsim_running && op_64_bit)
-+			ret = falsim_map_coverage(vcpu);
-+		break;
-+	case FALSIM_L2_HC_WRITE:
-+		if (falsim_running && op_64_bit)
-+			ret = falsim_write_from_guest(vcpu, a0, a1, a2);
-+		break;
-+#endif
- 	default:
- 		ret = -KVM_ENOSYS;
- 		break;
-@@ -8456,6 +8563,11 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+@@ -8456,6 +8471,11 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  		exit_fastpath = kvm_x86_call(vcpu_run)(vcpu, run_flags);
  		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
  			break;
@@ -839,7 +717,7 @@ index e2d2f8726367..096bce4638ef 100644
  
  		if (kvm_lapic_enabled(vcpu))
  			kvm_x86_call(sync_pir_to_irr)(vcpu);
-@@ -8734,6 +8846,17 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8734,6 +8754,20 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
  		vcpu->arch.at_instruction_boundary = false;
  		if (kvm_vcpu_running(vcpu)) {
  			r = vcpu_enter_guest(vcpu);
@@ -849,15 +727,18 @@ index e2d2f8726367..096bce4638ef 100644
 +			 * hardware, and is a step of the run: where it sends
 +			 * an IPI, arms a timer, halts or touches a page for
 +			 * the first time, a schedule can put another vCPU or
-+			 * another thread of the node in its place.
++			 * another thread of the node in its place. The marks
++			 * its programs made since the last one come first.
 +			 */
-+			if (falsim_running)
++			if (falsim_running) {
++				falsim_sdk_poll();
 +				falsim_yield();
++			}
 +#endif
  		} else {
  			r = vcpu_block(vcpu);
  		}
-@@ -9988,7 +10111,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+@@ -9988,7 +10022,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
  	pvclock_update_vm_gtod_copy(kvm);
  	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
  
@@ -866,19 +747,8 @@ index e2d2f8726367..096bce4638ef 100644
  	kvm->arch.apic_bus_cycle_ns = APIC_BUS_CYCLE_NS_DEFAULT;
  	kvm->arch.guest_can_read_msr_platform_info = true;
  	kvm->arch.enable_pmu = enable_pmu && !kvm->arch.has_protected_pmu;
-@@ -10132,6 +10255,10 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
- 		__x86_set_memory_region(kvm, IDENTITY_PAGETABLE_PRIVATE_MEMSLOT,
- 					0, 0);
- 		__x86_set_memory_region(kvm, TSS_PRIVATE_MEMSLOT, 0, 0);
-+#ifdef CONFIG_FALSIM_GUEST
-+		__x86_set_memory_region(kvm, FALSIM_COVERAGE_PRIVATE_MEMSLOT,
-+					0, 0);
-+#endif
- 		mutex_unlock(&kvm->slots_lock);
- 	}
- 	if (kvm->arch.created_mediated_pmu)
 diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
-index cc9e28f32d1b..da4ac22bf505 100644
+index cc9e28f32d1b..7169dccea42e 100644
 --- a/arch/x86/kvm/x86.h
 +++ b/arch/x86/kvm/x86.h
 @@ -11,6 +11,9 @@
@@ -891,15 +761,8 @@ index cc9e28f32d1b..da4ac22bf505 100644
  
  #define KVM_MAX_MCE_BANKS 32
  
-@@ -746,8 +749,21 @@ static inline u64 nsec_to_cycles(struct kvm_vcpu *vcpu, u64 nsec)
- 	    __rem;						\
- 	 })
+@@ -748,6 +751,14 @@ static inline u64 nsec_to_cycles(struct kvm_vcpu *vcpu, u64 nsec)
  
-+#ifdef CONFIG_FALSIM_GUEST
-+/* The node's coverage region, once an L2 guest has asked for it. */
-+#define FALSIM_COVERAGE_PRIVATE_MEMSLOT	(KVM_USER_MEM_SLOTS + 3)
-+#endif
-+
  static inline void kvm_disable_exits(struct kvm *kvm, u64 mask)
  {
 +#ifdef CONFIG_FALSIM_GUEST
@@ -913,7 +776,7 @@ index cc9e28f32d1b..da4ac22bf505 100644
  	kvm->arch.disabled_exits |= mask;
  }
  
-@@ -907,6 +923,32 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
+@@ -907,6 +918,32 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
  })
  
  int kvm_emulate_hypercall(struct kvm_vcpu *vcpu);

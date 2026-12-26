@@ -11,7 +11,8 @@
 //!     `kvm_nested_state`, MSRs, registers, and guest RAM)
 //!   - Multi-run bit-for-bit determinism (`trace_hash` and L2 `RDTSC` outputs)
 //!   - L2 vCPUs that spin with PAUSE, for each other or for an L1 thread
-//!   - Probes, marks and output of an L2 guest, by the Falsim hypercalls
+//!   - Probes and marks of an L2 guest, through `/dev/falsim-sdk`, also from a
+//!     stock Linux in a stock Firecracker (`FALSIM_STOCK_VM`)
 //!   - Optional full Linux L2 boot (Nested Falsim) when `FALSIM_LINUX_BIN` is set
 //!
 //! Tests require Linux x86_64 with `/dev/kvm`, nested virtualization enabled
@@ -35,6 +36,10 @@ use falsim_core::{Guest, Home};
 use falsim_trace::cluster::{ClusterSpecFile, NetworkSpecFile, NodeSpecFile};
 use falsim_vmm::cpu::{self, Nested};
 use falsim_vmm::{ClockSource, CpuModel};
+
+/// How long the host may take to come to a point of a run. An inner Linux
+/// boots in seconds of it, and in many more where other tests run too.
+const HOST_DEADLINE: Duration = Duration::from_secs(120);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -124,9 +129,10 @@ fn compile_l2_program(root: &Path, name: &str) {
     assert!(status.success(), "{cc} failed compiling {name}.c");
 }
 
-fn l2_program_spec(root: &Path, program: &str) -> ClusterSpecFile {
+/// A node that runs `command` in `root`, and a peer of it.
+fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
     ClusterSpecFile {
-        name: format!("nested-kvm-x86-{program}"),
+        name: format!("nested-kvm-x86-{name}"),
         mem_mib: Some(256),
         cores: Some(1),
         stop_when: Some("driver".into()),
@@ -149,7 +155,7 @@ fn l2_program_spec(root: &Path, program: &str) -> ClusterSpecFile {
                 packages: Vec::new(),
                 entrypoint: None,
                 cwd: None,
-                command: vec![format!("/{program}")],
+                command: vec![command.into()],
                 env: Vec::new(),
                 uid: None,
                 gid: None,
@@ -242,10 +248,8 @@ fn assert_replays_identically(run: &ClusterRun, home: &Home, what: &str) {
     );
 }
 
-/// Runs an L2 test program through every way a run can be cut and repeated:
-/// a live snapshot `mid_l2_ns` in, restored in place and from disk, a replay,
-/// and a second run from scratch. All must print the same lines, which
-/// `check` reads, with the session as the program leaves it.
+/// Runs an L2 test program, compiled into a root of its own, through
+/// [`assert_l2_run_is_deterministic`].
 fn assert_l2_program_is_deterministic(
     program: &str,
     mid_l2_ns: u64,
@@ -254,11 +258,23 @@ fn assert_l2_program_is_deterministic(
     let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
         return;
     };
-
     let root_dir = TempDir::new(program);
     compile_l2_program(&root_dir.0, program);
-    let spec = l2_program_spec(&root_dir.0, program);
+    let spec = l2_spec(program, &root_dir.0, &format!("/{program}"));
+    assert_l2_run_is_deterministic(&guest, cpu, &spec, mid_l2_ns, check);
+}
 
+/// Takes the run of `spec` through every way a run can be cut and repeated:
+/// a live snapshot `mid_l2_ns` in, restored in place and from disk, a replay,
+/// and a second run from scratch. All must print the same lines, which
+/// `check` reads, with the session as the node's program leaves it.
+fn assert_l2_run_is_deterministic(
+    guest: &Guest,
+    cpu: CpuModel,
+    spec: &ClusterSpecFile,
+    mid_l2_ns: u64,
+    check: impl Fn(&ClusterSession, &[String]),
+) {
     let opts = ClusterRunOptions {
         seed: 42,
         schedule: 0,
@@ -277,8 +293,8 @@ fn assert_l2_program_is_deterministic(
 
     let mut session = ClusterSession::start(
         home1.clone(),
-        &guest,
-        &spec,
+        guest,
+        spec,
         Path::new("."),
         &opts,
     )
@@ -295,7 +311,7 @@ fn assert_l2_program_is_deterministic(
     // in-place rewind assertions live in
     // falsim_vmm::machine_tests::nested_svm_live_guest_mode_in_place_restore_and_rewind.
     let _ = session
-        .advance(Some(mid_l2_ns), None, Some(Duration::from_secs(30)))
+        .advance(Some(mid_l2_ns), None, Some(HOST_DEADLINE))
         .expect("advance into L2");
     let (snap_label, _, _) = session
         .snapshot(Some("mid-l2".into()))
@@ -309,7 +325,7 @@ fn assert_l2_program_is_deterministic(
         .restore(&pre_l2_label)
         .expect("restore live mid-L2 -> pre-L2 in place");
     let exit_pre = session
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit after mid-L2 -> pre-L2 restore");
     let (out1, _) = session.logs("l1", LogStream::Output, 0).expect("logs 1");
     let (con1, _) = session.logs("l1", LogStream::Console, 0).expect("console 1");
@@ -325,7 +341,7 @@ fn assert_l2_program_is_deterministic(
     // Restore in-memory mid-L2 snapshot and verify identical L2 RDTSC, RDMSR & output.
     session.restore(&snap_label).expect("restore in-memory snapshot");
     let exit2 = session
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit after restore");
     assert_eq!(exit2.exit_code, Some(0), "l1 post-restore failed: {exit2:?}");
     let (out2, _) = session.logs("l1", LogStream::Output, 0).expect("logs 2");
@@ -344,7 +360,7 @@ fn assert_l2_program_is_deterministic(
     )
     .expect("reopen saved v13 snapshot");
     let exit3 = reopened
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit reopened");
     assert_eq!(exit3.exit_code, Some(0), "reopened l1 failed: {exit3:?}");
     let (out3, _) = reopened.logs("l1", LogStream::Output, 0).expect("logs 3");
@@ -359,14 +375,14 @@ fn assert_l2_program_is_deterministic(
     let home2 = Home::at(home2_dir.0.clone()).expect("home2");
     let mut session2 = ClusterSession::start(
         home2.clone(),
-        &guest,
-        &spec,
+        guest,
+        spec,
         Path::new("."),
         &opts,
     )
     .expect("start second nested_kvm cluster session");
     let exit_b = session2
-        .wait_exit(Some("l1"), Some(15_000_000_000), Some(Duration::from_secs(30)))
+        .wait_exit(Some("l1"), Some(15_000_000_000), Some(HOST_DEADLINE))
         .expect("wait_exit run 2");
     assert_eq!(exit_b.exit_code, Some(0));
     let (out_b, _) = session2.logs("l1", LogStream::Output, 0).expect("logs run 2");
@@ -400,24 +416,111 @@ fn nested_kvm_x86_l2_spins_let_the_node_run() {
     });
 }
 
-/// An inner guest reaches the node's SDK by itself: its probe hits count in
-/// the node's coverage, and its marks and output are the node's.
+/// Asserts that the node's marks are `want`, in order, between those its init
+/// makes of its program's start and end.
+fn assert_marks(session: &ClusterSession, want: &[&str]) {
+    let (marks, _) = session.logs("l1", LogStream::Mark, 0).expect("marks");
+    // A filler of x's stands for a line's length, which matters, not its text.
+    let marks: Vec<&str> = marks.iter().map(|m| m.trim_end_matches('x')).collect();
+    let want = [&["falsim-start"], want, &["falsim-exit 0"]].concat();
+    assert_eq!(marks, want, "the inner guest's marks");
+}
+
+/// An inner guest reaches the node's SDK by itself, through the memory of
+/// `/dev/falsim-sdk`: its probe hits count in the node's coverage, and each
+/// line it appends is a mark of the node, wherever in the image it goes on.
 #[test]
 fn nested_kvm_x86_l2_uses_the_nodes_sdk() {
     assert_l2_program_is_deterministic("l2_x86_sdk", 2_000_000, |session, lines| {
-        let all = lines.join("\n");
-        assert!(lines.iter().any(|l| l == "L2_SAYS_HELLO"), "missing L2_SAYS_HELLO:\n{all}");
         assert!(
-            lines.iter().any(|l| l.starts_with("L2_X86_SDK_OK ")),
-            "missing L2_X86_SDK_OK:\n{all}"
+            lines.iter().any(|l| l == "L2_X86_SDK_OK"),
+            "missing L2_X86_SDK_OK:\n{}",
+            lines.join("\n")
         );
         let probes = session.probes().expect("probes");
         assert_eq!(probes.get("l2_sdk_probe"), Some(&1001), "{probes:?}");
-        let (marks, _) = session.logs("l1", LogStream::Mark, 0).expect("marks");
-        assert!(
-            marks.iter().any(|m| m == "falsim-sdk 1 sometimes hit l2_sdk_mark"),
-            "the inner guest's mark is missing: {marks:?}"
+        assert_marks(
+            session,
+            &[
+                "l2 first",
+                "l2 second",
+                "l2 in halves",
+                "l2 long ",
+                "l2 across two pages",
+                "l2 restored",
+                "l2 mounted again",
+                "l2 last words",
+            ],
         );
+    });
+}
+
+/// Packs `root` as an initramfs.
+fn pack_initramfs(root: &Path, to: &Path) {
+    let status = Command::new("sh")
+        .args(["-c", "find . | LC_ALL=C sort | cpio -o -H newc --quiet > \"$0\""])
+        .arg(to)
+        .current_dir(root)
+        .status()
+        .expect("run cpio to pack an initramfs");
+    assert!(status.success(), "packing {} failed: {status}", root.display());
+}
+
+/// A Linux nobody patched, in a VMM nobody patched, uses the node's SDK with
+/// nothing but a mount: programs in it that know nothing of the VM count
+/// probes and make marks, and a mark made right before a crash still counts.
+#[test]
+fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
+    let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
+        return;
+    };
+    let Some(stock) = std::env::var_os("FALSIM_STOCK_VM")
+        .map(PathBuf::from)
+        .or_else(|| skip("FALSIM_STOCK_VM does not name a build of nix/stock-vm.nix"))
+    else {
+        return;
+    };
+    let sources = repo_root().join("crates/falsim-core/tests/guest");
+    let copy = |from: PathBuf, to: PathBuf, mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::copy(&from, &to).unwrap_or_else(|e| panic!("copying {}: {e}", from.display()));
+        fs::set_permissions(&to, fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+
+    let l2 = TempDir::new("stock-l2");
+    install_busybox_from_initrd(&guest.initrd, &l2.0);
+    for dir in ["dev", "proc", "falsim"] {
+        fs::create_dir_all(l2.0.join(dir)).expect("create a mount point");
+    }
+    compile_l2_program(&l2.0, "l2_linux_sdk");
+    copy(sources.join("l2_linux_init.sh"), l2.0.join("init"), 0o755);
+    copy(repo_root().join("sdk/sh/falsim.sh"), l2.0.join("falsim.sh"), 0o644);
+
+    let node = TempDir::new("stock-node");
+    install_busybox_from_initrd(&guest.initrd, &node.0);
+    pack_initramfs(&l2.0, &node.0.join("l2-initrd"));
+    copy(stock.join("firecracker"), node.0.join("firecracker"), 0o755);
+    copy(stock.join("vmlinux"), node.0.join("vmlinux"), 0o644);
+    copy(sources.join("l2_linux_vmm.sh"), node.0.join("vmm.sh"), 0o755);
+    copy(sources.join("l2_linux_vm.json"), node.0.join("vm.json"), 0o644);
+
+    let mut spec = l2_spec("stock-linux", &node.0, "/vmm.sh");
+    spec.nodes[0].mem_mib = Some(512);
+    // By then the first VM is gone, and the second one's Linux boots.
+    assert_l2_run_is_deterministic(&guest, cpu, &spec, 250_000_000, |session, lines| {
+        let all = lines.join("\n");
+        let said = |what: &str| lines.iter().filter(|l| l.trim_end() == what).count();
+        assert_eq!(said("L2_LINUX_OK"), 2, "both VMs should come to their end:\n{all}");
+        assert_eq!(said("L1_VM_ENDED 2"), 1, "the node's program did not end:\n{all}");
+        let probes = session.probes().expect("probes");
+        assert_eq!(probes.get("l2_linux_probe"), Some(&(2 * 1024)), "{probes:?}");
+        let marks = [
+            "falsim-sdk 1 sometimes hit l2_linux_c_mark",
+            "falsim-sdk 1 sometimes hit l2-linux-sh-mark",
+            "falsim-sdk 1 sometimes hit l2_linux_c_mark",
+            "falsim-sdk 1 sometimes hit l2-linux-last-words",
+        ];
+        assert_marks(session, &[marks, marks].concat());
     });
 }
 
@@ -443,7 +546,8 @@ fn install_busybox_from_initrd(initrd: &Path, root_dir: &Path) {
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))
             .expect("chmod busybox");
         for applet in [
-            "sh", "cat", "echo", "test", "ls", "mkdir", "rm", "sleep", "basename", "uname",
+            "sh", "cat", "echo", "test", "ls", "ln", "mkdir", "mount", "reboot", "rm", "sleep",
+            "basename", "true", "umount", "uname",
         ] {
             std::os::unix::fs::symlink("busybox", bin_dir.join(applet))
                 .expect("symlink busybox applet");
@@ -573,7 +677,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
         .wait_exit(
             Some("l1"),
             Some(90_000_000_000),
-            Some(Duration::from_secs(120)),
+            Some(HOST_DEADLINE),
         )
         .expect("wait_exit nested falsim");
     let (out, _) = session.logs("l1", LogStream::Output, 0).expect("output");
