@@ -84,6 +84,7 @@
 #define VS_O_RDONLY 0
 #define VS_O_WRONLY 1
 #define VS_O_RDWR 2
+#define VS_O_APPEND 02000
 #define VS_O_CLOEXEC 02000000
 #define VS_PROT_READ 1
 #define VS_PROT_WRITE 2
@@ -348,6 +349,8 @@ VS_NO_COV static inline long vs_open(const char *path, int flags)
 		posix_flags |= O_RDWR;
 	else
 		posix_flags |= O_RDONLY;
+	if (flags & VS_O_APPEND)
+		posix_flags |= O_APPEND;
 #ifdef O_CLOEXEC
 	if (flags & VS_O_CLOEXEC)
 		posix_flags |= O_CLOEXEC;
@@ -1452,7 +1455,7 @@ VS_EXPORT VS_NO_COV void fuzz_json_data(const char *data, size_t len)
 	if (len == 0)
 		return;
 
-	long fd_or_err = vs_open(VS_FALSIM_DEV, VS_O_WRONLY | VS_O_CLOEXEC);
+	long fd_or_err = vs_open(VS_FALSIM_DEV, VS_O_WRONLY | VS_O_APPEND | VS_O_CLOEXEC);
 
 	if (fd_or_err < 0) {
 		if (fd_or_err == -VS_ENOENT)

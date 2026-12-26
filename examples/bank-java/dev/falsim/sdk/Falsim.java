@@ -54,7 +54,7 @@ public final class Falsim {
 
     private static FileOutputStream open() {
         try {
-            return new FileOutputStream(DEVICE);
+            return new FileOutputStream(DEVICE, true);
         } catch (IOException | SecurityException e) {
             return null;
         }

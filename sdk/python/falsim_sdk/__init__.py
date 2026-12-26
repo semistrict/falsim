@@ -42,7 +42,7 @@ def _device():
         if not _opened:
             _opened = True
             try:
-                _fd = os.open(DEVICE, os.O_WRONLY | os.O_CLOEXEC)
+                _fd = os.open(DEVICE, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
             except OSError:
                 _fd = None
         return _fd

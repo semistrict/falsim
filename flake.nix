@@ -198,6 +198,11 @@
           quorum = p.quorum.quorum;
           quorum-plain = p.quorum.quorum-plain;
         }
+        // nixpkgs.lib.optionalAttrs p.isX86Linux {
+          # an unpatched VMM and guest kernel, which a test runs inside a
+          # node (nix/stock-vm.nix)
+          stock-vm = import ./nix/stock-vm.nix { inherit (p) pkgs; };
+        }
       );
 
       apps = forAllSystems (

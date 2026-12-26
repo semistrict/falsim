@@ -61,7 +61,7 @@ static inline int falsim_fd(void)
 
 	if (seen != FALSIM_UNOPENED)
 		return seen;
-	int opened = open(FALSIM_DEVICE, O_WRONLY | O_CLOEXEC);
+	int opened = open(FALSIM_DEVICE, O_WRONLY | O_APPEND | O_CLOEXEC);
 	int expected = FALSIM_UNOPENED;
 
 	if (!__atomic_compare_exchange_n(&fd, &expected, opened, 0, __ATOMIC_ACQ_REL,

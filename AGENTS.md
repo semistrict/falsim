@@ -47,6 +47,7 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 - **Linux KVM verification (x86_64 and ARM64, via `hotbed run --arch amd64` and `--arch arm64`)**:
   - Build guest images when kernel patches, guest C code, or `falsim-init` change: `nix build .#kernel -o /work/kernel && nix build .#initrd -o /work/initrd`.
   - Export `FALSIM_INITRD=/work/initrd/initrd` and `FALSIM_KERNEL=/work/kernel/vmlinux` on x86_64 or `/work/kernel/Image` on ARM64 (the kernel output filename differs by architecture).
+  - For nested KVM, also `nix build .#stock-vm -o /work/stock-vm` and export `FALSIM_STOCK_VM=/work/stock-vm` (an unpatched Firecracker and guest kernel, x86_64 only).
   - Run affected unit tests plus the KVM integration suites:
     - `cargo test --locked -p falsim-core --test formats -- --nocapture` (x86_64 recorded format parity)
     - `cargo test --locked -p falsim-core --test standalone_virtio -- --nocapture` (standalone VirtIO v2, replay, `cat`/`files`/`shell`)

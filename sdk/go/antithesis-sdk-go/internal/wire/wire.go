@@ -31,7 +31,7 @@ var (
 
 func dev() *os.File {
 	openOnce.Do(func() {
-		f, err := os.OpenFile(device, os.O_WRONLY, 0)
+		f, err := os.OpenFile(device, os.O_WRONLY|os.O_APPEND, 0)
 		if err == nil {
 			devFile = f
 		}

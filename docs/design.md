@@ -1859,12 +1859,19 @@ reads it in place, between steps, without asking the guest.
   how many counters it could not, as it does for a module the counter space
   has no room for.
 
-An inner VM of a node with nested KVM counts in the node's region too. The
-node's KVM maps it into the VM at the top of its physical address space when
-the VM's kernel asks by a hypercall, whatever the VMM, and a second hypercall
-writes to the node's `/dev/falsim` (`guest/linux/falsim_l2.h`). The module in
-`guest/l2` makes them the same devices inside the VM, for any kernel it is
-built for, so the SDKs work there as they are.
+An inner VM of a node with nested KVM counts in the node's region too, and
+makes marks, with the kernel and the VMM it has. The node's `/dev/falsim-sdk`
+(`guest/linux/falsim_sdk.c`) looks like a file with an ext4 image in it. The
+VMM maps it as a virtio-pmem device, and the VM mounts it with DAX. One file in
+the image, `cov`, is the memory of the region itself, so a probe in the VM is a
+plain store and makes no exit. The other, `mark`, stands for `/dev/falsim`. Its
+blocks are allocated from the start and it can only be appended to, so each
+write is a copy to the next bytes of the image. The node's KVM reads the lines
+there after each exit of the VM, before the exit's step, and once more when the
+VMM is gone, and makes each a mark. ext4 needs no journal for this: the node
+reads the memory, not the file system. The driver knows the region by its
+physical address, so the node's virtio-fs maps each offset of the region's file
+at that offset of the DAX window and never moves it.
 
 A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and

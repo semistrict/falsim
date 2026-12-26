@@ -58,7 +58,7 @@ pub enum TestResult {
 fn device() -> Option<&'static File> {
     static DEVICE_FILE: OnceLock<Option<File>> = OnceLock::new();
     DEVICE_FILE
-        .get_or_init(|| OpenOptions::new().write(true).open(DEVICE).ok())
+        .get_or_init(|| OpenOptions::new().append(true).open(DEVICE).ok())
         .as_ref()
 }
 

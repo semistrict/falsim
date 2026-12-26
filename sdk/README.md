@@ -234,22 +234,40 @@ faults, and nemesis settings.
 
 A VM that runs on a cluster node with `nested_kvm`, in Firecracker, QEMU or
 any other VMM, can use every library here too: its probes and BUGGIFY sites
-are the node's, and so are its assertions and test marks. Its kernel needs the
-module in [`guest/l2`](../guest/l2), built for that kernel and loaded before
-the first call:
+are the node's, and so are its assertions and test marks. Neither the VMM nor
+the VM's kernel needs a change.
 
-```sh
-make -C /path/to/the/vm/kernel/build M=$PWD/guest/l2 modules
+The node has a small ext4 image at `/dev/falsim-sdk`. Give it to the VM as a
+virtio-pmem device, as this part of a Firecracker configuration does:
+
+```json
+"pmem": [{ "id": "falsim", "path_on_host": "/dev/falsim-sdk" }]
 ```
 
-A kernel built with `CONFIG_TRIM_UNUSED_KSYMS` loads no such module. Build the
-driver into it instead: copy `guest/l2` and `guest/linux/falsim_l2.h` to
-`drivers/falsim/l2` and `drivers/falsim/linux` in its source, and add
-`obj-y += falsim/l2/` to `drivers/Makefile`.
+In the VM, mount it with DAX and put its two files where the libraries look:
 
-It makes `/dev/falsim`, `/dev/falsim-stdout`, `/dev/falsim-stderr` and
-`/dev/falsim-cov` in the VM. The VMM needs no option for it, and on any other
-host the module does not load. This works on x86_64 only so far.
+```sh
+mkdir -p /falsim
+mount -t ext4 -o dax /dev/pmem0 /falsim
+ln -s /falsim/cov /dev/falsim-cov
+ln -s /falsim/mark /dev/falsim
+```
+
+The VM's kernel needs `CONFIG_VIRTIO_PMEM`, `CONFIG_FS_DAX` and
+`CONFIG_EXT4_FS`, which the kernels Firecracker publishes have. `-o dax` makes
+the mount fail on a kernel without DAX, where the VM would write to its own
+page cache and nothing would reach the node.
+
+Each write to `/dev/falsim` must append, as the libraries' writes do (`>>` in a
+shell), and is a mark for each line. It has reached the node when it returns,
+so a crash of the VM right after it loses nothing. What the VM prints is the
+VMM's to pass on: the image has no `/dev/falsim-stdout`. An empty write is no
+schedule point there either, since every exit of the VM is one.
+
+Each time a VMM opens `/dev/falsim-sdk` it gets a new image, so VMs do not
+share one and a restarted VM starts with an empty one. A VM restored from a
+snapshot goes on with a new image where it left the old one. An image holds
+58 MiB of marks.
 
 ## The region's layout
 
