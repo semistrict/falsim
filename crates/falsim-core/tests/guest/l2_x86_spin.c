@@ -6,6 +6,8 @@
  *   1. One vCPU spins until an L1 thread, asleep at first, stores a flag.
  *   2. Two vCPUs pass a turn back and forth, each spinning for its own.
  *   3. As 1, in a VM whose VMM asked for no exits on PAUSE.
+ *   4. One vCPU starts another and spins without a PAUSE until that is up, as
+ *      Linux does when it boots.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -15,18 +17,29 @@
 
 #define FLAG_DELAY_NS 20000000L
 #define TURNS         200U
+/* Where the vCPU of 4. starts: page 0x12, in real mode. */
+#define GPA_STARTED   0x012000ULL
 
 /* The L2 programs' shared words, from GPA_DATA. */
 struct l2_shared {
     uint32_t started;
     uint32_t flag;
     uint32_t turn;
+    uint32_t up;
+    uint32_t seen;
 };
 
 /* mov [started], 1; then spin with PAUSE until [flag] is set; exit. */
 extern const uint8_t l2_wait_flag[], l2_wait_flag_end[];
 /* vCPU EDI of two takes every other turn, up to TURNS of them; exit. */
 extern const uint8_t l2_take_turns[], l2_take_turns_end[];
+/*
+ * Turn the LAPIC on, as KVM finds the target of an IPI only then; INIT and
+ * SIPI to vCPU 1; spin without PAUSE until [up]; [seen] = 1; exit.
+ */
+extern const uint8_t l2_start_other[], l2_start_other_end[];
+/* 100 exits; [up] = 1; spin with PAUSE until [seen]; exit. In real mode. */
+extern const uint8_t l2_started[], l2_started_end[];
 
 __asm__(
     ".pushsection .rodata\n"
@@ -56,9 +69,42 @@ __asm__(
     "    outb %al, $0xf4\n"
     "    hlt\n"
     "l2_take_turns_end:\n"
+    "l2_start_other:\n"
+    "    movl $0xfee000f0, %ebx\n"
+    "    movl $0x000001ff, (%rbx)\n"
+    "    movl $0xfee00310, %ebx\n"
+    "    movl $0x01000000, (%rbx)\n"
+    "    movl $0xfee00300, %ebx\n"
+    "    movl $0x00004500, (%rbx)\n"
+    "    movl $0x00004612, (%rbx)\n"
+    "1:  cmpl $0, 0x2000c\n"
+    "    je 1b\n"
+    "    movl $1, 0x20010\n"
+    "    xorl %eax, %eax\n"
+    "    outb %al, $0xf4\n"
+    "    hlt\n"
+    "l2_start_other_end:\n"
+    ".code16\n"
+    "l2_started:\n"
+    "    movw $0x2000, %ax\n"
+    "    movw %ax, %ds\n"
+    "    movw $100, %si\n"
+    "1:  xorl %eax, %eax\n"
+    "    cpuid\n"
+    "    decw %si\n"
+    "    jnz 1b\n"
+    "    movl $1, 0xc\n"
+    "2:  pause\n"
+    "    cmpl $0, 0x10\n"
+    "    je 2b\n"
+    "    outb %al, $0xf4\n"
+    "    hlt\n"
+    "l2_started_end:\n"
+    ".code64\n"
     ".popsection\n");
 
-_Static_assert(GPA_DATA == 0x20000 && TURNS == 200 && PORT_EXIT == 0xf4,
+_Static_assert(GPA_DATA == 0x20000 && GPA_STARTED == 0x12000 && TURNS == 200 &&
+                   PORT_EXIT == 0xf4,
                "the L2 programs spell these out");
 
 static uint64_t now_ns(void) {
@@ -150,10 +196,34 @@ static void take_turns(void) {
     fflush(stdout);
 }
 
+static void start_another_vcpu(void) {
+    struct l2_vm vm;
+    l2_open_kvm(&vm);
+    l2_create_vm(&vm);
+    memcpy(vm.ram + GPA_CODE, l2_start_other, (size_t)(l2_start_other_end - l2_start_other));
+    memcpy(vm.ram + GPA_STARTED, l2_started, (size_t)(l2_started_end - l2_started));
+
+    struct l2_vcpu vcpus[2] = {
+        l2_create_vcpu(&vm, 0, GPA_CODE),
+        l2_create_vcpu(&vm, 1, GPA_CODE),
+    };
+    struct kvm_mp_state waits_for_sipi = { .mp_state = KVM_MP_STATE_UNINITIALIZED };
+    if (ioctl(vcpus[1].fd, KVM_SET_MP_STATE, &waits_for_sipi) < 0)
+        die("KVM_SET_MP_STATE");
+
+    uint64_t start = now_ns();
+    pthread_t threads[2] = { spawn_vcpu(&vcpus[0]), spawn_vcpu(&vcpus[1]) };
+    join(threads[0]);
+    join(threads[1]);
+    printf("L2_START_NS=%llu\n", (unsigned long long)(now_ns() - start));
+    fflush(stdout);
+}
+
 int main(void) {
     wait_for_an_l1_thread("L2_WAIT", false);
     take_turns();
     wait_for_an_l1_thread("L2_WAIT_EXITS_REFUSED", true);
+    start_another_vcpu();
     printf("L2_X86_SPIN_OK\n");
     fflush(stdout);
     return 0;

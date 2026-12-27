@@ -223,7 +223,8 @@ static inline int l2_run_to_exit(struct l2_vcpu *vcpu) {
 
     for (;;) {
         if (ioctl(vcpu->fd, KVM_RUN, 0) < 0) {
-            if (errno == EINTR)
+            /* EAGAIN: the vCPU waited for its SIPI, and has it now. */
+            if (errno == EINTR || errno == EAGAIN)
                 continue;
             die("KVM_RUN");
         }

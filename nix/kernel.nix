@@ -90,8 +90,9 @@ let
     # of core takes the same page faults
     ../guest/linux/falsim-tlb.patch
     # Deterministic L1 x86_64 KVM (RDTSC/RDTSCP trapping on SVM and VMX,
-    # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling, and an
-    # exit and a yield at every PAUSE of an L2 guest)
+    # virtual 1 GHz TSC, hrtimer-only LAPIC timers, zero halt polling, an exit
+    # and a yield at every PAUSE of an L2 guest, and a vCPU that starts another
+    # held until that one is up)
     ../guest/linux/falsim-x86-nested-kvm.patch
     # The segment attributes an L1 KVM's VMCBs hold, as a restore of the VM
     # sets them, so a run that was restored writes the same bytes as its

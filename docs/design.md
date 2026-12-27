@@ -2118,7 +2118,9 @@ trace.
   (`turn_off_pause_exits` in `crates/falsim-vmm/src/kvm.rs`), which a node with
   one vCPU has no use for. A KVM below the host does the same to the host's vCPUs,
   out of Falsim's reach. On a busy 7.0 host, about 1 boot in 16 of an inner
-  Linux came out different.
+  Linux came out different. With two CPUs, which wait for each other at
+  `PAUSE`, an inner Linux differed in all 3 runs of the test that boots one
+  there, and in none of 32 on GitHub's AMD runners, which have no KVM below.
 - **Hyper-V on AMD does not keep an inner VM's interrupt shadow.** The CPU takes
   no interrupt until the instruction after an `STI` has run. A VM on such a
   host, GitHub's AMD runners among them, that KVM enters between the two has an
@@ -2148,9 +2150,14 @@ trace.
   first touch of a page takes 5 µs, and a schedule can put another vCPU or
   thread of the node in its place. It also stops an inner VM at each `PAUSE`
   and yields the node's CPU, so an inner VM can have several vCPUs: Linux
-  pauses in every loop that waits for another CPU. A VMM cannot turn those
-  exits off, nor the ones at `HLT`. An inner loop with no exit in it, such as
-  `jmp .`, still stops the node for good.
+  pauses in the loops that wait for another CPU, all but one. On x86 the CPU
+  that starts another one polls for it without a `PAUSE`
+  (`cpuhp_wait_for_sync_state()`), by a clock that early in the boot moves
+  only with the timer interrupt. So the node's KVM holds a vCPU that sent a
+  `SIPI` until the one it started first pauses or halts, for 100 ms at most
+  (`falsim_await_vcpus` in `guest/linux/falsim-x86-nested-kvm.patch`). A VMM
+  cannot turn those exits off, nor the ones at `HLT`. Any other inner loop
+  with no exit in it, such as `jmp .`, still stops the node for good.
 
 ### Counter time
 
