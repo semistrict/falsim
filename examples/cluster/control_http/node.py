@@ -2,6 +2,7 @@
 """Guest workload using the Falsim SDK (`from falsim.guest import meta, signal, barrier`)."""
 
 import asyncio
+import importlib
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ if not PKG_DIR.exists():
     PKG_DIR.mkdir(exist_ok=True)
     for src in BUILD_DIR.glob("falsim__*.py"):
         (PKG_DIR / src.name.removeprefix("falsim__")).write_bytes(src.read_bytes())
+    importlib.invalidate_caches()
 sys.path.insert(0, str(BUILD_DIR))
 
 from falsim.guest import barrier, meta, signal

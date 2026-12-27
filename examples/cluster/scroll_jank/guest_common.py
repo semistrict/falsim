@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import importlib
 import os
 import shutil
 import site
@@ -26,6 +27,7 @@ def _ensure_rewind_guest_sdk() -> Any:
         pkg_dir.mkdir(exist_ok=True)
         for src in sorted(_BUILD_DIR.glob("falsim__*.py")):
             (pkg_dir / src.name.removeprefix("falsim__")).write_bytes(src.read_bytes())
+        importlib.invalidate_caches()
     if str(_BUILD_DIR) not in sys.path:
         sys.path.insert(0, str(_BUILD_DIR))
     from falsim import guest  # type: ignore[import-not-found]
