@@ -1,3 +1,43 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 1ee4b127004d..a9b0b8e83792 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1028,6 +1028,13 @@ struct kvm_vcpu_arch {
+ #if IS_ENABLED(CONFIG_HYPERV)
+ 	hpa_t hv_root_tdp;
+ #endif
++
++#ifdef CONFIG_FALSIM_GUEST
++	/* Sent a SIPI, and has yet to wait for the vCPUs that got one. */
++	bool falsim_sent_sipi;
++	/* Got a SIPI, and has not paused or halted since. */
++	bool falsim_coming_up;
++#endif
+ };
+ 
+ struct kvm_lpage_info {
+@@ -1418,6 +1425,11 @@ struct kvm_arch {
+ 	 * current VM.
+ 	 */
+ 	int cpu_dirty_log_size;
++
++#ifdef CONFIG_FALSIM_GUEST
++	/* vCPUs that sent a SIPI, until the ones that got it are up. */
++	wait_queue_head_t falsim_up_wq;
++#endif
+ };
+ 
+ struct kvm_vm_stat {
+@@ -1924,4 +1936,9 @@ static inline bool kvm_arch_has_irq_bypass(void)
+ 	return enable_device_posted_irqs;
+ }
+ 
++#ifdef CONFIG_FALSIM_GUEST
++void falsim_vcpu_gets_sipi(struct kvm_vcpu *vcpu);
++void falsim_vcpu_is_up(struct kvm_vcpu *vcpu);
++#endif
++
+ #endif /* _ASM_X86_KVM_HOST_H */
 diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 index 7fc5e210d0d8..349a0e2afd6f 100644
 --- a/arch/x86/kvm/cpuid.c
@@ -40,7 +80,7 @@ index 7fc5e210d0d8..349a0e2afd6f 100644
  EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_initialize_cpu_caps);
  
 diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
-index 884568923044..cb1a6d3dc8fc 100644
+index 884568923044..7a4af6d3d0ee 100644
 --- a/arch/x86/kvm/lapic.c
 +++ b/arch/x86/kvm/lapic.c
 @@ -203,6 +203,10 @@ static bool kvm_can_post_timer_interrupt(struct kvm_vcpu *vcpu)
@@ -54,7 +94,20 @@ index 884568923044..cb1a6d3dc8fc 100644
  	return kvm_x86_ops.set_hv_timer
  	       && !(kvm_mwait_in_guest(vcpu->kvm) ||
  		    kvm_can_post_timer_interrupt(vcpu));
-@@ -3212,8 +3216,13 @@ int kvm_create_lapic(struct kvm_vcpu *vcpu)
+@@ -1486,6 +1490,12 @@ static int __apic_accept_irq(struct kvm_lapic *apic, int delivery_mode,
+ 
+ 	case APIC_DM_STARTUP:
+ 		result = 1;
++#ifdef CONFIG_FALSIM_GUEST
++		if (falsim_running &&
++		    (test_bit(KVM_APIC_INIT, &apic->pending_events) ||
++		     vcpu->arch.mp_state == KVM_MP_STATE_INIT_RECEIVED))
++			falsim_vcpu_gets_sipi(vcpu);
++#endif
+ 		apic->sipi_vector = vector;
+ 		/* make sure sipi_vector is visible for the receiver */
+ 		smp_wmb();
+@@ -3212,8 +3222,13 @@ int kvm_create_lapic(struct kvm_vcpu *vcpu)
  
  	hrtimer_setup(&apic->lapic_timer.timer, apic_timer_fn, CLOCK_MONOTONIC,
  		      HRTIMER_MODE_ABS_HARD);
@@ -760,7 +813,7 @@ index af52568b551b..111880ef6e1d 100644
  		ple_gap = 0;
  		ple_window = 0;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index e2d2f8726367..caba36ad76dd 100644
+index e2d2f8726367..0b40fc32365a 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
 @@ -35,6 +35,9 @@
@@ -904,9 +957,86 @@ index e2d2f8726367..caba36ad76dd 100644
  
  		if (kvm_lapic_enabled(vcpu))
  			kvm_x86_call(sync_pir_to_irr)(vcpu);
-@@ -8734,6 +8754,20 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+@@ -8717,6 +8737,72 @@ static inline int vcpu_block(struct kvm_vcpu *vcpu)
+ 	return 1;
+ }
+ 
++#ifdef CONFIG_FALSIM_GUEST
++/*
++ * An L2 kernel that starts a CPU waits for it to say that it runs. Linux on
++ * x86 does so in a loop without a PAUSE (cpuhp_wait_for_sync_state()), and
++ * early in the boot its clock there is jiffies, so the loop has no exit at
++ * all: no time passes, and the vCPU it waits for never gets the node's one
++ * CPU. So a vCPU that sent a SIPI runs on only when each vCPU that got one
++ * has come as far as to wait for something itself, at a PAUSE or a HLT.
++ */
++#define FALSIM_UP_TIMEOUT	(HZ / 10)
++
++void falsim_vcpu_gets_sipi(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu *sender = kvm_get_running_vcpu();
++
++	if (!sender || sender == vcpu)
++		return;
++
++	WRITE_ONCE(vcpu->arch.falsim_coming_up, true);
++	sender->arch.falsim_sent_sipi = true;
++}
++
++void falsim_vcpu_is_up(struct kvm_vcpu *vcpu)
++{
++	if (!vcpu->arch.falsim_coming_up)
++		return;
++
++	WRITE_ONCE(vcpu->arch.falsim_coming_up, false);
++	wake_up_all(&vcpu->kvm->arch.falsim_up_wq);
++}
++
++static bool falsim_vcpus_are_up(struct kvm *kvm)
++{
++	struct kvm_vcpu *vcpu;
++	unsigned long i;
++
++	kvm_for_each_vcpu(i, vcpu, kvm) {
++		if (READ_ONCE(vcpu->arch.falsim_coming_up))
++			return false;
++	}
++	return true;
++}
++
++/*
++ * The time limit is for a VMM that does not run a vCPU, and for one that
++ * comes up without a PAUSE. A signal leaves the rest of the wait to the next
++ * KVM_RUN: vcpu_enter_guest() does not enter the guest with one pending.
++ */
++static void falsim_await_vcpus(struct kvm_vcpu *vcpu)
++{
++	long left;
++
++	if (!vcpu->arch.falsim_sent_sipi)
++		return;
++
++	kvm_vcpu_srcu_read_unlock(vcpu);
++	left = wait_event_interruptible_timeout(vcpu->kvm->arch.falsim_up_wq,
++						falsim_vcpus_are_up(vcpu->kvm),
++						FALSIM_UP_TIMEOUT);
++	kvm_vcpu_srcu_read_lock(vcpu);
++
++	if (left >= 0)
++		vcpu->arch.falsim_sent_sipi = false;
++}
++#endif
++
+ /* Called within kvm->srcu read side.  */
+ static int vcpu_run(struct kvm_vcpu *vcpu)
+ {
+@@ -8733,7 +8819,24 @@ static int vcpu_run(struct kvm_vcpu *vcpu)
+ 		 */
  		vcpu->arch.at_instruction_boundary = false;
  		if (kvm_vcpu_running(vcpu)) {
++#ifdef CONFIG_FALSIM_GUEST
++			falsim_await_vcpus(vcpu);
++#endif
  			r = vcpu_enter_guest(vcpu);
 +#ifdef CONFIG_FALSIM_GUEST
 +			/*
@@ -925,7 +1055,27 @@ index e2d2f8726367..caba36ad76dd 100644
  		} else {
  			r = vcpu_block(vcpu);
  		}
-@@ -9988,7 +10022,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+@@ -8778,6 +8881,9 @@ static int __kvm_emulate_halt(struct kvm_vcpu *vcpu, int state, int reason)
+ 	 * handling wake events.
+ 	 */
+ 	++vcpu->stat.halt_exits;
++#ifdef CONFIG_FALSIM_GUEST
++	falsim_vcpu_is_up(vcpu);
++#endif
+ 	if (lapic_in_kernel(vcpu)) {
+ 		if (kvm_vcpu_has_events(vcpu) || vcpu->arch.pv.pv_unhalted)
+ 			state = KVM_MP_STATE_RUNNABLE;
+@@ -9979,6 +10085,9 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+ 
+ 	raw_spin_lock_init(&kvm->arch.tsc_write_lock);
+ 	mutex_init(&kvm->arch.apic_map_lock);
++#ifdef CONFIG_FALSIM_GUEST
++	init_waitqueue_head(&kvm->arch.falsim_up_wq);
++#endif
+ 	seqcount_raw_spinlock_init(&kvm->arch.pvclock_sc, &kvm->arch.tsc_write_lock);
+ 	ratelimit_state_init(&kvm->arch.kvmclock_update_rs, HZ, 10);
+ 	ratelimit_set_flags(&kvm->arch.kvmclock_update_rs, RATELIMIT_MSG_ON_RELEASE);
+@@ -9988,7 +10097,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
  	pvclock_update_vm_gtod_copy(kvm);
  	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
  
@@ -997,7 +1147,7 @@ index cc9e28f32d1b..7169dccea42e 100644
  /* Support for PML */
  #define PML_LOG_NR_ENTRIES	512
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
-index be9f4cc6e2ed..91be1f4f554f 100644
+index be9f4cc6e2ed..9d3f6444576a 100644
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
 @@ -54,6 +54,9 @@
@@ -1010,7 +1160,7 @@ index be9f4cc6e2ed..91be1f4f554f 100644
  #include <linux/uaccess.h>
  
  #include "coalesced_mmio.h"
-@@ -4086,6 +4089,20 @@ void kvm_vcpu_on_spin(struct kvm_vcpu *me, bool yield_to_kernel_mode)
+@@ -4086,6 +4089,21 @@ void kvm_vcpu_on_spin(struct kvm_vcpu *me, bool yield_to_kernel_mode)
  	struct kvm_vcpu *vcpu;
  	int try = 3;
  
@@ -1023,6 +1173,7 @@ index be9f4cc6e2ed..91be1f4f554f 100644
 +	 * run in its place.
 +	 */
 +	if (falsim_running) {
++		falsim_vcpu_is_up(me);
 +		yield();
 +		return;
 +	}

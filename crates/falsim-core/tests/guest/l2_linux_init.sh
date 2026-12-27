@@ -13,6 +13,11 @@ trap 'fail "status $?"' EXIT
 mount -t proc proc /proc
 mount -t devtmpfs dev /dev
 uname -r
+cpus=0
+while read -r field _; do
+  if [ "$field" = processor ]; then cpus=$((cpus + 1)); fi
+done < /proc/cpuinfo
+[ "$cpus" = 2 ] || fail "$cpus CPUs came up, not 2"
 
 mount -t ext4 -o dax /dev/pmem0 /falsim
 . /falsim.sh
