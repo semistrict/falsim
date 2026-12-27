@@ -99,6 +99,7 @@ def _minimal_cluster_manifest(
                     "kernel_debug": None,
                     "image": None,
                     "image_hash": None,
+                    "layers": [],
                     "mem_mib": 64,
                     "cores": 1,
                     "seed": 0,
@@ -107,6 +108,7 @@ def _minimal_cluster_manifest(
                     "schedule": 0,
                     "schedule_from": 0,
                     "schedule_until": 18446744073709551615,
+                    "stall_max_ns": 1_280_000,
                     "inherited_schedules": [],
                     "reseeds": [],
                     "cpu": "v3",
@@ -126,6 +128,9 @@ def _minimal_cluster_manifest(
                         "files": [],
                         "outputs": [],
                         "output": "plain",
+                        "sandbox": "shared",
+                        "layers": 0,
+                        "boot": None,
                         "net": None,
                     },
                 },
@@ -198,7 +203,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                 kf_dir = legacy_v2 / "keyframes"
                 kf_dir.mkdir(parents=True, exist_ok=True)
                 (kf_dir / "0000000000000001.ckf").write_bytes(
-                    b"rwckeyf\x00" + struct.pack("<I", 2) + b"\x00" * 8
+                    b"flckeyf\x00" + struct.pack("<I", 2) + b"\x00" * 8
                 )
 
                 # Newer format v99 cluster (must be protected from --invalid).
@@ -206,7 +211,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                 kf99 = newer_v99 / "keyframes"
                 kf99.mkdir(parents=True, exist_ok=True)
                 (kf99 / "0000000000000001.ckf").write_bytes(
-                    b"rwckeyf\x00" + struct.pack("<I", 99) + b"\x00" * 8
+                    b"flckeyf\x00" + struct.pack("<I", 99) + b"\x00" * 8
                 )
 
                 prev_home = os.environ.get("FALSIM_HOME")

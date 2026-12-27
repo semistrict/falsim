@@ -45,6 +45,107 @@ jobs:
       - name: Format parity test
         run: cargo test --locked -p falsim-core --test formats -- --nocapture
 
+  # End-to-end KVM integration suites (standalone VirtIO, parallel clusters,
+  # coverage, Go GC, explore) and Python SDK e2e tests against the guest
+  # kernel and initramfs from the Cachix cache.
+  vm-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang erofs-utils
+          if ! command -v go >/dev/null 2>&1; then
+            sudo apt-get install -y golang-go
+          fi
+
+      - name: Open /dev/kvm to the build user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # Main's kernel comes from the cache. A pull request that changes the
+      # kernel compiles its own.
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          skipPush: true
+
+      - name: Build the guest kernel and initramfs
+        run: |
+          nix build -L .#kernel -o guest-kernel
+          nix build -L .#initrd -o guest-initrd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python SDK and pytest
+        run: pip install ./sdk/python pytest
+
+      - name: Build falsim binary
+        run: cargo build --locked --bin falsim
+
+      - name: Check test prerequisites
+        run: |
+          test -r /dev/kvm && test -w /dev/kvm
+          test -f "$PWD/guest-kernel/vmlinux"
+          test -f "$PWD/guest-initrd/initrd"
+          test -x "$PWD/target/debug/falsim"
+          clang --version
+          go version
+          mkfs.erofs --version
+
+      - name: Standalone VirtIO tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test standalone_virtio -- --nocapture
+
+      - name: Cluster parallel tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test cluster_parallel -- --nocapture
+
+      - name: Coverage tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test coverage -- --nocapture
+
+      - name: Go GC determinism tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test go_gc -- --nocapture
+
+      - name: Explore integration tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim --test explore -- --nocapture
+
+      - name: Python SDK end-to-end tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          export FALSIM_BIN="$PWD/target/debug/falsim"
+          python -m pytest -v sdk/python/tests
+
   # A Falsim node that runs KVM guests of its own, on this runner's KVM. Every
   # other job skips these tests, since they need the guest kernel. Here a
   # missing requirement fails: see FALSIM_REQUIRE_NESTED_KVM in the tests.
