@@ -3062,4 +3062,116 @@ mod tests {
             "HVF in-place restore read stale TLB mapping (global={g:#x}, non-global={ng:#x})"
         );
     }
+
+    #[test]
+    fn hvf_el2_tid2_traps_cache_id_regs() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        if !crate::hvf::el2_supported().unwrap_or(false) {
+            eprintln!("skipped: Apple Silicon host does not support EL2 nested virtualization");
+            return;
+        }
+
+        // Verify that under EL2 nested virtualization, setting HCR_EL2.TID2
+        // traps EL1 reads of CLIDR_EL1, CCSIDR_EL1, and CTR_EL0 to EL2 (our
+        // nested KVM patch relies on TID2 rather than TID4 so heterogeneous
+        // host core cache IDs cannot leak into L2 guests).
+        let mut cfg = test_config();
+        cfg.nested_kvm = true;
+        cfg.virtio_devices = true;
+        let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+
+        let entry_off = 0x20000u64;
+        let code: [u32; 10] = [
+            0xd2a8_0064, // movz x4, #0x4003, lsl #16 (result buffer at RAM_BASE + 0x30000)
+            0xd539_0020, // mrs  x0, clidr_el1
+            0xf900_0080, // str  x0, [x4, #0]
+            0xd539_0000, // mrs  x0, ccsidr_el1
+            0xf900_0480, // str  x0, [x4, #8]
+            0xd53b_0020, // mrs  x0, ctr_el0
+            0xf900_0880, // str  x0, [x4, #16]
+            0xd2a1_2003, // movz x3, #0x0900, lsl #16 (FALSIM_MMIO_BASE)
+            0xd280_0000, // movz x0, #0
+            0xf900_1060, // str  x0, [x3, #0x20] (MMIO_EXIT)
+        ];
+        for (i, insn) in code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(entry_off + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+
+        // EL2 lower-EL AArch64 sync handler at VBAR_EL2 + 0x400:
+        // return ESR_EL2 in x0 and advance ELR_EL2 past the trapped MRS.
+        let vbar2_off = 0x2a000u64;
+        let vbar2_handler: [u32; 5] = [
+            0xd53c_5200, // mrs x0, esr_el2
+            0xd53c_4025, // mrs x5, elr_el2
+            0x9100_10a5, // add x5, x5, #4
+            0xd51c_4025, // msr elr_el2, x5
+            0xd69f_03e0, // eret
+        ];
+        for (i, insn) in vbar2_handler.iter().enumerate() {
+            m.dev
+                .ram
+                .write(vbar2_off + 0x400 + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+
+        // EL2 trampoline: set HCR_EL2 = RW (bit 31) | TID2 (bit 17), then ERET to EL1h.
+        let tramp_off = 0x24000u64;
+        let hcr_val = (1u64 << 31) | (1u64 << 17);
+        let tramp: [u32; 5] = [
+            0xd280_0000 | (((hcr_val & 0xffff) as u32) << 5),
+            0xf2a0_0000 | ((((hcr_val >> 16) & 0xffff) as u32) << 5),
+            0xd51c_1100, // msr hcr_el2, x0
+            0xd503_3fdf, // isb
+            0xd69f_03e0, // eret
+        ];
+        for (i, insn) in tramp.iter().enumerate() {
+            m.dev
+                .ram
+                .write(tramp_off + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+
+        crate::hvf::cpu::setup_boot_vcpu_with_options(
+            &m.vcpu,
+            RAM_BASE + tramp_off,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_VBAR_EL2, RAM_BASE + vbar2_off)
+            .unwrap();
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_ELR_EL2, RAM_BASE + entry_off)
+            .unwrap();
+        m.vcpu
+            .set_sys_reg(sys::HV_SYS_REG_SPSR_EL2, 0x3c5)
+            .unwrap();
+
+        struct Noop;
+        impl Observer for Noop {}
+        let mut obs = Noop;
+        assert_eq!(
+            m.run(None, &mut obs).unwrap(),
+            Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff))
+        );
+
+        for (idx, name) in [(0, "CLIDR_EL1"), (1, "CCSIDR_EL1"), (2, "CTR_EL0")] {
+            let mut b = [0u8; 8];
+            m.dev.ram.read(0x30000 + (idx * 8) as u64, &mut b).unwrap();
+            let esr = u64::from_le_bytes(b);
+            let ec = (esr >> 26) & 0x3f;
+            assert_eq!(
+                ec, EC_SYS64,
+                "HCR_EL2.TID2 must trap EL1 {name} read to EL2 as EC_SYS64 (got ESR={esr:#x})"
+            );
+        }
+    }
 }

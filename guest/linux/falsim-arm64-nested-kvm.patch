@@ -422,3 +422,31 @@ index c46d3193d3d2..44dc0031ade8 100644
  	return kvm_s2_fault_map(s2fd, &s2vi, prot, memcache, result);
  }
  
+diff --git a/arch/arm64/kvm/sys_regs.c b/arch/arm64/kvm/sys_regs.c
+--- a/arch/arm64/kvm/sys_regs.c
++++ b/arch/arm64/kvm/sys_regs.c
+@@ -23,6 +23,7 @@
+ #include <asm/cputype.h>
+ #include <asm/debug-monitors.h>
+ #include <asm/esr.h>
++#include <asm/hypervisor.h>
+ #include <asm/kvm_arm.h>
+ #include <asm/kvm_emulate.h>
+ #include <asm/kvm_hyp.h>
+@@ -5841,6 +5842,16 @@ static void vcpu_set_hcr(struct kvm_vcpu *vcpu)
+ 	if (cpus_have_final_cap(ARM64_HAS_STAGE2_FWB))
+ 		vcpu->arch.hcr_el2 |= HCR_EL2_FWB;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	/*
++	 * Always trap L2 cache ID reads via HCR_EL2.TID2 rather than TID4:
++	 * Apple Silicon HVF's NV2 honors TID2 but ignores TID4, which would
++	 * otherwise leak raw physical host core CLIDR_EL1/CCSIDR_EL1 into L2.
++	 */
++	if (falsim_running)
++		vcpu->arch.hcr_el2 |= HCR_EL2_TID2;
++	else
++#endif
+ 	if (cpus_have_final_cap(ARM64_HAS_EVT) &&
+ 	    !cpus_have_final_cap(ARM64_MISMATCHED_CACHE_TYPE) &&
+ 	    kvm_read_vm_id_reg(kvm, SYS_CTR_EL0) == read_sanitised_ftr_reg(SYS_CTR_EL0))
