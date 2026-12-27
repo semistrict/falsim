@@ -1380,7 +1380,7 @@ impl Bounds {
 impl Machine {
     /// Creates the VM with its memory and devices, but no guest state:
     /// either [`Machine::boot`] or a snapshot restore supplies that.
-    fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
+    pub(crate) fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
         preempt::validate(config)?;
         // A live preemption retry must be able to undo guest writes.
         let dirty_log = match config.preemption {

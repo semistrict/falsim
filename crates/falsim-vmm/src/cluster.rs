@@ -1051,7 +1051,7 @@ enum WorkerResp {
     Slice(Box<Result<SliceReply>>),
     DeliverRx(Result<(bool, NodeMeta)>),
     DeliverVsock(Result<NodeMeta>),
-    Keyframe(Box<Result<Option<(Keyframe, bool)>>>),
+    Keyframe(Box<Result<Option<Keyframe>>>),
     NeededHashes(Result<Vec<[u8; 32]>>),
     PreparedKeyframe(Box<Result<Option<PreparedKeyframe>>>),
     NonDestructive(Box<Result<(Keyframe, MemPages, NodeEncoders)>>),
@@ -1527,9 +1527,9 @@ fn worker_loop(
                 let res = match machine.as_mut() {
                     Some(m) => store_cache.open(&store_path).and_then(|store| {
                         let mut sp = StoreMutPages(store);
-                        let kf = m.keyframe(&mut sp, parent)?;
+                        let kf = m.stage_keyframe(&mut sp, parent)?;
                         sp.0.sync()?;
-                        Ok(Some((kf, m.can_restore_in_place())))
+                        Ok(Some(kf))
                     }),
                     None => Ok(None),
                 };
@@ -2142,7 +2142,7 @@ mod proc_worker {
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
         DeliverVsock(std::result::Result<NodeMeta, String>),
-        Keyframe(Box<std::result::Result<Option<(IpcKeyframe, bool)>, String>>),
+        Keyframe(Box<std::result::Result<Option<IpcKeyframe>, String>>),
         NeededHashes(std::result::Result<Vec<[u8; 32]>, String>),
         PreparedKeyframe(Box<std::result::Result<Option<IpcPreparedKeyframe>, String>>),
         NonDestructive(Box<std::result::Result<(IpcKeyframe, MemPages, NodeEncoders), String>>),
@@ -2268,7 +2268,7 @@ mod proc_worker {
                                         WorkerResp::DeliverVsock(r.map_err(|e| anyhow!(e)))
                                     }
                                     WireResp::Keyframe(r) => WorkerResp::Keyframe(Box::new(
-                                        (*r).map(|opt| opt.map(|(kf, c)| (kf.unpack(), c)))
+                                        (*r).map(|opt| opt.map(IpcKeyframe::unpack))
                                             .map_err(|e| anyhow!(e)),
                                     )),
                                     WireResp::NeededHashes(r) => {
@@ -2980,9 +2980,9 @@ mod proc_worker {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => store_cache.open(&store_path).and_then(|store| {
                             let mut sp = StoreMutPages(store);
-                            let kf = m.keyframe(&mut sp, parent)?;
+                            let kf = m.stage_keyframe(&mut sp, parent)?;
                             sp.0.sync()?;
-                            Ok(Some((IpcKeyframe::pack(kf), m.can_restore_in_place())))
+                            Ok(Some(IpcKeyframe::pack(kf)))
                         }),
                         None => Ok(None),
                     };
@@ -7947,59 +7947,72 @@ impl Cluster {
             node_disks_opt.push(node.disk_snapshot(pages)?);
         }
 
+        type OriginPages = Vec<(u32, [u8; 32])>;
         let mut node_kfs_opt: Vec<Option<Keyframe>> = vec![None; self.nodes.len()];
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut worker_indices = Vec::new();
+        let mut staged_worker_commits: Vec<(usize, Option<OriginPages>)> = Vec::new();
+        let mut staged_local_commits: Vec<(usize, Option<OriginPages>)> = Vec::new();
 
-        if let Some(store_path) = store_path {
-            // Fast path: every worker hashes, compresses, and writes its own
-            // pages directly into the shared falsim-store in parallel. Drain
-            // EVERY dispatched worker reply unconditionally on error (#1164).
-            let mut first_err: Option<anyhow::Error> = None;
-            let mut worker_indices = Vec::new();
-            for (idx, node) in self.nodes.iter().enumerate() {
-                if let NodeBackend::Worker(w) = &node.backend {
-                    let np = node_parents.get(idx).copied().flatten();
-                    match w.send(WorkerReq::KeyframeDirect {
+        // Phase 1: stage every node's keyframe without clearing
+        // `keyframe_dirty_pages` or mutating `origin` / `can_restore_in_place`.
+        // Dispatch workers first so they execute in parallel with any local
+        // nodes, and drain EVERY dispatched worker reply unconditionally on
+        // error so worker IPC channels stay synchronized (#1164).
+        let direct_store = store_path.is_some();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let NodeBackend::Worker(w) = &node.backend {
+                let np = node_parents.get(idx).copied().flatten();
+                let req = match &store_path {
+                    Some(path) => WorkerReq::KeyframeDirect {
                         parent: np,
-                        store_path: store_path.clone(),
-                    }) {
-                        Ok(()) => worker_indices.push(idx),
+                        store_path: path.clone(),
+                    },
+                    None => WorkerReq::PrepareKeyframe { parent: np },
+                };
+                match w.send(req) {
+                    Ok(()) => worker_indices.push(idx),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if first_err.is_none() {
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                if let NodeBackend::Local(Some(m)) = &mut node.backend {
+                    let np = node_parents.get(idx).copied().flatten();
+                    match m.stage_keyframe(pages, np) {
+                        Ok(kf) => {
+                            let origin = (kf.parent.is_none() && self.dirty_log == DirtyLog::On)
+                                .then(|| kf.pages.clone());
+                            staged_local_commits.push((idx, origin));
+                            node_kfs_opt[idx] = Some(kf);
+                        }
                         Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
+                            first_err = Some(e);
                             break;
                         }
                     }
                 }
             }
-            if first_err.is_none() {
-                for (idx, node) in self.nodes.iter_mut().enumerate() {
-                    if let NodeBackend::Local(Some(m)) = &mut node.backend {
-                        let np = node_parents.get(idx).copied().flatten();
-                        match m.keyframe(pages, np) {
-                            Ok(kf) => {
-                                node_kfs_opt[idx] = Some(kf);
-                                if let Some(meta) = node.meta.as_mut() {
-                                    meta.can_restore_in_place = m.can_restore_in_place();
-                                }
-                            }
-                            Err(e) => {
-                                first_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            for idx in worker_indices {
-                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    let reply_res: Result<()> = match w.recv() {
+        }
+        for idx in worker_indices {
+            if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                let reply_res: Result<()> = if direct_store {
+                    match w.recv() {
                         Err(e) => Err(e),
                         Ok(WorkerResp::Keyframe(res)) => match *res {
-                            Ok(Some((kf, can_restore))) => {
-                                node_kfs_opt[idx] = Some(kf);
-                                if let Some(meta) = self.nodes[idx].meta.as_mut() {
-                                    meta.can_restore_in_place = can_restore;
+                            Ok(Some(kf)) => {
+                                if first_err.is_none() {
+                                    let origin = (kf.parent.is_none()
+                                        && self.dirty_log == DirtyLog::On)
+                                        .then(|| kf.pages.clone());
+                                    staged_worker_commits.push((idx, origin));
+                                    node_kfs_opt[idx] = Some(kf);
                                 }
                                 Ok(())
                             }
@@ -8010,60 +8023,9 @@ impl Cluster {
                             "unexpected response to KeyframeDirect from node {}",
                             self.nodes[idx].cfg.name
                         )),
-                    };
-                    if let Err(e) = reply_res
-                        && first_err.is_none()
-                    {
-                        first_err = Some(e);
                     }
-                }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        } else {
-            // In-memory Pages fallback (e.g. unit tests with MemPages). Drain
-            // EVERY dispatched PrepareKeyframe and SetKeyframeOrigin reply
-            // unconditionally before returning any error (#1164).
-            let mut first_err: Option<anyhow::Error> = None;
-            let mut worker_indices = Vec::new();
-            for (idx, node) in self.nodes.iter().enumerate() {
-                if let NodeBackend::Worker(w) = &node.backend {
-                    let np = node_parents.get(idx).copied().flatten();
-                    match w.send(WorkerReq::PrepareKeyframe { parent: np }) {
-                        Ok(()) => worker_indices.push(idx),
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            if first_err.is_none() {
-                for (idx, node) in self.nodes.iter_mut().enumerate() {
-                    if let NodeBackend::Local(Some(m)) = &mut node.backend {
-                        let np = node_parents.get(idx).copied().flatten();
-                        match m.keyframe(pages, np) {
-                            Ok(kf) => {
-                                node_kfs_opt[idx] = Some(kf);
-                                if let Some(meta) = node.meta.as_mut() {
-                                    meta.can_restore_in_place = m.can_restore_in_place();
-                                }
-                            }
-                            Err(e) => {
-                                first_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut prepared_commits = Vec::new();
-            for idx in worker_indices {
-                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    let reply_res: Result<()> = match w.recv() {
+                } else {
+                    match w.recv() {
                         Err(e) => Err(e),
                         Ok(WorkerResp::PreparedKeyframe(res)) => match *res {
                             Ok(Some(p)) => {
@@ -8073,14 +8035,10 @@ impl Cluster {
                                     let is_full = p.parent.is_none();
                                     match finish_keyframe(p, pages) {
                                         Ok(kf) => {
-                                            let origin = if is_full
-                                                && self.dirty_log == DirtyLog::On
-                                            {
-                                                Some(kf.pages.clone())
-                                            } else {
-                                                None
-                                            };
-                                            prepared_commits.push((idx, origin));
+                                            let origin = (is_full
+                                                && self.dirty_log == DirtyLog::On)
+                                                .then(|| kf.pages.clone());
+                                            staged_worker_commits.push((idx, origin));
                                             node_kfs_opt[idx] = Some(kf);
                                             Ok(())
                                         }
@@ -8095,61 +8053,85 @@ impl Cluster {
                             "unexpected response to PrepareKeyframe from node {}",
                             self.nodes[idx].cfg.name
                         )),
-                    };
-                    if let Err(e) = reply_res
-                        && first_err.is_none()
-                    {
-                        first_err = Some(e);
                     }
+                };
+                if let Err(e) = reply_res
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
                 }
             }
-            if let Some(err) = first_err {
-                // Workers kept their drained dirty pages in `monitor_dirty_pages`;
-                // skipping `CommitPreparedKeyframe` preserves them for retry (#1199).
-                return Err(err);
-            }
-            // All prepared keyframes persisted cleanly: clear retained dirty
-            // buffers (and anchor origins for full keyframes) on every worker.
-            let mut commit_acks = Vec::with_capacity(prepared_commits.len());
-            for (idx, origin) in prepared_commits {
-                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    match w.send(WorkerReq::CommitPreparedKeyframe(origin)) {
-                        Ok(()) => commit_acks.push(idx),
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
+        }
+
+        if let Some(err) = first_err {
+            // Every local node and worker kept its drained dirty pages in
+            // `keyframe_dirty_pages` and its prior `origin`; skipping Phase 2
+            // preserves them for retry (#1199).
+            return Err(err);
+        }
+
+        // Phase 2: every node persisted and synced cleanly. Commit workers
+        // first (only worker IPC failure is possible), then infallible local
+        // commits. If a worker commit fails after at least one worker already
+        // received `CommitPreparedKeyframe`, poison the cluster fail-closed so
+        // a subsequent retry cannot silently omit cleared dirty RAM pages.
+        let mut commit_acks = Vec::with_capacity(staged_worker_commits.len());
+        let mut worker_can_restore: Vec<(usize, bool)> =
+            Vec::with_capacity(staged_worker_commits.len());
+        for (idx, origin) in staged_worker_commits {
+            if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                match w.send(WorkerReq::CommitPreparedKeyframe(origin)) {
+                    Ok(()) => commit_acks.push(idx),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
                         }
+                        break;
                     }
                 }
             }
-            for idx in commit_acks {
-                if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                    let ack_res: Result<()> = match w.recv() {
+        }
+        for idx in &commit_acks {
+            if let NodeBackend::Worker(w) = &self.nodes[*idx].backend {
+                let ack_res: Result<()> = match w.recv() {
+                    Err(e) => Err(e),
+                    Ok(WorkerResp::ResultBool(res)) => match res {
+                        Ok(can_restore) => {
+                            worker_can_restore.push((*idx, can_restore));
+                            Ok(())
+                        }
                         Err(e) => Err(e),
-                        Ok(WorkerResp::ResultBool(res)) => match res {
-                            Ok(can_restore) => {
-                                if let Some(meta) = self.nodes[idx].meta.as_mut() {
-                                    meta.can_restore_in_place = can_restore;
-                                }
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        },
-                        Ok(_) => Err(anyhow!(
-                            "unexpected response to CommitPreparedKeyframe from node {}",
-                            self.nodes[idx].cfg.name
-                        )),
-                    };
-                    if let Err(e) = ack_res
-                        && first_err.is_none()
-                    {
-                        first_err = Some(e);
-                    }
+                    },
+                    Ok(_) => Err(anyhow!(
+                        "unexpected response to CommitPreparedKeyframe from node {}",
+                        self.nodes[*idx].cfg.name
+                    )),
+                };
+                if let Err(e) = ack_res
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
                 }
             }
-            if let Some(err) = first_err {
-                return Err(err);
+        }
+        if let Some(err) = first_err {
+            if !commit_acks.is_empty() {
+                self.poisoned = Some(format!("mid-commit keyframe failure: {err:#}"));
+            }
+            return Err(err);
+        }
+        for (idx, can_restore) in worker_can_restore {
+            if let Some(meta) = self.nodes[idx].meta.as_mut() {
+                meta.can_restore_in_place = can_restore;
+            }
+        }
+        for (idx, origin) in staged_local_commits {
+            let node = &mut self.nodes[idx];
+            if let NodeBackend::Local(Some(m)) = &mut node.backend {
+                m.commit_prepared_keyframe(origin);
+                if let Some(meta) = node.meta.as_mut() {
+                    meta.can_restore_in_place = m.can_restore_in_place();
+                }
             }
         }
 
@@ -11730,5 +11712,551 @@ mod tests {
             cluster.config.network.latency_ns / 4,
             "subsequent branch with jitter_ns=None must derive default jitter from base config.network"
         );
+    }
+
+    struct TempStoreDir(PathBuf);
+
+    impl TempStoreDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "falsim-vmm-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp store dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempStoreDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_keyframe_direct_preserves_dirty_pages_across_retry() {
+        let store_dir = TempStoreDir::new("kf-direct-retry");
+        let mut store = falsim_store::Store::open(&store_dir.0).expect("open store");
+        let mut pages = StoreMutPages(&mut store);
+
+        let n0_dirty_page: (u32, [u8; 32]) = (7, [0x77; 32]);
+        let n0_full_pages: Vec<(u32, [u8; 32])> = vec![(1, [0x11; 32]), n0_dirty_page];
+        let n0_dirty_retained = Arc::new(Mutex::new(vec![n0_dirty_page]));
+        let n0_direct_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n0_commits = Arc::new(Mutex::new(Vec::<Option<Vec<(u32, [u8; 32])>>>::new()));
+        let n0_can_restore = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let n0_dirty_c = Arc::clone(&n0_dirty_retained);
+        let n0_direct_c = Arc::clone(&n0_direct_calls);
+        let n0_commits_c = Arc::clone(&n0_commits);
+        let n0_can_restore_c = Arc::clone(&n0_can_restore);
+        let n0_full_c = n0_full_pages.clone();
+
+        let w0 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n0", move |req| match req {
+                    proc_worker::WireReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::KeyframeDirect { parent, .. } => {
+                        n0_direct_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut kf = Keyframe::blank_for_test();
+                        kf.step = 10;
+                        kf.parent = parent;
+                        kf.pages = if parent.is_none() {
+                            n0_full_c.clone()
+                        } else {
+                            n0_dirty_c.lock().unwrap().clone()
+                        };
+                        Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                    }
+                    proc_worker::WireReq::CommitPreparedKeyframe(origin) => {
+                        n0_dirty_c.lock().unwrap().clear();
+                        if origin.is_some() {
+                            n0_can_restore_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        n0_commits_c.lock().unwrap().push(origin);
+                        let cr = n0_can_restore_c.load(std::sync::atomic::Ordering::SeqCst);
+                        Some(WorkerResp::ResultBool(Ok(cr)))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n0", move |req| match req {
+                    WorkerReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    WorkerReq::KeyframeDirect { parent, .. } => {
+                        n0_direct_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut kf = Keyframe::blank_for_test();
+                        kf.step = 10;
+                        kf.parent = parent;
+                        kf.pages = if parent.is_none() {
+                            n0_full_c.clone()
+                        } else {
+                            n0_dirty_c.lock().unwrap().clone()
+                        };
+                        Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                    }
+                    WorkerReq::CommitPreparedKeyframe(origin) => {
+                        n0_dirty_c.lock().unwrap().clear();
+                        if origin.is_some() {
+                            n0_can_restore_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        n0_commits_c.lock().unwrap().push(origin);
+                        let cr = n0_can_restore_c.load(std::sync::atomic::Ordering::SeqCst);
+                        Some(WorkerResp::ResultBool(Ok(cr)))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+
+        let n1_fail_next = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let n1_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n1_fail_c = Arc::clone(&n1_fail_next);
+        let n1_commits_c = Arc::clone(&n1_commits);
+        let w1 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n1", move |req| match req {
+                    proc_worker::WireReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::KeyframeDirect { parent, .. } => {
+                        if n1_fail_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Some(WorkerResp::Keyframe(Box::new(Err(anyhow!(
+                                "injected store sync failure on n1"
+                            )))))
+                        } else {
+                            let mut kf = Keyframe::blank_for_test();
+                            kf.step = 10;
+                            kf.parent = parent;
+                            Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                        }
+                    }
+                    proc_worker::WireReq::CommitPreparedKeyframe(origin) => {
+                        n1_commits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Some(WorkerResp::ResultBool(Ok(origin.is_some())))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n1", move |req| match req {
+                    WorkerReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    WorkerReq::KeyframeDirect { parent, .. } => {
+                        if n1_fail_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Some(WorkerResp::Keyframe(Box::new(Err(anyhow!(
+                                "injected store sync failure on n1"
+                            )))))
+                        } else {
+                            let mut kf = Keyframe::blank_for_test();
+                            kf.step = 10;
+                            kf.parent = parent;
+                            Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                        }
+                    }
+                    WorkerReq::CommitPreparedKeyframe(origin) => {
+                        n1_commits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Some(WorkerResp::ResultBool(Ok(origin.is_some())))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "n0", NodeBackend::Worker(w0));
+        n0.meta = Some(NodeMeta {
+            step: 10,
+            now: 500,
+            is_idle: false,
+            net_rx_pending: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: false,
+        });
+        let mut n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        n1.meta = Some(NodeMeta {
+            step: 10,
+            now: 500,
+            is_idle: false,
+            net_rx_pending: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: false,
+        });
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        // Delta keyframe fails on n1: n0 must NOT commit or drop its dirty page.
+        assert!(
+            cluster
+                .keyframe(&mut pages, Some(0), &[Some(0), Some(0)])
+                .is_err()
+        );
+        assert!(!cluster.is_poisoned());
+        assert_eq!(n0_direct_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            n0_commits.lock().unwrap().is_empty(),
+            "n0 must not commit KeyframeDirect before sibling n1 succeeds"
+        );
+        assert_eq!(
+            *n0_dirty_retained.lock().unwrap(),
+            vec![n0_dirty_page],
+            "n0 must retain dirty pages after failed cluster keyframe"
+        );
+
+        // Retry against the same parent succeeds and commits both workers.
+        let delta_kf = cluster
+            .keyframe(&mut pages, Some(0), &[Some(0), Some(0)])
+            .expect("retry delta keyframe succeeds");
+        assert_eq!(
+            delta_kf.nodes[0].keyframe.as_ref().unwrap().pages,
+            vec![n0_dirty_page],
+            "retried delta keyframe must preserve n0's dirty page"
+        );
+        assert_eq!(
+            *n0_commits.lock().unwrap(),
+            vec![None],
+            "n0 must commit once after retried delta keyframe succeeds"
+        );
+        assert_eq!(n1_commits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(n0_dirty_retained.lock().unwrap().is_empty());
+
+        // Full keyframe fails on n1: n0 must NOT anchor origin or flip can_restore_in_place.
+        n1_fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(cluster.keyframe(&mut pages, None, &[None, None]).is_err());
+        assert!(!cluster.is_poisoned());
+        assert!(!cluster.nodes[0].meta.as_ref().unwrap().can_restore_in_place);
+        assert_eq!(n0_commits.lock().unwrap().len(), 1);
+
+        // Retry full keyframe succeeds and commits origin on both workers.
+        let full_kf = cluster
+            .keyframe(&mut pages, None, &[None, None])
+            .expect("retry full keyframe succeeds");
+        assert_eq!(full_kf.nodes[0].keyframe.as_ref().unwrap().pages, n0_full_pages);
+        assert_eq!(
+            *n0_commits.lock().unwrap(),
+            vec![None, Some(n0_full_pages)],
+            "full keyframe commit must pass origin pages to worker"
+        );
+        assert!(cluster.nodes[0].meta.as_ref().unwrap().can_restore_in_place);
+        assert!(cluster.nodes[1].meta.as_ref().unwrap().can_restore_in_place);
+    }
+
+    #[test]
+    fn failed_keyframe_mid_commit_poisons_cluster_fail_closed() {
+        let store_dir = TempStoreDir::new("kf-mid-commit-poison");
+        let mut store = falsim_store::Store::open(&store_dir.0).expect("open store");
+        let mut pages = StoreMutPages(&mut store);
+
+        let w0 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n0", |req| match req {
+                    proc_worker::WireReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::KeyframeDirect { parent, .. } => {
+                        let mut kf = Keyframe::blank_for_test();
+                        kf.parent = parent;
+                        Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                    }
+                    proc_worker::WireReq::CommitPreparedKeyframe(_) => {
+                        Some(WorkerResp::ResultBool(Ok(true)))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n0", |req| match req {
+                    WorkerReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    WorkerReq::KeyframeDirect { parent, .. } => {
+                        let mut kf = Keyframe::blank_for_test();
+                        kf.parent = parent;
+                        Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                    }
+                    WorkerReq::CommitPreparedKeyframe(_) => {
+                        Some(WorkerResp::ResultBool(Ok(true)))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+        let w1 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n1", |req| match req {
+                    proc_worker::WireReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::KeyframeDirect { parent, .. } => {
+                        let mut kf = Keyframe::blank_for_test();
+                        kf.parent = parent;
+                        Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                    }
+                    proc_worker::WireReq::CommitPreparedKeyframe(_) => {
+                        Some(WorkerResp::ResultBool(Err(anyhow!(
+                            "injected worker commit failure on n1"
+                        ))))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n1", |req| match req {
+                    WorkerReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    WorkerReq::KeyframeDirect { parent, .. } => {
+                        let mut kf = Keyframe::blank_for_test();
+                        kf.parent = parent;
+                        Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                    }
+                    WorkerReq::CommitPreparedKeyframe(_) => {
+                        Some(WorkerResp::ResultBool(Err(anyhow!(
+                            "injected worker commit failure on n1"
+                        ))))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+
+        let n0 = dummy_live_node(0, "n0", NodeBackend::Worker(w0));
+        let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        assert!(
+            cluster
+                .keyframe(&mut pages, Some(0), &[Some(0), Some(0)])
+                .is_err()
+        );
+        assert!(
+            cluster.is_poisoned(),
+            "mid-commit keyframe failure after n0 committed must poison cluster fail-closed"
+        );
+        assert!(
+            cluster
+                .keyframe(&mut pages, Some(0), &[Some(0), Some(0)])
+                .is_err(),
+            "poisoned cluster must refuse subsequent keyframe retries"
+        );
+    }
+
+    #[test]
+    fn failed_local_node_keyframe_preserves_dirty_ram_pages_across_retry() {
+        let Ok(kvm) = crate::kvm::open() else {
+            eprintln!("skipped: hypervisor unavailable for real Machine test");
+            return;
+        };
+        let mut cfg0 = dummy_node_cfg("n0");
+        cfg0.config.cpu = crate::cpu::default_model(&kvm).expect("default cpu model");
+        cfg0.config.mem_bytes = 64 << 20;
+        cfg0.config.coverage = false;
+        cfg0.config.virtio_devices = false;
+        cfg0.config.virtio_devices_v2 = false;
+        let m0 = Machine::create(&cfg0.config, DirtyLog::On).expect("create real Machine");
+        let meta0 = NodeMeta::from_machine(&m0);
+
+        let n1_fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let n1_fail_c = Arc::clone(&n1_fail_next);
+        let w1 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n1", move |req| match req {
+                    proc_worker::WireReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::KeyframeDirect { parent, .. } => {
+                        if n1_fail_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Some(WorkerResp::Keyframe(Box::new(Err(anyhow!(
+                                "injected n1 KeyframeDirect failure"
+                            )))))
+                        } else {
+                            let mut kf = Keyframe::blank_for_test();
+                            kf.parent = parent;
+                            Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                        }
+                    }
+                    proc_worker::WireReq::PrepareKeyframe { .. } => {
+                        if n1_fail_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Some(WorkerResp::PreparedKeyframe(Box::new(Err(anyhow!(
+                                "injected n1 PrepareKeyframe failure"
+                            )))))
+                        } else {
+                            Some(WorkerResp::PreparedKeyframe(Box::new(Ok(None))))
+                        }
+                    }
+                    proc_worker::WireReq::CommitPreparedKeyframe(origin) => {
+                        Some(WorkerResp::ResultBool(Ok(origin.is_some())))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n1", move |req| match req {
+                    WorkerReq::DiskSnapshot { .. } => {
+                        Some(WorkerResp::DiskSnapshot(Box::new(Ok(None))))
+                    }
+                    WorkerReq::KeyframeDirect { parent, .. } => {
+                        if n1_fail_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Some(WorkerResp::Keyframe(Box::new(Err(anyhow!(
+                                "injected n1 KeyframeDirect failure"
+                            )))))
+                        } else {
+                            let mut kf = Keyframe::blank_for_test();
+                            kf.parent = parent;
+                            Some(WorkerResp::Keyframe(Box::new(Ok(Some(kf)))))
+                        }
+                    }
+                    WorkerReq::PrepareKeyframe { .. } => {
+                        if n1_fail_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            Some(WorkerResp::PreparedKeyframe(Box::new(Err(anyhow!(
+                                "injected n1 PrepareKeyframe failure"
+                            )))))
+                        } else {
+                            Some(WorkerResp::PreparedKeyframe(Box::new(Ok(None))))
+                        }
+                    }
+                    WorkerReq::CommitPreparedKeyframe(origin) => {
+                        Some(WorkerResp::ResultBool(Ok(origin.is_some())))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "n0", NodeBackend::Local(Some(Box::new(m0))));
+        n0.cfg = cfg0;
+        n0.meta = Some(meta0);
+        let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        // 1. Failed full keyframe must NOT prematurely anchor n0's origin or
+        //    flip can_restore_in_place before sibling n1 succeeds.
+        let mut mem_pages = MemPages::default();
+        n1_fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            cluster
+                .keyframe(&mut mem_pages, None, &[None, None])
+                .is_err()
+        );
+        assert!(!cluster.is_poisoned());
+        assert!(
+            !cluster.nodes[0].meta.as_ref().unwrap().can_restore_in_place,
+            "failed full keyframe must not set can_restore_in_place on n0"
+        );
+        if let NodeBackend::Local(Some(m)) = &cluster.nodes[0].backend {
+            assert!(
+                !m.can_restore_in_place(),
+                "failed full keyframe must not mutate Machine origin on n0"
+            );
+        }
+
+        // Base full keyframe succeeds and anchors n0.
+        let kf0 = cluster
+            .keyframe(&mut mem_pages, None, &[None, None])
+            .expect("base full keyframe succeeds");
+        assert!(cluster.nodes[0].meta.as_ref().unwrap().can_restore_in_place);
+
+        // 2. Dirty RAM page on n0, fail on n1 under MemPages (store_path=None),
+        //    then retry against the same parent and verify page is NOT lost.
+        let dirty_page_mem: usize = 8;
+        let pattern_mem = vec![0xABu8; crate::layout::PAGE_SIZE];
+        if let NodeBackend::Local(Some(m)) = &mut cluster.nodes[0].backend {
+            let start = dirty_page_mem * crate::layout::PAGE_SIZE;
+            m.dev.ram.as_mut_slice()[start..start + crate::layout::PAGE_SIZE]
+                .copy_from_slice(&pattern_mem);
+            m.dev.ram.mark_page(dirty_page_mem);
+            m.dev.monitor_dirty_pages.insert(dirty_page_mem);
+        }
+        n1_fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            cluster
+                .keyframe(&mut mem_pages, Some(kf0.cluster_step), &[Some(0), Some(0)])
+                .is_err()
+        );
+        assert!(!cluster.is_poisoned());
+
+        let kf1 = cluster
+            .keyframe(&mut mem_pages, Some(kf0.cluster_step), &[Some(0), Some(0)])
+            .expect("retry delta keyframe under MemPages succeeds");
+        let n0_kf1 = kf1.nodes[0].keyframe.as_ref().expect("n0 keyframe");
+        let entry_mem = n0_kf1
+            .pages
+            .iter()
+            .find(|(p, _)| *p == dirty_page_mem as u32)
+            .expect("retried MemPages delta keyframe must retain n0's dirty page");
+        let mut read_back = vec![0u8; crate::layout::PAGE_SIZE];
+        mem_pages.get(&entry_mem.1, &mut read_back).expect("get page");
+        assert_eq!(read_back, pattern_mem);
+
+        // Committed delta keyframe clears keyframe_dirty_pages so a subsequent
+        // delta with no new writes does not redundantly re-emit dirty_page_mem.
+        let kf1_clean = cluster
+            .keyframe(&mut mem_pages, Some(kf1.cluster_step), &[Some(0), Some(0)])
+            .expect("follow-up clean delta keyframe succeeds");
+        assert!(
+            kf1_clean.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .pages
+                .iter()
+                .all(|(p, _)| *p != dirty_page_mem as u32),
+            "committed keyframe must clear keyframe_dirty_pages"
+        );
+
+        // 3. Repeat under StoreMutPages (store_path=Some, KeyframeDirect branch).
+        let store_dir = TempStoreDir::new("kf-local-store-retry");
+        let mut store = falsim_store::Store::open(&store_dir.0).expect("open store");
+        let mut store_pages = StoreMutPages(&mut store);
+
+        let dirty_page_store: usize = 12;
+        let pattern_store = vec![0xCDu8; crate::layout::PAGE_SIZE];
+        if let NodeBackend::Local(Some(m)) = &mut cluster.nodes[0].backend {
+            let start = dirty_page_store * crate::layout::PAGE_SIZE;
+            m.dev.ram.as_mut_slice()[start..start + crate::layout::PAGE_SIZE]
+                .copy_from_slice(&pattern_store);
+            m.dev.ram.mark_page(dirty_page_store);
+            m.dev.monitor_dirty_pages.insert(dirty_page_store);
+        }
+        n1_fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            cluster
+                .keyframe(&mut store_pages, Some(kf1.cluster_step), &[Some(0), Some(0)])
+                .is_err()
+        );
+        assert!(!cluster.is_poisoned());
+
+        let kf2 = cluster
+            .keyframe(&mut store_pages, Some(kf1.cluster_step), &[Some(0), Some(0)])
+            .expect("retry delta keyframe under StoreMutPages succeeds");
+        let n0_kf2 = kf2.nodes[0].keyframe.as_ref().expect("n0 keyframe");
+        let entry_store = n0_kf2
+            .pages
+            .iter()
+            .find(|(p, _)| *p == dirty_page_store as u32)
+            .expect("retried StoreMutPages delta keyframe must retain n0's dirty page");
+        read_back.fill(0);
+        store_pages
+            .get(&entry_store.1, &mut read_back)
+            .expect("get stored page");
+        assert_eq!(read_back, pattern_store);
     }
 }

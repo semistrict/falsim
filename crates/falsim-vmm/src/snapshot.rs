@@ -414,27 +414,23 @@ impl Machine {
         })
     }
 
-    /// Captures the machine at its current step. With a parent, only the
-    /// pages written since the parent was captured are stored; without
-    /// one, every page written since the machine was made, by boot, the
-    /// guest, the monitor or a restore, which holds every page that is not
-    /// zero. A full keyframe used to read all of memory to find them, a
-    /// cost that grew with the machine's memory rather than with what was
-    /// written, and faulted in every page the guest had not touched: a
-    /// 1 GiB machine has 262,144 pages, of which the first keyframe of a
-    /// run, at step 256, lists about 16,200. That keyframe took about
-    /// 120 ms either way on a loaded host, hashing those pages and
-    /// writing the file; what is saved is the memory walk, which a machine
-    /// with more memory paid more for. A page a full keyframe does not
-    /// list restores as zero.
-    pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
+    /// Captures the machine into `pages` at its current step without clearing
+    /// `keyframe_dirty_pages` or anchoring `origin`. Call
+    /// [`Machine::commit_prepared_keyframe`] once every sibling in a cluster
+    /// snapshot has persisted and synced so a partial failure never drops
+    /// dirty RAM pages before a retry.
+    pub(crate) fn stage_keyframe(
+        &mut self,
+        pages: &mut dyn Pages,
+        parent: Option<u64>,
+    ) -> Result<Keyframe> {
         self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
         // The dirty log is read even for a full keyframe, to clear it, so
         // the next keyframe's delta starts here; reading it also marks the
         // pages it names among the pages written since the machine was
-        // made.
+        // made, and retains them in `keyframe_dirty_pages` until commit.
         let _ = self.dirty_pages()?;
         let mut indices: Vec<usize> = match parent {
             None => self.dev.ram.written_pages(),
@@ -451,12 +447,7 @@ impl Machine {
         }
 
         let stored = put_pages(pages, self.dev.ram.as_slice(), &indices, parent)?;
-        if parent.is_none() && self.dirty_log == DirtyLog::On {
-            self.set_keyframe_origin(stored.clone());
-        }
-
         let (cpu, irqchips, devices) = self.state()?;
-        self.dev.keyframe_dirty_pages.clear();
         Ok(Keyframe {
             step: self.dev.step,
             parent,
@@ -465,6 +456,27 @@ impl Machine {
             devices,
             pages: stored,
         })
+    }
+
+    /// Captures the machine at its current step. With a parent, only the
+    /// pages written since the parent was captured are stored; without
+    /// one, every page written since the machine was made, by boot, the
+    /// guest, the monitor or a restore, which holds every page that is not
+    /// zero. A full keyframe used to read all of memory to find them, a
+    /// cost that grew with the machine's memory rather than with what was
+    /// written, and faulted in every page the guest had not touched: a
+    /// 1 GiB machine has 262,144 pages, of which the first keyframe of a
+    /// run, at step 256, lists about 16,200. That keyframe took about
+    /// 120 ms either way on a loaded host, hashing those pages and
+    /// writing the file; what is saved is the memory walk, which a machine
+    /// with more memory paid more for. A page a full keyframe does not
+    /// list restores as zero.
+    pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
+        let kf = self.stage_keyframe(pages, parent)?;
+        let origin = (parent.is_none() && self.dirty_log == DirtyLog::On)
+            .then(|| kf.pages.clone());
+        self.commit_prepared_keyframe(origin);
+        Ok(kf)
     }
 
     /// Captures a full standalone keyframe WITHOUT reading or clearing KVM's
