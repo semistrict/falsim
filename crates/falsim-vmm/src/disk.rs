@@ -1516,31 +1516,32 @@ impl VirtualDisk {
 
     /// Reads `out.len()` bytes starting at 512-byte `sector`. `out.len()` must
     /// be a non-zero multiple of 512 and stay within disk bounds.
-    pub fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> bool {
+    ///
+    /// Returns `Ok(true)` on success, `Ok(false)` when the guest-supplied
+    /// sector range or buffer length is invalid, and `Err` when reading from
+    /// the host backing file or base image fails.
+    pub fn read_sectors(&mut self, sector: u64, out: &mut [u8]) -> Result<bool> {
         if out.is_empty() || !out.len().is_multiple_of(SECTOR_SIZE) {
-            return false;
+            return Ok(false);
         }
         let count = (out.len() / SECTOR_SIZE) as u64;
         let Some(end_sector) = sector.checked_add(count) else {
-            return false;
+            return Ok(false);
         };
         if end_sector > self.sectors() {
-            return false;
+            return Ok(false);
         }
 
-        let res = if sector.is_multiple_of(SECTORS_PER_BLOCK)
+        if sector.is_multiple_of(SECTORS_PER_BLOCK)
             && out.len().is_multiple_of(BLOCK_SIZE)
         {
-            self.read_aligned_blocks(sector / SECTORS_PER_BLOCK, out)
+            self.read_aligned_blocks(sector / SECTORS_PER_BLOCK, out)?;
         } else {
-            self.read_unaligned_sectors(sector, out)
-        };
-        if res.is_err() {
-            return false;
+            self.read_unaligned_sectors(sector, out)?;
         }
         self.stats.reads += 1;
         self.stats.bytes_read += out.len() as u64;
-        true
+        Ok(true)
     }
 
     fn read_aligned_blocks(&self, start_blk: u64, out: &mut [u8]) -> Result<()> {
@@ -1663,34 +1664,35 @@ impl VirtualDisk {
     /// - When `fua` is `false`, writes go only into the volatile `dirty` cache.
     /// - When `fua` is `true` (`REQ_FUA`), writes commit directly to `committed`
     ///   (and clear any superseded volatile copy of those sectors).
-    pub fn write_sectors(&mut self, sector: u64, data: &[u8], fua: bool) -> bool {
+    ///
+    /// Returns `Ok(true)` on success, `Ok(false)` when the guest-supplied
+    /// sector range or buffer length is invalid, and `Err` when host backing
+    /// or base-image I/O fails (leaving disk state and stats unchanged).
+    pub fn write_sectors(&mut self, sector: u64, data: &[u8], fua: bool) -> Result<bool> {
         if data.is_empty() || !data.len().is_multiple_of(SECTOR_SIZE) {
-            return false;
+            return Ok(false);
         }
         let count = (data.len() / SECTOR_SIZE) as u64;
         let Some(end_sector) = sector.checked_add(count) else {
-            return false;
+            return Ok(false);
         };
         if end_sector > self.sectors() {
-            return false;
+            return Ok(false);
         }
 
-        let res = if sector.is_multiple_of(SECTORS_PER_BLOCK)
+        if sector.is_multiple_of(SECTORS_PER_BLOCK)
             && data.len().is_multiple_of(BLOCK_SIZE)
         {
-            self.write_aligned_blocks(sector / SECTORS_PER_BLOCK, data, fua)
+            self.write_aligned_blocks(sector / SECTORS_PER_BLOCK, data, fua)?;
         } else {
-            self.write_unaligned_sectors(sector, data, fua)
-        };
-        if res.is_err() {
-            return false;
+            self.write_unaligned_sectors(sector, data, fua)?;
         }
         self.stats.writes += 1;
         if fua {
             self.stats.fua_writes += 1;
         }
         self.stats.bytes_written += data.len() as u64;
-        true
+        Ok(true)
     }
 
     fn set_dirty_entry(&mut self, blk_idx: u64, new_entry: DirtyBlock) {
@@ -2302,15 +2304,18 @@ impl VirtualDisk {
     /// I/O counters or dirty-cache membership (preserving pre-file-backed
     /// fault-injection API semantics). Stages all replacement slots before
     /// publishing so any host I/O error leaves live state completely untouched.
-    pub fn corrupt_bytes(&mut self, offset: u64, bytes: &[u8]) -> bool {
+    ///
+    /// Returns `Ok(true)` on success, `Ok(false)` when the byte range exceeds
+    /// disk capacity, and `Err` when host backing or base-image I/O fails.
+    pub fn corrupt_bytes(&mut self, offset: u64, bytes: &[u8]) -> Result<bool> {
         let Some(end) = offset.checked_add(bytes.len() as u64) else {
-            return false;
+            return Ok(false);
         };
         if end > self.capacity_bytes {
-            return false;
+            return Ok(false);
         }
         if bytes.is_empty() {
-            return true;
+            return Ok(true);
         }
 
         struct StagedCorrupt {
@@ -2414,12 +2419,12 @@ impl VirtualDisk {
                         allocated,
                     });
                 }
-                Err(_) => {
+                Err(e) => {
                     for slot in allocated.into_iter().rev() {
                         self.release_unused_slot(slot);
                     }
                     rollback(self, staged);
-                    return false;
+                    return Err(e);
                 }
             }
 
@@ -2435,7 +2440,7 @@ impl VirtualDisk {
                 self.set_dirty_entry(item.blk_idx, new_dirty);
             }
         }
-        true
+        Ok(true)
     }
 
     /// Captures a fast, zero-byte-copy in-memory checkpoint sharing all
@@ -3559,6 +3564,28 @@ impl VirtualDisk {
     pub fn spill_dir(&self) -> Option<&Path> {
         self.spill_dir.as_deref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn open_unsealed_for_test(opts: DiskOptions) -> Result<VirtualDisk> {
+        Self::open_with_seal_policy(opts, BaseSealPolicy::Unsealed)
+    }
+
+    /// Replaces the backing file descriptor in place for host I/O error tests
+    /// and returns the previous backing file handle so tests can restore it.
+    #[cfg(test)]
+    pub(crate) fn swap_backing_file_for_test(&mut self, file: File) -> File {
+        let orig = Arc::clone(&self.backing);
+        let orig_fd = orig.file.try_clone().expect("cloning original backing fd");
+        self.backing = Arc::new(BackingFile {
+            owner_id: orig.owner_id,
+            file,
+            pins: Mutex::new(HashMap::new()),
+            next_pin_id: AtomicU64::new(1),
+            pin_count: AtomicUsize::new(0),
+            max_pin: AtomicU64::new(0),
+        });
+        orig_fd
+    }
 }
 
 #[cfg(test)]
@@ -3619,23 +3646,23 @@ mod tests {
         let c = [0xCCu8; SECTOR_SIZE];
 
         // Write sector 0 + flush -> durable.
-        assert!(disk.write_sectors(0, &a, false));
+        assert!(disk.write_sectors(0, &a, false).unwrap());
         disk.flush().unwrap();
 
         // Write sector 1 without flush -> visible before crash, lost after crash.
-        assert!(disk.write_sectors(1, &b, false));
+        assert!(disk.write_sectors(1, &b, false).unwrap());
         // FUA write to sector 2 -> durable immediately without flush.
-        assert!(disk.write_sectors(2, &c, true));
+        assert!(disk.write_sectors(2, &c, true).unwrap());
 
         let mut buf = [0u8; SECTOR_SIZE * 3];
-        assert!(disk.read_sectors(0, &mut buf));
+        assert!(disk.read_sectors(0, &mut buf).unwrap());
         assert_eq!(&buf[0..512], &a);
         assert_eq!(&buf[512..1024], &b);
         assert_eq!(&buf[1024..1536], &c);
 
         // Sudden power loss drops only sector 1.
         assert_eq!(disk.on_power_loss().unwrap(), 1);
-        assert!(disk.read_sectors(0, &mut buf));
+        assert!(disk.read_sectors(0, &mut buf).unwrap());
         assert_eq!(&buf[0..512], &a);
         assert_eq!(&buf[512..1024], &[0u8; 512]);
         assert_eq!(&buf[1024..1536], &c);
@@ -3649,9 +3676,9 @@ mod tests {
         let mut pages = MemPages::default();
         let durable = [0x11u8; BLOCK_SIZE];
         let volatile = [0x22u8; SECTOR_SIZE];
-        assert!(disk.write_sectors(8, &durable, false));
+        assert!(disk.write_sectors(8, &durable, false).unwrap());
         disk.flush().unwrap();
-        assert!(disk.write_sectors(9, &volatile, false));
+        assert!(disk.write_sectors(9, &volatile, false).unwrap());
 
         let snap = disk.snapshot_to_pages(&mut pages).unwrap();
         assert!(!snap.committed_hashes.is_empty());
@@ -3662,14 +3689,14 @@ mod tests {
         restored.restore_from_pages(&snap, &pages).unwrap();
 
         let mut out = [0u8; BLOCK_SIZE];
-        assert!(restored.read_sectors(8, &mut out));
+        assert!(restored.read_sectors(8, &mut out).unwrap());
         assert_eq!(&out[0..512], &[0x11u8; 512]);
         assert_eq!(&out[512..1024], &[0x22u8; 512]);
         assert_eq!(&out[1024..], &[0x11u8; 3072]);
 
         // Power loss on restored disk drops the volatile overwrite of sector 9.
         assert_eq!(restored.on_power_loss().unwrap(), 1);
-        assert!(restored.read_sectors(8, &mut out));
+        assert!(restored.read_sectors(8, &mut out).unwrap());
         assert_eq!(out, durable);
     }
 
@@ -3677,7 +3704,7 @@ mod tests {
     fn checkpoint_rewinds_and_truncates_backing_file_to_reclaim_space() {
         let mut disk = VirtualDisk::new(16);
         let base_data = vec![0x42u8; BLOCK_SIZE * 16]; // 64 KiB
-        assert!(disk.write_sectors(0, &base_data, false));
+        assert!(disk.write_sectors(0, &base_data, false).unwrap());
         disk.flush().unwrap();
         let root_len = disk.backing_file_bytes();
         assert_eq!(root_len, (BLOCK_SIZE * 16) as u64);
@@ -3686,7 +3713,7 @@ mod tests {
 
         // Branch writes 2 MiB (512 blocks) of new data and overwrites block 0.
         let branch_data = vec![0x99u8; BLOCK_SIZE * 512];
-        assert!(disk.write_sectors(0, &branch_data, false));
+        assert!(disk.write_sectors(0, &branch_data, false).unwrap());
         disk.flush().unwrap();
         assert!(disk.backing_file_bytes() > root_len + (BLOCK_SIZE * 256) as u64);
 
@@ -3695,10 +3722,10 @@ mod tests {
         assert_eq!(disk.backing_file_bytes(), root_len);
 
         let mut out = vec![0u8; BLOCK_SIZE * 16];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, base_data);
         let mut tail = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(16 * SECTORS_PER_BLOCK, &mut tail));
+        assert!(disk.read_sectors(16 * SECTORS_PER_BLOCK, &mut tail).unwrap());
         assert_eq!(tail, [0u8; BLOCK_SIZE]);
     }
 
@@ -3706,14 +3733,14 @@ mod tests {
     fn steady_state_overwrites_reuse_slots_without_growing_backing_file() {
         let mut disk = VirtualDisk::new(8);
         let payload = vec![0x5Au8; BLOCK_SIZE * 32]; // 128 KiB
-        assert!(disk.write_sectors(0, &payload, false));
+        assert!(disk.write_sectors(0, &payload, false).unwrap());
         disk.flush().unwrap();
         let initial_len = disk.backing_file_bytes();
 
         // Overwrite the same 128 KiB region 20 times (2.5 MiB total writes).
         for iter in 0u8..20 {
             let p = vec![iter.wrapping_add(1); BLOCK_SIZE * 32];
-            assert!(disk.write_sectors(0, &p, false));
+            assert!(disk.write_sectors(0, &p, false).unwrap());
             disk.flush().unwrap();
         }
         // Backing file must stay bounded (at most ~2x live size during double-buffering
@@ -3725,19 +3752,19 @@ mod tests {
             initial_len
         );
         let mut check = vec![0u8; BLOCK_SIZE * 32];
-        assert!(disk.read_sectors(0, &mut check));
+        assert!(disk.read_sectors(0, &mut check).unwrap());
         assert_eq!(check, vec![20u8; BLOCK_SIZE * 32]);
     }
 
     #[test]
     fn multiverse_checkpoint_pins_protect_newer_checkpoints_and_reclaim_on_drop() {
         let mut disk = VirtualDisk::new(8);
-        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
         let cp1 = disk.checkpoint();
         let len1 = disk.backing_file_bytes();
 
-        assert!(disk.write_sectors(0, &[0x22u8; BLOCK_SIZE * 8], false));
+        assert!(disk.write_sectors(0, &[0x22u8; BLOCK_SIZE * 8], false).unwrap());
         disk.flush().unwrap();
         let cp2 = disk.checkpoint();
         let len2 = disk.backing_file_bytes();
@@ -3750,7 +3777,7 @@ mod tests {
         // Rewinding to cp2 still reads cp2's exact bytes!
         disk.rewind(&cp2);
         let mut out = [0u8; BLOCK_SIZE * 8];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [0x22u8; BLOCK_SIZE * 8]);
 
         // Once cp2 is dropped, rewinding to cp1 reclaims down to len1!
@@ -3758,7 +3785,7 @@ mod tests {
         disk.rewind(&cp1);
         assert_eq!(disk.backing_file_bytes(), len1);
         let mut b0 = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(0, &mut b0));
+        assert!(disk.read_sectors(0, &mut b0).unwrap());
         assert_eq!(b0, [0x11u8; BLOCK_SIZE]);
     }
 
@@ -3783,15 +3810,15 @@ mod tests {
         // Reads fall through to base image with zero backing-file usage.
         assert_eq!(disk.backing_file_bytes(), 0);
         let mut out = vec![0u8; BLOCK_SIZE * 2];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[..BLOCK_SIZE], &[0x77u8; BLOCK_SIZE]);
         assert_eq!(&out[BLOCK_SIZE..], &[0x88u8; BLOCK_SIZE]);
 
         // Overwrite block 0 with all-zeros: shadows base image without using backing space!
-        assert!(disk.write_sectors(0, &[0u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[0u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
         assert_eq!(disk.backing_file_bytes(), 0);
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[..BLOCK_SIZE], &[0u8; BLOCK_SIZE]);
         assert_eq!(&out[BLOCK_SIZE..], &[0x88u8; BLOCK_SIZE]);
 
@@ -3804,7 +3831,7 @@ mod tests {
         let snap = disk.snapshot_to_pages(&mut pages).unwrap();
         let mut restored = VirtualDisk::new(1);
         restored.restore_from_pages(&snap, &pages).unwrap();
-        assert!(restored.read_sectors(0, &mut out));
+        assert!(restored.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[..BLOCK_SIZE], &[0u8; BLOCK_SIZE]);
         assert_eq!(&out[BLOCK_SIZE..], &[0x88u8; BLOCK_SIZE]);
 
@@ -3832,8 +3859,8 @@ mod tests {
 
         // Commit initial pattern 0x11 on sectors 0..32.
         let init = [0x11u8; SECTOR_SIZE * 32];
-        assert!(d1.write_sectors(0, &init, true));
-        assert!(d2.write_sectors(0, &init, true));
+        assert!(d1.write_sectors(0, &init, true).unwrap());
+        assert!(d2.write_sectors(0, &init, true).unwrap());
 
         // Sample delays + EIO decisions and verify identical determinism.
         let delays1: Vec<u64> = (0..16).map(|_| d1.sample_io_delay_ns(250)).collect();
@@ -3848,8 +3875,8 @@ mod tests {
 
         // Write 32 uncommitted sectors of 0xEE and simulate sudden power loss.
         let dirty = [0xEEu8; SECTOR_SIZE * 32];
-        assert!(d1.write_sectors(0, &dirty, false));
-        assert!(d2.write_sectors(0, &dirty, false));
+        assert!(d1.write_sectors(0, &dirty, false).unwrap());
+        assert!(d2.write_sectors(0, &dirty, false).unwrap());
 
         let drop1 = d1.on_power_loss().unwrap();
         let drop2 = d2.on_power_loss().unwrap();
@@ -3857,8 +3884,8 @@ mod tests {
 
         let mut out1 = [0u8; SECTOR_SIZE * 32];
         let mut out2 = [0u8; SECTOR_SIZE * 32];
-        assert!(d1.read_sectors(0, &mut out1));
-        assert!(d2.read_sectors(0, &mut out2));
+        assert!(d1.read_sectors(0, &mut out1).unwrap());
+        assert!(d2.read_sectors(0, &mut out2).unwrap());
         assert_eq!(out1, out2);
 
         let s1 = d1.stats();
@@ -3913,7 +3940,7 @@ mod tests {
         .unwrap();
 
         // Buffer a 1-sector partial write (byte 7) over the base image (byte 9).
-        assert!(disk.write_sectors(0, &[7u8; SECTOR_SIZE], false));
+        assert!(disk.write_sectors(0, &[7u8; SECTOR_SIZE], false).unwrap());
         assert_eq!(disk.stats().dirty_sectors, 1);
 
         // Truncate the base file to 0 so reading the committed base block fails.
@@ -3926,13 +3953,13 @@ mod tests {
         // Restore the base file; dirty sector 0 must still hold 7 and flush cleanly!
         fs::write(&tmp, vec![9u8; BLOCK_SIZE]).unwrap();
         let mut sec = [0u8; SECTOR_SIZE];
-        assert!(disk.read_sectors(0, &mut sec));
+        assert!(disk.read_sectors(0, &mut sec).unwrap());
         assert_eq!(sec, [7u8; SECTOR_SIZE]);
         disk.flush().unwrap();
         assert_eq!(disk.stats().flushes, 1);
         assert_eq!(disk.stats().dirty_sectors, 0);
         let mut blk = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(0, &mut blk));
+        assert!(disk.read_sectors(0, &mut blk).unwrap());
         assert_eq!(&blk[..SECTOR_SIZE], &[7u8; SECTOR_SIZE]);
         assert_eq!(&blk[SECTOR_SIZE..], &[9u8; BLOCK_SIZE - SECTOR_SIZE]);
 
@@ -3945,33 +3972,33 @@ mod tests {
         let mut pages = MemPages::default();
 
         // Checkpoint 1 with byte 1.
-        assert!(disk.write_sectors(0, &[1u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[1u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
         let cp1 = disk.checkpoint();
 
         // Write byte 2 and take a snapshot.
-        assert!(disk.write_sectors(0, &[2u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[2u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
         let snap2 = disk.snapshot_to_pages(&mut pages).unwrap();
 
         // Write byte 3, then attempt restoring a snapshot with a missing page ->
         // must error AND leave byte 3 intact!
-        assert!(disk.write_sectors(0, &[3u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[3u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
         let empty_pages = MemPages::default();
         assert!(disk.restore_from_pages(&snap2, &empty_pages).is_err());
         let mut out = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [3u8; BLOCK_SIZE]);
 
         // Now restore snap2 cleanly (switches to a new backing generation),
         // then rewind back to cp1 -> must read byte 1, NOT byte 2!
         disk.restore_from_pages(&snap2, &pages).unwrap();
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [2u8; BLOCK_SIZE]);
 
         disk.rewind(&cp1);
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [1u8; BLOCK_SIZE]);
     }
 
@@ -4030,7 +4057,7 @@ mod tests {
     fn repeated_checkpoint_rewind_drop_preserves_holes_and_bounds_backing_file() {
         let mut disk = VirtualDisk::new(4);
         for iter in 0u8..100 {
-            assert!(disk.write_sectors(0, &[iter.wrapping_add(1); BLOCK_SIZE], false));
+            assert!(disk.write_sectors(0, &[iter.wrapping_add(1); BLOCK_SIZE], false).unwrap());
             disk.flush().unwrap();
             let cp = disk.checkpoint();
             disk.rewind(&cp);
@@ -4042,7 +4069,7 @@ mod tests {
             disk.backing_file_bytes()
         );
         let mut out = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [100u8; BLOCK_SIZE]);
     }
 
@@ -4051,7 +4078,7 @@ mod tests {
     fn rewinding_disk_to_another_disks_checkpoint_panics() {
         let mut disk_a = VirtualDisk::new(2);
         let mut disk_b = VirtualDisk::new(2);
-        assert!(disk_a.write_sectors(0, &[1u8; BLOCK_SIZE], true));
+        assert!(disk_a.write_sectors(0, &[1u8; BLOCK_SIZE], true).unwrap());
         let cp_a = disk_a.checkpoint();
         disk_b.rewind(&cp_a);
     }
@@ -4075,7 +4102,7 @@ mod tests {
         )
         .unwrap();
         // Buffer sector 1 (offset 512..1024) with 0x55 while sector 0 stays on base (0x99).
-        assert!(disk.write_sectors(1, &[0x55u8; SECTOR_SIZE], false));
+        assert!(disk.write_sectors(1, &[0x55u8; SECTOR_SIZE], false).unwrap());
 
         // Truncate base file to 512 bytes so sector 0 is readable on base, sector 1 is
         // buffered in overlay, and sectors 2..8 on base are unreadable!
@@ -4083,16 +4110,16 @@ mod tests {
 
         // Reading only buffered sector 1 succeeds.
         let mut sec = [0u8; SECTOR_SIZE];
-        assert!(disk.read_sectors(1, &mut sec));
+        assert!(disk.read_sectors(1, &mut sec).unwrap());
         assert_eq!(sec, [0x55u8; SECTOR_SIZE]);
 
         // Reading only clean base sector 0 succeeds (#863).
-        assert!(disk.read_sectors(0, &mut sec));
+        assert!(disk.read_sectors(0, &mut sec).unwrap());
         assert_eq!(sec, [0x99u8; SECTOR_SIZE]);
 
         // Reading combined clean sector 0 + dirty sector 1 succeeds (#863).
         let mut pair = [0u8; SECTOR_SIZE * 2];
-        assert!(disk.read_sectors(0, &mut pair));
+        assert!(disk.read_sectors(0, &mut pair).unwrap());
         assert_eq!(&pair[..SECTOR_SIZE], &[0x99u8; SECTOR_SIZE]);
         assert_eq!(&pair[SECTOR_SIZE..], &[0x55u8; SECTOR_SIZE]);
 
@@ -4103,10 +4130,10 @@ mod tests {
     fn pinned_overwrites_reclaim_deferred_slots_without_quadratic_scans() {
         let mut disk = VirtualDisk::new(32);
         let init = vec![1u8; BLOCK_SIZE * 512];
-        assert!(disk.write_sectors(0, &init, true));
+        assert!(disk.write_sectors(0, &init, true).unwrap());
         let cp = disk.checkpoint();
         for b in 0u64..512 {
-            assert!(disk.write_sectors(b * SECTORS_PER_BLOCK, &[2u8; BLOCK_SIZE], true));
+            assert!(disk.write_sectors(b * SECTORS_PER_BLOCK, &[2u8; BLOCK_SIZE], true).unwrap());
         }
         assert_eq!(disk.free_bitmap.count(), 512);
         assert!(!disk.free_bitmap.has_reusable(disk.backing.max_live_pin()));
@@ -4114,7 +4141,7 @@ mod tests {
         assert!(disk.free_bitmap.has_reusable(disk.backing.max_live_pin()));
         // Next write pops one reclaimed slot from free_bitmap without growing backing file.
         let len_before = disk.backing_file_bytes();
-        assert!(disk.write_sectors(0, &[3u8; BLOCK_SIZE], true));
+        assert!(disk.write_sectors(0, &[3u8; BLOCK_SIZE], true).unwrap());
         assert_eq!(disk.backing_file_bytes(), len_before);
         assert_eq!(disk.free_bitmap.count(), 512);
     }
@@ -4126,18 +4153,18 @@ mod tests {
         for iter in 0u32..1000 {
             let mut blk = [0u8; BLOCK_SIZE];
             blk[..4].copy_from_slice(&iter.to_le_bytes());
-            assert!(disk.write_sectors(0, &blk, true));
+            assert!(disk.write_sectors(0, &blk, true).unwrap());
             cps.push(disk.checkpoint());
         }
         // Rewind to the first checkpoint and verify exact bytes.
         disk.rewind(&cps[0]);
         let mut out = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[..4], &0u32.to_le_bytes());
         // Drop all checkpoints and verify next write reclaims old slots without growing.
         let peak = disk.backing_file_bytes();
         cps.clear();
-        assert!(disk.write_sectors(0, &[0xAB; BLOCK_SIZE], true));
+        assert!(disk.write_sectors(0, &[0xAB; BLOCK_SIZE], true).unwrap());
         assert_eq!(disk.backing_file_bytes(), peak);
     }
 
@@ -4163,11 +4190,11 @@ mod tests {
         })
         .unwrap();
         // Commit 1 MiB, then zero it to create 1 MiB of holes (#1016).
-        assert!(disk.write_sectors(0, &vec![0x33u8; 1024 * 1024], true));
-        assert!(disk.write_sectors(0, &vec![0u8; 1024 * 1024], true));
+        assert!(disk.write_sectors(0, &vec![0x33u8; 1024 * 1024], true).unwrap());
+        assert!(disk.write_sectors(0, &vec![0u8; 1024 * 1024], true).unwrap());
         // Now commit block 0 with 0x11 and buffer sector 1 with 0x22.
-        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true));
-        assert!(disk.write_sectors(1, &[0x22u8; SECTOR_SIZE], false));
+        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true).unwrap());
+        assert!(disk.write_sectors(1, &[0x22u8; SECTOR_SIZE], false).unwrap());
 
         // Rename the live base file before exporting (#1015).
         fs::rename(&base_path, &renamed_base).unwrap();
@@ -4186,12 +4213,12 @@ mod tests {
         assert_eq!(imported.backing_file_bytes(), (BLOCK_SIZE * 2) as u64);
 
         let mut out = [0u8; BLOCK_SIZE];
-        assert!(imported.read_sectors(0, &mut out));
+        assert!(imported.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[..SECTOR_SIZE], &[0x11u8; SECTOR_SIZE]);
         assert_eq!(&out[SECTOR_SIZE..SECTOR_SIZE * 2], &[0x22u8; SECTOR_SIZE]);
         // Block 1 was zero-shadowed; let's verify power loss restores 0x11 on block 0.
         assert_eq!(imported.on_power_loss().unwrap(), 1);
-        assert!(imported.read_sectors(0, &mut out));
+        assert!(imported.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [0x11u8; BLOCK_SIZE]);
 
         let _ = fs::remove_file(&renamed_base);
@@ -4201,7 +4228,7 @@ mod tests {
     fn duplicate_dirty_block_in_snapshot_is_rejected() {
         let mut disk = VirtualDisk::new(2);
         let mut pages = MemPages::default();
-        assert!(disk.write_sectors(0, &[0u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[0u8; BLOCK_SIZE], false).unwrap());
         let mut snap = disk.snapshot_to_pages(&mut pages).unwrap();
         snap.dirty_hashes.push(snap.dirty_hashes[0]);
         let err = disk
@@ -4228,7 +4255,7 @@ mod tests {
         fs::write(&tmp, vec![0x22u8; BLOCK_SIZE]).unwrap();
         disk.rewind(&cp);
         let mut out = [0u8; SECTOR_SIZE];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [0x11u8; SECTOR_SIZE]);
         let _ = fs::remove_file(&tmp);
     }
@@ -4236,7 +4263,7 @@ mod tests {
     #[test]
     fn ephemeral_dropped_checkpoints_reclaim_slots_across_overwrites() {
         let mut disk = VirtualDisk::new(4);
-        assert!(disk.write_sectors(0, &[1u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[1u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
 
         // Repeatedly create and immediately drop a checkpoint before overwriting
@@ -4244,7 +4271,7 @@ mod tests {
         for iter in 0u8..100 {
             let cp = disk.checkpoint();
             drop(cp);
-            assert!(disk.write_sectors(0, &[iter.wrapping_add(2); BLOCK_SIZE], false));
+            assert!(disk.write_sectors(0, &[iter.wrapping_add(2); BLOCK_SIZE], false).unwrap());
             disk.flush().unwrap();
         }
         assert!(
@@ -4253,20 +4280,20 @@ mod tests {
             disk.backing_file_bytes()
         );
         let mut out = [0u8; BLOCK_SIZE];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [101u8; BLOCK_SIZE]);
     }
 
     #[test]
     fn corrupt_bytes_updates_committed_and_overlapping_dirty_without_changing_stats() {
         let mut disk = VirtualDisk::new(2);
-        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], false));
+        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], false).unwrap());
         disk.flush().unwrap();
         // Also buffer sector 0 with 0x22.
-        assert!(disk.write_sectors(0, &[0x22u8; SECTOR_SIZE], false));
+        assert!(disk.write_sectors(0, &[0x22u8; SECTOR_SIZE], false).unwrap());
         let stats_before = disk.stats();
 
-        assert!(disk.corrupt_bytes(510, &[0xDE, 0xAD, 0xBE, 0xEF]));
+        assert!(disk.corrupt_bytes(510, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap());
         let stats_after = disk.stats();
         assert_eq!(stats_after.writes, stats_before.writes);
         assert_eq!(stats_after.flushes, stats_before.flushes);
@@ -4275,14 +4302,14 @@ mod tests {
         // Before power loss: sector 0 is dirty (0x22) with bytes 510..512 corrupted to DE AD;
         // sector 1 is committed (0x11) with bytes 512..514 corrupted to BE EF.
         let mut out = [0u8; SECTOR_SIZE * 2];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[510..514], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(out[0], 0x22);
         assert_eq!(out[514], 0x11);
 
         // After power loss: sector 0 reverts to committed (0x11) PLUS bytes 510..514 = DE AD BE EF!
         assert_eq!(disk.on_power_loss().unwrap(), 1);
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(&out[510..514], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(out[0], 0x11);
         assert_eq!(out[514], 0x11);
@@ -4446,7 +4473,7 @@ mod tests {
             disk.assert_invariants();
             let mut got = vec![0u8; DISK_BYTES];
             assert!(
-                disk.read_sectors(0, &mut got),
+                disk.read_sectors(0, &mut got).unwrap(),
                 "step {step}: full disk read failed"
             );
             assert_eq!(got, visible, "step {step}: visible disk bytes diverged from model");
@@ -4472,7 +4499,7 @@ mod tests {
                         }
                     }
                     let byte_off = start_sec * SECTOR_SIZE;
-                    assert!(disk.write_sectors(start_sec as u64, &payload, fua));
+                    assert!(disk.write_sectors(start_sec as u64, &payload, fua).unwrap());
                     visible_model[byte_off..byte_off + payload.len()].copy_from_slice(&payload);
                     if fua {
                         committed_model[byte_off..byte_off + payload.len()]
@@ -4485,7 +4512,7 @@ mod tests {
                 45..=52 => {
                     let fua = (splitmix64_next(&mut rng) & 1) == 1;
                     assert!(
-                        !disk.write_sectors(disk.sectors() - 1, &[0xEEu8; SECTOR_SIZE * 2], fua),
+                        !disk.write_sectors(disk.sectors() - 1, &[0xEEu8; SECTOR_SIZE * 2], fua).unwrap(),
                         "step {step}: out-of-bounds write must fail"
                     );
                     check_state(&mut disk, &visible_model, step);
@@ -4502,7 +4529,7 @@ mod tests {
                     disk.assert_invariants();
 
                     let mut after = vec![0u8; DISK_BYTES];
-                    assert!(disk.read_sectors(0, &mut after));
+                    assert!(disk.read_sectors(0, &mut after).unwrap());
                     for sec in 0..NUM_SECTORS {
                         let s = sec * SECTOR_SIZE;
                         let e = s + SECTOR_SIZE;
@@ -4592,7 +4619,7 @@ mod tests {
                     let bytes: Vec<u8> = (0..len)
                         .map(|i| ((step + i) as u8).wrapping_mul(17).max(1))
                         .collect();
-                    assert!(disk.corrupt_bytes(off as u64, &bytes));
+                    assert!(disk.corrupt_bytes(off as u64, &bytes).unwrap());
                     committed_model[off..off + len].copy_from_slice(&bytes);
                     visible_model[off..off + len].copy_from_slice(&bytes);
                 }
@@ -4611,12 +4638,12 @@ mod tests {
                     imported.assert_invariants();
                     // Verify visible bytes before power loss AND committed bytes after power loss.
                     let mut got_vis = vec![0u8; DISK_BYTES];
-                    assert!(imported.read_sectors(0, &mut got_vis));
+                    assert!(imported.read_sectors(0, &mut got_vis).unwrap());
                     assert_eq!(got_vis, visible_model, "step {step}: transfer visible mismatch");
                     imported.on_power_loss().unwrap();
                     imported.assert_invariants();
                     let mut got_com = vec![0u8; DISK_BYTES];
-                    assert!(imported.read_sectors(0, &mut got_com));
+                    assert!(imported.read_sectors(0, &mut got_com).unwrap());
                     assert_eq!(
                         got_com, committed_model,
                         "step {step}: transfer committed mismatch"
@@ -4661,10 +4688,10 @@ mod tests {
         // Overwrite the host base file in place; guest reads and rewind must stay sealed.
         fs::write(&base_path, vec![34u8; BLOCK_SIZE]).unwrap();
         let mut out = [0u8; SECTOR_SIZE];
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [17u8; SECTOR_SIZE]);
         disk.rewind(&cp);
-        assert!(disk.read_sectors(0, &mut out));
+        assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [17u8; SECTOR_SIZE]);
 
         let _ = fs::remove_dir_all(&dir);
@@ -4690,9 +4717,9 @@ mod tests {
         let secret = [0xA7u8; SECTOR_SIZE];
         let mut full_block = [0x33u8; BLOCK_SIZE];
         full_block[..SECTOR_SIZE].copy_from_slice(&secret);
-        assert!(disk.write_sectors(0, &full_block, false));
+        assert!(disk.write_sectors(0, &full_block, false).unwrap());
         // FUA-overwrite sector 0 so sector 0 leaves the dirty mask while sectors 1..8 stay dirty.
-        assert!(disk.write_sectors(0, &[0x55u8; SECTOR_SIZE], true));
+        assert!(disk.write_sectors(0, &[0x55u8; SECTOR_SIZE], true).unwrap());
         let xfer1 = dir.join("xfer-privacy.bin");
         disk.export_transfer_file(&xfer1).unwrap();
         let raw = fs::read(&xfer1).unwrap();
@@ -4715,7 +4742,7 @@ mod tests {
         let mut imported = VirtualDisk::import_transfer_file(&xfer1, Some(&dir)).unwrap();
         imported.assert_invariants();
         let mut check = [0u8; BLOCK_SIZE];
-        assert!(imported.read_sectors(0, &mut check));
+        assert!(imported.read_sectors(0, &mut check).unwrap());
         assert_eq!(&check[..SECTOR_SIZE], &[0x55u8; SECTOR_SIZE]);
         assert_eq!(&check[SECTOR_SIZE..], &[0x33u8; BLOCK_SIZE - SECTOR_SIZE]);
 
@@ -4736,7 +4763,7 @@ mod tests {
             VirtualDisk::import_transfer_file(&xfer_empty, Some(&dir)).unwrap();
         imported_empty.assert_invariants();
         let mut z = [0xFFu8; SECTOR_SIZE];
-        assert!(imported_empty.read_sectors(0, &mut z));
+        assert!(imported_empty.read_sectors(0, &mut z).unwrap());
         assert_eq!(z, [0u8; SECTOR_SIZE]);
 
         // 4. Corrupting a copy of a base-backed transfer must NOT delete the
@@ -4776,7 +4803,7 @@ mod tests {
             VirtualDisk::import_transfer_file(&xfer_orig, Some(&dir)).unwrap();
         imported_base.assert_invariants();
         let mut b = [0u8; SECTOR_SIZE];
-        assert!(imported_base.read_sectors(0, &mut b));
+        assert!(imported_base.read_sectors(0, &mut b).unwrap());
         assert_eq!(b, [0x44u8; SECTOR_SIZE]);
 
         let _ = fs::remove_dir_all(&dir);
@@ -4795,8 +4822,8 @@ mod tests {
         }
 
         let mut disk = VirtualDisk::new(2);
-        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true));
-        assert!(disk.write_sectors(8, &[0x22u8; BLOCK_SIZE], true));
+        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true).unwrap());
+        assert!(disk.write_sectors(8, &[0x22u8; BLOCK_SIZE], true).unwrap());
         let mut short = ShortPages;
         assert!(
             disk.snapshot_to_pages(&mut short).is_err(),
@@ -4804,8 +4831,8 @@ mod tests {
         );
 
         let mut dirty_only = VirtualDisk::new(2);
-        assert!(dirty_only.write_sectors(0, &[0x33u8; BLOCK_SIZE], false));
-        assert!(dirty_only.write_sectors(8, &[0x44u8; BLOCK_SIZE], false));
+        assert!(dirty_only.write_sectors(0, &[0x33u8; BLOCK_SIZE], false).unwrap());
+        assert!(dirty_only.write_sectors(8, &[0x44u8; BLOCK_SIZE], false).unwrap());
         assert!(
             dirty_only.snapshot_to_pages(&mut short).is_err(),
             "dirty batch must reject short put_all hash count (#1162)"
@@ -4837,10 +4864,10 @@ mod tests {
         let zero_block = [0u8; BLOCK_SIZE];
         let count = (XFER_STREAM_CHUNK_RECORDS as u64) + 512;
         for blk in 0..count {
-            assert!(disk.write_sectors(blk * 8, &zero_block, true));
+            assert!(disk.write_sectors(blk * 8, &zero_block, true).unwrap());
         }
-        assert!(disk.write_sectors(count * 8, &[0x9Au8; BLOCK_SIZE], true));
-        assert!(disk.write_sectors((count + 1) * 8, &[0x5Bu8; SECTOR_SIZE], false));
+        assert!(disk.write_sectors(count * 8, &[0x9Au8; BLOCK_SIZE], true).unwrap());
+        assert!(disk.write_sectors((count + 1) * 8, &[0x5Bu8; SECTOR_SIZE], false).unwrap());
 
         // Put transfer file in a non-private `0o755` directory to exercise the
         // full-content hash check path on ClonedFile (#1167).
@@ -4855,12 +4882,12 @@ mod tests {
         assert_eq!(imported.capacity_bytes(), 16 * 1024 * 1024 * 1024);
         assert_eq!(imported.committed.len(), count + 1);
         let mut buf = [0u8; BLOCK_SIZE];
-        assert!(imported.read_sectors(0, &mut buf));
+        assert!(imported.read_sectors(0, &mut buf).unwrap());
         assert_eq!(buf, [0u8; BLOCK_SIZE]);
-        assert!(imported.read_sectors(count * 8, &mut buf));
+        assert!(imported.read_sectors(count * 8, &mut buf).unwrap());
         assert_eq!(buf, [0x9Au8; BLOCK_SIZE]);
         let mut sec = [0u8; SECTOR_SIZE];
-        assert!(imported.read_sectors((count + 1) * 8, &mut sec));
+        assert!(imported.read_sectors((count + 1) * 8, &mut sec).unwrap());
         assert_eq!(sec, [0x5Bu8; SECTOR_SIZE]);
 
         // 2. DiskSnapshot with `base_image` but missing `base_image_hash` (or
@@ -4892,8 +4919,8 @@ mod tests {
         let zeros = vec![0u8; 1024 * 1024];
         let mut cp = Some(disk.checkpoint());
         for _ in 0..64 {
-            assert!(disk.write_sectors(0, &one_mib, true));
-            assert!(disk.write_sectors(0, &zeros, true));
+            assert!(disk.write_sectors(0, &one_mib, true).unwrap());
+            assert!(disk.write_sectors(0, &zeros, true).unwrap());
             drop(cp.take());
             cp = Some(disk.checkpoint());
             assert_eq!(disk.backing_file_bytes(), 0);
@@ -4909,14 +4936,14 @@ mod tests {
         let tail_sec = 255 * SECTORS_PER_BLOCK;
         let front_bytes = vec![0x3Cu8; 255 * BLOCK_SIZE];
         let front_zeros = vec![0u8; 255 * BLOCK_SIZE];
-        assert!(frag.write_sectors(0, &front_bytes, true));
-        assert!(frag.write_sectors(tail_sec, &[0x7Eu8; BLOCK_SIZE], true));
-        assert!(frag.write_sectors(0, &front_zeros, true));
+        assert!(frag.write_sectors(0, &front_bytes, true).unwrap());
+        assert!(frag.write_sectors(tail_sec, &[0x7Eu8; BLOCK_SIZE], true).unwrap());
+        assert!(frag.write_sectors(0, &front_zeros, true).unwrap());
         let mut frag_cp = Some(frag.checkpoint());
         for cycle in 0u8..16 {
             let pat = vec![cycle.wrapping_add(1); 255 * BLOCK_SIZE];
-            assert!(frag.write_sectors(0, &pat, true));
-            assert!(frag.write_sectors(0, &front_zeros, true));
+            assert!(frag.write_sectors(0, &pat, true).unwrap());
+            assert!(frag.write_sectors(0, &front_zeros, true).unwrap());
             drop(frag_cp.take());
             frag_cp = Some(frag.checkpoint());
             assert!(
@@ -4927,7 +4954,7 @@ mod tests {
             frag.assert_invariants();
         }
         let mut tail_out = [0u8; BLOCK_SIZE];
-        assert!(frag.read_sectors(tail_sec, &mut tail_out));
+        assert!(frag.read_sectors(tail_sec, &mut tail_out).unwrap());
         assert_eq!(tail_out, [0x7Eu8; BLOCK_SIZE]);
     }
 
@@ -4946,7 +4973,7 @@ mod tests {
             partial_flush_on_crash_ppm: 1_000_000,
             ..DiskFaultConfig::default()
         });
-        assert!(disk.write_sectors(0, &[0x64u8; SECTOR_SIZE], false));
+        assert!(disk.write_sectors(0, &[0x64u8; SECTOR_SIZE], false).unwrap());
         let pre_stats = disk.stats();
         let pre_rng = disk.rng_state;
 
@@ -4974,7 +5001,7 @@ mod tests {
         assert_eq!(disk.stats(), pre_stats);
         assert_eq!(disk.rng_state, pre_rng);
         let mut sec = [0u8; SECTOR_SIZE];
-        assert!(disk.read_sectors(0, &mut sec));
+        assert!(disk.read_sectors(0, &mut sec).unwrap());
         assert_eq!(sec, [0x64u8; SECTOR_SIZE]);
         disk.assert_invariants();
 
@@ -4983,9 +5010,187 @@ mod tests {
         assert_eq!(disk.on_power_loss().unwrap(), 0);
         assert_eq!(disk.stats().partial_flushed_on_crash, 1);
         assert_eq!(disk.stats().dirty_dropped_on_crash, 0);
-        assert!(disk.read_sectors(0, &mut sec));
+        assert!(disk.read_sectors(0, &mut sec).unwrap());
         assert_eq!(sec, [0x64u8; SECTOR_SIZE]);
         disk.assert_invariants();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_io_errors_propagate_from_read_write_and_corrupt_without_mutating_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-disk-host-ioerr-{}-{}",
+            std::process::id(),
+            NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.img");
+        fs::write(&base_path, vec![0x31u8; BLOCK_SIZE * 4]).unwrap();
+
+        let mut disk = VirtualDisk::open_unsealed_for_test(DiskOptions {
+            capacity_bytes: 1024 * 1024,
+            base_image: Some(base_path.clone()),
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .unwrap();
+
+        // 1. Guest validation errors return Ok(false), never Err.
+        let mut bad_len = [0u8; 100];
+        assert!(!disk.read_sectors(0, &mut []).unwrap());
+        assert!(!disk.read_sectors(0, &mut bad_len).unwrap());
+        assert!(!disk.read_sectors(u64::MAX, &mut [0u8; SECTOR_SIZE]).unwrap());
+        assert!(!disk.read_sectors(disk.sectors(), &mut [0u8; SECTOR_SIZE]).unwrap());
+
+        assert!(!disk.write_sectors(0, &[], false).unwrap());
+        assert!(!disk.write_sectors(0, &bad_len, false).unwrap());
+        assert!(!disk.write_sectors(u64::MAX, &[0u8; SECTOR_SIZE], false).unwrap());
+        assert!(!disk.write_sectors(disk.sectors(), &[0u8; SECTOR_SIZE], true).unwrap());
+
+        assert!(!disk.corrupt_bytes(u64::MAX, &[1]).unwrap());
+        assert!(!disk.corrupt_bytes(disk.capacity_bytes(), &[1]).unwrap());
+        assert!(disk.corrupt_bytes(0, &[]).unwrap());
+
+        // Seed block 0 (committed) and block 1 (dirty) so both overlay and base paths exist.
+        assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true).unwrap());
+        assert!(disk.write_sectors(8, &[0x22u8; BLOCK_SIZE], false).unwrap());
+        // Create a recycled free slot so freelist CoW write path is also exercised later.
+        assert!(disk.write_sectors(0, &[0x12u8; BLOCK_SIZE], true).unwrap());
+        let stats_before_base_err = disk.stats();
+
+        // 2. Truncated base image causes Err on aligned read, unaligned read, partial FUA write,
+        //    and corrupt_bytes touching an unmapped base block.
+        fs::write(&base_path, []).unwrap();
+        let mut blk_buf = [0u8; BLOCK_SIZE];
+        let mut sec_buf = [0u8; SECTOR_SIZE];
+        assert!(
+            disk.read_sectors(16, &mut blk_buf).is_err(),
+            "aligned base read error must return Err"
+        );
+        assert!(
+            disk.read_sectors(17, &mut sec_buf).is_err(),
+            "unaligned base read error must return Err"
+        );
+        assert!(
+            disk.write_sectors(17, &[0x44u8; SECTOR_SIZE], true).is_err(),
+            "partial FUA write reading truncated base must return Err"
+        );
+        assert!(
+            disk.corrupt_bytes((BLOCK_SIZE * 2) as u64, &[0x99; 4]).is_err(),
+            "corrupt_bytes reading truncated base must return Err"
+        );
+        assert_eq!(disk.stats(), stats_before_base_err);
+        disk.assert_invariants();
+
+        // Restore base image and verify base reads still work.
+        fs::write(&base_path, vec![0x31u8; BLOCK_SIZE * 4]).unwrap();
+        assert!(disk.read_sectors(16, &mut blk_buf).unwrap());
+        assert_eq!(blk_buf, [0x31u8; BLOCK_SIZE]);
+
+        // 3. Truncated (empty) backing file causes Err on aligned and unaligned reads of overlay
+        //    committed and dirty blocks without advancing stats.
+        let empty_path = dir.join("empty-backing.bin");
+        fs::write(&empty_path, []).unwrap();
+        let empty_fd = File::open(&empty_path).unwrap();
+        let stats_before_backing_read = disk.stats();
+        let orig_fd = disk.swap_backing_file_for_test(empty_fd);
+
+        assert!(
+            disk.read_sectors(0, &mut blk_buf).is_err(),
+            "aligned committed backing read error must return Err"
+        );
+        assert!(
+            disk.read_sectors(1, &mut sec_buf).is_err(),
+            "unaligned committed backing read error must return Err"
+        );
+        assert!(
+            disk.read_sectors(8, &mut blk_buf).is_err(),
+            "aligned dirty backing read error must return Err"
+        );
+        assert!(
+            disk.read_sectors(9, &mut sec_buf).is_err(),
+            "unaligned dirty backing read error must return Err"
+        );
+        assert_eq!(disk.stats(), stats_before_backing_read);
+        disk.assert_invariants();
+
+        // Restore writable backing fd.
+        let _ = disk.swap_backing_file_for_test(orig_fd);
+
+        // 4. Read-only copy of backing file causes Err on aligned (freelist + append),
+        //    unaligned (buffered + FUA) writes, and corrupt_bytes without mutating state.
+        let ro_path = dir.join("ro-backing.bin");
+        let mut backing_bytes = vec![0u8; disk.log_len as usize];
+        disk.backing.file.read_exact_at(&mut backing_bytes, 0).unwrap();
+        fs::write(&ro_path, &backing_bytes).unwrap();
+        let ro_fd = File::open(&ro_path).unwrap();
+        let stats_before_ro = disk.stats();
+        let orig_fd = disk.swap_backing_file_for_test(ro_fd);
+
+        // Aligned write (freelist CoW path, since free_bitmap has a reusable slot).
+        assert!(disk.has_reusable_slot());
+        assert!(
+            disk.write_sectors(24, &[0x55u8; BLOCK_SIZE], false).is_err(),
+            "aligned freelist buffered write on RO backing must return Err"
+        );
+        assert!(
+            disk.write_sectors(24, &[0x55u8; BLOCK_SIZE], true).is_err(),
+            "aligned freelist FUA write on RO backing must return Err"
+        );
+        // Unaligned writes (buffered + FUA).
+        assert!(
+            disk.write_sectors(25, &[0x66u8; SECTOR_SIZE], false).is_err(),
+            "unaligned buffered write on RO backing must return Err"
+        );
+        assert!(
+            disk.write_sectors(25, &[0x66u8; SECTOR_SIZE], true).is_err(),
+            "unaligned FUA write on RO backing must return Err"
+        );
+        // corrupt_bytes on RO backing.
+        assert!(
+            disk.corrupt_bytes(0, &[0xDE, 0xAD]).is_err(),
+            "corrupt_bytes on RO backing must return Err"
+        );
+        assert_eq!(disk.stats(), stats_before_ro);
+        disk.assert_invariants();
+
+        // Restore writable backing, confirm prior data is intact, and verify post-error usability.
+        let _ = disk.swap_backing_file_for_test(orig_fd);
+        assert!(disk.read_sectors(0, &mut blk_buf).unwrap());
+        assert_eq!(blk_buf, [0x12u8; BLOCK_SIZE]);
+        assert!(disk.read_sectors(8, &mut blk_buf).unwrap());
+        assert_eq!(blk_buf, [0x22u8; BLOCK_SIZE]);
+
+        // Also test aligned contiguous append path (no reusable slots) on RO backing.
+        let mut fresh = VirtualDisk::open(DiskOptions {
+            capacity_bytes: 1024 * 1024,
+            base_image: None,
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .unwrap();
+        assert!(!fresh.has_reusable_slot());
+        let fresh_ro = File::open(&ro_path).unwrap();
+        let fresh_orig = fresh.swap_backing_file_for_test(fresh_ro);
+        let fresh_stats = fresh.stats();
+        assert!(
+            fresh.write_sectors(0, &[0x77u8; BLOCK_SIZE * 2], false).is_err(),
+            "aligned append buffered write on RO backing must return Err"
+        );
+        assert!(
+            fresh.write_sectors(0, &[0x77u8; BLOCK_SIZE * 2], true).is_err(),
+            "aligned append FUA write on RO backing must return Err"
+        );
+        assert_eq!(fresh.stats(), fresh_stats);
+        fresh.assert_invariants();
+        let _ = fresh.swap_backing_file_for_test(fresh_orig);
+        assert!(fresh.write_sectors(0, &[0x77u8; BLOCK_SIZE * 2], true).unwrap());
+        assert!(fresh.read_sectors(0, &mut blk_buf).unwrap());
+        assert_eq!(blk_buf, [0x77u8; BLOCK_SIZE]);
+        fresh.assert_invariants();
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -10751,7 +10751,7 @@ mod tests {
         let disk = Arc::new(Mutex::new(crate::disk::VirtualDisk::new(1)));
         {
             let mut g = disk.lock().unwrap();
-            assert!(g.write_sectors(0, &[0xAA; 512], true));
+            assert!(g.write_sectors(0, &[0xAA; 512], true).unwrap());
             g.flush().unwrap();
         }
         let mut cluster = dummy_local_cluster(Some(Arc::clone(&disk)));
@@ -10760,7 +10760,7 @@ mod tests {
         // Write new post-checkpoint bytes to sector 0.
         {
             let mut g = disk.lock().unwrap();
-            assert!(g.write_sectors(0, &[0xBB; 512], true));
+            assert!(g.write_sectors(0, &[0xBB; 512], true).unwrap());
             g.flush().unwrap();
         }
 
@@ -10775,7 +10775,7 @@ mod tests {
             "rewind targeting missing VM must fail"
         );
         let mut buf = [0u8; 512];
-        assert!(disk.lock().unwrap().read_sectors(0, &mut buf));
+        assert!(disk.lock().unwrap().read_sectors(0, &mut buf).unwrap());
         assert_eq!(
             buf, [0xBB; 512],
             "failed rewind must not have rewound disk sector 0 back to 0xAA"
