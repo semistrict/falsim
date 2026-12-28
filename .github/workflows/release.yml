@@ -360,3 +360,44 @@ jobs:
               "${assets[@]}"
             gh release edit "$TAG" --draft=false
           fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/checksums.json
+          if-no-files-found: error
+
+  publish-npm:
+    name: Publish npm package
+    needs: [check-version, publish]
+    if: needs.check-version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: npm/falsim
+
+      - name: Build Web UI and stage npm package
+        run: node tools/package-npm.mjs --no-dry-run
+
+      - name: Publish falsim to npm via OIDC Trusted Publishing
+        working-directory: npm/falsim
+        run: npm publish --provenance --access public
