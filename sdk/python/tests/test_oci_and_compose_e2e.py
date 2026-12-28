@@ -633,7 +633,8 @@ class OciAndComposeE2ETest(unittest.TestCase):
                 env=env,
             )
             chk_meta = json.loads(chk.stdout)
-            self.assertEqual(len(chk_meta["runs"]), 3)
+            self.assertEqual(len(chk_meta["schedules"]), 3)
+            self.assertEqual(chk_meta["differing"], 0)
 
             # 4. Wrong-arch local image fails closed with a clear platform diagnostic.
             bad_proc = subprocess.run(
@@ -681,7 +682,8 @@ class OciAndComposeE2ETest(unittest.TestCase):
                 if line.strip()
             ]
             build_calls = [c for c in all_calls if c and c[0] == "build"]
-            self.assertTrue(build_calls, "expected at least one docker build call")
+            self.assertGreaterEqual(len(build_calls), 2, "expected --load retry after first build")
+            self.assertIn("--load", build_calls[-1])
             self.assertIn(f"linux/{arch}", build_calls[-1])
             self.assertIn("--target", build_calls[-1])
             self.assertIn("BUILD_MODE=sim", build_calls[-1])
