@@ -1,17 +1,77 @@
-# Publishes a GitHub release for a version tag such as v0.1.0 matching VERSION.
+# Builds and publishes GitHub release archives for Linux (x86_64, aarch64) and
+# macOS Apple Silicon (aarch64, Developer ID signed and notarized when Apple
+# secrets are configured) for a version tag such as v0.2.0 matching VERSION.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release (off builds and verifies artifacts only)
+        type: boolean
+        default: false
+      tag:
+        description: Release tag name when publish is true (defaults to v<VERSION>)
+        type: string
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  check-version:
+    name: Check release version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Validate version and tag
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            publish="true"
+            if [[ "${tag#v}" != "$version" ]]; then
+              echo "tag $tag does not match VERSION ($version)" >&2
+              exit 1
+            fi
+          else
+            tag="${INPUT_TAG:-v$version}"
+            publish="${INPUT_PUBLISH:-false}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: [check-version]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            system: x86_64-linux
+            runner: ubuntu-latest
+            kernel_image: vmlinux
+          - arch: aarch64
+            system: aarch64-linux
+            runner: ubuntu-24.04-arm
+            kernel_image: Image
     steps:
       - uses: actions/checkout@v4
 
@@ -26,22 +86,225 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Check the tag against VERSION
-        run: |
-          version=$(cat VERSION)
-          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
-            echo "tag $GITHUB_REF_NAME does not match VERSION, $version" >&2
-            exit 1
-          fi
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
 
-      - name: Build the Linux x86_64 release assets
+      - name: Build Linux ${{ matrix.arch }} release assets
         run: |
+          set -euo pipefail
           nix build -L .#release -o cli
           nix build -L .#release-debug -o debug
 
-      - name: Publish the release
+      - name: Smoke-test Linux ${{ matrix.arch }} release archive
+        env:
+          SYSTEM: ${{ matrix.system }}
+          KERNEL_IMAGE: ${{ matrix.kernel_image }}
+        run: |
+          set -euo pipefail
+          archive="cli/falsim-${SYSTEM}.tar.gz"
+          smoke="$RUNNER_TEMP/smoke-${SYSTEM}"
+          mkdir -p "$smoke/root"
+          echo "ok" > "$smoke/root/ok.txt"
+          tar -xzf "$archive" -C "$smoke"
+          "$smoke/falsim-${SYSTEM}/bin/falsim" --version
+          test -f "$smoke/falsim-${SYSTEM}/share/falsim/${KERNEL_IMAGE}"
+          test -f "$smoke/falsim-${SYSTEM}/share/falsim/initrd"
+          "$smoke/falsim-${SYSTEM}/libexec/falsim-tools/mkfs.erofs" \
+            --quiet --all-root --ignore-mtime -x-1 -zlz4 -T1 \
+            -U00000000-0000-0000-0000-000000000000 \
+            "$smoke/test.erofs" "$smoke/root"
+          erofs_ls=$("$smoke/falsim-${SYSTEM}/libexec/falsim-tools/dump.erofs" \
+            --ls --path=/ "$smoke/test.erofs")
+          if ! printf '%s\n' "$erofs_ls" | grep "ok.txt" >/dev/null; then
+            echo "expected ok.txt in test.erofs listing" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.system }}
+          path: |
+            cli/falsim-${{ matrix.system }}.tar.gz
+            debug/falsim-debug-${{ matrix.system }}.tar.gz
+          if-no-files-found: error
+
+  macos-aarch64:
+    name: Build macOS (aarch64)
+    needs: [check-version, linux]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ARM64 Linux release for bundled guest kernel and initrd
+        uses: actions/download-artifact@v4
+        with:
+          name: release-aarch64-linux
+          path: arm64-linux-release
+
+      - name: Extract ARM64 guest Image and initrd
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arm64-guest"
+          tar -xzf arm64-linux-release/falsim-aarch64-linux.tar.gz -C "$RUNNER_TEMP/arm64-guest"
+          test -f "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim/Image"
+          test -f "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim/initrd"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install erofs-utils
+        run: brew install erofs-utils
+
+      - name: Build falsim (aarch64-apple-darwin)
+        env:
+          FALSIM_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export FALSIM_COMMIT="${FALSIM_COMMIT:0:12}"
+          cargo build --locked --release -p falsim --bin falsim
+
+      - name: Import macOS signing certificate
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CSC_LINK" || -z "$CSC_KEY_PASSWORD" ]]; then
+            echo "macOS signing secrets unset; archive will be ad-hoc signed."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/falsim-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 16)"
+          echo "::add-mask::$keychain_password"
+          cert_path="$RUNNER_TEMP/falsim-signing.p12"
+          (umask 077 && printf '%s' "$CSC_LINK" | base64 --decode > "$cert_path")
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert_path" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identities="$(security find-identity -v -p codesigning "$keychain")"
+          identity="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | awk 'NR==1{print}')"
+          if [[ -z "$identity" ]]; then
+            echo "No Developer ID Application identity found in CSC_LINK." >&2
+            exit 1
+          fi
+          {
+            echo "FALSIM_MAC_SIGN_IDENTITY=$identity"
+            echo "FALSIM_SIGNING_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+          echo "macOS Developer ID signing enabled."
+
+      - name: Bundle, sign, notarize, and smoke-test macOS archive
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          key_dir=""
+          cleanup() {
+            if [[ -n "$key_dir" ]]; then
+              rm -rf "$key_dir"
+            fi
+          }
+          trap cleanup EXIT
+          if [[ -n "${APPLE_API_KEY:-}" ]]; then
+            key_dir="$(mktemp -d "$RUNNER_TEMP/falsim-notary.XXXXXXXX")"
+            key_path="$key_dir/AuthKey.p8"
+            (umask 077 && printf '%s' "$APPLE_API_KEY" > "$key_path")
+            export APPLE_API_KEY="$key_path"
+          fi
+          mkdir -p dist
+          bash tools/bundle-darwin-release.sh \
+            --bin target/release/falsim \
+            --guest-dir "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim" \
+            --out dist/falsim-aarch64-darwin.tar.gz
+
+      - name: Remove temporary signing keychain
+        if: always()
+        run: |
+          if [[ -n "${FALSIM_SIGNING_KEYCHAIN:-}" && -e "$FALSIM_SIGNING_KEYCHAIN" ]]; then
+            security delete-keychain "$FALSIM_SIGNING_KEYCHAIN"
+          fi
+          rm -f "$RUNNER_TEMP/falsim-signing.p12"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-darwin
+          path: dist/falsim-aarch64-darwin.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [check-version, linux, macos-aarch64]
+    if: needs.check-version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS and checksums.json
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          assets=(
+            falsim-aarch64-darwin.tar.gz
+            falsim-aarch64-linux.tar.gz
+            falsim-x86_64-linux.tar.gz
+            falsim-debug-aarch64-linux.tar.gz
+            falsim-debug-x86_64-linux.tar.gz
+          )
+          sha256sum "${assets[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          darwin_sha=$(sha256sum falsim-aarch64-darwin.tar.gz | awk '{print $1}')
+          linux_arm64_sha=$(sha256sum falsim-aarch64-linux.tar.gz | awk '{print $1}')
+          linux_x64_sha=$(sha256sum falsim-x86_64-linux.tar.gz | awk '{print $1}')
+          cat > checksums.json <<EOF
+          {
+            "falsim-aarch64-darwin.tar.gz": "${darwin_sha}",
+            "falsim-aarch64-linux.tar.gz": "${linux_arm64_sha}",
+            "falsim-x86_64-linux.tar.gz": "${linux_x64_sha}"
+          }
+          EOF
+          cat checksums.json
+
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            cli/falsim-x86_64-linux.tar.gz debug/falsim-debug-x86_64-linux.tar.gz
+          set -euo pipefail
+          assets=(
+            release-assets/falsim-aarch64-darwin.tar.gz
+            release-assets/falsim-aarch64-linux.tar.gz
+            release-assets/falsim-x86_64-linux.tar.gz
+            release-assets/falsim-debug-aarch64-linux.tar.gz
+            release-assets/falsim-debug-x86_64-linux.tar.gz
+            release-assets/SHA256SUMS
+            release-assets/checksums.json
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${assets[@]}"
+          else
+            gh release create "$TAG" \
+              --draft \
+              --target "$GITHUB_SHA" \
+              --title "Falsim v${VERSION}" \
+              --generate-notes \
+              "${assets[@]}"
+            gh release edit "$TAG" --draft=false
+          fi

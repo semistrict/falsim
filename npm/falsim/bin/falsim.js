@@ -2,7 +2,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -25,17 +25,52 @@ const PLATFORMS = {
   },
 };
 
-function cacheBaseDir() {
-  if (process.env.FALSIM_CACHE_DIR) {
-    return process.env.FALSIM_CACHE_DIR;
+function cacheBaseDir(env = process.env, platform = process.platform, homedir = os.homedir()) {
+  if (env.FALSIM_CACHE_DIR) {
+    return env.FALSIM_CACHE_DIR;
   }
-  if (process.env.XDG_CACHE_HOME) {
-    return path.join(process.env.XDG_CACHE_HOME, "falsim");
+  if (env.XDG_CACHE_HOME) {
+    return path.join(env.XDG_CACHE_HOME, "falsim");
   }
-  if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Caches", "falsim");
+  if (platform === "darwin") {
+    return path.join(homedir, "Library", "Caches", "falsim");
   }
-  return path.join(os.homedir(), ".cache", "falsim");
+  return path.join(homedir, ".cache", "falsim");
+}
+
+function findExtractedRoot(extractDir) {
+  if (fs.existsSync(path.join(extractDir, "bin", "falsim"))) {
+    return extractDir;
+  }
+  const entries = fs.readdirSync(extractDir, { withFileTypes: true });
+  const dirs = entries.filter((e) => e.isDirectory());
+  if (dirs.length === 1) {
+    const nested = path.join(extractDir, dirs[0].name);
+    if (fs.existsSync(path.join(nested, "bin", "falsim"))) {
+      return nested;
+    }
+  }
+  throw new Error("downloaded archive did not contain bin/falsim");
+}
+
+function ensureExecutablePermissions(rootDir) {
+  const candidates = [
+    path.join(rootDir, "bin", "falsim"),
+    path.join(rootDir, "libexec", "falsim"),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      fs.chmodSync(p, 0o755);
+    }
+  }
+  const toolsDir = path.join(rootDir, "libexec", "falsim-tools");
+  if (fs.existsSync(toolsDir)) {
+    for (const entry of fs.readdirSync(toolsDir, { withFileTypes: true })) {
+      if (entry.isFile()) {
+        fs.chmodSync(path.join(toolsDir, entry.name), 0o755);
+      }
+    }
+  }
 }
 
 async function downloadAndExtract(url, expectedSha256, destDir) {
@@ -71,14 +106,11 @@ async function downloadAndExtract(url, expectedSha256, destDir) {
       throw new Error(`tar exited with status ${tarRes.status}`);
     }
 
-    const binPath = path.join(extractDir, "bin", "falsim");
-    if (!fs.existsSync(binPath)) {
-      throw new Error(`downloaded archive did not contain bin/falsim`);
-    }
-    fs.chmodSync(binPath, 0o755);
+    const rootDir = findExtractedRoot(extractDir);
+    ensureExecutablePermissions(rootDir);
 
     try {
-      fs.renameSync(extractDir, destDir);
+      fs.renameSync(rootDir, destDir);
     } catch (err) {
       // Another concurrent invocation may have won the race to populate destDir.
       if (!fs.existsSync(path.join(destDir, "bin", "falsim"))) {
@@ -90,7 +122,214 @@ async function downloadAndExtract(url, expectedSha256, destDir) {
   }
 }
 
+function buildRuntimeEnv(installDir, target, baseEnv = process.env) {
+  const env = { ...baseEnv };
+  const shareDir = path.join(installDir, "share", "falsim");
+  const bundledKernel = path.join(shareDir, target.kernel);
+  const bundledInitrd = path.join(shareDir, "initrd");
+  if (!env.FALSIM_KERNEL && fs.existsSync(bundledKernel)) {
+    env.FALSIM_KERNEL = bundledKernel;
+  }
+  if (!env.FALSIM_INITRD && fs.existsSync(bundledInitrd)) {
+    env.FALSIM_INITRD = bundledInitrd;
+  }
+  const toolsDir = path.join(installDir, "libexec", "falsim-tools");
+  if (fs.existsSync(toolsDir)) {
+    const parts = (env.PATH || "").split(path.delimiter).filter(Boolean);
+    if (!parts.includes(toolsDir)) {
+      env.PATH = [toolsDir, ...parts].join(path.delimiter);
+    }
+  }
+  return env;
+}
+
+function parseUiArgs(args) {
+  let host = "127.0.0.1";
+  let port = 3180;
+  let open = false;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--open") {
+      open = true;
+    } else if (arg === "--host") {
+      const next = args[++i];
+      if (!next) {
+        throw new Error("--host requires a value");
+      }
+      host = next;
+    } else if (arg.startsWith("--host=")) {
+      host = arg.slice("--host=".length);
+    } else if (arg === "--port" || arg === "-p") {
+      const next = args[++i];
+      if (!next) {
+        throw new Error(`${arg} requires a value`);
+      }
+      port = Number(next);
+    } else if (arg.startsWith("--port=")) {
+      port = Number(arg.slice("--port=".length));
+    } else {
+      throw new Error(`unknown option for 'falsim ui': ${arg}`);
+    }
+  }
+
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`invalid port: ${port}`);
+  }
+  if (!host.trim()) {
+    throw new Error("host must not be empty");
+  }
+
+  return { host, port, open, help };
+}
+
+function printUiHelp() {
+  process.stdout.write(
+    [
+      "Start the local Falsim web UI.",
+      "",
+      "Usage: falsim ui [OPTIONS]",
+      "",
+      "Options:",
+      "  --host <ADDR>    Bind address (default: 127.0.0.1)",
+      "  -p, --port <N>   Port to listen on (default: 3180)",
+      "  --open           Open the UI URL in the default browser",
+      "  -h, --help       Print this help message",
+      "",
+    ].join("\n")
+  );
+}
+
+function resolveSrvxBin() {
+  const pkgPath = require.resolve("srvx/package.json");
+  const srvxPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  const binRel =
+    typeof srvxPkg.bin === "string"
+      ? srvxPkg.bin
+      : srvxPkg.bin && srvxPkg.bin.srvx;
+  if (!binRel) {
+    throw new Error("could not locate srvx CLI entrypoint");
+  }
+  return path.resolve(path.dirname(pkgPath), binRel);
+}
+
+async function ensureReleaseInstalled(target, key) {
+  const version = pkg.version;
+  const installDir = path.join(cacheBaseDir(), "releases", `v${version}`, key);
+  const binPath = path.join(installDir, "bin", "falsim");
+
+  if (!fs.existsSync(binPath)) {
+    const baseUrl =
+      process.env.FALSIM_RELEASE_BASE_URL ||
+      `https://github.com/semistrict/falsim/releases/download/v${version}`;
+    const url = `${baseUrl.replace(/\/+$/, "")}/${target.archive}`;
+    const expectedSha256 = checksums[target.archive] || "";
+    if (!expectedSha256 && !process.env.FALSIM_RELEASE_BASE_URL) {
+      throw new Error(
+        `missing SHA-256 checksum for ${target.archive} in package metadata`
+      );
+    }
+    await downloadAndExtract(url, expectedSha256, installDir);
+  }
+
+  return { installDir, binPath };
+}
+
+function runUi(uiArgs, installDir, binPath, target) {
+  const opts = parseUiArgs(uiArgs);
+  const uiRoot = path.resolve(__dirname, "..", "ui");
+  const serverEntry = path.join(uiRoot, "dist", "server", "server.js");
+  const clientDir = path.join(uiRoot, "dist", "client");
+
+  if (!fs.existsSync(serverEntry) || !fs.existsSync(clientDir)) {
+    throw new Error(
+      `bundled web UI assets were not found under ${uiRoot}`
+    );
+  }
+
+  const srvxBin = resolveSrvxBin();
+  const env = buildRuntimeEnv(installDir, target);
+  env.FALSIM_BIN = binPath;
+  env.FALSIM_UI_ASSETS_DIR = uiRoot;
+  env.FALSIM_WORKDIR = process.cwd();
+  if (!env.FALSIM_UI_URL) {
+    env.FALSIM_UI_URL = `http://${opts.host}:${opts.port}`;
+  }
+
+  const url = `http://${opts.host}:${opts.port}`;
+  process.stderr.write(`falsim: starting web UI at ${url}\n`);
+
+  const child = spawn(
+    process.execPath,
+    [
+      srvxBin,
+      "--prod",
+      "--host",
+      opts.host,
+      "--port",
+      String(opts.port),
+      "--static",
+      "../client",
+      "dist/server/server.js",
+    ],
+    {
+      cwd: uiRoot,
+      env,
+      stdio: "inherit",
+    }
+  );
+
+  if (opts.open) {
+    const opener = process.platform === "darwin" ? "open" : "xdg-open";
+    setTimeout(() => {
+      const openProc = spawn(opener, [url], {
+        stdio: "ignore",
+        detached: true,
+      });
+      openProc.unref();
+    }, 800);
+  }
+
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.on(sig, () => {
+      if (!child.killed) {
+        child.kill(sig);
+      }
+    });
+  }
+
+  child.on("error", (err) => {
+    console.error(`falsim: failed to start web UI: ${err.message}`);
+    process.exit(1);
+  });
+
+  child.on("exit", (code, signal) => {
+    if (signal) {
+      process.kill(process.pid, signal);
+    }
+    process.exit(code ?? 0);
+  });
+}
+
 async function main() {
+  const args = process.argv.slice(2);
+  if (args[0] === "ui") {
+    let parsed;
+    try {
+      parsed = parseUiArgs(args.slice(1));
+    } catch (err) {
+      console.error(`falsim: ${err.message}`);
+      process.exit(2);
+    }
+    if (parsed.help) {
+      printUiHelp();
+      process.exit(0);
+    }
+  }
+
   const key = `${process.platform}-${process.arch}`;
   const target = PLATFORMS[key];
 
@@ -103,48 +342,32 @@ async function main() {
     process.exit(1);
   }
 
-  const version = pkg.version;
-  const installDir = path.join(cacheBaseDir(), "releases", `v${version}`, key);
-  const binPath = path.join(installDir, "bin", "falsim");
+  let installed;
+  try {
+    installed = await ensureReleaseInstalled(target, key);
+  } catch (err) {
+    console.error(`falsim: failed to install prebuilt binary: ${err.message}`);
+    process.exit(1);
+  }
 
-  if (!fs.existsSync(binPath)) {
-    const baseUrl =
-      process.env.FALSIM_RELEASE_BASE_URL ||
-      `https://github.com/semistrict/falsim/releases/download/v${version}`;
-    const url = `${baseUrl.replace(/\/+$/, "")}/${target.archive}`;
-    const expectedSha256 = checksums[target.archive] || "";
-    if (!expectedSha256 && !process.env.FALSIM_RELEASE_BASE_URL) {
-      console.error(
-        `falsim: missing SHA-256 checksum for ${target.archive} in package metadata`
-      );
-      process.exit(1);
-    }
+  if (args[0] === "ui") {
     try {
-      await downloadAndExtract(url, expectedSha256, installDir);
+      runUi(args.slice(1), installed.installDir, installed.binPath, target);
     } catch (err) {
-      console.error(`falsim: failed to install prebuilt binary: ${err.message}`);
+      console.error(`falsim: ${err.message}`);
       process.exit(1);
     }
+    return;
   }
 
-  const env = { ...process.env };
-  const shareDir = path.join(installDir, "share", "falsim");
-  const bundledKernel = path.join(shareDir, target.kernel);
-  const bundledInitrd = path.join(shareDir, "initrd");
-  if (!env.FALSIM_KERNEL && fs.existsSync(bundledKernel)) {
-    env.FALSIM_KERNEL = bundledKernel;
-  }
-  if (!env.FALSIM_INITRD && fs.existsSync(bundledInitrd)) {
-    env.FALSIM_INITRD = bundledInitrd;
-  }
-
-  const res = spawnSync(binPath, process.argv.slice(2), {
+  const env = buildRuntimeEnv(installed.installDir, target);
+  const res = spawnSync(installed.binPath, args, {
     stdio: "inherit",
     env,
   });
 
   if (res.error) {
-    console.error(`falsim: failed to execute ${binPath}: ${res.error.message}`);
+    console.error(`falsim: failed to execute ${installed.binPath}: ${res.error.message}`);
     process.exit(1);
   }
   if (res.signal) {
@@ -153,4 +376,15 @@ async function main() {
   process.exit(res.status ?? 1);
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  PLATFORMS,
+  buildRuntimeEnv,
+  cacheBaseDir,
+  ensureExecutablePermissions,
+  findExtractedRoot,
+  parseUiArgs,
+};

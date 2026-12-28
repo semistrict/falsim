@@ -154,8 +154,10 @@ def offenders(path):
         if EM_DASH in line:
             found.append((n, "em dash", line.strip()))
 
-        # Skip Rust's file lock method but still check the rest of the line.
+        # Skip Rust's file lock method and macOS security's keychain subcommand,
+        # while still checking the rest of the line.
         text = line.replace(".unlock()", " ") if path.suffix == ".rs" else line
+        text = text.replace("unlock-keychain", " ")
         lowered = text.lower()
         for phrase in BANNED_PHRASES:
             if phrase in lowered:

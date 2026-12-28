@@ -258,6 +258,12 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test npm launcher and package staging
+        working-directory: .
+        run: |
+          node --test npm/falsim/bin/falsim.test.js
+          node tools/package-npm.mjs --skip-ui-build --allow-empty-checksums
+
   python-sdk:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -284,8 +290,12 @@ jobs:
   # main's builds go there: a pull request gets no token.
   push-guest-to-cachix:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
 

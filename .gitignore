@@ -14,6 +14,8 @@ __pycache__/
 .direnv/
 npm/falsim-*/bin/
 npm/falsim-*/share/
+npm/falsim/ui/
+npm/falsim/*.tgz
 npm/*/node_modules/
 ui/node_modules/
 ui/.tanstack/
