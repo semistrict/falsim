@@ -55,23 +55,11 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
-  linux:
-    name: Build Linux (${{ matrix.arch }})
+  linux-x86_64:
+    name: Build Linux (x86_64)
     needs: [check-version]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            system: x86_64-linux
-            runner: ubuntu-latest
-            kernel_image: vmlinux
-          - arch: aarch64
-            system: aarch64-linux
-            runner: ubuntu-24.04-arm
-            kernel_image: Image
     steps:
       - uses: actions/checkout@v4
 
@@ -91,31 +79,28 @@ jobs:
           name: falsim
           authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
 
-      - name: Build Linux ${{ matrix.arch }} release assets
+      - name: Build Linux x86_64 release assets
         run: |
           set -euo pipefail
           nix build -L .#release -o cli
           nix build -L .#release-debug -o debug
 
-      - name: Smoke-test Linux ${{ matrix.arch }} release archive
-        env:
-          SYSTEM: ${{ matrix.system }}
-          KERNEL_IMAGE: ${{ matrix.kernel_image }}
+      - name: Smoke-test Linux x86_64 release archive
         run: |
           set -euo pipefail
-          archive="cli/falsim-${SYSTEM}.tar.gz"
-          smoke="$RUNNER_TEMP/smoke-${SYSTEM}"
+          archive="cli/falsim-x86_64-linux.tar.gz"
+          smoke="$RUNNER_TEMP/smoke-x86_64-linux"
           mkdir -p "$smoke/root"
           echo "ok" > "$smoke/root/ok.txt"
           tar -xzf "$archive" -C "$smoke"
-          "$smoke/falsim-${SYSTEM}/bin/falsim" --version
-          test -f "$smoke/falsim-${SYSTEM}/share/falsim/${KERNEL_IMAGE}"
-          test -f "$smoke/falsim-${SYSTEM}/share/falsim/initrd"
-          "$smoke/falsim-${SYSTEM}/libexec/falsim-tools/mkfs.erofs" \
+          "$smoke/falsim-x86_64-linux/bin/falsim" --version
+          test -f "$smoke/falsim-x86_64-linux/share/falsim/vmlinux"
+          test -f "$smoke/falsim-x86_64-linux/share/falsim/initrd"
+          "$smoke/falsim-x86_64-linux/libexec/falsim-tools/mkfs.erofs" \
             --quiet --all-root --ignore-mtime -x-1 -zlz4 -T1 \
             -U00000000-0000-0000-0000-000000000000 \
             "$smoke/test.erofs" "$smoke/root"
-          erofs_ls=$("$smoke/falsim-${SYSTEM}/libexec/falsim-tools/dump.erofs" \
+          erofs_ls=$("$smoke/falsim-x86_64-linux/libexec/falsim-tools/dump.erofs" \
             --ls --path=/ "$smoke/test.erofs")
           if ! printf '%s\n' "$erofs_ls" | grep "ok.txt" >/dev/null; then
             echo "expected ok.txt in test.erofs listing" >&2
@@ -124,15 +109,75 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.system }}
+          name: release-x86_64-linux
           path: |
-            cli/falsim-${{ matrix.system }}.tar.gz
-            debug/falsim-debug-${{ matrix.system }}.tar.gz
+            cli/falsim-x86_64-linux.tar.gz
+            debug/falsim-debug-x86_64-linux.tar.gz
+          if-no-files-found: error
+
+  linux-aarch64:
+    name: Build Linux (aarch64)
+    needs: [check-version]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
+
+      - name: Build Linux aarch64 release assets
+        run: |
+          set -euo pipefail
+          nix build -L .#release -o cli
+          nix build -L .#release-debug -o debug
+
+      - name: Smoke-test Linux aarch64 release archive
+        run: |
+          set -euo pipefail
+          archive="cli/falsim-aarch64-linux.tar.gz"
+          smoke="$RUNNER_TEMP/smoke-aarch64-linux"
+          mkdir -p "$smoke/root"
+          echo "ok" > "$smoke/root/ok.txt"
+          tar -xzf "$archive" -C "$smoke"
+          "$smoke/falsim-aarch64-linux/bin/falsim" --version
+          test -f "$smoke/falsim-aarch64-linux/share/falsim/Image"
+          test -f "$smoke/falsim-aarch64-linux/share/falsim/initrd"
+          "$smoke/falsim-aarch64-linux/libexec/falsim-tools/mkfs.erofs" \
+            --quiet --all-root --ignore-mtime -x-1 -zlz4 -T1 \
+            -U00000000-0000-0000-0000-000000000000 \
+            "$smoke/test.erofs" "$smoke/root"
+          erofs_ls=$("$smoke/falsim-aarch64-linux/libexec/falsim-tools/dump.erofs" \
+            --ls --path=/ "$smoke/test.erofs")
+          if ! printf '%s\n' "$erofs_ls" | grep "ok.txt" >/dev/null; then
+            echo "expected ok.txt in test.erofs listing" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-linux
+          path: |
+            cli/falsim-aarch64-linux.tar.gz
+            debug/falsim-debug-aarch64-linux.tar.gz
           if-no-files-found: error
 
   macos-aarch64:
     name: Build macOS (aarch64)
-    needs: [check-version, linux]
+    needs: [check-version, linux-aarch64]
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -243,7 +288,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [check-version, linux, macos-aarch64]
+    needs: [check-version, linux-x86_64, linux-aarch64, macos-aarch64]
     if: needs.check-version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
