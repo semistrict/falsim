@@ -11081,6 +11081,7 @@ mod tests {
                 ip: Some("10.0.0.1".into()),
                 root: Some(root_dir.clone()),
                 image: None,
+                build: None,
                 packages: Vec::new(),
                 entrypoint: None,
                 cwd: None,

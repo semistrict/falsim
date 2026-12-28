@@ -24,6 +24,9 @@ fn job_flags(args: &mut Vec<String>, job: &Job, default_path: &str) {
     if job.cwd != DEFAULT_CWD {
         flag(args, "cwd", job.cwd.clone());
     }
+    if job.uid != 0 || job.gid != 0 {
+        flag(args, "user", format!("{}:{}", job.uid, job.gid));
+    }
     let default_path = (
         crate::cmd::record::PATH_VAR.to_string(),
         default_path.to_string(),

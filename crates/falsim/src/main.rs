@@ -130,7 +130,7 @@ enum Generate {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a command in a root filesystem.
+    /// Run a container image, Dockerfile build, or command in a root filesystem.
     Run(cmd::record::RunArgs),
     /// Run, check, replay, fork, and inspect a multi-node networked cluster.
     Cluster(cmd::cluster::ClusterArgs),
@@ -158,12 +158,13 @@ enum Command {
     /// so one set of paths makes the same file on each machine. Runs that
     /// mount it leave its paths out of their own images.
     Layer(cmd::build::LayerArgs),
-    /// Find a schedule that changes how a build or command ends, and where
-    /// it went its own way.
+    /// Find a schedule that changes how a build, container, or command ends,
+    /// and where it went its own way.
     ///
-    /// Runs a Nix derivation, or a command with --root, under several
-    /// schedules, narrows the steps the first one that ends differently
-    /// perturbs, and shows where it parts from the run that did not.
+    /// Runs a Nix derivation, container (`--image` / `--dockerfile`), or
+    /// command with `--root` under several schedules, narrows the steps the
+    /// first one that ends differently perturbs, and shows where it parts from
+    /// the run that did not.
     Check(cmd::record::CheckArgs),
     /// Branch a run at a step: the same run up to the step, then another
     /// interleaving from there.
@@ -761,8 +762,12 @@ mod tests {
         };
         for line in [
             "falsim run --root r -- true",
+            "falsim run --image mylib",
+            "falsim run --dockerfile Containerfile",
             "falsim nix nixpkgs#hello",
             "falsim check nixpkgs#hello",
+            "falsim check --image mylib",
+            "falsim check --dockerfile Containerfile",
             "falsim fork abc 5 --schedule 2",
             "falsim cat abc 5 /etc/hosts",
             "falsim shell abc 5",
@@ -789,5 +794,50 @@ mod tests {
         ] {
             assert_eq!(hold(line), HomeHold::Unheld, "{line}");
         }
+    }
+
+    #[test]
+    fn cli_definition_and_docker_flags_are_valid() {
+        Cli::command().debug_assert();
+        assert!(Cli::try_parse_from(["falsim", "run", "--image", "mylib"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "falsim",
+                "run",
+                "--dockerfile",
+                "Containerfile",
+                "--target",
+                "test",
+                "--build-arg",
+                "FOO=1",
+                "--",
+                "make",
+                "check",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["falsim", "check", "--run", "abc", "--image", "mylib"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "falsim",
+                "check",
+                "--run",
+                "abc",
+                "--dockerfile",
+                "Containerfile",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "falsim",
+                "run",
+                "--image",
+                "mylib",
+                "--dockerfile",
+                "Containerfile",
+            ])
+            .is_err()
+        );
     }
 }

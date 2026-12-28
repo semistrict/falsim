@@ -58,7 +58,15 @@ On Linux, `/dev/kvm` must be readable and writable by your user. On AMD Ryzen an
 ## Quick start
 
 ```console
-# Check a derivation across thread schedules and find the deciding step
+# Build and run a Dockerfile or Containerfile deterministically
+$ falsim run --dockerfile examples/mylib/Containerfile
+$ falsim check --dockerfile examples/mylib/Containerfile
+
+# Run a local Docker image or registry OCI image directly (inherits Entrypoint/Cmd/Env/WorkingDir/User)
+$ falsim run --image mylib
+$ falsim run --image alpine:3.21 -- echo hello
+
+# Check a Nix derivation across thread schedules and find the deciding step
 $ falsim check --epoch 1790985600 github:semistrict/falsim#mylib
 
 # Run any command in a root filesystem (directory, erofs image, or tar)
@@ -75,7 +83,8 @@ $ falsim cat <run> <step> /path/to/file
 $ falsim fork <run> <step> --schedule 2
 $ falsim replay <run>
 
-# Explore a multi-node cluster spec with coverage guidance and fault injection
+# Run or explore a multi-node cluster from a JSON spec or compose.yaml (including `build:`)
+$ falsim cluster run compose.yaml
 $ falsim cluster explore cluster.json --jobs 4 --budget 60s
 
 # Start the gRPC cluster server (used by the Python SDK)

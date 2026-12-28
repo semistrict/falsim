@@ -491,6 +491,296 @@ class OciAndComposeE2ETest(unittest.TestCase):
             replay = json.loads(replay_out.stdout)
             self.assertTrue(replay["identical"], f"live valkey replay diverged: {replay}")
 
+    def test_local_docker_image_and_dockerfile_workflows_e2e(self) -> None:
+        """Hermetic E2E test of unprefixed local Docker images and Dockerfile builds
+        across `falsim run`, `falsim check`, `falsim cluster` (Compose `build:`),
+        and Python SDK `Cluster.add_node(build=...)`, using `mock_docker.py`."""
+        if platform.system() != "Linux":
+            self.skipTest("static Linux C probe compilation requires a Linux host")
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc is None:
+            self.skipTest("no C compiler found to build static guest probe")
+
+        with tempfile.TemporaryDirectory(prefix="falsim-docker-e2e-") as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+
+            guest_bin = tmp / "oci_guest_check"
+            _run_cmd([cc, "-static", "-O2", str(FIXTURES / "oci_guest_check.c"), "-o", str(guest_bin)])
+            archive_path = tmp / "built-app.tar"
+            _build_oci_archive(guest_bin, archive_path)
+
+            arch = _oci_arch()
+            wrong_arch = "amd64" if arch == "arm64" else "arm64"
+            img_id = "sha256:" + ("a" * 64)
+            wrong_id = "sha256:" + ("b" * 64)
+
+            state_path = tmp / "mock-docker-state.json"
+            log_path = tmp / "mock-docker-log.jsonl"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "images": {
+                            "mylib": {
+                                "id": img_id,
+                                "os": "linux",
+                                "arch": arch,
+                                "archive": str(archive_path),
+                            },
+                            "wrongarch": {
+                                "id": wrong_id,
+                                "os": "linux",
+                                "arch": wrong_arch,
+                                "archive": str(archive_path),
+                            },
+                        },
+                        "build": {
+                            "image_id": img_id,
+                            "os": "linux",
+                            "arch": arch,
+                            "archive": str(archive_path),
+                            "expected_platform": f"linux/{arch}",
+                            "require_load": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["FALSIM_HOME"] = str(home)
+            env["FALSIM_OCI_OFFLINE"] = "1"
+            env["FALSIM_DOCKER"] = str(FIXTURES / "mock_docker.py")
+            env["MOCK_DOCKER_STATE"] = str(state_path)
+            env["MOCK_DOCKER_LOG"] = str(log_path)
+            env.pop("COMPOSE_PROFILES", None)
+
+            # 1. `falsim run --image mylib` (unprefixed local Docker image!)
+            run1 = _run_cmd(
+                [
+                    self.falsim_bin,
+                    "run",
+                    "--image",
+                    "mylib",
+                    "-e",
+                    "OVERRIDE_ME=from_compose",
+                    "-e",
+                    "EXTRA_VAR=ok",
+                    "--json",
+                ],
+                env=env,
+            )
+            run1_meta = json.loads(run1.stdout)
+            self.assertEqual(run1_meta["verdict"]["state"], "passed", f"run1={run1_meta}")
+            log1 = _run_cmd([self.falsim_bin, "log", run1_meta["id"]], env=env).stdout
+            self.assertIn("ARG1=default-arg", log1)
+            self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", log1)
+
+            # 2. Second run with CLI command override hits the cached EROFS without `docker save`.
+            calls_before = [
+                json.loads(line)["argv"]
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            save_count_before = sum(1 for c in calls_before if c and c[0] == "save")
+            self.assertEqual(save_count_before, 1)
+
+            run2 = _run_cmd(
+                [
+                    self.falsim_bin,
+                    "run",
+                    "--image",
+                    "mylib",
+                    "-e",
+                    "OVERRIDE_ME=from_compose",
+                    "-e",
+                    "EXTRA_VAR=ok",
+                    "--json",
+                    "--",
+                    "cli-override",
+                ],
+                env=env,
+            )
+            run2_meta = json.loads(run2.stdout)
+            self.assertEqual(run2_meta["verdict"]["state"], "passed", f"run2={run2_meta}")
+            log2 = _run_cmd([self.falsim_bin, "log", run2_meta["id"]], env=env).stdout
+            self.assertIn("ARG1=cli-override", log2)
+
+            calls_after = [
+                json.loads(line)["argv"]
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            save_count_after = sum(1 for c in calls_after if c and c[0] == "save")
+            self.assertEqual(save_count_after, 1, "cached image ID should skip docker save")
+
+            # 3. `falsim check --image mylib` across schedules.
+            chk = _run_cmd(
+                [
+                    self.falsim_bin,
+                    "check",
+                    "--image",
+                    "mylib",
+                    "--schedules",
+                    "2",
+                    "-e",
+                    "OVERRIDE_ME=from_compose",
+                    "-e",
+                    "EXTRA_VAR=ok",
+                    "--json",
+                ],
+                env=env,
+            )
+            chk_meta = json.loads(chk.stdout)
+            self.assertEqual(len(chk_meta["schedules"]), 3)
+            self.assertEqual(chk_meta["differing"], 0)
+
+            # 4. Wrong-arch local image fails closed with a clear platform diagnostic.
+            bad_proc = subprocess.run(
+                [self.falsim_bin, "run", "--image", "wrongarch"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn(f"linux/{wrong_arch}", bad_proc.stderr)
+            self.assertIn(f"linux/{arch}", bad_proc.stderr)
+
+            # 5. `falsim run --dockerfile Containerfile` builds with `--platform linux/<arch>`
+            #    and exercises the `--load` retry fallback.
+            ctx_dir = tmp / "myctx"
+            ctx_dir.mkdir()
+            cf = ctx_dir / "Containerfile"
+            cf.write_text("FROM scratch\n", encoding="utf-8")
+
+            df_run = _run_cmd(
+                [
+                    self.falsim_bin,
+                    "run",
+                    "--dockerfile",
+                    str(cf),
+                    "--target",
+                    "test",
+                    "--build-arg",
+                    "BUILD_MODE=sim",
+                    "-e",
+                    "OVERRIDE_ME=from_compose",
+                    "-e",
+                    "EXTRA_VAR=ok",
+                    "--json",
+                ],
+                env=env,
+            )
+            df_meta = json.loads(df_run.stdout)
+            self.assertEqual(df_meta["verdict"]["state"], "passed", f"df_run={df_meta}")
+
+            all_calls = [
+                json.loads(line)["argv"]
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            build_calls = [c for c in all_calls if c and c[0] == "build"]
+            self.assertGreaterEqual(len(build_calls), 2, "expected --load retry after first build")
+            self.assertIn("--load", build_calls[-1])
+            self.assertIn(f"linux/{arch}", build_calls[-1])
+            self.assertIn("--target", build_calls[-1])
+            self.assertIn("BUILD_MODE=sim", build_calls[-1])
+
+            # 6. Compose `build:` + `falsim cluster pull` + `run` + `replay --machine every`.
+            app_conf = ctx_dir / "app.conf"
+            app_conf.write_text("mode=sim\n", encoding="utf-8")
+            os.chmod(app_conf, 0o644)
+            run_sh = ctx_dir / "run.sh"
+            run_sh.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(run_sh, 0o755)
+            secret_key = ctx_dir / "secret.key"
+            secret_key.write_text("secret\n", encoding="utf-8")
+            os.chmod(secret_key, 0o600)
+            compose_path = ctx_dir / "compose.yaml"
+            shutil.copyfile(FIXTURES / "oci_build.compose.yml", compose_path)
+
+            pull_out = _run_cmd(
+                [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
+                env=env,
+            )
+            pulled = json.loads(pull_out.stdout)["images"]
+            self.assertEqual(len(pulled), 1)
+            self.assertEqual(pulled[0]["image"], "my-built-app:dev")
+
+            crun_out = _run_cmd(
+                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
+                env=env,
+            )
+            cmanifest = json.loads(crun_out.stdout)
+            self.assertEqual(cmanifest["verdict"]["state"], "passed", f"cmanifest={cmanifest}")
+            cid = cmanifest["id"]
+
+            clogs = _run_cmd(
+                [self.falsim_bin, "cluster", "logs", cid, "--node", "probe"],
+                env=env,
+            ).stdout
+            self.assertIn("ARG1=custom-arg", clogs)
+            self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", clogs)
+
+            creplay = json.loads(
+                _run_cmd(
+                    [self.falsim_bin, "cluster", "replay", cid, "--machine", "every", "--json"],
+                    env=env,
+                ).stdout
+            )
+            self.assertTrue(creplay["identical"], f"compose build replay diverged: {creplay}")
+
+            # 7. Python SDK `Cluster.add_node(..., build=...)` end-to-end.
+            saved_env = {
+                k: os.environ.get(k)
+                for k in ("FALSIM_HOME", "FALSIM_OCI_OFFLINE", "FALSIM_DOCKER", "MOCK_DOCKER_STATE", "MOCK_DOCKER_LOG")
+            }
+            for k in saved_env:
+                os.environ[k] = env[k]
+            try:
+                async def _sdk_build_roundtrip() -> None:
+                    async with Cluster(
+                        "sdk-build",
+                        max_virtual_ms=8000,
+                        stop_when="driver",
+                        falsim_bin=self.falsim_bin,
+                        dedicated=True,
+                    ) as c:
+                        c.add_node(
+                            "sdkprobe",
+                            ["sdk-build-arg"],
+                            role="driver",
+                            build={
+                                "context": ctx_dir,
+                                "dockerfile": "Containerfile",
+                                "target": "test",
+                                "args": {"BUILD_MODE": "sim"},
+                            },
+                            env={
+                                "OVERRIDE_ME": "from_compose",
+                                "EXTRA_VAR": "ok",
+                            },
+                        )
+                        await c.start()
+                        await c.wait_exit(timeout_ms=8000)
+                        res = await c.finish()
+                        self.assertEqual(res["verdict"], "passed", f"sdk build res={res}")
+                        logs = "\n".join((await c.logs("sdkprobe"))["lines"])
+                        self.assertIn("ARG1=sdk-build-arg", logs)
+                        self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", logs)
+                        rep = await c.replay(machine="every")
+                        self.assertTrue(rep["identical"], f"sdk build replay={rep}")
+
+                asyncio.run(_sdk_build_roundtrip())
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

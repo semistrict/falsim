@@ -6,12 +6,14 @@
 //!   `stop_when`, `max_virtual_ms`, `slice_us`, `network`, `faults`,
 //!   `nemesis`, `packages`).
 //! - `networks.<name>.ipam.config[].subnet` -> `network.subnet`.
-//! - `services.<name>`: `image`, `entrypoint`, `command`, `environment`
-//!   (map or list, with `${VAR:-default}` expansion), `env_file`,
-//!   `working_dir`, numeric `user`, `mem_limit` / `deploy.resources.limits.memory`,
-//!   `networks.<name>.ipv4_address`, `volumes` (named/anonymous volumes map to
-//!   crash-consistent ext4 disks; relative UTF-8 file bind mounts map to
-//!   inline `files`), `labels` (`falsim.*`), and per-service `x-falsim`.
+//! - `services.<name>`: `image`, `build` (string context or object `{ context,
+//!   dockerfile, target, args }` built via `docker build`), `entrypoint`,
+//!   `command`, `environment` (map or list, with `${VAR:-default}` expansion),
+//!   `env_file`, `working_dir`, numeric `user`, `mem_limit` /
+//!   `deploy.resources.limits.memory`, `networks.<name>.ipv4_address`,
+//!   `volumes` (named/anonymous volumes map to crash-consistent ext4 disks;
+//!   relative UTF-8 file bind mounts map to inline `files`), `labels`
+//!   (`falsim.*`), and per-service `x-falsim`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -20,7 +22,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use falsim_trace::cluster::{
-    ClusterSpecFile, FaultSpecFile, NemesisSpecFile, NetworkSpecFile, NodeFileSpec, NodeSpecFile,
+    ClusterSpecFile, DockerBuildSpec, FaultSpecFile, NemesisSpecFile, NetworkSpecFile,
+    NodeFileSpec, NodeSpecFile,
 };
 use serde::Deserialize;
 use serde_yaml_ng::Value;
@@ -66,6 +69,9 @@ pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<Cluster
             for node in &mut spec.nodes {
                 if let Some(img) = &node.image {
                     node.image = Some(crate::oci::rebase_local_oci_ref(img, &abs_compose_dir));
+                }
+                if let Some(build) = &mut node.build {
+                    *build = crate::oci::rebase_docker_build_spec(build, &abs_compose_dir);
                 }
                 if let Some(root) = &node.root
                     && !root.is_absolute()
@@ -329,7 +335,7 @@ struct ComposeService {
     #[serde(default)]
     image: Option<String>,
     #[serde(default)]
-    build: Option<Value>,
+    build: Option<ComposeBuild>,
     #[serde(default)]
     hostname: Option<String>,
     #[serde(default)]
@@ -504,6 +510,27 @@ struct ServiceNetworkConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
+enum ComposeBuild {
+    Short(String),
+    Long(ComposeLongBuild),
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ComposeLongBuild {
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    dockerfile: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    args: Option<EnvOrMap>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
 enum ComposeVolume {
     Short(String),
     Long(ComposeLongVolume),
@@ -558,18 +585,25 @@ fn convert_service(
         Some(raw) => Some(expand_compose_vars(raw, dotenv)?),
         None => None,
     };
+    let build = match &svc.build {
+        Some(spec) => Some(parse_compose_build(name, spec, dotenv)?),
+        None => None,
+    };
+    if build.is_some()
+        && let Some(img) = image.as_deref()
+        && crate::oci::is_local_oci_ref(img)
+    {
+        bail!(
+            "service {name:?}: cannot combine `build:` with local OCI image prefix {img:?}; \
+             use a Docker image tag or omit `image:`"
+        );
+    }
     let root = x.and_then(|xr| xr.root.clone());
     let packages = x.map(|xr| xr.packages.clone()).unwrap_or_default();
 
-    if image.is_none() && root.is_none() && packages.is_empty() {
-        if svc.build.is_some() {
-            bail!(
-                "service {name:?} specifies `build:` without `image:`; Falsim does not run Docker builds directly; \
-                 build the image first and set `image: \"docker-daemon:<tag>\"` or `image: \"oci-archive:<file.tar>\"`"
-            );
-        }
+    if image.is_none() && build.is_none() && root.is_none() && packages.is_empty() {
         bail!(
-            "service {name:?} must specify `image:` (or `x-falsim.root` / `x-falsim.packages`)"
+            "service {name:?} must specify `image:` or `build:` (or `x-falsim.root` / `x-falsim.packages`)"
         );
     }
 
@@ -732,6 +766,7 @@ fn convert_service(
         dc,
         root,
         image,
+        build,
         packages,
         entrypoint,
         command,
@@ -754,6 +789,76 @@ fn convert_service(
         aliases,
         extra_hosts,
     })
+}
+
+fn parse_compose_build(
+    svc_name: &str,
+    spec: &ComposeBuild,
+    dotenv: &HashMap<String, String>,
+) -> Result<DockerBuildSpec> {
+    match spec {
+        ComposeBuild::Short(raw_ctx) => {
+            let expanded = expand_compose_vars(raw_ctx, dotenv)?;
+            let trimmed = expanded.trim();
+            if trimmed.is_empty() {
+                bail!("service {svc_name:?}: `build` context must not be empty");
+            }
+            Ok(DockerBuildSpec {
+                context: expand_tilde_path(trimmed),
+                dockerfile: None,
+                target: None,
+                args: BTreeMap::new(),
+            })
+        }
+        ComposeBuild::Long(obj) => {
+            warn_unsupported_keys(&format!("Compose service {svc_name:?} build"), &obj.extra, &[]);
+            let ctx_str = match obj.context.as_deref() {
+                Some(raw) => {
+                    let expanded = expand_compose_vars(raw, dotenv)?;
+                    let trimmed = expanded.trim();
+                    if trimmed.is_empty() {
+                        bail!("service {svc_name:?}: `build.context` must not be empty");
+                    }
+                    trimmed.to_string()
+                }
+                None => ".".to_string(),
+            };
+            let dockerfile = match obj.dockerfile.as_deref() {
+                Some(raw) => {
+                    let expanded = expand_compose_vars(raw, dotenv)?;
+                    let trimmed = expanded.trim();
+                    if trimmed.is_empty() {
+                        bail!("service {svc_name:?}: `build.dockerfile` must not be empty");
+                    }
+                    Some(expand_tilde_path(trimmed))
+                }
+                None => None,
+            };
+            let target = match obj.target.as_deref() {
+                Some(raw) => {
+                    let expanded = expand_compose_vars(raw, dotenv)?;
+                    let trimmed = expanded.trim();
+                    if trimmed.is_empty() {
+                        bail!("service {svc_name:?}: `build.target` must not be empty");
+                    }
+                    Some(trimmed.to_string())
+                }
+                None => None,
+            };
+            let mut args = BTreeMap::new();
+            if let Some(args_spec) = &obj.args {
+                for (k, v) in parse_env_spec(args_spec, dotenv)? {
+                    args.insert(k, v);
+                }
+            }
+            Ok(DockerBuildSpec {
+                context: expand_tilde_path(&ctx_str),
+                dockerfile,
+                target,
+                args,
+            })
+        }
+    }
 }
 
 fn parse_labels(
@@ -1403,11 +1508,84 @@ mod tests {
     }
 
     #[test]
-    fn rejects_build_without_image_dir_bind_mount_and_bad_disk_mib_label() {
+    fn parses_compose_build_shorthand_object_and_rebases_context() {
+        let dir = TestDir::new("build");
+        let src_dir = dir.path().join("project");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(src_dir.join(".env"), "APP_VER=2.0\nBUILD_STAGE=test\n").unwrap();
+
+        let yaml = "\
+services:
+  short:
+    build: .
+  detailed:
+    image: my-app:${APP_VER}
+    build:
+      context: ./svc
+      dockerfile: Containerfile
+      target: ${BUILD_STAGE}
+      args:
+        VERSION: ${APP_VER}
+        DEBUG: 1
+  list_args:
+    build:
+      context: ./other
+      args:
+        - MODE=sim
+        - APP_VER
+";
+        let compose_path = src_dir.join("compose.yaml");
+        fs::write(&compose_path, yaml).unwrap();
+
+        let spec = parse_compose_file(&compose_path).unwrap();
+        assert_eq!(spec.nodes.len(), 3);
+
+        let detailed = spec.nodes.iter().find(|n| n.name == "detailed").unwrap();
+        assert_eq!(detailed.image.as_deref(), Some("my-app:2.0"));
+        let b = detailed.build.as_ref().unwrap();
+        assert_eq!(b.context, PathBuf::from("./svc"));
+        assert_eq!(b.dockerfile, Some(PathBuf::from("Containerfile")));
+        assert_eq!(b.target.as_deref(), Some("test"));
+        assert_eq!(b.args.get("VERSION").map(String::as_str), Some("2.0"));
+        assert_eq!(b.args.get("DEBUG").map(String::as_str), Some("1"));
+
+        let list_args = spec.nodes.iter().find(|n| n.name == "list_args").unwrap();
+        let lb = list_args.build.as_ref().unwrap();
+        assert_eq!(lb.args.get("MODE").map(String::as_str), Some("sim"));
+        assert_eq!(lb.args.get("APP_VER").map(String::as_str), Some("2.0"));
+
+        let short = spec.nodes.iter().find(|n| n.name == "short").unwrap();
+        assert!(short.image.is_none());
+        assert_eq!(short.build.as_ref().unwrap().context, PathBuf::from("."));
+
+        // Cross-directory `from-compose` rebases relative `build.context`.
+        let out_json = out_dir.join("cluster.json");
+        let rebased = from_compose_file(&compose_path, Some(&out_json)).unwrap();
+        let abs_src = fs::canonicalize(&src_dir).unwrap();
+        let rebased_detailed = rebased.nodes.iter().find(|n| n.name == "detailed").unwrap();
+        assert_eq!(
+            rebased_detailed.build.as_ref().unwrap().context,
+            abs_src.join("svc")
+        );
+        assert_eq!(
+            rebased_detailed.build.as_ref().unwrap().dockerfile,
+            Some(PathBuf::from("Containerfile"))
+        );
+        let rebased_short = rebased.nodes.iter().find(|n| n.name == "short").unwrap();
+        assert_eq!(rebased_short.build.as_ref().unwrap().context, abs_src);
+    }
+
+    #[test]
+    fn rejects_invalid_build_combo_dir_bind_mount_and_bad_disk_mib_label() {
         let dir = TestDir::new("rejects");
-        let build_only = "services:\n  app:\n    build: .\n";
-        let err = parse_compose_str(build_only, dir.path(), "x").unwrap_err();
-        assert!(err.to_string().contains("build:"));
+        let bad_combo = "services:\n  app:\n    build: .\n    image: oci-archive:./a.tar\n";
+        let err = parse_compose_str(bad_combo, dir.path(), "x").unwrap_err();
+        assert!(err.to_string().contains("cannot combine `build:`"));
+
+        let no_source = "services:\n  app:\n    command: [\"/bin/true\"]\n";
+        assert!(parse_compose_str(no_source, dir.path(), "x").is_err());
 
         let dir_mount = "services:\n  app:\n    image: alpine:3.21\n    volumes:\n      - .:/app\n";
         let err = parse_compose_str(dir_mount, dir.path(), "x").unwrap_err();

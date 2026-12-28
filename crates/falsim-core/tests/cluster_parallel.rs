@@ -67,6 +67,7 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         ip: Some(ip.into()),
         root: None,
         image: None,
+        build: None,
         packages: Vec::new(),
         entrypoint: None,
         cwd: None,

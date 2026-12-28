@@ -319,6 +319,59 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         self.assertEqual(captured[0]["time_budget_ms"], 5000)
         self.assertEqual(captured[1]["branches"], 12)
 
+    def test_add_node_build_host_path_resolution_and_validation(self) -> None:
+        cwd = os.getcwd()
+
+        class _FakeGrpc:
+            def __init__(self, local: bool) -> None:
+                self.is_local_target = local
+
+        for is_local in (True, False):
+            c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+            c._grpc = _FakeGrpc(is_local)
+            c._nodes = []
+            c._started = False
+
+            c.add_node("short", build="./examples/mylib")
+            c.add_node(
+                "full",
+                image="my-app:dev",
+                build={
+                    "context": Path("./svc"),
+                    "dockerfile": "Containerfile",
+                    "target": "test",
+                    "args": {"FOO": "bar", "N": 2},
+                },
+            )
+            c.add_node(
+                "list_args",
+                build={"context": ".", "args": ["A=1", "B=two"]},
+            )
+
+            expected_short = (
+                os.path.join(cwd, "./examples/mylib") if is_local else "./examples/mylib"
+            )
+            expected_full = os.path.join(cwd, "svc") if is_local else "svc"
+            self.assertEqual(c._nodes[0]["build"], {"context": expected_short})
+            self.assertEqual(
+                c._nodes[1]["build"],
+                {
+                    "context": expected_full,
+                    "dockerfile": "Containerfile",
+                    "target": "test",
+                    "args": {"FOO": "bar", "N": "2"},
+                },
+            )
+            self.assertEqual(c._nodes[1]["image"], "my-app:dev")
+            self.assertEqual(c._nodes[2]["build"]["args"], {"A": "1", "B": "two"})
+
+            with self.assertRaises(ValueError):
+                c.add_node("bad_root", build=".", root="./r")
+            with self.assertRaises(ValueError):
+                c.add_node("bad_prefix", build=".", image="oci-archive:./x.tar")
+            with self.assertRaises(ValueError):
+                c.add_node("bad_empty", build="")
+
 
 if __name__ == "__main__":
     unittest.main()

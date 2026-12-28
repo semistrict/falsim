@@ -192,23 +192,33 @@ For Go repositories that prefer compile-time substitution without CGO or
 replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsim/sdk/go/antithesis-sdk-go
 ```
 
-## OCI images and Docker Compose
+## OCI images, Dockerfiles, and Docker Compose
 
-Cluster nodes can boot stock Linux OCI/Docker images directly with no Docker
-daemon required. Set `"image"` (and optional `"entrypoint"`) on any node in a
-JSON cluster spec, pass `image=` to `Cluster.add_node(...)` in Python, or point
-`falsim cluster run` and `falsim cluster explore` straight at a
-`docker-compose.yml` / `compose.yaml` file:
+Both single-node commands (`falsim run` / `falsim check`) and cluster nodes can
+boot stock Linux OCI/Docker images directly with no Docker daemon required, use
+locally built Docker images by name, or build Dockerfiles/Containerfiles via
+`docker build --platform linux/<guest_arch>`. Set `"image"` or `"build"` (and
+optional `"entrypoint"`) on any node in a JSON cluster spec, pass `image=` or
+`build=` to `Cluster.add_node(...)` in Python, or point `falsim cluster run`
+and `falsim cluster explore` straight at a `docker-compose.yml` /
+`compose.yaml` file (including `services.<name>.build` shorthand strings and
+`{ context, dockerfile, target, args }` objects):
 
 ```sh
+falsim run --image mylib
+falsim run --dockerfile Containerfile
+falsim check --dockerfile Containerfile
 falsim cluster pull docker-compose.yml
 falsim cluster run docker-compose.yml
 falsim cluster explore docker-compose.yml --nemesis --warm-until-signal setup_complete
 falsim cluster from-compose docker-compose.yml -o cluster.json
 ```
 
-Supported image references:
+Supported image and build sources:
 
+- Local Docker daemon images by plain name (`mylib`, `my-app:dev`) when a
+  matching `linux/<guest_arch>` image exists locally in Docker, or explicitly
+  via `docker-daemon:my-app:dev` (set `FALSIM_DOCKER=podman` to use Podman).
 - Registry references (`alpine:3.21`, `valkey/valkey:9.2`,
   `ghcr.io/org/app@sha256:...`, `localhost:5000/svc:dev`), pulled over HTTPS via
   OCI Distribution v2 with automatic `linux/amd64` / `linux/arm64` platform
@@ -216,10 +226,13 @@ Supported image references:
   `FALSIM_OCI_USERNAME` / `FALSIM_OCI_PASSWORD` (scoped to
   `FALSIM_OCI_REGISTRY`, defaulting to Docker Hub) auth. Set
   `FALSIM_OCI_OFFLINE=1` to fail closed on cache misses.
+- Dockerfile/Containerfile builds (`--dockerfile`, `--context`, `--target`,
+  `--build-arg` on `falsim run`/`check`, Compose `services.<name>.build`, JSON
+  cluster node `"build"`, and Python `Cluster.add_node(..., build=...)`), built
+  with `docker build --platform linux/<guest_arch>` and cached by image ID.
 - Local OCI or `docker save` tarballs (`oci-archive:./img.tar`,
-  `docker-archive:./saved.tar`), unpacked OCI image layouts
-  (`oci-dir:./layout`), and local Docker daemon images
-  (`docker-daemon:my-app:dev`).
+  `docker-archive:./saved.tar`) and unpacked OCI image layouts
+  (`oci-dir:./layout`).
 
 Unpacked images are cached deterministically as EROFS roots under
 `$FALSIM_HOME/images/oci-*.erofs` (managed automatically by `falsim gc`),

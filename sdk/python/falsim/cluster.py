@@ -510,6 +510,50 @@ class Cluster:
                 return ref
         return ref
 
+    def _normalize_build_spec(
+        self, build: Union[str, os.PathLike[str], Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        if isinstance(build, (str, os.PathLike)):
+            raw_ctx = os.fspath(build)
+            if not raw_ctx.strip():
+                raise ValueError("build context must not be empty")
+            return {"context": self._host_path(raw_ctx)}
+        if not isinstance(build, dict):
+            raise TypeError(
+                "build must be a path string/PathLike or dict with context/dockerfile/target/args"
+            )
+        ctx = build.get("context", ".")
+        raw_ctx = os.fspath(ctx)
+        if not raw_ctx.strip():
+            raise ValueError("build.context must not be empty")
+        out: Dict[str, Any] = {"context": self._host_path(raw_ctx)}
+        dockerfile = build.get("dockerfile")
+        if dockerfile is not None:
+            raw_df = os.fspath(dockerfile)
+            if not raw_df.strip():
+                raise ValueError("build.dockerfile must not be empty")
+            out["dockerfile"] = raw_df
+        target = build.get("target")
+        if target is not None:
+            if not str(target).strip():
+                raise ValueError("build.target must not be empty")
+            out["target"] = str(target)
+        args = build.get("args")
+        if args is not None:
+            if isinstance(args, dict):
+                out["args"] = {str(k): str(v) for k, v in args.items()}
+            else:
+                parsed_args: Dict[str, str] = {}
+                for item in args:
+                    if "=" not in item:
+                        raise ValueError(
+                            f"build.args entry {item!r} must be in KEY=VALUE form"
+                        )
+                    k, v = item.split("=", 1)
+                    parsed_args[k] = v
+                out["args"] = parsed_args
+        return out
+
     def _resolve_cluster(self, cluster: Optional[str]) -> Optional[str]:
         if cluster is not None:
             return _resolve_local_cluster_selector(cluster, self._grpc.is_local_target)
@@ -531,6 +575,7 @@ class Cluster:
         dc: Optional[str] = None,
         root: Optional[Union[str, os.PathLike[str]]] = None,
         image: Optional[str] = None,
+        build: Optional[Union[str, os.PathLike[str], Dict[str, Any]]] = None,
         packages: Optional[Sequence[str]] = None,
         entrypoint: Optional[Union[str, Sequence[str]]] = None,
         env: Optional[Union[Dict[str, str], Sequence[str]]] = None,
@@ -557,11 +602,22 @@ class Cluster:
         """Registers a node before calling :meth:`start`."""
         if self._started:
             raise ClusterError("cannot add nodes after cluster.start()")
-        if command is None and image is None and entrypoint is None:
-            raise ValueError("add_node requires command, entrypoint, or image")
-        root_sources = int(root is not None) + int(image is not None) + int(bool(packages))
+        if command is None and image is None and build is None and entrypoint is None:
+            raise ValueError("add_node requires command, entrypoint, image, or build")
+        root_sources = (
+            int(root is not None)
+            + int(image is not None or build is not None)
+            + int(bool(packages))
+        )
         if root_sources > 1:
-            raise ValueError("add_node accepts at most one of image, root, or packages")
+            raise ValueError("add_node accepts at most one of image/build, root, or packages")
+        if build is not None and image is not None:
+            if image.strip().startswith(
+                ("oci-archive:", "docker-archive:", "oci-dir:", "docker-daemon:")
+            ):
+                raise ValueError(
+                    "add_node cannot combine build with a local OCI prefix in image"
+                )
         if command is None:
             cmd: List[str] = []
         elif isinstance(command, str):
@@ -610,6 +666,8 @@ class Cluster:
             node["root"] = self._host_path(root)
         if image is not None:
             node["image"] = self._oci_image_ref(image)
+        if build is not None:
+            node["build"] = self._normalize_build_spec(build)
         if packages is not None:
             node["packages"] = list(packages)
         if entrypoint is not None:
