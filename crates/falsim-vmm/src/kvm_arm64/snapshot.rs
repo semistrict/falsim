@@ -793,8 +793,15 @@ impl Machine {
         })
     }
 
-    /// Captures the ARM64 KVM VM at its current step.
-    pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
+    /// Captures the ARM64 KVM VM into `pages` at its current step without
+    /// clearing `keyframe_dirty_pages` or anchoring `origin`. Pair with
+    /// [`Machine::commit_prepared_keyframe`] once all cluster siblings persist
+    /// and sync so a partial failure never drops dirty RAM pages before retry.
+    pub(crate) fn stage_keyframe(
+        &mut self,
+        pages: &mut dyn Pages,
+        parent: Option<u64>,
+    ) -> Result<Keyframe> {
         self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
@@ -814,11 +821,7 @@ impl Machine {
         }
 
         let stored = put_pages(pages, self.dev.ram.as_slice(), &indices, parent)?;
-        if parent.is_none() && self.dirty_log == DirtyLog::On {
-            self.set_keyframe_origin(stored.clone());
-        }
         let (cpu, irqchips, devices) = self.state()?;
-        self.dev.keyframe_dirty_pages.clear();
         Ok(Keyframe {
             step: self.dev.step,
             parent,
@@ -827,6 +830,15 @@ impl Machine {
             devices,
             pages: stored,
         })
+    }
+
+    /// Captures the ARM64 KVM VM at its current step.
+    pub fn keyframe(&mut self, pages: &mut dyn Pages, parent: Option<u64>) -> Result<Keyframe> {
+        let kf = self.stage_keyframe(pages, parent)?;
+        let origin = (parent.is_none() && self.dirty_log == DirtyLog::On)
+            .then(|| kf.pages.clone());
+        self.commit_prepared_keyframe(origin);
+        Ok(kf)
     }
 
     /// Captures a full standalone keyframe without reading or clearing KVM's
