@@ -169,6 +169,24 @@ fn default_max_crashed() -> usize {
     1
 }
 
+/// Dockerfile build configuration (mirrors Compose `services.<name>.build` and
+/// `docker build` flags). Built via `docker build --platform linux/<guest_arch>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DockerBuildSpec {
+    /// Host path to the build context directory.
+    pub context: PathBuf,
+    /// Optional path to the Dockerfile/Containerfile (resolved relative to
+    /// `context` when relative, or used directly when absolute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<PathBuf>,
+    /// Optional multi-stage build target (`docker build --target`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Build-time arguments (`docker build --build-arg KEY=VALUE`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
+}
+
 /// One node entry in a cluster spec file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSpecFile {
@@ -182,17 +200,23 @@ pub struct NodeSpecFile {
     /// Nix installables (e.g. `nixpkgs#redis`, `.#my-server`) or `/nix/store/...`
     /// paths whose closure is packed into a cached EROFS image and mounted at
     /// `/nix/store`, with each package's `bin/` prepended to `PATH`.
-    /// Mutually exclusive with `root` and `image`.
+    /// Mutually exclusive with `root`, `image`, and `build`.
     #[serde(default)]
     pub packages: Vec<String>,
     /// OCI/Docker container image reference (e.g. `"valkey/valkey:9.2"`,
-    /// `"ghcr.io/org/app:tag"`, `"oci-archive:./img.tar"`, `"oci-dir:./oci"`,
-    /// or `"docker-daemon:my-app:dev"`). Pulled/unpacked deterministically into
-    /// a cached EROFS root with OCI `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`
-    /// defaults applied automatically. Mutually exclusive with `root` and
-    /// `packages`.
+    /// `"my-app:dev"`, `"ghcr.io/org/app:tag"`, `"oci-archive:./img.tar"`,
+    /// `"oci-dir:./oci"`, or `"docker-daemon:my-app:dev"`). Pulled or imported
+    /// deterministically into a cached EROFS root with OCI
+    /// `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User` defaults applied
+    /// automatically. Mutually exclusive with `root` and `packages`; may be
+    /// paired with `build` as the tag passed to `docker build -t`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Dockerfile build specification built via `docker build --platform
+    /// linux/<guest_arch>` and packed into the cached OCI EROFS store.
+    /// Mutually exclusive with `root` and `packages`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<DockerBuildSpec>,
     /// Optional entrypoint override for `image`-backed nodes (mirrors Docker
     /// and Compose: `None` keeps the image's `Entrypoint`, `Some([])` clears
     /// it, `Some([...])` replaces it).

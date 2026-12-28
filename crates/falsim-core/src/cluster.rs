@@ -454,31 +454,47 @@ pub struct PulledImageInfo {
     pub erofs_path: PathBuf,
 }
 
-/// Pre-pulls and caches every OCI `image` referenced in `spec_file` into
-/// `$FALSIM_HOME/images/oci-*.erofs`.
+/// Pre-pulls and caches every OCI `image` (and builds every `build` Dockerfile)
+/// referenced in `spec_file` into `$FALSIM_HOME/images/oci-*.erofs`.
 pub fn pull_cluster_images(
     home: &Home,
     spec_file: &ClusterSpecFile,
     spec_dir: &Path,
 ) -> Result<Vec<PulledImageInfo>> {
     let arch = crate::oci::default_guest_arch();
-    let mut cache: HashMap<String, crate::oci::ResolvedOciImage> = HashMap::new();
+    let mut cache: HashMap<(Option<falsim_trace::cluster::DockerBuildSpec>, Option<String>), crate::oci::ResolvedOciImage> =
+        HashMap::new();
     let mut out = Vec::new();
     for n in &spec_file.nodes {
-        let Some(img_ref) = n.image.as_deref() else {
+        if n.image.is_none() && n.build.is_none() {
             continue;
-        };
-        let resolved = if let Some(cached) = cache.get(img_ref) {
+        }
+        let cache_key = (n.build.clone(), n.image.clone());
+        let label = n.image.clone().unwrap_or_else(|| {
+            let ctx = n
+                .build
+                .as_ref()
+                .map(|b| b.context.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            format!("build:{ctx}")
+        });
+        let resolved = if let Some(cached) = cache.get(&cache_key) {
             cached.clone()
         } else {
-            let r = crate::oci::resolve_oci_image(home, img_ref, spec_dir, arch)
-                .with_context(|| format!("resolving OCI image {img_ref:?} for node {:?}", n.name))?;
-            cache.insert(img_ref.to_string(), r.clone());
+            let r = crate::oci::resolve_node_oci_source(
+                home,
+                n.image.as_deref(),
+                n.build.as_ref(),
+                spec_dir,
+                arch,
+            )
+            .with_context(|| format!("resolving OCI image {label:?} for node {:?}", n.name))?;
+            cache.insert(cache_key, r.clone());
             r
         };
         out.push(PulledImageInfo {
             node: n.name.clone(),
-            image: img_ref.to_string(),
+            image: label,
             digest: resolved.digest,
             image_hash: resolved.image_hash,
             erofs_path: resolved.image_path,
@@ -2230,31 +2246,51 @@ pub fn prepare_cluster(
     let mut node_manifests = Vec::with_capacity(spec_file.nodes.len());
     let mut node_configs = Vec::with_capacity(spec_file.nodes.len());
     let mut nix_cache: HashMap<Vec<String>, (PathBuf, String, Vec<String>)> = HashMap::new();
-    let mut oci_cache: HashMap<String, crate::oci::ResolvedOciImage> = HashMap::new();
+    let mut oci_cache: HashMap<
+        (Option<falsim_trace::cluster::DockerBuildSpec>, Option<String>),
+        crate::oci::ResolvedOciImage,
+    > = HashMap::new();
     let oci_arch = crate::oci::default_guest_arch();
 
     for (idx, n) in spec_file.nodes.iter().enumerate() {
         let mac = mac_for_node(idx);
         let merged_pkgs = merge_packages(&spec_file.packages, &n.packages);
+        let has_oci = n.image.is_some() || n.build.is_some();
         let root_sources = usize::from(n.root.is_some())
-            + usize::from(n.image.is_some())
+            + usize::from(has_oci)
             + usize::from(!merged_pkgs.is_empty());
         if root_sources > 1 {
             bail!(
-                "node {:?} can specify at most one of `image`, `root`, or Nix `packages`",
+                "node {:?} can specify at most one of `image`/`build`, `root`, or Nix `packages`",
                 n.name
             );
         }
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
-        let (image, image_hash, root_kind, nix_bins) = if let Some(img_ref) = &n.image {
-            let resolved = if let Some(cached) = oci_cache.get(img_ref) {
+        let (image, image_hash, root_kind, nix_bins) = if has_oci {
+            let cache_key = (n.build.clone(), n.image.clone());
+            let resolved = if let Some(cached) = oci_cache.get(&cache_key) {
                 cached.clone()
             } else {
-                let r = crate::oci::resolve_oci_image(home, img_ref, spec_dir, oci_arch)
-                    .with_context(|| {
-                        format!("resolving OCI image {img_ref:?} for node {:?}", n.name)
-                    })?;
-                oci_cache.insert(img_ref.clone(), r.clone());
+                let r = crate::oci::resolve_node_oci_source(
+                    home,
+                    n.image.as_deref(),
+                    n.build.as_ref(),
+                    spec_dir,
+                    oci_arch,
+                )
+                .with_context(|| {
+                    let src = n
+                        .image
+                        .as_deref()
+                        .unwrap_or_else(|| {
+                            n.build
+                                .as_ref()
+                                .and_then(|b| b.context.to_str())
+                                .unwrap_or(".")
+                        });
+                    format!("resolving OCI image/build {src:?} for node {:?}", n.name)
+                })?;
+                oci_cache.insert(cache_key, r.clone());
                 r
             };
             oci_config = Some(resolved.config);

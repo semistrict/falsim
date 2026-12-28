@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use falsim_trace::cluster::DockerBuildSpec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -49,6 +50,43 @@ pub fn default_guest_arch() -> &'static str {
     #[cfg(not(target_arch = "aarch64"))]
     {
         "amd64"
+    }
+}
+
+/// Normalizes common CPU architecture spellings (`x86_64` -> `amd64`,
+/// `aarch64` -> `arm64`) to OCI architecture names.
+pub fn normalize_oci_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => "amd64".to_string(),
+        "aarch64" | "arm64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Rebases a [`DockerBuildSpec`]'s relative `context` (and any `~/` prefix)
+/// against `base_dir`. Relative `dockerfile` paths remain relative to `context`.
+pub fn rebase_docker_build_spec(spec: &DockerBuildSpec, base_dir: &Path) -> DockerBuildSpec {
+    let ctx_raw = spec.context.to_string_lossy();
+    let ctx_expanded = expand_tilde_path(&ctx_raw);
+    let context = if ctx_expanded.is_absolute() {
+        ctx_expanded
+    } else {
+        let stripped = ctx_expanded.strip_prefix(".").unwrap_or(&ctx_expanded);
+        if stripped.as_os_str().is_empty() {
+            base_dir.to_path_buf()
+        } else {
+            base_dir.join(stripped)
+        }
+    };
+    let dockerfile = spec.dockerfile.as_ref().map(|df| {
+        let raw = df.to_string_lossy();
+        expand_tilde_path(&raw)
+    });
+    DockerBuildSpec {
+        context,
+        dockerfile,
+        target: spec.target.clone(),
+        args: spec.args.clone(),
     }
 }
 
@@ -273,6 +311,11 @@ fn validate_sha256_digest(digest: &str) -> Result<&str> {
 
 /// Resolves an OCI/Docker image reference into a cached deterministic EROFS
 /// root image under `home.images()` plus its parsed [`OciImageConfig`].
+///
+/// Unprefixed image references (for example `mylib`, `my-app:dev`, or
+/// `alpine:3.21`) check the local Docker daemon first when an image matching
+/// `linux/<guest_arch>` is present locally, and otherwise fall back cleanly to
+/// OCI Distribution v2 registry resolution.
 pub fn resolve_oci_image(
     home: &Home,
     raw_ref: &str,
@@ -280,16 +323,122 @@ pub fn resolve_oci_image(
     guest_arch: &str,
 ) -> Result<ResolvedOciImage> {
     let source = parse_oci_source(raw_ref, base_dir)?;
-    fs::create_dir_all(home.images())?;
-    fs::create_dir_all(home.oci_cache().join("configs"))?;
-    fs::create_dir_all(home.oci_cache().join("refs"))?;
+    ensure_oci_dirs(home)?;
 
     match source {
-        OciSource::Registry(rref) => resolve_registry_image(home, &rref, guest_arch),
+        OciSource::Registry(rref) => {
+            resolve_local_or_registry_image(home, raw_ref.trim(), &rref, guest_arch)
+        }
         OciSource::Archive(path) => resolve_archive_image(home, &path, guest_arch),
         OciSource::Dir(dir) => resolve_oci_dir_image(home, &dir, guest_arch),
         OciSource::DockerDaemon(name) => resolve_docker_daemon_image(home, &name, guest_arch),
     }
+}
+
+/// Builds a Dockerfile/Containerfile via `docker build --platform
+/// linux/<guest_arch>` and resolves the resulting image into Falsim's
+/// content-addressed EROFS cache.
+///
+/// When `tag` is `Some`, it is passed to `docker build -t <tag>` (matching
+/// Docker Compose when both `build:` and `image:` are set).
+pub fn build_and_resolve_dockerfile(
+    home: &Home,
+    build: &DockerBuildSpec,
+    tag: Option<&str>,
+    base_dir: &Path,
+    guest_arch: &str,
+) -> Result<ResolvedOciImage> {
+    ensure_oci_dirs(home)?;
+    let (context, dockerfile) = resolve_build_paths(build, base_dir)?;
+    if let Some(t) = tag {
+        validate_docker_tag(t)?;
+    }
+    if let Some(target) = build.target.as_deref() {
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            bail!("invalid Docker build target {target:?}");
+        }
+    }
+    for key in build.args.keys() {
+        if key.trim().is_empty() || key.contains('=') || key.starts_with('-') {
+            bail!("invalid Docker build arg name {key:?}");
+        }
+    }
+
+    let stage = TempStageDir::new(&home.oci_cache().join("staging"), "docker-build")?;
+    let iid_path = stage.path.join("iid");
+
+    run_docker_build(
+        &context,
+        dockerfile.as_deref(),
+        build.target.as_deref(),
+        &build.args,
+        tag,
+        guest_arch,
+        &iid_path,
+        false,
+    )?;
+
+    let mut image_id = read_docker_iidfile(&iid_path)?;
+    let meta = match inspect_local_docker_image(&image_id) {
+        DockerInspectOutcome::Found(meta) => meta,
+        DockerInspectOutcome::NotFound(_) => {
+            // Some buildx drivers (e.g. `docker-container`) require `--load`
+            // to load the built image into the local Docker daemon. Retry once
+            // with `--load` while Docker's build cache is warm.
+            run_docker_build(
+                &context,
+                dockerfile.as_deref(),
+                build.target.as_deref(),
+                &build.args,
+                tag,
+                guest_arch,
+                &iid_path,
+                true,
+            )?;
+            image_id = read_docker_iidfile(&iid_path)?;
+            match inspect_local_docker_image(&image_id) {
+                DockerInspectOutcome::Found(meta) => meta,
+                DockerInspectOutcome::NotFound(detail)
+                | DockerInspectOutcome::Unavailable(detail) => {
+                    bail!(
+                        "Docker build produced image {image_id}, but it is not available in the local Docker daemon: {detail}"
+                    );
+                }
+            }
+        }
+        DockerInspectOutcome::Unavailable(detail) => {
+            bail!("inspecting built Docker image {image_id} failed: {detail}");
+        }
+    };
+
+    ensure_docker_image_platform(&image_id, &meta, guest_arch)?;
+    resolve_inspected_docker_image(home, &image_id, &meta, guest_arch)
+}
+
+/// Single authority for resolving a node's OCI source (`build` and/or `image`)
+/// into a cached deterministic EROFS root plus OCI runtime defaults.
+pub fn resolve_node_oci_source(
+    home: &Home,
+    image: Option<&str>,
+    build: Option<&DockerBuildSpec>,
+    base_dir: &Path,
+    guest_arch: &str,
+) -> Result<ResolvedOciImage> {
+    match (build, image) {
+        (Some(build_spec), tag) => {
+            build_and_resolve_dockerfile(home, build_spec, tag, base_dir, guest_arch)
+        }
+        (None, Some(img_ref)) => resolve_oci_image(home, img_ref, base_dir, guest_arch),
+        (None, None) => bail!("neither `image` nor `build` was specified"),
+    }
+}
+
+fn ensure_oci_dirs(home: &Home) -> Result<()> {
+    fs::create_dir_all(home.images())?;
+    fs::create_dir_all(home.oci_cache().join("configs"))?;
+    fs::create_dir_all(home.oci_cache().join("refs"))?;
+    Ok(())
 }
 
 /// Merged runtime configuration produced by [`merge_oci_runtime_defaults`].
@@ -660,6 +809,10 @@ struct OciManifest {
 #[derive(Deserialize)]
 struct OciRawImageConfigFile {
     #[serde(default)]
+    os: Option<String>,
+    #[serde(default)]
+    architecture: Option<String>,
+    #[serde(default)]
     config: Option<OciRawContainerConfig>,
     #[serde(default)]
     rootfs: Option<OciRawRootfs>,
@@ -694,9 +847,32 @@ struct DockerSaveManifestEntry {
     layers: Vec<String>,
 }
 
-fn parse_raw_image_config(bytes: &[u8], rootfs_dir: &Path) -> Result<OciImageConfig> {
+fn parse_raw_image_config(
+    bytes: &[u8],
+    rootfs_dir: &Path,
+    guest_arch: &str,
+) -> Result<OciImageConfig> {
     let raw: OciRawImageConfigFile =
         serde_json::from_slice(bytes).context("parsing OCI image config JSON")?;
+    if let Some(os) = raw.os.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !os.eq_ignore_ascii_case("linux")
+    {
+        bail!("OCI image targets OS {os:?}, expected \"linux\"");
+    }
+    if let Some(arch) = raw
+        .architecture
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_oci_arch(arch);
+        if norm != normalize_oci_arch(guest_arch) {
+            bail!(
+                "OCI image targets linux/{arch}, which does not match guest VM architecture linux/{guest_arch}; \
+                 build or pull a linux/{guest_arch} image (for example `docker build --platform linux/{guest_arch} ...`)"
+            );
+        }
+    }
     let c = raw.config.unwrap_or(OciRawContainerConfig {
         entrypoint: None,
         cmd: None,
@@ -1467,26 +1643,418 @@ fn percent_encode_query(s: &str) -> String {
 }
 
 // =========================================================================
-// Local OCI Archive / Directory / Docker Daemon Import
+// Local OCI Archive / Directory / Docker Daemon Import / Dockerfile Build
 // =========================================================================
+
+fn docker_command() -> OsString {
+    std::env::var_os("FALSIM_DOCKER")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("docker"))
+}
+
+fn skip_implicit_docker_daemon() -> bool {
+    std::env::var_os("FALSIM_OCI_SKIP_DOCKER_DAEMON")
+        .is_some_and(|v| v == "1" || v == "true" || v == "yes")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DockerImageMeta {
+    id: String,
+    os: String,
+    arch: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DockerInspectOutcome {
+    Found(DockerImageMeta),
+    NotFound(String),
+    Unavailable(String),
+}
+
+fn normalize_docker_image_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Docker image ID is empty");
+    }
+    if trimmed.starts_with("sha256:") {
+        let hex = validate_sha256_digest(trimmed)?;
+        return Ok(format!("sha256:{}", hex.to_ascii_lowercase()));
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(format!("sha256:{}", trimmed.to_ascii_lowercase()));
+    }
+    bail!("unexpected Docker image ID format: {trimmed:?}")
+}
+
+fn inspect_local_docker_image(image_name: &str) -> DockerInspectOutcome {
+    let trimmed = image_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return DockerInspectOutcome::NotFound(format!("invalid Docker image ref {image_name:?}"));
+    }
+    let output = match Command::new(docker_command())
+        .args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}\t{{.Os}}\t{{.Architecture}}",
+            trimmed,
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => {
+            return DockerInspectOutcome::Unavailable(format!(
+                "could not run `{}`: {err}",
+                docker_command().to_string_lossy()
+            ));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return DockerInspectOutcome::NotFound(if stderr.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) else {
+        return DockerInspectOutcome::NotFound("empty `docker image inspect` output".into());
+    };
+    let mut parts = line.split('\t');
+    let id = parts.next().unwrap_or("").trim().to_string();
+    let os = parts.next().unwrap_or("").trim().to_string();
+    let arch = parts.next().unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return DockerInspectOutcome::NotFound(format!(
+            "unexpected `docker image inspect` output: {line:?}"
+        ));
+    }
+    DockerInspectOutcome::Found(DockerImageMeta { id, os, arch })
+}
+
+fn docker_image_matches_platform(meta: &DockerImageMeta, guest_arch: &str) -> bool {
+    let os_ok = meta.os.is_empty() || meta.os.eq_ignore_ascii_case("linux");
+    let arch_ok =
+        meta.arch.is_empty() || normalize_oci_arch(&meta.arch) == normalize_oci_arch(guest_arch);
+    os_ok && arch_ok
+}
+
+fn ensure_docker_image_platform(
+    image_name: &str,
+    meta: &DockerImageMeta,
+    guest_arch: &str,
+) -> Result<()> {
+    if !docker_image_matches_platform(meta, guest_arch) {
+        let img_os = if meta.os.is_empty() {
+            "unknown"
+        } else {
+            &meta.os
+        };
+        let img_arch = if meta.arch.is_empty() {
+            "unknown"
+        } else {
+            &meta.arch
+        };
+        bail!(
+            "local Docker image {image_name:?} targets {img_os}/{img_arch}, which does not match \
+             guest VM architecture linux/{guest_arch}; rebuild with `docker build --platform linux/{guest_arch} ...`"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_local_or_registry_image(
+    home: &Home,
+    raw_ref: &str,
+    rref: &RegistryRef,
+    guest_arch: &str,
+) -> Result<ResolvedOciImage> {
+    // Digest-pinned refs are immutable: check Falsim's own content-addressed
+    // cache before consulting Docker or the network.
+    if rref.is_digest {
+        let canonical = rref.canonical_string();
+        let hex = validate_sha256_digest(&rref.reference)?;
+        if let Some(hit) = load_cached_oci(home, guest_arch, &rref.reference, hex)? {
+            return Ok(hit);
+        }
+        if let Some(hit) = lookup_cached_ref(home, guest_arch, &canonical)? {
+            return Ok(hit);
+        }
+    }
+
+    let mut local_arch_mismatch: Option<String> = None;
+    if !skip_implicit_docker_daemon()
+        && let DockerInspectOutcome::Found(meta) = inspect_local_docker_image(raw_ref)
+    {
+        if docker_image_matches_platform(&meta, guest_arch) {
+            return resolve_inspected_docker_image(home, raw_ref, &meta, guest_arch);
+        }
+        local_arch_mismatch = Some(format!(
+            "local Docker image {raw_ref:?} targets {}/{} (guest VM requires linux/{guest_arch}; \
+             rebuild with `docker build --platform linux/{guest_arch} ...`)",
+            if meta.os.is_empty() {
+                "unknown"
+            } else {
+                &meta.os
+            },
+            if meta.arch.is_empty() {
+                "unknown"
+            } else {
+                &meta.arch
+            }
+        ));
+    }
+
+    match resolve_registry_image(home, rref, guest_arch) {
+        Ok(img) => Ok(img),
+        Err(reg_err) => {
+            if let Some(mismatch) = local_arch_mismatch {
+                bail!("{mismatch}; registry fallback also failed: {reg_err:#}");
+            }
+            Err(reg_err)
+        }
+    }
+}
 
 fn resolve_docker_daemon_image(
     home: &Home,
     image_name: &str,
     guest_arch: &str,
 ) -> Result<ResolvedOciImage> {
+    let trimmed = image_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        bail!("invalid docker-daemon image reference {image_name:?}");
+    }
+    let meta = match inspect_local_docker_image(trimmed) {
+        DockerInspectOutcome::Found(meta) => meta,
+        DockerInspectOutcome::NotFound(detail) => {
+            bail!("local Docker image {trimmed:?} not found: {detail}");
+        }
+        DockerInspectOutcome::Unavailable(detail) => {
+            bail!("cannot inspect local Docker image {trimmed:?}: {detail}");
+        }
+    };
+    ensure_docker_image_platform(trimmed, &meta, guest_arch)?;
+    resolve_inspected_docker_image(home, trimmed, &meta, guest_arch)
+}
+
+fn resolve_inspected_docker_image(
+    home: &Home,
+    save_target: &str,
+    meta: &DockerImageMeta,
+    guest_arch: &str,
+) -> Result<ResolvedOciImage> {
+    let normalized_id = normalize_docker_image_id(&meta.id).ok();
+    if let Some(ref digest) = normalized_id {
+        let hex = validate_sha256_digest(digest)?;
+        if let Some(hit) = load_cached_oci(home, guest_arch, digest, hex)? {
+            return Ok(hit);
+        }
+    }
+
     let stage = TempStageDir::new(&home.oci_cache().join("staging"), "docker-save")?;
     let archive_path = stage.path.join("image.tar");
-    let status = Command::new("docker")
+    let output = Command::new(docker_command())
         .args(["save", "-o"])
         .arg(&archive_path)
-        .arg(image_name)
-        .status()
-        .with_context(|| format!("running `docker save {image_name}` (is docker installed?)"))?;
-    if !status.success() {
-        bail!("`docker save {image_name}` failed with status {status}");
+        .arg(save_target)
+        .output()
+        .with_context(|| {
+            format!(
+                "running `{} save {save_target}` (is docker installed?)",
+                docker_command().to_string_lossy()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "`{} save {save_target}` failed with status {}",
+                docker_command().to_string_lossy(),
+                output.status
+            );
+        }
+        bail!(
+            "`{} save {save_target}` failed: {detail}",
+            docker_command().to_string_lossy()
+        );
     }
-    resolve_archive_image(home, &archive_path, guest_arch)
+
+    if let Some(digest) = normalized_id {
+        let hex = validate_sha256_digest(&digest)?.to_string();
+        let unpacked_archive = stage.path.join("oci");
+        fs::create_dir_all(&unpacked_archive)?;
+        extract_outer_archive_no_symlinks(&archive_path, &unpacked_archive)
+            .with_context(|| format!("extracting saved Docker image {save_target:?}"))?;
+        resolve_extracted_oci_layout(
+            home,
+            &unpacked_archive,
+            &stage.path,
+            guest_arch,
+            &digest,
+            &hex,
+        )
+    } else {
+        resolve_archive_image(home, &archive_path, guest_arch)
+    }
+}
+
+fn validate_docker_tag(tag: &str) -> Result<()> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        bail!("invalid Docker image tag {tag:?}");
+    }
+    if is_local_oci_ref(trimmed) {
+        bail!(
+            "cannot combine `build` with local OCI image prefix {tag:?}; use a Docker tag or omit `image`"
+        );
+    }
+    Ok(())
+}
+
+fn safe_cli_path_arg(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn resolve_build_paths(
+    build: &DockerBuildSpec,
+    base_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let ctx_raw = build.context.to_string_lossy();
+    if ctx_raw.trim().is_empty() {
+        bail!("Docker build context must not be empty");
+    }
+    let ctx_expanded = expand_tilde_path(&ctx_raw);
+    let context = if ctx_expanded.is_absolute() {
+        ctx_expanded
+    } else {
+        let stripped = ctx_expanded.strip_prefix(".").unwrap_or(&ctx_expanded);
+        if stripped.as_os_str().is_empty() {
+            base_dir.to_path_buf()
+        } else {
+            base_dir.join(stripped)
+        }
+    };
+    if !context.is_dir() {
+        bail!(
+            "Docker build context {} does not exist or is not a directory",
+            context.display()
+        );
+    }
+
+    let dockerfile = match &build.dockerfile {
+        Some(df) => {
+            let df_raw = df.to_string_lossy();
+            if df_raw.trim().is_empty() {
+                bail!("Dockerfile path must not be empty");
+            }
+            let df_expanded = expand_tilde_path(&df_raw);
+            let resolved = if df_expanded.is_absolute() {
+                df_expanded
+            } else {
+                context.join(df_expanded)
+            };
+            if !resolved.is_file() {
+                bail!("Dockerfile {} does not exist", resolved.display());
+            }
+            Some(resolved)
+        }
+        None => {
+            let default_df = context.join("Dockerfile");
+            if default_df.is_file() {
+                Some(default_df)
+            } else {
+                let containerfile = context.join("Containerfile");
+                if containerfile.is_file() {
+                    Some(containerfile)
+                } else {
+                    bail!(
+                        "no Dockerfile or Containerfile found in build context {}",
+                        context.display()
+                    );
+                }
+            }
+        }
+    };
+
+    Ok((context, dockerfile))
+}
+
+#[allow(clippy::too_many_arguments, reason = "wraps docker build CLI flags")]
+fn run_docker_build(
+    context: &Path,
+    dockerfile: Option<&Path>,
+    target: Option<&str>,
+    args: &BTreeMap<String, String>,
+    tag: Option<&str>,
+    guest_arch: &str,
+    iid_path: &Path,
+    load: bool,
+) -> Result<()> {
+    let mut cmd = Command::new(docker_command());
+    cmd.arg("build");
+    cmd.args(["--platform", &format!("linux/{guest_arch}")]);
+    cmd.arg("--iidfile").arg(iid_path);
+    if load {
+        cmd.arg("--load");
+    }
+    if let Some(df) = dockerfile {
+        cmd.arg("-f").arg(safe_cli_path_arg(df));
+    }
+    if let Some(stage_target) = target {
+        cmd.arg("--target").arg(stage_target);
+    }
+    if let Some(t) = tag {
+        cmd.arg("-t").arg(t.trim());
+    }
+    for (k, v) in args {
+        cmd.arg("--build-arg").arg(format!("{k}={v}"));
+    }
+    cmd.arg(safe_cli_path_arg(context));
+
+    let output = cmd.output().with_context(|| {
+        format!(
+            "running `{} build` for {} (is docker installed?)",
+            docker_command().to_string_lossy(),
+            context.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        if detail.is_empty() {
+            bail!(
+                "`{} build` failed for {} with status {}",
+                docker_command().to_string_lossy(),
+                context.display(),
+                output.status
+            );
+        }
+        bail!(
+            "`{} build` failed for {}:\n{detail}",
+            docker_command().to_string_lossy(),
+            context.display()
+        );
+    }
+    Ok(())
+}
+
+fn read_docker_iidfile(iid_path: &Path) -> Result<String> {
+    let raw = fs::read_to_string(iid_path)
+        .with_context(|| format!("reading docker build iidfile {}", iid_path.display()))?;
+    normalize_docker_image_id(&raw)
 }
 
 fn resolve_archive_image(
@@ -1765,7 +2333,7 @@ fn finalize_staged_oci_image(
     meta_map: &BTreeMap<PathBuf, EntryMeta>,
     stage_dir: &Path,
 ) -> Result<ResolvedOciImage> {
-    let config = parse_raw_image_config(config_bytes, rootfs)?;
+    let config = parse_raw_image_config(config_bytes, rootfs, guest_arch)?;
     let erofs_out = cached_erofs_path(home, guest_arch, key_hex);
     if !erofs_out.exists() {
         let merged_tar = stage_dir.join("merged-rootfs.tar");
@@ -2886,5 +3454,120 @@ mod tests {
         assert!(formatted.starts_with("HTTP 500: <html>"));
         assert!(formatted.ends_with("..."));
         assert!(formatted.len() < 230);
+    }
+
+    #[test]
+    fn normalize_arch_and_image_id_and_platform_checks() {
+        assert_eq!(normalize_oci_arch("x86_64"), "amd64");
+        assert_eq!(normalize_oci_arch("AMD64"), "amd64");
+        assert_eq!(normalize_oci_arch("aarch64"), "arm64");
+        assert_eq!(normalize_oci_arch("arm64"), "arm64");
+
+        let bare = "a".repeat(64);
+        assert_eq!(
+            normalize_docker_image_id(&format!("  {bare}\n")).unwrap(),
+            format!("sha256:{bare}")
+        );
+        assert_eq!(
+            normalize_docker_image_id(&format!("sha256:{}", "B".repeat(64))).unwrap(),
+            format!("sha256:{}", "b".repeat(64))
+        );
+        assert!(normalize_docker_image_id("sha256:short").is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-oci-platform-check-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ok_cfg = br#"{"os":"linux","architecture":"arm64","config":{"Cmd":["/bin/true"]}}"#;
+        let parsed = parse_raw_image_config(ok_cfg, &tmp, "arm64").unwrap();
+        assert_eq!(parsed.cmd, vec!["/bin/true"]);
+
+        let wrong_arch = br#"{"os":"linux","architecture":"amd64","config":{"Cmd":["/bin/true"]}}"#;
+        let err = parse_raw_image_config(wrong_arch, &tmp, "arm64").unwrap_err();
+        assert!(err.to_string().contains("linux/amd64"));
+        assert!(err.to_string().contains("linux/arm64"));
+
+        let wrong_os = br#"{"os":"windows","architecture":"amd64","config":{}}"#;
+        let err = parse_raw_image_config(wrong_os, &tmp, "amd64").unwrap_err();
+        assert!(err.to_string().contains("windows"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_build_paths_detects_dockerfile_containerfile_and_rebases() {
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-oci-build-paths-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_df = tmp.join("with_df");
+        let dir_cf = tmp.join("with_cf");
+        let dir_empty = tmp.join("empty");
+        fs::create_dir_all(&dir_df).unwrap();
+        fs::create_dir_all(&dir_cf).unwrap();
+        fs::create_dir_all(&dir_empty).unwrap();
+        fs::write(dir_df.join("Dockerfile"), "FROM scratch\n").unwrap();
+        fs::write(dir_cf.join("Containerfile"), "FROM scratch\n").unwrap();
+
+        let (ctx, df) = resolve_build_paths(
+            &DockerBuildSpec {
+                context: PathBuf::from("./with_df"),
+                dockerfile: None,
+                target: None,
+                args: BTreeMap::new(),
+            },
+            &tmp,
+        )
+        .unwrap();
+        assert_eq!(ctx, dir_df);
+        assert_eq!(df, Some(dir_df.join("Dockerfile")));
+
+        let (ctx2, df2) = resolve_build_paths(
+            &DockerBuildSpec {
+                context: PathBuf::from("./with_cf"),
+                dockerfile: None,
+                target: None,
+                args: BTreeMap::new(),
+            },
+            &tmp,
+        )
+        .unwrap();
+        assert_eq!(ctx2, dir_cf);
+        assert_eq!(df2, Some(dir_cf.join("Containerfile")));
+
+        assert!(
+            resolve_build_paths(
+                &DockerBuildSpec {
+                    context: PathBuf::from("./empty"),
+                    dockerfile: None,
+                    target: None,
+                    args: BTreeMap::new(),
+                },
+                &tmp,
+            )
+            .is_err()
+        );
+
+        let rebased = rebase_docker_build_spec(
+            &DockerBuildSpec {
+                context: PathBuf::from("./with_cf"),
+                dockerfile: Some(PathBuf::from("Containerfile")),
+                target: Some("test".into()),
+                args: BTreeMap::from([("A".into(), "1".into())]),
+            },
+            &tmp,
+        );
+        assert_eq!(rebased.context, dir_cf);
+        assert_eq!(rebased.dockerfile, Some(PathBuf::from("Containerfile")));
+
+        assert!(validate_docker_tag("my-app:dev").is_ok());
+        assert!(validate_docker_tag("oci-archive:./x.tar").is_err());
+        assert!(validate_docker_tag("-bad").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

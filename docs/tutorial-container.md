@@ -60,17 +60,29 @@ Run it again and it usually passes, leaving nothing to look at.
 
 ## Run it in Falsim
 
-`falsim` runs a command in any root filesystem, such as the tarball `docker
-export` writes, inside a deterministic virtual machine:
+`falsim run` boots a Dockerfile, a local Docker image, or a registry OCI image
+directly inside a deterministic virtual machine, inheriting its `ENTRYPOINT`,
+`CMD`, `ENV`, `WORKDIR`, and `USER`:
 
 ```console
-$ docker export $(docker create mylib) -o mylib.tar
-$ falsim run --root mylib.tar --cwd /src -- make check
+# Run the local Docker image you just built
+$ falsim run --image mylib
+
+# Or skip the manual `docker build` step and pass the Containerfile directly
+$ falsim run --dockerfile Containerfile
 ...
 round 3: ok
 test_pool_shutdown: ok
 falsim: run c22dd764f03fb646 exited:0 after 1797 steps, 0.019s virtual, 0.183s wall (poweroff)
 ```
+
+Falsim passes `--platform linux/<guest_arch>` to `docker build` (so Apple
+Silicon hosts build `linux/arm64` and x86_64 hosts build `linux/amd64`), packs
+the image into a content-addressed EROFS root managed by `falsim gc`, and
+caches it by image ID so repeated runs skip rebuilding or re-exporting. You can
+override the command after `--` (for example `falsim run --image mylib -- make
+check`), override `--cwd`, `--env`, `--user`, or `--entrypoint`, or pass
+`--root` for a plain directory, `.erofs` image, or `docker export` tarball.
 
 It passes, in the same 1797 steps every time. Nothing the command
 writes reaches your disk. A run's id is the hash of its inputs, so your image
@@ -83,7 +95,8 @@ stall the VM's threads at different points, and stops at the first batch in
 which a run ends differently:
 
 ```console
-$ falsim check --root mylib.tar --cwd /src -- make check
+$ falsim check --image mylib
+# (or directly from source: `falsim check --dockerfile Containerfile`)
 schedule   0: exited:0             1797 steps    run c22dd764f03fb646
 schedule   1: exited:2             1254 steps    run c526e17f1f315403
 schedule   2: exited:0             2000 steps    run 86de598f66ed1b82
@@ -133,7 +146,7 @@ then differs. The search took 2 seconds. `--all` tries every
 schedule:
 
 ```console
-$ falsim check --all --root mylib.tar --cwd /src -- make check | grep 'ended differently'
+$ falsim check --all --image mylib | grep 'ended differently'
 11 of 64 other schedules ended differently
 ```
 
@@ -339,13 +352,10 @@ workers are joined:
  	free(p);
 ```
 
-Rebuild the image, export it, and check again:
+Rebuild from the Containerfile and check again:
 
 ```console
-$ docker build -q -t mylib -f Containerfile . && docker export $(docker create mylib) -o mylib.tar
-sha256:0f76d8c1cb2858f3f201d70c733b4f090024ebb89bd8d8ca176c62507bf3d468
-
-$ falsim check --all --root mylib.tar --cwd /src -- make check
+$ falsim check --all --dockerfile Containerfile
 ...
 0 of 64 other schedules ended differently
 same result under all 65 schedules

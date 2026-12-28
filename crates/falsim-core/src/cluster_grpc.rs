@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use falsim_trace::cluster::{
-    ClusterSpecFile, FaultSpecFile, LinkSpecFile, NemesisSpecFile, NetworkSpecFile, NodeFileSpec,
-    NodeSpecFile,
+    ClusterSpecFile, DockerBuildSpec, FaultSpecFile, LinkSpecFile, NemesisSpecFile,
+    NetworkSpecFile, NodeFileSpec, NodeSpecFile,
 };
 use falsim_vmm::cluster::BranchConfig;
 use falsim_vmm::disk::DiskFaultConfig;
@@ -903,6 +903,7 @@ struct NodeStartParams {
     dc: Option<String>,
     root: Option<PathBuf>,
     image: Option<String>,
+    build: Option<DockerBuildSpec>,
     #[serde(default)]
     packages: Vec<String>,
     entrypoint: Option<Vec<String>>,
@@ -1048,6 +1049,9 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         dc: n.dc,
         root: n.root.map(|p| resolve_path(p, defaults)),
         image: n.image.map(|img| resolve_oci_image_ref(img, defaults)),
+        build: n
+            .build
+            .map(|b| crate::oci::rebase_docker_build_spec(&b, &defaults.workdir)),
         packages: n.packages,
         entrypoint: n.entrypoint,
         command: n.command,

@@ -3,7 +3,7 @@
 //! ends, and a fork of a run at a step. A build nix-daemon described is
 //! recorded here too, for `falsim build` (see [`super::build`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
@@ -42,7 +42,11 @@ pub(crate) struct RunArgs {
     /// below the run's own image, which then leaves those paths out.
     ///
     /// Repeatable; the first layer given is the uppermost.
-    #[arg(long = "layer", value_name = "IMAGE", conflicts_with = "root")]
+    #[arg(
+        long = "layer",
+        value_name = "IMAGE",
+        conflicts_with_all = ["root", "image", "dockerfile", "build_context"]
+    )]
     pub(crate) layers: Vec<PathBuf>,
     /// Print the run as one JSON object on standard output once it
     /// ends, for programs, instead of its output and summary: its id,
@@ -153,8 +157,8 @@ pub(crate) fn nix(home: &Home, args: NixArgs) -> Result<ExitCode> {
 /// The arguments of `falsim check`.
 #[derive(clap::Args)]
 pub(crate) struct CheckArgs {
-    /// A .drv or installable; leave it out and give --root and a
-    /// command to check a command instead.
+    /// A .drv or installable; leave it out and give --image, --dockerfile,
+    /// --root, or --store-path to check a container or command instead.
     pub(crate) installable: Option<String>,
     #[command(flatten)]
     pub(crate) image: ImageArgs,
@@ -163,7 +167,11 @@ pub(crate) struct CheckArgs {
     /// search mounts it below the run's own image.
     ///
     /// Repeatable; the first layer given is the uppermost.
-    #[arg(long = "layer", value_name = "IMAGE", conflicts_with = "root")]
+    #[arg(
+        long = "layer",
+        value_name = "IMAGE",
+        conflicts_with_all = ["root", "image", "dockerfile", "build_context"]
+    )]
     pub(crate) layers: Vec<PathBuf>,
     /// Check a run recorded already instead of recording a job: each
     /// schedule is a fork of the run at --schedule-from, as `falsim
@@ -276,10 +284,17 @@ pub(crate) struct CheckArgs {
 
 /// The options of `falsim check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 20] = [
+const RUN_FIXES: [&str; 27] = [
     "installable",
     "layers",
     "root",
+    "image",
+    "dockerfile",
+    "build_context",
+    "build_target",
+    "build_args",
+    "entrypoint",
+    "user",
     "store_paths",
     "env",
     "cwd",
@@ -597,10 +612,17 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
             // one that crosses midnight.
             machine.epoch = Some(machine.epoch.unwrap_or_else(default_epoch));
             let workload = match installable {
-                Some(installable) => Workload::Nix {
-                    installable,
-                    layers: resolved_layers(&layers)?,
-                },
+                Some(installable) => {
+                    if image.has_workload_flags() {
+                        bail!(
+                            "give either a Nix installable or one of --image, --dockerfile, --root, --store-path"
+                        );
+                    }
+                    Workload::Nix {
+                        installable,
+                        layers: resolved_layers(&layers)?,
+                    }
+                }
                 None => Workload::Image {
                     args: image,
                     layers: resolved_layers(&layers)?,
@@ -2287,13 +2309,83 @@ impl MachineArgs {
     }
 }
 
-/// A command in a root filesystem, for `run` and `check`.
-#[derive(clap::Args, Clone)]
+/// A command in a container image, Dockerfile build, root filesystem, or
+/// over Nix store paths, for `run` and `check`.
+#[derive(clap::Args, Clone, Default)]
 pub(crate) struct ImageArgs {
     /// The root filesystem: a directory, an erofs image, or a tarball
     /// such as `docker export` writes.
     #[arg(long)]
     root: Option<PathBuf>,
+    /// An OCI/Docker image reference: a local Docker image (e.g. `mylib`),
+    /// registry image (e.g. `alpine:3.21`, `ghcr.io/org/app:tag`),
+    /// `docker-daemon:<ref>`, `oci-archive:<file>`, `docker-archive:<file>`,
+    /// or `oci-dir:<dir>`.
+    ///
+    /// Applies the image's Entrypoint, Cmd, Env, WorkingDir, and User unless
+    /// overridden by CLI flags or arguments after `--`.
+    #[arg(
+        long,
+        value_name = "IMAGE",
+        conflicts_with_all = ["root", "store_paths", "dockerfile", "build_context", "build_target", "build_args"]
+    )]
+    image: Option<String>,
+    /// A Dockerfile or Containerfile (or a build directory containing one) to
+    /// build with `docker build --platform linux/<guest_arch>` and run
+    /// deterministically.
+    ///
+    /// When a file path is given without `--context`, its parent directory is
+    /// used as the Docker build context. Applies the built image's Entrypoint,
+    /// Cmd, Env, WorkingDir, and User unless overridden.
+    #[arg(
+        long,
+        short = 'f',
+        value_name = "PATH",
+        conflicts_with_all = ["root", "store_paths", "image"]
+    )]
+    dockerfile: Option<PathBuf>,
+    /// Build context directory for `--dockerfile` (defaults to the
+    /// Dockerfile's parent directory; can also be passed alone when the
+    /// directory contains a `Dockerfile` or `Containerfile`).
+    #[arg(
+        long = "context",
+        value_name = "DIR",
+        conflicts_with_all = ["root", "store_paths", "image"]
+    )]
+    build_context: Option<PathBuf>,
+    /// Multi-stage build target passed to `docker build --target`.
+    #[arg(
+        long = "target",
+        value_name = "STAGE",
+        conflicts_with_all = ["root", "store_paths", "image"]
+    )]
+    build_target: Option<String>,
+    /// Build-time variable passed to `docker build --build-arg` (`KEY=VALUE`
+    /// or `KEY` from host environment). Repeatable.
+    #[arg(
+        long = "build-arg",
+        value_name = "KEY[=VALUE]",
+        conflicts_with_all = ["root", "store_paths", "image"]
+    )]
+    build_args: Vec<String>,
+    /// Override the container image's Entrypoint (pass `--entrypoint ""` to
+    /// clear it, as in `docker run --entrypoint`).
+    #[arg(
+        long,
+        value_name = "CMD",
+        conflicts_with_all = ["root", "store_paths"]
+    )]
+    entrypoint: Option<String>,
+    /// Numeric `UID` or `UID:GID` to run the command as inside the VM (when
+    /// GID is omitted, uses UID). Defaults to the image's User for
+    /// `--image`/`--dockerfile`, or `0:0` otherwise.
+    #[arg(
+        long,
+        short = 'u',
+        value_name = "UID[:GID]",
+        conflicts_with = "store_paths"
+    )]
+    user: Option<String>,
     /// A Nix store path the command needs, in place of a root filesystem:
     /// the path itself, a file inside it, or a link to it such as
     /// `result`.
@@ -2309,9 +2401,10 @@ pub(crate) struct ImageArgs {
     /// Environment variables for the command, as KEY=VALUE.
     #[arg(long = "env", short = 'e')]
     env: Vec<String>,
-    /// The working directory inside the VM.
-    #[arg(long, default_value = "/")]
-    cwd: String,
+    /// The working directory inside the VM (defaults to the image's
+    /// WorkingDir for `--image`/`--dockerfile`, or `/` otherwise).
+    #[arg(long)]
+    cwd: Option<String>,
     /// Give the command a terminal for its output, as `docker run -t` does.
     ///
     /// A program whose output is a terminal writes it a line at a time and
@@ -2320,9 +2413,28 @@ pub(crate) struct ImageArgs {
     /// one, as nix-daemon gives a builder.
     #[arg(long, short = 't')]
     tty: bool,
-    /// The command and its arguments.
+    /// The command and its arguments (for `--image`/`--dockerfile`, replaces
+    /// the image's Cmd when given).
     #[arg(last = true)]
     argv: Vec<String>,
+}
+
+impl ImageArgs {
+    fn has_oci_or_dockerfile(&self) -> bool {
+        self.image.is_some()
+            || self.dockerfile.is_some()
+            || self.build_context.is_some()
+            || self.build_target.is_some()
+            || !self.build_args.is_empty()
+    }
+
+    fn has_workload_flags(&self) -> bool {
+        self.root.is_some()
+            || self.has_oci_or_dockerfile()
+            || !self.store_paths.is_empty()
+            || self.entrypoint.is_some()
+            || self.user.is_some()
+    }
 }
 
 /// What a run runs.
@@ -2519,12 +2631,16 @@ fn prepare(
     })
 }
 
-/// A command in a root filesystem, or over store paths.
+/// A command in an OCI/Docker image, Dockerfile build, root filesystem, or
+/// over store paths.
 fn prepare_image(
     home: &Home,
     args: &ImageArgs,
     layers: &[PathBuf],
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
+    if args.has_oci_or_dockerfile() {
+        return prepare_oci_workload(home, args, layers);
+    }
     if args.argv.is_empty() {
         bail!("give the command to run after --");
     }
@@ -2541,18 +2657,21 @@ fn prepare_image(
         );
     }
     let root = args.root.as_ref().context(
-        "give --root with the root filesystem to run in, or --store-path with the store paths \
-         the command needs",
+        "give --image, --dockerfile, --root, or --store-path to choose what runs in the VM",
     )?;
+    let (uid, gid) = match args.user.as_deref() {
+        Some(raw) => parse_user_arg(raw)?,
+        None => (0, 0),
+    };
     let image = root_image(home, root)?;
     let job = Job {
         program: None,
         boot: None,
         argv: args.argv.clone(),
         env: parse_env(DEFAULT_PATH, &args.env)?,
-        cwd: args.cwd.clone(),
-        uid: 0,
-        gid: 0,
+        cwd: args.cwd.clone().unwrap_or_else(|| "/".into()),
+        uid,
+        gid,
         hostname: "localhost".into(),
         root: Root::Image,
         files: Vec::new(),
@@ -2571,6 +2690,204 @@ fn prepare_image(
         root: root.display().to_string(),
     };
     Ok((args.argv.join(" "), source, Some(image), job))
+}
+
+/// Resolves an `--image` or `--dockerfile`/`--context` workload into a cached
+/// EROFS root and a [`Job`] inheriting OCI runtime defaults.
+fn prepare_oci_workload(
+    home: &Home,
+    args: &ImageArgs,
+    layers: &[PathBuf],
+) -> Result<(String, Source, Option<PathBuf>, Job)> {
+    if !layers.is_empty() {
+        bail!(
+            "--layer goes with --store-path or a derivation: give the store paths the command \
+             needs with --store-path"
+        );
+    }
+    let cwd_host = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let arch = falsim_core::oci::default_guest_arch();
+    let resolved = if let Some(img_ref) = args.image.as_deref() {
+        falsim_core::oci::resolve_oci_image(home, img_ref, &cwd_host, arch)?
+    } else {
+        let build_spec = docker_build_spec_from_args(args, &cwd_host)?;
+        falsim_core::oci::build_and_resolve_dockerfile(home, &build_spec, None, &cwd_host, arch)?
+    };
+
+    let entrypoint = match args.entrypoint.as_deref() {
+        Some(raw) if raw.trim().is_empty() => Some(Vec::new()),
+        Some(raw) => Some(falsim_core::compose::split_shell_words(raw)?),
+        None => None,
+    };
+    let (uid, gid) = match args.user.as_deref() {
+        Some(raw) => {
+            let (u, g) = parse_user_arg(raw)?;
+            (Some(u), Some(g))
+        }
+        None => (None, None),
+    };
+    let cli_env = parse_env_pairs(&args.env)?;
+    let mut merged = falsim_core::oci::merge_oci_runtime_defaults(
+        &resolved.config,
+        entrypoint.as_deref(),
+        &args.argv,
+        &cli_env,
+        args.cwd.as_deref(),
+        uid,
+        gid,
+    )?;
+    if !merged.env.iter().any(|(k, _)| k == PATH_VAR) {
+        merged
+            .env
+            .insert(0, (PATH_VAR.to_string(), DEFAULT_PATH.to_string()));
+    }
+
+    let name = merged.argv.join(" ");
+    let job = Job {
+        program: None,
+        boot: None,
+        argv: merged.argv,
+        env: merged.env,
+        cwd: merged.cwd,
+        uid: merged.uid,
+        gid: merged.gid,
+        hostname: "localhost".into(),
+        root: Root::Image,
+        files: Vec::new(),
+        outputs: Vec::new(),
+        output: if args.tty {
+            Output::Terminal
+        } else {
+            Output::Plain
+        },
+        sandbox: falsim_init::Sandbox::Shared,
+        layers: 0,
+        net: None,
+        disk_mount: None,
+    };
+    let source = Source::Image {
+        root: resolved.image_path.display().to_string(),
+    };
+    Ok((name, source, Some(resolved.image_path), job))
+}
+
+fn docker_build_spec_from_args(
+    args: &ImageArgs,
+    cwd_host: &Path,
+) -> Result<falsim_trace::cluster::DockerBuildSpec> {
+    if args.dockerfile.is_none() && args.build_context.is_none() {
+        bail!("--target and --build-arg require --dockerfile or --context");
+    }
+    let (context, dockerfile) = match (&args.dockerfile, &args.build_context) {
+        (Some(df), Some(ctx)) => {
+            let df_abs = if df.is_absolute() {
+                df.clone()
+            } else {
+                cwd_host.join(df)
+            };
+            if df_abs.is_dir() {
+                bail!(
+                    "--dockerfile {} is a directory; pass a Dockerfile path or omit --context",
+                    df.display()
+                );
+            }
+            let ctx_abs = if ctx.is_absolute() {
+                ctx.clone()
+            } else {
+                cwd_host.join(ctx)
+            };
+            (ctx_abs, Some(df_abs))
+        }
+        (Some(df), None) => {
+            let df_abs = if df.is_absolute() {
+                df.clone()
+            } else {
+                cwd_host.join(df)
+            };
+            if df_abs.is_dir() {
+                (df_abs, None)
+            } else {
+                let ctx = df_abs
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| cwd_host.to_path_buf());
+                (ctx, Some(df_abs))
+            }
+        }
+        (None, Some(ctx)) => {
+            let ctx_abs = if ctx.is_absolute() {
+                ctx.clone()
+            } else {
+                cwd_host.join(ctx)
+            };
+            (ctx_abs, None)
+        }
+        (None, None) => unreachable!(),
+    };
+
+    let mut build_args = BTreeMap::new();
+    for raw in &args.build_args {
+        if let Some((k, v)) = raw.split_once('=') {
+            if k.trim().is_empty() {
+                bail!("--build-arg {raw:?} has an empty variable name");
+            }
+            build_args.insert(k.to_string(), v.to_string());
+        } else {
+            let key = raw.trim();
+            if key.is_empty() {
+                bail!("--build-arg must not be empty");
+            }
+            let val = std::env::var(key).with_context(|| {
+                format!("--build-arg {key:?} has no value and is not set in the environment")
+            })?;
+            build_args.insert(key.to_string(), val);
+        }
+    }
+
+    Ok(falsim_trace::cluster::DockerBuildSpec {
+        context,
+        dockerfile,
+        target: args.build_target.clone(),
+        args: build_args,
+    })
+}
+
+fn parse_user_arg(raw: &str) -> Result<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--user must not be empty");
+    }
+    match trimmed.split_once(':') {
+        Some((u, g)) => {
+            let uid = u
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("--user {raw:?}: uid must be numeric"))?;
+            let gid = g
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("--user {raw:?}: gid must be numeric"))?;
+            Ok((uid, gid))
+        }
+        None => {
+            let uid = trimmed
+                .parse::<u32>()
+                .with_context(|| format!("--user {raw:?}: must be numeric UID or UID:GID"))?;
+            Ok((uid, uid))
+        }
+    }
+}
+
+fn parse_env_pairs(pairs: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let (k, v) = pair
+            .split_once('=')
+            .with_context(|| format!("--env {pair:?} is not KEY=VALUE"))?;
+        out.push((k.to_string(), v.to_string()));
+    }
+    Ok(out)
 }
 
 /// A command over store paths: the closure of the paths as the image, at
@@ -2596,7 +2913,7 @@ fn prepare_store_command(
         boot: None,
         argv: args.argv.clone(),
         env: parse_env(&store_bin_path(&paths), &args.env)?,
-        cwd: args.cwd.clone(),
+        cwd: args.cwd.clone().unwrap_or_else(|| "/".into()),
         uid: nix::ROOT_UID,
         gid: nix::ROOT_GID,
         hostname: "localhost".into(),
@@ -3599,5 +3916,62 @@ mod tests {
         assert_eq!(dirents_arg(""), DirentsArg::Unset);
         assert_eq!(dirents_arg("norandmaps"), DirentsArg::Unset);
         assert_eq!(dirents_arg("falsum.direntsx=1"), DirentsArg::Unset);
+    }
+
+    #[test]
+    fn parse_user_arg_and_docker_build_spec_from_cli_args() {
+        assert_eq!(parse_user_arg("0").unwrap(), (0, 0));
+        assert_eq!(parse_user_arg("1000").unwrap(), (1000, 1000));
+        assert_eq!(parse_user_arg("1000:2000").unwrap(), (1000, 2000));
+        assert!(parse_user_arg("").is_err());
+        assert!(parse_user_arg("root").is_err());
+
+        let dir = std::env::temp_dir().join(format!("falsim-cli-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+        let cf = sub.join("Containerfile");
+        std::fs::write(&cf, "FROM scratch\n").unwrap();
+
+        // Passing a file path defaults build context to its parent directory.
+        let args_file = ImageArgs {
+            dockerfile: Some(PathBuf::from("app/Containerfile")),
+            build_target: Some("test".into()),
+            build_args: vec!["FOO=bar".into()],
+            ..Default::default()
+        };
+        let spec = docker_build_spec_from_args(&args_file, &dir).unwrap();
+        assert_eq!(spec.context, sub);
+        assert_eq!(spec.dockerfile, Some(cf.clone()));
+        assert_eq!(spec.target.as_deref(), Some("test"));
+        assert_eq!(spec.args.get("FOO").map(String::as_str), Some("bar"));
+
+        // Passing a directory path to `--dockerfile` treats it as the context.
+        let args_dir = ImageArgs {
+            dockerfile: Some(PathBuf::from("app")),
+            ..Default::default()
+        };
+        let spec_dir = docker_build_spec_from_args(&args_dir, &dir).unwrap();
+        assert_eq!(spec_dir.context, sub);
+        assert_eq!(spec_dir.dockerfile, None);
+
+        // Explicit `--context` plus `--dockerfile` keeps both paths distinct.
+        let args_both = ImageArgs {
+            dockerfile: Some(PathBuf::from("app/Containerfile")),
+            build_context: Some(PathBuf::from(".")),
+            ..Default::default()
+        };
+        let spec_both = docker_build_spec_from_args(&args_both, &dir).unwrap();
+        assert_eq!(spec_both.context, dir.join("."));
+        assert_eq!(spec_both.dockerfile, Some(cf));
+
+        // `--target` alone without `--dockerfile` or `--context` is rejected.
+        let args_orphan = ImageArgs {
+            build_target: Some("test".into()),
+            ..Default::default()
+        };
+        assert!(docker_build_spec_from_args(&args_orphan, &dir).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
