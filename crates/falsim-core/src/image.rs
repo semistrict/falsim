@@ -46,14 +46,29 @@ const MTIME: &str = "1";
 /// files.
 const COMPRESSOR: &str = "lz4";
 
-/// The mkfs.erofs flags that make an image a function of its files.
-fn mkfs_erofs() -> Command {
+/// The filesystem block size in bytes. The Linux guest kernel uses 4 KiB pages
+/// on both x86_64 and ARM64, whereas macOS Apple Silicon and some ARM64 Linux
+/// hosts have 16 KiB or 64 KiB host pages; without `-b4096`, `mkfs.erofs`
+/// defaults to the host page size and the guest kernel rejects the image with
+/// `EINVAL`.
+const BLOCK_SIZE: &str = "4096";
+
+/// The mkfs.erofs flags shared by all deterministic image builders.
+fn mkfs_erofs_base() -> Command {
     let mut cmd = Command::new("mkfs.erofs");
-    cmd.args(["--quiet", "--all-root", "--ignore-mtime", "-x-1"])
+    cmd.args(["--quiet", "--ignore-mtime", "-x-1"])
+        .arg(format!("-b{BLOCK_SIZE}"))
         .arg(format!("-z{COMPRESSOR}"))
         .arg(format!("-T{MTIME}"))
         .arg(format!("-U{UUID}"))
         .env_remove(SOURCE_DATE_EPOCH);
+    cmd
+}
+
+/// The mkfs.erofs flags that make an image a function of its files.
+fn mkfs_erofs() -> Command {
+    let mut cmd = mkfs_erofs_base();
+    cmd.arg("--all-root");
     cmd
 }
 
@@ -104,15 +119,8 @@ pub fn from_tar(tar: &Path, out: &Path) -> Result<()> {
 /// permissions (omitting `--all-root`) while pinning timestamps, UUID, and
 /// compression for deterministic OCI container images.
 pub fn from_tar_preserve_owner(tar: &Path, out: &Path) -> Result<()> {
-    let mut cmd = Command::new("mkfs.erofs");
-    cmd.args(["--quiet", "--ignore-mtime", "-x-1"])
-        .arg(format!("-z{COMPRESSOR}"))
-        .arg(format!("-T{MTIME}"))
-        .arg(format!("-U{UUID}"))
-        .arg("--tar=f")
-        .arg(out)
-        .arg(tar)
-        .env_remove(SOURCE_DATE_EPOCH);
+    let mut cmd = mkfs_erofs_base();
+    cmd.arg("--tar=f").arg(out).arg(tar);
     let status = cmd
         .status()
         .context("running mkfs.erofs; is erofs-utils on PATH?")?;
@@ -496,6 +504,14 @@ Size: 61  On-disk size: 61  directory
                 .get_envs()
                 .any(|(name, value)| name == SOURCE_DATE_EPOCH && value.is_none());
             assert!(removed, "{:?} keeps SOURCE_DATE_EPOCH", cmd.get_program());
+        }
+    }
+
+    #[test]
+    fn image_builders_pin_4k_block_size() {
+        for cmd in [mkfs_erofs(), mkfs_erofs_base()] {
+            let has_4k = cmd.get_args().any(|arg| arg == "-b4096");
+            assert!(has_4k, "{:?} must pin -b4096 for 4K-page guest kernels", cmd);
         }
     }
 

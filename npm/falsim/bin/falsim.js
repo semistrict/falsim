@@ -204,16 +204,28 @@ function printUiHelp() {
 }
 
 function resolveSrvxBin() {
-  const pkgPath = require.resolve("srvx/package.json");
-  const srvxPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-  const binRel =
-    typeof srvxPkg.bin === "string"
-      ? srvxPkg.bin
-      : srvxPkg.bin && srvxPkg.bin.srvx;
-  if (!binRel) {
-    throw new Error("could not locate srvx CLI entrypoint");
+  let dir = path.dirname(require.resolve("srvx"));
+  while (true) {
+    const pkgPath = path.join(dir, "package.json");
+    if (fs.existsSync(pkgPath)) {
+      const srvxPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (srvxPkg.name === "srvx") {
+        const binRel =
+          typeof srvxPkg.bin === "string"
+            ? srvxPkg.bin
+            : srvxPkg.bin && srvxPkg.bin.srvx;
+        if (!binRel) {
+          throw new Error("could not locate srvx CLI entrypoint");
+        }
+        return path.resolve(dir, binRel);
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      throw new Error("could not locate srvx package.json");
+    }
+    dir = parent;
   }
-  return path.resolve(path.dirname(pkgPath), binRel);
 }
 
 async function ensureReleaseInstalled(target, key) {
