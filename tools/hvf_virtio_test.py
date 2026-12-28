@@ -410,6 +410,56 @@ async def test_l1_hvf_schedule_irq_determinism(falsim_bin: str) -> None:
     print("Suite 2c PASSED")
 
 
+async def test_l1_hvf_nested_cache_determinism(falsim_bin: str) -> None:
+    print("=== [Suite 2d] L1 HVF Nested EL2 Concurrent Heterogeneous-Core Determinism ===")
+    driver_text = (GUEST_DIR / "hvf_nested_cache_determinism.sh").read_text()
+    peer_text = (GUEST_DIR / "hvf_l1_net_peer.sh").read_text()
+
+    async def run_one(idx: int) -> str:
+        async with Cluster(
+            f"hvf-nested-cache-det-{idx}",
+            seed=42,
+            epoch=1_700_000_000,
+            keyframes=True,
+            falsim_bin=falsim_bin,
+        ) as c:
+            n0 = c.add_node(
+                "n0",
+                ["/bin/sh", "/tmp/hvf_nested_cache_determinism.sh"],
+                role="driver",
+                ip="10.0.0.1",
+                mem_mib=256,
+                nested_kvm=True,
+                files={"/tmp/hvf_nested_cache_determinism.sh": driver_text},
+            )
+            c.add_node(
+                "n1",
+                ["/bin/sh", "/tmp/hvf_l1_net_peer.sh"],
+                role="service",
+                ip="10.0.0.2",
+                mem_mib=128,
+                files={"/tmp/hvf_l1_net_peer.sh": peer_text},
+            )
+            await c.start()
+            await n0.wait_exit(timeout_ms=10_000)
+            out = "\n".join(await n0.logs())
+            assert "HVF_NESTED_CACHE_DETERMINISM_OK:" in out, out
+            await c.finish(verdict="passed")
+            replay = await c.replay(machine="every")
+            assert replay["identical"] is True, f"concurrent nested run {idx} diverged: {replay}"
+            return out
+
+    # Run two batches of 4 parallel nested_kvm=True clusters so macOS schedules
+    # vCPUs across heterogeneous core clusters while checking multi-run and
+    # replay(machine="every") equivalence.
+    outputs: list[str] = []
+    for batch in range(2):
+        batch_out = await asyncio.gather(*(run_one(batch * 4 + i) for i in range(4)))
+        outputs.extend(batch_out)
+    assert len(set(outputs)) == 1, "concurrent nested_kvm=True runs produced different output"
+    print("Suite 2d PASSED")
+
+
 def build_nested_payload_tar(
     out_path: Path, linux_falsim: Path, kernel: Path, initrd: Path, busybox_erofs: Path
 ) -> None:
@@ -514,6 +564,7 @@ async def main() -> None:
     test_l1_hvf_standalone(falsim_bin, busybox_erofs)
     test_l1_hvf_determinism_probe(falsim_bin, determinism_probe_erofs)
     await test_l1_hvf_schedule_irq_determinism(falsim_bin)
+    await test_l1_hvf_nested_cache_determinism(falsim_bin)
     await test_nested_l2_virtio_matrix(falsim_bin, linux_falsim, kernel, initrd, busybox_erofs)
     print("ALL HVF + NESTED L2 VIRTIO SUITES PASSED")
 

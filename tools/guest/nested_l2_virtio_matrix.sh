@@ -37,7 +37,7 @@ echo "=== [L2] standalone virtio-console + virtio-rng + vGICv3 ==="
     --clock exits \
     --cpu host \
     --name l2-standalone \
-    -- /bin/sh -c 'set -eu; test -c /dev/hvc0; test -c /dev/hwrng; printf "hello-l2-standalone\n" > /tmp/l2.txt; echo L2_STANDALONE_RUN_OK'
+    -- /bin/sh -c 'set -eu; test -c /dev/hvc0; test -c /dev/hwrng; test ! -e /sys/devices/system/cpu/cpu0/cache/index3; printf "hello-l2-standalone\n" > /tmp/l2.txt; echo L2_STANDALONE_RUN_OK'
 
 L2_RUN_ID=""
 for d in "$FALSIM_HOME/runs"/*; do

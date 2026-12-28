@@ -55,6 +55,46 @@ index 7605dd81bd1e..9da4d812ce65 100644
  	/* Open code as we run prior to the first call to cpufeature. */
  	unsigned long ftr = read_sysreg_s(SYS_ID_AA64ISAR0_EL1);
  	return (ftr >> ID_AA64ISAR0_EL1_RNDR_SHIFT) & 0xf;
+diff --git a/arch/arm64/include/asm/cache.h b/arch/arm64/include/asm/cache.h
+--- a/arch/arm64/include/asm/cache.h
++++ b/arch/arm64/include/asm/cache.h
+@@ -125,12 +125,35 @@
+  * This routine provides the CTR_EL0 with the IDC field updated to the
+  * effective state.
+  */
++#if defined(CONFIG_FALSIM_GUEST) && !defined(__DISABLE_EXPORTS) && \
++	!defined(__KVM_NVHE_HYPERVISOR__) && !defined(__KVM_VHE_HYPERVISOR__)
++/*
++ * Deterministic CLIDR_EL1 for Falsim guests: L1 split I+D, L2 unified,
++ * LoUIS=1, LoC=2, LoUU=1. Avoids leaking heterogeneous host core cache
++ * levels when EL1 CLIDR_EL1 reads bypass hypervisor cache virtualization
++ * (e.g. Apple Silicon HVF with EL2 nested virtualization enabled).
++ */
++#define FALSIM_CLIDR_EL1	0x0a200023ULL
++static inline u64 falsim_read_clidr_el1(void)
++{
++	extern bool falsim_running;
++
++	if (falsim_running)
++		return FALSIM_CLIDR_EL1;
++	return read_sysreg(clidr_el1);
++}
++#else
++static inline u64 falsim_read_clidr_el1(void)
++{
++	return read_sysreg(clidr_el1);
++}
++#endif
+ static inline u32 __attribute_const__ read_cpuid_effective_cachetype(void)
+ {
+ 	u32 ctr = read_cpuid_cachetype();
+ 
+ 	if (!(ctr & BIT(CTR_EL0_IDC_SHIFT))) {
+-		u64 clidr = read_sysreg(clidr_el1);
++		u64 clidr = falsim_read_clidr_el1();
+ 
+ 		if (CLIDR_LOC(clidr) == 0 ||
+ 		    (CLIDR_LOUIS(clidr) == 0 && CLIDR_LOUU(clidr) == 0))
 diff --git a/arch/arm64/include/asm/daifflags.h b/arch/arm64/include/asm/daifflags.h
 index 795b35128467..eeafbd9274b9 100644
 --- a/arch/arm64/include/asm/daifflags.h
@@ -199,6 +239,18 @@ index fc5d1a0c38b3..15450e9478e6 100644
  obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
  					   sys_compat.o
  obj-$(CONFIG_COMPAT)			+= sigreturn32.o
+diff --git a/arch/arm64/kernel/cacheinfo.c b/arch/arm64/kernel/cacheinfo.c
+--- a/arch/arm64/kernel/cacheinfo.c
++++ b/arch/arm64/kernel/cacheinfo.c
+@@ -27,7 +27,7 @@ static inline enum cache_type get_cache_type(int level)
+ 
+ 	if (level > MAX_CACHE_LEVEL)
+ 		return CACHE_TYPE_NOCACHE;
+-	clidr = read_sysreg(clidr_el1);
++	clidr = falsim_read_clidr_el1();
+ 	return CLIDR_CTYPE(clidr, level);
+ }
+ 
 diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
 index 866385b490eb..4f4dc3630617 100644
 --- a/arch/arm64/kernel/cpufeature.c
@@ -536,6 +588,18 @@ index e278e060e78a..f326a8a1a238 100644
  	cycles_t start = __delay_cycles();
  
  	if (alternative_has_cap_unlikely(ARM64_HAS_WFXT)) {
+diff --git a/arch/arm64/mm/dma-mapping.c b/arch/arm64/mm/dma-mapping.c
+--- a/arch/arm64/mm/dma-mapping.c
++++ b/arch/arm64/mm/dma-mapping.c
+@@ -42,7 +42,7 @@ void arch_setup_dma_ops(struct device *dev, bool coherent)
+ {
+ 	int cls = cache_line_size_of_cpu();
+ 
+-	if (!coherent && !CLIDR_LOC(read_sysreg(clidr_el1))) {
++	if (!coherent && !CLIDR_LOC(falsim_read_clidr_el1())) {
+ 		dev_warn(dev, "CLIDR_EL1.LoC == 0, treating as coherent\n");
+ 		coherent = true;
+ 	}
 diff --git a/drivers/clocksource/arm_arch_timer.c b/drivers/clocksource/arm_arch_timer.c
 index cc9a8b399004..64f78eaaaec1 100644
 --- a/drivers/clocksource/arm_arch_timer.c
