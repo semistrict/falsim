@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-"use strict";
 
 // Stage the built Web UI, presets, and gRPC proto into npm/falsim/ui/ so
 // `npm pack` / `npm publish` in npm/falsim/ ships the full CLI + Web UI package.
@@ -7,9 +6,10 @@
 // Usage:
 //   tools/package-npm.mjs [--skip-ui-build] [--allow-empty-checksums] [--no-dry-run]
 
-const { spawnSync } = require("node:child_process");
-const fs = require("node:fs");
-const path = require("node:path");
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const REQUIRED_ARCHIVES = [
   "falsim-aarch64-darwin.tar.gz",
@@ -47,7 +47,8 @@ function main() {
     }
   }
 
-  const repoRoot = path.resolve(__dirname, "..");
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(scriptDir, "..");
   const version = fs.readFileSync(path.join(repoRoot, "VERSION"), "utf8").trim();
   const npmDir = path.join(repoRoot, "npm", "falsim");
   const uiDir = path.join(repoRoot, "ui");
