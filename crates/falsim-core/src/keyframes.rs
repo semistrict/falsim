@@ -797,6 +797,15 @@ impl Memory {
         }
         Ok(())
     }
+
+    /// Resets every page hash in `range` back to [`ZERO_PAGE`] so whole-machine
+    /// replay comparisons ignore legacy recordings' snapshotted SanCov counter
+    /// pages while still verifying every byte of guest RAM and coverage control.
+    pub fn clear_range(&mut self, range: std::ops::Range<usize>) {
+        let start = range.start.min(self.pages.len());
+        let end = range.end.min(self.pages.len());
+        self.pages[start..end].fill(ZERO_PAGE);
+    }
 }
 
 /// How far past the nearest earlier keyframe, in steps, a fork must be

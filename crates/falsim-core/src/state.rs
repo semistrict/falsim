@@ -193,6 +193,10 @@ pub struct Watch<'a> {
     /// The pages either memory has written since the two were last
     /// compared and found alike, the only ones that can differ now.
     written: Written,
+    /// Pages excluded from whole-machine RAM comparison (write-only SanCov
+    /// counter arena), keeping legacy recordings with stored counter pages
+    /// compatible with new replays that omit them.
+    excluded_pages: Option<std::ops::Range<usize>>,
     loaded: HashMap<u64, Keyframe>,
     compared: Compared,
 }
@@ -226,6 +230,7 @@ impl<'a> Watch<'a> {
         system_map: Option<String>,
         start: Option<u64>,
         ram_pages: usize,
+        excluded_pages: Option<std::ops::Range<usize>>,
     ) -> Result<Watch<'a>> {
         let mut watch = Watch {
             layers,
@@ -236,6 +241,7 @@ impl<'a> Watch<'a> {
             recorded: Memory::new(ram_pages),
             recorded_at: None,
             written: Written::Any,
+            excluded_pages,
             loaded: HashMap::new(),
             compared: Compared::default(),
         };
@@ -247,6 +253,9 @@ impl<'a> Watch<'a> {
             for kf in watch.chain(step)? {
                 let kf = &watch.loaded[&kf];
                 watch.replayed.apply(kf.parent, &kf.pages)?;
+                if let Some(ref range) = watch.excluded_pages {
+                    watch.replayed.clear_range(range.clone());
+                }
             }
         }
         Ok(watch)
@@ -260,6 +269,9 @@ impl<'a> Watch<'a> {
         let step = machine.step();
         let mut captured = machine.keyframe(&mut HashPages, self.parent)?;
         self.replayed.apply(captured.parent, &captured.pages)?;
+        if let Some(ref range) = self.excluded_pages {
+            self.replayed.clear_range(range.clone());
+        }
         self.parent = Some(step);
         if self.compared.first.is_some() {
             return Ok(());
@@ -354,6 +366,9 @@ impl<'a> Watch<'a> {
         for kf in &chain[from..] {
             let kf = &self.loaded[kf];
             self.recorded.apply(kf.parent, &kf.pages)?;
+            if let Some(ref range) = self.excluded_pages {
+                self.recorded.clear_range(range.clone());
+            }
             self.written.add(&kf.pages);
         }
         self.recorded_at = Some(step);
@@ -519,7 +534,7 @@ mod tests {
         keyframe.pages = vec![(u32::MAX, ZERO_PAGE)];
         crate::keyframes::save(&dir, &keyframe).unwrap();
         let layers = Layers::open(&dir, None).unwrap();
-        let result = Watch::new(&layers, None, None, Some(STEP), RAM_PAGES);
+        let result = Watch::new(&layers, None, None, Some(STEP), RAM_PAGES, None);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(
             result

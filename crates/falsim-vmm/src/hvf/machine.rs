@@ -204,8 +204,6 @@ impl Machine {
 
         let vcpu = HvfVcpu::create()?;
         let interrupt = interrupt::Shared::new(vcpu.id());
-        let dirty = DirtyTracker::new(ram.len(), dirty_log == DirtyLog::On);
-
         let top = crate::top_of_ram(
             RAM_BASE,
             ram.len() as u64,
@@ -213,6 +211,11 @@ impl Machine {
             config.coverage,
             config.virtio_devices,
         )?;
+        let dirty = DirtyTracker::new(
+            ram.len(),
+            dirty_log == DirtyLog::On,
+            top.coverage.and_then(|(c, _)| c.counter_gpa_range()),
+        );
         let virtio_fs = (config.virtio_devices && vm.gic_enabled())
             .then_some(())
             .and(top.coverage)
@@ -1854,14 +1857,19 @@ pub(crate) fn apply_hvf_dax_mappings(
     crate::virtio_fs::validate_dax_mappings(cov_size, mappings, align)?;
     crate::virtio_fs::validate_dax_mappings(cov_size, prev_mappings, align)?;
 
-    let flags = if dirty.is_enabled() {
-        sys::HV_MEMORY_READ | sys::HV_MEMORY_EXEC
-    } else {
-        sys::HV_MEMORY_READ | sys::HV_MEMORY_WRITE | sys::HV_MEMORY_EXEC
-    };
-    let new_segs = crate::virtio_fs::dax_segments_for(cov_size, mappings);
+    let rx_flags = sys::HV_MEMORY_READ | sys::HV_MEMORY_EXEC;
+    let rwx_flags = sys::HV_MEMORY_READ | sys::HV_MEMORY_WRITE | sys::HV_MEMORY_EXEC;
+    let new_segs = crate::virtio_fs::dax_slot_segments_for(cov_size, mappings, align);
 
-    let install = |segs: &[crate::virtio_fs::DaxSegment]| -> Result<()> {
+    let seg_flags = |seg: &crate::virtio_fs::DaxSlotSegment| {
+        if dirty.is_enabled() && seg.dirty_log {
+            rx_flags
+        } else {
+            rwx_flags
+        }
+    };
+
+    let install = |segs: &[crate::virtio_fs::DaxSlotSegment]| -> Result<()> {
         for seg in segs {
             let ipa_dst = cov
                 .addr
@@ -1884,7 +1892,7 @@ pub(crate) fn apply_hvf_dax_mappings(
             // was verified above against the live allocation.
             unsafe {
                 vm.unmap(ipa_dst, len)?;
-                vm.map(host_src, ipa_dst, len, flags)?;
+                vm.map(host_src, ipa_dst, len, seg_flags(seg))?;
             }
         }
         Ok(())
@@ -1893,14 +1901,14 @@ pub(crate) fn apply_hvf_dax_mappings(
     if let Err(err) = install(&new_segs) {
         // Roll back the entire coverage window to `prev_mappings` so a failed
         // unmap/map never leaves the guest with missing stage-2 translations.
-        let prev_segs = crate::virtio_fs::dax_segments_for(cov_size, prev_mappings);
+        let prev_segs = crate::virtio_fs::dax_slot_segments_for(cov_size, prev_mappings, align);
         // SAFETY: `cov` lies inside `dev.ram`, and `prev_mappings` was validated above.
         unsafe {
             let _ = vm.unmap(cov.addr, cov_size as usize);
             for seg in &prev_segs {
                 let ipa_dst = cov.addr + seg.moffset;
                 let host_src = ram_host_addr + cov_off + seg.foffset;
-                let _ = vm.map(host_src, ipa_dst, seg.len as usize, flags);
+                let _ = vm.map(host_src, ipa_dst, seg.len as usize, seg_flags(seg));
             }
         }
         if dirty.is_enabled() {
@@ -2493,7 +2501,10 @@ mod tests {
         let unrelated_gpa = RAM_BASE + unrelated_off as u64;
 
         // Pre-configure VirtIO-FS queue 1 with a FUSE_SETUPMAPPING request that
-        // maps foffset=2 MiB, len=2 MiB -> moffset=0.
+        // maps foffset=0x10000 (inside dirty-logged control region), len=0x10000
+        // -> moffset=0.
+        let alias_foff = 0x10000u64;
+        let alias_len = 0x10000u64;
         let desc = RAM_BASE + 0x10_0000;
         let avail = RAM_BASE + 0x11_0000;
         let used = RAM_BASE + 0x12_0000;
@@ -2516,8 +2527,8 @@ mod tests {
         req[4..8].copy_from_slice(&48u32.to_le_bytes()); // FUSE_SETUPMAPPING
         req[8..16].copy_from_slice(&1u64.to_le_bytes());
         req[16..24].copy_from_slice(&2u64.to_le_bytes()); // FUSE_COV_ID
-        req[48..56].copy_from_slice(&(2u64 << 20).to_le_bytes()); // foffset = 2 MiB
-        req[56..64].copy_from_slice(&(2u64 << 20).to_le_bytes()); // len = 2 MiB
+        req[48..56].copy_from_slice(&alias_foff.to_le_bytes());
+        req[56..64].copy_from_slice(&alias_len.to_le_bytes());
         req[72..80].copy_from_slice(&0u64.to_le_bytes()); // moffset = 0
         m.dev.ram.write(req_gpa - RAM_BASE, &req).unwrap();
         let mut d0 = [0u8; 16];
@@ -2536,14 +2547,16 @@ mod tests {
 
         // Guest program:
         //  1) str x10, [x1]       (dirty unrelated_gpa)
-        //  2) str w11, [x2, #0x50] (kick VirtIO-FS queue 1 -> DAX remap 2MiB -> 0)
-        //  3) str x12, [x3]       (write through alias at cov_addr + 0 -> backing 2MiB)
-        //  4) str xzr, [x4, #0x20] (MMIO_EXIT PowerOff)
+        //  2) str w11, [x2, #0x50] (kick VirtIO-FS queue 1 -> DAX remap 0x10000 -> 0)
+        //  3) str x12, [x3]       (write through alias at cov_addr + 0 -> backing 0x10000)
+        //  4) str x12, [x6]       (write to non-dirty-logged SanCov counter at cov_addr + COUNTERS_OFFSET)
+        //  5) str xzr, [x4, #0x20] (MMIO_EXIT PowerOff)
         let entry_off = 0x20000u64;
-        let code: [u32; 4] = [
+        let code: [u32; 5] = [
             0xf900_002a, // str x10, [x1]
             0xb900_504b, // str w11, [x2, #0x50]
             0xf900_006c, // str x12, [x3]
+            0xf900_00cc, // str x12, [x6]
             0xf900_109f, // str xzr, [x4, #0x20]
         ];
         for (i, insn) in code.iter().enumerate() {
@@ -2554,6 +2567,9 @@ mod tests {
         m.vcpu.set_reg(2, VIRTIO_FS_MMIO_BASE).unwrap();
         m.vcpu.set_reg(3, cov.addr).unwrap();
         m.vcpu.set_reg(4, FALSIM_MMIO_BASE).unwrap();
+        m.vcpu
+            .set_reg(6, cov.addr + crate::coverage::COUNTERS_OFFSET as u64)
+            .unwrap();
         m.vcpu.set_reg(10, 0x1122_3344_5566_7788).unwrap();
         m.vcpu.set_reg(11, 1).unwrap(); // queue 1
         m.vcpu.set_reg(12, 0xCAFE_BABE_DEAD_BEEF).unwrap();
@@ -2569,17 +2585,27 @@ mod tests {
         let outcome = m.run(None, &mut Noop).unwrap();
         assert_eq!(outcome, Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff)));
 
-        // Alias write must have landed in backing offset `cov_off + 2 MiB`, NOT `cov_off + 0`.
+        // Alias write must have landed in backing offset `cov_off + 0x10000`, NOT `cov_off + 0`.
         let backing_val = u64::from_le_bytes(
-            m.dev.ram.as_slice()[cov_off + (2 << 20)..cov_off + (2 << 20) + 8]
+            m.dev.ram.as_slice()[cov_off + alias_foff as usize..cov_off + alias_foff as usize + 8]
                 .try_into()
                 .unwrap(),
         );
         assert_eq!(backing_val, 0xCAFE_BABE_DEAD_BEEF);
 
+        // Counter write must have landed in backing SanCov counter memory.
+        let counter_off = cov_off + crate::coverage::COUNTERS_OFFSET;
+        let counter_val = u64::from_le_bytes(
+            m.dev.ram.as_slice()[counter_off..counter_off + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(counter_val, 0xCAFE_BABE_DEAD_BEEF);
+
         let dirty_pages = m.dirty.drain(&m.vm, m.dev.ram.len()).unwrap();
         let unrelated_page = unrelated_off / PAGE_SIZE;
-        let canonical_backing_page = (cov_off + (2 << 20)) / PAGE_SIZE;
+        let canonical_backing_page = (cov_off + alias_foff as usize) / PAGE_SIZE;
+        let counter_page = counter_off / PAGE_SIZE;
         assert!(
             dirty_pages.contains(&unrelated_page),
             "DAX remap must NOT clear unrelated dirty page {unrelated_page}"
@@ -2588,9 +2614,13 @@ mod tests {
             dirty_pages.contains(&canonical_backing_page),
             "alias write at cov_addr+0 must mark canonical backing page {canonical_backing_page} dirty"
         );
+        assert!(
+            !dirty_pages.contains(&counter_page),
+            "SanCov counter write at page {counter_page} must stay out of dirty tracking"
+        );
 
         // Restoring pre-remap state must tear down the alias so guest loads from
-        // cov_addr+0 read backing offset 0 (0) instead of backing offset 2 MiB.
+        // cov_addr+0 read backing offset 0 (0) instead of backing offset 0x10000.
         m.apply_state(&pre_cpu, &pre_irqchips, &pre_dev).unwrap();
         let read_entry = 0x24000u64;
         let read_code: [u32; 2] = [

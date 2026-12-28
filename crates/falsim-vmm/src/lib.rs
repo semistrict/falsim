@@ -225,11 +225,19 @@ const SLOT_DAX_BASE: u32 = 8;
 /// A slot that exists only while [`shadow::ShadowPages::forget`] runs.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_SCRATCH: u32 = 5;
+/// Non-dirty-logged slot for the write-only SanCov edge counter arena in
+/// legacy (non-`virtio-fs`) runs with `config.coverage == true`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SLOT_COV_COUNTERS: u32 = 6;
 /// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
 /// Placed above the maximum number of dynamic `virtio-fs` DAX memslots
-/// (`SLOT_DAX_BASE + 2 * MAX_DAX_MAPPINGS + 1`).
+/// (`SLOT_DAX_BASE + virtio_fs::MAX_DAX_SLOT_SEGMENTS`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_LAYERS: u32 = 256;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const _: () =
+    assert!((SLOT_DAX_BASE as usize) + virtio_fs::MAX_DAX_SLOT_SEGMENTS <= SLOT_LAYERS as usize);
 
 /// One active KVM memslot mapping a contiguous segment of the `virtio-fs` DAX
 /// coverage window `[gpa, gpa + len)` to canonical backing offset `foffset`
@@ -241,6 +249,9 @@ pub(crate) struct KvmDaxSlot {
     pub gpa: u64,
     pub foffset: u64,
     pub len: u64,
+    /// True for control-header segments (`foffset < COUNTERS_OFFSET`), false
+    /// for write-only SanCov counter segments mapped without dirty logging.
+    pub dirty_log: bool,
 }
 
 /// The KVM slots of guest RAM of span `span` ([`ram_span`]), as (slot,
@@ -253,25 +264,24 @@ fn ram_slots(span: usize) -> impl Iterator<Item = (u32, (u64, u64))> {
         .filter(|&(_, (_, len))| len > 0)
 }
 
-/// Builds the static KVM RAM slots for `span`, carving out `dax_cov` when
-/// `virtio-fs` DAX manages the coverage window in dynamic memslots.
+/// Builds the static dirty-logged KVM RAM slots for `span`, carving out
+/// `carve_out` (either the full `virtio-fs` DAX coverage window or, in
+/// non-VirtIO runs, the non-dirty-logged SanCov counter range).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_static_ram_slots(
     span: usize,
-    dax_cov: Option<coverage::CoverageInfo>,
+    carve_out: Option<std::ops::Range<u64>>,
 ) -> Vec<(u32, u64, u64)> {
     let mut out = Vec::new();
     for (slot, (start, len)) in ram_slots(span) {
-        if let Some(cov) = dax_cov {
-            let cov_start = cov.addr;
-            let cov_end = cov.addr + u64::from(cov.size);
+        if let Some(ref hole) = carve_out {
             let span_end = start + len;
-            if cov_start >= start && cov_end <= span_end {
-                if cov_start > start {
-                    out.push((slot, start, cov_start - start));
+            if hole.start >= start && hole.end <= span_end && hole.start < hole.end {
+                if hole.start > start {
+                    out.push((slot, start, hole.start - start));
                 }
-                if cov_end < span_end {
-                    out.push((SLOT_RAM_TAIL, cov_end, span_end - cov_end));
+                if hole.end < span_end {
+                    out.push((SLOT_RAM_TAIL, hole.end, span_end - hole.end));
                 }
                 continue;
             }
@@ -281,8 +291,9 @@ fn build_static_ram_slots(
     out
 }
 
-/// Drains KVM's dirty log for all active `dax_slots`, returning canonical 4 KiB
-/// backing RAM page indices.
+/// Drains KVM's dirty log for all dirty-logged `dax_slots` (control region),
+/// skipping non-dirty-logged SanCov counter slots, and returning canonical
+/// 4 KiB backing RAM page indices.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn read_dax_dirty_log(
     vm: &VmFd,
@@ -291,6 +302,9 @@ fn read_dax_dirty_log(
 ) -> Result<Vec<usize>> {
     let mut pages = Vec::new();
     for ds in dax_slots {
+        if !ds.dirty_log {
+            continue;
+        }
         let dirty = vm
             .get_dirty_log(ds.slot, ds.len as usize)
             .context("reading the virtio-fs DAX dirty log")?;
@@ -365,7 +379,7 @@ pub(crate) fn apply_kvm_dax_mappings(
         }
     };
 
-    let install_segs = |segs: &[virtio_fs::DaxSegment]| -> Result<Vec<KvmDaxSlot>> {
+    let install_segs = |segs: &[virtio_fs::DaxSlotSegment]| -> Result<Vec<KvmDaxSlot>> {
         let mut installed = Vec::with_capacity(segs.len());
         for (i, seg) in segs.iter().enumerate() {
             let slot = SLOT_DAX_BASE + i as u32;
@@ -374,12 +388,17 @@ pub(crate) fn apply_kvm_dax_mappings(
             let userspace_addr = ram_host_addr
                 .checked_add(host_off)
                 .ok_or_else(|| anyhow::anyhow!("DAX host address overflow"))?;
+            let flags = if seg.dirty_log {
+                dirty_log.slot_flags()
+            } else {
+                0
+            };
             // SAFETY: `dev.ram` outlives `vm`, and `host_off + seg.len <= ram_len`
             // was verified above.
             if let Err(err) = unsafe {
                 vm.set_user_memory_region(kvm_userspace_memory_region {
                     slot,
-                    flags: dirty_log.slot_flags(),
+                    flags,
                     guest_phys_addr: gpa,
                     memory_size: seg.len,
                     userspace_addr,
@@ -393,20 +412,21 @@ pub(crate) fn apply_kvm_dax_mappings(
                 gpa,
                 foffset: seg.foffset,
                 len: seg.len,
+                dirty_log: seg.dirty_log,
             });
         }
         Ok(installed)
     };
 
     delete_slots(dax_slots);
-    let new_segs = virtio_fs::dax_segments_for(cov_size, mappings);
+    let new_segs = virtio_fs::dax_slot_segments_for(cov_size, mappings, align);
     match install_segs(&new_segs) {
         Ok(installed) => {
             *dax_slots = installed;
             Ok(())
         }
         Err(err) => {
-            let prev_segs = virtio_fs::dax_segments_for(cov_size, prev_mappings);
+            let prev_segs = virtio_fs::dax_slot_segments_for(cov_size, prev_mappings, align);
             if let Ok(restored) = install_segs(&prev_segs) {
                 *dax_slots = restored;
             } else {
@@ -751,6 +771,35 @@ pub(crate) fn top_of_ram(
         fb,
         coverage,
     })
+}
+
+/// Returns the 4 KiB guest page index range (relative to `RAM_BASE`) of the
+/// write-only SanCov edge counter arena for `config`, or `None` when
+/// `config.coverage` is disabled. Shares [`top_of_ram`] as single authority
+/// with [`Machine::create`] so replay comparisons ignore legacy stored counter
+/// pages without drifting from the VMM layout.
+pub fn coverage_counter_page_range_for_config(
+    config: &Config,
+) -> Result<Option<std::ops::Range<usize>>> {
+    if !config.coverage {
+        return Ok(None);
+    }
+    let ram_pages = ram_pages_for_mem_bytes(config.mem_bytes)?;
+    let ram_len = (ram_pages as u64) * (PAGE_SIZE as u64);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let top_limit = ram_len.min(RAM_MAX);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let top_limit = ram_len;
+    let top = top_of_ram(
+        RAM_BASE,
+        top_limit,
+        config.fb,
+        config.coverage,
+        config.virtio_devices,
+    )?;
+    Ok(top
+        .coverage
+        .and_then(|(info, _)| info.counter_page_range(RAM_BASE)))
 }
 
 /// The physical address bits a fixed x86 CPU model shows a new `nested_kvm`
@@ -1424,7 +1473,15 @@ impl Machine {
         } else {
             None
         };
-        let static_ram_slots = build_static_ram_slots(ram.len(), dax_cov);
+        let static_cov_counters = if dax_cov.is_none() {
+            top.coverage.and_then(|(info, _)| info.counter_gpa_range())
+        } else {
+            None
+        };
+        let carve_out = dax_cov
+            .map(|c| c.addr..c.addr + u64::from(c.size))
+            .or_else(|| static_cov_counters.clone());
+        let static_ram_slots = build_static_ram_slots(ram.len(), carve_out);
         for &(slot, start, len) in &static_ram_slots {
             // SAFETY: the mapping outlives the VM (both live in Machine, and
             // the VM is dropped first), nothing else maps this range, and
@@ -1436,6 +1493,19 @@ impl Machine {
                     guest_phys_addr: start,
                     memory_size: len,
                     userspace_addr: ram.host_addr() + start,
+                })?;
+            }
+        }
+        if let Some(counters) = static_cov_counters {
+            // SAFETY: `ram` outlives `vm`, and `counters` was carved out of
+            // `static_ram_slots` above so nothing else maps this GPA range.
+            unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot: SLOT_COV_COUNTERS,
+                    flags: 0,
+                    guest_phys_addr: counters.start,
+                    memory_size: counters.end - counters.start,
+                    userspace_addr: ram.host_addr() + counters.start,
                 })?;
             }
         }
@@ -3293,6 +3363,22 @@ impl Devices {
     /// Writes guest RAM at guest physical address `gpa`, recording touched
     /// pages in `monitor_dirty_pages` so checkpoints and in-place restores
     /// never miss monitor DMA / RX / shared-page writes.
+    pub(crate) fn cov_counter_page_range(&self) -> Option<std::ops::Range<usize>> {
+        self.cov_region
+            .and_then(|c| c.counter_page_range(RAM_BASE))
+    }
+
+    pub(crate) fn is_cov_counter_page(&self, page: usize) -> bool {
+        self.cov_counter_page_range()
+            .is_some_and(|r| r.contains(&page))
+    }
+
+    pub(crate) fn exclude_cov_counter_pages(&self, pages: &mut Vec<usize>) {
+        if let Some(range) = self.cov_counter_page_range() {
+            pages.retain(|p| !range.contains(p));
+        }
+    }
+
     pub(crate) fn ram_write(&mut self, gpa: u64, buf: &[u8]) -> Result<()> {
         let Some(off) = gpa.checked_sub(RAM_BASE) else {
             bail!("guest physical address {gpa:#x} is below RAM_BASE");

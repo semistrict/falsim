@@ -298,6 +298,40 @@ pub struct CoverageInfo {
     pub size: u32,
 }
 
+impl CoverageInfo {
+    /// Guest physical byte range `[start, end)` of the write-only SanCov edge
+    /// counter arena (`COUNTERS_OFFSET..size`), or `None` when the region has
+    /// no counter tail.
+    pub const fn counter_gpa_range(self) -> Option<std::ops::Range<u64>> {
+        let size = self.size as u64;
+        if size <= COUNTERS_OFFSET as u64 {
+            return None;
+        }
+        Some(self.addr + COUNTERS_OFFSET as u64..self.addr + size)
+    }
+
+    /// Byte range `[start, end)` of the SanCov edge counter arena relative to
+    /// `ram_base`.
+    pub const fn counter_ram_byte_range(self, ram_base: u64) -> Option<std::ops::Range<usize>> {
+        let Some(gpa) = self.counter_gpa_range() else {
+            return None;
+        };
+        if gpa.start < ram_base {
+            return None;
+        }
+        Some((gpa.start - ram_base) as usize..(gpa.end - ram_base) as usize)
+    }
+
+    /// 4 KiB guest page index range `[first_page, end_page)` (relative to
+    /// `ram_base`) covering the write-only SanCov edge counter arena.
+    pub const fn counter_page_range(self, ram_base: u64) -> Option<std::ops::Range<usize>> {
+        let Some(bytes) = self.counter_ram_byte_range(ram_base) else {
+            return None;
+        };
+        Some(bytes.start / crate::layout::PAGE_SIZE..bytes.end / crate::layout::PAGE_SIZE)
+    }
+}
+
 /// The header bytes the monitor writes into a fresh region at boot: the
 /// magic, the version, and BUGGIFY off with FDB's default chances.
 pub fn boot_header() -> [u8; HDR_BUGGIFY_SEED + 8] {
@@ -748,6 +782,7 @@ impl Coverage {
         {
             return;
         }
+        let counters_cap = region.len().saturating_sub(COUNTERS_OFFSET);
         for i in 0..MODULES {
             let e =
                 &region[MODULES_OFFSET + i * MODULE_SIZE..MODULES_OFFSET + (i + 1) * MODULE_SIZE];
@@ -759,7 +794,7 @@ impl Coverage {
             let len = u32_at(e, MOD_LEN) as usize;
             if let Some(run) = off
                 .checked_add(len)
-                .filter(|end| *end <= COUNTERS_LEN)
+                .filter(|end| *end <= counters_cap)
                 .and_then(|end| region.get(COUNTERS_OFFSET + off..COUNTERS_OFFSET + end))
             {
                 on_module(key, run);
@@ -836,6 +871,7 @@ impl Coverage {
                 },
             );
         }
+        let counters_cap = region.len().saturating_sub(COUNTERS_OFFSET);
         let mut edges = BTreeMap::new();
         for i in 0..MODULES {
             let e = &region[MODULES_OFFSET + i * MODULE_SIZE..MODULES_OFFSET + (i + 1) * MODULE_SIZE];
@@ -847,7 +883,7 @@ impl Coverage {
             let len = u32_at(e, MOD_LEN) as usize;
             let run = off
                 .checked_add(len)
-                .filter(|end| *end <= COUNTERS_LEN)
+                .filter(|end| *end <= counters_cap)
                 .and_then(|end| region.get(COUNTERS_OFFSET + off..COUNTERS_OFFSET + end));
             if let Some(run) = run {
                 edges.insert(key, run.to_vec());
@@ -1043,9 +1079,17 @@ impl Coverage {
 }
 
 /// How many of a region's leading bytes hold anything to read, from its
+/// first [`CONTROL_LEN`]: the control and the counter space modules claimed,
+/// capped by `region_size`.
+pub fn used_len_in(control: &[u8], region_size: usize) -> usize {
+    let cap = region_size.saturating_sub(COUNTERS_OFFSET);
+    CONTROL_LEN + (u32_at(control, HDR_COUNTERS_USED) as usize).min(cap)
+}
+
+/// How many of a region's leading bytes hold anything to read, from its
 /// first [`CONTROL_LEN`]: the control and the counter space modules claimed.
 pub fn used_len(control: &[u8]) -> usize {
-    CONTROL_LEN + (u32_at(control, HDR_COUNTERS_USED) as usize).min(COUNTERS_LEN)
+    used_len_in(control, REGION_SIZE as usize)
 }
 
 /// The offset in a region of the table entry holding `hash`, if the
@@ -1107,15 +1151,23 @@ pub fn drawn_buggify_state_offsets(region: &[u8]) -> Vec<usize> {
 }
 
 /// Number of active sanitizer edge counter bytes currently mapped in `region`
-/// (`0` when `region` is uninitialized or has no counters).
-pub fn active_counters_len(region: &[u8]) -> usize {
+/// (`0` when `region` is uninitialized or has no counters), capped by
+/// `region_size - COUNTERS_OFFSET`.
+pub fn active_counters_len_in(region: &[u8], region_size: usize) -> usize {
     if region.len() < CONTROL_LEN
         || u32_at(region, HDR_MAGIC) != MAGIC
         || u32_at(region, HDR_VERSION) != VERSION
     {
         return 0;
     }
-    (u32_at(region, HDR_COUNTERS_USED) as usize).min(COUNTERS_LEN)
+    let cap = region_size.saturating_sub(COUNTERS_OFFSET);
+    (u32_at(region, HDR_COUNTERS_USED) as usize).min(cap)
+}
+
+/// Number of active sanitizer edge counter bytes currently mapped in `region`
+/// (`0` when `region` is uninitialized or has no counters).
+pub fn active_counters_len(region: &[u8]) -> usize {
+    active_counters_len_in(region, region.len().max(REGION_SIZE as usize))
 }
 
 /// Reads the Antithesis v2 coverage lease generation from an initialized
@@ -1157,6 +1209,27 @@ pub fn edge_pauses(region: &[u8]) -> u64 {
         return 0;
     }
     u64_at(region, HDR_EDGE_PAUSES)
+}
+
+/// Reads `HDR_EDGE_PAUSE_MODE` from an initialized coverage `region` (`0` =
+/// uniform, `1` = adaptive rare-edge decay).
+pub fn edge_pause_mode(region: &[u8]) -> u32 {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return 0;
+    }
+    u32_at(region, HDR_EDGE_PAUSE_MODE)
+}
+
+/// Returns `true` when guest code reads counter bytes for control-flow
+/// decisions (`libvoidstar.so` v2 coverage leases or adaptive edge pausing),
+/// requiring in-memory checkpoints to preserve the claimed counter bytes across
+/// rewinds. Standard C/Rust/Go SanCov binaries never read counter values, so
+/// this returns `false` and rewinds simply zero the claimed counter range.
+pub fn needs_counter_snapshot(control: &[u8]) -> bool {
+    lease_generation(control).is_some_and(|g| g > 0) || edge_pause_mode(control) > 0
 }
 
 /// Seeds carried probe sites from `carry` into a freshly booted coverage
@@ -1261,7 +1334,7 @@ impl crate::Machine {
         let mut bytes = vec![0u8; CONTROL_LEN.min(info.size as usize)];
         self.dev.ram_read(info.addr, &mut bytes)?;
         if bytes.len() == CONTROL_LEN {
-            let used = used_len(&bytes).min(info.size as usize);
+            let used = used_len_in(&bytes, info.size as usize);
             bytes.resize(used, 0);
             self.dev.ram_read(
                 info.addr + CONTROL_LEN as u64,
@@ -1354,7 +1427,7 @@ impl crate::Machine {
             let max_len = info.size as usize;
             let slice = ram.get(off..off.checked_add(max_len)?)?;
             if slice.len() >= CONTROL_LEN {
-                let used = used_len(slice).min(max_len);
+                let used = used_len_in(slice, max_len);
                 Some(&slice[..used])
             } else {
                 Some(slice)
@@ -1401,23 +1474,116 @@ impl crate::Machine {
         ))
     }
 
-    /// Writes `bytes` `offset` bytes into the coverage region, noting the
-    /// pages for keyframes and checkpoints as the monitor's own writes.
+    /// Writes `bytes` `offset` bytes into the coverage region. Writes into the
+    /// snapshotted control header (`0..COUNTERS_OFFSET`) mark dirty pages for
+    /// keyframes and checkpoints; writes into the non-dirty-logged SanCov
+    /// counter arena (`COUNTERS_OFFSET..`) update backing memory directly
+    /// without polluting dirty bitmaps.
     pub fn write_coverage_region(&mut self, offset: usize, bytes: &[u8]) -> anyhow::Result<()> {
         let Some(info) = self.dev.cov_region else {
             anyhow::bail!("this machine has no coverage region");
         };
-        if offset
-            .checked_add(bytes.len())
-            .is_none_or(|end| end > info.size as usize)
-        {
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            anyhow::bail!("coverage region write offset overflow");
+        };
+        if end > info.size as usize {
             anyhow::bail!(
                 "{} bytes at {offset} run past the {}-byte coverage region",
                 bytes.len(),
                 info.size
             );
         }
-        self.dev.ram_write(info.addr + offset as u64, bytes)
+        if offset < COUNTERS_OFFSET {
+            let ctrl_end = end.min(COUNTERS_OFFSET);
+            let ctrl_len = ctrl_end - offset;
+            self.dev
+                .ram_write(info.addr + offset as u64, &bytes[..ctrl_len])?;
+            if end > COUNTERS_OFFSET {
+                let Some(ram_off) = info.addr.checked_sub(crate::RAM_BASE) else {
+                    anyhow::bail!("coverage region address {:#x} is below RAM_BASE", info.addr);
+                };
+                let dst_start = ram_off as usize + COUNTERS_OFFSET;
+                let tail = &bytes[ctrl_len..];
+                self.dev.ram.as_mut_slice()[dst_start..dst_start + tail.len()]
+                    .copy_from_slice(tail);
+            }
+        } else {
+            let Some(ram_off) = info.addr.checked_sub(crate::RAM_BASE) else {
+                anyhow::bail!("coverage region address {:#x} is below RAM_BASE", info.addr);
+            };
+            let dst_start = ram_off as usize + offset;
+            self.dev.ram.as_mut_slice()[dst_start..dst_start + bytes.len()]
+                .copy_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    /// Number of SanCov counter bytes currently claimed by guest modules in
+    /// the live coverage region (`0` if absent or uninitialized).
+    pub(crate) fn active_coverage_counters_len(&self) -> usize {
+        let Some(info) = self.dev.cov_region else {
+            return 0;
+        };
+        let Some(off) = info.addr.checked_sub(crate::RAM_BASE) else {
+            return 0;
+        };
+        let off = off as usize;
+        let Some(ctrl) = self.dev.ram.as_slice().get(off..off + CONTROL_LEN) else {
+            return 0;
+        };
+        active_counters_len_in(ctrl, info.size as usize)
+    }
+
+    /// Copies the claimed SanCov counter slice only when guest code actively
+    /// reads counters for control-flow decisions (`libvoidstar.so` v2 leases
+    /// or adaptive edge pausing); returns `None` for all standard write-only
+    /// SanCov workloads.
+    pub(crate) fn snapshot_coverage_counters_if_needed(&self) -> Option<Vec<u8>> {
+        let info = self.dev.cov_region?;
+        let off = info.addr.checked_sub(crate::RAM_BASE)? as usize;
+        let ram = self.dev.ram.as_slice();
+        let ctrl = ram.get(off..off + CONTROL_LEN)?;
+        if !needs_counter_snapshot(ctrl) {
+            return None;
+        }
+        let len = active_counters_len_in(ctrl, info.size as usize);
+        let range = info.counter_ram_byte_range(crate::RAM_BASE)?;
+        let end = range.start.checked_add(len)?.min(range.end);
+        Some(ram.get(range.start..end)?.to_vec())
+    }
+
+    /// Resets the non-dirty-logged SanCov counter arena after an in-place
+    /// rewind or restore: restores `saved` bytes when present (for guests with
+    /// active v2 leases or adaptive edge pausing) and zeroes the claimed range
+    /// up to `max(prev_used, current_used)` without marking dirty pages.
+    pub(crate) fn reset_coverage_counters(&mut self, prev_used: usize, saved: Option<&[u8]>) {
+        let Some(info) = self.dev.cov_region else {
+            return;
+        };
+        let target_used = self.active_coverage_counters_len();
+        let Some(range) = info.counter_ram_byte_range(crate::RAM_BASE) else {
+            return;
+        };
+        let cap = range.len();
+        let ram = self.dev.ram.as_mut_slice();
+        let Some(counters) = ram.get_mut(range) else {
+            return;
+        };
+        let clear_end = prev_used.max(target_used).min(cap);
+        match saved {
+            Some(bytes) => {
+                let copy_len = bytes.len().min(cap);
+                counters[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                if clear_end > copy_len {
+                    counters[copy_len..clear_end].fill(0);
+                }
+            }
+            None => {
+                if clear_end > 0 {
+                    counters[..clear_end].fill(0);
+                }
+            }
+        }
     }
 
     /// Writes the node's virtual clock into the region's header, which the
@@ -2118,5 +2284,71 @@ mod tests {
         assert_eq!(next_lease_generation(0), 1);
         assert_eq!(next_lease_generation(42), 43);
         assert_eq!(next_lease_generation(u64::MAX), 1);
+    }
+
+    #[test]
+    fn counter_ranges_snapshot_predicate_and_large_region_parsing() {
+        let x86_info = CoverageInfo {
+            addr: 0x0fc0_0000,
+            size: REGION_SIZE as u32,
+        };
+        assert_eq!(
+            x86_info.counter_gpa_range(),
+            Some(0x0fc0_0000 + COUNTERS_OFFSET as u64..0x1000_0000)
+        );
+        assert_eq!(
+            x86_info.counter_page_range(0),
+            Some((0x0fc0_0000 + COUNTERS_OFFSET) / 4096..0x1000_0000 / 4096)
+        );
+        let arm_base = 0x4000_0000u64;
+        let arm_info = CoverageInfo {
+            addr: arm_base + 0x0fc0_0000,
+            size: REGION_SIZE as u32,
+        };
+        assert_eq!(
+            arm_info.counter_page_range(arm_base),
+            x86_info.counter_page_range(0)
+        );
+        assert_eq!(
+            CoverageInfo {
+                addr: 0x1000_0000,
+                size: CONTROL_LEN as u32,
+            }
+            .counter_gpa_range(),
+            None
+        );
+
+        let mut ctrl = vec![0u8; CONTROL_LEN];
+        assert!(!needs_counter_snapshot(&ctrl));
+        ctrl[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        assert!(!needs_counter_snapshot(&ctrl));
+        ctrl[HDR_LEASE_GENERATION..HDR_LEASE_GENERATION + 8].copy_from_slice(&1u64.to_le_bytes());
+        assert!(needs_counter_snapshot(&ctrl));
+        ctrl[HDR_LEASE_GENERATION..HDR_LEASE_GENERATION + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert!(!needs_counter_snapshot(&ctrl));
+        ctrl[HDR_EDGE_PAUSE_MODE..HDR_EDGE_PAUSE_MODE + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(needs_counter_snapshot(&ctrl));
+
+        // Regions larger than 4 MiB parse counter modules past the 4 MiB mark.
+        let large_size = 8usize << 20;
+        let mut large = vec![0u8; large_size];
+        large[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        let mod_off = 5usize << 20;
+        let mod_len = 8192usize;
+        let used = (mod_off + mod_len) as u32;
+        large[HDR_COUNTERS_USED..HDR_COUNTERS_USED + 4].copy_from_slice(&used.to_le_bytes());
+        large[MODULES_OFFSET + MOD_KEY..MODULES_OFFSET + MOD_KEY + 8]
+            .copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        large[MODULES_OFFSET + MOD_OFFSET..MODULES_OFFSET + MOD_OFFSET + 4]
+            .copy_from_slice(&(mod_off as u32).to_le_bytes());
+        large[MODULES_OFFSET + MOD_LEN..MODULES_OFFSET + MOD_LEN + 4]
+            .copy_from_slice(&(mod_len as u32).to_le_bytes());
+        large[MODULES_OFFSET + MOD_STATE..MODULES_OFFSET + MOD_STATE + 4]
+            .copy_from_slice(&MODULE_READY.to_le_bytes());
+        large[COUNTERS_OFFSET + mod_off + 123] = 9;
+        assert_eq!(used_len_in(&large[..CONTROL_LEN], large_size), CONTROL_LEN + mod_off + mod_len);
+        assert_eq!(active_counters_len_in(&large, large_size), mod_off + mod_len);
+        let parsed = Coverage::parse(&large).expect("large region parses");
+        assert_eq!(parsed.edges[&0xdead_beef][123], 9);
     }
 }

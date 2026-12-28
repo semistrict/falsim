@@ -136,7 +136,8 @@ impl Machine {
             Err(_) => {
                 let dirty = self.dirty_pages()?;
                 self.checkpoints.pending.extend(dirty);
-                let written = self.dev.ram.written_pages();
+                let mut written = self.dev.ram.written_pages();
+                self.dev.exclude_cov_counter_pages(&mut written);
                 let mut copy = KeptPages::with_capacity(written.len());
                 for page in written {
                     let at = page * PAGE_SIZE;
@@ -145,6 +146,7 @@ impl Machine {
                 copy
             }
         };
+        let saved_counters = self.snapshot_coverage_counters_if_needed();
         let (cpu, irqchips, devices) = self.state()?;
         Ok(Resume {
             state: Checkpoint {
@@ -159,6 +161,7 @@ impl Machine {
                 net_rx_pending: self.dev.net_rx_pending,
                 stop: self.dev.stop,
                 keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+                saved_counters,
                 pages,
             },
             count: self.branch_count()?.context("missing branch counter")?,
@@ -172,6 +175,7 @@ impl Machine {
 
     fn restore_resume(&mut self, resume: &Resume) -> Result<()> {
         self.complete_pending_exit()?;
+        let prev_counters_used = self.active_coverage_counters_len();
         let saved = &resume.state;
         let mut dirty = self.newly_dirty()?;
         self.checkpoints.pending.extend(&dirty);
@@ -193,6 +197,7 @@ impl Machine {
                 dest.fill(0);
             }
         }
+        self.reset_coverage_counters(prev_counters_used, saved.saved_counters.as_deref());
 
         self.apply_state(&saved.cpu, &saved.irqchips, &saved.devices)?;
         self.dev.io = saved.io.clone();

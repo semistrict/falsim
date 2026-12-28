@@ -3801,6 +3801,11 @@ impl ClusterRun {
         } else {
             DirtyLog::On
         };
+        let excluded_counter_pages: Vec<Option<Range<usize>>> = cfg
+            .nodes
+            .iter()
+            .map(|n| falsim_vmm::coverage_counter_page_range_for_config(&n.config))
+            .collect::<Result<_>>()?;
         let mut cluster = Cluster::boot(cfg, dirty_log)?;
 
         let mut observer = ReplayObserver {
@@ -3844,6 +3849,7 @@ impl ClusterRun {
                     &mut recorded_mem,
                     &mut recorded_boots,
                     &ram_pages,
+                    &excluded_counter_pages,
                     ckf,
                 )?;
                 let should_compare = match compare {
@@ -3894,6 +3900,7 @@ impl ClusterRun {
                     &mut replayed_mem,
                     &mut replayed_boots,
                     &ram_pages,
+                    &excluded_counter_pages,
                     &actual,
                 )?;
                 if compare == CompareMachine::Every {
@@ -4736,6 +4743,7 @@ fn apply_cluster_keyframe_memory(
     memories: &mut [crate::keyframes::Memory],
     boots: &mut [u32],
     ram_pages: &[usize],
+    excluded_pages: &[Option<Range<usize>>],
     ckf: &ClusterKeyframe,
 ) -> Result<()> {
     for (i, nk) in ckf.nodes.iter().enumerate() {
@@ -4749,6 +4757,9 @@ fn apply_cluster_keyframe_memory(
                     boots[i] = nk.boot_count;
                 }
                 memories[i].apply(kf.parent, &kf.pages)?;
+                if let Some(Some(range)) = excluded_pages.get(i) {
+                    memories[i].clear_range(range.clone());
+                }
             }
             None => {
                 memories[i] = crate::keyframes::Memory::new(ram_pages[i]);
@@ -8606,15 +8617,20 @@ mod keyframe_file_tests {
         let mut rec_boots = vec![0u32; 2];
         let mut act_boots = vec![0u32; 2];
 
-        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &rec_kf0).unwrap();
-        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &rec_kf0).unwrap();
+        let no_excl: Vec<Option<Range<usize>>> = vec![None, None];
+        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &no_excl, &rec_kf0)
+            .unwrap();
+        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &no_excl, &rec_kf0)
+            .unwrap();
         assert_eq!(
             compare_cluster_keyframe(&names, &rec_kf0, &rec_kf0, &rec_mem, &act_mem).unwrap(),
             None
         );
 
-        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &rec_kf1).unwrap();
-        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &rec_kf1).unwrap();
+        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &no_excl, &rec_kf1)
+            .unwrap();
+        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &no_excl, &rec_kf1)
+            .unwrap();
         assert_eq!(
             compare_cluster_keyframe(&names, &rec_kf1, &rec_kf1, &rec_mem, &act_mem).unwrap(),
             None
@@ -8625,12 +8641,19 @@ mod keyframe_file_tests {
         let mut bad_ram_boots = vec![0u32; 2];
         let mut bad_ram_kf = rec_kf1.clone();
         bad_ram_kf.nodes[0].keyframe.as_mut().unwrap().pages = vec![(2, h_a)];
-        apply_cluster_keyframe_memory(&mut bad_ram_mem, &mut bad_ram_boots, &ram_pages, &rec_kf0)
-            .unwrap();
         apply_cluster_keyframe_memory(
             &mut bad_ram_mem,
             &mut bad_ram_boots,
             &ram_pages,
+            &no_excl,
+            &rec_kf0,
+        )
+        .unwrap();
+        apply_cluster_keyframe_memory(
+            &mut bad_ram_mem,
+            &mut bad_ram_boots,
+            &ram_pages,
+            &no_excl,
             &bad_ram_kf,
         )
         .unwrap();
@@ -8639,6 +8662,68 @@ mod keyframe_file_tests {
                 .unwrap()
                 .expect("RAM diff must be detected");
         assert!(ram_diff.contains("node n0 guest RAM differs"), "{ram_diff}");
+
+        // 2b. Legacy recordings that stored SanCov counter pages must match new
+        // replays that omit them when the counter page range is excluded, while
+        // control pages right below the boundary still trigger diffs.
+        let mut legacy_rec_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut new_act_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut legacy_boots = vec![0u32; 2];
+        let mut new_boots = vec![0u32; 2];
+        let excl = vec![Some(32..64), None];
+        let mut legacy_kf = rec_kf0.clone();
+        legacy_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .pages
+            .push((40, h_c));
+        apply_cluster_keyframe_memory(
+            &mut legacy_rec_mem,
+            &mut legacy_boots,
+            &ram_pages,
+            &excl,
+            &legacy_kf,
+        )
+        .unwrap();
+        apply_cluster_keyframe_memory(
+            &mut new_act_mem,
+            &mut new_boots,
+            &ram_pages,
+            &excl,
+            &rec_kf0,
+        )
+        .unwrap();
+        assert_eq!(
+            compare_cluster_keyframe(&names, &legacy_kf, &rec_kf0, &legacy_rec_mem, &new_act_mem)
+                .unwrap(),
+            None,
+            "legacy stored SanCov counter pages must not cause replay diff"
+        );
+        // Page 31 (immediately below the excluded counter boundary) must still diff.
+        let mut ctrl_diff_kf = rec_kf0.clone();
+        ctrl_diff_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .pages
+            .push((31, h_c));
+        let mut ctrl_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut ctrl_boots = vec![0u32; 2];
+        apply_cluster_keyframe_memory(
+            &mut ctrl_mem,
+            &mut ctrl_boots,
+            &ram_pages,
+            &excl,
+            &ctrl_diff_kf,
+        )
+        .unwrap();
+        assert!(
+            compare_cluster_keyframe(&names, &ctrl_diff_kf, &rec_kf0, &ctrl_mem, &new_act_mem)
+                .unwrap()
+                .is_some(),
+            "coverage control pages below the counter split must remain compared"
+        );
 
         // 3. Negative control: virtual disk block hash difference on node 0 must fail.
         let mut bad_disk_kf = rec_kf1.clone();

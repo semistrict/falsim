@@ -548,6 +548,10 @@ struct Checkpoint {
     /// was captured, restored on rewind so rolling back a session's keyframe
     /// parent across a later snapshot never drops pages from the next delta.
     keyframe_dirty_pages: PageBitmap,
+    /// Claimed SanCov counter bytes saved only when guest code actively reads
+    /// counters for control-flow decisions (`libvoidstar.so` v2 leases or
+    /// adaptive edge pausing); `None` for all standard write-only SanCov runs.
+    saved_counters: Option<Vec<u8>>,
     pages: KeptPages,
 }
 
@@ -624,6 +628,7 @@ impl Machine {
             pages.sort_unstable();
             pages.dedup();
         }
+        self.dev.exclude_cov_counter_pages(&mut pages);
         self.checkpoints
             .since
             .extend(pages.iter().map(|&i| i as Page));
@@ -663,8 +668,9 @@ impl Machine {
         self.dev.schedule = schedule;
     }
 
-    /// Returns a deterministic 256-bit hash of all guest physical RAM bytes
-    /// (for full-RAM rewind equivalence verification tests).
+    /// Returns a deterministic 256-bit hash of all snapshotted guest physical
+    /// RAM bytes (excluding the non-dirty-logged write-only SanCov counter
+    /// arena) for full-RAM rewind equivalence verification tests.
     pub fn ram_hash(&self) -> [u8; 32] {
         let mut s: [u64; 4] = [
             0xcbf2_9ce4_8422_2325,
@@ -672,11 +678,27 @@ impl Machine {
             0xbf58_476d_1ce4_e5b9,
             0x94d0_49bb_1331_11eb,
         ];
-        for (i, &chunk) in self.dev.ram.as_slice().as_chunks::<8>().0.iter().enumerate() {
-            let word = u64::from_le_bytes(chunk);
-            let lane = &mut s[i & 3];
-            *lane = (*lane ^ word).wrapping_mul(0x0100_0000_01b3);
-            *lane ^= *lane >> 31;
+        let ram = self.dev.ram.as_slice();
+        let skip = self
+            .dev
+            .cov_region
+            .and_then(|c| c.counter_ram_byte_range(RAM_BASE))
+            .filter(|r| r.end <= ram.len());
+        let mut word_idx = 0usize;
+        let mut hash_slice = |slice: &[u8]| {
+            for &chunk in slice.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(chunk);
+                let lane = &mut s[word_idx & 3];
+                *lane = (*lane ^ word).wrapping_mul(0x0100_0000_01b3);
+                *lane ^= *lane >> 31;
+                word_idx += 1;
+            }
+        };
+        if let Some(range) = skip {
+            hash_slice(&ram[..range.start]);
+            hash_slice(&ram[range.end..]);
+        } else {
+            hash_slice(ram);
         }
         let mut out = [0u8; 32];
         for (i, lane) in s.iter().enumerate() {
@@ -824,6 +846,7 @@ impl Machine {
                 t.elapsed().as_nanos() as u64,
             );
         }
+        let saved_counters = self.snapshot_coverage_counters_if_needed();
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
         self.checkpoints.since.clear();
@@ -841,6 +864,7 @@ impl Machine {
                 net_rx_pending: self.dev.net_rx_pending,
                 stop: self.dev.stop,
                 keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+                saved_counters,
                 pages,
             },
         );
@@ -1193,6 +1217,7 @@ impl Machine {
             net_rx_pending,
             stop,
             target_keyframe_dirty,
+            target_saved_counters,
         ) = (
             checkpoint.cpu.clone(),
             checkpoint.irqchips.clone(),
@@ -1204,6 +1229,7 @@ impl Machine {
             checkpoint.net_rx_pending,
             checkpoint.stop,
             checkpoint.keyframe_dirty_pages.clone(),
+            checkpoint.saved_counters.clone(),
         );
         let t_apply = prof.then(std::time::Instant::now);
         if let Err(apply_err) =
@@ -1248,6 +1274,7 @@ impl Machine {
 
         // Everything below is infallible: guest RAM, device state, and dirty
         // tracking commit together without any partial failure path.
+        let prev_counters_used = self.active_coverage_counters_len();
         let t_copy = prof.then(std::time::Instant::now);
         for &(page, source) in &planned {
             let at = page as usize * PAGE_SIZE;
@@ -1279,6 +1306,7 @@ impl Machine {
             self.dev.ram.as_slice(),
             planned.iter().map(|&(page, _)| page as usize),
         );
+        self.reset_coverage_counters(prev_counters_used, target_saved_counters.as_deref());
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_calls, 1);
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_pages, rewritten as u64);
@@ -1578,6 +1606,11 @@ impl Machine {
             }
         }
 
+        let prev_counters_used = self.active_coverage_counters_len();
+        let staged_has_counter_pages = staged
+            .read_pages
+            .iter()
+            .any(|&p| self.dev.is_cov_counter_page(p as usize));
         self.dev.monitor_dirty_pages.clear();
         self.dev.keyframe_dirty_pages.clear();
         for &page in &staged.zero_pages {
@@ -1649,6 +1682,9 @@ impl Machine {
         }
         if let Some(schedule) = staged.schedule {
             self.dev.schedule = schedule;
+        }
+        if !staged_has_counter_pages {
+            self.reset_coverage_counters(prev_counters_used, None);
         }
         self.cache_restored_origin_pages();
         Ok((staged.rewritten, rollback))

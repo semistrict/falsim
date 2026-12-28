@@ -31,17 +31,32 @@ pub(crate) struct DirtyTracker {
     bits: Vec<u64>,
     /// Guest IPA host pages currently mapped `RWX` that must be re-protected to `RX`.
     unprotected: Vec<u64>,
+    /// Contiguous range of 16 KiB host pages excluded from write-protection
+    /// (the write-only SanCov edge counter arena), kept permanently `RWX`.
+    untracked: Option<std::ops::Range<usize>>,
     enabled: bool,
 }
 
 impl DirtyTracker {
-    pub(crate) fn new(ram_len: usize, enabled: bool) -> Self {
+    pub(crate) fn new(
+        ram_len: usize,
+        enabled: bool,
+        untracked_ipa: Option<std::ops::Range<u64>>,
+    ) -> Self {
         let host_pages = ram_len.div_ceil(HOST_PAGE_SIZE);
         let words = host_pages.div_ceil(WORD_BITS);
+        let untracked = untracked_ipa.and_then(|r| {
+            let start = r.start.checked_sub(RAM_BASE)? as usize;
+            let end = r.end.checked_sub(RAM_BASE)? as usize;
+            let first = start.div_ceil(HOST_PAGE_SIZE).min(host_pages);
+            let last = (end / HOST_PAGE_SIZE).min(host_pages);
+            (first < last).then_some(first..last)
+        });
         DirtyTracker {
             host_pages,
             bits: vec![0; words],
             unprotected: vec![0; words],
+            untracked,
             enabled,
         }
     }
@@ -50,17 +65,34 @@ impl DirtyTracker {
         self.enabled
     }
 
-    /// Write-protects all of guest RAM and clears the dirty bitmaps only after
+    /// Write-protects all tracked guest RAM (leaving any `untracked` SanCov
+    /// counter arena mapped `RWX`) and clears the dirty bitmaps only after
     /// `hv_vm_protect` succeeds.
     pub(crate) fn arm_all(&mut self, vm: &HvfVm) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        vm.protect(
-            RAM_BASE,
-            self.host_pages * HOST_PAGE_SIZE,
-            HV_MEMORY_READ | HV_MEMORY_EXEC,
-        )?;
+        let rx = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        if let Some(ref skip) = self.untracked {
+            if skip.start > 0 {
+                vm.protect(RAM_BASE, skip.start * HOST_PAGE_SIZE, rx)?;
+            }
+            vm.protect(
+                RAM_BASE + (skip.start * HOST_PAGE_SIZE) as u64,
+                (skip.end - skip.start) * HOST_PAGE_SIZE,
+                rwx,
+            )?;
+            if skip.end < self.host_pages {
+                vm.protect(
+                    RAM_BASE + (skip.end * HOST_PAGE_SIZE) as u64,
+                    (self.host_pages - skip.end) * HOST_PAGE_SIZE,
+                    rx,
+                )?;
+            }
+        } else {
+            vm.protect(RAM_BASE, self.host_pages * HOST_PAGE_SIZE, rx)?;
+        }
         self.bits.fill(0);
         self.unprotected.fill(0);
         Ok(())
@@ -99,9 +131,21 @@ impl DirtyTracker {
         if fault_page >= self.host_pages || backing_page >= self.host_pages {
             return Ok(false);
         }
+        let page_ipa = RAM_BASE + (fault_page * HOST_PAGE_SIZE) as u64;
+        if self
+            .untracked
+            .as_ref()
+            .is_some_and(|r| r.contains(&backing_page))
+        {
+            vm.protect(
+                page_ipa,
+                HOST_PAGE_SIZE,
+                HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+            )?;
+            return Ok(true);
+        }
         self.bits[backing_page / WORD_BITS] |= 1 << (backing_page % WORD_BITS);
         self.unprotected[fault_page / WORD_BITS] |= 1 << (fault_page % WORD_BITS);
-        let page_ipa = RAM_BASE + (fault_page * HOST_PAGE_SIZE) as u64;
         vm.protect(
             page_ipa,
             HOST_PAGE_SIZE,
