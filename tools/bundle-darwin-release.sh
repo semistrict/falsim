@@ -255,7 +255,7 @@ echo "hello" > "$smoke_dir/root/hello.txt"
 tar -xzf "$out_path" -C "$smoke_dir"
 "$smoke_dir/falsim-aarch64-darwin/bin/falsim" --version
 "$smoke_dir/falsim-aarch64-darwin/libexec/falsim-tools/mkfs.erofs" \
-  --quiet --all-root --ignore-mtime -x-1 -zlz4 -T1 \
+  --quiet --all-root --ignore-mtime -x-1 -b4096 -zlz4 -T1 \
   -U00000000-0000-0000-0000-000000000000 \
   "$smoke_dir/test.erofs" "$smoke_dir/root"
 erofs_ls=$("$smoke_dir/falsim-aarch64-darwin/libexec/falsim-tools/dump.erofs" \
