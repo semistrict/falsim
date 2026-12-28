@@ -107,12 +107,15 @@ jobs:
             exit 1
           fi
 
+      - name: Stage Linux x86_64 release artifacts
+        run: |
+          mkdir -p dist
+          cp -L cli/falsim-x86_64-linux.tar.gz debug/falsim-debug-x86_64-linux.tar.gz dist/
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-x86_64-linux
-          path: |
-            cli/falsim-x86_64-linux.tar.gz
-            debug/falsim-debug-x86_64-linux.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   linux-aarch64:
@@ -167,12 +170,15 @@ jobs:
             exit 1
           fi
 
+      - name: Stage Linux aarch64 release artifacts
+        run: |
+          mkdir -p dist
+          cp -L cli/falsim-aarch64-linux.tar.gz debug/falsim-debug-aarch64-linux.tar.gz dist/
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-aarch64-linux
-          path: |
-            cli/falsim-aarch64-linux.tar.gz
-            debug/falsim-debug-aarch64-linux.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   macos-aarch64:
@@ -329,6 +335,7 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.check-version.outputs.tag }}
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
