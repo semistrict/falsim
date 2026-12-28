@@ -41,6 +41,18 @@ let
     }
   );
 
+  # Static musl libbsd's explicit_bzero test fails sigaltstack() on x86_64
+  # CPUs whose XSAVE frame exceeds musl's 4 KiB MINSIGSTKSZ (such as AVX-512).
+  staticErofsUtils =
+    if pkgs.stdenv.hostPlatform.isx86_64 then
+      (pkgs.pkgsStatic.extend (
+        _: prev: {
+          libbsd = prev.libbsd.overrideAttrs { doCheck = false; };
+        }
+      )).erofs-utils
+    else
+      pkgs.pkgsStatic.erofs-utils;
+
   # Static GNU tar fails to link against static libacl, which defines the
   # same xattr helpers; images are built from the store, which has no ACLs.
   # The override rebuilds tar from source, and its test suite writes sparse
@@ -81,7 +93,7 @@ pkgs.runCommand "falsim-release" { } ''
   mkdir -p $dir/bin $dir/libexec $dir/share/falsim
   cp ${static}/bin/falsim $dir/libexec/falsim
   mkdir -p $dir/libexec/falsim-tools
-  cp ${pkgs.pkgsStatic.erofs-utils}/bin/mkfs.erofs ${pkgs.pkgsStatic.erofs-utils}/bin/dump.erofs \
+  cp ${staticErofsUtils}/bin/mkfs.erofs ${staticErofsUtils}/bin/dump.erofs \
     ${staticTar}/bin/tar $dir/libexec/falsim-tools/
   install -m 755 ${launcher} $dir/bin/falsim
   cp -r ${kernel}/vmlinux ${lib.optionalString (bootImage != "vmlinux") "${kernel}/${bootImage}"} \
