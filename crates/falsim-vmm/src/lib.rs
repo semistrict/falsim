@@ -3424,18 +3424,15 @@ impl Devices {
                     } else {
                         let st = match op {
                             pv::BLK_OP_FLUSH => {
-                                if disk.flush().is_ok() {
-                                    pv::BLK_STATUS_OK
-                                } else {
-                                    pv::BLK_STATUS_IOERR
-                                }
+                                disk.flush()?;
+                                pv::BLK_STATUS_OK
                             }
                             pv::BLK_OP_READ => {
                                 if len == 0 || len > pv::BLK_IO_MAX {
                                     pv::BLK_STATUS_IOERR
                                 } else {
                                     let mut buf = vec![0u8; len];
-                                    if disk.read_sectors(sector, &mut buf) {
+                                    if disk.read_sectors(sector, &mut buf)? {
                                         drop(disk);
                                         self.ram_write(buf_gpa, &buf)?;
                                         pv::BLK_STATUS_OK
@@ -3451,7 +3448,7 @@ impl Devices {
                                     let mut buf = vec![0u8; len];
                                     self.ram.read_gpa(buf_gpa, &mut buf)?;
                                     let fua = op == pv::BLK_OP_WRITE_FUA;
-                                    if disk.write_sectors(sector, &buf, fua) {
+                                    if disk.write_sectors(sector, &buf, fua)? {
                                         pv::BLK_STATUS_OK
                                     } else {
                                         pv::BLK_STATUS_IOERR
@@ -4543,6 +4540,126 @@ mod tests {
             "DirtyLog::On must deduplicate repeated writes to the same header page"
         );
         assert!(dev.monitor_dirty_pages.contains(&0));
+    }
+
+    #[test]
+    fn pv_blk_req_propagates_host_io_errors_and_preserves_guest_and_fault_ioerr() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-pv-blk-host-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0x44u8; 4096 * 2]).unwrap();
+        let disk = std::sync::Arc::new(std::sync::Mutex::new(
+            disk::VirtualDisk::open_unsealed_for_test(disk::DiskOptions {
+                capacity_bytes: 1024 * 1024,
+                base_image: Some(base_path.clone()),
+                expected_base_hash: None,
+                spill_dir: Some(dir.clone()),
+            })
+            .unwrap(),
+        ));
+
+        let mut dev = devices(100);
+        dev.disk = Some(std::sync::Arc::clone(&disk));
+        let req_gpa = RAM_BASE + 0x100;
+        let buf_gpa = RAM_BASE + PAGE as u64;
+
+        let write_req = |dev: &mut Devices, op: u32, sector: u64, len: u32| {
+            let mut hdr = [0u8; pv::BLK_REQ_SIZE];
+            hdr[0..4].copy_from_slice(&op.to_le_bytes());
+            hdr[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            hdr[8..16].copy_from_slice(&sector.to_le_bytes());
+            hdr[16..24].copy_from_slice(&buf_gpa.to_le_bytes());
+            hdr[24..28].copy_from_slice(&len.to_le_bytes());
+            dev.ram.write(req_gpa - RAM_BASE, &hdr).unwrap();
+        };
+        let read_status = |dev: &Devices| -> u32 {
+            let mut b = [0u8; 4];
+            dev.ram.read(req_gpa - RAM_BASE + 4, &mut b).unwrap();
+            u32::from_le_bytes(b)
+        };
+
+        // 1. Out-of-bounds sector returns guest BLK_STATUS_IOERR.
+        let oob_sector = disk.lock().unwrap().sectors();
+        write_req(&mut dev, pv::BLK_OP_READ, oob_sector, 512);
+        dev.io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .unwrap();
+        assert_eq!(read_status(&dev), pv::BLK_STATUS_IOERR);
+
+        // 2. Buffer a 1-sector dirty write at sector 0.
+        dev.ram.write(buf_gpa - RAM_BASE, &[0x5Au8; 512]).unwrap();
+        write_req(&mut dev, pv::BLK_OP_WRITE, 0, 512);
+        dev.io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .unwrap();
+        assert_eq!(read_status(&dev), pv::BLK_STATUS_OK);
+
+        // 3. Truncate base image: read and flush must abort with Err, not write BLK_STATUS_IOERR.
+        std::fs::write(&base_path, []).unwrap();
+        write_req(&mut dev, pv::BLK_OP_READ, 8, 512);
+        let read_err = dev
+            .io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .expect_err("host base read error must abort PORT_BLK_REQ");
+        assert!(
+            format!("{read_err:#}").contains("reading base disk image"),
+            "unexpected PV read error: {read_err:#}"
+        );
+        assert_eq!(read_status(&dev), 0xFFFF_FFFF);
+
+        write_req(&mut dev, pv::BLK_OP_FLUSH, 0, 0);
+        let flush_err = dev
+            .io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .expect_err("host flush error must abort PORT_BLK_REQ");
+        assert!(
+            format!("{flush_err:#}").contains("reading base disk image"),
+            "unexpected PV flush error: {flush_err:#}"
+        );
+        assert_eq!(read_status(&dev), 0xFFFF_FFFF);
+
+        // 4. Restore base, swap backing file to read-only: write & FUA write must abort with Err.
+        std::fs::write(&base_path, vec![0x44u8; 4096 * 2]).unwrap();
+        let ro_path = dir.join("ro.bin");
+        std::fs::write(&ro_path, vec![0u8; 4096]).unwrap();
+        let ro_file = std::fs::File::open(&ro_path).unwrap();
+        let orig_fd = disk.lock().unwrap().swap_backing_file_for_test(ro_file);
+
+        write_req(&mut dev, pv::BLK_OP_WRITE, 8, 512);
+        let write_err = dev
+            .io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .expect_err("host backing write error must abort PORT_BLK_REQ");
+        assert!(
+            format!("{write_err:#}").contains("writing virtual disk backing block"),
+            "unexpected PV write error: {write_err:#}"
+        );
+        assert_eq!(read_status(&dev), 0xFFFF_FFFF);
+
+        write_req(&mut dev, pv::BLK_OP_WRITE_FUA, 8, 512);
+        let fua_err = dev
+            .io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .expect_err("host backing FUA write error must abort PORT_BLK_REQ");
+        assert!(
+            format!("{fua_err:#}").contains("writing virtual disk backing block"),
+            "unexpected PV FUA write error: {fua_err:#}"
+        );
+        assert_eq!(read_status(&dev), 0xFFFF_FFFF);
+
+        // 5. Fault-injected EIO still returns guest BLK_STATUS_IOERR even while backing is RO.
+        disk.lock().unwrap().set_faults(disk::DiskFaultConfig {
+            seed: 1,
+            io_error_ppm: 1_000_000,
+            ..Default::default()
+        });
+        write_req(&mut dev, pv::BLK_OP_WRITE, 8, 512);
+        dev.io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .unwrap();
+        assert_eq!(read_status(&dev), pv::BLK_STATUS_IOERR);
+        assert_eq!(disk.lock().unwrap().stats().io_errors_injected, 1);
+
+        let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

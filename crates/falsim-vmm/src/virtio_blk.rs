@@ -527,7 +527,7 @@ impl VirtioBlk {
                     );
                 }
                 let mut buf = vec![0u8; data_len + 1];
-                let ok = disk.read_sectors(sector, &mut buf[..data_len]);
+                let ok = disk.read_sectors(sector, &mut buf[..data_len])?;
                 drop(disk);
                 if ok {
                     buf[data_len] = VIRTIO_BLK_S_OK;
@@ -564,7 +564,7 @@ impl VirtioBlk {
                 // CONFIG_WCE and the driver does not negotiate FLUSH, writes
                 // must be committed durably before reporting completion.
                 let write_through = (self.driver_features & u64::from(VIRTIO_BLK_F_FLUSH)) == 0;
-                let ok = disk.write_sectors(sector, write_payload, write_through);
+                let ok = disk.write_sectors(sector, write_payload, write_through)?;
                 drop(disk);
                 let status = if ok {
                     VIRTIO_BLK_S_OK
@@ -574,14 +574,16 @@ impl VirtioBlk {
                 Self::write_status_only(chain, w_cap, status, ram_base, ram, dirty_pages)
             }
             VIRTIO_BLK_T_FLUSH => {
-                let ok = disk.flush().is_ok();
+                disk.flush()?;
                 drop(disk);
-                let status = if ok {
-                    VIRTIO_BLK_S_OK
-                } else {
-                    VIRTIO_BLK_S_IOERR
-                };
-                Self::write_status_only(chain, w_cap, status, ram_base, ram, dirty_pages)
+                Self::write_status_only(
+                    chain,
+                    w_cap,
+                    VIRTIO_BLK_S_OK,
+                    ram_base,
+                    ram,
+                    dirty_pages,
+                )
             }
             _ => unreachable!(),
         }
@@ -904,7 +906,7 @@ mod tests {
         assert_eq!(disk.lock().unwrap().stats().dirty_sectors, 0);
         disk.lock().unwrap().on_power_loss().unwrap();
         let mut readback = [0u8; 512];
-        assert!(disk.lock().unwrap().read_sectors(2, &mut readback));
+        assert!(disk.lock().unwrap().read_sectors(2, &mut readback).unwrap());
         assert!(readback.iter().all(|&b| b == 0x42));
 
         // Corrupt used ring GPA: write must fail BEFORE mutating disk or next_avail.
@@ -917,7 +919,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(blk.snapshot().queues[0].next_avail, 1);
-        assert!(disk.lock().unwrap().read_sectors(2, &mut readback));
+        assert!(disk.lock().unwrap().read_sectors(2, &mut readback).unwrap());
         assert!(readback.iter().all(|&b| b == 0x42));
 
         // Avail ring overrun (> queue size) must fail closed without replaying stale entries.
@@ -928,5 +930,187 @@ mod tests {
             blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn host_backing_errors_abort_mmio_while_guest_bounds_and_faults_return_ioerr() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-virtio-blk-host-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0x33u8; 4096 * 2]).unwrap();
+        let disk = Arc::new(Mutex::new(
+            VirtualDisk::open_unsealed_for_test(DiskOptions {
+                capacity_bytes: 1024 * 1024,
+                base_image: Some(base_path.clone()),
+                expected_base_hash: None,
+                spill_dir: Some(dir.clone()),
+            })
+            .unwrap(),
+        ));
+        let (mut blk, mut ram) = setup_blk(1024 * 1024);
+
+        // 1. Out-of-bounds guest read returns VIRTIO_BLK_S_IOERR (not a host Err).
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        hdr[8..16].copy_from_slice(&(disk.lock().unwrap().sectors()).to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(
+            &mut ram,
+            0x1000,
+            1,
+            0x7000,
+            512,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            2,
+        );
+        write_desc(&mut ram, 0x1000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x6000], VIRTIO_BLK_S_IOERR);
+
+        // 2. Buffer a 1-sector dirty write at sector 0 so a flush needs a base-image read.
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x5000..0x5200].fill(0xAB);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x5000, 512, VRING_DESC_F_NEXT, 2);
+        write_desc(&mut ram, 0x1000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 0);
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x6000], VIRTIO_BLK_S_OK);
+
+        // 3. Truncate base image: reading clean sector 8 must return Err, not VIRTIO_BLK_S_IOERR.
+        std::fs::write(&base_path, []).unwrap();
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        hdr[8..16].copy_from_slice(&8u64.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(
+            &mut ram,
+            0x1000,
+            1,
+            0x7000,
+            512,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            2,
+        );
+        write_desc(&mut ram, 0x1000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 2, 0);
+        let avail_before_read = blk.snapshot().queues[0].next_avail;
+        let read_err = blk
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .expect_err("host base read error must abort virtio-blk MMIO");
+        assert!(
+            format!("{read_err:#}").contains("reading base disk image"),
+            "unexpected read error: {read_err:#}"
+        );
+        assert_eq!(ram.as_slice()[0x6000], 0xFF);
+        assert_eq!(blk.snapshot().queues[0].next_avail, avail_before_read);
+
+        // 4. Flush with truncated base must also return Err, not VIRTIO_BLK_S_IOERR.
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_FLUSH.to_le_bytes());
+        hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        let flush_err = blk
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .expect_err("host flush error must abort virtio-blk MMIO");
+        assert!(
+            format!("{flush_err:#}").contains("reading base disk image"),
+            "unexpected flush error: {flush_err:#}"
+        );
+        assert_eq!(ram.as_slice()[0x6000], 0xFF);
+        assert_eq!(blk.snapshot().queues[0].next_avail, avail_before_read);
+
+        // 5. Restore base, swap backing file to read-only: write must return Err, not IOERR.
+        std::fs::write(&base_path, vec![0x33u8; 4096 * 2]).unwrap();
+        let ro_path = dir.join("ro.bin");
+        std::fs::write(&ro_path, vec![0u8; 4096]).unwrap();
+        let ro_file = std::fs::File::open(&ro_path).unwrap();
+        let orig_fd = disk.lock().unwrap().swap_backing_file_for_test(ro_file);
+
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        hdr[8..16].copy_from_slice(&8u64.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x5000..0x5200].fill(0xCD);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x5000, 512, VRING_DESC_F_NEXT, 2);
+        write_desc(&mut ram, 0x1000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        let write_err = blk
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .expect_err("host backing write error must abort virtio-blk MMIO");
+        assert!(
+            format!("{write_err:#}").contains("writing virtual disk backing block"),
+            "unexpected write error: {write_err:#}"
+        );
+        assert_eq!(ram.as_slice()[0x6000], 0xFF);
+        assert_eq!(blk.snapshot().queues[0].next_avail, avail_before_read);
+
+        // Restore writable backing and verify the queued request now succeeds cleanly.
+        let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x6000], VIRTIO_BLK_S_OK);
+        assert_eq!(blk.snapshot().queues[0].next_avail, avail_before_read + 1);
+
+        // 6. Truncated backing file: reading an overlay dirty sector returns Err, not IOERR.
+        let empty_path = dir.join("empty.bin");
+        std::fs::write(&empty_path, []).unwrap();
+        let empty_file = std::fs::File::open(&empty_path).unwrap();
+        let orig_fd2 = disk.lock().unwrap().swap_backing_file_for_test(empty_file);
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        hdr[8..16].copy_from_slice(&8u64.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(
+            &mut ram,
+            0x1000,
+            1,
+            0x7000,
+            512,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            2,
+        );
+        write_desc(&mut ram, 0x1000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 3, 0);
+        let backing_read_err = blk
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .expect_err("host backing read error must abort virtio-blk MMIO");
+        assert!(
+            format!("{backing_read_err:#}").contains("reading partial dirty sectors"),
+            "unexpected backing read error: {backing_read_err:#}"
+        );
+        assert_eq!(ram.as_slice()[0x6000], 0xFF);
+        assert_eq!(blk.snapshot().queues[0].next_avail, avail_before_read + 1);
+
+        // 7. Fault-injected EIO still returns guest VIRTIO_BLK_S_IOERR even while backing is broken.
+        disk.lock().unwrap().set_faults(DiskFaultConfig {
+            seed: 9,
+            io_error_ppm: 1_000_000,
+            ..Default::default()
+        });
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x6000], VIRTIO_BLK_S_IOERR);
+        assert_eq!(disk.lock().unwrap().stats().io_errors_injected, 1);
+
+        let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
