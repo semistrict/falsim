@@ -1,16 +1,66 @@
-#!/usr/bin/env bash
-# Sets the release version everywhere it is written: VERSION, which the
-# Nix packages, the site and the release workflow read, and Cargo.toml
-# with its lockfile. checks.version fails when they disagree.
-#
-#   tools/set-version 0.3.0
-#
-# Run from the repository root, inside `nix develop`.
-set -euo pipefail
+#!/usr/bin/env python3
+"""Set the release version across VERSION, Cargo manifests, Python SDK, UI, and npm."""
 
-version=${1:?usage: tools/set-version <version>}
+from __future__ import annotations
 
-printf '%s\n' "$version" > VERSION
-sed -i "0,/^version = \".*\"/s//version = \"$version\"/" Cargo.toml
-cargo update --workspace --quiet
-echo "VERSION and Cargo.toml say $version"
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+
+def replace_once(path: pathlib.Path, pattern: str, replacement: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    new_text, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
+    if count != 1:
+        raise SystemExit(f"expected 1 match in {path}, got {count}")
+    path.write_text(new_text, encoding="utf-8")
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or not sys.argv[1].strip():
+        raise SystemExit("usage: tools/set-version <version>")
+
+    version = sys.argv[1].strip()
+    root = pathlib.Path(__file__).resolve().parent.parent
+
+    (root / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    replace_once(root / "Cargo.toml", r'^version = "[^"]+"', f'version = "{version}"')
+    replace_once(
+        root / "crates" / "falsim-init" / "Cargo.toml",
+        r'^version = "[^"]+"',
+        f'version = "{version}"',
+    )
+    replace_once(
+        root / "sdk" / "python" / "pyproject.toml",
+        r'^version = "[^"]+"',
+        f'version = "{version}"',
+    )
+
+    for crate_toml in sorted((root / "crates").glob("*/Cargo.toml")):
+        text = crate_toml.read_text(encoding="utf-8")
+        new_text = re.sub(
+            r'(falsim-[a-z0-9-]+\s*=\s*\{\s*version\s*=\s*")[^"]+(")',
+            rf"\g<1>{version}\g<2>",
+            text,
+        )
+        crate_toml.write_text(new_text, encoding="utf-8")
+
+    for rel in ("npm/falsim/package.json", "ui/package.json"):
+        path = root / rel
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["version"] = version
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
+    subprocess.run(
+        ["cargo", "update", "--workspace", "--quiet"],
+        cwd=root / "crates" / "falsim-init",
+        check=True,
+    )
+    print(f"Updated release version to {version}")
+
+
+if __name__ == "__main__":
+    main()

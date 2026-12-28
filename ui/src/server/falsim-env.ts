@@ -20,24 +20,29 @@ export interface FalsimPaths {
   presetsDir: string;
 }
 
+function isRepoCheckout(dir: string): boolean {
+  return (
+    fs.existsSync(path.join(dir, "proto", "falsim", "cluster", "v1", "cluster.proto")) &&
+    fs.existsSync(path.join(dir, "Cargo.toml"))
+  );
+}
+
 function findRepoRoot(): string {
+  if (process.env.FALSIM_REPO_ROOT && process.env.FALSIM_REPO_ROOT.trim()) {
+    return path.resolve(process.env.FALSIM_REPO_ROOT.trim());
+  }
+  if (process.env.FALSIM_WORKDIR && process.env.FALSIM_WORKDIR.trim()) {
+    return path.resolve(process.env.FALSIM_WORKDIR.trim());
+  }
   const cwd = process.cwd();
-  const candidates = [
-    process.env.FALSIM_REPO_ROOT,
-    cwd,
-    path.resolve(cwd, ".."),
-    path.resolve(cwd, "../.."),
-  ].filter(Boolean) as string[];
+  const candidates = [cwd, path.resolve(cwd, ".."), path.resolve(cwd, "../..")];
 
   for (const dir of candidates) {
-    if (
-      fs.existsSync(path.join(dir, "proto", "falsim", "cluster", "v1", "cluster.proto")) &&
-      fs.existsSync(path.join(dir, "Cargo.toml"))
-    ) {
+    if (isRepoCheckout(dir)) {
       return dir;
     }
   }
-  return path.resolve(cwd, "..");
+  return cwd;
 }
 
 function findOnPath(binName: string): string | null {
@@ -60,7 +65,16 @@ function resolveFalsimBin(repoRoot: string): string {
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  return path.join(repoRoot, "target", "debug", "falsim");
+  return isRepoCheckout(repoRoot) ? path.join(repoRoot, "target", "debug", "falsim") : "falsim";
+}
+
+function resolveAssetsDir(): string | null {
+  const raw = process.env.FALSIM_UI_ASSETS_DIR?.trim();
+  if (raw) {
+    const resolved = path.resolve(raw);
+    if (fs.existsSync(resolved)) return resolved;
+  }
+  return null;
 }
 
 function resolveGuestArtifacts(
@@ -99,7 +113,8 @@ function resolveFalsimHome(): string {
 
 export function getFalsimPaths(): FalsimPaths {
   const repoRoot = findRepoRoot();
-  const uiRoot = path.join(repoRoot, "ui");
+  const assetsDir = resolveAssetsDir();
+  const uiRoot = assetsDir ?? path.join(repoRoot, "ui");
   const falsimBin = resolveFalsimBin(repoRoot);
   const { kernelPath, initrdPath } = resolveGuestArtifacts(repoRoot, falsimBin);
   const falsimHome = resolveFalsimHome();
@@ -115,6 +130,21 @@ export function getFalsimPaths(): FalsimPaths {
     fs.mkdirSync(d, { recursive: true });
   }
 
+  const protoCandidates = [
+    process.env.FALSIM_PROTO_PATH?.trim(),
+    assetsDir ? path.join(assetsDir, "proto", "falsim", "cluster", "v1", "cluster.proto") : null,
+    path.join(repoRoot, "proto", "falsim", "cluster", "v1", "cluster.proto"),
+  ].filter(Boolean) as string[];
+  const protoPath =
+    protoCandidates.find((p) => fs.existsSync(p)) ??
+    path.join(repoRoot, "proto", "falsim", "cluster", "v1", "cluster.proto");
+
+  const presetsCandidates = [
+    assetsDir ? path.join(assetsDir, "presets") : null,
+    path.join(uiRoot, "presets"),
+  ].filter(Boolean) as string[];
+  const presetsDir = presetsCandidates.find((p) => fs.existsSync(p)) ?? path.join(uiRoot, "presets");
+
   return {
     repoRoot,
     uiRoot,
@@ -122,14 +152,14 @@ export function getFalsimPaths(): FalsimPaths {
     kernelPath,
     initrdPath,
     falsimHome,
-    protoPath: path.join(repoRoot, "proto", "falsim", "cluster", "v1", "cluster.proto"),
+    protoPath,
     campaignsDir,
     uiInfoPath,
     uiSpecsDir,
     uiCampaignsDir,
     uiExportsDir,
     uiTmpDir,
-    presetsDir: path.join(uiRoot, "presets"),
+    presetsDir,
   };
 }
 
@@ -140,6 +170,14 @@ export function buildFalsimEnv(paths?: FalsimPaths): NodeJS.ProcessEnv {
     FALSIM_HOME: p.falsimHome,
     NO_COLOR: "1",
   };
+  const toolsDir = path.resolve(path.dirname(p.falsimBin), "..", "libexec", "falsim-tools");
+  if (fs.existsSync(toolsDir)) {
+    const currentPath = env.PATH ?? "";
+    const parts = currentPath.split(path.delimiter).filter(Boolean);
+    if (!parts.includes(toolsDir)) {
+      env.PATH = [toolsDir, ...parts].join(path.delimiter);
+    }
+  }
   if (p.kernelPath) env.FALSIM_KERNEL = p.kernelPath;
   if (p.initrdPath) env.FALSIM_INITRD = p.initrdPath;
   return env;

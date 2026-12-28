@@ -30,6 +30,17 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 
 ## Install
 
+### npm / npx
+
+```console
+$ npx falsim --help
+$ npx falsim doctor
+$ npx falsim ui
+```
+
+Supports macOS Apple Silicon (`darwin/arm64`) and Linux (`x86_64` and `arm64`).
+On first run, `npx falsim` downloads and verifies the prebuilt binary, bundled Linux guest kernel and initramfs, and `erofs-utils` tools into your user cache.
+
 ### Nix
 
 ```console

@@ -28,6 +28,8 @@ let
     ];
   };
 
+  initVersion = (lib.importTOML ../crates/falsim-init/Cargo.toml).package.version;
+
   # nixpkgs' buildRustPackage rather than crane, which the other Rust
   # packages use (nix/crane.nix): crane's build embeds other paths for the
   # dependencies' sources, so the binary, and with it the initramfs whose
@@ -35,7 +37,7 @@ let
   # dependencies and is rebuilt only when the init itself changes.
   init = staticPkgs.rustPlatform.buildRustPackage {
     pname = "falsim-init";
-    version = "0.1.0";
+    version = initVersion;
     inherit src;
     cargoLock.lockFile = ../crates/falsim-init/Cargo.lock;
     meta.mainProgram = "falsim-init";
@@ -47,7 +49,7 @@ let
   # changed. The init and its four dependencies compile in seconds.
   clippy = linuxPkgs.rustPlatform.buildRustPackage {
     pname = "falsim-init-clippy";
-    version = "0.1.0";
+    version = initVersion;
     inherit src;
     cargoLock.lockFile = ../crates/falsim-init/Cargo.lock;
     nativeBuildInputs = [ linuxPkgs.clippy ];
