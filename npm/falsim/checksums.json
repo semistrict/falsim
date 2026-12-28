@@ -1,5 +1,5 @@
 {
-  "falsim-aarch64-darwin.tar.gz": "",
-  "falsim-aarch64-linux.tar.gz": "",
-  "falsim-x86_64-linux.tar.gz": ""
+  "falsim-aarch64-darwin.tar.gz": "d41a935ddd293696551fd735aa94526ce61b3b79b21d3c30074f33900fa0b13a",
+  "falsim-aarch64-linux.tar.gz": "897a152f90e1bc0f78903024fd06f1d7b763a405a213da1f04b1d8b44fb969f9",
+  "falsim-x86_64-linux.tar.gz": "43e230986f0c8eb30be6aa721d431bc8abc6996018c0f569139a3f280971183f"
 }
