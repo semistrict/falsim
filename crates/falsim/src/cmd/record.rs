@@ -66,7 +66,7 @@ pub(crate) fn run_command(home: &Home, args: RunArgs) -> Result<ExitCode> {
     } = args;
     let guest = Guest::from_env()?;
     let workload = Workload::Image {
-        args: image,
+        args: Box::new(image),
         layers: resolved_layers(&layers)?,
     };
     let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
@@ -624,7 +624,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                     }
                 }
                 None => Workload::Image {
-                    args: image,
+                    args: Box::new(image),
                     layers: resolved_layers(&layers)?,
                 },
             };
@@ -2447,7 +2447,7 @@ pub(super) enum Workload {
     /// A command in a root filesystem or over store paths, and the store
     /// layers a command over store paths mounts.
     Image {
-        args: ImageArgs,
+        args: Box<ImageArgs>,
         layers: Vec<PathBuf>,
     },
     /// A build nix-daemon described, the file the description is in, and
@@ -3814,7 +3814,7 @@ mod tests {
             process: "test_pool_shutdown".into(),
             frames: Vec::new(),
             chosen: None,
-            files: std::collections::BTreeMap::new(),
+            files: BTreeMap::new(),
         };
         let threads = vec![
             (locate::Involved::AtTheDecidingStep, 5139, Ok(answer)),
