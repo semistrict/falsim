@@ -2723,7 +2723,10 @@ impl WarmCluster {
             .map(|n| (n.name.clone(), n.role))
             .collect();
         let boot_started = Instant::now();
-        let mut cluster = Cluster::boot(config, DirtyLog::On)?;
+        // Boot in huge-page DirtyLog::Off mode to avoid 4 KiB NPT page-fault
+        // storms during kernel + service startup, enabling dirty logging only
+        // once the warm root is reached.
+        let mut cluster = Cluster::boot(config, DirtyLog::Off)?;
         let mut root_observer = InMemoryJudgeObserver::new(node_meta.len());
         if let Some(sig) = warm_until_signal {
             root_observer.set_stop_on_signal(Some(sig.to_string()));
@@ -2750,12 +2753,13 @@ impl WarmCluster {
                 );
             }
         }
-        // Enable black-box NetSwitch coverage and reset guest syscall coverage
-        // right before the warm root checkpoint so every branch starts from a
-        // clean post-root baseline.
+        // Enable black-box NetSwitch coverage, reset guest syscall coverage,
+        // and switch from huge-page boot to dirty-page tracking right before
+        // taking the warm root snapshot/checkpoint.
         cluster.enable_switch_coverage();
         cluster.clear_syscall_coverage()?;
         let always_sample = should_always_sample(cluster.cluster_ns(), &cluster.coverage()?);
+        cluster.enable_dirty_log()?;
         if let Some((parent, key)) = save_warm_root_target {
             // Best-effort cache publication using the exact immutable inputs
             // sealed by the coordinator before worker spawn (#3022).

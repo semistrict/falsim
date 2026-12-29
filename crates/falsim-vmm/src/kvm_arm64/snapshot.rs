@@ -1250,6 +1250,7 @@ impl Machine {
                 &self.vm,
                 &mut self.dax_slots,
                 self.dirty_log,
+                self.manual_dirty_log.initially_set,
                 &mut self.dev.monitor_dirty_pages,
                 &mut self.checkpoints.since,
                 cov,
