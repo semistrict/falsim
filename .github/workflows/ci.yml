@@ -63,8 +63,17 @@ jobs:
               - '.github/workflows/ci.yml'
             web_ui:
               - 'ui/**'
+              - 'sdk/ts/**'
+              - 'examples/**'
               - 'npm/**'
+              - 'proto/**'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'tsconfig.base.json'
+              - 'vite.config.ts'
               - 'tools/package-npm.mjs'
+              - 'tools/stage-ts-sdk.mjs'
               - 'VERSION'
               - '.github/workflows/ci.yml'
             arm64_initrd:

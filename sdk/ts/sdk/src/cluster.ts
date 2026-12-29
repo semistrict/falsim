@@ -3053,6 +3053,9 @@ export class Cluster<TNodeName extends string = string> {
       keyframes?: boolean;
       echo?: boolean;
       wallTimeoutMs?: number;
+      forkCacheDir?: PathInput;
+      forkCacheKey?: string;
+      forkWorkers?: number;
       backend?: string;
       hotbedUrl?: string;
       hotbedOverride?: HotbedOverride;
@@ -3111,6 +3114,9 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.buggify !== undefined) req.buggify = Boolean(opts.buggify);
     if (opts.keyframes !== undefined) req.keyframes = Boolean(opts.keyframes);
     if (opts.wallTimeoutMs !== undefined) req.wall_timeout_ms = Math.trunc(opts.wallTimeoutMs);
+    if (opts.forkCacheDir !== undefined) req.fork_cache_dir = this.hostPath(opts.forkCacheDir);
+    if (opts.forkCacheKey !== undefined) req.fork_cache_key = opts.forkCacheKey;
+    if (opts.forkWorkers !== undefined) req.fork_workers = Math.trunc(opts.forkWorkers);
     const res = await this.grpc.invokeJson("RunSpec", req);
     this.finished = true;
     this.result = res;

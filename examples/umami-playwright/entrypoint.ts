@@ -144,52 +144,81 @@ async function launchLocalChromium(): Promise<ChildProcess> {
   return proc;
 }
 
+interface PlaywrightJsonSpec {
+  title?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+}
+
 interface PlaywrightJsonSuite {
   title?: string;
-  specs?: Array<{ title?: string }>;
+  file?: string;
+  specs?: PlaywrightJsonSpec[];
   suites?: PlaywrightJsonSuite[];
 }
 
-function collectSpecTitles(suites: readonly PlaywrightJsonSuite[] | undefined): string[] {
-  const out: string[] = [];
+export interface DiscoveredSpec {
+  title: string;
+  file: string;
+  line: number;
+  column: number;
+  target: string;
+}
+
+function collectDiscoveredSpecs(
+  suites: readonly PlaywrightJsonSuite[] | undefined,
+  parentFile?: string,
+): DiscoveredSpec[] {
+  const out: DiscoveredSpec[] = [];
   if (!suites) return out;
   for (const s of suites) {
+    const suiteFile = s.file || parentFile;
     for (const sp of s.specs ?? []) {
-      if (sp.title) out.push(sp.title);
+      const rawFile = sp.file || suiteFile;
+      if (sp.title && rawFile && typeof sp.line === "number") {
+        const col = typeof sp.column === "number" ? sp.column : 1;
+        const file =
+          !rawFile.startsWith("tests/") && fs.existsSync(path.join("/build/tests", rawFile))
+            ? `tests/${rawFile}`
+            : rawFile;
+        out.push({
+          title: sp.title,
+          file,
+          line: sp.line,
+          column: col,
+          target: `${file}:${sp.line}:${col}`,
+        });
+      }
     }
-    out.push(...collectSpecTitles(s.suites));
+    out.push(...collectDiscoveredSpecs(s.suites, suiteFile));
   }
   return out;
 }
 
-function discoverPlaywrightTests(): string[] {
+function discoverPlaywrightTests(): DiscoveredSpec[] {
   const raw = execFileSync(process.execPath, [PW_CLI, "test", "--list", "--reporter=json"], {
     cwd: "/build",
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
   });
   const parsed = JSON.parse(raw) as { suites?: PlaywrightJsonSuite[] };
-  const titles = collectSpecTitles(parsed.suites);
-  if (titles.length === 0) {
+  const specs = collectDiscoveredSpecs(parsed.suites);
+  if (specs.length === 0) {
     throw new Error("Playwright discovered zero tests in /build/tests");
   }
-  return titles;
+  return specs;
 }
 
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-async function runSinglePlaywrightSpec(title: string): Promise<{
+async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
   exitCode: number;
   report: unknown;
   stderr: string;
 }> {
-  // Playwright's --grep matches against `<file> <describe?> <test title>`,
-  // so anchor at the end (`$`) rather than the start (`^`).
-  const grep = `${escapeRegExp(title)}$`;
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [PW_CLI, "test", "--grep", grep, "--reporter=json"], {
+    // Select the exact test by `<file>:<line>:<column>` so duplicate titles
+    // or prefix/suffix overlaps can never execute multiple tests in one fork.
+    const child = spawn(process.execPath, [PW_CLI, "test", spec.target, "--reporter=json"], {
       cwd: "/build",
       env: { ...process.env, CDP_URL },
       stdio: ["ignore", "pipe", "pipe"],
@@ -202,6 +231,7 @@ async function runSinglePlaywrightSpec(title: string): Promise<{
       const stdout = Buffer.concat(outChunks).toString("utf8");
       const stderr = Buffer.concat(errChunks).toString("utf8");
       let report: unknown = null;
+      let exitCode = code ?? 1;
       if (stdout.trim()) {
         try {
           report = JSON.parse(stdout);
@@ -209,7 +239,21 @@ async function runSinglePlaywrightSpec(title: string): Promise<{
           report = { rawStdout: stdout };
         }
       }
-      resolve({ exitCode: code ?? 1, report, stderr });
+      // Verify that Playwright executed exactly the one intended test.
+      if (exitCode === 0 && report && typeof report === "object" && "stats" in report) {
+        const stats = (
+          report as { stats?: { expected?: number; unexpected?: number; skipped?: number } }
+        ).stats;
+        if (
+          !stats ||
+          stats.expected !== 1 ||
+          (stats.unexpected ?? 0) !== 0 ||
+          (stats.skipped ?? 0) !== 0
+        ) {
+          exitCode = 1;
+        }
+      }
+      resolve({ exitCode, report, stderr });
     });
   });
 }
@@ -227,17 +271,18 @@ async function main(): Promise<void> {
     await browser.close();
   }
 
-  // Discover all vanilla `@playwright/test` titles while warming page cache.
-  const titles = discoverPlaywrightTests();
-  console.log(`[setup] logged in and discovered ${titles.length} Playwright specs`);
+  // Discover all vanilla `@playwright/test` targets while warming page cache.
+  const specs = discoverPlaywrightTests();
+  console.log(`[setup] logged in and discovered ${specs.length} Playwright specs`);
 
-  // Whole-cluster CoW fork: each parallel child resumes with its own test title.
-  const forked = await sim.fork(titles, { name: "umami-logged-in" });
-  const title = forked.branch;
+  // Whole-cluster CoW fork: each parallel child resumes with its exact spec target.
+  const forked = await sim.fork(specs, { name: "umami-logged-in" });
+  const spec = forked.branch;
 
-  const { exitCode, report, stderr } = await runSinglePlaywrightSpec(title);
+  const { exitCode, report, stderr } = await runSinglePlaywrightSpec(spec);
   await sim.report({
-    title,
+    title: spec.title,
+    target: spec.target,
     index: forked.index,
     total: forked.total,
     ok: exitCode === 0,
@@ -246,9 +291,11 @@ async function main(): Promise<void> {
   });
 
   if (exitCode !== 0) {
-    console.error(`[FAIL] ${title}\n${stderr || JSON.stringify(report, null, 2)}`);
+    console.error(
+      `[FAIL] ${spec.title} (${spec.target})\n${stderr || JSON.stringify(report, null, 2)}`,
+    );
   } else {
-    console.log(`[PASS] ${title}`);
+    console.log(`[PASS] ${spec.title} (${spec.target})`);
   }
 
   chrome.kill("SIGKILL");

@@ -866,7 +866,7 @@ impl ControlPlane {
         if path_only == "/fork" || path_only == "/fork/" {
             self.state.next_signal_seq += 1;
             let seq = self.state.next_signal_seq;
-            let name = GUEST_FORK_BARRIER_NAME.to_string();
+            let name = format!("{GUEST_FORK_BARRIER_NAME}:{seq}");
             out.signals.push(ControlSignal {
                 seq,
                 ns: now_ns,
@@ -884,7 +884,7 @@ impl ControlPlane {
             if !op.is_empty() {
                 self.state.next_signal_seq += 1;
                 let seq = self.state.next_signal_seq;
-                let name = format!("{GUEST_CONTROL_BARRIER_PREFIX}{op}");
+                let name = format!("{GUEST_CONTROL_BARRIER_PREFIX}{seq}:{op}");
                 out.signals.push(ControlSignal {
                     seq,
                     ns: now_ns,
@@ -1801,13 +1801,14 @@ pub(crate) mod tests {
         );
         let out = cp.on_frame(200, 0, &data);
         assert_eq!(out.signals.len(), 1);
-        assert_eq!(out.signals[0].name, "__falsim_ctl:network/partition");
+        let ctl_barrier = out.signals[0].name.clone();
+        assert_eq!(ctl_barrier, "__falsim_ctl:1:network/partition");
         assert!(out.signals[0].barrier);
         assert_eq!(out.signals[0].payload, std::str::from_utf8(req_body).unwrap());
 
         let rel_out = cp.release_barrier(
             300,
-            "__falsim_ctl:network/partition",
+            &ctl_barrier,
             Some(0),
             200,
             "application/json",
@@ -1819,7 +1820,51 @@ pub(crate) mod tests {
         assert!(resp_str.contains("200 OK"), "{resp_str}");
         assert!(resp_str.contains(r#""blocked_links":2"#), "{resp_str}");
 
-        // 2. POST /fork holds on internal barrier `__falsim_fork`.
+        // 2. Concurrent same-op requests get distinct per-request barriers so replies never collide.
+        let syn_a = guest_tcp(guest_mac, guest_ip, ctrl_ip, 45010, 3000, 0, TCP_SYN, &[]);
+        let syn_a_out = cp.on_frame(310, 0, &syn_a);
+        let (_, _, isn_a) = tcp_payload_from_frame(&syn_a_out.frames[0].2);
+        let syn_b = guest_tcp(guest_mac, guest_ip, ctrl_ip, 45011, 4000, 0, TCP_SYN, &[]);
+        let syn_b_out = cp.on_frame(311, 0, &syn_b);
+        let (_, _, isn_b) = tcp_payload_from_frame(&syn_b_out.frames[0].2);
+        let log_req = b"POST /sim/logs HTTP/1.1\r\nHost: falsim\r\nContent-Length: 2\r\n\r\n{}";
+        let out_a = cp.on_frame(
+            320,
+            0,
+            &guest_tcp(
+                guest_mac,
+                guest_ip,
+                ctrl_ip,
+                45010,
+                3001,
+                isn_a.wrapping_add(1),
+                TCP_ACK | TCP_PSH,
+                log_req,
+            ),
+        );
+        let out_b = cp.on_frame(
+            321,
+            0,
+            &guest_tcp(
+                guest_mac,
+                guest_ip,
+                ctrl_ip,
+                45011,
+                4001,
+                isn_b.wrapping_add(1),
+                TCP_ACK | TCP_PSH,
+                log_req,
+            ),
+        );
+        assert_ne!(out_a.signals[0].name, out_b.signals[0].name);
+        let rel_a = cp.release_barrier(330, &out_a.signals[0].name, Some(0), 200, "application/json", br#"{"n":"a"}"#);
+        let rel_b = cp.release_barrier(331, &out_b.signals[0].name, Some(0), 200, "application/json", br#"{"n":"b"}"#);
+        assert_eq!(rel_a.frames.len(), 1);
+        assert_eq!(rel_b.frames.len(), 1);
+        assert!(String::from_utf8_lossy(tcp_payload_from_frame(&rel_a.frames[0].2).0).contains(r#""n":"a""#));
+        assert!(String::from_utf8_lossy(tcp_payload_from_frame(&rel_b.frames[0].2).0).contains(r#""n":"b""#));
+
+        // 3. POST /fork holds on a unique per-request `__falsim_fork:<seq>` barrier.
         let fork_body = br#"{"branches":["a","b"],"name":"warm"}"#;
         let fork_req = format!(
             "POST /fork HTTP/1.1\r\nHost: falsim\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -1841,7 +1886,7 @@ pub(crate) mod tests {
         );
         let fork_out = cp.on_frame(500, 0, &data2);
         assert_eq!(fork_out.signals.len(), 1);
-        assert_eq!(fork_out.signals[0].name, GUEST_FORK_BARRIER_NAME);
+        assert!(fork_out.signals[0].name.starts_with("__falsim_fork:"));
         assert!(fork_out.signals[0].barrier);
         assert_eq!(fork_out.signals[0].payload, std::str::from_utf8(fork_body).unwrap());
 

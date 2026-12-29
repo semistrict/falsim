@@ -168,7 +168,7 @@ struct SessionRecorder {
     consumed_signals: BTreeSet<u64>,
     next_mark_signal_seq: u64,
     pending_guest_control: Vec<ControlSignal>,
-    pending_guest_fork: Option<ControlSignal>,
+    pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     guest_reports: Vec<serde_json::Value>,
     echo: bool,
 }
@@ -188,7 +188,7 @@ impl SessionRecorder {
             consumed_signals: BTreeSet::new(),
             next_mark_signal_seq: MARK_SIGNAL_SEQ_BASE,
             pending_guest_control: Vec::new(),
-            pending_guest_fork: None,
+            pending_guest_fork: std::collections::VecDeque::new(),
             guest_reports: Vec::new(),
             echo,
         }
@@ -292,9 +292,7 @@ impl SessionRecorder {
         }
         if crate::guest_control::is_guest_fork_signal(signal) {
             self.consumed_signals.insert(signal.seq);
-            if self.pending_guest_fork.is_none() {
-                self.pending_guest_fork = Some(signal.clone());
-            }
+            self.pending_guest_fork.push_back(signal.clone());
             return;
         }
         self.signals.push(signal.clone());
@@ -767,7 +765,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
     fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
         if !self.rec.pending_guest_control.is_empty()
-            || (self.stop_on_fork && self.rec.pending_guest_fork.is_some())
+            || (self.stop_on_fork && !self.rec.pending_guest_fork.is_empty())
         {
             return true;
         }
@@ -781,7 +779,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
 
     fn stop(&self) -> bool {
         !self.rec.pending_guest_control.is_empty()
-            || (self.stop_on_fork && self.rec.pending_guest_fork.is_some())
+            || (self.stop_on_fork && !self.rec.pending_guest_fork.is_empty())
             || self
                 .target_node
                 .is_some_and(|idx| self.rec.statuses[idx].is_some())
@@ -807,6 +805,7 @@ struct SessionBranchState {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    guest_reports: Vec<serde_json::Value>,
     last_stop: ClusterStop,
     cluster_ns: u64,
     cluster_step: u64,
@@ -2041,7 +2040,7 @@ fn recover_legacy_disk_mounted(
             consumed_signals: saved.consumed_signals,
             next_mark_signal_seq,
             pending_guest_control: Vec::new(),
-            pending_guest_fork: None,
+            pending_guest_fork: std::collections::VecDeque::new(),
             guest_reports: Vec::new(),
             echo,
         };
@@ -2126,6 +2125,18 @@ fn recover_legacy_disk_mounted(
 
     pub fn guest_reports(&self) -> &[serde_json::Value] {
         &self.recorder.guest_reports
+    }
+
+    pub(crate) fn stop_when(&self) -> &str {
+        &self.prepared.manifest.stop_when
+    }
+
+    pub(crate) fn push_front_pending_fork(&mut self, sig: ControlSignal) {
+        self.recorder.pending_guest_fork.push_front(sig);
+    }
+
+    pub(crate) fn drain_extra_pending_forks(&mut self) -> Vec<ControlSignal> {
+        self.recorder.pending_guest_fork.drain(..).collect()
     }
 
     /// Services all pending `http://falsim/sim/<op>` guest control RPCs
@@ -2612,7 +2623,7 @@ fn recover_legacy_disk_mounted(
         timeout_ns: Option<u64>,
         wall_timeout: Option<Duration>,
     ) -> Result<WaitExitOrFork> {
-        if let Some(fork_sig) = self.recorder.pending_guest_fork.take() {
+        if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
             return Ok(WaitExitOrFork::Fork(fork_sig));
         }
 
@@ -2638,7 +2649,7 @@ fn recover_legacy_disk_mounted(
 
         let mut stalled = false;
         let exited = loop {
-            if let Some(fork_sig) = self.recorder.pending_guest_fork.take() {
+            if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
                 return Ok(WaitExitOrFork::Fork(fork_sig));
             }
             let chunk_target = match (target_ns, self.keyframes_mode) {
@@ -2660,7 +2671,7 @@ fn recover_legacy_disk_mounted(
             if self.service_pending_guest_control()? {
                 continue;
             }
-            if let Some(fork_sig) = self.recorder.pending_guest_fork.take() {
+            if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
                 return Ok(WaitExitOrFork::Fork(fork_sig));
             }
             if out.stop == ClusterStop::Completed {
@@ -3679,6 +3690,7 @@ fn recover_legacy_disk_mounted(
             buffers: self.recorder.buffers.clone(),
             signals: self.recorder.signals.clone(),
             consumed_signals: self.recorder.consumed_signals.clone(),
+            guest_reports: self.recorder.guest_reports.clone(),
             last_stop: self.last_stop,
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
@@ -3696,8 +3708,8 @@ fn recover_legacy_disk_mounted(
         self.recorder.consumed_signals = branch.consumed_signals;
         self.recorder.next_mark_signal_seq = next_mark_signal_seq(&self.recorder.signals);
         self.recorder.pending_guest_control.clear();
-        self.recorder.pending_guest_fork = None;
-        self.recorder.guest_reports.clear();
+        self.recorder.pending_guest_fork.clear();
+        self.recorder.guest_reports = branch.guest_reports;
         self.recorded_faults = branch.recorded_faults;
         self.keyframes = branch.keyframes;
         self.node_kf_parents = branch.node_kf_parents;
@@ -5562,6 +5574,7 @@ mod saved_snapshot_tests {
                 buffers: rec.buffers.clone(),
                 signals: rec.signals.clone(),
                 consumed_signals: rec.consumed_signals.clone(),
+                guest_reports: rec.guest_reports.clone(),
                 last_stop: ClusterStop::Paused,
                 cluster_ns: step * 10,
                 cluster_step: step,

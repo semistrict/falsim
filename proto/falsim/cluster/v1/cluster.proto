@@ -448,6 +448,9 @@ message RunSpecRequest {
   optional bool keyframes = 10;
   bool echo = 11;
   optional uint64 wall_timeout_ms = 12;
+  optional string fork_cache_dir = 13;
+  optional string fork_cache_key = 14;
+  optional uint32 fork_workers = 15;
 }
 
 message RemoveClustersRequest {

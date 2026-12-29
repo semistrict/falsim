@@ -7,22 +7,32 @@
  *   npx falsim run examples/umami-playwright/index.ts --cache
  */
 
-import path from "node:path";
 import { defineWorkload } from "falsim";
+import { resolveSnapshotCacheSpec } from "falsim/vitest";
 import compose from "./compose.yaml";
+
+interface SpecBranch {
+  title: string;
+  target: string;
+}
 
 export default defineWorkload({
   compose,
+  // Keep cluster unstarted so `runForkTree` can hit the opt-in disk cache
+  // without booting the root cluster on repeat `--cache` runs.
+  autoStart: false,
 
   async run({ sim, args }) {
     const useCache = Boolean(args.flags.cache);
-    const report = await sim.runForkTree<string>({
-      cacheDir: useCache ? path.resolve(".falsim-cache/snapshots") : undefined,
-      cacheKey: useCache ? "umami-playwright-cli" : undefined,
+    const cacheSpec = useCache ? resolveSnapshotCacheSpec({ compose }, [], true, false) : null;
+    const report = await sim.runForkTree<SpecBranch>({
+      cacheDir: cacheSpec?.cacheDir,
+      cacheKey: cacheSpec?.key,
     });
     for (const branch of report.branches) {
+      const label = branch.branch?.title ?? JSON.stringify(branch.branch);
       console.log(
-        `[${branch.verdict.toUpperCase()}] ${branch.branch} (${branch.wall_ms}ms${
+        `[${branch.verdict.toUpperCase()}] ${label} (${branch.wall_ms}ms${
           branch.cluster_id ? `, cluster=${branch.cluster_id}` : ""
         })`,
       );

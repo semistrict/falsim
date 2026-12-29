@@ -597,6 +597,12 @@ pub struct RunSpecRequest {
     pub echo: bool,
     #[prost(uint64, optional, tag = "12")]
     pub wall_timeout_ms: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "13")]
+    pub fork_cache_dir: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "14")]
+    pub fork_cache_key: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint32, optional, tag = "15")]
+    pub fork_workers: ::core::option::Option<u32>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

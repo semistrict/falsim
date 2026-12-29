@@ -4,6 +4,7 @@
  */
 
 import fs from "node:fs";
+import module from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -11,6 +12,7 @@ import { Cluster, type ExploreOptions } from "./cluster.js";
 import { codegenComposeFile } from "./composeCodegen.js";
 import { registerComposeImportHook } from "./composeLoader.js";
 import type { NodeHandle } from "./node.js";
+import { normalizeBuildSpec } from "./paths.js";
 import { ClusterError } from "./types.js";
 import {
   composeInputPath,
@@ -111,12 +113,32 @@ function boolFlag(flags: Record<string, string | boolean>, key: string): boolean
 
 /** Dynamically imports a workload `.ts` / `.mts` / `.js` / `.mjs` module. */
 export async function loadWorkloadModule(filePath: string): Promise<DefinedWorkload> {
-  registerComposeImportHook();
+  // Only register the `.yaml` Compose ESM hook when Node supports
+  // `module.registerHooks` (Node >= 22.15), so plain JS/MJS workloads still
+  // load cleanly on Node 20.
+  const registerHooksFn = (module as unknown as { registerHooks?: unknown }).registerHooks;
+  if (typeof registerHooksFn === "function") {
+    registerComposeImportHook();
+  }
   const abs = path.resolve(filePath);
   if (!fs.existsSync(abs)) {
     throw new ClusterError(`workload file not found: ${abs}`);
   }
-  const mod = (await import(pathToFileURL(abs).href)) as Record<string, unknown>;
+  let mod: Record<string, unknown>;
+  try {
+    mod = (await import(pathToFileURL(abs).href)) as Record<string, unknown>;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      typeof registerHooksFn !== "function" &&
+      (msg.includes(".yaml") || msg.includes(".yml") || msg.includes("ERR_UNKNOWN_FILE_EXTENSION"))
+    ) {
+      throw new ClusterError(
+        `loading ${filePath} requires Node >= 22.15 (for direct .yaml Compose imports or native TypeScript) or Vite/Vitest: ${msg}`,
+      );
+    }
+    throw err;
+  }
   const candidate = mod.default ?? mod.workload;
   if (isDefinedWorkload(candidate)) {
     return candidate;
@@ -140,6 +162,42 @@ export async function resolveWorkloadDefinition(
   throw new ClusterError("empty DefinedWorkload");
 }
 
+const SUPPORTED_SERVICE_OVERRIDE_KEYS = new Set([
+  "command",
+  "entrypoint",
+  "cwd",
+  "uid",
+  "gid",
+  "role",
+  "ip",
+  "zone",
+  "rack",
+  "dc",
+  "locality",
+  "memMib",
+  "cores",
+  "clock",
+  "clockSkewMs",
+  "clockDriftPpm",
+  "display",
+  "displayWidth",
+  "displayHeight",
+  "disk",
+  "diskMib",
+  "diskMount",
+  "diskImage",
+  "nestedKvm",
+  "root",
+  "rootHash",
+  "image",
+  "build",
+  "packages",
+  "env",
+  "files",
+  "aliases",
+  "extraHosts",
+]);
+
 function applyServiceOverrides(
   cluster: Cluster<string>,
   spec: Record<string, unknown>,
@@ -156,6 +214,13 @@ function applyServiceOverrides(
         `compose service override references unknown service ${JSON.stringify(svcName)}`,
       );
     }
+    for (const key of Object.keys(patch)) {
+      if (!SUPPORTED_SERVICE_OVERRIDE_KEYS.has(key)) {
+        throw new ClusterError(
+          `unsupported compose service override key ${JSON.stringify(key)} on service ${JSON.stringify(svcName)}`,
+        );
+      }
+    }
     if (patch.command !== undefined) {
       target.command =
         patch.command === null
@@ -164,24 +229,70 @@ function applyServiceOverrides(
             ? ["/bin/sh", "-c", patch.command]
             : [...patch.command];
     }
+    if (patch.entrypoint !== undefined) {
+      target.entrypoint =
+        typeof patch.entrypoint === "string" ? [patch.entrypoint] : [...patch.entrypoint];
+    }
+    if (patch.cwd !== undefined) target.cwd = patch.cwd;
+    if (patch.uid !== undefined) target.uid = Math.trunc(patch.uid);
+    if (patch.gid !== undefined) target.gid = Math.trunc(patch.gid);
     if (patch.role !== undefined) target.role = patch.role;
     if (patch.ip !== undefined) target.ip = patch.ip;
-    if (patch.zone !== undefined) target.zone = patch.zone;
-    if (patch.rack !== undefined) target.rack = patch.rack;
-    if (patch.dc !== undefined) target.dc = patch.dc;
+
+    const zone = patch.zone ?? patch.locality?.zone;
+    const rack = patch.rack ?? patch.locality?.rack;
+    const dc = patch.dc ?? patch.locality?.dc;
+    if (zone !== undefined) target.zone = zone;
+    if (rack !== undefined) target.rack = rack;
+    if (dc !== undefined) target.dc = dc;
+
     if (patch.memMib !== undefined) target.mem_mib = Math.trunc(patch.memMib);
     if (patch.cores !== undefined) target.cores = Math.trunc(patch.cores);
-    if (patch.clockSkewMs !== undefined) target.clock_skew_ms = Math.trunc(patch.clockSkewMs);
-    if (patch.clockDriftPpm !== undefined) target.clock_drift_ppm = Math.trunc(patch.clockDriftPpm);
-    if (patch.display !== undefined) target.display = Boolean(patch.display);
+
+    const clockSkewMs = patch.clockSkewMs ?? patch.clock?.skewMs;
+    const clockDriftPpm = patch.clockDriftPpm ?? patch.clock?.driftPpm;
+    if (clockSkewMs !== undefined) target.clock_skew_ms = Math.trunc(clockSkewMs);
+    if (clockDriftPpm !== undefined) target.clock_drift_ppm = Math.trunc(clockDriftPpm);
+
+    if (patch.display !== undefined) {
+      if (typeof patch.display === "boolean") {
+        target.display = patch.display;
+      } else {
+        target.display = true;
+        if (patch.display.width !== undefined) {
+          target.display_width = Math.trunc(patch.display.width);
+        }
+        if (patch.display.height !== undefined) {
+          target.display_height = Math.trunc(patch.display.height);
+        }
+      }
+    }
     if (patch.displayWidth !== undefined) target.display_width = Math.trunc(patch.displayWidth);
     if (patch.displayHeight !== undefined) target.display_height = Math.trunc(patch.displayHeight);
-    if (patch.diskMib !== undefined) target.disk_mib = Math.trunc(patch.diskMib);
-    if (patch.diskMount !== undefined) target.disk_mount = patch.diskMount;
+
+    const diskObj = typeof patch.disk === "object" && patch.disk !== null ? patch.disk : undefined;
+    const diskMib =
+      patch.diskMib ?? (typeof patch.disk === "number" ? patch.disk : diskObj?.sizeMib);
+    const diskMount = patch.diskMount ?? diskObj?.mount;
+    const diskImage = patch.diskImage ?? diskObj?.image;
+    if (diskMib !== undefined) target.disk_mib = Math.trunc(diskMib);
+    if (diskMount !== undefined) target.disk_mount = diskMount;
+    if (diskImage !== undefined) target.disk_image = cluster.hostPath(diskImage);
+
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
     if (patch.root !== undefined) target.root = cluster.hostPath(patch.root);
-    if (patch.diskImage !== undefined) target.disk_image = cluster.hostPath(patch.diskImage);
+    if (patch.rootHash !== undefined) target.root_hash = patch.rootHash;
     if (patch.image !== undefined) target.image = patch.image;
+    if (patch.build !== undefined) {
+      target.build = normalizeBuildSpec(patch.build, true);
+    }
+    if (patch.packages !== undefined) target.packages = [...patch.packages];
+    if (patch.aliases !== undefined) target.aliases = [...patch.aliases];
+    if (patch.extraHosts !== undefined) {
+      target.extra_hosts = Array.isArray(patch.extraHosts)
+        ? [...patch.extraHosts]
+        : Object.entries(patch.extraHosts).map(([h, ip]) => `${h}:${ip}`);
+    }
     if (patch.env !== undefined) {
       const existing = Array.isArray(target.env) ? (target.env as string[]) : [];
       const extra = Array.isArray(patch.env)
@@ -321,11 +432,20 @@ function mergeExploreOptions(
   const branches = intFlag(flags, "branches");
   if (branches !== undefined) out.branches = branches;
   const timeBudgetS = intFlag(flags, "time-budget-s") ?? intFlag(flags, "time-budget");
-  if (timeBudgetS !== undefined) out.timeBudgetMs = timeBudgetS * 1000;
+  if (timeBudgetS !== undefined) {
+    delete out.timeBudget;
+    out.timeBudgetMs = timeBudgetS * 1000;
+  }
   const timeBudgetMs = intFlag(flags, "time-budget-ms");
-  if (timeBudgetMs !== undefined) out.timeBudgetMs = timeBudgetMs;
+  if (timeBudgetMs !== undefined) {
+    delete out.timeBudget;
+    out.timeBudgetMs = timeBudgetMs;
+  }
   const warmMs = intFlag(flags, "warm-ms");
-  if (warmMs !== undefined) out.warmMs = warmMs;
+  if (warmMs !== undefined) {
+    delete out.warm;
+    out.warmMs = warmMs;
+  }
   const seed = intFlag(flags, "seed");
   if (seed !== undefined) out.seed = seed;
   const jobs = intFlag(flags, "jobs");
@@ -466,9 +586,21 @@ export async function executeWorkload(
       return result;
     }
 
-    // Pure declarative workload with no custom run() hook: wait for exit and finish.
-    await cluster.waitExit();
-    const res = await cluster.finish();
+    // Pure declarative workload with no custom run() hook: wait for completion
+    // up to the workload's configured virtual-time/wall-clock caps and finish.
+    const exitRes = await cluster.waitExit(null, { timeoutMs: null });
+    const res =
+      exitRes.exited === true
+        ? await cluster.finish()
+        : await cluster.finish({
+            verdict: "failed",
+            reason:
+              exitRes.deadlock &&
+              typeof exitRes.deadlock === "object" &&
+              "message" in exitRes.deadlock
+                ? String((exitRes.deadlock as { message: unknown }).message)
+                : "workload did not exit before timeout",
+          });
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     return res;
   } catch (err) {
@@ -594,5 +726,11 @@ export async function runCli(
   }
 
   const wl = await loadWorkloadModule(filePath);
-  await executeWorkload(wl, subcommand, argv.slice(1));
+  const res = await executeWorkload(wl, subcommand, argv.slice(1));
+  if (res && typeof res === "object") {
+    const rec = res as Record<string, unknown>;
+    if (rec.verdict === "failed" || rec.properties_failed === true) {
+      process.exitCode = 1;
+    }
+  }
 }

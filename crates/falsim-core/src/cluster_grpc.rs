@@ -34,7 +34,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::cluster::{
     ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, parse_spec_file,
-    prepare_cluster, prune_clusters, pull_targets,
+    prune_clusters, pull_targets,
 };
 use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
@@ -1227,11 +1227,27 @@ fn handle_worker_op(
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
         WorkerOp::RunForkTree(req) => {
+            // Enforce mutually exclusive fresh-start vs active-session modes
+            // BEFORE taking or mutating any existing session.
+            if req.start_params_json.is_some() && session.is_some() {
+                bail!(
+                    "a cluster session is already active on this server; call Finish before starting another cluster via RunForkTree, or omit start_params_json to run the active session"
+                );
+            }
+            if req.start_params_json.is_none() && session.is_none() {
+                bail!(
+                    "RunForkTree requires either an active started session or start_params_json"
+                );
+            }
+
             let cache_dir = req.cache_dir.map(|p| resolve_path(PathBuf::from(p), defaults));
             let branches_override = match req.branches_override_json {
                 Some(raw) => {
                     let parsed: Vec<Value> = serde_json::from_str(&raw)
                         .context("invalid branches_override_json for RunForkTree")?;
+                    if parsed.is_empty() {
+                        bail!("branches_override_json for RunForkTree must not be empty");
+                    }
                     Some(parsed)
                 }
                 None => None,
@@ -1257,24 +1273,24 @@ fn handle_worker_op(
                 echo: req.echo.unwrap_or(false),
             };
 
-            if session.is_none()
-                && let Some(report) =
+            if let Some(params) = req.start_params_json.as_deref() {
+                if let Some(report) =
                     crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
-            {
+                {
+                    return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
+                }
+                let fresh = start_session_from_params(params, defaults)?;
+                *last_finished_dir = None;
+                let report = crate::guest_control::run_fork_tree(fresh, &fork_opts)?;
+                if let Some(root_id) = &report.root_cluster_id {
+                    *last_finished_dir = Some(defaults.home.clusters().join(root_id));
+                }
                 return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
             }
 
-            let active = match session.take() {
-                Some(s) => s,
-                None => {
-                    let params = req.start_params_json.as_deref().context(
-                        "RunForkTree requires either an active started session or start_params_json",
-                    )?;
-                    *last_finished_dir = None;
-                    start_session_from_params(params, defaults)?
-                }
-            };
-            let report = crate::guest_control::run_fork_tree(active, &fork_opts)?;
+            // Active-session mode: keep `*session` alive through validation and
+            // snapshot persistence so any failure leaves it usable & retriable.
+            let report = crate::guest_control::run_fork_tree_in_place(session, &fork_opts)?;
             if let Some(root_id) = &report.root_cluster_id {
                 *last_finished_dir = Some(defaults.home.clusters().join(root_id));
             }
@@ -2036,8 +2052,6 @@ fn handle_worker_op(
                 .filter(|d| !d.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| defaults.workdir.clone());
-            let spec_source = std::fs::read_to_string(&resolved)
-                .with_context(|| format!("reading {}", resolved.display()))?;
             let take_kf = env_bool("FALSIM_KEYFRAMES")
                 .or(p.keyframes)
                 .unwrap_or(true);
@@ -2074,28 +2088,54 @@ fn handle_worker_op(
                 fast_restart: None,
                 sched_fuzz_ppm: None,
             };
-            let prepared = prepare_cluster(
-                &defaults.home,
-                &defaults.guest,
-                &spec_file,
-                &spec_dir,
-                &spec_source,
-                &opts,
-            )?;
-            let run =
-                ClusterRun::record(&defaults.home, &prepared, kf_mode, p.echo, opts.wall_timeout)?;
-            let outcome = run.manifest.outcome.clone();
-            *last_finished_dir = Some(run.dir);
-            Ok(WorkerResp::Json(
-                json!({
-                    "id": run.manifest.id.as_str(),
-                    "name": run.manifest.name,
-                    "verdict": if run.manifest.verdict.passed() { "passed" } else { "failed" },
-                    "trace_hash": run.manifest.trace_hash,
-                    "outcome": outcome,
-                })
-                .to_string(),
-            ))
+            let fork_opts = crate::guest_control::ForkRunOptions {
+                cache_dir: p
+                    .fork_cache_dir
+                    .map(|raw| resolve_path(PathBuf::from(raw), defaults)),
+                cache_key: p.fork_cache_key,
+                branches_override: None,
+                max_workers: p.fork_workers.map(|w| w as usize),
+                max_depth: crate::guest_control::DEFAULT_MAX_FORK_DEPTH,
+                timeout_ns: None,
+                wall_timeout: opts.wall_timeout,
+                keyframes: kf_mode,
+                echo: p.echo,
+            };
+
+            let report = if let Some(cached) =
+                crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
+            {
+                cached
+            } else {
+                let sess = ClusterSession::start(
+                    defaults.home.clone(),
+                    &defaults.guest,
+                    &spec_file,
+                    &spec_dir,
+                    &opts,
+                )?;
+                crate::guest_control::run_fork_tree(sess, &fork_opts)?
+            };
+
+            if let Some(root_id) = &report.root_cluster_id {
+                let run_dir = defaults.home.clusters().join(root_id);
+                let run = ClusterRun::open(&run_dir)?;
+                let outcome = run.manifest.outcome.clone();
+                *last_finished_dir = Some(run_dir);
+                return Ok(WorkerResp::Json(
+                    json!({
+                        "id": run.manifest.id.as_str(),
+                        "name": run.manifest.name,
+                        "verdict": if run.manifest.verdict.passed() { "passed" } else { "failed" },
+                        "trace_hash": run.manifest.trace_hash,
+                        "outcome": outcome,
+                        "reports": report.reports,
+                        "branches": report.branches,
+                    })
+                    .to_string(),
+                ));
+            }
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
         WorkerOp::PullImages(p) => {
             if p.spec_path.is_none() && p.images.is_empty() {

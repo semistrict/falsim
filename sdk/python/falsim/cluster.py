@@ -2229,6 +2229,9 @@ class Cluster:
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
+        fork_cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
+        fork_cache_key: Optional[str] = None,
+        fork_workers: Optional[int] = None,
         backend: Optional[str] = None,
         hotbed_url: Optional[str] = None,
         hotbed_override: Optional[Dict[str, Optional[str]]] = None,
@@ -2302,6 +2305,12 @@ class Cluster:
             req.keyframes = bool(keyframes)
         if wall_timeout_ms is not None:
             req.wall_timeout_ms = int(wall_timeout_ms)
+        if fork_cache_dir is not None:
+            req.fork_cache_dir = self._host_path(fork_cache_dir)
+        if fork_cache_key is not None:
+            req.fork_cache_key = fork_cache_key
+        if fork_workers is not None:
+            req.fork_workers = int(fork_workers)
         resp = await self._grpc.invoke(lambda s: s.RunSpec(req))
         res = json.loads(resp.json)
         self._finished = True

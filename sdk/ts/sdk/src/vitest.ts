@@ -33,6 +33,7 @@ import {
 } from "./types.js";
 import {
   composeInputPath,
+  isComposeRef,
   isDefinedWorkload,
   workloadToClusterOptions,
   type AnyWorkloadDefinition,
@@ -209,7 +210,9 @@ export interface FalsimSingleNodeTestConfig<
   links?: undefined;
 }
 
-export interface FalsimSingleShorthandTestConfig extends FalsimTestOptions<"main">, NodeDefinition {
+export interface FalsimSingleShorthandTestConfig<TNodeName extends string = "main">
+  extends FalsimTestOptions<TNodeName>, NodeDefinition {
+  name?: TNodeName;
   node?: undefined;
   nodes?: undefined;
   compose?: undefined;
@@ -552,7 +555,7 @@ function inferNodeNamesFromDef<TNodeName extends string>(def: AnyWorkloadDefinit
   if ("node" in def && def.node !== undefined) {
     return [(def.node.name ?? "main") as TNodeName];
   }
-  return ["main" as TNodeName];
+  return [(def.name ?? "main") as TNodeName];
 }
 
 /**
@@ -573,7 +576,7 @@ export function resolveSnapshotCacheSpec(
   const opts: FalsimSnapshotCacheOptions = cacheOption === true ? {} : cacheOption;
   const cacheDir = path.resolve(opts.dir ?? path.join(process.cwd(), ".falsim-cache", "snapshots"));
   const hash = crypto.createHash("sha256");
-  hash.update("falsim-vitest-snapshot-cache-v1\0");
+  hash.update("falsim-vitest-snapshot-cache-v2\0");
   hash.update(`${process.platform}:${process.arch}\0`);
 
   const clusterOpts = workloadToClusterOptions(def);
@@ -589,17 +592,57 @@ export function resolveSnapshotCacheSpec(
     // Non-absolute PATH binary.
   }
 
+  // Hash all effective cluster options and FALSIM_* environment overrides so
+  // changing seed, schedule, faults, nemesis, or kernel/clock never reuses a
+  // mismatched snapshot.
   hash.update(
     JSON.stringify({
       name: clusterOpts.name ?? "",
+      subnet: clusterOpts.subnet ?? null,
+      latency: clusterOpts.latency ?? null,
+      jitter: clusterOpts.jitter ?? null,
+      latencyMs: clusterOpts.latencyMs ?? null,
+      latencyUs: clusterOpts.latencyUs ?? null,
+      jitterMs: clusterOpts.jitterMs ?? null,
+      jitterUs: clusterOpts.jitterUs ?? null,
+      dropPpm: clusterOpts.dropPpm ?? 0,
+      duplicatePpm: clusterOpts.duplicatePpm ?? 0,
+      memMib: clusterOpts.memMib ?? null,
+      cores: clusterOpts.cores ?? null,
+      stopWhen: clusterOpts.stopWhen ?? null,
+      packages: clusterOpts.packages ?? [],
       seed: clusterOpts.seed ?? 0,
+      schedule: clusterOpts.schedule ?? 0,
       epoch: clusterOpts.epoch ?? 0,
+      slice: clusterOpts.slice ?? null,
       sliceUs: clusterOpts.sliceUs ?? null,
+      schedFuzzPpm: clusterOpts.schedFuzzPpm ?? 0,
+      faults: clusterOpts.faults ?? [],
+      faultWindowFromMs: clusterOpts.faultWindowFromMs ?? null,
+      faultWindowUntilMs: clusterOpts.faultWindowUntilMs ?? null,
+      nemesis: clusterOpts.nemesis ?? null,
+      nemesisEnabled: clusterOpts.nemesisEnabled ?? null,
       buggify: clusterOpts.buggify ?? false,
+      triggerProbes: clusterOpts.triggerProbes ?? [],
       keyframes: clusterOpts.keyframes ?? false,
       cpu: clusterOpts.cpu ?? "",
       clock: clusterOpts.clock ?? "",
+      swcount: clusterOpts.swcount ?? "",
+      maxVirtual: clusterOpts.maxVirtual ?? null,
       maxVirtualMs: clusterOpts.maxVirtualMs ?? null,
+      env: {
+        FALSIM_SEED: process.env.FALSIM_SEED ?? "",
+        FALSIM_SCHEDULE: process.env.FALSIM_SCHEDULE ?? "",
+        FALSIM_NEMESIS: process.env.FALSIM_NEMESIS ?? "",
+        FALSIM_BUGGIFY: process.env.FALSIM_BUGGIFY ?? "",
+        FALSIM_FAULT_FROM_MS: process.env.FALSIM_FAULT_FROM_MS ?? "",
+        FALSIM_FAULT_UNTIL_MS: process.env.FALSIM_FAULT_UNTIL_MS ?? "",
+        FALSIM_KEYFRAMES: process.env.FALSIM_KEYFRAMES ?? "",
+        FALSIM_CLOCK: process.env.FALSIM_CLOCK ?? "",
+        FALSIM_SWCOUNT: process.env.FALSIM_SWCOUNT ?? "",
+        FALSIM_KERNEL: process.env.FALSIM_KERNEL ?? "",
+        FALSIM_INITRD: process.env.FALSIM_INITRD ?? "",
+      },
     }),
   );
   hash.update("\0");
@@ -608,6 +651,9 @@ export function resolveSnapshotCacheSpec(
     const absCompose = path.resolve(composeInputPath(def.compose));
     for (const inputPath of collectComposeInputPaths(absCompose)) {
       hashPathInto(hash, inputPath, path.relative(path.dirname(absCompose), inputPath) || ".");
+    }
+    if (isComposeRef(def.compose) && def.compose.overrides) {
+      hash.update(`composeRefOverrides:${JSON.stringify(def.compose.overrides)}\0`);
     }
     if (def.services) {
       hash.update(`serviceOverrides:${JSON.stringify(def.services)}\0`);
@@ -793,19 +839,10 @@ function buildFalsimTest<TNodeName extends string>(
             snap = await booted.cluster.snapshot(snapLabel);
             if (cacheSpec) {
               fs.mkdirSync(cacheSpec.cacheDir, { recursive: true });
-              const tmpPath = `${cacheSpec.cachePath}.tmp-${process.pid}-${Date.now()}`;
-              try {
-                await snap.save(tmpPath);
-                fs.renameSync(tmpPath, cacheSpec.cachePath);
-                snap.seedForkCachePath(cacheSpec.cachePath);
-              } catch (saveErr) {
-                try {
-                  fs.rmSync(tmpPath, { force: true });
-                } catch {
-                  // Ignore temp cleanup errors.
-                }
-                throw saveErr;
-              }
+              // Save directly to the final cache path: the Rust server writes
+              // atomically AND registers the exact final destination as a GC root.
+              await snap.save(cacheSpec.cachePath);
+              snap.seedForkCachePath(cacheSpec.cachePath);
             }
           } catch (err) {
             if (dumpLogsOnFailure) {
@@ -956,7 +993,7 @@ function buildFalsimTest<TNodeName extends string>(
         console.error(`\n[falsim/vitest] diagnostics for "${testName}":\n${diag}`);
       });
 
-      let replayErr: Error | null = null;
+      let postTestErr: Error | null = null;
       try {
         await use({ sim, nodes, node: primaryNode, getSnapshot });
       } finally {
@@ -977,8 +1014,13 @@ function buildFalsimTest<TNodeName extends string>(
               });
               runId = typeof fin.id === "string" ? fin.id : undefined;
             }
-          } catch {
-            // Preserve original test failure if finish fails.
+          } catch (finishErr) {
+            // Preserve the original test failure, but never hide finalization
+            // errors (which would also skip verifyReplay) on a passing test.
+            if (!taskFailed) {
+              postTestErr =
+                finishErr instanceof Error ? finishErr : new ClusterError(String(finishErr));
+            }
           }
         }
 
@@ -994,12 +1036,18 @@ function buildFalsimTest<TNodeName extends string>(
 
         if (ownsCluster) {
           try {
-            if (!taskFailed && verifyReplay && sim.isFinished) {
-              const rep = await sim.replay({ machine: verifyReplay });
-              if (!rep.identical) {
-                replayErr = new ClusterError(
-                  `falsim/vitest replay mismatch (${verifyReplay}) for "${testName}": ${JSON.stringify(rep)}`,
+            if (!taskFailed && !postTestErr && verifyReplay) {
+              if (!sim.isFinished) {
+                postTestErr = new ClusterError(
+                  `falsim/vitest could not run requested replay (${verifyReplay}) for "${testName}": cluster was not finalized`,
                 );
+              } else {
+                const rep = await sim.replay({ machine: verifyReplay });
+                if (!rep.identical) {
+                  postTestErr = new ClusterError(
+                    `falsim/vitest replay mismatch (${verifyReplay}) for "${testName}": ${JSON.stringify(rep)}`,
+                  );
+                }
               }
             }
           } finally {
@@ -1012,7 +1060,7 @@ function buildFalsimTest<TNodeName extends string>(
           }
         }
       }
-      if (replayErr) throw replayErr;
+      if (postTestErr) throw postTestErr;
     },
 
     sim: async ({ _falsimRun }, use) => {
@@ -1141,7 +1189,9 @@ export function createFalsimTest<TNodes extends Record<string, NodeDefinition>>(
 export function createFalsimTest<TNodeName extends string = "main">(
   config: FalsimSingleNodeTestConfig<TNodeName>,
 ): FalsimTestApi<TNodeName>;
-export function createFalsimTest(config: FalsimSingleShorthandTestConfig): FalsimTestApi<"main">;
+export function createFalsimTest<TNodeName extends string = "main">(
+  config: FalsimSingleShorthandTestConfig<TNodeName>,
+): FalsimTestApi<TNodeName>;
 export function createFalsimTest<TNodeName extends string = string>(
   workload: DefinedWorkload,
   options?: FalsimTestOptions<TNodeName>,
@@ -1264,7 +1314,7 @@ export async function runFalsimForkSuite<TBranch = unknown, TNodeName extends st
     });
 
     if (verifyMode === "every" || verifyMode === "none") {
-      const leaves = collectLeafBranches(report.branches);
+      const leaves = collectLeafBranches(report.branches ?? []);
       const ids = leaves
         .map((l) => l.cluster_id)
         .filter((id): id is string => typeof id === "string" && id.length > 0);
