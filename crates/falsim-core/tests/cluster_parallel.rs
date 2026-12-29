@@ -3534,10 +3534,26 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
     }
 
     // Verify all Wave 2 trace_flags were actually negotiated in falsim_shared
-    // by inspecting the final post-setup keyframe.
-    let layers = n0_run.keyframes().expect("open n0 keyframes");
-    let last_step = *layers.steps().last().expect("at least one keyframe");
-    let chain = layers.chain(last_step).expect("load keyframe chain");
+    // by inspecting n0's cluster keyframe chain under `run_a.dir/keyframes/*.ckf`.
+    let kf_dir = run_a.dir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+    let mut ckf_files: Vec<PathBuf> = fs::read_dir(&kf_dir)
+        .expect("read cluster keyframes dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e == falsim_trace::cluster::CLUSTER_KEYFRAME_EXT)
+        })
+        .collect();
+    ckf_files.sort();
+    assert!(!ckf_files.is_empty(), "expected at least one cluster .ckf");
+    let mut chain = Vec::new();
+    for path in &ckf_files {
+        let bytes = fs::read(path).expect("read .ckf");
+        let ckf = falsim_core::cluster::decode_keyframe(&bytes).expect("decode .ckf");
+        if let Some(kf) = ckf.nodes.into_iter().next().and_then(|n| n.keyframe) {
+            chain.push(kf);
+        }
+    }
     let shared_gpa = chain
         .last()
         .and_then(falsim_vmm::snapshot::Keyframe::shared_gpa)

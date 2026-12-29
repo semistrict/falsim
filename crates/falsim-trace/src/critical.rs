@@ -661,21 +661,24 @@ struct ForkAt {
 struct Forks(HashMap<u32, Vec<ForkAt>>);
 
 impl Forks {
-    /// The life of `tid` at `step`: after every fork of it before.
+    /// The life of `tid` at `step`: after every fork of it at or before `step`
+    /// (inclusive so a buffered `FORK` drained at the same step as the child's
+    /// first `SWITCH` attributes that run to the new life).
     fn at_step(&self, tid: u32, step: u64) -> ThreadLife {
         let before = self
             .0
             .get(&tid)
-            .map_or(0, |list| list.partition_point(|f| f.step < step));
+            .map_or(0, |list| list.partition_point(|f| f.step <= step));
         (tid, before)
     }
 
-    /// The life of `tid` at `ns` on the clock.
+    /// The life of `tid` at `ns` on the clock (inclusive for same-timestamp
+    /// buffered fork + switch pairs).
     fn at_ns(&self, tid: u32, ns: u64) -> ThreadLife {
         let before = self
             .0
             .get(&tid)
-            .map_or(0, |list| list.partition_point(|f| f.ns < ns));
+            .map_or(0, |list| list.partition_point(|f| f.ns <= ns));
         (tid, before)
     }
 
@@ -1428,6 +1431,69 @@ pub(crate) mod tests {
         assert_eq!(
             g.job_end.1, mark_ns,
             "Graph::new must use init's Mark::Exit timestamp, not an earlier buffered event at the same step"
+        );
+    }
+
+    #[test]
+    fn same_step_fork_and_switch_preserves_child_life_and_dependencies() {
+        // Parent (10) forks child (42) and switches directly to child (42) on
+        // the exact same buffered drain step (20) and timestamp (200). Child
+        // blocks, parent runs, and child resumes later at step 30.
+        let at = |step: u64, tid: u32, left_in: Option<u32>, ns: u64| Switch {
+            ns,
+            ..switch(step, tid, tid, left_in)
+        };
+        let trace = Trace {
+            events: vec![
+                clocked(job_mark(1, "falsim-start"), 10),
+                clocked(fork(5, 1, 1, 10, false), 50),
+                clocked(fork(20, 10, 10, 42, false), 200),
+                clocked(exit(35, 42, 42, false), 350),
+                clocked(exit(40, 10, 10, false), 400),
+                clocked(job_mark(45, "falsim-exit 0"), 450),
+            ],
+            switches: vec![
+                at(0, 1, None, 0),
+                at(10, 10, None, 100),
+                at(20, 42, Some(61), 200),
+                at(25, 10, Some(0), 250),
+                at(30, 42, None, 300),
+                at(36, 10, Some(60), 360),
+                at(41, 1, Some(60), 410),
+            ],
+            wakes: vec![crate::switches::Wake {
+                ns: 290,
+                ..task_wake(29, 42, 10)
+            }],
+        };
+
+        let g = Graph::new(&trace, 450).expect("build graph with same-step fork+switch");
+        let child_runs: Vec<usize> = g
+            .runs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (r.tid == 42).then_some(i))
+            .collect();
+        assert_eq!(child_runs.len(), 2);
+        let first = child_runs[0];
+        let second = child_runs[1];
+        assert_eq!(
+            g.starts[first],
+            Start::Forked {
+                parent: 10,
+                at: 200,
+            },
+            "child's first run on the same step/ns as FORK must be Start::Forked, not Start::Boot"
+        );
+        assert_eq!(
+            g.before(second),
+            Some(first),
+            "child's resumed run must link back to its first run in the same ThreadLife"
+        );
+        assert_eq!(
+            g.forks.at_ns(42, 200),
+            (42, 1),
+            "clock-based lookup at fork timestamp must resolve the new ThreadLife"
         );
     }
 }

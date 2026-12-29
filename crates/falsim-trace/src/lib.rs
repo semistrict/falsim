@@ -127,6 +127,9 @@ pub struct Process {
     /// The steps it was forked and exited on; `end` is None while it runs.
     pub start: u64,
     pub end: Option<u64>,
+    /// Index of the process's exit event in `Trace::events`, used to break ties
+    /// when multiple buffered `EXIT` events are drained at the same step.
+    pub end_event: Option<usize>,
     /// The kernel's exit_code: status in bits 8 to 15, or the terminating
     /// signal in bits 0 to 6.
     pub status: Option<u32>,
@@ -152,6 +155,12 @@ const KERNEL_THREAD_NAME: &str = "kernel thread";
 impl Process {
     pub fn alive_at(&self, step: u64) -> bool {
         self.start <= step && self.end.is_none_or(|end| step < end)
+    }
+
+    /// Total exit order `(step, event_index)` for comparing exits that were
+    /// drained in the same buffered batch (`TRACE_FLAG_BUFFER_EVENTS`).
+    pub fn end_order(&self) -> Option<(u64, usize)> {
+        self.end.map(|step| (step, self.end_event.unwrap_or(0)))
     }
 
     /// The id of this life of the process's pid.
@@ -403,6 +412,7 @@ impl Trace {
                 execs: Vec::new(),
                 start: step,
                 end: None,
+                end_event: None,
                 status: None,
                 comm: None,
                 threads: Vec::new(),
@@ -412,7 +422,7 @@ impl Trace {
             procs.len() - 1
         }
 
-        for e in &self.events {
+        for (event_idx, e) in self.events.iter().enumerate() {
             match &e.kind {
                 EventKind::Fork { child, thread } => {
                     let parent = entry(&mut procs, &mut live, e.pid, None, 0);
@@ -492,6 +502,7 @@ impl Trace {
                     }
                     if !*thread {
                         p.end = Some(e.step);
+                        p.end_event = Some(event_idx);
                         p.status = Some(*status);
                         p.comm = Some(comm.clone());
                     }
