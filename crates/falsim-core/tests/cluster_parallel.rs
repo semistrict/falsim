@@ -3627,26 +3627,55 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
             (1, 0),
             "restored cluster must execute fast restart 2 using its lazy template"
         );
-        let strip_switches = |all: &[Vec<(u64, Vec<u8>)>]| -> Vec<Vec<(u64, Vec<u8>)>> {
-            all.iter()
-                .map(|node_recs| {
-                    node_recs
-                        .iter()
-                        .filter(|(step, raw)| {
-                            !matches!(
-                                falsim_trace::Event::decode(*step, raw).map(|e| e.kind),
-                                Ok(falsim_trace::EventKind::Switches { .. })
-                            )
-                        })
-                        .cloned()
-                        .collect()
-                })
+        // Node 0 (`srv`) fast-restarts after `kf_mid` with a fresh switches
+        // encoder, so its entire suffix trace (including `Switches` batches)
+        // must match byte-for-byte.
+        assert_eq!(
+            obs_suffix_orig.records[0], obs_suffix_restored.records[0],
+            "mid-run keyframe restore node 0 suffix traces (including switches) must match bit-for-bit"
+        );
+        // Node 1 (`drv`) stays live across `kf_mid`: `cl_full` flushes its
+        // pre-keyframe + post-keyframe context switches together at shutdown,
+        // while `Cluster::restore` starts `drv` with an empty switches buffer
+        // and emits only post-keyframe switches. Assert byte-for-byte equality
+        // on all non-Switches records AND verify decoded post-keyframe switches
+        // and wakes form the exact trailing suffix of `cl_full`'s decoded log.
+        let non_switch_records = |recs: &[(u64, Vec<u8>)]| -> Vec<(u64, Vec<u8>)> {
+            recs.iter()
+                .filter(|(_, raw)| !falsim_trace::switches::is_batch(raw))
+                .cloned()
                 .collect()
         };
         assert_eq!(
-            strip_switches(&obs_suffix_orig.records),
-            strip_switches(&obs_suffix_restored.records),
-            "mid-run keyframe restore suffix traces must match uninterrupted run bit-for-bit"
+            non_switch_records(&obs_suffix_orig.records[1]),
+            non_switch_records(&obs_suffix_restored.records[1]),
+            "mid-run keyframe restore node 1 non-switch suffix traces must match bit-for-bit"
+        );
+        let decode_switches = |recs: &[(u64, Vec<u8>)]| {
+            let mut dec = falsim_trace::switches::Decoder::default();
+            let mut switches = Vec::new();
+            let mut wakes = Vec::new();
+            for (step, raw) in recs {
+                if falsim_trace::switches::is_batch(raw) {
+                    dec.decode(*step, raw, &mut switches, &mut wakes)
+                        .expect("decode switches batch");
+                }
+            }
+            (switches, wakes)
+        };
+        let (orig_sw, orig_wakes) = decode_switches(&obs_suffix_orig.records[1]);
+        let (rest_sw, rest_wakes) = decode_switches(&obs_suffix_restored.records[1]);
+        assert!(
+            !rest_sw.is_empty(),
+            "restored node 1 must emit post-keyframe switch entries"
+        );
+        assert!(
+            orig_sw.ends_with(&rest_sw),
+            "decoded post-keyframe switches on node 1 must match uninterrupted run's trailing suffix"
+        );
+        assert!(
+            orig_wakes.ends_with(&rest_wakes),
+            "decoded post-keyframe wakes on node 1 must match uninterrupted run's trailing suffix"
         );
         assert_eq!(
             obs_suffix_orig.net, obs_suffix_restored.net,

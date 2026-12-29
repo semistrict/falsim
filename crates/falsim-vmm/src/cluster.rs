@@ -5476,18 +5476,89 @@ impl LiveNode {
         let template_cfg = self.cfg.config.clone();
         match &mut self.backend {
             NodeBackend::Local(opt) => {
-                #[cfg(target_os = "macos")]
-                if opt.is_some() {
-                    // macOS HVF allows only one VM per process; skip pre-warm
-                    // while a local VM is already live in this process.
-                    return Ok(true);
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = opt;
                 let disk_cap = self
                     .disk
                     .as_ref()
                     .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+                #[cfg(target_os = "macos")]
+                if opt.is_some() {
+                    // macOS HVF allows only one VM per process, so stage the
+                    // pre-mount template in a dedicated child worker process
+                    // while the local VM stays live. This enforces `deadline`
+                    // before any crash commits and avoids poisoning on timeout.
+                    if self.restart_unsupported {
+                        return Ok(true);
+                    }
+                    if self
+                        .restart_worker
+                        .as_ref()
+                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
+                    {
+                        return Ok(true);
+                    }
+                    self.restart_worker = None;
+                    let wall_timeout_ms = if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Ok(false);
+                        }
+                        Some(rem.as_millis().clamp(1, u128::from(u64::MAX)) as u64)
+                    } else {
+                        None
+                    };
+                    let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
+                    w.send(WorkerReq::InitPreMountTemplate {
+                        config: Box::new(template_cfg),
+                        disk_capacity_bytes: disk_cap,
+                        wall_timeout_ms,
+                    })?;
+                    let resp = if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        match w.recv_timeout(rem) {
+                            Ok(r) => r,
+                            Err(RecvTimeoutError::Timeout) => {
+                                drop(w);
+                                return Ok(false);
+                            }
+                            Err(RecvTimeoutError::Disconnected) => {
+                                bail!(
+                                    "HVF worker process for node {} disconnected during InitPreMountTemplate",
+                                    self.cfg.name
+                                );
+                            }
+                        }
+                    } else {
+                        w.recv()?
+                    };
+                    return match resp {
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Ready(cp, t_now))) => {
+                            self.restart_worker = Some((
+                                w,
+                                ActiveTemplateMeta {
+                                    cp,
+                                    template_now: t_now,
+                                    disk_cap,
+                                },
+                            ));
+                            Ok(true)
+                        }
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Unsupported)) => {
+                            self.restart_unsupported = true;
+                            Ok(true)
+                        }
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::TimedOut)) => {
+                            drop(w);
+                            Ok(false)
+                        }
+                        WorkerResp::PreMountTemplate(Err(e)) => Err(e),
+                        _ => bail!(
+                            "unexpected response to InitPreMountTemplate from node {}",
+                            self.cfg.name
+                        ),
+                    };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = opt;
                 self.restart_template
                     .prewarm(&template_cfg, disk_cap, deadline)
             }
@@ -5653,47 +5724,182 @@ impl LiveNode {
         let booted_schedule = self.cfg.config.schedule.clone();
         let template_cfg = self.cfg.config.clone();
         let new_vm_gen = self.alloc_vm_gen();
-        let fast_outcome: Option<FastRestartedNode> = match &mut self.backend {
-            NodeBackend::Local(opt) => {
-                match self
-                    .restart_template
-                    .checkout_and_rewind(
-                        &template_cfg,
-                        &self.disk,
-                        boot_cluster_ns,
-                        initial_local,
-                        &reboot_seed_bytes,
-                        booted_schedule.clone(),
-                        buggify,
-                        edge_pause_ppm,
-                        edge_pause_adaptive,
-                        self.coverage_carry.as_deref(),
-                        deadline,
-                        new_vm_gen,
-                    )
-                    .with_context(|| {
+        #[cfg(target_os = "macos")]
+        let macos_promoted_local: Option<FastRestartedNode> = if matches!(
+            self.backend,
+            NodeBackend::Local(None)
+        ) && self.parked_machines.is_empty()
+            && self.disk_checkpoints.is_empty()
+        {
+            let disk_cap = self
+                .disk
+                .as_ref()
+                .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+            if let Some((rw, tpl_meta)) = self
+                .restart_worker
+                .take()
+                .filter(|(_, m)| m.disk_cap == disk_cap)
+            {
+                let clear_disk = if let Some(d) = &self.disk {
+                    let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
+                    {
+                        let g = d
+                            .lock()
+                            .map_err(|_| anyhow!("virtual disk lock poisoned during restart"))?;
+                        g.export_transfer_file(&tmp.0)?;
+                    }
+                    rw.send(WorkerReq::ImportDisk {
+                        path: tmp.0.clone(),
+                        spill_dir: self.cfg.config.disk_dir.clone(),
+                    })?;
+                    match rw.recv()? {
+                        WorkerResp::ResultUnit(r) => r.with_context(|| {
+                            format!(
+                                "importing post-crash disk into fast-restarted node {}",
+                                self.cfg.name
+                            )
+                        })?,
+                        _ => bail!(
+                            "unexpected response to ImportDisk from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                    drop(tmp);
+                    false
+                } else {
+                    true
+                };
+                let restart_local = tpl_meta
+                    .template_now
+                    .saturating_add(boot_cluster_ns)
+                    .saturating_add(initial_local);
+                rw.send(WorkerReq::FastRestart {
+                    cp: tpl_meta.cp,
+                    target_local_now: restart_local,
+                    seed: reboot_seed_bytes,
+                    schedule: booted_schedule.clone(),
+                    coverage_enabled: template_cfg.coverage,
+                    buggify: *buggify,
+                    edge_pause_ppm,
+                    edge_pause_adaptive,
+                    coverage_carry: self.coverage_carry.clone(),
+                    clear_disk,
+                    vm_gen: new_vm_gen,
+                })?;
+                let (meta, updated_carry) = match rw.recv()? {
+                    WorkerResp::FastRestarted(r) => r.with_context(|| {
                         format!(
                             "fast-restarting cluster node {} (boot {})",
                             self.cfg.name, next_boot_count
                         )
-                    })? {
-                    Some((m, restart_local, updated_carry)) => {
-                        let meta = NodeMeta::from_machine(&m);
-                        if let Some(prev) = opt.take() {
-                            self.restart_template.reclaim_or_park(
-                                self.vm_gen,
-                                prev,
-                                &mut self.parked_machines,
-                                &mut self.parked_restart_gens,
-                            );
-                        }
-                        *opt = Some(m);
-                        self.vm_gen = new_vm_gen;
-                        Some((meta, restart_local, updated_carry))
-                    }
-                    None => None,
-                }
+                    })?,
+                    _ => bail!(
+                        "unexpected response to FastRestart from node {}",
+                        self.cfg.name
+                    ),
+                };
+                self.backend = NodeBackend::Worker(rw);
+                self.disk = None;
+                self.restart_worker_meta = Some(tpl_meta);
+                self.vm_gen = new_vm_gen;
+                Some((meta, restart_local, updated_carry))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let macos_promoted_local: Option<FastRestartedNode> = None;
+
+        let fast_outcome: Option<FastRestartedNode> = if let Some(out) = macos_promoted_local {
+            Some(out)
+        } else {
+            match &mut self.backend {
+                NodeBackend::Local(opt) => {
+                    #[cfg(target_os = "macos")]
+                    if self.restart_unsupported {
+                        None
+                    } else {
+                        match self
+                            .restart_template
+                            .checkout_and_rewind(
+                                &template_cfg,
+                                &self.disk,
+                                boot_cluster_ns,
+                                initial_local,
+                                &reboot_seed_bytes,
+                                booted_schedule.clone(),
+                                buggify,
+                                edge_pause_ppm,
+                                edge_pause_adaptive,
+                                self.coverage_carry.as_deref(),
+                                deadline,
+                                new_vm_gen,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "fast-restarting cluster node {} (boot {})",
+                                    self.cfg.name, next_boot_count
+                                )
+                            })? {
+                            Some((m, restart_local, updated_carry)) => {
+                                let meta = NodeMeta::from_machine(&m);
+                                if let Some(prev) = opt.take() {
+                                    self.restart_template.reclaim_or_park(
+                                        self.vm_gen,
+                                        prev,
+                                        &mut self.parked_machines,
+                                        &mut self.parked_restart_gens,
+                                    );
+                                }
+                                *opt = Some(m);
+                                self.vm_gen = new_vm_gen;
+                                Some((meta, restart_local, updated_carry))
+                            }
+                            None => None,
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    match self
+                        .restart_template
+                        .checkout_and_rewind(
+                            &template_cfg,
+                            &self.disk,
+                            boot_cluster_ns,
+                            initial_local,
+                            &reboot_seed_bytes,
+                            booted_schedule.clone(),
+                            buggify,
+                            edge_pause_ppm,
+                            edge_pause_adaptive,
+                            self.coverage_carry.as_deref(),
+                            deadline,
+                            new_vm_gen,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "fast-restarting cluster node {} (boot {})",
+                                self.cfg.name, next_boot_count
+                            )
+                        })? {
+                        Some((m, restart_local, updated_carry)) => {
+                            let meta = NodeMeta::from_machine(&m);
+                            if let Some(prev) = opt.take() {
+                                self.restart_template.reclaim_or_park(
+                                    self.vm_gen,
+                                    prev,
+                                    &mut self.parked_machines,
+                                    &mut self.parked_restart_gens,
+                                );
+                            }
+                            *opt = Some(m);
+                            self.vm_gen = new_vm_gen;
+                            Some((meta, restart_local, updated_carry))
+                        }
+                        None => None,
+                    }
+                }
             NodeBackend::Worker(_) => {
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -5980,6 +6186,7 @@ impl LiveNode {
                     }
                 }
             }
+        }
         };
         match fast_outcome {
             Some((meta, restart_local, updated_carry)) => {
@@ -6410,7 +6617,9 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         let mut cfg = if has_disk {
             node.cfg.config.clone()
         } else {
-            strip_disk_config(&node.cfg.config)
+            let mut stripped = strip_disk_config(&node.cfg.config);
+            stripped.disk_attached = false;
+            stripped
         };
         let seed_bytes = reboot_seed(node.cfg.base_seed, next_boot);
         cfg.seed = seed_bytes;
@@ -6722,6 +6931,10 @@ impl Cluster {
                 config.nodes.len()
             );
         }
+        NetSwitch::validate_restore_cursors(
+            last.switch_config.as_ref().unwrap_or(&config.network),
+            &last.switch,
+        )?;
         let min_skew_ns = config
             .nodes
             .iter()
@@ -8396,7 +8609,9 @@ impl Cluster {
         if !self.prewarm_restart_templates(&restart_nodes, deadline)? {
             return Ok(Some(self.outcome(ClusterStop::TimedOut)));
         }
-        self.branch_in_place_inner(branch, Some(obs), deadline)?;
+        // Every restart target in `branch` was pre-warmed under `deadline`
+        // before mutating any state, so commit runs without mid-branch timeout.
+        self.branch_in_place_inner(branch, Some(obs), None)?;
         Ok(None)
     }
 
@@ -8654,6 +8869,10 @@ impl Cluster {
                 self.nodes.len()
             );
         }
+        NetSwitch::validate_restore_cursors(
+            last.switch_config.as_ref().unwrap_or(&self.config.network),
+            &last.switch,
+        )?;
 
         let mut stats = RestoreStats::default();
 
@@ -11897,16 +12116,17 @@ impl Cluster {
         obs: &mut dyn ClusterObserver,
         deadline: Option<Instant>,
     ) -> Result<TimedFaultStep> {
+        // Pre-warm every restart target across the ENTIRE due timed sequence
+        // (including any due timed `ApplyBranch`, dynamic faults, and nemesis
+        // ticks) BEFORE mutating switch state, flushing events, or bumping
+        // `cluster_step`, so a deadline timeout never commits a partial prefix
+        // or reorders timed branches against pinned faults.
+        let restart_nodes = self.switch.due_timed_restart_nodes(up_to_ns);
+        if !self.prewarm_restart_templates(&restart_nodes, deadline)? {
+            return Ok(TimedFaultStep::TimedOut);
+        }
         let mut any_fired = false;
         loop {
-            // Pre-warm any reusable restart template before mutating switch
-            // state, flushing events, or bumping `cluster_step` so a wall-clock
-            // timeout during template boot leaves the fault cursor and nemesis
-            // tick intact and resumable without double-applying earlier faults.
-            let restart_nodes = self.switch.due_timed_restart_nodes(up_to_ns);
-            if !self.prewarm_restart_templates(&restart_nodes, deadline)? {
-                return Ok(TimedFaultStep::TimedOut);
-            }
             let mut fault_actions = Vec::new();
             let fire_res = {
                 let mut hooks = ClusterFaultHooks {
@@ -11916,7 +12136,7 @@ impl Cluster {
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    deadline,
+                    deadline: None,
                 };
                 self.switch.fire_due_timed_faults_with(
                     up_to_ns,
@@ -11937,12 +12157,7 @@ impl Cluster {
             }
             fire_res?;
             if let Some(branch) = self.switch.peek_next_due_timed_apply_branch(up_to_ns) {
-                if self
-                    .branch_in_place_observed_with_deadline(&branch, obs, deadline)?
-                    .is_some()
-                {
-                    return Ok(TimedFaultStep::TimedOut);
-                }
+                self.branch_in_place_inner(&branch, Some(obs), None)?;
                 self.switch.consume_next_timed_fault();
                 any_fired = true;
                 continue;

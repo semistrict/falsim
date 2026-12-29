@@ -916,6 +916,29 @@ impl NetSwitch {
         }
     }
 
+    /// Validates that a serialized [`NetSwitchState`]'s fault cursors are
+    /// within the split timed/pinned fault schedule bounds of `config`.
+    pub fn validate_restore_cursors(
+        config: &NetSwitchConfig,
+        state: &NetSwitchState,
+    ) -> anyhow::Result<()> {
+        let timed_len = config.faults.iter().filter(|f| f.at_step.is_none()).count();
+        let pinned_len = config.faults.iter().filter(|f| f.at_step.is_some()).count();
+        if state.next_timed_fault_idx > timed_len {
+            anyhow::bail!(
+                "invalid cluster keyframe: next_timed_fault_idx {} exceeds timed schedule length {timed_len}",
+                state.next_timed_fault_idx
+            );
+        }
+        if state.next_pinned_fault_idx > pinned_len {
+            anyhow::bail!(
+                "invalid cluster keyframe: next_pinned_fault_idx {} exceeds pinned schedule length {pinned_len}",
+                state.next_pinned_fault_idx
+            );
+        }
+        Ok(())
+    }
+
     /// Restores a switch from a keyframe snapshot.
     pub fn restore(config: NetSwitchConfig, state: NetSwitchState) -> NetSwitch {
         let (timed_faults, pinned_faults) = split_faults(&config.faults);
@@ -1812,23 +1835,70 @@ impl NetSwitch {
     }
 
     /// Returns the sorted, deduplicated set of node indices that could execute
-    /// [`FaultKind::Restart`] during the next `fire_due_timed_faults_with(up_to_ns)`
-    /// batch (before any `ApplyBranch` stop point), so callers can pre-warm
-    /// reusable pre-mount templates before mutating switch state or emitting
-    /// batch events.
+    /// [`FaultKind::Restart`] across the entire due timed fault sequence at
+    /// `<= up_to_ns` (including scripted faults, any due timed `ApplyBranch`
+    /// immediate/delayed faults or reconfigured nemesis, dynamic faults, and
+    /// nemesis ticks), so callers can pre-warm reusable pre-mount templates
+    /// before mutating switch state or emitting any batch events.
     pub fn due_timed_restart_nodes(&self, up_to_ns: u64) -> Vec<usize> {
         let mut nodes = Vec::new();
-        let mut stopped_at_branch = false;
         let mut may_crash = false;
-        for f in &self.timed_faults[self.next_timed_fault_idx..] {
+        let mut branch_enables_nemesis_restart = false;
+        let slice = self
+            .timed_faults
+            .get(self.next_timed_fault_idx..)
+            .unwrap_or(&[]);
+        for f in slice {
             if f.at_ns > up_to_ns {
                 break;
             }
-            match f.kind {
-                FaultKind::ApplyBranch { .. } => {
-                    stopped_at_branch = true;
-                    break;
+            match &f.kind {
+                FaultKind::ApplyBranch { branch } => {
+                    for kind in &branch.faults {
+                        match *kind {
+                            FaultKind::Restart { node } if node < self.config.node_count => {
+                                nodes.push(node);
+                            }
+                            FaultKind::Crash { .. } => may_crash = true,
+                            _ => {}
+                        }
+                    }
+                    for &(delay_ns, ref kind) in &branch.delayed_faults {
+                        if f.at_ns.saturating_add(delay_ns) <= up_to_ns {
+                            match *kind {
+                                FaultKind::Restart { node } if node < self.config.node_count => {
+                                    nodes.push(node);
+                                }
+                                FaultKind::Crash { .. } => may_crash = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(nem) = &branch.nemesis
+                        && nem.restart_prob_ppm > 0
+                    {
+                        branch_enables_nemesis_restart = true;
+                        for &n in &nem.eligible_nodes {
+                            if n < self.config.node_count {
+                                nodes.push(n);
+                            }
+                        }
+                    }
                 }
+                FaultKind::Restart { node } if *node < self.config.node_count => {
+                    nodes.push(*node);
+                }
+                FaultKind::Crash { .. } => {
+                    may_crash = true;
+                }
+                _ => {}
+            }
+        }
+        for (at_ns, kind) in &self.dynamic_faults {
+            if *at_ns > up_to_ns {
+                break;
+            }
+            match *kind {
                 FaultKind::Restart { node } if node < self.config.node_count => {
                     nodes.push(node);
                 }
@@ -1838,37 +1908,22 @@ impl NetSwitch {
                 _ => {}
             }
         }
-        if !stopped_at_branch {
-            for (at_ns, kind) in &self.dynamic_faults {
-                if *at_ns > up_to_ns {
-                    break;
-                }
-                match *kind {
-                    FaultKind::Restart { node } if node < self.config.node_count => {
-                        nodes.push(node);
-                    }
-                    FaultKind::Crash { .. } => {
-                        may_crash = true;
-                    }
-                    _ => {}
-                }
-            }
-            if self.nemesis_enabled
-                && let Some(nem) = &self.config.nemesis
-                && nem.restart_prob_ppm > 0
-                && self.next_nemesis_ns <= up_to_ns
-                && self.next_nemesis_ns < self.config.fault_window.end
-            {
-                let tick = nem.tick_ns.max(1);
-                let multi_tick = self.next_nemesis_ns.saturating_add(tick) <= up_to_ns;
-                for &n in &nem.eligible_nodes {
-                    if n < self.config.node_count
-                        && (self.crashed.contains(&n)
-                            || may_crash
-                            || (multi_tick && nem.crash_prob_ppm > 0))
-                    {
-                        nodes.push(n);
-                    }
+        if self.nemesis_enabled
+            && let Some(nem) = &self.config.nemesis
+            && nem.restart_prob_ppm > 0
+            && self.next_nemesis_ns <= up_to_ns
+            && self.next_nemesis_ns < self.config.fault_window.end
+        {
+            let tick = nem.tick_ns.max(1);
+            let multi_tick = self.next_nemesis_ns.saturating_add(tick) <= up_to_ns;
+            for &n in &nem.eligible_nodes {
+                if n < self.config.node_count
+                    && (self.crashed.contains(&n)
+                        || may_crash
+                        || branch_enables_nemesis_restart
+                        || (multi_tick && nem.crash_prob_ppm > 0))
+                {
+                    nodes.push(n);
                 }
             }
         }
