@@ -334,6 +334,15 @@ pub(crate) struct ClusterExploreArgs {
     /// path (used with `falsim cluster merge-reports --coverage`).
     #[arg(long = "coverage-out", value_name = "PATH")]
     pub(crate) coverage_out: Option<PathBuf>,
+    /// Load a persisted exploration corpus JSON file from a prior run to seed
+    /// guided exploration from its deepest lineages (overrides `corpus_in` in
+    /// the spec file).
+    #[arg(long = "corpus-in", value_name = "PATH")]
+    pub(crate) corpus_in: Option<PathBuf>,
+    /// Save the portable exploration corpus JSON atomically to this path for
+    /// seeding future runs (overrides `corpus_out` in the spec file).
+    #[arg(long = "corpus-out", value_name = "PATH")]
+    pub(crate) corpus_out: Option<PathBuf>,
     /// Execution backend (`local` or `hotbed`; defaults to `FALSIM_BACKEND` or `local`).
     #[arg(long = "backend", value_name = "BACKEND")]
     pub(crate) backend: Option<String>,
@@ -1641,6 +1650,8 @@ fn cmd_explore(
         shard: args.shard,
         report_out: args.report_out.clone(),
         coverage_out: args.coverage_out.clone(),
+        corpus_in: args.corpus_in.clone(),
+        corpus_out: args.corpus_out.clone(),
     };
 
     let print_progress = !args.json;
@@ -1947,11 +1958,32 @@ fn print_explore_summary(
         if report.edge_pauses > 0 {
             println!("  edge pauses: {}", report.edge_pauses);
         }
-        if report.cross_node_pairs > 0 || report.switch_features > 0 {
+        if report.cross_node_pairs > 0
+            || report.switch_features > 0
+            || report.state_features > 0
+            || report.cross_node_state_pairs > 0
+        {
             println!(
-                "  cluster signals: {} cross-node probe pairs, {} switch topology features",
-                report.cross_node_pairs, report.switch_features
+                "  cluster signals: {} cross-node probe pairs, {} switch topology features, {} state tags, {} cross-node state pairs",
+                report.cross_node_pairs,
+                report.switch_features,
+                report.state_features,
+                report.cross_node_state_pairs
             );
+        }
+        if report.corpus_loaded > 0 || report.corpus_dropped > 0 || report.corpus_out_path.is_some()
+        {
+            let mut parts = Vec::new();
+            if report.corpus_loaded > 0 {
+                parts.push(format!("{} seeded", report.corpus_loaded));
+            }
+            if report.corpus_dropped > 0 {
+                parts.push(format!("{} dropped", report.corpus_dropped));
+            }
+            if let Some(ref path) = report.corpus_out_path {
+                parts.push(format!("saved to {path}"));
+            }
+            println!("  corpus: {}", parts.join(", "));
         }
         if !report.unreached_probes.is_empty() {
             println!("  never reached: {}", report.unreached_probes.join(", "));

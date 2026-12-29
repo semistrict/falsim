@@ -54,6 +54,10 @@ const MODULE_READY: u32 = 1;
 const MODULE_NO_ROOM: u32 = 2;
 const NOW_NS: usize = 72;
 const EVENTS_USED: usize = 80;
+/// Number of zero-exit semantic state slots in the coverage region header.
+pub const STATE_SLOTS: usize = 32;
+const STATE_MASK: usize = 128;
+const STATE_SLOTS_OFFSET: usize = 136;
 const EVENTS_OFFSET: usize = 0x10000;
 const EVENT_SIZE: usize = 24;
 const EVENTS: u32 = 4096;
@@ -273,6 +277,50 @@ fn map_region() -> Option<Region> {
 fn region() -> Option<Region> {
     static REGION: OnceLock<Option<Region>> = OnceLock::new();
     *REGION.get_or_init(map_region)
+}
+
+/// Tags semantic state `slot` (`0..STATE_SLOTS`) with `value` in the
+/// shared `/dev/falsim-cov` header using plain atomic stores (zero VM exits).
+///
+/// Guided exploration reads each node's active state slots and hashes both
+/// per-node state values and simultaneous cross-node state pairs across nodes
+/// on the same slot into high-signal coverage features. No-op outside Falsim
+/// or when `slot >= STATE_SLOTS`.
+pub fn state_tag(slot: usize, value: u64) {
+    if slot >= STATE_SLOTS {
+        return;
+    }
+    let Some(r) = region() else {
+        return;
+    };
+    r.u64(STATE_SLOTS_OFFSET + slot * 8)
+        .store(value, Ordering::Release);
+    let bit = 1u64 << slot;
+    let mask = r.u64(STATE_MASK);
+    if mask.load(Ordering::Relaxed) & bit == 0 {
+        mask.fetch_or(bit, Ordering::Release);
+    }
+}
+
+/// Convenience helper hashing a semantic state label into `state_tag(slot, ...)`.
+/// Zero VM exits.
+pub fn state_tag_str(slot: usize, label: &str) {
+    state_tag(slot, name_hash(label));
+}
+
+/// Clears semantic state `slot` (`0..STATE_SLOTS`) so it no longer participates
+/// in cross-node state pairing until tagged again. Zero VM exits.
+pub fn state_clear(slot: usize) {
+    if slot >= STATE_SLOTS {
+        return;
+    }
+    let Some(r) = region() else {
+        return;
+    };
+    let bit = 1u64 << slot;
+    r.u64(STATE_MASK).fetch_and(!bit, Ordering::AcqRel);
+    r.u64(STATE_SLOTS_OFFSET + slot * 8)
+        .store(0, Ordering::Relaxed);
 }
 
 /// A call site: its name, hash and kind, and its table entry once looked
@@ -995,5 +1043,14 @@ mod tests {
         let fallback_other_ord = module_key_from_maps(maps_a, exe, 0xdead_beef, 4096, 4);
         assert_eq!(fallback_stack, fallback_unmapped);
         assert_ne!(fallback_stack, fallback_other_ord);
+    }
+
+    #[test]
+    fn state_tag_and_clear_are_noops_outside_falsim() {
+        state_tag(0, 123);
+        state_tag_str(1, "draining");
+        state_tag(STATE_SLOTS, 999);
+        state_clear(0);
+        state_clear(STATE_SLOTS);
     }
 }

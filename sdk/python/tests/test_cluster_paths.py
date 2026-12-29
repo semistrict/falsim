@@ -86,6 +86,8 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         sancov: str = "all",
         sancov_nodes=None,
         warm_cache: bool = True,
+        corpus_in=None,
+        corpus_out=None,
     ):
         captured = {}
 
@@ -115,6 +117,8 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sancov=sancov,
                 sancov_nodes=sancov_nodes,
                 warm_cache=warm_cache,
+                corpus_in=corpus_in,
+                corpus_out=corpus_out,
             )
         )
         return captured["params"]
@@ -187,6 +191,30 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
         disabled_params = self._run_explore_capture(True, None, warm_cache=False)
         self.assertFalse(disabled_params["warm_cache"])
+
+    def test_explore_corpus_in_and_out_host_path_resolution(self) -> None:
+        cwd = os.getcwd()
+        local_params = self._run_explore_capture(
+            True,
+            None,
+            corpus_in="state/corpus_in.json",
+            corpus_out=Path("state/corpus_out.json"),
+        )
+        self.assertEqual(
+            local_params["corpus_in"], os.path.join(cwd, "state/corpus_in.json")
+        )
+        self.assertEqual(
+            local_params["corpus_out"], os.path.join(cwd, "state/corpus_out.json")
+        )
+
+        remote_params = self._run_explore_capture(
+            False,
+            None,
+            corpus_in="state/corpus_in.json",
+            corpus_out=Path("/abs/corpus_out.json"),
+        )
+        self.assertEqual(remote_params["corpus_in"], "state/corpus_in.json")
+        self.assertEqual(remote_params["corpus_out"], "/abs/corpus_out.json")
 
     def test_oci_image_and_compose_host_path_resolution(self) -> None:
         cwd = os.getcwd()

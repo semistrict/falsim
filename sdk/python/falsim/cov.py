@@ -54,6 +54,9 @@ SITES_FULL = 36
 NAMES_FULL = 40
 NOW_NS = 72
 EVENTS_USED = 80
+STATE_SLOTS = 32
+STATE_MASK = 128
+STATE_SLOTS_OFFSET = 136
 EVENTS_OFFSET = 0x10000
 EVENT_SIZE = 24
 EVENTS = 4096
@@ -334,6 +337,37 @@ def probe_min(name: str, value: int) -> None:
     No exit."""
     val = max(0, min(int(value), _MASK))
     probe_max(name, _MASK - val)
+
+
+def state_tag(slot: int, value: int) -> None:
+    """Tags semantic state `slot` (0..STATE_SLOTS-1) with `value` in the
+    shared coverage header using plain stores (zero VM exits)."""
+    if slot < 0 or slot >= STATE_SLOTS:
+        return
+    r = _get()
+    if r is None:
+        return
+    val = int(value) & _MASK
+    bit = 1 << slot
+    with r.lock:
+        r.set_u64(STATE_SLOTS_OFFSET + slot * 8, val)
+        mask = r.u64(STATE_MASK)
+        if (mask & bit) == 0:
+            r.set_u64(STATE_MASK, mask | bit)
+
+
+def state_clear(slot: int) -> None:
+    """Clears semantic state `slot` (0..STATE_SLOTS-1). Zero VM exits."""
+    if slot < 0 or slot >= STATE_SLOTS:
+        return
+    r = _get()
+    if r is None:
+        return
+    bit = 1 << slot
+    with r.lock:
+        mask = r.u64(STATE_MASK)
+        r.set_u64(STATE_MASK, mask & ~bit)
+        r.set_u64(STATE_SLOTS_OFFSET + slot * 8, 0)
 
 
 def buggify(name: str, p: Optional[float] = None) -> bool:

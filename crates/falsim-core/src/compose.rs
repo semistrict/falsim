@@ -201,6 +201,8 @@ fn parse_compose_str_with_profiles(
         network,
         faults: x_cluster.faults,
         nemesis: x_cluster.nemesis,
+        corpus_in: None,
+        corpus_out: None,
         nodes,
     })
 }

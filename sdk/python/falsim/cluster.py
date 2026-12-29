@@ -2433,6 +2433,8 @@ class Cluster:
         report_html: Optional[Union[str, os.PathLike[str]]] = None,
         report_out: Optional[Union[str, os.PathLike[str]]] = None,
         coverage_out: Optional[Union[str, os.PathLike[str]]] = None,
+        corpus_in: Optional[Union[str, os.PathLike[str]]] = None,
+        corpus_out: Optional[Union[str, os.PathLike[str]]] = None,
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
         known_probes: Optional[Sequence[str]] = None,
@@ -2642,6 +2644,10 @@ class Cluster:
             params["report_out"] = self._host_path(report_out)
         if coverage_out is not None:
             params["coverage_out"] = self._host_path(coverage_out)
+        if corpus_in is not None:
+            params["corpus_in"] = self._host_path(corpus_in)
+        if corpus_out is not None:
+            params["corpus_out"] = self._host_path(corpus_out)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:

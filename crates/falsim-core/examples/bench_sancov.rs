@@ -357,6 +357,8 @@ fn main() -> Result<()> {
             shard: None,
             report_out: None,
             coverage_out: None,
+            corpus_in: None,
+            corpus_out: None,
         };
         explore_cluster_spec(&explore_home, &guest, &spec, &tmp_dir, &spec_src, &opts, |_| {})
     };

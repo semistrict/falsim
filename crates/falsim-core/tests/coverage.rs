@@ -106,6 +106,8 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),

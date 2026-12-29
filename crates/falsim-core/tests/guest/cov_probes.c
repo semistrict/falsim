@@ -140,6 +140,23 @@ int main(int argc, char **argv)
 		}
 		FALSIM_PROBE("loop");
 		say("max", n);
+	} else if (strcmp(mode, "state-tags") == 0) {
+		/*
+		 * Zero-exit semantic state tags + per-branch probe_max: node argument
+		 * `n` selects distinct phase values on slot 0 so two nodes overlap
+		 * on (Draining x Fencing) across multiple sample intervals.
+		 */
+		uint64_t phase_a = (uint64_t)(n + 1);
+		uint64_t phase_b = (uint64_t)(n + 10);
+
+		FALSIM_STATE_TAG(0, phase_a);
+		FALSIM_PROBE_MAX("ops_done", (uint64_t)(n + 5));
+		pause_ms(40);
+		FALSIM_STATE_TAG(0, phase_b);
+		FALSIM_PROBE_MAX("ops_done", (uint64_t)(n + 12));
+		pause_ms(40);
+		FALSIM_STATE_CLEAR(0);
+		say("states", n);
 	} else {
 		say("usage", 0);
 		return 2;

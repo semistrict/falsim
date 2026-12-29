@@ -10,13 +10,280 @@
 //! is novel when it sets one the whole exploration has not seen, on any
 //! worker.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
 
-use falsim_vmm::coverage::{Coverage, KIND_PROBE, SyscallEntry};
+use falsim_vmm::coverage::{
+    Coverage, KIND_PROBE, SyscallEntry, chunk64_has_afl_delta, chunk64_has_new_presence,
+};
 use serde::{Deserialize, Serialize};
 
 pub use falsim_vmm::coverage::bucket;
+
+/// Fast non-cryptographic hasher for internal exploration coverage tables
+/// (avoids SipHash overhead when tracking hundreds of thousands of SanCov
+/// edges per branch).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, tail) = bytes.split_at(8);
+            self.add_word(u64::from_ne_bytes(head.try_into().expect("8 bytes")));
+            bytes = tail;
+        }
+        if bytes.len() >= 4 {
+            let (head, tail) = bytes.split_at(4);
+            self.add_word(u64::from(u32::from_ne_bytes(
+                head.try_into().expect("4 bytes"),
+            )));
+            bytes = tail;
+        }
+        if bytes.len() >= 2 {
+            let (head, tail) = bytes.split_at(2);
+            self.add_word(u64::from(u16::from_ne_bytes(
+                head.try_into().expect("2 bytes"),
+            )));
+            bytes = tail;
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+/// [`std::hash::BuildHasher`] producing [`FxHasher`] instances.
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
+
+/// Fast [`HashMap`] keyed by internal coverage identifiers.
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+/// Read-only fast check returning `true` iff `counters` has any nonzero byte
+/// at an index where `seen_mask` is `0` (or past `seen_mask.len()`). Lets
+/// copy-on-write fork samplers skip `Arc::make_mut` when a sample sees no new
+/// edges.
+pub fn has_new_presence(counters: &[u8], seen_mask: &[u8]) -> bool {
+    let common = counters.len().min(seen_mask.len());
+    let (c_chunks, c_rem) = counters[..common].as_chunks::<64>();
+    let (s_chunks, s_rem) = seen_mask[..common].as_chunks::<64>();
+
+    for (cc, sc) in c_chunks.iter().zip(s_chunks.iter()) {
+        if chunk64_has_new_presence(cc, sc) {
+            return true;
+        }
+    }
+    if c_rem.iter().zip(s_rem.iter()).any(|(&c, &s)| (c & !s) != 0) {
+        return true;
+    }
+    counters[common..].iter().any(|&c| c != 0)
+}
+
+/// Read-only fast check returning `true` iff `counters` differs from
+/// `last_counters` at any index (or has nonzero bytes past
+/// `last_counters.len()`).
+pub fn has_afl_delta(counters: &[u8], last_counters: &[u8]) -> bool {
+    let common = counters.len().min(last_counters.len());
+    let (c_chunks, c_rem) = counters[..common].as_chunks::<64>();
+    let (l_chunks, l_rem) = last_counters[..common].as_chunks::<64>();
+
+    for (cc, lc) in c_chunks.iter().zip(l_chunks.iter()) {
+        if chunk64_has_afl_delta(cc, lc) {
+            return true;
+        }
+    }
+    if c_rem.iter().zip(l_rem.iter()).any(|(&c, &l)| c != l) {
+        return true;
+    }
+    counters[common..].iter().any(|&c| c != 0)
+}
+
+/// Fast SIMD / 64-byte cacheline-skipping scan for `EdgeBuckets::Presence`.
+///
+/// `seen_mask` must be at least `counters.len()` bytes long, holding `0x00`
+/// for unseen indices and `0xff` for already-seen indices. Sets
+/// `seen_mask[idx] = 0xff` and invokes `on_new(idx)` in ascending index order
+/// for every `idx` where `counters[idx] != 0 && seen_mask[idx] == 0`.
+pub fn scan_presence_delta(
+    counters: &[u8],
+    seen_mask: &mut [u8],
+    mut on_new: impl FnMut(usize),
+) {
+    let len = counters.len();
+    debug_assert!(seen_mask.len() >= len);
+    let seen_slice = &mut seen_mask[..len];
+    let (c_chunks, c_rem) = counters.as_chunks::<64>();
+    let (s_chunks, s_rem) = seen_slice.as_chunks_mut::<64>();
+
+    for (ci, (cc, sc)) in c_chunks.iter().zip(s_chunks.iter_mut()).enumerate() {
+        if !chunk64_has_new_presence(cc, sc) {
+            continue;
+        }
+        let chunk_base = ci * 64;
+        for w in 0..8 {
+            let off = w * 8;
+            let cw = u64::from_le_bytes(cc[off..off + 8].try_into().expect("8 bytes"));
+            let sw = u64::from_le_bytes(sc[off..off + 8].try_into().expect("8 bytes"));
+            let mut diff = cw & !sw;
+            if diff == 0 {
+                continue;
+            }
+            let word_base = chunk_base + off;
+            while diff != 0 {
+                let b = (diff.trailing_zeros() as usize) >> 3;
+                sc[off + b] = 0xff;
+                on_new(word_base + b);
+                diff &= !(0xffu64 << (b * 8));
+            }
+        }
+    }
+
+    let rem_base = c_chunks.len() * 64;
+    let (c_words, c_tail) = c_rem.as_chunks::<8>();
+    let (s_words, s_tail) = s_rem.as_chunks_mut::<8>();
+    for (wi, (cw_b, sw_b)) in c_words.iter().zip(s_words.iter_mut()).enumerate() {
+        let cw = u64::from_le_bytes(*cw_b);
+        let sw = u64::from_le_bytes(*sw_b);
+        let mut diff = cw & !sw;
+        if diff == 0 {
+            continue;
+        }
+        let word_base = rem_base + wi * 8;
+        while diff != 0 {
+            let b = (diff.trailing_zeros() as usize) >> 3;
+            sw_b[b] = 0xff;
+            on_new(word_base + b);
+            diff &= !(0xffu64 << (b * 8));
+        }
+    }
+    let tail_base = rem_base + c_words.len() * 8;
+    for (j, (&c, s)) in c_tail.iter().zip(s_tail.iter_mut()).enumerate() {
+        if c != 0 && *s == 0 {
+            *s = 0xff;
+            on_new(tail_base + j);
+        }
+    }
+}
+
+/// Fast SIMD / 64-byte cacheline-skipping delta scan for `EdgeBuckets::Afl`.
+///
+/// `last_counters` must be at least `counters.len()` bytes long and holds the
+/// counter values from the previous sample (reset to all zeros on node reboot).
+/// Skips entire 64-byte cachelines where `counters == last_counters`, updates
+/// `last_counters[idx] = counters[idx]` on changed bytes, and invokes
+/// `on_changed(idx, counters[idx])` in ascending index order whenever the new
+/// counter value is nonzero.
+pub fn scan_afl_delta(
+    counters: &[u8],
+    last_counters: &mut [u8],
+    mut on_changed: impl FnMut(usize, u8),
+) {
+    let len = counters.len();
+    debug_assert!(last_counters.len() >= len);
+    let last_slice = &mut last_counters[..len];
+    let (c_chunks, c_rem) = counters.as_chunks::<64>();
+    let (l_chunks, l_rem) = last_slice.as_chunks_mut::<64>();
+
+    for (ci, (cc, lc)) in c_chunks.iter().zip(l_chunks.iter_mut()).enumerate() {
+        if !chunk64_has_afl_delta(cc, lc) {
+            continue;
+        }
+        let chunk_base = ci * 64;
+        for w in 0..8 {
+            let off = w * 8;
+            let cw = u64::from_le_bytes(cc[off..off + 8].try_into().expect("8 bytes"));
+            let lw = u64::from_le_bytes(lc[off..off + 8].try_into().expect("8 bytes"));
+            let mut diff = cw ^ lw;
+            if diff == 0 {
+                continue;
+            }
+            let word_base = chunk_base + off;
+            while diff != 0 {
+                let b = (diff.trailing_zeros() as usize) >> 3;
+                let c = cc[off + b];
+                lc[off + b] = c;
+                if c != 0 {
+                    on_changed(word_base + b, c);
+                }
+                diff &= !(0xffu64 << (b * 8));
+            }
+        }
+    }
+
+    let rem_base = c_chunks.len() * 64;
+    let (c_words, c_tail) = c_rem.as_chunks::<8>();
+    let (l_words, l_tail) = l_rem.as_chunks_mut::<8>();
+    for (wi, (cw_b, lw_b)) in c_words.iter().zip(l_words.iter_mut()).enumerate() {
+        let cw = u64::from_le_bytes(*cw_b);
+        let lw = u64::from_le_bytes(*lw_b);
+        let mut diff = cw ^ lw;
+        if diff == 0 {
+            continue;
+        }
+        let word_base = rem_base + wi * 8;
+        while diff != 0 {
+            let b = (diff.trailing_zeros() as usize) >> 3;
+            let c = cw_b[b];
+            lw_b[b] = c;
+            if c != 0 {
+                on_changed(word_base + b, c);
+            }
+            diff &= !(0xffu64 << (b * 8));
+        }
+    }
+    let tail_base = rem_base + c_words.len() * 8;
+    for (j, (&c, l)) in c_tail.iter().zip(l_tail.iter_mut()).enumerate() {
+        if c != *l {
+            *l = c;
+            if c != 0 {
+                on_changed(tail_base + j, c);
+            }
+        }
+    }
+}
 
 /// How sanitizer-coverage (`Point::Edge`) hit counts are bucketed into
 /// exploration features. Explicit `probe!` sites always use full 8-bit AFL
@@ -80,6 +347,21 @@ pub enum Point {
         kind: u8,
         val: u32,
     },
+    /// Presence-only per-node semantic state value written via zero-exit
+    /// `falsim_sdk::state_tag(slot, value)` (`bucket` is always `1`).
+    State {
+        slot: u8,
+        value: u64,
+    },
+    /// Presence-only simultaneous cross-node semantic state pair observed on
+    /// `slot` across `(Feature.node, peer_node)` with `Feature.node < peer_node`
+    /// (`bucket` is always `1`).
+    CrossNodeState {
+        peer_node: u16,
+        slot: u8,
+        value: u64,
+        peer_value: u64,
+    },
 }
 
 impl Point {
@@ -97,7 +379,10 @@ impl Point {
                 kind,
                 val,
             }),
-            Point::Probe(_) | Point::Edge { .. } => None,
+            Point::Probe(_)
+            | Point::Edge { .. }
+            | Point::State { .. }
+            | Point::CrossNodeState { .. } => None,
         }
     }
 }
@@ -213,10 +498,18 @@ impl Novelty {
 
 /// The (node, point, bucket) features some run has reached, over a whole
 /// exploration: AFL's virgin map, kept the other way around.
+///
+/// Stores `Point::Edge` buckets in flat per-`(node, module)` byte tables so
+/// scoring hundreds of thousands of SanCov edges per branch avoids per-edge
+/// hash lookups, while probes, syscalls, and semantic states live in an
+/// `FxHashMap`.
 #[derive(Clone, Debug, Default)]
 pub struct Virgin {
-    /// The bucket bits seen at each (node, point).
-    seen: HashMap<(u16, Point), u8>,
+    /// Flat bucket bitmasks per `(node, module)` indexed by edge `index`.
+    seen_edges: BTreeMap<(u16, u64), Vec<u8>>,
+    /// The bucket bits seen at each non-edge `(node, point)`.
+    seen_other: FxHashMap<(u16, Point), u8>,
+    edge_points: usize,
     features: usize,
 }
 
@@ -226,30 +519,72 @@ impl Virgin {
     pub fn add(&mut self, features: &[Feature]) -> Novelty {
         let mut novelty = Novelty::default();
         for f in features {
-            let cell = self.seen.entry((f.node, f.point)).or_insert(0);
-            if *cell & f.bucket == 0 {
-                if *cell == 0 {
-                    novelty.points.push((f.node, f.point));
+            match f.point {
+                Point::Edge { module, index } => {
+                    let idx = index as usize;
+                    let table = self.seen_edges.entry((f.node, module)).or_default();
+                    if idx >= table.len() {
+                        table.resize(idx + 1, 0);
+                    }
+                    let cell = &mut table[idx];
+                    if *cell & f.bucket == 0 {
+                        if *cell == 0 {
+                            self.edge_points += 1;
+                            novelty.points.push((f.node, f.point));
+                        }
+                        *cell |= f.bucket;
+                        self.features += 1;
+                        novelty.features.push(*f);
+                    }
                 }
-                *cell |= f.bucket;
-                self.features += 1;
-                novelty.features.push(*f);
+                _ => {
+                    let cell = self.seen_other.entry((f.node, f.point)).or_insert(0);
+                    if *cell & f.bucket == 0 {
+                        if *cell == 0 {
+                            novelty.points.push((f.node, f.point));
+                        }
+                        *cell |= f.bucket;
+                        self.features += 1;
+                        novelty.features.push(*f);
+                    }
+                }
             }
         }
         novelty
     }
 
     /// Iterates every reached `(node, point)` and its 8-bit AFL bucket mask.
-    pub fn iter(&self) -> impl Iterator<Item = (&(u16, Point), u8)> {
-        self.seen.iter().map(|(k, &v)| (k, v))
+    pub fn iter(&self) -> impl Iterator<Item = ((u16, Point), u8)> + '_ {
+        let other = self.seen_other.iter().map(|(&k, &v)| (k, v));
+        let edges = self.seen_edges.iter().flat_map(|(&(node, module), table)| {
+            table.iter().enumerate().filter_map(move |(idx, &mask)| {
+                (mask != 0).then_some((
+                    (
+                        node,
+                        Point::Edge {
+                            module,
+                            index: idx as u32,
+                        },
+                    ),
+                    mask,
+                ))
+            })
+        });
+        other.chain(edges)
     }
 
     /// Whether any of `features` is unseen, without noting them.
     pub fn has_new(&self, features: &[Feature]) -> bool {
-        features.iter().any(|f| {
-            self.seen
+        features.iter().any(|f| match f.point {
+            Point::Edge { module, index } => self
+                .seen_edges
+                .get(&(f.node, module))
+                .and_then(|table| table.get(index as usize))
+                .is_none_or(|bits| bits & f.bucket == 0),
+            _ => self
+                .seen_other
                 .get(&(f.node, f.point))
-                .is_none_or(|bits| bits & f.bucket == 0)
+                .is_none_or(|bits| bits & f.bucket == 0),
         })
     }
 
@@ -260,7 +595,7 @@ impl Virgin {
 
     /// (node, point) pairs seen in any bucket.
     pub fn points(&self) -> usize {
-        self.seen.len()
+        self.edge_points + self.seen_other.len()
     }
 }
 
@@ -572,5 +907,149 @@ mod tests {
         let nov = virgin.add(&feats);
         assert_eq!(nov.points.len(), 3);
         assert_eq!(virgin.points(), 3);
+    }
+
+    #[test]
+    fn simd_presence_and_afl_delta_scanners_match_naive_byte_scan_across_all_lengths() {
+        // Test edge lengths covering 0, sub-word, word boundaries, 64-byte
+        // cacheline boundaries, and multi-page SanCov buffers.
+        let lengths = [0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 4096, 4097, 8199];
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for &len in &lengths {
+            let mut counters = vec![0u8; len];
+            let mut seen_fast = vec![0u8; len];
+            let mut seen_naive = vec![0u8; len];
+            let mut last_fast = vec![0u8; len];
+            let mut last_naive = vec![0u8; len];
+
+            // Run 4 successive samples with sparse hits, high-bit bytes (0x80),
+            // increments, saturation (255), and 8-bit wraparound back to 0.
+            for round in 0..4u8 {
+                for (i, slot) in counters.iter_mut().enumerate() {
+                    let r = next_u64();
+                    if r % 19 == 0 {
+                        *slot = match (r >> 8) % 5 {
+                            0 => 1,
+                            1 => 0x80,
+                            2 => 0xff,
+                            3 => slot.wrapping_add(1),
+                            _ => 0,
+                        };
+                    } else if round == 2 && i % 64 == 63 {
+                        *slot = slot.wrapping_add(3);
+                    }
+                }
+
+                // Presence equivalence (including read-only `has_new_presence`).
+                let mut naive_new = Vec::new();
+                for i in 0..len {
+                    if counters[i] != 0 && seen_naive[i] == 0 {
+                        seen_naive[i] = 0xff;
+                        naive_new.push(i);
+                    }
+                }
+                assert_eq!(
+                    has_new_presence(&counters, &seen_fast),
+                    !naive_new.is_empty(),
+                    "has_new_presence mismatch len={len} round={round}"
+                );
+                let mut fast_new = Vec::new();
+                scan_presence_delta(&counters, &mut seen_fast, |idx| fast_new.push(idx));
+                assert_eq!(
+                    fast_new, naive_new,
+                    "scan_presence_delta mismatch len={len} round={round}"
+                );
+                assert_eq!(seen_fast, seen_naive);
+
+                // AFL delta equivalence (including read-only `has_afl_delta`).
+                let mut naive_changed = Vec::new();
+                let mut any_diff = false;
+                for i in 0..len {
+                    if counters[i] != last_naive[i] {
+                        any_diff = true;
+                        last_naive[i] = counters[i];
+                        if counters[i] != 0 {
+                            naive_changed.push((i, counters[i]));
+                        }
+                    }
+                }
+                assert_eq!(
+                    has_afl_delta(&counters, &last_fast),
+                    any_diff,
+                    "has_afl_delta mismatch len={len} round={round}"
+                );
+                let mut fast_changed = Vec::new();
+                scan_afl_delta(&counters, &mut last_fast, |idx, c| {
+                    fast_changed.push((idx, c));
+                });
+                assert_eq!(
+                    fast_changed, naive_changed,
+                    "scan_afl_delta mismatch len={len} round={round}"
+                );
+                assert_eq!(last_fast, last_naive);
+            }
+        }
+    }
+
+    #[test]
+    fn virgin_flat_edge_tables_and_semantic_state_points_track_exact_novelty() {
+        let mut v = Virgin::default();
+        let e0 = Feature {
+            node: 0,
+            point: Point::Edge {
+                module: 7,
+                index: 100_000,
+            },
+            bucket: bucket(1),
+        };
+        let e0_b2 = Feature {
+            node: 0,
+            point: Point::Edge {
+                module: 7,
+                index: 100_000,
+            },
+            bucket: bucket(4),
+        };
+        let st = Feature {
+            node: 0,
+            point: Point::State { slot: 0, value: 2 },
+            bucket: 1,
+        };
+        let pair = Feature {
+            node: 0,
+            point: Point::CrossNodeState {
+                peer_node: 1,
+                slot: 0,
+                value: 2,
+                peer_value: 3,
+            },
+            bucket: 1,
+        };
+
+        let n1 = v.add(&[e0, st, pair]);
+        assert_eq!(n1.features.len(), 3);
+        assert_eq!(n1.points.len(), 3);
+        assert!(!v.has_new(&[e0, st, pair]));
+        assert!(v.has_new(&[e0_b2]));
+        let n2 = v.add(&[e0_b2]);
+        assert_eq!(n2.features, vec![e0_b2]);
+        assert!(n2.points.is_empty());
+        assert_eq!((v.features(), v.points()), (4, 3));
+
+        let iterated: BTreeMap<(u16, Point), u8> = v.iter().collect();
+        assert_eq!(iterated.len(), 3);
+        assert_eq!(
+            iterated[&(0, Point::Edge { module: 7, index: 100_000 })],
+            bucket(1) | bucket(4)
+        );
+        assert_eq!(iterated[&(0, st.point)], 1);
+        assert_eq!(iterated[&(0, pair.point)], 1);
     }
 }
