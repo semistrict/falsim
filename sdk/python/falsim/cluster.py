@@ -513,6 +513,7 @@ class Cluster:
                 f"sched_fuzz_ppm ({sched_fuzz_val}) must be in 0..=1_000_000"
             )
         self._sched_fuzz_ppm = sched_fuzz_val
+        self._default_sched_fuzz_ppm = sched_fuzz_val
         self._packages = list(packages) if packages is not None else []
         self._seed = seed
         self._schedule = schedule
@@ -526,6 +527,7 @@ class Cluster:
         self._trigger_probes: List[str] = (
             [str(p) for p in trigger_probes] if trigger_probes is not None else []
         )
+        self._default_trigger_probes: List[str] = list(self._trigger_probes)
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
@@ -2387,7 +2389,7 @@ class Cluster:
                     f"sched_fuzz_ppm ({staged_sched_fuzz_ppm}) must be in 0..=1_000_000"
                 )
         else:
-            staged_sched_fuzz_ppm = self._sched_fuzz_ppm
+            staged_sched_fuzz_ppm = getattr(self, "_default_sched_fuzz_ppm", 0)
         staged_packages = (
             list(spec["packages"])
             if isinstance(spec.get("packages"), list)
@@ -2404,7 +2406,7 @@ class Cluster:
         staged_trigger_probes = (
             [str(p) for p in spec["trigger_probes"]]
             if isinstance(spec.get("trigger_probes"), list)
-            else list(self._trigger_probes)
+            else list(getattr(self, "_default_trigger_probes", ()))
         )
         raw_corpus_in = spec.get("corpus_in")
         if isinstance(raw_corpus_in, str) and raw_corpus_in.strip():
@@ -2414,7 +2416,7 @@ class Cluster:
                 else raw_corpus_in
             )
         else:
-            staged_corpus_in = getattr(self, "_corpus_in", None)
+            staged_corpus_in = None
         raw_corpus_out = spec.get("corpus_out")
         if isinstance(raw_corpus_out, str) and raw_corpus_out.strip():
             staged_corpus_out: Optional[str] = (
@@ -2423,7 +2425,7 @@ class Cluster:
                 else raw_corpus_out
             )
         else:
-            staged_corpus_out = getattr(self, "_corpus_out", None)
+            staged_corpus_out = None
 
         staged_network = dict(self._network)
         staged_links = list(self._links)
@@ -3064,6 +3066,12 @@ class Cluster:
             spec_triggers = getattr(self, "_trigger_probes", None)
             if spec_triggers:
                 params["spec_trigger_probes"] = list(spec_triggers)
+            spec_corpus_in = getattr(self, "_corpus_in", None)
+            if spec_corpus_in is not None:
+                params["spec_corpus_in"] = self._host_path(spec_corpus_in)
+            spec_corpus_out = getattr(self, "_corpus_out", None)
+            if spec_corpus_out is not None:
+                params["spec_corpus_out"] = self._host_path(spec_corpus_out)
         if time_budget_ms is not None:
             params["time_budget_ms"] = int(time_budget_ms)
         if jobs is not None:
@@ -3105,20 +3113,10 @@ class Cluster:
             params["report_out"] = self._host_path(report_out)
         if coverage_out is not None:
             params["coverage_out"] = self._host_path(coverage_out)
-        eff_corpus_in = (
-            corpus_in
-            if corpus_in is not None
-            else (getattr(self, "_corpus_in", None) if spec_path is None else None)
-        )
-        eff_corpus_out = (
-            corpus_out
-            if corpus_out is not None
-            else (getattr(self, "_corpus_out", None) if spec_path is None else None)
-        )
-        if eff_corpus_in is not None:
-            params["corpus_in"] = self._host_path(eff_corpus_in)
-        if eff_corpus_out is not None:
-            params["corpus_out"] = self._host_path(eff_corpus_out)
+        if corpus_in is not None:
+            params["corpus_in"] = self._host_path(corpus_in)
+        if corpus_out is not None:
+            params["corpus_out"] = self._host_path(corpus_out)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:

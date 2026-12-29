@@ -53,11 +53,16 @@ class CheckRulesTests(unittest.TestCase):
         ok_conf = "\n".join(["#!/usr/bin/env bash", "cat > /tmp/app.conf <<EOF", "port: 4222", "EOF"])
         self.assertEqual(check_rules.check_embedded_source_script("tools/demo.sh", ok_conf), [])
 
-        # Even a 2-line script with a shebang must be caught.
+        # Even a 2-line script with a shebang (or single-line escaped newline) must be caught.
         short_shebang = 'SCRIPT = """' + "#!/usr/bin/env bash\necho hi\n" + '"""\n'
         v_short = check_rules.check_embedded_source_python("tools/demo.py", short_shebang)
         self.assertEqual(len(v_short), 1)
         self.assertEqual(v_short[0].rule, "no-embedded-source")
+
+        escaped_shebang = 'SCRIPT = "#!/usr/bin/env bash\\necho hi\\n"\n'
+        v_esc = check_rules.check_embedded_source_python("tools/demo.py", escaped_shebang)
+        self.assertEqual(len(v_esc), 1)
+        self.assertEqual(v_esc[0].rule, "no-embedded-source")
 
         docstring_only = '"""Module doc.\n\nimport os\ndef f():\n    pass\n"""\n'
         self.assertEqual(
@@ -143,6 +148,32 @@ class CheckRulesTests(unittest.TestCase):
         self.assertEqual(len(v_unrel), 1)
         self.assertEqual(v_unrel[0].line, 4)
 
+        # An intervening #[cfg(test)] helper between build_explore_plan and
+        # handle_worker_op must NOT stop scanning handle_worker_op.
+        intervening_cfg_test = "\n".join(
+            [
+                "fn build_explore_plan() {",
+                "    let resolved = resolve_path(spec_path, defaults);",
+                "    let _ = std::fs::read_to_string(&resolved);",
+                "}",
+                "#[cfg(test)]",
+                "pub(crate) fn test_helper() {",
+                "    let _ = std::fs::read(\"/tmp/ok-in-test\");",
+                "}",
+                "fn handle_worker_op() {",
+                "    WorkerOp::ExportPcap(p) => {",
+                "        let resolved = PathBuf::from(p.path);",
+                "        let _ = std::fs::File::create(&resolved);",
+                "    }",
+                "}",
+            ]
+        )
+        v_worker = check_rules.check_rust_cluster_grpc_fs(
+            "crates/falsim-core/src/cluster_grpc.rs", intervening_cfg_test
+        )
+        self.assertEqual(len(v_worker), 1)
+        self.assertEqual(v_worker[0].line, 12)
+
     def test_suppression_reasons_python_and_ts(self) -> None:
         self.assertEqual(
             len(check_rules.check_python_suppression_reasons("a.py", "x = 1  # noqa: E402\n")),
@@ -220,6 +251,40 @@ class CheckRulesTests(unittest.TestCase):
         self.assertEqual(len(v_init), 1)
         self.assertEqual(v_init[0].rule, "python-dataclass-kw-only")
 
+        # Inheritance, explicit __init__, and @dataclass(init=False) must all FAIL.
+        inherited_bad = (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Legacy(Base):\n"
+            "    a: int = 1\n"
+            "    b: int = 2\n"
+        )
+        self.assertEqual(
+            len(check_rules.check_python_dataclasses(rel, inherited_bad, legacy)[0]), 1
+        )
+        custom_init_bad = (
+            "from dataclasses import dataclass\n"
+            "@dataclass\n"
+            "class Legacy:\n"
+            "    a: int = 1\n"
+            "    b: int = 2\n"
+            "    def __init__(self, b: int, a: int) -> None:\n"
+            "        self.a = a\n"
+        )
+        self.assertEqual(
+            len(check_rules.check_python_dataclasses(rel, custom_init_bad, legacy)[0]), 1
+        )
+        class_init_false_bad = (
+            "from dataclasses import dataclass\n"
+            "@dataclass(init=False)\n"
+            "class Legacy:\n"
+            "    a: int = 1\n"
+            "    b: int = 2\n"
+        )
+        self.assertEqual(
+            len(check_rules.check_python_dataclasses(rel, class_init_false_bad, legacy)[0]), 1
+        )
+
         # Appending a new kw_only field or trailing positional field keeps the prefix intact.
         appended_ok = (
             "from dataclasses import dataclass, field\n"
@@ -282,6 +347,14 @@ class CheckRulesTests(unittest.TestCase):
             self.assertEqual(len(violations), 1)
             self.assertEqual(violations[0].rule, "no-embedded-source")
             self.assertEqual(violations[0].line, 5)
+
+    def test_invalid_base_ref_fails_closed(self) -> None:
+        violations = check_rules.run_checks(
+            paths=[TOOLS_DIR / "check-rules.py"],
+            base_ref="nonexistent-ref-does-not-exist-000000",
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0].rule, "invalid-base")
 
 
 if __name__ == "__main__":

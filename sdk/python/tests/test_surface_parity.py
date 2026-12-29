@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
+import inspect
 import json
 import os
 import pathlib
@@ -31,11 +33,12 @@ from typing import Any
 
 from google.protobuf.descriptor import FieldDescriptor
 
-from falsim import BranchConfig, Cluster, ClusterError, DiskFaults, Nemesis
+from falsim import BranchConfig, Cluster, ClusterError, DiskFaults, Nemesis, types as falsim_types
 from falsim._proto import cluster_grpc, cluster_pb2
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 PROTO_PATH = REPO_ROOT / "proto" / "falsim" / "cluster" / "v1" / "cluster.proto"
+ALLOWLIST_PATH = REPO_ROOT / "tools" / "check-rules-allowlist.json"
 TRACE_CLUSTER_RS = REPO_ROOT / "crates" / "falsim-trace" / "src" / "cluster.rs"
 VMM_DISK_RS = REPO_ROOT / "crates" / "falsim-vmm" / "src" / "disk.rs"
 VMM_NET_RS = REPO_ROOT / "crates" / "falsim-vmm" / "src" / "net.rs"
@@ -97,6 +100,16 @@ def _strip_proto_comments(proto_text: str) -> str:
     return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
 
 
+def _parse_proto_header(proto_text: str) -> tuple[str, str]:
+    """Parses package name and service name from cluster.proto."""
+    clean = _strip_proto_comments(proto_text)
+    pkg_m = re.search(r"\bpackage\s+([\w.]+)\s*;", clean)
+    svc_m = re.search(r"\bservice\s+(\w+)\s*\{", clean)
+    if not pkg_m or not svc_m:
+        raise AssertionError("cluster.proto must declare package and service")
+    return pkg_m.group(1), svc_m.group(1)
+
+
 def _parse_proto_rpcs(proto_text: str) -> dict[str, ProtoRpc]:
     clean = _strip_proto_comments(proto_text)
     rpcs: dict[str, ProtoRpc] = {}
@@ -115,7 +128,9 @@ def _parse_proto_rpcs(proto_text: str) -> dict[str, ProtoRpc]:
 
 
 def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
-    """Parses all top-level proto3 messages, including single-line bodies."""
+    """Parses all top-level proto3 messages fail-closed (including single-line
+    bodies and field options `[...]`; raises AssertionError on unparsed
+    constructs such as `oneof` or nested blocks so nothing is silently dropped)."""
     clean = _strip_proto_comments(proto_text)
     messages: dict[str, list[ProtoField]] = {}
     for m in re.finditer(r"\bmessage\s+(\w+)\s*\{", clean):
@@ -130,13 +145,20 @@ def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
                 depth -= 1
             i += 1
         body = clean[start : i - 1]
+        if "{" in body or "}" in body:
+            raise AssertionError(
+                f"message {msg_name} contains nested block (such as oneof or nested message/enum) "
+                "that must be explicitly handled by the parity descriptor checker"
+            )
         fields: list[ProtoField] = []
         for stmt in body.split(";"):
             stmt = stmt.strip()
             if not stmt:
                 continue
+            # Allow trailing proto3 field options `[key = value, ...]`.
             map_m = re.match(
-                r"^map\s*<\s*([\w.]+)\s*,\s*([\w.]+)\s*>\s+(\w+)\s*=\s*(\d+)$", stmt
+                r"^map\s*<\s*([\w.]+)\s*,\s*([\w.]+)\s*>\s+(\w+)\s*=\s*(\d+)(?:\s*\[[^\]]*\])?$",
+                stmt,
             )
             if map_m:
                 fields.append(
@@ -149,7 +171,8 @@ def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
                 )
                 continue
             field_m = re.match(
-                r"^(optional|repeated)?\s*([\w.]+)\s+(\w+)\s*=\s*(\d+)$", stmt
+                r"^(optional|repeated)?\s*([\w.]+)\s+(\w+)\s*=\s*(\d+)(?:\s*\[[^\]]*\])?$",
+                stmt,
             )
             if field_m:
                 fields.append(
@@ -160,6 +183,11 @@ def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
                         label=field_m.group(1) or "singular",
                     )
                 )
+                continue
+            raise AssertionError(
+                f"message {msg_name} has unparsed proto declaration {stmt!r}; "
+                "update the parity parser rather than silently skipping it"
+            )
         messages[msg_name] = fields
     return messages
 
@@ -278,10 +306,17 @@ def _python_sdk_source_text() -> str:
 class SurfaceParityTests(unittest.TestCase):
     def test_proto_service_and_messages_match_generated_python_descriptors(self) -> None:
         proto_text = PROTO_PATH.read_text(encoding="utf-8")
+        proto_pkg, proto_svc = _parse_proto_header(proto_text)
+        self.assertEqual(
+            cluster_pb2.DESCRIPTOR.package,
+            proto_pkg,
+            "cluster.proto package and cluster_pb2.py drifted; regenerate _proto",
+        )
         proto_rpcs = _parse_proto_rpcs(proto_text)
         self.assertGreater(len(proto_rpcs), 40, "expected full ClusterService RPC list")
 
-        # Verify generated grpclib stub RPC names, request/reply types, and streaming kinds.
+        # Verify generated grpclib stub RPC names, full /pkg.Service/Method paths,
+        # request/reply types, and streaming kinds.
         stub = cluster_grpc.ClusterServiceStub(None)  # type: ignore[arg-type] -- inspect stub descriptors without opening a channel
         stub_rpcs = {
             name: val for name, val in vars(stub).items() if not name.startswith("_")
@@ -289,6 +324,11 @@ class SurfaceParityTests(unittest.TestCase):
         self.assertEqual(set(proto_rpcs.keys()), set(stub_rpcs.keys()))
         for name, rpc in proto_rpcs.items():
             method = stub_rpcs[name]
+            self.assertEqual(
+                method.name,
+                f"/{proto_pkg}.{proto_svc}/{name}",
+                f"RPC {name} route path drifted (service or package renamed without regenerating _proto)",
+            )
             self.assertEqual(method.request_type.__name__, rpc.req_type, f"RPC {name} req type drift")
             self.assertEqual(method.reply_type.__name__, rpc.resp_type, f"RPC {name} resp type drift")
             expected_cls = (
@@ -366,12 +406,48 @@ class SurfaceParityTests(unittest.TestCase):
                         self.assertEqual(fd.type, FieldDescriptor.TYPE_MESSAGE)
                         self.assertEqual(fd.message_type.name, pf.proto_type)
 
-    def test_single_line_proto_message_parser_handles_inline_fields(self) -> None:
-        parsed = _parse_proto_messages("message InlineReq { string forgotten = 1; }")
+    def test_proto_parser_handles_inline_fields_options_and_rejects_oneof(self) -> None:
+        parsed = _parse_proto_messages(
+            "message InlineReq { string forgotten = 1 [deprecated = true]; }"
+        )
         self.assertEqual(
             parsed["InlineReq"],
             [ProtoField(name="forgotten", number=1, proto_type="string", label="singular")],
         )
+        with self.assertRaises(AssertionError):
+            _parse_proto_messages(
+                "message WithOneof { oneof kind { string extra = 1; } }"
+            )
+        pkg, svc = _parse_proto_header("package falsim.cluster.v1; service OtherService {}")
+        self.assertEqual((pkg, svc), ("falsim.cluster.v1", "OtherService"))
+
+    def test_public_dataclasses_runtime_init_signatures_match_frozen_prefixes(self) -> None:
+        allow = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
+        legacy_map: dict[str, list[str]] = allow.get("legacy_positional_dataclasses", {})
+        for attr_name, obj in vars(falsim_types).items():
+            if attr_name.startswith("_") or not isinstance(obj, type):
+                continue
+            if not dataclasses.is_dataclass(obj) or obj.__module__ != falsim_types.__name__:
+                continue
+            sig = inspect.signature(obj.__init__)
+            pos_params = [
+                p.name
+                for p in list(sig.parameters.values())[1:]
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            key = f"sdk/python/falsim/types.py:{attr_name}"
+            if key in legacy_map:
+                self.assertEqual(
+                    pos_params[: len(legacy_map[key])],
+                    legacy_map[key],
+                    f"{attr_name} runtime positional __init__ signature shifted",
+                )
+            else:
+                self.assertEqual(
+                    pos_params,
+                    [],
+                    f"new public dataclass {attr_name} must be keyword-only",
+                )
 
     def test_every_proto_rpc_is_wired_in_python_sdk(self) -> None:
         proto_text = PROTO_PATH.read_text(encoding="utf-8")
@@ -570,8 +646,16 @@ class SurfaceParityTests(unittest.TestCase):
 
         cluster._grpc = _FakeGrpc()  # type: ignore[assignment] -- stub gRPC transport for unit test
         asyncio.run(cluster.explore(branches=2))
-        self.assertEqual(captured[-1]["corpus_in"], "/specs/corpus/in.json")
-        self.assertEqual(captured[-1]["corpus_out"], "/specs/corpus/out.json")
+        self.assertEqual(captured[-1]["spec_corpus_in"], "/specs/corpus/in.json")
+        self.assertEqual(captured[-1]["spec_corpus_out"], "/specs/corpus/out.json")
+        self.assertNotIn("corpus_in", captured[-1])
+        self.assertNotIn("corpus_out", captured[-1])
+
+        # Flat mode keeps spec corpus paths on spec_corpus_in (not explicit corpus_in)
+        # so Rust ignores spec defaults in flat mode instead of erroring.
+        asyncio.run(cluster.explore(mode="flat", branches=2))
+        self.assertEqual(captured[-1]["spec_corpus_in"], "/specs/corpus/in.json")
+        self.assertNotIn("corpus_in", captured[-1])
 
         asyncio.run(
             cluster.explore(
@@ -582,6 +666,18 @@ class SurfaceParityTests(unittest.TestCase):
         )
         self.assertEqual(captured[-1]["corpus_in"], "/override/in.json")
         self.assertEqual(captured[-1]["corpus_out"], "/override/out.json")
+
+        # Reloading a second spec without corpus/sched_fuzz/trigger_probes clears prior spec values.
+        second_spec = {
+            "name": "second-topology",
+            "nodes": [{"name": "b", "command": ["/bin/true"]}],
+        }
+        cluster._apply_spec(second_spec, base_dir="/other")
+        reloaded = cluster.to_spec()
+        self.assertNotIn("corpus_in", reloaded)
+        self.assertNotIn("corpus_out", reloaded)
+        self.assertNotIn("sched_fuzz_ppm", reloaded)
+        self.assertNotIn("trigger_probes", reloaded)
 
     def test_apply_spec_rejects_invalid_sched_fuzz_without_mutating_state(self) -> None:
         cluster = Cluster("keep-me", sched_fuzz_ppm=1_000, dedicated=True)

@@ -143,7 +143,36 @@ def load_allowlist(path: Path = ALLOWLIST_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def load_allowlist_from_git(base_ref: str, allowlist_rel: str, root: Path = ROOT) -> dict | None:
+def load_allowlist_from_git(
+    base_ref: str, allowlist_rel: str, root: Path = ROOT
+) -> tuple[dict | None, str | None]:
+    """Returns `(allowlist_or_none, error_message_or_none)`.
+
+    Verifies `base_ref` resolves to a valid commit first so a typo or shallow
+    checkout failure never silently disables the anti-growth ratchet.
+    """
+    verify = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        err = verify.stderr.strip() or f"invalid git ref {base_ref!r}"
+        return None, f"cannot resolve --base {base_ref!r}: {err}"
+
+    exists = subprocess.run(
+        ["git", "cat-file", "-e", f"{base_ref}:{allowlist_rel}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        # Valid base commit, allowlist file did not exist yet (initial PR).
+        return None, None
+
     proc = subprocess.run(
         ["git", "show", f"{base_ref}:{allowlist_rel}"],
         cwd=root,
@@ -152,9 +181,12 @@ def load_allowlist_from_git(base_ref: str, allowlist_rel: str, root: Path = ROOT
         check=False,
     )
     if proc.returncode != 0:
-        # Allowlist file did not exist at base_ref yet (initial introduction PR).
-        return None
-    return json.loads(proc.stdout)
+        err = proc.stderr.strip() or "git show failed"
+        return None, f"cannot read {base_ref}:{allowlist_rel}: {err}"
+    try:
+        return json.loads(proc.stdout), None
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON in {base_ref}:{allowlist_rel}: {exc}"
 
 
 def check_allowlist_growth(
@@ -305,8 +337,7 @@ def check_embedded_source_python(rel: str, text: str) -> list[Violation]:
             and id(node) not in docstrings
         ):
             lines = node.value.splitlines()
-            is_multiline_literal = (node.end_lineno or node.lineno) > node.lineno
-            if len(lines) < 2 or not is_multiline_literal:
+            if len(lines) < 2:
                 continue
             has_shebang = bool(SHEBANG_RE.search(node.value))
             has_multi_code = len(lines) >= 3 and len(PY_CODE_SIG_RE.findall(node.value)) >= 2
@@ -477,25 +508,58 @@ def _is_expr_resolved(expr: str, resolved_vars: set[str]) -> bool:
     return False
 
 
+def _mark_cfg_test_lines(clean_lines: list[str]) -> list[bool]:
+    """Marks lines inside `#[cfg(...test...)]`-annotated Rust items (whether a
+    single test helper `fn`, `struct`, or an entire `mod tests { ... }`)."""
+    in_test = [False] * len(clean_lines)
+    i = 0
+    n = len(clean_lines)
+    while i < n:
+        stripped = clean_lines[i].strip()
+        if re.match(r"^#\[cfg\((?:test|all\(test\b|any\([^)]*\btest\b)", stripped):
+            in_test[i] = True
+            # Advance past any stacked attributes on the same item.
+            j = i + 1
+            while j < n and (not clean_lines[j].strip() or clean_lines[j].strip().startswith("#[")):
+                in_test[j] = True
+                j += 1
+            depth = 0
+            seen_brace = False
+            while j < n:
+                in_test[j] = True
+                opens = clean_lines[j].count("{")
+                closes = clean_lines[j].count("}")
+                if opens > 0:
+                    seen_brace = True
+                depth += opens - closes
+                if seen_brace and depth <= 0:
+                    j += 1
+                    break
+                if not seen_brace and clean_lines[j].rstrip().endswith(";"):
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+        i += 1
+    return in_test
+
+
 def check_rust_cluster_grpc_fs(rel: str, text: str) -> list[Violation]:
     if rel != "crates/falsim-core/src/cluster_grpc.rs":
         return []
     raw_lines = text.splitlines()
     start_idx = 0
-    end_idx = len(raw_lines)
     for idx, line in enumerate(raw_lines):
         if line.startswith("fn build_explore_plan(") or line.startswith("fn handle_worker_op("):
             start_idx = idx
             break
-    for idx in range(start_idx, len(raw_lines)):
-        if re.match(r"^#\[cfg\((?:test|all\(test\b)", raw_lines[idx].strip()):
-            end_idx = idx
-            break
 
-    section_lines = raw_lines[start_idx:end_idx]
+    section_lines = raw_lines[start_idx:]
     section_text = "\n".join(section_lines)
     clean_text = _strip_rust_comments_keep_lines(section_text)
     clean_lines = clean_text.splitlines()
+    cfg_test_mask = _mark_cfg_test_lines(clean_lines)
 
     # Precompute line offsets in clean_text for mapping match positions -> line numbers.
     line_starts: list[int] = []
@@ -518,6 +582,9 @@ def check_rust_cluster_grpc_fs(rel: str, text: str) -> list[Violation]:
     resolved_vars_at_line: list[set[str]] = []
     current_vars: set[str] = set()
     for rel_i, cline in enumerate(clean_lines):
+        if cfg_test_mask[rel_i]:
+            resolved_vars_at_line.append(set())
+            continue
         if RUST_ARM_BOUNDARY_RE.match(cline):
             current_vars = set()
         for m in RUST_LET_BIND_RE.finditer(cline):
@@ -537,6 +604,8 @@ def check_rust_cluster_grpc_fs(rel: str, text: str) -> list[Violation]:
     violations: list[Violation] = []
     for match in RUST_FS_START_RE.finditer(clean_text):
         rel_line = offset_to_rel_line(match.start())
+        if cfg_test_mask[rel_line]:
+            continue
         abs_line = start_idx + rel_line + 1
         window = raw_lines[max(start_idx, abs_line - 3) : abs_line]
         if any("host-path-ok:" in w for w in window):
@@ -743,28 +812,36 @@ def check_js_suppression_reasons(rel: str, text: str) -> list[Violation]:
     return violations
 
 
-def _dataclass_decorator_info(class_node: ast.ClassDef) -> tuple[bool, bool]:
-    """Returns (is_dataclass, class_default_kw_only)."""
+def _dataclass_decorator_info(class_node: ast.ClassDef) -> tuple[bool, bool, bool]:
+    """Returns (is_dataclass, class_default_kw_only, class_init)."""
     for dec in class_node.decorator_list:
         if isinstance(dec, ast.Name) and dec.id == "dataclass":
-            return True, False
+            return True, False, True
         if isinstance(dec, ast.Attribute) and dec.attr == "dataclass":
-            return True, False
+            return True, False, True
         if isinstance(dec, ast.Call):
             fn = dec.func
             is_dc = (isinstance(fn, ast.Name) and fn.id == "dataclass") or (
                 isinstance(fn, ast.Attribute) and fn.attr == "dataclass"
             )
             if is_dc:
+                kw_only = False
+                init = True
                 for kw in dec.keywords:
                     if (
                         kw.arg == "kw_only"
                         and isinstance(kw.value, ast.Constant)
-                        and kw.value.value is True
+                        and isinstance(kw.value.value, bool)
                     ):
-                        return True, True
-                return True, False
-    return False, False
+                        kw_only = kw.value.value
+                    elif (
+                        kw.arg == "init"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, bool)
+                    ):
+                        init = kw.value.value
+                return True, kw_only, init
+    return False, False, True
 
 
 def _is_field_call(expr: ast.expr | None) -> bool:
@@ -830,14 +907,57 @@ def check_python_dataclasses(
     for node in tree.body:
         if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
             continue
-        is_dc, class_kw_only = _dataclass_decorator_info(node)
+        is_dc, class_kw_only, class_init = _dataclass_decorator_info(node)
         if not is_dc:
             continue
-        actual_pos = _effective_positional_init_params(node, class_kw_only)
-        if not actual_pos:
-            continue
         key = f"{rel}:{node.name}"
-        if key not in legacy_map:
+        has_custom_init = any(
+            isinstance(stmt, ast.FunctionDef) and stmt.name == "__init__"
+            for stmt in node.body
+        )
+        has_bases = bool(node.bases)
+
+        if key in legacy_map:
+            seen_legacy.add(key)
+            if has_bases or has_custom_init or not class_init:
+                violations.append(
+                    Violation(
+                        rel,
+                        node.lineno,
+                        "python-dataclass-kw-only",
+                        f"legacy positional dataclass {node.name} cannot use inheritance, "
+                        "custom __init__, or init=False without breaking positional constructor compatibility",
+                    )
+                )
+                continue
+            actual_pos = _effective_positional_init_params(node, class_kw_only)
+            expected_prefix = legacy_map[key]
+            if actual_pos[: len(expected_prefix)] != expected_prefix:
+                violations.append(
+                    Violation(
+                        rel,
+                        node.lineno,
+                        "python-dataclass-kw-only",
+                        f"legacy positional dataclass {node.name} shifted or removed frozen __init__ fields "
+                        f"(expected prefix {expected_prefix!r}, got {actual_pos[:len(expected_prefix)]!r}); "
+                        "append new fields at the end or mark them kw_only=True",
+                    )
+                )
+            continue
+
+        if has_custom_init or not class_init or has_bases:
+            violations.append(
+                Violation(
+                    rel,
+                    node.lineno,
+                    "python-dataclass-kw-only",
+                    f"public dataclass {node.name} must be a standalone @dataclass(kw_only=True) "
+                    "without inheritance, init=False, or custom __init__",
+                )
+            )
+            continue
+        actual_pos = _effective_positional_init_params(node, class_kw_only)
+        if actual_pos:
             violations.append(
                 Violation(
                     rel,
@@ -845,20 +965,6 @@ def check_python_dataclasses(
                     "python-dataclass-kw-only",
                     f"public dataclass {node.name} exposes positional __init__ parameter(s) "
                     f"{actual_pos!r}; use @dataclass(kw_only=True) without kw_only=False overrides",
-                )
-            )
-            continue
-        seen_legacy.add(key)
-        expected_prefix = legacy_map[key]
-        if actual_pos[: len(expected_prefix)] != expected_prefix:
-            violations.append(
-                Violation(
-                    rel,
-                    node.lineno,
-                    "python-dataclass-kw-only",
-                    f"legacy positional dataclass {node.name} shifted or removed frozen __init__ fields "
-                    f"(expected prefix {expected_prefix!r}, got {actual_pos[:len(expected_prefix)]!r}); "
-                    "append new fields at the end or mark them kw_only=True",
                 )
             )
     return violations, seen_legacy
@@ -898,8 +1004,10 @@ def run_checks(
     allow_rel = rel_posix(allowlist_path, root)
 
     if base_ref:
-        base_allow = load_allowlist_from_git(base_ref, allow_rel, root=root)
-        if base_allow is not None:
+        base_allow, base_err = load_allowlist_from_git(base_ref, allow_rel, root=root)
+        if base_err is not None:
+            violations.append(Violation(allow_rel, 1, "invalid-base", base_err))
+        elif base_allow is not None:
             violations.extend(check_allowlist_growth(base_allow, allowlist, allow_rel))
 
     used_ts_allow: set[str] = set()

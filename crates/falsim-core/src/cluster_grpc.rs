@@ -1054,6 +1054,8 @@ struct ExploreParams {
     coverage_out: Option<PathBuf>,
     corpus_in: Option<PathBuf>,
     corpus_out: Option<PathBuf>,
+    spec_corpus_in: Option<PathBuf>,
+    spec_corpus_out: Option<PathBuf>,
     #[serde(default)]
     trigger_probes: Vec<String>,
     #[serde(default)]
@@ -1197,8 +1199,14 @@ fn explore_inline_spec(params: &mut ExploreParams, defaults: &ServeDefaults) -> 
         network,
         faults: std::mem::take(&mut params.faults),
         nemesis: params.nemesis.take(),
-        corpus_in: None,
-        corpus_out: None,
+        corpus_in: params
+            .spec_corpus_in
+            .take()
+            .map(|p| resolve_path(p, defaults)),
+        corpus_out: params
+            .spec_corpus_out
+            .take()
+            .map(|p| resolve_path(p, defaults)),
         trigger_probes: std::mem::take(&mut params.spec_trigger_probes),
         nodes: std::mem::take(&mut params.nodes)
             .into_iter()

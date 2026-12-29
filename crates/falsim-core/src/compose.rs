@@ -66,6 +66,16 @@ pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<Cluster
         if !same_dir {
             let abs_compose_dir =
                 fs::canonicalize(compose_dir).unwrap_or_else(|_| compose_dir.to_path_buf());
+            if let Some(corpus_in) = &spec.corpus_in
+                && !corpus_in.is_absolute()
+            {
+                spec.corpus_in = Some(abs_compose_dir.join(corpus_in));
+            }
+            if let Some(corpus_out) = &spec.corpus_out
+                && !corpus_out.is_absolute()
+            {
+                spec.corpus_out = Some(abs_compose_dir.join(corpus_out));
+            }
             for node in &mut spec.nodes {
                 if let Some(img) = &node.image {
                     node.image = Some(crate::oci::rebase_local_oci_ref(img, &abs_compose_dir));

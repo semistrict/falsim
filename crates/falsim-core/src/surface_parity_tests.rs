@@ -207,12 +207,14 @@ fn grpc_start_params_preserves_cluster_and_node_spec_fields() {
 fn grpc_explore_params_preserves_cluster_and_node_spec_fields() {
     let original = full_cluster_spec();
     let mut val = serde_json::to_value(&original).expect("serialize full ClusterSpecFile");
-    // Use distinct spec-level vs call-level trigger probes and relative corpus
-    // paths so a swap or missed resolve_path() fails immediately.
+    // Use distinct spec-level vs call-level trigger probes and corpus paths so
+    // a swap or missed resolve_path() fails immediately.
     val["spec_trigger_probes"] = serde_json::json!(original.trigger_probes);
     val["trigger_probes"] = serde_json::json!(["cli.override_probe"]);
-    val["corpus_in"] = serde_json::json!("rel/corpus-in.json");
-    val["corpus_out"] = serde_json::json!("rel/corpus-out.json");
+    val["spec_corpus_in"] = serde_json::json!("corpus-in.json");
+    val["spec_corpus_out"] = serde_json::json!("corpus-out.json");
+    val["corpus_in"] = serde_json::json!("rel/override-in.json");
+    val["corpus_out"] = serde_json::json!("rel/override-out.json");
     let json = serde_json::to_string(&val).expect("serialize ExploreParams payload");
 
     let (decoded_spec, opts) = decode_explore_params_spec(&json, &test_defaults())
@@ -220,19 +222,16 @@ fn grpc_explore_params_preserves_cluster_and_node_spec_fields() {
 
     assert_eq!(
         opts.corpus_in,
-        Some(PathBuf::from("/workspace/rel/corpus-in.json"))
+        Some(PathBuf::from("/workspace/rel/override-in.json"))
     );
     assert_eq!(
         opts.corpus_out,
-        Some(PathBuf::from("/workspace/rel/corpus-out.json"))
+        Some(PathBuf::from("/workspace/rel/override-out.json"))
     );
     assert_eq!(opts.trigger_probes, vec!["cli.override_probe"]);
     assert_eq!(opts.sched_fuzz_ppm, original.sched_fuzz_ppm);
 
-    let mut expected = original;
-    expected.corpus_in = None;
-    expected.corpus_out = None;
-    assert_eq!(decoded_spec, expected);
+    assert_eq!(decoded_spec, original);
 }
 
 #[test]
@@ -442,6 +441,9 @@ fn compose_cross_dir_export_preserves_root_uri_and_hash() {
         &compose_path,
         r#"
 name: uri-export
+x-falsim:
+  corpus_in: seed-corpus.json
+  corpus_out: out-corpus.json
 services:
   n1:
     command: ["/bin/true"]
@@ -452,6 +454,7 @@ services:
     )
     .expect("write compose.yaml");
 
+    let abs_src_dir = std::fs::canonicalize(&src_dir).expect("canonicalize compose-src");
     let spec = from_compose_file(&compose_path, Some(&out_path)).expect("export compose");
     assert_eq!(
         spec.nodes[0].root,
@@ -461,6 +464,8 @@ services:
         spec.nodes[0].root_hash.as_deref(),
         Some("cladefs:tenant/cell@7:0123456789abcdef")
     );
+    assert_eq!(spec.corpus_in, Some(abs_src_dir.join("seed-corpus.json")));
+    assert_eq!(spec.corpus_out, Some(abs_src_dir.join("out-corpus.json")));
 
     let saved: ClusterSpecFile = serde_json::from_str(
         &std::fs::read_to_string(&out_path).expect("read exported cluster.json"),
@@ -468,6 +473,8 @@ services:
     .expect("parse exported cluster.json");
     assert_eq!(saved.nodes[0].root, spec.nodes[0].root);
     assert_eq!(saved.nodes[0].root_hash, spec.nodes[0].root_hash);
+    assert_eq!(saved.corpus_in, spec.corpus_in);
+    assert_eq!(saved.corpus_out, spec.corpus_out);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
