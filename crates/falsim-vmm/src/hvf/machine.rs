@@ -480,7 +480,7 @@ impl Machine {
                 if let Err(re) = self.dirty.disable_and_unprotect_all(&self.vm) {
                     let msg = format!(
                         "HVF {} (DAX): {re:#}",
-                        crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER
+                        checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER
                     );
                     self.dev.poisoned = Some(msg.clone());
                     return Err(err.context(msg));

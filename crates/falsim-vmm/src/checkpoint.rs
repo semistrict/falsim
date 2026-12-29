@@ -241,6 +241,7 @@ pub(crate) struct InPlaceRollback {
 pub(crate) struct LocalMachineBackupState {
     origin: Origin,
     checkpoints: Checkpoints,
+    written_bitmap: Vec<u64>,
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     schedule: falsim_trace::schedule::Schedule,
@@ -1427,23 +1428,25 @@ impl Machine {
         if let Err(apply_err) =
             self.apply_state_with_shared(&cpu, &irqchips, &devices, validated_shared)
         {
+            // Capture any DAX dirty pages drained into `monitor_dirty_pages`
+            // by the failed `apply_state_with_shared` BEFORE rollback's
+            // `apply_state` clears `monitor_dirty_pages` (#8002, #8018).
+            let mut drained_dax: Vec<usize> =
+                self.dev.monitor_dirty_pages.iter().copied().collect();
             let mut rb_err = self.apply_state(&old_cpu, &old_irqchips, &old_devices).err();
+            drained_dax.extend(self.dev.monitor_dirty_pages.iter().copied());
             self.dev.stop = old_stop;
             self.dev.tx_queue = old_tx_queue;
             self.dev.tx_pending = old_tx_pending;
             self.dev.idle = old_idle;
             self.dev.net_rx_pending = old_net_rx_pending;
-            // Preserve any DAX slot dirty pages drained into
-            // `monitor_dirty_pages` when `apply_state` tore down live DAX
-            // memslots before failing, so keyframes never lose them (#8002).
-            let mut drained_dax: Vec<usize> =
-                self.dev.monitor_dirty_pages.iter().copied().collect();
             self.dev.exclude_cov_counter_pages(&mut drained_dax);
-            for p in drained_dax {
+            for &p in &drained_dax {
                 self.dev.ram.mark_page(p);
                 self.dev.keyframe_dirty_pages.insert(p);
             }
-            self.dev.monitor_dirty_pages.extend(old_monitor_dirty);
+            self.dev.monitor_dirty_pages = old_monitor_dirty;
+            self.dev.monitor_dirty_pages.extend(drained_dax);
             self.dev.record_buffer = old_record_buffer;
             self.dev.event_buffer = old_event_buffer;
             self.dev.event_pending = old_event_pending;
@@ -2022,6 +2025,7 @@ impl Machine {
         LocalMachineBackupState {
             origin: std::mem::replace(&mut self.origin, Origin::Boot),
             checkpoints: std::mem::take(&mut self.checkpoints),
+            written_bitmap: self.dev.ram.clone_written_bitmap(),
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
             schedule: self.dev.schedule.clone(),
@@ -2050,6 +2054,7 @@ impl Machine {
     pub(crate) fn restore_local_backup_state(&mut self, state: LocalMachineBackupState) {
         self.origin = state.origin;
         self.checkpoints = state.checkpoints;
+        self.dev.ram.merge_written_bitmap(&state.written_bitmap);
         self.dev.io = state.io;
         self.dev.switches = state.switches;
         self.dev.schedule = state.schedule;

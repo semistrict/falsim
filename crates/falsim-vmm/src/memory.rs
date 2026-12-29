@@ -120,6 +120,16 @@ impl Mapping {
         self.written.clone()
     }
 
+    /// Merges every set bit from `bits` into this mapping's written-page
+    /// bitmap (used on macOS HVF local-backup recreation so boot-written pages
+    /// that were later zeroed while `DirtyLog::Off` remain marked written).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn merge_written_bitmap(&mut self, bits: &[u64]) {
+        for (dst, &src) in self.written.iter_mut().zip(bits.iter()) {
+            *dst |= src;
+        }
+    }
+
     /// Whether `page` is set in a bitmap returned by [`Mapping::clone_written_bitmap`].
     pub(crate) fn page_in_bitmap(bits: &[u64], page: usize) -> bool {
         bits.get(page / WORD_BITS)

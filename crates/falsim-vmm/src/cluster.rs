@@ -4856,7 +4856,11 @@ impl LiveNode {
         }
     }
 
-    fn ensure_local_machine_mut(&mut self, dirty_log: DirtyLog) -> Option<&mut Machine> {
+    fn ensure_local_machine_mut(
+        &mut self,
+        dirty_log: DirtyLog,
+        poisoned: &mut Option<String>,
+    ) -> Option<&mut Machine> {
         if let NodeBackend::Worker(w) = &self.backend {
             #[cfg(target_os = "macos")]
             {
@@ -4871,7 +4875,19 @@ impl LiveNode {
             }
             #[cfg(not(target_os = "macos"))]
             let _ = w;
-            let mut m = self.take_machine(dirty_log).ok()?;
+            let mut m = match self.take_machine(dirty_log) {
+                Ok(m) => m,
+                Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        *poisoned = Some(format!(
+                            "cluster node poisoned during dirty-log promotion: {e:#}"
+                        ));
+                    }
+                    return None;
+                }
+            };
             m.set_cluster_mode(true);
             self.meta = Some(NodeMeta::from_machine(&m));
             self.backend = NodeBackend::Local(Some(Box::new(m)));
@@ -4879,7 +4895,17 @@ impl LiveNode {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let m = opt.as_deref_mut()?;
-                if dirty_log == DirtyLog::On && m.enable_dirty_log().is_err() {
+                if dirty_log == DirtyLog::On
+                    && let Err(e) = m.enable_dirty_log()
+                {
+                    if m.dev.poisoned.is_some()
+                        || format!("{e:#}")
+                            .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        *poisoned = Some(format!(
+                            "cluster node poisoned during dirty-log promotion: {e:#}"
+                        ));
+                    }
                     return None;
                 }
                 Some(m)
@@ -5741,6 +5767,7 @@ impl Cluster {
             bail!("Cluster::checkpoint requires DirtyLog::On");
         }
         let mut first_err: Option<anyhow::Error> = None;
+        let mut any_promotion_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
@@ -5788,6 +5815,12 @@ impl Cluster {
                     match res {
                         Ok(pair) => local_results[idx] = Some(pair),
                         Err(e) => {
+                            if opt.as_ref().is_some_and(|m| m.dev.poisoned.is_some())
+                                || format!("{e:#}")
+                                    .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_promotion_poisoned = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -5818,6 +5851,11 @@ impl Cluster {
             match reply_res {
                 Ok(pair) => worker_results[idx] = Some(pair),
                 Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_promotion_poisoned = true;
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -5853,6 +5891,13 @@ impl Cluster {
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                     let _ = w.recv();
                 }
+            }
+            if any_promotion_poisoned {
+                let msg = format!(
+                    "cluster node poisoned during checkpoint dirty-log promotion: {err:#}"
+                );
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
             }
             return Err(err);
         }
@@ -8210,6 +8255,7 @@ impl Cluster {
                 }
             }
         }
+        let mut any_promotion_poisoned = false;
         if first_err.is_none() {
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 if let NodeBackend::Local(Some(m)) = &mut node.backend {
@@ -8225,6 +8271,12 @@ impl Cluster {
                             node_kfs_opt[idx] = Some(kf);
                         }
                         Err(e) => {
+                            if m.dev.poisoned.is_some()
+                                || format!("{e:#}")
+                                    .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_promotion_poisoned = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -8287,15 +8339,27 @@ impl Cluster {
                         )),
                     }
                 };
-                if let Err(e) = reply_res
-                    && first_err.is_none()
-                {
-                    first_err = Some(e);
+                if let Err(e) = reply_res {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_promotion_poisoned = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
 
         if let Some(err) = first_err {
+            if any_promotion_poisoned {
+                let msg = format!(
+                    "cluster node poisoned during keyframe dirty-log promotion: {err:#}"
+                );
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
             // Every local node and worker kept its drained dirty pages in
             // `keyframe_dirty_pages` and its prior `origin`; skipping Phase 2
             // preserves them for retry (#1199).
@@ -8845,13 +8909,16 @@ impl Cluster {
     }
 
     pub fn node_machine_mut(&mut self, node: usize) -> Option<&mut Machine> {
+        if self.poisoned.is_some() {
+            return None;
+        }
         let dirty_log = self.dirty_log;
         let has_cluster_checkpoints = !self.checkpoints.is_empty();
         let live = self.nodes.get_mut(node)?;
         if matches!(live.backend, NodeBackend::Worker(_)) && has_cluster_checkpoints {
             return None;
         }
-        live.ensure_local_machine_mut(dirty_log)
+        live.ensure_local_machine_mut(dirty_log, &mut self.poisoned)
     }
 
     /// Writes `bytes` at `offset` inside node `node`'s coverage region without
@@ -9120,12 +9187,32 @@ impl Cluster {
     /// Takes ownership of one node's live [`Machine`] (for `falsim cat`,
     /// `files`, `shell`, or `gdb` after seeking the cluster to a step).
     pub fn take_node_machine(&mut self, node: usize) -> Result<Machine> {
+        self.ensure_not_poisoned()?;
         let dirty_log = self.dirty_log;
         let live = self
             .nodes
             .get_mut(node)
             .with_context(|| format!("node index {node} out of range"))?;
-        let mut m = live.take_machine(dirty_log)?;
+        let mut m = match live.take_machine(dirty_log) {
+            Ok(m) => m,
+            Err(e) => {
+                let local_poisoned = matches!(
+                    &live.backend,
+                    NodeBackend::Local(Some(m)) if m.dev.poisoned.is_some()
+                );
+                if local_poisoned
+                    || format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                {
+                    let msg = format!(
+                        "cluster node poisoned during machine handoff dirty-log promotion: {e:#}"
+                    );
+                    self.poisoned = Some(msg.clone());
+                    return Err(e.context(msg));
+                }
+                return Err(e);
+            }
+        };
         m.set_cluster_mode(false);
         Ok(m)
     }
