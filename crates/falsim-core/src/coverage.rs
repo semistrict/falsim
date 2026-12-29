@@ -597,6 +597,29 @@ impl Virgin {
     pub fn points(&self) -> usize {
         self.edge_points + self.seen_other.len()
     }
+
+    /// Distinct `(node, Point::Edge { .. })` points seen in any bucket.
+    pub fn edge_points(&self) -> usize {
+        self.edge_points
+    }
+
+    /// Reserves a flat edge bucket table for `(node, module)` of at least
+    /// `min_len` bytes and invokes `f` with direct mutable access so bulk
+    /// per-module edge ingestion avoids per-edge `BTreeMap` lookups and
+    /// intermediate `Vec<Feature>` allocations.
+    pub fn with_module_edges<R>(
+        &mut self,
+        node: u16,
+        module: u64,
+        min_len: usize,
+        f: impl FnOnce(&mut Vec<u8>, &mut usize, &mut usize) -> R,
+    ) -> R {
+        let table = self.seen_edges.entry((node, module)).or_default();
+        if table.len() < min_len {
+            table.resize(min_len, 0);
+        }
+        f(table, &mut self.edge_points, &mut self.features)
+    }
 }
 
 /// The sites a program's C and Rust SDK calls name, read offline from its
