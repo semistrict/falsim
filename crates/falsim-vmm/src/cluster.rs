@@ -5469,7 +5469,13 @@ impl LiveNode {
     /// any live VM, disk, or switch state. Returns `Ok(true)` when ready (or
     /// disabled/unsupported), or `Ok(false)` when `deadline` expired before the
     /// template finished booting.
-    fn prewarm_restart_template(&mut self, deadline: Option<Instant>) -> Result<bool> {
+    fn prewarm_restart_template(
+        &mut self,
+        deadline: Option<Instant>,
+        has_cluster_checkpoints: bool,
+    ) -> Result<bool> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = has_cluster_checkpoints;
         if !self.cfg.config.fast_restart {
             return Ok(true);
         }
@@ -5482,6 +5488,24 @@ impl LiveNode {
                     .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
                 #[cfg(target_os = "macos")]
                 if opt.is_some() {
+                    // If this local HVF VM or cluster holds checkpoints,
+                    // crashing it would park the local VM (occupying this
+                    // process's sole HVF VM slot) and promoting to a child
+                    // worker would detach local disk checkpoints (#8161, #8162).
+                    // Reject before Crash mutates any state so the cluster
+                    // stays unpoisoned and existing checkpoints remain usable.
+                    if has_cluster_checkpoints
+                        || !self.parked_machines.is_empty()
+                        || !self.disk_checkpoints.is_empty()
+                        || opt.as_ref().is_some_and(|m| m.has_checkpoints())
+                    {
+                        bail!(
+                            "cannot restart checkpointed local macOS HVF node {} \
+                             (Hypervisor.framework allows only one VM per process; \
+                             release checkpoints or use the worker backend)",
+                            self.cfg.name
+                        );
+                    }
                     // macOS HVF allows only one VM per process, so stage the
                     // pre-mount template in a dedicated child worker process
                     // while the local VM stays live. This enforces `deadline`
@@ -5705,7 +5729,10 @@ impl LiveNode {
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
         deadline: Option<Instant>,
+        has_cluster_checkpoints: bool,
     ) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = has_cluster_checkpoints;
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
                 cold_cfg,
@@ -5728,7 +5755,8 @@ impl LiveNode {
         let macos_promoted_local: Option<FastRestartedNode> = if matches!(
             self.backend,
             NodeBackend::Local(None)
-        ) && self.parked_machines.is_empty()
+        ) && !has_cluster_checkpoints
+            && self.parked_machines.is_empty()
             && self.disk_checkpoints.is_empty()
         {
             let disk_cap = self
@@ -6579,6 +6607,7 @@ struct ClusterFaultHooks<'a> {
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
     deadline: Option<Instant>,
+    has_cluster_checkpoints: bool,
 }
 
 impl FaultHooks for ClusterFaultHooks<'_> {
@@ -6645,6 +6674,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             self.edge_pause_ppm,
             self.edge_pause_adaptive,
             self.deadline,
+            self.has_cluster_checkpoints,
         )?;
         Ok(node.boot_count)
     }
@@ -7519,9 +7549,16 @@ impl Cluster {
         }
 
         let mut node_states = Vec::with_capacity(self.nodes.len());
-        for (idx, node) in self.nodes.iter().enumerate() {
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
             let (machine_cp, local_disk_cp, worker_disk_cp) = match &node.backend {
                 NodeBackend::Local(_) => {
+                    // Discard any pre-warmed macOS child worker once a local
+                    // checkpoint exists so a later restart stays on the Local
+                    // backend and keeps `local_disk_cp` rewindable (#8161).
+                    #[cfg(target_os = "macos")]
+                    {
+                        node.restart_worker = None;
+                    }
                     let (cp, dcp) = local_results[idx]
                         .take()
                         .expect("local checkpoint captured");
@@ -8559,9 +8596,10 @@ impl Cluster {
         nodes: &[usize],
         deadline: Option<Instant>,
     ) -> Result<bool> {
+        let has_cps = !self.checkpoints.is_empty();
         for &idx in nodes {
             if let Some(node) = self.nodes.get_mut(idx)
-                && !node.prewarm_restart_template(deadline)?
+                && !node.prewarm_restart_template(deadline, has_cps)?
             {
                 return Ok(false);
             }
@@ -8753,6 +8791,7 @@ impl Cluster {
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                     deadline,
+                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
                 };
                 let actions = self.switch.apply_immediate_fault_with(
                     at_ns,
@@ -8783,6 +8822,7 @@ impl Cluster {
                         edge_pause_ppm: self.switch.config().edge_pause_ppm,
                         edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                         deadline,
+                        has_cluster_checkpoints: !self.checkpoints.is_empty(),
                     };
                     let actions = self.switch.apply_immediate_fault_with(
                         at_ns,
@@ -10807,6 +10847,7 @@ impl Cluster {
             edge_pause_ppm: self.switch.config().edge_pause_ppm,
             edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
             deadline: None,
+            has_cluster_checkpoints: !self.checkpoints.is_empty(),
         };
         let actions =
             self.switch
@@ -11175,6 +11216,7 @@ impl Cluster {
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                     deadline,
+                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
                 };
                 match self.switch.fire_next_pinned_fault_with(
                     self.cluster_ns,
@@ -12137,6 +12179,7 @@ impl Cluster {
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
                     deadline: None,
+                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
                 };
                 self.switch.fire_due_timed_faults_with(
                     up_to_ns,

@@ -3595,6 +3595,13 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         let kf_mid = cl_full
             .keyframe(&mut kf_pages, None, &[None, None])
             .expect("capture mid-run keyframe after fast restart 1");
+        let drv_cut_ns = kf_mid.nodes[1].cluster_ns;
+        let drv_cut_step = kf_mid.nodes[1].step_base
+            + kf_mid.nodes[1]
+                .keyframe
+                .as_ref()
+                .expect("drv keyframe at mid-run")
+                .step;
 
         let mut obs_suffix_orig = CaptureObserver {
             records: vec![Vec::new(); 2],
@@ -3637,9 +3644,11 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         // Node 1 (`drv`) stays live across `kf_mid`: `cl_full` flushes its
         // pre-keyframe + post-keyframe context switches together at shutdown,
         // while `Cluster::restore` starts `drv` with an empty switches buffer
-        // and emits only post-keyframe switches. Assert byte-for-byte equality
-        // on all non-Switches records AND verify decoded post-keyframe switches
-        // and wakes form the exact trailing suffix of `cl_full`'s decoded log.
+        // and emits only entries after the keyframe cut (`drv_cut_ns`). Assert
+        // byte-for-byte equality on all non-Switches records AND exact equality
+        // of the entire post-cut decoded switch and wake sequences derived
+        // independently from `kf_mid` (so dropping even the first post-cut
+        // switch or wake fails).
         let non_switch_records = |recs: &[(u64, Vec<u8>)]| -> Vec<(u64, Vec<u8>)> {
             recs.iter()
                 .filter(|(_, raw)| !falsim_trace::switches::is_batch(raw))
@@ -3665,17 +3674,34 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         };
         let (orig_sw, orig_wakes) = decode_switches(&obs_suffix_orig.records[1]);
         let (rest_sw, rest_wakes) = decode_switches(&obs_suffix_restored.records[1]);
+        let orig_sw_post: Vec<_> = orig_sw
+            .into_iter()
+            .filter(|s| s.ns > drv_cut_ns)
+            .collect();
+        let orig_wakes_post: Vec<_> = orig_wakes
+            .into_iter()
+            .filter(|w| w.ns > drv_cut_ns)
+            .collect();
         assert!(
-            !rest_sw.is_empty(),
-            "restored node 1 must emit post-keyframe switch entries"
+            !orig_sw_post.is_empty(),
+            "expected post-keyframe switches on node 1 after {drv_cut_ns} ns"
         );
         assert!(
-            orig_sw.ends_with(&rest_sw),
-            "decoded post-keyframe switches on node 1 must match uninterrupted run's trailing suffix"
+            !orig_wakes_post.is_empty(),
+            "expected post-keyframe wakes on node 1 after {drv_cut_ns} ns"
         );
         assert!(
-            orig_wakes.ends_with(&rest_wakes),
-            "decoded post-keyframe wakes on node 1 must match uninterrupted run's trailing suffix"
+            orig_sw_post.iter().all(|s| s.step >= drv_cut_step)
+                && orig_wakes_post.iter().all(|w| w.step >= drv_cut_step),
+            "post-cut entries must all lie at or after keyframe step {drv_cut_step}"
+        );
+        assert_eq!(
+            orig_sw_post, rest_sw,
+            "entire post-keyframe switch sequence on node 1 must match from keyframe cut {drv_cut_ns} ns"
+        );
+        assert_eq!(
+            orig_wakes_post, rest_wakes,
+            "entire post-keyframe wake sequence on node 1 must match from keyframe cut {drv_cut_ns} ns"
         );
         assert_eq!(
             obs_suffix_orig.net, obs_suffix_restored.net,
