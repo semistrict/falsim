@@ -32,20 +32,33 @@ class TestWeakeningTests(unittest.TestCase):
         flags = test_weakening.analyze_diff(ignore_existing)
         self.assertEqual([f.rule for f in flags], ["test-ignored"])
 
-        # Replacing `it("ok", f)` with `it.skip("ok", f)` must be caught!
-        js_skip_existing = "\n".join(
+        # Replacing `it("ok", f)` with `it.skip("ok", f)` must be caught even
+        # when a new active test is added immediately adjacent to it!
+        js_skip_with_adjacent_new = "\n".join(
             [
                 "diff --git a/ui/src/server/local-only.test.ts b/ui/src/server/local-only.test.ts",
                 "--- a/ui/src/server/local-only.test.ts",
                 "+++ b/ui/src/server/local-only.test.ts",
-                "@@ -10,1 +10,1 @@",
+                "@@ -10,1 +10,2 @@",
                 '-it("ok", f);',
                 '+it.skip("ok", f);',
+                '+it("new", f2);',
             ]
         )
-        js_rules = {f.rule for f in test_weakening.analyze_diff(js_skip_existing)}
+        js_rules = {f.rule for f in test_weakening.analyze_diff(js_skip_with_adjacent_new)}
         self.assertIn("test-ignored", js_rules)
-        self.assertIn("test-removed", js_rules)
+
+        # Adding a brand-new skipped test that did not exist before is allowed.
+        js_brand_new_skip = "\n".join(
+            [
+                "diff --git a/ui/src/server/local-only.test.ts b/ui/src/server/local-only.test.ts",
+                "--- a/ui/src/server/local-only.test.ts",
+                "+++ b/ui/src/server/local-only.test.ts",
+                "@@ -10,0 +11,1 @@",
+                '+it.skip("brand_new_todo", f);',
+            ]
+        )
+        self.assertEqual(test_weakening.analyze_diff(js_brand_new_skip), [])
 
         new_panic_test = "\n".join(
             [
@@ -125,6 +138,22 @@ class TestWeakeningTests(unittest.TestCase):
             ),
             [],
         )
+
+        # Replacing CHECKED_SUFFIXES with set(), narrowed frozenset(...), or dynamic expression must fail.
+        for weakened in (
+            'CHECKED_SUFFIXES = set()\nSKIP_DIRS = {".git", ".venv"}\n',
+            'CHECKED_SUFFIXES = frozenset({".md"})\nSKIP_DIRS = {".git", ".venv"}\n',
+            'CHECKED_SUFFIXES = compute_suffixes()\nSKIP_DIRS = {".git", ".venv"}\n',
+        ):
+            w_flags = test_weakening.analyze_diff(
+                diff_prose,
+                old_file=lambda _p: old_src,
+                new_file=lambda _p: weakened,
+            )
+            self.assertTrue(
+                any(f.rule == "scope-reduced" for f in w_flags),
+                f"expected scope-reduced for {weakened!r}, got {w_flags}",
+            )
 
     def test_trailer_requires_nonblank_reason_on_same_line(self) -> None:
         self.assertIsNotNone(

@@ -139,32 +139,81 @@ function isPidAlive(pid) {
 }
 
 /**
- * Exclusively acquires `runningMarker` with `wx`. Returns `{ acquired: true }`
- * when this process owns the lock, or `{ acquired: false, ownerPid }` when
- * another live setup process owns it. Stale markers from dead PIDs are cleared.
+ * Atomically publishes `pid` to `runningMarker` by staging the complete file
+ * first and linking it into place (`linkSync` fails with `EEXIST` without ever
+ * exposing an empty file). Stale-PID recovery is serialized with an exclusive
+ * directory lock (`mkdirSync`) so two cleaners cannot unlink a new owner's
+ * marker. Ambiguous/unreadable markers fail closed.
  */
 export function acquireRunningMarker(runningMarker, pid = process.pid) {
-  NodeFS.mkdirSync(NodePath.dirname(runningMarker), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const dir = NodePath.dirname(runningMarker);
+  NodeFS.mkdirSync(dir, { recursive: true });
+  const stagePath = NodePath.join(
+    dir,
+    `.setup-running.${pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
+  );
+  NodeFS.writeFileSync(stagePath, `${pid}\n`);
+
+  const tryLink = () => {
     try {
-      NodeFS.writeFileSync(runningMarker, `${pid}\n`, { flag: "wx" });
-      return { acquired: true, ownerPid: pid };
+      NodeFS.linkSync(stagePath, runningMarker);
+      return true;
     } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      let existingPid = Number.NaN;
+      if (err?.code === "EEXIST") return false;
+      throw err;
+    }
+  };
+
+  try {
+    if (tryLink()) {
+      return { acquired: true, ownerPid: pid };
+    }
+
+    let raw = "";
+    try {
+      raw = NodeFS.readFileSync(runningMarker, "utf8").trim();
+    } catch {
+      return { acquired: false, ownerPid: null };
+    }
+    const existingPid = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
+    if (!Number.isInteger(existingPid) || existingPid <= 0 || isPidAlive(existingPid)) {
+      return {
+        acquired: false,
+        ownerPid: Number.isInteger(existingPid) && existingPid > 0 ? existingPid : null,
+      };
+    }
+
+    // Serialize stale recovery so a second cleaner cannot unlink a newly acquired marker.
+    const recoveryLockDir = `${runningMarker}.recovering`;
+    try {
+      NodeFS.mkdirSync(recoveryLockDir);
+    } catch (err) {
+      if (err?.code === "EEXIST") return { acquired: false, ownerPid: null };
+      throw err;
+    }
+    try {
+      let currentRaw = "";
       try {
-        existingPid = Number.parseInt(NodeFS.readFileSync(runningMarker, "utf8").trim(), 10);
+        currentRaw = NodeFS.readFileSync(runningMarker, "utf8").trim();
       } catch {
-        // Marker vanished between EEXIST and read; retry acquisition.
-        continue;
+        // Marker vanished; try acquiring cleanly.
+        return tryLink() ? { acquired: true, ownerPid: pid } : { acquired: false, ownerPid: null };
       }
-      if (isPidAlive(existingPid)) {
-        return { acquired: false, ownerPid: existingPid };
+      const currentPid = /^\d+$/.test(currentRaw) ? Number.parseInt(currentRaw, 10) : Number.NaN;
+      if (!Number.isInteger(currentPid) || currentPid <= 0 || isPidAlive(currentPid)) {
+        return {
+          acquired: false,
+          ownerPid: Number.isInteger(currentPid) && currentPid > 0 ? currentPid : null,
+        };
       }
       NodeFS.rmSync(runningMarker, { force: true });
+      return tryLink() ? { acquired: true, ownerPid: pid } : { acquired: false, ownerPid: null };
+    } finally {
+      NodeFS.rmSync(recoveryLockDir, { recursive: true, force: true });
     }
+  } finally {
+    NodeFS.rmSync(stagePath, { force: true });
   }
-  return { acquired: false, ownerPid: null };
 }
 
 async function runSetup(argv = process.argv.slice(2)) {
@@ -196,19 +245,20 @@ async function runSetup(argv = process.argv.slice(2)) {
   process.on("exit", (code) => {
     if (!ownsMarker) return;
     ownsMarker = false;
+    let stillOwned = false;
+    try {
+      const recorded = Number.parseInt(NodeFS.readFileSync(runningMarker, "utf8").trim(), 10);
+      stillOwned = recorded === process.pid;
+    } catch {
+      stillOwned = false;
+    }
+    if (!stillOwned) return;
     if (code === 0) {
       NodeFS.writeFileSync(doneMarker, "");
     } else {
       NodeFS.writeFileSync(failedMarker, `Setup exited with code ${code}.\n${failureDetail}\n`);
     }
-    try {
-      const recorded = Number.parseInt(NodeFS.readFileSync(runningMarker, "utf8").trim(), 10);
-      if (recorded === process.pid) {
-        NodeFS.rmSync(runningMarker, { force: true });
-      }
-    } catch {
-      // Marker already removed.
-    }
+    NodeFS.rmSync(runningMarker, { force: true });
   });
 
   let cancelSignal;

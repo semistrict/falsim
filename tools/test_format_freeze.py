@@ -31,6 +31,19 @@ class FormatFreezeTests(unittest.TestCase):
             )
             self.assertGreater(val, 0)
 
+        # Lowering coverage.rs VERSION (while leaving byte offset HDR_VERSION intact) must fail.
+        cov_path = "crates/falsim-vmm/src/coverage.rs"
+        cov_src = format_freeze.read_worktree_file(cov_path)
+        assert cov_src is not None
+        cov_lowered = cov_src.replace("pub const VERSION: u32 = 3;", "pub const VERSION: u32 = 2;", 1)
+        self.assertNotEqual(cov_src, cov_lowered)
+        cov_issues = format_freeze.check_version_constants(
+            lambda p: cov_src if p == cov_path else None,
+            lambda p: cov_lowered if p == cov_path else None,
+        )
+        self.assertEqual(len(cov_issues), 1)
+        self.assertIn("VERSION: version-lowered (3 -> 2)", cov_issues[0])
+
     def test_corpus_append_only_allows_additions_and_rejects_edits_or_deletes(self) -> None:
         base = {
             "crates/falsim-core/tests/formats/manifest-6.json": "aaa",

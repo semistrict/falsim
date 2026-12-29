@@ -45,6 +45,7 @@ class Language:
     assertion: re.Pattern[str]
     ignored: re.Pattern[str]
     test: re.Pattern[str]
+    definition: re.Pattern[str]
 
 
 JS_TS_LANG = Language(
@@ -53,6 +54,7 @@ JS_TS_LANG = Language(
     ignored=re.compile(r"\b(?:it|test|describe)\.skip\s*\("),
     # `.skip(` is NOT an active test declaration.
     test=re.compile(r"^\s*(?:it|test)(?!\.skip\b)(?:\.\w+)*\s*[(<]"),
+    definition=re.compile(r"""^\s*(?:it|test|describe)(?:\.\w+)*\s*\(\s*(['"`])(?P<name>[^'"`]+)\1"""),
 )
 
 LANGUAGES: dict[str, Language] = {
@@ -61,12 +63,14 @@ LANGUAGES: dict[str, Language] = {
         assertion=re.compile(r"\b(?:assert|assert_eq|assert_ne|assert_matches|debug_assert\w*)!"),
         ignored=re.compile(r"#\[\s*(?:ignore|should_panic)\b|cfg_attr\(.*\bignore\b"),
         test=re.compile(r"#\[\s*(?:[\w:]+::)?test(?:\s*\(|\s*\])"),
+        definition=re.compile(r"\bfn\s+(?P<name>\w+)"),
     ),
     ".py": Language(
         comments=("#",),
         assertion=re.compile(r"^\s*assert\s|\bself\.assert\w+\s*\("),
         ignored=re.compile(r"@unittest\.skip|\.skipTest\(|pytest\.mark\.(?:skip|xfail)"),
         test=re.compile(r"^\s*(?:async\s+)?def\s+test_\w+\s*\("),
+        definition=re.compile(r"^\s*(?:async\s+)?def\s+(?P<name>\w+)"),
     ),
     ".ts": JS_TS_LANG,
     ".tsx": JS_TS_LANG,
@@ -78,6 +82,7 @@ LANGUAGES: dict[str, Language] = {
         assertion=re.compile(r"\bt\.(?:Fatal|Error)\w*\(|\b(?:assert|require)\.\w+\("),
         ignored=re.compile(r"\bt\.Skip\w*\("),
         test=re.compile(r"^func\s+Test\w+\s*\("),
+        definition=re.compile(r"^func\s+(?P<name>\w+)"),
     ),
 }
 
@@ -186,8 +191,31 @@ def _group_contiguous_runs(lines: Sequence[DiffLine]) -> list[list[DiffLine]]:
     return runs
 
 
+def _eval_string_collection(expr: ast.expr | None) -> set[str] | None:
+    """Evaluates static set/list/tuple/frozenset string collection literals."""
+    if isinstance(expr, (ast.Set, ast.List, ast.Tuple)):
+        items: set[str] = set()
+        for elt in expr.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            items.add(elt.value)
+        return items
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in ("set", "frozenset", "list", "tuple")
+        and not expr.keywords
+    ):
+        if len(expr.args) == 0:
+            return set()
+        if len(expr.args) == 1:
+            return _eval_string_collection(expr.args[0])
+    return None
+
+
 def _extract_string_set_assignment(source: str | None, var_name: str) -> set[str] | None:
-    """Parses a top-level `VAR = {"a", "b"}` or `VAR = [...]` literal via AST."""
+    """Parses a top-level string collection assignment (`set()`, `frozenset(...)`,
+    `{...}`, `[...]`, `(...)`) via AST. Returns None if missing or dynamic."""
     if not source:
         return None
     try:
@@ -203,14 +231,75 @@ def _extract_string_set_assignment(source: str | None, var_name: str) -> set[str
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             target_name = stmt.target.id
             value = stmt.value
-        if target_name != var_name or not isinstance(value, (ast.Set, ast.List, ast.Tuple)):
+        if target_name != var_name:
             continue
-        items: set[str] = set()
-        for elt in value.elts:
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                items.add(elt.value)
-        return items
+        return _eval_string_collection(value)
     return None
+
+
+def _defined_names_in_lines(lines: Sequence[DiffLine]) -> set[str]:
+    names: set[str] = set()
+    for ln in lines:
+        c = _code_text(ln)
+        if c is not None:
+            m = c[0].definition.search(c[1])
+            if m:
+                names.add(m.group("name"))
+    return names
+
+
+def _is_newly_added_ignored_test(
+    run: Sequence[DiffLine],
+    idx: int,
+    removed_names: set[str],
+    old_file_names: dict[str, set[str]],
+    old_file: Callable[[str], str | None],
+) -> bool:
+    """Returns True ONLY when `run[idx]` ignores/skips a brand-new test whose
+    name did not exist in `removed` or in the pre-change file."""
+    ln = run[idx]
+    c = _code_text(ln)
+    if c is None:
+        return False
+    lang, text = c
+
+    def _existed_before(name: str) -> bool:
+        if name in removed_names:
+            return True
+        if ln.path not in old_file_names:
+            prev_text = old_file(ln.path) or ""
+            prev_lines = [DiffLine(ln.path, 0, raw) for raw in prev_text.splitlines()]
+            old_file_names[ln.path] = _defined_names_in_lines(prev_lines)
+        return name in old_file_names[ln.path]
+
+    # Inline skip declaration on the same line (e.g. `it.skip("brand new", ...)`).
+    own_def = lang.definition.search(text)
+    if own_def:
+        return not _existed_before(own_def.group("name"))
+
+    # Attribute/decorator-style ignore (`#[ignore]`, `#[should_panic]`, `@unittest.skip`,
+    # `@pytest.mark.skip`): inspect the immediately owned definition in the same run.
+    definitions = [
+        j
+        for j, cand in enumerate(run)
+        if (cc := _code_text(cand)) is not None and cc[0].definition.search(cc[1])
+    ]
+    if text.startswith(("#[", "@")):
+        own = next((d for d in definitions if d > idx), None)
+    else:
+        own = next((d for d in reversed(definitions) if d < idx), None)
+    if own is None:
+        return False
+    start = max((d + 1 for d in definitions if d < own), default=0)
+    own_code = _code_text(run[own])
+    assert own_code is not None
+    own_match = own_code[0].definition.search(own_code[1])
+    assert own_match is not None
+    has_test_header = any(
+        (hc := _code_text(h)) is not None and bool(hc[0].test.search(hc[1]))
+        for h in run[start : own + 1]
+    )
+    return has_test_header and not _existed_before(own_match.group("name"))
 
 
 def analyze_diff(
@@ -241,22 +330,21 @@ def analyze_diff(
 
     flags: list[Flag] = []
 
-    # 1. Newly added ignore/skip/xfail attributes on existing tests.
-    # Only exempt a contiguous run when it introduces an active test declaration
-    # (never exempting `.skip(...)` itself, since JS_TS_LANG.test excludes `.skip`).
+    # 1. Newly added ignore/skip/xfail attributes on existing tests (checked
+    # individually per test definition so an adjacent new test never hides a
+    # skipped existing test).
+    removed_names = _defined_names_in_lines(removed)
+    old_file_names: dict[str, set[str]] = {}
     for run in _group_contiguous_runs(net_added):
-        run_has_new_active_test = any(
-            (c := _code_text(ln)) is not None and bool(c[0].test.search(c[1]))
-            for ln in run
-        )
-        if run_has_new_active_test:
-            continue
-        for ln in run:
+        for idx, ln in enumerate(run):
             if not TEST_FILE_RE.search(ln.path) and not ln.path.endswith(".rs"):
                 continue
             c = _code_text(ln)
-            if c is not None and c[0].ignored.search(c[1]):
-                flags.append(Flag("test-ignored", ln.path, ln.number, ln.text.strip()))
+            if c is None or not c[0].ignored.search(c[1]):
+                continue
+            if _is_newly_added_ignored_test(run, idx, removed_names, old_file_names, old_file):
+                continue
+            flags.append(Flag("test-ignored", ln.path, ln.number, ln.text.strip()))
 
     # 2. Net active test removal across the diff.
     tests_removed = [
@@ -308,7 +396,8 @@ def analyze_diff(
         )
 
     # 4. Guardrail scope reductions: compare actual SKIP_DIRS and CHECKED_SUFFIXES
-    # assignments between base and head revisions.
+    # assignments between base and head revisions (fail-closed if an existing
+    # collection becomes dynamic or disappears).
     touched_guardrails = {
         ln.path for ln in (*removed, *added) if ln.path in GUARDRAIL_SCOPE_FILES
     }
@@ -317,28 +406,48 @@ def analyze_diff(
         new_src = new_file(rel_path)
         old_skip = _extract_string_set_assignment(old_src, "SKIP_DIRS")
         new_skip = _extract_string_set_assignment(new_src, "SKIP_DIRS")
-        if old_skip is not None and new_skip is not None:
-            for added_dir in sorted(new_skip - old_skip):
+        if old_skip is not None:
+            if new_skip is None:
                 flags.append(
                     Flag(
                         "scope-reduced",
                         rel_path,
                         1,
-                        f"added {added_dir!r} to SKIP_DIRS",
+                        "SKIP_DIRS was removed or is no longer a statically checkable string collection",
                     )
                 )
+            else:
+                for added_dir in sorted(new_skip - old_skip):
+                    flags.append(
+                        Flag(
+                            "scope-reduced",
+                            rel_path,
+                            1,
+                            f"added {added_dir!r} to SKIP_DIRS",
+                        )
+                    )
         old_suffixes = _extract_string_set_assignment(old_src, "CHECKED_SUFFIXES")
         new_suffixes = _extract_string_set_assignment(new_src, "CHECKED_SUFFIXES")
-        if old_suffixes is not None and new_suffixes is not None:
-            for dropped in sorted(old_suffixes - new_suffixes):
+        if old_suffixes is not None:
+            if new_suffixes is None:
                 flags.append(
                     Flag(
                         "scope-reduced",
                         rel_path,
                         1,
-                        f"removed {dropped!r} from CHECKED_SUFFIXES",
+                        "CHECKED_SUFFIXES was removed or is no longer a statically checkable string collection",
                     )
                 )
+            else:
+                for dropped in sorted(old_suffixes - new_suffixes):
+                    flags.append(
+                        Flag(
+                            "scope-reduced",
+                            rel_path,
+                            1,
+                            f"removed {dropped!r} from CHECKED_SUFFIXES",
+                        )
+                    )
 
     return flags
 

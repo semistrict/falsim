@@ -93,8 +93,17 @@ describe("setup-worktree", () => {
       NodeFS.mkdirSync(wt, { recursive: true });
       NodeFS.writeFileSync(NodePath.join(root, ".env"), "A=1\n");
 
-      // Active PID holding setup-running must not be clobbered by a second invocation.
       const runningPath = NodePath.join(wt, ".t3", "setup-running");
+      // Empty/ambiguous running marker must fail closed rather than stealing ownership.
+      NodeFS.mkdirSync(NodePath.dirname(runningPath), { recursive: true });
+      NodeFS.writeFileSync(runningPath, "");
+      assert.deepEqual(acquireRunningMarker(runningPath, process.pid), {
+        acquired: false,
+        ownerPid: null,
+      });
+      NodeFS.rmSync(runningPath, { force: true });
+
+      // Active PID holding setup-running must not be clobbered by a second invocation.
       assert.deepEqual(acquireRunningMarker(runningPath, process.pid), {
         acquired: true,
         ownerPid: process.pid,

@@ -50,7 +50,7 @@ MONOTONIC_CURRENT_CONSTS: list[tuple[str, str]] = [
     ("crates/falsim-trace/src/manifest.rs", "MANIFEST_VERSION"),
     ("crates/falsim-trace/src/net_log.rs", "NET_LOG_VERSION"),
     ("crates/falsim-trace/src/cluster.rs", "CLUSTER_MANIFEST_VERSION"),
-    ("crates/falsim-vmm/src/coverage.rs", "HDR_VERSION"),
+    ("crates/falsim-vmm/src/coverage.rs", "VERSION"),
     ("crates/falsim-vmm/src/coverage.rs", "SYSCALL_COV_VERSION"),
     ("crates/falsim-vmm/src/pv.rs", "INTERFACE_VERSION"),
 ]
