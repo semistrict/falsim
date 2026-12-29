@@ -506,30 +506,31 @@ static inline void falsim_probe_max_at(unsigned char **cached, const char *name,
 
 	if (!e)
 		return;
+	uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS), __ATOMIC_RELAXED);
 	uint64_t *hits = falsim_cov_u64(e, FALSIM_SITE_HITS);
+	uint64_t *calls = falsim_cov_u64(e, FALSIM_SITE_CALLS);
 	uint64_t cur = __atomic_load_n(hits, __ATOMIC_RELAXED);
 
 	while (value > cur) {
 		if (__atomic_compare_exchange_n(hits, &cur, value, 0, __ATOMIC_RELAXED,
 						__ATOMIC_RELAXED)) {
-			uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS),
-						       __ATOMIC_RELAXED);
-			__atomic_store_n(falsim_cov_u64(e, FALSIM_SITE_CALLS), now,
-					 __ATOMIC_RELAXED);
+			uint64_t ts = __atomic_load_n(calls, __ATOMIC_RELAXED);
+
+			while (now > ts &&
+			       !__atomic_compare_exchange_n(calls, &ts, now, 0, __ATOMIC_RELAXED,
+							    __ATOMIC_RELAXED))
+				;
 			__atomic_store_n(e + FALSIM_SITE_STATE, 1u, __ATOMIC_RELEASE);
 			return;
 		}
 	}
 	if (cur == 0 && __atomic_load_n(e + FALSIM_SITE_STATE, __ATOMIC_ACQUIRE) == 0) {
-		unsigned char zero = 0;
+		uint64_t ts = __atomic_load_n(calls, __ATOMIC_RELAXED);
 
-		if (__atomic_compare_exchange_n(e + FALSIM_SITE_STATE, &zero, 1u, 0,
-						__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-			uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS),
-						       __ATOMIC_RELAXED);
-			__atomic_store_n(falsim_cov_u64(e, FALSIM_SITE_CALLS), now,
-					 __ATOMIC_RELAXED);
-		}
+		if (ts == 0)
+			(void)__atomic_compare_exchange_n(calls, &ts, now, 0, __ATOMIC_RELAXED,
+							  __ATOMIC_RELAXED);
+		__atomic_store_n(e + FALSIM_SITE_STATE, 1u, __ATOMIC_RELEASE);
 	}
 }
 

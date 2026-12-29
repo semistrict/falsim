@@ -139,11 +139,15 @@ struct falsim_shared {
 	u32 io_head;
 	u32 io_lost;
 	/*
-	 * Interface 8 reserves 3292..3648 for monitor setup writes (legacy PV
-	 * net/fb/hid/blk/cov offsets up to 3648) so setup never writes past
-	 * falsim_shared into adjacent .bss.
+	 * Interface 8 reserves 3292..3632 for monitor setup writes (legacy PV
+	 * net/fb/hid/blk offsets), followed by the /dev/falsim-cov coverage
+	 * region's guest physical address and byte size (written during
+	 * PORT_SETUP; both zero when the machine has no coverage region).
 	 */
-	u8 reserved_monitor[3648 - 3292];
+	u8 reserved_monitor[3632 - 3292];
+	u64 cov_addr;		/* physical address of /dev/falsim-cov */
+	u32 cov_size;		/* byte size of /dev/falsim-cov */
+	u32 cov_pad;
 	/*
 	 * Zero-exit presence-only syscall coverage table published by the
 	 * guest kernel before setup (all zero on kernels before syscall cov).
@@ -199,6 +203,8 @@ struct falsim_shared {
 };
 static_assert(sizeof(struct falsim_shared) == PAGE_SIZE);
 static_assert(offsetof(struct falsim_shared, io_lost) == 3288);
+static_assert(offsetof(struct falsim_shared, cov_addr) == 3632);
+static_assert(offsetof(struct falsim_shared, cov_size) == 3640);
 static_assert(offsetof(struct falsim_shared, syscall_cov_buf) == 3648);
 static_assert(offsetof(struct falsim_shared, syscall_cov_size) == 3656);
 static_assert(offsetof(struct falsim_shared, syscall_cov_arch) == 3660);
@@ -330,6 +336,7 @@ extern bool falsim_running;
 void falsim_common_init_shared(void);
 void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 		 const void *a, size_t alen, const void *b, size_t blen);
+int falsim_emit_trylock_mark(u32 pid, u32 tid, const void *buf, size_t len);
 u64 falsim_common_clock_read(void);
 bool falsim_common_set_timer(u64 delta);
 void falsim_common_dispatch_pending(u32 pending);

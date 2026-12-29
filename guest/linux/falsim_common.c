@@ -29,6 +29,7 @@
 #include <linux/futex.h>
 #include <linux/hardirq.h>
 #include <linux/init.h>
+#include <linux/kprobes.h>
 #include <linux/kstrtox.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -179,36 +180,58 @@ struct falsim_io_record {
 } __packed;
 
 /*
- * Attempts to append one record without touching `io_lost` when full.
- * Interrupts are off, and io_head moves only once the record is whole, so
- * the monitor never sees a record half written.
+ * Inline non-traceable byte copy used inside io_head and fail-emit critical
+ * sections so a kprobe/fentry on memcpy() can never fire inside buffer writes.
  */
-static bool falsim_io_try_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
-				     const void *data, size_t len)
+static __always_inline void falsim_copy_notrace(void *dst, const void *src,
+						size_t n)
+{
+	u8 *d = dst;
+	const u8 *s = src;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		WRITE_ONCE(d[i], s[i]);
+}
+
+/*
+ * Attempts to append one record without touching `io_lost` when full.
+ * Interrupts are off and io_head is published via try_cmpxchg() so even if a
+ * nested synchronous exit drained io_head to 0 mid-copy, the append retries at
+ * the new head instead of publishing stale already-drained records.
+ */
+static notrace bool falsim_io_try_append_raw(u8 kind, u32 tid, u64 ino, u32 dev,
+					     const void *data, size_t len)
 {
 	struct falsim_io_record *rec;
 	unsigned long irqflags;
 	u32 head, size;
+	int attempt;
 
 	len = min_t(size_t, len, PATH_MAX);
 	size = sizeof(*rec) + len;
 	local_irq_save(irqflags);
-	head = READ_ONCE(falsim_shared.io_head);
-	if (head + size > FALSIM_IO_BUF_SIZE) {
-		local_irq_restore(irqflags);
-		return false;
+	for (attempt = 0; attempt < 4; attempt++) {
+		head = READ_ONCE(falsim_shared.io_head);
+		if (head + size > FALSIM_IO_BUF_SIZE) {
+			local_irq_restore(irqflags);
+			return false;
+		}
+		rec = (struct falsim_io_record *)(falsim_io_buf + head);
+		rec->len = size;
+		rec->kind = kind;
+		rec->pad = 0;
+		rec->tid = tid;
+		rec->ino = ino;
+		rec->dev = dev;
+		falsim_copy_notrace(rec->data, data, len);
+		if (try_cmpxchg(&falsim_shared.io_head, &head, head + size)) {
+			local_irq_restore(irqflags);
+			return true;
+		}
 	}
-	rec = (struct falsim_io_record *)(falsim_io_buf + head);
-	rec->len = size;
-	rec->kind = kind;
-	rec->pad = 0;
-	rec->tid = tid;
-	rec->ino = ino;
-	rec->dev = dev;
-	memcpy(rec->data, data, len);
-	WRITE_ONCE(falsim_shared.io_head, head + size);
 	local_irq_restore(irqflags);
-	return true;
+	return false;
 }
 
 /*
@@ -251,13 +274,15 @@ static u32 falsim_syscalls_since_exit;
  * Appends a buffered trace event (up to FALSIM_PAYLOAD_MAX payload bytes)
  * into falsim_io_buf without taking a PORT_EMIT VM exit.
  */
-static bool falsim_io_try_append_event(u16 kind, u16 flags, u32 pid, u32 tid,
-				       u32 aux, const void *a, size_t alen,
-				       const void *b, size_t blen)
+static notrace bool falsim_io_try_append_event(u16 kind, u16 flags, u32 pid,
+					       u32 tid, u32 aux, const void *a,
+					       size_t alen, const void *b,
+					       size_t blen)
 {
 	struct falsim_io_record *rec;
 	unsigned long irqflags;
 	u32 head, size;
+	int attempt;
 	struct {
 		u16 kind;
 		u16 flags;
@@ -265,30 +290,35 @@ static bool falsim_io_try_append_event(u16 kind, u16 flags, u32 pid, u32 tid,
 	} __packed hdr;
 
 	size = sizeof(*rec) + sizeof(hdr) + alen + blen;
-	local_irq_save(irqflags);
-	head = READ_ONCE(falsim_shared.io_head);
-	if (head + size > FALSIM_IO_BUF_SIZE) {
-		local_irq_restore(irqflags);
-		return false;
-	}
-	rec = (struct falsim_io_record *)(falsim_io_buf + head);
-	rec->len = size;
-	rec->kind = FALSIM_IO_EVENT;
-	rec->pad = 0;
-	rec->tid = tid;
-	rec->ino = READ_ONCE(falsim_shared.now);
-	rec->dev = pid;
 	hdr.kind = kind;
 	hdr.flags = flags;
 	hdr.aux = aux;
-	memcpy(rec->data, &hdr, sizeof(hdr));
-	if (alen)
-		memcpy(rec->data + sizeof(hdr), a, alen);
-	if (blen)
-		memcpy(rec->data + sizeof(hdr) + alen, b, blen);
-	WRITE_ONCE(falsim_shared.io_head, head + size);
+	local_irq_save(irqflags);
+	for (attempt = 0; attempt < 4; attempt++) {
+		head = READ_ONCE(falsim_shared.io_head);
+		if (head + size > FALSIM_IO_BUF_SIZE) {
+			local_irq_restore(irqflags);
+			return false;
+		}
+		rec = (struct falsim_io_record *)(falsim_io_buf + head);
+		rec->len = size;
+		rec->kind = FALSIM_IO_EVENT;
+		rec->pad = 0;
+		rec->tid = tid;
+		rec->ino = READ_ONCE(falsim_shared.now);
+		rec->dev = pid;
+		falsim_copy_notrace(rec->data, &hdr, sizeof(hdr));
+		if (alen)
+			falsim_copy_notrace(rec->data + sizeof(hdr), a, alen);
+		if (blen)
+			falsim_copy_notrace(rec->data + sizeof(hdr) + alen, b, blen);
+		if (try_cmpxchg(&falsim_shared.io_head, &head, head + size)) {
+			local_irq_restore(irqflags);
+			return true;
+		}
+	}
 	local_irq_restore(irqflags);
-	return true;
+	return false;
 }
 
 static bool falsim_event_is_bufferable(u16 kind)
@@ -309,13 +339,20 @@ static bool falsim_event_is_bufferable(u16 kind)
 }
 
 /*
+ * Re-entrancy guard for the single static falsim_buf used by falsim_emit().
+ * Prevents a BPF kfunc or probe invoked from an unexpected nested context from
+ * clobbering an in-flight record.
+ */
+static atomic_t falsim_emit_busy = ATOMIC_INIT(0);
+
+/*
  * Write one record to the monitor. The record is assembled in a single
  * static buffer with interrupts off: the vCPU is the only CPU, and nothing
  * in this kernel raises an NMI, so nothing else can touch the buffer
  * between the copy and the emit exit.
  */
-void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
-		 const void *a, size_t alen, const void *b, size_t blen)
+notrace void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
+			 const void *a, size_t alen, const void *b, size_t blen)
 {
 	struct falsim_record *rec = (struct falsim_record *)falsim_buf;
 	unsigned long irqflags;
@@ -342,6 +379,10 @@ void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 	}
 
 	local_irq_save(irqflags);
+	if (atomic_cmpxchg(&falsim_emit_busy, 0, 1) != 0) {
+		local_irq_restore(irqflags);
+		return;
+	}
 	rec->len = sizeof(*rec) + alen + blen;
 	rec->kind = kind;
 	rec->flags = flags;
@@ -354,9 +395,57 @@ void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 		memcpy(rec->data + alen, b, blen);
 	falsim_arch_emit(__pa_symbol(falsim_buf));
 	WRITE_ONCE(falsim_syscalls_since_exit, 0);
+	atomic_set(&falsim_emit_busy, 0);
 	local_irq_restore(irqflags);
 	falsim_arch_after_emit();
 }
+NOKPROBE_SYMBOL(falsim_emit);
+
+/*
+ * Dedicated buffer and re-entrancy guard for BPF invariant-failure marks so a
+ * nested BPF failure fired while falsim_emit() holds falsim_buf still delivers
+ * synchronously instead of failing with -EBUSY.
+ */
+static u8 falsim_bpf_mark_buf[512] __aligned(PAGE_SIZE);
+static atomic_t falsim_bpf_mark_busy = ATOMIC_INIT(0);
+
+/*
+ * Non-blocking, re-entrancy-safe FALSIM_EV_MARK emitter for BPF kfuncs.
+ * Returns -ENODEV outside Falsim, -EINVAL for empty payloads, or -EBUSY only
+ * if bpf_falsim_fail*() itself is entered recursively.
+ */
+notrace int falsim_emit_trylock_mark(u32 pid, u32 tid, const void *buf, size_t len)
+{
+	struct falsim_record *rec = (struct falsim_record *)falsim_bpf_mark_buf;
+	const size_t max_payload = sizeof(falsim_bpf_mark_buf) - sizeof(*rec);
+	unsigned long irqflags;
+
+	if (!falsim_running)
+		return -ENODEV;
+	if (!buf || !len)
+		return -EINVAL;
+	len = min(len, max_payload);
+
+	local_irq_save(irqflags);
+	if (atomic_cmpxchg(&falsim_bpf_mark_busy, 0, 1) != 0) {
+		local_irq_restore(irqflags);
+		return -EBUSY;
+	}
+	rec->len = sizeof(*rec) + len;
+	rec->kind = FALSIM_EV_MARK;
+	rec->flags = 0;
+	rec->pid = pid;
+	rec->tid = tid;
+	rec->aux = 0;
+	falsim_copy_notrace(rec->data, buf, len);
+	falsim_arch_emit(__pa_symbol(falsim_bpf_mark_buf));
+	WRITE_ONCE(falsim_syscalls_since_exit, 0);
+	atomic_set(&falsim_bpf_mark_busy, 0);
+	local_irq_restore(irqflags);
+	falsim_arch_after_emit();
+	return 0;
+}
+NOKPROBE_SYMBOL(falsim_emit_trylock_mark);
 
 /*
  * The kernel's "cycle counter" for entropy collection. Reading the virtual
@@ -656,12 +745,13 @@ static void falsim_sched_fuzz_reseed(const u8 *buf, size_t len)
  * still, so the loop uses up none of its slice, and no timer or interrupt
  * comes due for the thread it waits on.
  */
-void falsim_yield(void)
+notrace void falsim_yield(void)
 {
 	WRITE_ONCE(falsim_syscalls_since_exit, 0);
 	if (falsim_running)
 		falsim_arch_yield();
 }
+NOKPROBE_SYMBOL(falsim_yield);
 
 /*
  * Inspection: in a run forked from a recording, the monitor asks what the
@@ -3032,11 +3122,12 @@ static ssize_t falsim_mark_write(struct file *file, const char __user *buf,
 	return falsim_write(file, buf, len, FALSIM_EV_MARK, 0);
 }
 
-void falsim_mark(const void *a, size_t alen, const void *b, size_t blen)
+notrace void falsim_mark(const void *a, size_t alen, const void *b, size_t blen)
 {
 	falsim_emit(FALSIM_EV_MARK, 0, current->tgid, current->pid, 0, a, alen,
 		    b, blen);
 }
+NOKPROBE_SYMBOL(falsim_mark);
 
 /*
  * /dev/sysgenid: read-only 4-byte VM generation counter page (Linux SysGenID /

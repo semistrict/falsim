@@ -60,7 +60,7 @@ use crate::coverage::{
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE4";
+const FRAME_MAGIC: [u8; 4] = *b"FLE5";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -331,11 +331,378 @@ type NodeProbe = (u16, u64);
 /// `(lo_node, lo_hash, hi_node, hi_hash, first_ns, focus_node)`.
 type CrossNodePairObs = (u16, u64, u16, u64, u64, u16);
 
+/// Encodes a `u32` as unsigned LEB128 varint into `out`.
+#[inline]
+fn push_varint_u32(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Decodes an unsigned LEB128 `u32` from `bytes` starting at `*pos`, failing
+/// closed on truncated or overflowing encodings.
+#[inline]
+fn read_varint_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        if shift == 28 && b > 0x0f {
+            return None;
+        }
+        val |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Strictly ascending SanCov edge indices first seen at cluster timestamp
+/// `at_ns`, delta-varint encoded for compact worker-to-coordinator IPC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RunPresenceBatch {
+    at_ns: u64,
+    /// Number of edge indices encoded in `delta_indices`.
+    count: u32,
+    /// Unsigned LEB128 stream: first value is `idx_0`, subsequent values are
+    /// `idx_k - idx_{k - 1}` (`>= 1`).
+    delta_indices: Vec<u8>,
+}
+
+/// Compact AFL-bucketed SanCov edge stream for one `(node, module)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RunAflEdges {
+    /// Distinct cluster timestamps referenced by index in `records`.
+    timestamps: Vec<u64>,
+    /// Number of edges encoded in `records`.
+    count: u32,
+    /// Per edge (sorted by ascending `idx`):
+    /// `delta_idx: varint`, `bucket: u8`, `ft_ts_idx: varint`, `pt_first_ts_idx: varint`.
+    records: Vec<u8>,
+}
+
+/// Compact per-`(node, module)` SanCov edge coverage sent from worker to
+/// coordinator without repeating `(node, module)` or `Feature`/`Point` tags.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RunModuleEdges {
+    node: u16,
+    module: u64,
+    /// Maximum edge index present in this batch for upfront table sizing.
+    max_index: u32,
+    /// Presence-mode batches (`bucket == 1`).
+    presence: Vec<RunPresenceBatch>,
+    /// AFL-mode encoded edges (`bucket` in `1, 2, 4, ..., 128`).
+    afl: Option<RunAflEdges>,
+}
+
+impl RunModuleEdges {
+    fn total_edges(&self) -> usize {
+        let pres: usize = self.presence.iter().map(|b| b.count as usize).sum();
+        let afl = self.afl.as_ref().map_or(0, |a| a.count as usize);
+        pres + afl
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total_edges() == 0
+    }
+
+    /// Validates the entire encoded stream before any table allocation or
+    /// `Virgin` / run-counter mutation: bounds `max_index` against the
+    /// configured SanCov counter arena (`COUNTERS_LEN`), verifies every
+    /// decoded index is `<= max_index` and strictly increasing within each
+    /// stream, checks exact counts and full byte consumption, and enforces
+    /// one-hot AFL bucket masks and valid timestamp references.
+    fn validate(&self) -> Result<()> {
+        let max_allowed = falsim_vmm::coverage::COUNTERS_LEN;
+        let has_pres = !self.presence.is_empty();
+        let has_afl = self.afl.is_some();
+        if has_pres && has_afl {
+            bail!(
+                "module ({}, {:#x}) mixes presence and AFL edge encodings",
+                self.node,
+                self.module
+            );
+        }
+        if self.is_empty() {
+            if self.max_index != 0 {
+                bail!(
+                    "empty module ({}, {:#x}) declares non-zero max_index {}",
+                    self.node,
+                    self.module,
+                    self.max_index
+                );
+            }
+            for batch in &self.presence {
+                if !batch.delta_indices.is_empty() {
+                    bail!(
+                        "empty presence batch for module ({}, {:#x}) has trailing bytes",
+                        self.node,
+                        self.module
+                    );
+                }
+            }
+            if let Some(afl) = &self.afl
+                && !afl.records.is_empty()
+            {
+                bail!(
+                    "empty AFL edge stream for module ({}, {:#x}) has trailing bytes",
+                    self.node,
+                    self.module
+                );
+            }
+            return Ok(());
+        }
+        if (self.max_index as usize) >= max_allowed {
+            bail!(
+                "module ({}, {:#x}) max_index {} exceeds SanCov arena ({max_allowed})",
+                self.node,
+                self.module,
+                self.max_index
+            );
+        }
+        let mut observed_max = 0u32;
+        let mut multi_batch_seen: Vec<u64> = if self.presence.len() > 1 {
+            vec![0u64; ((self.max_index as usize) >> 6) + 1]
+        } else {
+            Vec::new()
+        };
+        for batch in &self.presence {
+            let mut pos = 0usize;
+            let mut cur = 0u32;
+            for i in 0..batch.count {
+                let delta = read_varint_u32(&batch.delta_indices, &mut pos).ok_or_else(|| {
+                    anyhow!(
+                        "truncated or overflowing presence varint in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    )
+                })?;
+                if i == 0 {
+                    cur = delta;
+                } else {
+                    if delta == 0 {
+                        bail!(
+                            "zero presence index delta in module ({}, {:#x})",
+                            self.node,
+                            self.module
+                        );
+                    }
+                    cur = cur.checked_add(delta).ok_or_else(|| {
+                        anyhow!(
+                            "presence index overflow in module ({}, {:#x})",
+                            self.node,
+                            self.module
+                        )
+                    })?;
+                }
+                if cur > self.max_index {
+                    bail!(
+                        "presence edge index {cur} exceeds declared max_index {} in module ({}, {:#x})",
+                        self.max_index,
+                        self.node,
+                        self.module
+                    );
+                }
+                if !multi_batch_seen.is_empty() {
+                    let word = (cur as usize) >> 6;
+                    let mask = 1u64 << (cur & 63);
+                    if multi_batch_seen[word] & mask != 0 {
+                        bail!(
+                            "duplicate presence edge index {cur} across batches in module ({}, {:#x})",
+                            self.node,
+                            self.module
+                        );
+                    }
+                    multi_batch_seen[word] |= mask;
+                }
+                observed_max = observed_max.max(cur);
+            }
+            if pos != batch.delta_indices.len() {
+                bail!(
+                    "presence batch for module ({}, {:#x}) has {} trailing bytes",
+                    self.node,
+                    self.module,
+                    batch.delta_indices.len() - pos
+                );
+            }
+        }
+        if let Some(afl) = &self.afl {
+            let mut pos = 0usize;
+            let mut cur = 0u32;
+            for i in 0..afl.count {
+                let delta = read_varint_u32(&afl.records, &mut pos).ok_or_else(|| {
+                    anyhow!(
+                        "truncated or overflowing AFL index varint in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    )
+                })?;
+                if pos >= afl.records.len() {
+                    bail!(
+                        "truncated AFL bucket byte in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    );
+                }
+                let bucket = afl.records[pos];
+                pos += 1;
+                if bucket.count_ones() != 1 {
+                    bail!(
+                        "invalid AFL bucket mask {bucket:#x} in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    );
+                }
+                let ft_idx = read_varint_u32(&afl.records, &mut pos).ok_or_else(|| {
+                    anyhow!(
+                        "truncated AFL timestamp index in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    )
+                })?;
+                let pt_idx = read_varint_u32(&afl.records, &mut pos).ok_or_else(|| {
+                    anyhow!(
+                        "truncated AFL first-hit timestamp index in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    )
+                })?;
+                if (ft_idx as usize) >= afl.timestamps.len()
+                    || (pt_idx as usize) >= afl.timestamps.len()
+                {
+                    bail!(
+                        "AFL timestamp index out of bounds in module ({}, {:#x})",
+                        self.node,
+                        self.module
+                    );
+                }
+                if i == 0 {
+                    cur = delta;
+                } else {
+                    if delta == 0 {
+                        bail!(
+                            "zero AFL index delta in module ({}, {:#x})",
+                            self.node,
+                            self.module
+                        );
+                    }
+                    cur = cur.checked_add(delta).ok_or_else(|| {
+                        anyhow!(
+                            "AFL index overflow in module ({}, {:#x})",
+                            self.node,
+                            self.module
+                        )
+                    })?;
+                }
+                if cur > self.max_index {
+                    bail!(
+                        "AFL edge index {cur} exceeds declared max_index {} in module ({}, {:#x})",
+                        self.max_index,
+                        self.node,
+                        self.module
+                    );
+                }
+                observed_max = observed_max.max(cur);
+            }
+            if pos != afl.records.len() {
+                bail!(
+                    "AFL stream for module ({}, {:#x}) has {} trailing bytes",
+                    self.node,
+                    self.module,
+                    afl.records.len() - pos
+                );
+            }
+        }
+        if observed_max != self.max_index {
+            bail!(
+                "module ({}, {:#x}) declared max_index {} does not match largest decoded index {observed_max}",
+                self.node,
+                self.module,
+                self.max_index
+            );
+        }
+        Ok(())
+    }
+
+    fn for_each_presence(&self, mut f: impl FnMut(u32, u64)) {
+        for batch in &self.presence {
+            let mut pos = 0usize;
+            let mut cur = 0u32;
+            for i in 0..batch.count {
+                let Some(delta) = read_varint_u32(&batch.delta_indices, &mut pos) else {
+                    break;
+                };
+                if i == 0 {
+                    cur = delta;
+                } else {
+                    let Some(next) = cur.checked_add(delta) else {
+                        break;
+                    };
+                    cur = next;
+                }
+                f(cur, batch.at_ns);
+            }
+        }
+    }
+
+    fn for_each_afl(&self, mut f: impl FnMut(u32, u8, u64, u64)) {
+        let Some(afl) = &self.afl else {
+            return;
+        };
+        let mut pos = 0usize;
+        let mut cur = 0u32;
+        for i in 0..afl.count {
+            let Some(delta) = read_varint_u32(&afl.records, &mut pos) else {
+                break;
+            };
+            if pos >= afl.records.len() {
+                break;
+            }
+            let bucket = afl.records[pos];
+            pos += 1;
+            let Some(ft_idx) = read_varint_u32(&afl.records, &mut pos) else {
+                break;
+            };
+            let Some(pt_idx) = read_varint_u32(&afl.records, &mut pos) else {
+                break;
+            };
+            let Some(&ft) = afl.timestamps.get(ft_idx as usize) else {
+                break;
+            };
+            let Some(&pt_first) = afl.timestamps.get(pt_idx as usize) else {
+                break;
+            };
+            if i == 0 {
+                cur = delta;
+            } else {
+                let Some(next) = cur.checked_add(delta) else {
+                    break;
+                };
+                cur = next;
+            }
+            f(cur, bucket, ft, pt_first);
+        }
+    }
+}
+
 /// What a worker reports of one run besides how it ended.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RunCoverage {
-    /// Each feature the run set, with the virtual time its final bucket was reached.
+    /// Non-edge features (probes, syscalls, semantic states) set by the run
+    /// with the virtual time each final bucket was reached. Synthetic unit
+    /// tests may also place `Point::Edge` items here.
     features: Vec<(Feature, u64)>,
+    /// Compact delta-varint SanCov edge coverage grouped by `(node, module)`.
+    #[serde(default)]
+    module_edges: Vec<RunModuleEdges>,
     /// Earliest virtual time each reached `(node, point)` was first hit
     /// (bucket-0 / earliest crossing for probes; earliest sampled time across
     /// all buckets for edges and syscalls).
@@ -381,6 +748,52 @@ struct RunCoverage {
     trigger_hits: Vec<(u16, u64, u8, u64)>,
     /// The region stats, summed over nodes.
     stats: RegionStats,
+}
+
+impl RunCoverage {
+    fn total_features(&self) -> usize {
+        self.features.len()
+            + self
+                .module_edges
+                .iter()
+                .map(RunModuleEdges::total_edges)
+                .sum::<usize>()
+    }
+
+    /// Validates every encoded edge stream and any inline `Point::Edge`
+    /// features before coordinator ingestion or allocation.
+    fn validate(&self) -> Result<()> {
+        let max_allowed = falsim_vmm::coverage::COUNTERS_LEN;
+        let mut seen_mods: HashSet<(u16, u64)> = HashSet::with_capacity(self.module_edges.len());
+        for mod_edges in &self.module_edges {
+            if !seen_mods.insert((mod_edges.node, mod_edges.module)) {
+                bail!(
+                    "duplicate module_edges record for module ({}, {:#x})",
+                    mod_edges.node,
+                    mod_edges.module
+                );
+            }
+            mod_edges.validate()?;
+        }
+        for &(f, _) in &self.features {
+            if let Point::Edge { module, index } = f.point {
+                if (index as usize) >= max_allowed {
+                    bail!(
+                        "inline edge index {index} exceeds SanCov arena ({max_allowed}) in module ({}, {module:#x})",
+                        f.node
+                    );
+                }
+                if f.bucket.count_ones() != 1 {
+                    bail!(
+                        "invalid inline edge bucket mask {:#x} in module ({}, {module:#x})",
+                        f.bucket,
+                        f.node
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Extracts per-branch peak `probe_max` values keyed by probe name (or `#hex`
@@ -1491,12 +1904,8 @@ impl Sampler {
             }
         }
 
-        let est_edges: usize = self
-            .edge_modules
-            .values()
-            .map(|s| s.presence_hits.len().max(s.afl_hits.len()))
-            .sum();
-        let mut features: Vec<(Feature, u64)> = Vec::with_capacity(self.first_seen.len() + est_edges);
+        let mut features: Vec<(Feature, u64)> = Vec::with_capacity(self.first_seen.len());
+        let mut module_edges: Vec<RunModuleEdges> = Vec::with_capacity(self.edge_modules.len());
         let mut point_first_ns: Vec<((u16, Point), u64)> = Vec::new();
 
         // 1. Probes and syscalls from control coverage.
@@ -1555,7 +1964,8 @@ impl Sampler {
         }
 
         // 3. SanCov edges directly from flat per-module tables, verified
-        // against live guest RAM and pre-crash carry without copying arrays.
+        // against live guest RAM and pre-crash carry without copying arrays,
+        // and delta-varint encoded per `(node, module)` for compact IPC.
         if !self.edge_modules.is_empty() {
             let edge_buckets = self.edge_buckets;
             let emit_module = |node16: u16,
@@ -1563,29 +1973,56 @@ impl Sampler {
                                state_arc: &Arc<ModuleEdgeState>,
                                live_slice: Option<&[u8]>,
                                carry_slice: Option<&[u8]>,
-                               features: &mut Vec<(Feature, u64)>,
-                               point_first_ns: &mut Vec<((u16, Point), u64)>| {
+                               module_edges: &mut Vec<RunModuleEdges>| {
                 match edge_buckets {
                     EdgeBuckets::Presence => {
+                        if state_arc.presence_hits.is_empty() {
+                            return;
+                        }
+                        let mut batches: Vec<RunPresenceBatch> = Vec::new();
+                        let mut cur_at_ns = 0u64;
+                        let mut prev_idx: Option<u32> = None;
+                        let mut max_index = 0u32;
                         for &(idx, first_ns) in &state_arc.presence_hits {
                             let i = idx as usize;
                             let live_c =
                                 live_slice.and_then(|s| s.get(i)).copied().unwrap_or(0);
                             let carry_c =
                                 carry_slice.and_then(|s| s.get(i)).copied().unwrap_or(0);
-                            if live_c != 0 || carry_c != 0 {
-                                features.push((
-                                    Feature {
-                                        node: node16,
-                                        point: Point::Edge {
-                                            module: mod_key,
-                                            index: idx,
-                                        },
-                                        bucket: 1,
-                                    },
-                                    first_ns,
-                                ));
+                            if live_c == 0 && carry_c == 0 {
+                                continue;
                             }
+                            max_index = max_index.max(idx);
+                            let need_new = match prev_idx {
+                                None => true,
+                                Some(prev) => first_ns != cur_at_ns || idx <= prev,
+                            };
+                            if need_new {
+                                batches.push(RunPresenceBatch {
+                                    at_ns: first_ns,
+                                    count: 0,
+                                    delta_indices: Vec::new(),
+                                });
+                                cur_at_ns = first_ns;
+                                prev_idx = None;
+                            }
+                            let batch = batches.last_mut().expect("batch pushed");
+                            let delta = match prev_idx {
+                                None => idx,
+                                Some(prev) => idx - prev,
+                            };
+                            push_varint_u32(&mut batch.delta_indices, delta);
+                            batch.count += 1;
+                            prev_idx = Some(idx);
+                        }
+                        if !batches.is_empty() {
+                            module_edges.push(RunModuleEdges {
+                                node: node16,
+                                module: mod_key,
+                                max_index,
+                                presence: batches,
+                                afl: None,
+                            });
                         }
                     }
                     EdgeBuckets::Afl => {
@@ -1594,6 +2031,21 @@ impl Sampler {
                         }
                         let mut hits = state_arc.afl_hits.clone();
                         hits.sort_unstable_by_key(|&(idx, b, _)| (idx, b));
+                        let mut timestamps: Vec<u64> = Vec::new();
+                        let mut ts_map: FxHashMap<u64, u32> = FxHashMap::default();
+                        let mut intern_ts = |t: u64| -> u32 {
+                            if let Some(&id) = ts_map.get(&t) {
+                                return id;
+                            }
+                            let id = timestamps.len() as u32;
+                            timestamps.push(t);
+                            ts_map.insert(t, id);
+                            id
+                        };
+                        let mut records: Vec<u8> = Vec::new();
+                        let mut count = 0u32;
+                        let mut prev_idx: Option<u32> = None;
+                        let mut max_index = 0u32;
                         let mut pos = 0usize;
                         while pos < hits.len() {
                             let idx = hits[pos].0;
@@ -1617,23 +2069,34 @@ impl Sampler {
                                         ft = ft.min(t);
                                     }
                                 }
-                                let pt = Point::Edge {
-                                    module: mod_key,
-                                    index: idx,
+                                max_index = max_index.max(idx);
+                                let delta = match prev_idx {
+                                    None => idx,
+                                    Some(prev) => idx - prev,
                                 };
-                                features.push((
-                                    Feature {
-                                        node: node16,
-                                        point: pt,
-                                        bucket: b_final,
-                                    },
-                                    ft,
-                                ));
-                                if pt_first < ft {
-                                    point_first_ns.push(((node16, pt), pt_first));
-                                }
+                                prev_idx = Some(idx);
+                                let ft_id = intern_ts(ft);
+                                let pt_id = intern_ts(pt_first);
+                                push_varint_u32(&mut records, delta);
+                                records.push(b_final);
+                                push_varint_u32(&mut records, ft_id);
+                                push_varint_u32(&mut records, pt_id);
+                                count += 1;
                             }
                             pos = end;
+                        }
+                        if count > 0 {
+                            module_edges.push(RunModuleEdges {
+                                node: node16,
+                                module: mod_key,
+                                max_index,
+                                presence: Vec::new(),
+                                afl: Some(RunAflEdges {
+                                    timestamps,
+                                    count,
+                                    records,
+                                }),
+                            });
                         }
                     }
                 }
@@ -1658,8 +2121,7 @@ impl Sampler {
                                 state_arc,
                                 Some(counters),
                                 carry_slice,
-                                &mut features,
-                                &mut point_first_ns,
+                                &mut module_edges,
                             );
                         }
                     });
@@ -1679,14 +2141,14 @@ impl Sampler {
                         state_arc,
                         None,
                         carry_slice,
-                        &mut features,
-                        &mut point_first_ns,
+                        &mut module_edges,
                     );
                 }
             })?;
         }
 
         features.sort_unstable();
+        module_edges.sort_unstable_by_key(|m| (m.node, m.module));
         point_first_ns.sort_unstable();
         let mut names = BTreeMap::new();
         let mut max_values = Vec::new();
@@ -1775,6 +2237,7 @@ impl Sampler {
         let sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
         Ok(RunCoverage {
             features,
+            module_edges,
             point_first_ns,
             max_values,
             cross_node_pairs,
@@ -2575,7 +3038,7 @@ impl WarmCluster {
                 failure_reasons,
                 depth: executed_len.saturating_sub(1),
                 lineage: Vec::new(),
-                features: coverage.features.len(),
+                features: coverage.total_features(),
                 new_features: 0,
                 corpus_entry: None,
                 at_ms: 0,
@@ -3949,7 +4412,14 @@ impl WorkerHandle {
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut self.stdout)? {
-            Some(ExploreResp::Run(res)) => Ok(*res),
+            Some(ExploreResp::Run(res)) => {
+                if let Ok(run) = res.as_ref() {
+                    run.coverage
+                        .validate()
+                        .context("validating explore worker coverage response")?;
+                }
+                Ok(*res)
+            }
             Some(ExploreResp::Error(e)) => bail!("explore worker error: {e}"),
             Some(_) => bail!("unexpected response from explore worker"),
             None => bail!("explore worker exited unexpectedly"),
@@ -4103,8 +4573,56 @@ pub struct GrowthPoint {
     pub corpus: usize,
 }
 
+/// Wire helper for [`CorpusEntry`] deserialization that recovers the exact
+/// `new_edge_count` from `new_edges.len()` when loading legacy reports written
+/// before `new_edge_count` existed, while preserving explicit counts for
+/// sampled entries.
+#[derive(Deserialize)]
+struct CorpusEntryWire {
+    id: usize,
+    parent: Option<usize>,
+    lineage: Vec<LineageStep>,
+    branch: usize,
+    found_ms: u64,
+    new_features: usize,
+    new_probes: Vec<String>,
+    #[serde(default)]
+    new_edges: Vec<(u16, u64, u32)>,
+    #[serde(default)]
+    new_edge_count: Option<usize>,
+    #[serde(default)]
+    new_syscalls: Vec<(u16, String)>,
+    #[serde(default)]
+    new_states: Vec<String>,
+    picks: u32,
+}
+
+impl From<CorpusEntryWire> for CorpusEntry {
+    fn from(raw: CorpusEntryWire) -> Self {
+        let new_edge_count = raw
+            .new_edge_count
+            .unwrap_or(raw.new_edges.len())
+            .max(raw.new_edges.len());
+        Self {
+            id: raw.id,
+            parent: raw.parent,
+            lineage: raw.lineage,
+            branch: raw.branch,
+            found_ms: raw.found_ms,
+            new_features: raw.new_features,
+            new_probes: raw.new_probes,
+            new_edges: raw.new_edges,
+            new_edge_count,
+            new_syscalls: raw.new_syscalls,
+            new_states: raw.new_states,
+            picks: raw.picks,
+        }
+    }
+}
+
 /// A corpus entry as the report shows it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "CorpusEntryWire")]
 pub struct CorpusEntry {
     pub id: usize,
     pub parent: Option<usize>,
@@ -4116,9 +4634,16 @@ pub struct CorpusEntry {
     /// Probes it was the first run to reach, by name (or `#hash`, for a
     /// probe whose name no run's region held).
     pub new_probes: Vec<String>,
-    /// Edges it was the first run to take, as (node, module key, index in
-    /// the module's counter section, which is its index in the pc-table).
+    /// Sample of edges it was the first run to take, as `(node, module key,
+    /// index in the module's counter section, which is its index in the
+    /// pc-table)`, capped at [`MAX_CORPUS_REPORT_NEW_EDGES`] to keep
+    /// `report.json` compact.
+    #[serde(default)]
     pub new_edges: Vec<(u16, u64, u32)>,
+    /// Exact total number of brand-new SanCov edge points discovered by this
+    /// entry (may exceed `new_edges.len()` when capped).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub new_edge_count: usize,
     /// Guest syscall targets it was the first run to reach, as `(node, label)`.
     #[serde(default)]
     pub new_syscalls: Vec<(u16, String)>,
@@ -5025,14 +5550,218 @@ impl std::str::FromStr for ExploreShard {
     }
 }
 
+/// Maximum `Point::Edge` entries retained in [`EarliestByTier::edge`] so
+/// picking an `Edge` target stays bounded even when [`Virgin`] tracks hundreds
+/// of thousands of SanCov edges. High-signal tiers (`State`, `Probe`,
+/// `Syscall`) are never capped.
+const MAX_EDGE_FRONTIER: usize = 2048;
+
+/// Maximum rare or newly discovered `Point::Edge` timestamps stored per corpus
+/// [`Entry`] for child inheritance tracking, bounding per-entry RAM to O(1)
+/// regardless of total SanCov edge count.
+const MAX_ENTRY_RARE_EDGES: usize = 1024;
+
+/// Maximum organic runs an edge can have and still be tracked in per-entry
+/// inheritance or `rare_earlier` checks.
+const EDGE_RARE_TRACK_CAP: u32 = 16;
+
+/// Maximum sample of newly discovered SanCov edge coordinates retained in
+/// [`CorpusEntry::new_edges`] for `report.json` readability; the exact count
+/// is preserved in [`CorpusEntry::new_edge_count`].
+const MAX_CORPUS_REPORT_NEW_EDGES: usize = 64;
+
+/// Deterministically selects up to `cap` evenly spaced items from `items`
+/// while preserving their relative order.
+fn stride_sample<T>(items: Vec<T>, cap: usize) -> Vec<T> {
+    if items.len() <= cap {
+        return items;
+    }
+    if cap == 0 {
+        return Vec::new();
+    }
+    let len = items.len();
+    let mut out = Vec::with_capacity(cap);
+    let mut iter = items.into_iter().enumerate();
+    for k in 0..cap {
+        let target = (k * len) / cap;
+        for (i, item) in iter.by_ref() {
+            if i == target {
+                out.push(item);
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PointTier {
+    State,
+    Probe,
+    Syscall,
+    Edge,
+}
+
+impl PointTier {
+    #[inline]
+    fn of(point: Point) -> Self {
+        match point {
+            Point::State { .. } | Point::CrossNodeState { .. } => Self::State,
+            Point::Probe(_) => Self::Probe,
+            Point::Syscall { .. } => Self::Syscall,
+            Point::Edge { .. } => Self::Edge,
+        }
+    }
+}
+
+/// One active entry in [`EarliestByTier::edge`], bundling its corpus stepping
+/// stone with its pick and win counters so evicting an edge retires all of its
+/// statistics atomically and prevents late results or burst continuations from
+/// recreating stale pick or win history.
+#[derive(Clone, Copy, Debug)]
+struct EdgeFrontierEntry {
+    entry: usize,
+    at_ns: u64,
+    picks: u32,
+    wins: f64,
+}
+
+/// Earliest-discovery map partitioned by [`PointTier`] so `State`, `Probe`,
+/// and `Syscall` target selection never scans hundreds of thousands of
+/// `Point::Edge` entries.
+#[derive(Default)]
+struct EarliestByTier {
+    state: BTreeMap<Feature, (usize, u64)>,
+    probe: BTreeMap<Feature, (usize, u64)>,
+    syscall: BTreeMap<Feature, (usize, u64)>,
+    edge: BTreeMap<Feature, EdgeFrontierEntry>,
+}
+
+impl EarliestByTier {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.state.is_empty()
+            && self.probe.is_empty()
+            && self.syscall.is_empty()
+            && self.edge.is_empty()
+    }
+
+    #[inline]
+    fn non_edge_tier(&self, tier: PointTier) -> &BTreeMap<Feature, (usize, u64)> {
+        match tier {
+            PointTier::State => &self.state,
+            PointTier::Probe => &self.probe,
+            PointTier::Syscall => &self.syscall,
+            PointTier::Edge => unreachable!("use earliest.edge directly for PointTier::Edge"),
+        }
+    }
+
+    #[inline]
+    fn non_edge_tier_mut(&mut self, tier: PointTier) -> &mut BTreeMap<Feature, (usize, u64)> {
+        match tier {
+            PointTier::State => &mut self.state,
+            PointTier::Probe => &mut self.probe,
+            PointTier::Syscall => &mut self.syscall,
+            PointTier::Edge => unreachable!("use earliest.edge directly for PointTier::Edge"),
+        }
+    }
+
+    #[inline]
+    fn get_earliest(&self, f: &Feature) -> Option<(usize, u64)> {
+        match PointTier::of(f.point) {
+            PointTier::Edge => self.edge.get(f).map(|e| (e.entry, e.at_ns)),
+            tier => self.non_edge_tier(tier).get(f).copied(),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, f: &Feature) -> bool {
+        match PointTier::of(f.point) {
+            PointTier::Edge => self.edge.contains_key(f),
+            tier => self.non_edge_tier(tier).contains_key(f),
+        }
+    }
+
+    #[inline]
+    fn insert_non_edge(&mut self, f: Feature, val: (usize, u64)) -> Option<(usize, u64)> {
+        self.non_edge_tier_mut(PointTier::of(f.point))
+            .insert(f, val)
+    }
+}
+
+impl std::ops::Index<&Feature> for EarliestByTier {
+    type Output = (usize, u64);
+
+    fn index(&self, f: &Feature) -> &Self::Output {
+        &self.non_edge_tier(PointTier::of(f.point))[f]
+    }
+}
+
+/// Flat per-`(node, module)` SanCov edge run counters indexed by edge `index`,
+/// avoiding per-edge hash lookups and O(N_corpus * N_edges) RAM.
+#[derive(Default)]
+struct EdgeModuleStats {
+    organic_runs: Vec<u32>,
+    inherited_runs: Vec<u32>,
+    /// Per-bucket hit counts in AFL mode (`bucket != 1`). Stays empty in
+    /// Presence mode where `organic_runs + inherited_runs` is exact.
+    afl_bucket_runs: Vec<[u32; 8]>,
+}
+
+impl EdgeModuleStats {
+    #[inline]
+    fn ensure_len(&mut self, min_len: usize) {
+        if self.organic_runs.len() < min_len {
+            self.organic_runs.resize(min_len, 0);
+            self.inherited_runs.resize(min_len, 0);
+        }
+    }
+
+    #[inline]
+    fn ensure_afl_len(&mut self, min_len: usize) {
+        if self.afl_bucket_runs.len() < min_len {
+            self.afl_bucket_runs.resize(min_len, [0u32; 8]);
+        }
+    }
+
+    #[inline]
+    fn organic(&self, idx: u32) -> u64 {
+        u64::from(self.organic_runs.get(idx as usize).copied().unwrap_or(0))
+    }
+
+    #[inline]
+    fn inherited(&self, idx: u32) -> u64 {
+        u64::from(self.inherited_runs.get(idx as usize).copied().unwrap_or(0))
+    }
+
+    #[inline]
+    fn feature_runs(&self, idx: u32, bucket: u8) -> u64 {
+        let i = idx as usize;
+        let bit = bucket.trailing_zeros() as usize;
+        if bit < 8
+            && let Some(counts) = self.afl_bucket_runs.get(i)
+            && counts[bit] > 0
+        {
+            return u64::from(counts[bit]);
+        }
+        u64::from(self.organic_runs.get(i).copied().unwrap_or(0))
+            .saturating_add(u64::from(self.inherited_runs.get(i).copied().unwrap_or(0)))
+    }
+}
+
 struct Entry {
     report: CorpusEntry,
     /// The virtual time its run ended at.
     end_ns: u64,
-    /// Earliest virtual time this entry reached each `(node, point)`, so
-    /// children can tell inherited per-node points from organically discovered
-    /// ones.
+    /// Earliest virtual time this entry reached each non-edge `(node, point)`
+    /// (`State`, `CrossNodeState`, `Probe`, `Syscall`), so children can tell
+    /// inherited per-node points from organically discovered ones.
     points: FxHashMap<(u16, Point), u64>,
+    /// Bounded earliest virtual times for novel or rare `Point::Edge` points
+    /// reached by this entry (at most [`MAX_ENTRY_RARE_EDGES`]), preventing
+    /// O(N_corpus * N_edges) RAM bloat while preserving accurate organic-rarity
+    /// inheritance for genuinely rare edges.
+    rare_edges: FxHashMap<(u16, u64, u32), u64>,
     /// BUGGIFY sites drawn in this entry with their active state and first-seen
     /// timestamp, so children only force or preserve sites already present in
     /// the parent's coverage region table at `fork_at`.
@@ -5317,9 +6046,23 @@ struct Search<'a> {
     first_wave: usize,
     virgin: Virgin,
     corpus: Vec<Entry>,
-    /// For each feature, the corpus entry whose run reached it earliest,
-    /// and when: where a child forks to try again from it.
-    earliest: BTreeMap<Feature, (usize, u64)>,
+    /// For each feature, partitioned by [`PointTier`], the corpus entry whose
+    /// run reached it earliest, and when: where a child forks to try again
+    /// from it.
+    earliest: EarliestByTier,
+    /// Flat per-`(node, module)` SanCov edge run counters for O(1) rarity
+    /// tracking without per-edge hash lookups.
+    edge_stats: BTreeMap<(u16, u64), EdgeModuleStats>,
+    /// O(1) tier presence flags latched on first organic discovery so `take()`
+    /// never scans `organic_point_runs` or `edge_stats`.
+    has_semantic_states: bool,
+    has_explicit_probes: bool,
+    has_edges: bool,
+    /// Breakdown of admitted corpus entries between high-signal entries
+    /// (states, probes, syscalls, max_probes, secondary, triggers) and pure
+    /// `Point::Edge`-only entries so edge-only entries cannot flood the corpus.
+    high_signal_corpus_entries: usize,
+    edge_only_corpus_entries: usize,
     /// For each `(node, probe_max hash)`, the corpus skyline holding the
     /// highest values observed on that node so far.
     max_frontier: BTreeMap<(u16, u64), MaxFrontier>,
@@ -5385,6 +6128,10 @@ struct Search<'a> {
     stop_dispatch: bool,
     failure_sig_counts: HashMap<String, usize>,
     aborted_reason: Option<String>,
+    #[cfg(test)]
+    last_pick_agg_visits: usize,
+    #[cfg(test)]
+    last_pick_weight_visits: usize,
 }
 
 impl<'a> Search<'a> {
@@ -5419,7 +6166,13 @@ impl<'a> Search<'a> {
             first_wave,
             virgin: Virgin::default(),
             corpus: Vec::new(),
-            earliest: BTreeMap::new(),
+            earliest: EarliestByTier::default(),
+            edge_stats: BTreeMap::new(),
+            has_semantic_states: false,
+            has_explicit_probes: false,
+            has_edges: false,
+            high_signal_corpus_entries: 0,
+            edge_only_corpus_entries: 0,
             max_frontier: BTreeMap::new(),
             secondary_frontier: BTreeMap::new(),
             trigger_frontier: BTreeMap::new(),
@@ -5469,6 +6222,10 @@ impl<'a> Search<'a> {
             stop_dispatch: false,
             failure_sig_counts: HashMap::new(),
             aborted_reason: None,
+            #[cfg(test)]
+            last_pick_agg_visits: 0,
+            #[cfg(test)]
+            last_pick_weight_visits: 0,
         }
     }
 
@@ -5551,7 +6308,10 @@ impl<'a> Search<'a> {
         }
         let depth = self.corpus[parent].report.lineage.len().saturating_sub(1);
         let picks = match target {
-            Target::Feature(f) => self.feature_picks.get(&f).copied().unwrap_or(0),
+            Target::Feature(f) => match f.point {
+                Point::Edge { .. } => self.earliest.edge.get(&f).map_or(0, |e| e.picks),
+                _ => self.feature_picks.get(&f).copied().unwrap_or(0),
+            },
             Target::Max { node, hash, value } => self
                 .max_frontier
                 .get(&(node, hash))
@@ -5676,9 +6436,16 @@ impl<'a> Search<'a> {
                 b.remaining -= 1;
                 self.dispatched += 1;
                 match b.target {
-                    Target::Feature(f) => {
-                        *self.feature_picks.entry(f).or_insert(0) += 1;
-                    }
+                    Target::Feature(f) => match f.point {
+                        Point::Edge { .. } => {
+                            if let Some(ep) = self.earliest.edge.get_mut(&f) {
+                                ep.picks += 1;
+                            }
+                        }
+                        _ => {
+                            *self.feature_picks.entry(f).or_insert(0) += 1;
+                        }
+                    },
                     Target::Max { node, hash, value } => {
                         if let Some(mf) = self.max_frontier.get_mut(&(node, hash)) {
                             mf.note_pick(value);
@@ -5804,41 +6571,41 @@ impl<'a> Search<'a> {
                 && mf.best_picks() < 8
                 && mf.runs_at_best * 4 <= completed.max(4)
         });
-        let has_state = self
-            .earliest
-            .keys()
-            .any(|f| matches!(f.point, Point::State { .. } | Point::CrossNodeState { .. }));
-        let has_explicit_probe = self
-            .earliest
-            .keys()
-            .any(|f| matches!(f.point, Point::Probe(_)));
-        let has_edge = self
-            .earliest
-            .keys()
-            .any(|f| matches!(f.point, Point::Edge { .. }));
-        let has_rare_feature = self.earliest.keys().any(|f| {
-            if (has_state || has_explicit_probe)
-                && !matches!(
-                    f.point,
-                    Point::State { .. } | Point::CrossNodeState { .. } | Point::Probe(_)
-                )
-            {
-                return false;
-            }
-            if !has_state && !has_explicit_probe && has_edge && !matches!(f.point, Point::Edge { .. })
-            {
-                return false;
-            }
-            let key = (f.node, f.point);
-            let inherited = self
-                .inherited_point_runs
-                .get(&key)
-                .copied()
-                .unwrap_or(0);
-            let organic = self.organic_point_runs.get(&key).copied().unwrap_or(1);
+        let has_state = !self.earliest.state.is_empty();
+        let has_explicit_probe = !self.earliest.probe.is_empty();
+        let has_edge = !self.earliest.edge.is_empty();
+        let has_syscall = !self.earliest.syscall.is_empty();
+        let is_rare_feature = |f: &Feature| -> bool {
+            let (inherited, organic) = match f.point {
+                Point::Edge { module, index } => {
+                    let st = self.edge_stats.get(&(f.node, module));
+                    (
+                        st.map_or(0, |s| s.inherited(index)),
+                        st.map_or(1, |s| s.organic(index)).max(1),
+                    )
+                }
+                _ => {
+                    let key = (f.node, f.point);
+                    (
+                        self.inherited_point_runs.get(&key).copied().unwrap_or(0),
+                        self.organic_point_runs.get(&key).copied().unwrap_or(1),
+                    )
+                }
+            };
             let eligible = completed.saturating_sub(inherited).max(organic);
             organic * 4 <= eligible.max(4)
-        });
+        };
+        let has_rare_feature = if has_state || has_explicit_probe {
+            self.earliest
+                .state
+                .keys()
+                .chain(self.earliest.probe.keys())
+                .any(is_rare_feature)
+        } else if has_edge {
+            self.earliest.edge.keys().any(is_rare_feature)
+        } else {
+            self.earliest.syscall.keys().any(is_rare_feature)
+        };
         let has_fresh_secondary = self.secondary_frontier.iter().any(|(k, p)| {
             p.picks < 6 && self.secondary_runs.get(k).copied().unwrap_or(1) * 4 <= completed.max(4)
         });
@@ -6026,36 +6793,8 @@ impl<'a> Search<'a> {
                 focus_node,
             );
         }
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum PointTier {
-            State,
-            Probe,
-            Edge,
-            Syscall,
-        }
-        let tier_of = |p: Point| match p {
-            Point::State { .. } | Point::CrossNodeState { .. } => PointTier::State,
-            Point::Probe(_) => PointTier::Probe,
-            Point::Edge { .. } => PointTier::Edge,
-            Point::Syscall { .. } => PointTier::Syscall,
-        };
-        let mut has_states = false;
-        let mut has_probes = false;
-        let mut has_edges = false;
-        let mut has_syscalls = false;
-        for f in self.earliest.keys() {
-            match f.point {
-                Point::State { .. } | Point::CrossNodeState { .. } => has_states = true,
-                Point::Probe(_) => has_probes = true,
-                Point::Edge { .. } => has_edges = true,
-                Point::Syscall { .. } => has_syscalls = true,
-            }
-            if has_states && has_probes && has_edges && has_syscalls {
-                break;
-            }
-        }
-        let want_tier = if has_states {
-            match (has_probes, has_edges, has_syscalls) {
+        let want_tier = if has_state {
+            match (has_explicit_probe, has_edge, has_syscall) {
                 (true, true, true) => {
                     let roll = self.next_u64() % 20;
                     if roll < 9 {
@@ -6121,7 +6860,7 @@ impl<'a> Search<'a> {
                 (false, false, false) => PointTier::State,
             }
         } else {
-            match (has_probes, has_edges, has_syscalls) {
+            match (has_explicit_probe, has_edge, has_syscall) {
                 (true, true, true) => {
                     if !self.chance(4) {
                         PointTier::Probe
@@ -6158,75 +6897,152 @@ impl<'a> Search<'a> {
                 (false, false, false) => PointTier::Probe,
             }
         };
-        let mut lowest: FxHashMap<(u16, Point), u8> = FxHashMap::default();
-        for f in self.earliest.keys() {
-            if tier_of(f.point) != want_tier {
-                continue;
-            }
-            let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
-            *b = (*b).min(f.bucket);
-        }
-        let mut point_picks: FxHashMap<(u16, Point), u32> = FxHashMap::default();
-        for (f, &p) in &self.feature_picks {
-            if tier_of(f.point) != want_tier {
-                continue;
-            }
-            *point_picks.entry((f.node, f.point)).or_insert(0) += p;
-        }
-        let weights: Vec<(Feature, f64)> = self
-            .earliest
-            .keys()
-            .filter(|f| tier_of(f.point) == want_tier)
-            .map(|f| {
+        #[cfg(test)]
+        let mut agg_visits = 0usize;
+        #[cfg(test)]
+        let mut weight_visits = 0usize;
+        let weights: Vec<(Feature, f64)> = if want_tier == PointTier::Edge {
+            let mut lowest: FxHashMap<(u16, Point), u8> =
+                FxHashMap::with_capacity_and_hasher(self.earliest.edge.len(), Default::default());
+            let mut point_picks: FxHashMap<(u16, Point), u32> =
+                FxHashMap::with_capacity_and_hasher(self.earliest.edge.len(), Default::default());
+            for (f, ep) in &self.earliest.edge {
+                #[cfg(test)]
+                {
+                    agg_visits += 1;
+                }
                 let key = (f.node, f.point);
-                let is_first = lowest[&key] == f.bucket;
-                let (first, rarity) = if is_first {
-                    let inherited = self
-                        .inherited_point_runs
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(0);
-                    let organic = self.organic_point_runs.get(&key).copied().unwrap_or(1);
-                    let eligible = completed.saturating_sub(inherited).max(organic);
-                    let p_hat = (organic as f64 + 0.5) / (eligible as f64 + 1.0);
-                    (1.0, 1.0 / p_hat)
-                } else {
-                    let hits = self.feature_runs.get(f).copied().unwrap_or(1).max(1) as f64;
-                    let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
-                    (0.01, (1.0 / p_hat).sqrt())
-                };
-                // Prioritize simultaneous cross-node state combinations over
-                // single-node semantic state values.
-                let state_boost = if matches!(f.point, Point::CrossNodeState { .. }) {
-                    2.0
-                } else {
-                    1.0
-                };
-                // Collapse picks across buckets of the same `(node, point)`
-                // while keeping distinct nodes independent.
-                let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
-                let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
-                let (entry_idx, t) = self.earliest[f];
-                let entry = &self.corpus[entry_idx];
-                let base = full_ms(entry);
-                let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
-                let cached_ns = self.worker_cached_ns(wid, entry_idx, t);
-                let expected = if cached_ns > root_ns {
-                    let replay = t.saturating_sub(cached_ns);
-                    let tail = entry.end_ns.saturating_sub(t);
-                    base * (replay.saturating_add(tail) as f64 / span).clamp(0.15, 1.0)
-                } else {
-                    base
-                };
-                let cost = (expected / mean_ms).clamp(0.1, 10.0);
-                let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
-                let decay = (1.0 + picks) * (1.0 + picks);
-                (
-                    *f,
-                    state_boost * first * rarity * runway * (1.0 + wins) / decay / cost,
-                )
-            })
-            .collect();
+                let b = lowest.entry(key).or_insert(f.bucket);
+                *b = (*b).min(f.bucket);
+                if ep.picks > 0 {
+                    *point_picks.entry(key).or_insert(0) += ep.picks;
+                }
+            }
+            self.earliest
+                .edge
+                .iter()
+                .map(|(f, ep)| {
+                    #[cfg(test)]
+                    {
+                        weight_visits += 1;
+                    }
+                    let key = (f.node, f.point);
+                    let is_first = lowest[&key] == f.bucket;
+                    let (first, rarity) = match f.point {
+                        Point::Edge { module, index } => {
+                            let st = self.edge_stats.get(&(f.node, module));
+                            if is_first {
+                                let inherited = st.map_or(0, |s| s.inherited(index));
+                                let organic = st.map_or(1, |s| s.organic(index)).max(1);
+                                let eligible = completed.saturating_sub(inherited).max(organic);
+                                let p_hat = (organic as f64 + 0.5) / (eligible as f64 + 1.0);
+                                (1.0, 1.0 / p_hat)
+                            } else {
+                                let hits = st
+                                    .map_or(1, |s| s.feature_runs(index, f.bucket))
+                                    .max(1) as f64;
+                                let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
+                                (0.01, (1.0 / p_hat).sqrt())
+                            }
+                        }
+                        _ => (1.0, 1.0),
+                    };
+                    let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
+                    let entry = &self.corpus[ep.entry];
+                    let base = full_ms(entry);
+                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                    let cached_ns = self.worker_cached_ns(wid, ep.entry, ep.at_ns);
+                    let expected = if cached_ns > root_ns {
+                        let replay = ep.at_ns.saturating_sub(cached_ns);
+                        let tail = entry.end_ns.saturating_sub(ep.at_ns);
+                        base * (replay.saturating_add(tail) as f64 / span).clamp(0.15, 1.0)
+                    } else {
+                        base
+                    };
+                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let runway =
+                        (entry.end_ns.saturating_sub(ep.at_ns) as f64 / span).clamp(0.05, 1.0);
+                    let decay = (1.0 + picks) * (1.0 + picks);
+                    (*f, first * rarity * runway * (1.0 + ep.wins) / decay / cost)
+                })
+                .collect()
+        } else {
+            let tier_map = self.earliest.non_edge_tier(want_tier);
+            let mut lowest: FxHashMap<(u16, Point), u8> =
+                FxHashMap::with_capacity_and_hasher(tier_map.len(), Default::default());
+            let mut point_picks: FxHashMap<(u16, Point), u32> = FxHashMap::default();
+            for f in tier_map.keys() {
+                #[cfg(test)]
+                {
+                    agg_visits += 1;
+                }
+                let key = (f.node, f.point);
+                let b = lowest.entry(key).or_insert(f.bucket);
+                *b = (*b).min(f.bucket);
+                if let Some(&p) = self.feature_picks.get(f)
+                    && p > 0
+                {
+                    *point_picks.entry(key).or_insert(0) += p;
+                }
+            }
+            tier_map
+                .iter()
+                .map(|(f, &(entry_idx, t))| {
+                    #[cfg(test)]
+                    {
+                        weight_visits += 1;
+                    }
+                    let key = (f.node, f.point);
+                    let is_first = lowest[&key] == f.bucket;
+                    let (first, rarity) = if is_first {
+                        let inherited =
+                            self.inherited_point_runs.get(&key).copied().unwrap_or(0);
+                        let organic = self.organic_point_runs.get(&key).copied().unwrap_or(1);
+                        let eligible = completed.saturating_sub(inherited).max(organic);
+                        let p_hat = (organic as f64 + 0.5) / (eligible as f64 + 1.0);
+                        (1.0, 1.0 / p_hat)
+                    } else {
+                        let hits = self.feature_runs.get(f).copied().unwrap_or(1).max(1) as f64;
+                        let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
+                        (0.01, (1.0 / p_hat).sqrt())
+                    };
+                    // Prioritize simultaneous cross-node state combinations over
+                    // single-node semantic state values.
+                    let state_boost = if matches!(f.point, Point::CrossNodeState { .. }) {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    // Collapse picks across buckets of the same `(node, point)`
+                    // while keeping distinct nodes independent.
+                    let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
+                    let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
+                    let entry = &self.corpus[entry_idx];
+                    let base = full_ms(entry);
+                    let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
+                    let cached_ns = self.worker_cached_ns(wid, entry_idx, t);
+                    let expected = if cached_ns > root_ns {
+                        let replay = t.saturating_sub(cached_ns);
+                        let tail = entry.end_ns.saturating_sub(t);
+                        base * (replay.saturating_add(tail) as f64 / span).clamp(0.15, 1.0)
+                    } else {
+                        base
+                    };
+                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
+                    let decay = (1.0 + picks) * (1.0 + picks);
+                    (
+                        *f,
+                        state_boost * first * rarity * runway * (1.0 + wins) / decay / cost,
+                    )
+                })
+                .collect()
+        };
+        #[cfg(test)]
+        {
+            self.last_pick_agg_visits = agg_visits;
+            self.last_pick_weight_visits = weight_visits;
+        }
         let total: f64 = weights.iter().map(|(_, w)| w).sum();
         let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
         let mut chosen = weights[weights.len() - 1].0;
@@ -6237,8 +7053,18 @@ impl<'a> Search<'a> {
             }
             at -= w;
         }
-        *self.feature_picks.entry(chosen).or_insert(0) += 1;
-        let (entry, t) = self.earliest[&chosen];
+        let (entry, t) = if want_tier == PointTier::Edge {
+            let ep = self
+                .earliest
+                .edge
+                .get_mut(&chosen)
+                .expect("chosen edge in frontier");
+            ep.picks += 1;
+            (ep.entry, ep.at_ns)
+        } else {
+            *self.feature_picks.entry(chosen).or_insert(0) += 1;
+            self.earliest[&chosen]
+        };
         self.corpus[entry].report.picks += 1;
         let end = self.corpus[entry].end_ns.max(t);
         let at = if t >= end {
@@ -7018,6 +7844,113 @@ impl<'a> Search<'a> {
             .saturating_add(root_sched_fuzz_events);
     }
 
+    /// Updates the bounded [`EarliestByTier::edge`] frontier for admitted
+    /// corpus entry `id`, preserving up to [`MAX_EDGE_FRONTIER`] rarest edges
+    /// so `PointTier::Edge` picks remain fast and concentrated on rare paths.
+    fn update_earliest_edges(
+        &mut self,
+        id: usize,
+        earlier_existing_edges: Vec<(Feature, u64)>,
+        new_edge_candidates: Vec<(Feature, u64, bool)>,
+    ) {
+        for (f, t) in earlier_existing_edges {
+            if let Some(ep) = self.earliest.edge.get_mut(&f) {
+                ep.entry = id;
+                ep.at_ns = t;
+            }
+        }
+        if new_edge_candidates.is_empty() {
+            return;
+        }
+        let mut primary: Vec<(Feature, u64)> = Vec::new();
+        let mut secondary: Vec<(Feature, u64)> = Vec::new();
+        for (f, t, is_new_point) in new_edge_candidates {
+            if is_new_point {
+                primary.push((f, t));
+            } else {
+                secondary.push((f, t));
+            }
+        }
+        let primary = stride_sample(primary, MAX_EDGE_FRONTIER);
+        let secondary = if primary.len() < MAX_EDGE_FRONTIER {
+            stride_sample(secondary, MAX_EDGE_FRONTIER - primary.len())
+        } else {
+            Vec::new()
+        };
+
+        let make_entry = |t: u64| EdgeFrontierEntry {
+            entry: id,
+            at_ns: t,
+            picks: 0,
+            wins: 0.0,
+        };
+
+        if self.earliest.edge.len() + primary.len() <= MAX_EDGE_FRONTIER {
+            for (f, t) in primary {
+                self.earliest.edge.insert(f, make_entry(t));
+            }
+        } else {
+            let mut lowest: FxHashMap<(u16, Point), u8> =
+                FxHashMap::with_capacity_and_hasher(self.earliest.edge.len(), Default::default());
+            for f in self.earliest.edge.keys() {
+                let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
+                *b = (*b).min(f.bucket);
+            }
+            // Ascending sort so `.pop()` yields the least valuable entry first:
+            // higher AFL buckets, then higher organic run counts (more common),
+            // then higher pick counts, then deterministic `Feature` tie-break.
+            let mut victims: Vec<(bool, u32, u32, Feature)> = self
+                .earliest
+                .edge
+                .iter()
+                .map(|(&f, ep)| {
+                    let is_higher = lowest[&(f.node, f.point)] != f.bucket;
+                    let runs = match f.point {
+                        Point::Edge { module, index } => self
+                            .edge_stats
+                            .get(&(f.node, module))
+                            .map_or(1, |s| s.organic(index).min(u64::from(u32::MAX)) as u32),
+                        _ => 1,
+                    };
+                    (is_higher, runs, ep.picks, f)
+                })
+                .collect();
+            victims.sort_unstable();
+            for (f, t) in primary {
+                if self.earliest.edge.len() < MAX_EDGE_FRONTIER {
+                    self.earliest.edge.insert(f, make_entry(t));
+                    continue;
+                }
+                let cand_runs = match f.point {
+                    Point::Edge { module, index } => self
+                        .edge_stats
+                        .get(&(f.node, module))
+                        .map_or(1, |s| s.organic(index).min(u64::from(u32::MAX)) as u32),
+                    _ => 1,
+                };
+                if let Some(&(v_higher, v_runs, v_picks, v_feat)) = victims.last()
+                    && (v_higher, v_runs, v_picks) > (false, cand_runs, 0)
+                {
+                    victims.pop();
+                    // Removing `v_feat` from `earliest.edge` retires its
+                    // bundled `picks` and `wins` atomically.
+                    self.earliest.edge.remove(&v_feat);
+                    self.earliest.edge.insert(f, make_entry(t));
+                } else {
+                    break;
+                }
+            }
+        }
+        // Only admit AFL higher-bucket edges when spare slots exist; never
+        // evict first-hit edges for bucket jitter.
+        for (f, t) in secondary {
+            if self.earliest.edge.len() >= MAX_EDGE_FRONTIER {
+                break;
+            }
+            self.earliest.edge.insert(f, make_entry(t));
+        }
+    }
+
     /// Takes a finished run in: its features into the virgin map, and the
     /// run into the corpus if it set any new one or reached a rare feature
     /// meaningfully earlier.
@@ -7053,6 +7986,14 @@ impl<'a> Search<'a> {
                     *self.inherited_point_runs.entry(key).or_insert(0) += 1;
                 }
             }
+            for (&(node, module, idx), &pt_ns) in &self.corpus[p].rare_edges {
+                if pt_ns <= fork_at {
+                    let i = idx as usize;
+                    let st = self.edge_stats.entry((node, module)).or_default();
+                    st.ensure_len(i + 1);
+                    st.inherited_runs[i] = st.inherited_runs[i].saturating_add(1);
+                }
+            }
         }
         for &(node, arch) in &coverage.syscall_arches {
             if arch != 0 {
@@ -7069,20 +8010,63 @@ impl<'a> Search<'a> {
             self.buggify_site_hashes.insert(site.hash);
         }
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
-        let mut organic_points = BTreeSet::new();
+
+        // Separate high-signal non-edge points (`State`, `Probe`, `Syscall`)
+        // from any synthetic test `Point::Edge` items in `coverage.features`.
+        let total_run_features = coverage.total_features();
         let mut run_points: FxHashMap<(u16, Point), u64> = FxHashMap::with_capacity_and_hasher(
-            coverage.features.len() + coverage.point_first_ns.len(),
+            coverage.features.len().min(4096),
             Default::default(),
         );
+        let mut test_edge_first_ns: FxHashMap<(u16, u64, u32), u64> = FxHashMap::default();
         for &(key, t) in &coverage.point_first_ns {
-            let entry_t = run_points.entry(key).or_insert(t);
-            *entry_t = (*entry_t).min(t);
+            match key.1 {
+                Point::Edge { module, index } => {
+                    test_edge_first_ns
+                        .entry((key.0, module, index))
+                        .and_modify(|cur| *cur = (*cur).min(t))
+                        .or_insert(t);
+                }
+                _ => {
+                    let entry_t = run_points.entry(key).or_insert(t);
+                    *entry_t = (*entry_t).min(t);
+                }
+            }
         }
+        type EdgeHitRecord = (u32, u8, u64, u64);
+        let mut non_edge_timed: Vec<(Feature, u64)> = Vec::new();
+        let mut non_edge_feats: Vec<Feature> = Vec::new();
+        let mut test_edges_by_mod: BTreeMap<(u16, u64), Vec<EdgeHitRecord>> = BTreeMap::new();
         for &(f, t) in &coverage.features {
-            *self.feature_runs.entry(f).or_insert(0) += 1;
-            let entry_t = run_points.entry((f.node, f.point)).or_insert(t);
-            *entry_t = (*entry_t).min(t);
+            match f.point {
+                Point::Edge { module, index } => {
+                    if (index as usize) >= falsim_vmm::coverage::COUNTERS_LEN
+                        || f.bucket.count_ones() != 1
+                    {
+                        continue;
+                    }
+                    let pt_t = test_edge_first_ns
+                        .get(&(f.node, module, index))
+                        .copied()
+                        .map_or(t, |pt| pt.min(t));
+                    test_edges_by_mod
+                        .entry((f.node, module))
+                        .or_default()
+                        .push((index, f.bucket, t, pt_t));
+                }
+                _ => {
+                    *self.feature_runs.entry(f).or_insert(0) += 1;
+                    let entry_t = run_points.entry((f.node, f.point)).or_insert(t);
+                    *entry_t = (*entry_t).min(t);
+                    non_edge_timed.push((f, t));
+                    non_edge_feats.push(f);
+                }
+            }
         }
+        let mut brand_new_state = false;
+        let mut brand_new_probe = false;
+        let mut brand_new_edge = false;
+        let mut brand_new_syscall = false;
         for &key in run_points.keys() {
             let inherited = job.parent.is_some_and(|p| {
                 self.corpus[p]
@@ -7091,25 +8075,225 @@ impl<'a> Search<'a> {
                     .is_some_and(|&pt_ns| pt_ns <= fork_at)
             });
             if !inherited {
-                organic_points.insert(key);
-            }
-        }
-        let mut brand_new_state = false;
-        let mut brand_new_probe = false;
-        let mut brand_new_edge = false;
-        let mut brand_new_syscall = false;
-        for key in organic_points {
-            let count = self.organic_point_runs.entry(key).or_insert(0);
-            if *count == 0 {
-                match key.1 {
-                    Point::State { .. } | Point::CrossNodeState { .. } => brand_new_state = true,
-                    Point::Probe(_) => brand_new_probe = true,
-                    Point::Edge { .. } => brand_new_edge = true,
-                    Point::Syscall { .. } => brand_new_syscall = true,
+                let count = self.organic_point_runs.entry(key).or_insert(0);
+                if *count == 0 {
+                    match key.1 {
+                        Point::State { .. } | Point::CrossNodeState { .. } => {
+                            brand_new_state = true;
+                            self.has_semantic_states = true;
+                        }
+                        Point::Probe(_) => {
+                            brand_new_probe = true;
+                            self.has_explicit_probes = true;
+                        }
+                        Point::Syscall { .. } => brand_new_syscall = true,
+                        Point::Edge { .. } => {}
+                    }
                 }
+                *count += 1;
             }
-            *count += 1;
         }
+
+        // Ingest all SanCov edges (from compact `coverage.module_edges` on real
+        // workers and any synthetic `Point::Edge` items from unit tests) in one
+        // flat per-module pass with zero per-edge hash lookups.
+        let mut novel_edges = 0usize;
+        let mut novel_edge_features = 0usize;
+        let mut rare_earlier_edge = false;
+        let mut new_edges_sample: Vec<(u16, u64, u32)> = Vec::new();
+        let mut earlier_existing_edges: Vec<(Feature, u64)> = Vec::new();
+        let mut new_edge_candidates: Vec<(Feature, u64, bool)> = Vec::new();
+        let mut entry_new_rare_edges: Vec<((u16, u64, u32), u64)> = Vec::new();
+        let mut entry_other_rare_edges: Vec<((u16, u64, u32), u64)> = Vec::new();
+        {
+            let parent_rare_edges = job.parent.map(|p| &self.corpus[p].rare_edges);
+            let earliest_edge = &self.earliest.edge;
+            let virgin = &mut self.virgin;
+            let edge_stats = &mut self.edge_stats;
+            let has_edges_flag = &mut self.has_edges;
+
+            let mut ingest_edge = |node: u16,
+                                   module: u64,
+                                   seen: &mut Vec<u8>,
+                                   virgin_edge_points: &mut usize,
+                                   virgin_features: &mut usize,
+                                   stats: &mut EdgeModuleStats,
+                                   idx: u32,
+                                   bucket: u8,
+                                   ft: u64,
+                                   pt_first_ns: u64,
+                                   track_afl: bool,
+                                   first_occ_in_run: bool| {
+                let i = idx as usize;
+                if i >= seen.len() {
+                    seen.resize(i + 1, 0);
+                }
+                if i >= stats.organic_runs.len() {
+                    stats.ensure_len(i + 1);
+                }
+                if track_afl || bucket != 1 {
+                    if i >= stats.afl_bucket_runs.len() {
+                        stats.ensure_afl_len(i + 1);
+                    }
+                    let bit = bucket.trailing_zeros() as usize;
+                    if bit < 8 {
+                        stats.afl_bucket_runs[i][bit] =
+                            stats.afl_bucket_runs[i][bit].saturating_add(1);
+                    }
+                }
+                if first_occ_in_run {
+                    let inherited = parent_rare_edges.is_some_and(|pre| {
+                        stats.inherited_runs[i] > 0
+                            && pre
+                                .get(&(node, module, idx))
+                                .is_some_and(|&pt_ns| pt_ns <= fork_at)
+                    });
+                    if !inherited {
+                        if stats.organic_runs[i] == 0 {
+                            brand_new_edge = true;
+                            *has_edges_flag = true;
+                        }
+                        stats.organic_runs[i] = stats.organic_runs[i].saturating_add(1);
+                    }
+                }
+                let cell = &mut seen[i];
+                let mut is_new_point = false;
+                if *cell & bucket == 0 {
+                    is_new_point = *cell == 0;
+                    if is_new_point {
+                        *virgin_edge_points += 1;
+                        novel_edges += 1;
+                    }
+                    *cell |= bucket;
+                    *virgin_features += 1;
+                    novel_edge_features += 1;
+                    let feat = Feature {
+                        node,
+                        point: Point::Edge { module, index: idx },
+                        bucket,
+                    };
+                    new_edge_candidates.push((feat, ft, is_new_point));
+                    if is_new_point {
+                        if new_edges_sample.len() < MAX_CORPUS_REPORT_NEW_EDGES {
+                            new_edges_sample.push((node, module, idx));
+                        }
+                        entry_new_rare_edges.push(((node, module, idx), pt_first_ns));
+                    }
+                } else if stats.organic_runs[i] <= 8 {
+                    let feat = Feature {
+                        node,
+                        point: Point::Edge { module, index: idx },
+                        bucket,
+                    };
+                    if let Some(ep) = earliest_edge.get(&feat)
+                        && ft < ep.at_ns.saturating_sub(ep.at_ns / 20)
+                    {
+                        earlier_existing_edges.push((feat, ft));
+                        rare_earlier_edge = true;
+                    }
+                }
+                if first_occ_in_run
+                    && !is_new_point
+                    && stats.organic_runs[i] <= EDGE_RARE_TRACK_CAP
+                {
+                    entry_other_rare_edges.push(((node, module, idx), pt_first_ns));
+                }
+            };
+
+            let mut seen_mod_edges: HashSet<(u16, u64)> =
+                HashSet::with_capacity(coverage.module_edges.len());
+            for mod_edges in &coverage.module_edges {
+                if mod_edges.is_empty()
+                    || !seen_mod_edges.insert((mod_edges.node, mod_edges.module))
+                    || mod_edges.validate().is_err()
+                {
+                    continue;
+                }
+                let min_len = (mod_edges.max_index as usize).saturating_add(1);
+                let stats = edge_stats
+                    .entry((mod_edges.node, mod_edges.module))
+                    .or_default();
+                stats.ensure_len(min_len);
+                if mod_edges.afl.is_some() {
+                    stats.ensure_afl_len(min_len);
+                }
+                virgin.with_module_edges(
+                    mod_edges.node,
+                    mod_edges.module,
+                    min_len,
+                    |seen, virgin_edge_points, virgin_features| {
+                        mod_edges.for_each_presence(|idx, first_ns| {
+                            ingest_edge(
+                                mod_edges.node,
+                                mod_edges.module,
+                                seen,
+                                virgin_edge_points,
+                                virgin_features,
+                                stats,
+                                idx,
+                                1,
+                                first_ns,
+                                first_ns,
+                                false,
+                                true,
+                            );
+                        });
+                        mod_edges.for_each_afl(|idx, bucket, ft, pt_first| {
+                            ingest_edge(
+                                mod_edges.node,
+                                mod_edges.module,
+                                seen,
+                                virgin_edge_points,
+                                virgin_features,
+                                stats,
+                                idx,
+                                bucket,
+                                ft,
+                                pt_first,
+                                true,
+                                true,
+                            );
+                        });
+                    },
+                );
+            }
+
+            for ((node, module), mut items) in test_edges_by_mod {
+                items.sort_unstable_by_key(|&(idx, b, _, _)| (idx, b));
+                let min_len = items
+                    .last()
+                    .map_or(0, |&(idx, _, _, _)| (idx as usize).saturating_add(1));
+                let stats = edge_stats.entry((node, module)).or_default();
+                stats.ensure_len(min_len);
+                virgin.with_module_edges(
+                    node,
+                    module,
+                    min_len,
+                    |seen, virgin_edge_points, virgin_features| {
+                        let mut prev_idx: Option<u32> = None;
+                        for (idx, bucket, ft, pt_first) in items {
+                            let first_occ = prev_idx != Some(idx);
+                            prev_idx = Some(idx);
+                            ingest_edge(
+                                node,
+                                module,
+                                seen,
+                                virgin_edge_points,
+                                virgin_features,
+                                stats,
+                                idx,
+                                bucket,
+                                ft,
+                                pt_first,
+                                bucket != 1,
+                                first_occ,
+                            );
+                        }
+                    },
+                );
+            }
+        }
+
         // Priority tiers for burst preemption:
         // 1. Zero-exit semantic state tags & cross-node state pairs ALWAYS
         //    preempt active SanCov edge bursts so ~450k raw edges never drown
@@ -7121,19 +8305,10 @@ impl<'a> Search<'a> {
         // 4. Guest kernel `Point::Syscall` (on uninstrumented binaries with no
         //    explicit probes, states, or SanCov edges, syscalls drive full
         //    burst preemption).
-        let has_semantic_states = self.organic_point_runs.keys().any(|(_, p)| {
-            matches!(p, Point::State { .. } | Point::CrossNodeState { .. })
-        });
-        let has_explicit_probes = self
-            .organic_point_runs
-            .keys()
-            .any(|(_, p)| matches!(p, Point::Probe(_)))
-            || !self.max_frontier.is_empty();
+        let has_semantic_states = self.has_semantic_states;
+        let has_explicit_probes = self.has_explicit_probes || !self.max_frontier.is_empty();
         let has_high_signal = has_semantic_states || has_explicit_probes;
-        let has_edges = self
-            .organic_point_runs
-            .keys()
-            .any(|(_, p)| matches!(p, Point::Edge { .. }));
+        let has_edges = self.has_edges;
         let mut brand_new_point = brand_new_state
             || brand_new_probe
             || (!has_high_signal && brand_new_edge)
@@ -7191,13 +8366,13 @@ impl<'a> Search<'a> {
         let instrumented = has_explicit_probes
             || has_edges
             || !max_updates.is_empty()
-            || coverage
-                .features
+            || coverage.module_edges.iter().any(|m| !m.is_empty())
+            || non_edge_feats
                 .iter()
-                .any(|(f, _)| matches!(f.point, Point::Probe(_) | Point::Edge { .. }));
+                .any(|f| matches!(f.point, Point::Probe(_)));
         let primary_absent = self.earliest.is_empty()
             && self.max_frontier.is_empty()
-            && coverage.features.is_empty()
+            && total_run_features == 0
             && max_updates.is_empty();
         let completed_for_rarity = self.completed_runs.max(4);
         let min_rarity_denom = if self.completed_runs < 4 { 4 } else { 1 };
@@ -7318,7 +8493,6 @@ impl<'a> Search<'a> {
                 && (self.secondary_frontier.len() < secondary_cap
                     || self.secondary_runs.get(k).copied().unwrap_or(1) < max_retained_runs)
         });
-        let features: Vec<Feature> = coverage.features.iter().map(|(f, _)| *f).collect();
         for (hash, name) in coverage.names {
             self.names.entry(hash).or_insert(name);
         }
@@ -7342,7 +8516,11 @@ impl<'a> Search<'a> {
         if coverage.stats.sancov_modules >= self.sancov.sancov_modules {
             self.sancov = coverage.stats;
         }
-        let novelty = self.virgin.add(&features);
+        let non_edge_novelty = self.virgin.add(&non_edge_feats);
+        let novel_non_edge_features = non_edge_novelty.features.len();
+        let has_non_edge_novel_point = !non_edge_novelty.points.is_empty();
+        let total_new_features = novel_non_edge_features + novel_edge_features;
+        let any_novel_point = has_non_edge_novel_point || novel_edges > 0;
         if brand_new_point {
             self.novel_point_epoch += 1;
             self.runs_since_new_point = 0;
@@ -7351,57 +8529,22 @@ impl<'a> Search<'a> {
         }
         outcome.lineage = executed_lineage.clone();
         outcome.depth = executed_lineage.len().saturating_sub(1);
-        outcome.new_features = novelty.features.len();
+        outcome.new_features = total_new_features;
         outcome.at_ms = at_ms;
-        // Features unseen before, or reached meaningfully earlier (at least
-        // 5% sooner) than any previous run.
-        let earlier: Vec<(Feature, u64)> = coverage
-            .features
+        // Non-edge features unseen before, or reached meaningfully earlier
+        // (at least 5% sooner) than any previous run.
+        let earlier_non_edge: Vec<(Feature, u64)> = non_edge_timed
             .iter()
-            .filter(|&&(f, t)| match self.earliest.get(&f) {
+            .filter(|&&(f, t)| match self.earliest.get_earliest(&f) {
                 None => true,
-                Some(&(_, best)) => t < best.saturating_sub(best / 20),
+                Some((_, best)) => t < best.saturating_sub(best / 20),
             })
             .copied()
             .collect();
-        let secondary_win = primary_absent && new_secondary_count > 0;
-        match job.target {
-            Some(Target::Feature(f)) => {
-                if !novelty.points.is_empty() || new_max_record {
-                    *self.feature_wins.entry(f).or_insert(0.0) += 1.0;
-                }
-            }
-            Some(Target::Max { node, hash, .. }) => {
-                let raised_self = max_updates.iter().any(|u| u.0 == node && u.1 == hash && u.4);
-                if !novelty.points.is_empty() || raised_self {
-                    *self.max_wins.entry((node, hash)).or_insert(0.0) += 1.0;
-                }
-            }
-            Some(Target::Secondary(key))
-                if !novelty.points.is_empty() || new_max_record || secondary_win =>
-            {
-                *self.secondary_wins.entry(key).or_insert(0.0) += 1.0;
-            }
-            Some(Target::Secondary(_)) | Some(Target::Trigger(_)) | None => {}
-        }
-        if let Some(op) = job.op {
-            *self.op_attempts.entry(op).or_insert(0.0) += 1.0;
-            if !novelty.points.is_empty() || new_max_record || secondary_win {
-                *self.op_wins.entry(op).or_insert(0.0) += 1.0;
-            }
-            if self.completed_runs.is_multiple_of(64) {
-                for v in self.op_attempts.values_mut() {
-                    *v *= 0.85;
-                }
-                for v in self.op_wins.values_mut() {
-                    *v *= 0.85;
-                }
-            }
-        }
         // Only admit an `only_earlier` run (zero new features) when it
         // meaningfully speeds up reaching a rare point, avoiding corpus bloat
         // from timing jitter on busy probes.
-        let rare_earlier = earlier.iter().any(|&(f, _)| {
+        let rare_earlier_non_edge = earlier_non_edge.iter().any(|&(f, _)| {
             self.earliest.contains_key(&f)
                 && self
                     .organic_point_runs
@@ -7431,18 +8574,117 @@ impl<'a> Search<'a> {
         if !trigger_updates.is_empty() {
             self.novel_point_epoch += 1;
         }
-        if !executed_lineage.is_empty()
-            && (!novelty.is_empty()
-                || rare_earlier
-                || !max_updates.is_empty()
-                || secondary_admits
-                || !trigger_updates.is_empty())
-        {
+        let secondary_win = primary_absent && new_secondary_count > 0;
+        let admit_high_signal = novel_non_edge_features > 0
+            || rare_earlier_non_edge
+            || !max_updates.is_empty()
+            || secondary_admits
+            || !trigger_updates.is_empty();
+        // When high-signal instrumentation (semantic states, explicit probes,
+        // or max_probes) is active, prevent incidental single-edge hits and
+        // AFL bucket churn from flooding the corpus: require a meaningful burst
+        // of brand-new edge points AND cap pure edge-only entries relative to
+        // high-signal corpus entries. Pure-SanCov targets (`!has_high_signal`)
+        // keep full edge-driven admission.
+        let edge_only_admitted = if admit_high_signal {
+            false
+        } else if !has_high_signal {
+            novel_edge_features > 0 || rare_earlier_edge
+        } else {
+            let min_novel_edges = (self.virgin.edge_points() / 1000).clamp(8, 256);
+            let edge_only_cap = (self.high_signal_corpus_entries / 2).max(4);
+            novel_edges >= min_novel_edges && self.edge_only_corpus_entries < edge_only_cap
+        };
+
+        // Gate/downweight `Point::Edge`-only novelty in MOpt (`op_wins`) and
+        // target win credits (`feature_wins`/`max_wins`/`secondary_wins`) when
+        // `has_high_signal` is true, so MOpt learns which mutation operators
+        // discover new states, probes, and syscalls instead of crediting every
+        // branch equally for incidental SanCov edge hits.
+        let high_signal_mopt_win = has_non_edge_novel_point || new_max_record || secondary_win;
+        match job.target {
+            Some(Target::Feature(f)) => {
+                let delta = if !has_high_signal {
+                    if any_novel_point || new_max_record {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else if has_non_edge_novel_point || new_max_record {
+                    1.0
+                } else if matches!(f.point, Point::Edge { .. }) && edge_only_admitted {
+                    0.1
+                } else {
+                    0.0
+                };
+                if delta > 0.0 {
+                    match f.point {
+                        Point::Edge { .. } => {
+                            if let Some(ep) = self.earliest.edge.get_mut(&f) {
+                                ep.wins += delta;
+                            }
+                        }
+                        _ => {
+                            *self.feature_wins.entry(f).or_insert(0.0) += delta;
+                        }
+                    }
+                }
+            }
+            Some(Target::Max { node, hash, .. }) => {
+                let raised_self = max_updates.iter().any(|u| u.0 == node && u.1 == hash && u.4);
+                let won = if has_high_signal {
+                    has_non_edge_novel_point || raised_self
+                } else {
+                    any_novel_point || raised_self
+                };
+                if won {
+                    *self.max_wins.entry((node, hash)).or_insert(0.0) += 1.0;
+                }
+            }
+            Some(Target::Secondary(key)) => {
+                let won = if has_high_signal {
+                    high_signal_mopt_win
+                } else {
+                    any_novel_point || new_max_record || secondary_win
+                };
+                if won {
+                    *self.secondary_wins.entry(key).or_insert(0.0) += 1.0;
+                }
+            }
+            Some(Target::Trigger(_)) | None => {}
+        }
+        if let Some(op) = job.op {
+            *self.op_attempts.entry(op).or_insert(0.0) += 1.0;
+            let op_won = if has_high_signal {
+                high_signal_mopt_win
+            } else {
+                any_novel_point || new_max_record || secondary_win
+            };
+            if op_won {
+                *self.op_wins.entry(op).or_insert(0.0) += 1.0;
+            }
+            if self.completed_runs.is_multiple_of(64) {
+                for v in self.op_attempts.values_mut() {
+                    *v *= 0.85;
+                }
+                for v in self.op_wins.values_mut() {
+                    *v *= 0.85;
+                }
+            }
+        }
+
+        let admitted_to_corpus =
+            !executed_lineage.is_empty() && (admit_high_signal || edge_only_admitted);
+        if admitted_to_corpus {
+            if admit_high_signal {
+                self.high_signal_corpus_entries += 1;
+            } else {
+                self.edge_only_corpus_entries += 1;
+            }
             let mut new_probes = BTreeSet::new();
-            let mut new_edges = Vec::new();
             let mut new_syscalls = Vec::new();
             let mut new_states = BTreeSet::new();
-            for &(node, point) in &novelty.points {
+            for &(node, point) in &non_edge_novelty.points {
                 match point {
                     Point::Probe(hash) => {
                         new_probes.insert(
@@ -7452,7 +8694,6 @@ impl<'a> Search<'a> {
                                 .unwrap_or_else(|| format!("#{hash:016x}")),
                         );
                     }
-                    Point::Edge { module, index } => new_edges.push((node, module, index)),
                     Point::Syscall { .. } => {
                         if let Some(entry) = point.syscall_entry() {
                             let arch = self.syscall_arches.get(&node).copied().unwrap_or(0);
@@ -7472,22 +8713,44 @@ impl<'a> Search<'a> {
                             "n{node}[{slot}]={value:#x} x n{peer_node}[{slot}]={peer_value:#x}"
                         ));
                     }
+                    Point::Edge { .. } => {}
                 }
             }
-            let mut novel_feature_hashes: Vec<u64> = novelty
+            let mut novel_feature_hashes: Vec<u64> = non_edge_novelty
                 .features
                 .iter()
                 .take(MAX_PERSISTED_ENTRY_FEATURE_HASHES)
                 .map(|f| hash_feature_u64(*f))
                 .collect();
+            if novel_feature_hashes.len() < MAX_PERSISTED_ENTRY_FEATURE_HASHES {
+                for &(f, _, is_new_point) in &new_edge_candidates {
+                    if is_new_point {
+                        novel_feature_hashes.push(hash_feature_u64(f));
+                        if novel_feature_hashes.len() >= MAX_PERSISTED_ENTRY_FEATURE_HASHES {
+                            break;
+                        }
+                    }
+                }
+                if novel_feature_hashes.len() < MAX_PERSISTED_ENTRY_FEATURE_HASHES {
+                    for &(f, _, is_new_point) in &new_edge_candidates {
+                        if !is_new_point {
+                            novel_feature_hashes.push(hash_feature_u64(f));
+                            if novel_feature_hashes.len() >= MAX_PERSISTED_ENTRY_FEATURE_HASHES {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             novel_feature_hashes.sort_unstable();
             novel_feature_hashes.dedup();
             let id = self.corpus.len();
             outcome.corpus_entry = Some(id);
-            if !novelty.is_empty() || rare_earlier {
-                for &(f, t) in &earlier {
-                    self.earliest.insert(f, (id, t));
+            if total_new_features > 0 || rare_earlier_non_edge || rare_earlier_edge {
+                for &(f, t) in &earlier_non_edge {
+                    self.earliest.insert_non_edge(f, (id, t));
                 }
+                self.update_earliest_edges(id, earlier_existing_edges, new_edge_candidates);
             }
             for &(node, hash, val, at_ns, _, _) in &max_updates {
                 match self.max_frontier.get_mut(&(node, hash)) {
@@ -7566,6 +8829,22 @@ impl<'a> Search<'a> {
                         picks: 0,
                     });
             }
+            let mut rare_edges: FxHashMap<(u16, u64, u32), u64> = FxHashMap::default();
+            for (k, t) in stride_sample(entry_new_rare_edges, MAX_ENTRY_RARE_EDGES) {
+                rare_edges
+                    .entry(k)
+                    .and_modify(|cur| *cur = (*cur).min(t))
+                    .or_insert(t);
+            }
+            if rare_edges.len() < MAX_ENTRY_RARE_EDGES && !entry_other_rare_edges.is_empty() {
+                let rem = MAX_ENTRY_RARE_EDGES - rare_edges.len();
+                for (k, t) in stride_sample(entry_other_rare_edges, rem) {
+                    rare_edges
+                        .entry(k)
+                        .and_modify(|cur| *cur = (*cur).min(t))
+                        .or_insert(t);
+                }
+            }
             self.corpus.push(Entry {
                 report: CorpusEntry {
                     id,
@@ -7573,20 +8852,24 @@ impl<'a> Search<'a> {
                     lineage: executed_lineage,
                     branch,
                     found_ms: at_ms,
-                    new_features: novelty.features.len(),
+                    new_features: total_new_features,
                     new_probes: new_probes.into_iter().collect(),
-                    new_edges,
+                    new_edges: new_edges_sample,
+                    new_edge_count: novel_edges,
                     new_syscalls,
                     new_states: new_states.into_iter().collect(),
                     picks: 0,
                 },
                 end_ns: outcome.cluster_ns,
                 points: run_points,
+                rare_edges,
                 drawn_buggify: coverage.buggify_sites,
-                features_count: features.len(),
+                features_count: total_run_features,
                 novel_feature_hashes,
                 wall_ms: outcome.wall_ms,
             });
+        }
+        if admitted_to_corpus || total_new_features > 0 {
             self.growth.push(GrowthPoint {
                 at_ms,
                 branches: branch + 1,
@@ -7741,11 +9024,7 @@ impl<'a> Search<'a> {
             buggify_site_hashes: buggify_site_hashes.clone(),
         });
 
-        let syscall_features = self
-            .earliest
-            .keys()
-            .filter(|f| matches!(f.point, Point::Syscall { .. }))
-            .count();
+        let syscall_features = self.earliest.syscall.len();
 
         let mut persisted_entries: Vec<PersistedCorpusEntry> = self
             .corpus
@@ -12428,7 +13707,10 @@ pub fn merge_explore_reports(
         max_syscall_features = max_syscall_features.max(r.syscall_features);
 
         outcomes.extend(r.outcomes.iter().cloned());
-        corpus.extend(r.corpus.iter().cloned());
+        corpus.extend(r.corpus.iter().cloned().map(|mut entry| {
+            entry.new_edge_count = entry.new_edge_count.max(entry.new_edges.len());
+            entry
+        }));
         growth.extend(r.growth.iter().cloned());
     }
 
@@ -19254,5 +20536,1104 @@ mod tests {
                 until_ns: 100_000_000
             }]
         ));
+    }
+
+    /// Helper building a compact `RunModuleEdges` Presence batch for a range
+    /// of edge indices `[start..end)` at `at_ns`.
+    fn presence_module_edges(
+        node: u16,
+        module: u64,
+        range: std::ops::Range<u32>,
+        at_ns: u64,
+    ) -> RunModuleEdges {
+        let mut delta_indices = Vec::new();
+        let mut prev: Option<u32> = None;
+        let mut count = 0u32;
+        let mut max_index = 0u32;
+        for idx in range {
+            max_index = max_index.max(idx);
+            let delta = prev.map_or(idx, |p| idx - p);
+            push_varint_u32(&mut delta_indices, delta);
+            prev = Some(idx);
+            count += 1;
+        }
+        RunModuleEdges {
+            node,
+            module,
+            max_index,
+            presence: if count > 0 {
+                vec![RunPresenceBatch {
+                    at_ns,
+                    count,
+                    delta_indices,
+                }]
+            } else {
+                Vec::new()
+            },
+            afl: None,
+        }
+    }
+
+    /// Helper building a compact `RunModuleEdges` AFL batch from sorted
+    /// `(index, bucket, ft_ns, pt_first_ns)` tuples.
+    fn afl_module_edges(
+        node: u16,
+        module: u64,
+        entries: &[(u32, u8, u64, u64)],
+    ) -> RunModuleEdges {
+        let mut timestamps = Vec::new();
+        let mut ts_map: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut intern = |t: u64| -> u32 {
+            if let Some(&id) = ts_map.get(&t) {
+                return id;
+            }
+            let id = timestamps.len() as u32;
+            timestamps.push(t);
+            ts_map.insert(t, id);
+            id
+        };
+        let mut records = Vec::new();
+        let mut prev: Option<u32> = None;
+        let mut max_index = 0u32;
+        for &(idx, bucket, ft, pt_first) in entries {
+            max_index = max_index.max(idx);
+            let delta = prev.map_or(idx, |p| idx - p);
+            prev = Some(idx);
+            let ft_id = intern(ft);
+            let pt_id = intern(pt_first);
+            push_varint_u32(&mut records, delta);
+            records.push(bucket);
+            push_varint_u32(&mut records, ft_id);
+            push_varint_u32(&mut records, pt_id);
+        }
+        RunModuleEdges {
+            node,
+            module,
+            max_index,
+            presence: Vec::new(),
+            afl: (!entries.is_empty()).then_some(RunAflEdges {
+                timestamps,
+                count: entries.len() as u32,
+                records,
+            }),
+        }
+    }
+
+    #[test]
+    fn pick_target_partitions_by_tier_and_scales_cleanly_with_200k_edges() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 1_000;
+        let mut s = Search::new(&cfg, 0, 1, 2);
+
+        // Seed 200,000 SanCov edges + 20 semantic states + 40 probes in one
+        // compact worker report.
+        let mut high_signal_feats: Vec<(Feature, u64)> = Vec::new();
+        for slot in 0..20u64 {
+            high_signal_feats.push((
+                Feature {
+                    node: 0,
+                    point: Point::State {
+                        slot: 0,
+                        value: slot,
+                    },
+                    bucket: 1,
+                },
+                10_000_000 + slot * 1_000,
+            ));
+        }
+        for p in 1..=40u16 {
+            high_signal_feats.push((feature(p), 20_000_000 + u64::from(p) * 1_000));
+        }
+        let j0 = s.next_job().expect("root job");
+        let mut r0 = result(&high_signal_feats, 100_000_000);
+        r0.coverage.module_edges = vec![
+            presence_module_edges(0, 0x1001, 0..100_000, 15_000_000),
+            presence_module_edges(1, 0x1002, 0..100_000, 25_000_000),
+        ];
+        r0.outcome.features = r0.coverage.total_features();
+        let out0 = s.take(j0, r0);
+        assert_eq!(out0.corpus_entry, Some(0));
+        assert_eq!(s.virgin.edge_points(), 200_000);
+        assert_eq!(s.earliest.state.len(), 20);
+        assert_eq!(s.earliest.probe.len(), 40);
+        assert!(
+            s.earliest.edge.len() <= MAX_EDGE_FRONTIER,
+            "edge tier must stay bounded (got {})",
+            s.earliest.edge.len()
+        );
+
+        // 1,000 consecutive `pick_target()` calls must deterministically scan
+        // ONLY the selected tier's active candidates (`State == 20`,
+        // `Probe == 40`, `Edge <= MAX_EDGE_FRONTIER`), never the 200,000
+        // SanCov edges tracked in `Virgin`.
+        let mut state_picks = 0usize;
+        let mut probe_picks = 0usize;
+        let mut edge_picks = 0usize;
+        for _ in 0..1_000 {
+            let (target, entry_idx, _, _) = s.pick_target(0);
+            assert_eq!(entry_idx, 0);
+            match target {
+                Target::Feature(f) => match PointTier::of(f.point) {
+                    PointTier::State => {
+                        assert_eq!(s.last_pick_agg_visits, 20);
+                        assert_eq!(s.last_pick_weight_visits, 20);
+                        state_picks += 1;
+                    }
+                    PointTier::Probe => {
+                        assert_eq!(s.last_pick_agg_visits, 40);
+                        assert_eq!(s.last_pick_weight_visits, 40);
+                        probe_picks += 1;
+                    }
+                    PointTier::Edge => {
+                        assert!(s.last_pick_agg_visits <= MAX_EDGE_FRONTIER);
+                        assert_eq!(s.last_pick_agg_visits, s.last_pick_weight_visits);
+                        edge_picks += 1;
+                    }
+                    PointTier::Syscall => {}
+                },
+                _ => panic!("unexpected non-feature target: {target:?}"),
+            }
+        }
+        assert!(state_picks > 200 && probe_picks > 150 && edge_picks > 20);
+        // `feature_picks` and `feature_wins` must NEVER hold `Point::Edge`
+        // entries; active edge picks/wins live inside `earliest.edge` and are
+        // retired atomically on eviction.
+        assert!(
+            s.feature_picks
+                .keys()
+                .all(|f| !matches!(f.point, Point::Edge { .. })),
+            "feature_picks must not accumulate Point::Edge entries"
+        );
+
+        // Exercise repeated edge picks + frontier eviction + burst continuation
+        // + late result targeting an evicted edge to prove evicted pick/win
+        // state is retired and never resurrects.
+        let picked_edge = *s
+            .earliest
+            .edge
+            .iter()
+            .find(|(_, ep)| ep.picks > 0)
+            .expect("at least one picked edge")
+            .0;
+        let mut stale_burst = Some(Burst {
+            parent: 0,
+            at_ns: 15_000_000,
+            focus_node: 0,
+            target: Target::Feature(picked_edge),
+            remaining: 1,
+            epoch: s.novel_point_epoch,
+        });
+        // Admit a new high-signal run with > MAX_EDGE_FRONTIER brand-new edges
+        // (all `picks == 0`, `organic_runs == 1`) so `picked_edge` (`picks > 0`)
+        // is evicted from `earliest.edge`.
+        let evict_job = s.fork_from(0, 20_000_000, 0);
+        let mut evict_res = result(
+            &[(feature(999), 30_000_000)],
+            100_000_000,
+        );
+        evict_res.coverage.module_edges = vec![presence_module_edges(
+            0,
+            0x1001,
+            100_000..(100_000 + MAX_EDGE_FRONTIER as u32 + 64),
+            30_000_000,
+        )];
+        s.take(evict_job, evict_res);
+        assert!(
+            !s.earliest.edge.contains_key(&picked_edge),
+            "picked edge should be evicted by fresher unpicked edges"
+        );
+        assert!(s.earliest.edge.len() <= MAX_EDGE_FRONTIER);
+        // Simulate a burst continuation and late result still referencing the
+        // evicted edge: neither may resurrect it into `earliest.edge`,
+        // `feature_picks`, or `feature_wins`.
+        stale_burst.as_mut().unwrap().epoch = s.novel_point_epoch;
+        let mut late_job = s
+            .next_job_in_burst(0, &mut stale_burst, FORK_BURST)
+            .expect("burst continuation");
+        late_job.target = Some(Target::Feature(picked_edge));
+        s.take(
+            late_job,
+            result(&[(feature(1000), 35_000_000)], 100_000_000),
+        );
+        assert!(!s.earliest.edge.contains_key(&picked_edge));
+        assert!(
+            s.feature_picks
+                .keys()
+                .all(|f| !matches!(f.point, Point::Edge { .. }))
+        );
+        assert!(
+            s.feature_wins
+                .keys()
+                .all(|f| !matches!(f.point, Point::Edge { .. }))
+        );
+    }
+
+    #[test]
+    fn mopt_and_corpus_admission_filter_edge_only_noise_when_high_signal_present() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 1_000;
+        cfg.template.buggify_enabled = false;
+        cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 50_000_000,
+            partition_prob_ppm: 50_000,
+            heal_prob_ppm: 50_000,
+            pause_prob_ppm: 50_000,
+            eligible_nodes: vec![0, 1],
+            ..NemesisConfig::default()
+        });
+        let mut s = Search::new(&cfg, 0, 1, 2);
+
+        // Root establishes high-signal probes + 20,000 baseline SanCov edges.
+        let j0 = s.next_job().expect("root");
+        let mut r0 = result(&[(feature(1), 10_000_000)], 100_000_000);
+        r0.coverage.module_edges = vec![presence_module_edges(0, 0xAAAA, 0..20_000, 10_000_000)];
+        let out0 = s.take(j0, r0);
+        assert_eq!(out0.corpus_entry, Some(0));
+        assert_eq!(s.high_signal_corpus_entries, 1);
+        assert_eq!(s.edge_only_corpus_entries, 0);
+
+        // Simulate 40 branches:
+        // - `MutOp::Heal` hits 5 incidental new SanCov edges on every run
+        //   (below min_novel_edges = 20_000 / 1000 = 20) and ZERO new probes.
+        // - `MutOp::Isolate` discovers a brand-new probe on every run.
+        let mut next_edge = 20_000u32;
+        let mut next_probe = 100u16;
+        for i in 0..40 {
+            let mut heal_job = s.fork_from(0, 20_000_000, 0);
+            heal_job.op = Some(MutOp::Heal);
+            heal_job.target = Some(Target::Feature(feature(1)));
+            let mut r_heal = result(&[(feature(1), 10_000_000)], 100_000_000);
+            r_heal.coverage.module_edges = vec![presence_module_edges(
+                0,
+                0xAAAA,
+                next_edge..(next_edge + 5),
+                30_000_000,
+            )];
+            next_edge += 5;
+            let heal_out = s.take(heal_job, r_heal);
+            assert_eq!(
+                heal_out.corpus_entry, None,
+                "5 incidental new edges must not flood corpus when high-signal probes exist"
+            );
+            assert_eq!(heal_out.new_features, 5);
+
+            // AFL bucket-only churn on already-seen edges must also not admit
+            // or credit MOpt when high-signal probes exist.
+            if i == 0 {
+                let mut afl_job = s.fork_from(0, 20_000_000, 0);
+                afl_job.op = Some(MutOp::Pause);
+                afl_job.target = Some(Target::Feature(feature(1)));
+                let mut r_afl = result(&[(feature(1), 10_000_000)], 100_000_000);
+                let afl_churn: Vec<(u32, u8, u64, u64)> =
+                    (0..200u32).map(|idx| (idx, 4, 30_000_000, 10_000_000)).collect();
+                r_afl.coverage.module_edges = vec![afl_module_edges(0, 0xAAAA, &afl_churn)];
+                let afl_out = s.take(afl_job, r_afl);
+                assert_eq!(
+                    afl_out.corpus_entry, None,
+                    "AFL bucket-only edge churn must not admit to corpus under high-signal mode"
+                );
+            }
+
+            if i < 6 {
+                let mut iso_job = s.fork_from(0, 20_000_000, 0);
+                iso_job.op = Some(MutOp::Isolate);
+                iso_job.target = Some(Target::Feature(feature(1)));
+                let p = feature(next_probe);
+                next_probe += 1;
+                let iso_out = s.take(
+                    iso_job,
+                    result(&[(feature(1), 10_000_000), (p, 40_000_000)], 100_000_000),
+                );
+                assert!(iso_out.corpus_entry.is_some());
+            }
+        }
+
+        // MOpt must credit Isolate (high-signal wins) and give ZERO wins to
+        // Heal (40 edge-only noise runs) and Pause (AFL bucket churn).
+        assert!(
+            s.op_wins.get(&MutOp::Isolate).copied().unwrap_or(0.0) > 4.0,
+            "Isolate should accumulate real wins: {:?}",
+            s.op_wins
+        );
+        assert_eq!(
+            s.op_wins.get(&MutOp::Heal).copied().unwrap_or(0.0),
+            0.0,
+            "Heal edge-only noise must not inflate op_wins under high-signal mode"
+        );
+        assert_eq!(
+            s.op_wins.get(&MutOp::Pause).copied().unwrap_or(0.0),
+            0.0,
+            "Pause AFL bucket churn must not inflate op_wins under high-signal mode"
+        );
+        // `feature_wins` on Probe(1) only reflects the 6 real probe wins, not
+        // the 40 edge-only noise runs.
+        assert!(
+            (s.feature_wins.get(&feature(1)).copied().unwrap_or(0.0) - 6.0).abs() < 1e-6,
+            "feature_wins on probe 1 should be 6.0, got {:?}",
+            s.feature_wins.get(&feature(1))
+        );
+
+        // Large genuine new-edge bursts (>= min_novel_edges) ARE admitted up
+        // to the edge-only corpus cap `(high_signal / 2).max(4) == 4`, and
+        // capped thereafter so edge-only entries never dominate the corpus.
+        let mut admitted_edge_only = 0usize;
+        for _ in 0..8 {
+            let mut big_job = s.fork_from(0, 20_000_000, 0);
+            big_job.op = Some(MutOp::Heal);
+            let mut r_big = result(&[(feature(1), 10_000_000)], 100_000_000);
+            r_big.coverage.module_edges = vec![presence_module_edges(
+                0,
+                0xAAAA,
+                next_edge..(next_edge + 120),
+                35_000_000,
+            )];
+            next_edge += 120;
+            if s.take(big_job, r_big).corpus_entry.is_some() {
+                admitted_edge_only += 1;
+            }
+        }
+        assert_eq!(
+            admitted_edge_only, 4,
+            "edge-only corpus entries must be capped relative to high-signal entries"
+        );
+        assert_eq!(s.edge_only_corpus_entries, 4);
+
+        // Ending the campaign with a filtered edge-only branch (new edges below
+        // threshold, refused corpus admission) must still emit a GrowthPoint
+        // so `growth.last()` matches final `features`/`points` and `corpus.len()`.
+        let corpus_before = s.corpus.len();
+        let mut tail_job = s.fork_from(0, 20_000_000, 0);
+        tail_job.op = Some(MutOp::Heal);
+        let mut r_tail = result(&[(feature(1), 10_000_000)], 100_000_000);
+        r_tail.coverage.module_edges = vec![presence_module_edges(
+            0,
+            0xAAAA,
+            next_edge..(next_edge + 5),
+            40_000_000,
+        )];
+        let tail_out = s.take(tail_job, r_tail);
+        assert_eq!(tail_out.corpus_entry, None);
+        assert_eq!(tail_out.new_features, 5);
+        let finished = s.finish();
+        let last_growth = finished.growth.last().expect("growth sample present");
+        assert_eq!(last_growth.features, finished.features);
+        assert_eq!(last_growth.points, finished.points);
+        assert_eq!(last_growth.corpus, corpus_before);
+        assert_eq!(last_growth.branches, finished.outcomes.len());
+
+        // Pure-SanCov mode (`!has_high_signal`) retains full edge-driven MOpt
+        // learning and single-edge corpus admission.
+        let mut pure = Search::new(&cfg, 0, 1, 2);
+        let pj0 = pure.next_job().expect("pure root");
+        let mut pr0 = result(&[], 100_000_000);
+        pr0.coverage.module_edges = vec![presence_module_edges(0, 0xBBBB, 0..500, 10_000_000)];
+        assert_eq!(pure.take(pj0, pr0).corpus_entry, Some(0));
+
+        let mut pj1 = pure.fork_from(0, 20_000_000, 0);
+        pj1.op = Some(MutOp::Isolate);
+        let mut pr1 = result(&[], 100_000_000);
+        pr1.coverage.module_edges = vec![presence_module_edges(0, 0xBBBB, 500..501, 25_000_000)];
+        assert_eq!(
+            pure.take(pj1, pr1).corpus_entry,
+            Some(1),
+            "pure-SanCov search must still admit single new edge"
+        );
+        assert_eq!(
+            pure.op_wins.get(&MutOp::Isolate).copied().unwrap_or(0.0),
+            1.0,
+            "pure-SanCov search must still credit MOpt op_wins on new edges"
+        );
+    }
+
+    #[test]
+    fn coordinator_memory_per_entry_stays_bounded_with_100k_plus_edges() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 200;
+        let mut s = Search::new(&cfg, 0, 1, 2);
+
+        // Run 0 discovers 120,000 edges + probe 1.
+        let j0 = s.next_job().expect("root");
+        let mut r0 = result(&[(feature(1), 10_000_000)], 100_000_000);
+        r0.coverage.module_edges = vec![
+            presence_module_edges(0, 0x2001, 0..60_000, 10_000_000),
+            presence_module_edges(1, 0x2002, 0..60_000, 12_000_000),
+        ];
+        r0.outcome.features = r0.coverage.total_features();
+        let out0 = s.take(j0, r0);
+        assert_eq!(out0.corpus_entry, Some(0));
+        assert_eq!(s.virgin.edge_points(), 120_000);
+        assert_eq!(s.corpus[0].report.new_edge_count, 120_000);
+        assert_eq!(
+            s.corpus[0].report.new_edges.len(),
+            MAX_CORPUS_REPORT_NEW_EDGES
+        );
+        assert_eq!(s.corpus[0].points.len(), 1);
+        assert!(s.corpus[0].rare_edges.len() <= MAX_ENTRY_RARE_EDGES);
+        assert!(s.earliest.edge.len() <= MAX_EDGE_FRONTIER);
+
+        // Admitting 25 more corpus entries (fresh root runs) that each touch
+        // all 120,000 baseline edges plus 50 disjoint new edges and 1 new probe
+        // must keep every entry's maps bounded, evict common edges from
+        // `earliest.edge` in favor of newly discovered rare edges, and drop
+        // common baseline edges (>16 organic runs) from `rare_edges`.
+        let mut next_idx = 60_000u32;
+        for step in 1..=25u16 {
+            let job = Job {
+                lineage: vec![s.fresh_step(0)],
+                parent: None,
+                target: None,
+                op: None,
+                is_seed: false,
+            };
+            let mut r = result(
+                &[(feature(1), 10_000_000), (feature(100 + step), 40_000_000)],
+                100_000_000,
+            );
+            let mut mod0 = presence_module_edges(0, 0x2001, 0..60_000, 15_000_000);
+            let extra = presence_module_edges(0, 0x2001, next_idx..(next_idx + 50), 30_000_000);
+            mod0.max_index = extra.max_index;
+            mod0.presence.extend(extra.presence);
+            r.coverage.module_edges = vec![
+                mod0,
+                presence_module_edges(1, 0x2002, 0..60_000, 15_000_000),
+            ];
+            next_idx += 50;
+            r.outcome.features = r.coverage.total_features();
+            let out = s.take(job, r);
+            let eid = out.corpus_entry.expect("new probe admits entry");
+            let entry = &s.corpus[eid];
+            assert!(
+                entry.points.len() <= 2,
+                "Entry::points must only store non-edge points, got {}",
+                entry.points.len()
+            );
+            assert!(
+                entry.rare_edges.len() <= MAX_ENTRY_RARE_EDGES,
+                "Entry::rare_edges exceeded cap: {}",
+                entry.rare_edges.len()
+            );
+            assert!(
+                entry.report.new_edges.len() <= MAX_CORPUS_REPORT_NEW_EDGES,
+                "CorpusEntry::new_edges exceeded cap: {}",
+                entry.report.new_edges.len()
+            );
+            assert_eq!(entry.report.new_edge_count, 50);
+            assert!(
+                s.earliest.edge.len() <= MAX_EDGE_FRONTIER,
+                "earliest.edge exceeded cap: {}",
+                s.earliest.edge.len()
+            );
+        }
+
+        // Verify rare new edges (organic_runs == 1) evicted common baseline
+        // edges (organic_runs >= 25) in `earliest.edge`.
+        let newest_idx = next_idx - 1;
+        let newest_edge = Feature {
+            node: 0,
+            point: Point::Edge {
+                module: 0x2001,
+                index: newest_idx,
+            },
+            bucket: 1,
+        };
+        assert!(
+            s.earliest.edge.contains_key(&newest_edge),
+            "newly discovered rare edge should evict common baseline edges in earliest.edge"
+        );
+        // After > 16 organic runs, common baseline edges drop out of
+        // `rare_edges` on new entries altogether, leaving only the 50 rare edges.
+        let last_id = s.corpus.len() - 1;
+        assert_eq!(
+            s.corpus[last_id].rare_edges.len(),
+            50,
+            "once baseline edges are common (>16 runs), new entries should only retain rare edges"
+        );
+
+        // Forking `last_id` after 30ms inherits its 50 rare edges without
+        // inflating their organic run count.
+        let child = s.fork_from(last_id, 50_000_000, 0);
+        let mut r_child = result(&[(feature(1), 10_000_000)], 100_000_000);
+        r_child.coverage.module_edges = vec![presence_module_edges(
+            0,
+            0x2001,
+            (next_idx - 50)..next_idx,
+            30_000_000,
+        )];
+        s.take(child, r_child);
+        let st = &s.edge_stats[&(0, 0x2001)];
+        assert_eq!(st.organic(newest_idx), 1);
+        assert_eq!(st.inherited(newest_idx), 1);
+    }
+
+    #[test]
+    fn compact_module_edges_varint_roundtrip_parity_and_corrupt_input_safety() {
+        // 1. Presence + AFL encoding matches `Point::Edge` in `coverage.features`
+        //    bit-for-bit on Virgin counts, SearchResult, and ExploreCoverageDigest.
+        let run_pair = |use_compact: bool| -> SearchResult {
+            let mut cfg = config(ExploreMode::Guided);
+            cfg.max_branches = 16;
+            let mut s = Search::new(&cfg, 10_000_000, 1, 2);
+
+            let j0 = s.next_job().expect("j0");
+            let mut r0 = result(&[(feature(1), 20_000_000)], 100_000_000);
+            let afl_rows = vec![
+                (0u32, 1u8, 12_000_000u64, 12_000_000u64),
+                (5, 4, 40_000_000, 15_000_000),
+                (130, 16, 60_000_000, 20_000_000),
+                (10_000, 128, 80_000_000, 25_000_000),
+            ];
+            if use_compact {
+                r0.coverage.module_edges = vec![
+                    presence_module_edges(0, 0x3333, 0..300, 15_000_000),
+                    afl_module_edges(1, 0x4444, &afl_rows),
+                ];
+            } else {
+                for idx in 0..300u32 {
+                    r0.coverage.features.push((
+                        Feature {
+                            node: 0,
+                            point: Point::Edge {
+                                module: 0x3333,
+                                index: idx,
+                            },
+                            bucket: 1,
+                        },
+                        15_000_000,
+                    ));
+                }
+                for &(idx, b, ft, pt) in &afl_rows {
+                    let pt_key = Point::Edge {
+                        module: 0x4444,
+                        index: idx,
+                    };
+                    r0.coverage.features.push((
+                        Feature {
+                            node: 1,
+                            point: pt_key,
+                            bucket: b,
+                        },
+                        ft,
+                    ));
+                    if pt < ft {
+                        r0.coverage.point_first_ns.push(((1, pt_key), pt));
+                    }
+                }
+            }
+            r0.outcome.features = r0.coverage.total_features();
+            s.take(j0, r0);
+
+            // Second run forks and discovers a new probe + new edges.
+            let j1 = s.next_job().expect("j1");
+            let mut r1 = result(
+                &[(feature(1), 20_000_000), (feature(2), 55_000_000)],
+                100_000_000,
+            );
+            if use_compact {
+                r1.coverage.module_edges = vec![
+                    presence_module_edges(0, 0x3333, 0..320, 15_000_000),
+                    afl_module_edges(1, 0x4444, &[(5, 8, 50_000_000, 15_000_000)]),
+                ];
+            } else {
+                for idx in 0..320u32 {
+                    r1.coverage.features.push((
+                        Feature {
+                            node: 0,
+                            point: Point::Edge {
+                                module: 0x3333,
+                                index: idx,
+                            },
+                            bucket: 1,
+                        },
+                        15_000_000,
+                    ));
+                }
+                let pt_key = Point::Edge {
+                    module: 0x4444,
+                    index: 5,
+                };
+                r1.coverage.features.push((
+                    Feature {
+                        node: 1,
+                        point: pt_key,
+                        bucket: 8,
+                    },
+                    50_000_000,
+                ));
+                r1.coverage.point_first_ns.push(((1, pt_key), 15_000_000));
+            }
+            r1.outcome.features = r1.coverage.total_features();
+            s.take(j1, r1);
+            s.finish()
+        };
+
+        let compact = run_pair(true);
+        let legacy = run_pair(false);
+        assert_eq!(compact.features, legacy.features);
+        assert_eq!(compact.points, legacy.points);
+        assert_eq!(compact.coverage_digest, legacy.coverage_digest);
+        assert_eq!(compact.persisted_entries, legacy.persisted_entries);
+        assert_eq!(compact.corpus.len(), legacy.corpus.len());
+        for (c, l) in compact.corpus.iter().zip(legacy.corpus.iter()) {
+            assert_eq!(c.lineage, l.lineage);
+            assert_eq!(c.new_features, l.new_features);
+            assert_eq!(c.new_edge_count, l.new_edge_count);
+            assert_eq!(c.new_edges, l.new_edges);
+        }
+
+        // 2. PersistedCorpus save/load round-trip with compact edges stays
+        //    bit-for-bit identical and deterministically reproducible.
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-persisted-compact-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let corpus_path = tmp.join("corpus.json");
+        let persisted = PersistedCorpus {
+            format_version: PERSISTED_CORPUS_VERSION,
+            spec_name: "compact-test".into(),
+            base_cluster_id: "cid-1".into(),
+            root_ns: 10_000_000,
+            node_count: 2,
+            buggify_sites: compact.persisted_buggify_sites.clone(),
+            entries: compact.persisted_entries.clone(),
+        };
+        persisted.write_atomic(&corpus_path).unwrap();
+        let reloaded = PersistedCorpus::load(&corpus_path).unwrap();
+        assert_eq!(reloaded, persisted);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 3. Adversarial varint / bounds / truncation / trailing-garbage /
+        //    zero-delta / invalid-bucket / OOB-timestamp streams must ALL be
+        //    rejected fail-closed before any allocation or Virgin mutation.
+        let mut pos = 0;
+        assert_eq!(read_varint_u32(&[0x80], &mut pos), None);
+        pos = 0;
+        assert_eq!(read_varint_u32(&[0xff, 0xff, 0xff, 0xff, 0x10], &mut pos), None);
+        pos = 0;
+        assert_eq!(
+            read_varint_u32(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut pos),
+            Some(u32::MAX)
+        );
+
+        let invalid_cases: Vec<(&str, RunModuleEdges)> = vec![
+            (
+                "max_index exceeds SanCov arena",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: falsim_vmm::coverage::COUNTERS_LEN as u32,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 1,
+                        delta_indices: vec![0x01],
+                    }],
+                    afl: None,
+                },
+            ),
+            (
+                "decoded presence index exceeds declared max_index",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 5,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 1,
+                        delta_indices: vec![0x09],
+                    }],
+                    afl: None,
+                },
+            ),
+            (
+                "truncated presence stream",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 100,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 2,
+                        delta_indices: vec![7, 0x80],
+                    }],
+                    afl: None,
+                },
+            ),
+            (
+                "trailing bytes in presence batch",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 1,
+                        delta_indices: vec![7, 1],
+                    }],
+                    afl: None,
+                },
+            ),
+            (
+                "zero delta in presence batch",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 2,
+                        delta_indices: vec![7, 0],
+                    }],
+                    afl: None,
+                },
+            ),
+            (
+                "delta overflow in presence batch",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 2,
+                        delta_indices: vec![0xff, 0xff, 0xff, 0xff, 0x0f, 0x01],
+                    }],
+                    afl: None,
+                },
+            ),
+            (
+                "zero AFL bucket mask",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: Vec::new(),
+                    afl: Some(RunAflEdges {
+                        timestamps: vec![10],
+                        count: 1,
+                        records: vec![0x01, 0x00, 0, 0],
+                    }),
+                },
+            ),
+            (
+                "multi-bit AFL bucket mask",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: Vec::new(),
+                    afl: Some(RunAflEdges {
+                        timestamps: vec![10],
+                        count: 1,
+                        records: vec![0x01, 0x03, 0, 0],
+                    }),
+                },
+            ),
+            (
+                "out-of-bounds AFL timestamp index",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: Vec::new(),
+                    afl: Some(RunAflEdges {
+                        timestamps: vec![10],
+                        count: 1,
+                        records: vec![0x01, 0x01, 99, 0],
+                    }),
+                },
+            ),
+            (
+                "inflated in-range max_index for single AFL edge",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: (falsim_vmm::coverage::COUNTERS_LEN - 1) as u32,
+                    presence: Vec::new(),
+                    afl: Some(RunAflEdges {
+                        timestamps: vec![10],
+                        count: 1,
+                        records: vec![0x00, 0x01, 0, 0],
+                    }),
+                },
+            ),
+            (
+                "duplicate presence edge index across batches",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 20,
+                    presence: vec![
+                        RunPresenceBatch {
+                            at_ns: 10,
+                            count: 2,
+                            delta_indices: vec![7, 13],
+                        },
+                        RunPresenceBatch {
+                            at_ns: 20,
+                            count: 1,
+                            delta_indices: vec![7],
+                        },
+                    ],
+                    afl: None,
+                },
+            ),
+            (
+                "mixed presence and AFL in same module",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 10,
+                    presence: vec![RunPresenceBatch {
+                        at_ns: 10,
+                        count: 1,
+                        delta_indices: vec![1],
+                    }],
+                    afl: Some(RunAflEdges {
+                        timestamps: vec![10],
+                        count: 1,
+                        records: vec![0x01, 0x01, 0, 0],
+                    }),
+                },
+            ),
+        ];
+
+        let cfg = config(ExploreMode::Guided);
+        let mut guard_search = Search::new(&cfg, 0, 1, 1);
+        for (label, bad_mod) in invalid_cases {
+            assert!(
+                bad_mod.validate().is_err(),
+                "expected validate() to reject: {label}"
+            );
+            let mut cov = RunCoverage {
+                module_edges: vec![bad_mod],
+                ..RunCoverage::default()
+            };
+            assert!(
+                cov.validate().is_err(),
+                "expected RunCoverage::validate() to reject: {label}"
+            );
+            let job = Job {
+                lineage: vec![guard_search.fresh_step(0)],
+                parent: None,
+                target: None,
+                op: None,
+                is_seed: false,
+            };
+            let mut rr = result(&[], 100);
+            rr.coverage = std::mem::take(&mut cov);
+            let out = guard_search.take(job, rr);
+            assert_eq!(
+                out.new_features, 0,
+                "malformed edge stream ({label}) must not commit partial hits"
+            );
+            assert_eq!(
+                guard_search.virgin.features(),
+                0,
+                "malformed edge stream ({label}) must leave Virgin untouched"
+            );
+            assert!(
+                guard_search.edge_stats.is_empty(),
+                "malformed edge stream ({label}) must not allocate edge_stats"
+            );
+        }
+
+        // Duplicate `(node, module)` records in `RunCoverage::module_edges`
+        // must be rejected before ingestion, while distinct out-of-order
+        // presence batches within one module remain valid.
+        let dup_mod_cov = RunCoverage {
+            module_edges: vec![
+                presence_module_edges(0, 0x5555, 0..3, 10),
+                presence_module_edges(0, 0x5555, 3..5, 20),
+            ],
+            ..RunCoverage::default()
+        };
+        assert!(dup_mod_cov.validate().is_err());
+        let distinct_batches = RunModuleEdges {
+            node: 0,
+            module: 0x6666,
+            max_index: 20,
+            presence: vec![
+                RunPresenceBatch {
+                    at_ns: 10,
+                    count: 2,
+                    delta_indices: vec![10, 10], // indices 10, 20
+                },
+                RunPresenceBatch {
+                    at_ns: 20,
+                    count: 2,
+                    delta_indices: vec![5, 10], // indices 5, 15
+                },
+            ],
+            afl: None,
+        };
+        assert!(distinct_batches.validate().is_ok());
+
+        // Inline Point::Edge with out-of-bounds index or non-one-hot bucket is
+        // also rejected by RunCoverage::validate() and skipped by Search::take().
+        let bad_inline = RunCoverage {
+            features: vec![
+                (
+                    Feature {
+                        node: 0,
+                        point: Point::Edge {
+                            module: 1,
+                            index: falsim_vmm::coverage::COUNTERS_LEN as u32,
+                        },
+                        bucket: 1,
+                    },
+                    10,
+                ),
+                (
+                    Feature {
+                        node: 0,
+                        point: Point::Edge {
+                            module: 1,
+                            index: 5,
+                        },
+                        bucket: 0,
+                    },
+                    10,
+                ),
+            ],
+            ..RunCoverage::default()
+        };
+        assert!(bad_inline.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_explore_report_recovers_exact_new_edge_count_on_load_and_merge() {
+        let legacy_entry_json = serde_json::json!({
+            "id": 0,
+            "parent": null,
+            "lineage": [],
+            "branch": 0,
+            "found_ms": 10,
+            "new_features": 100,
+            "new_probes": [],
+            "new_edges": (0..100u32).map(|i| (0u16, 0x1234u64, i)).collect::<Vec<_>>(),
+            "new_syscalls": [],
+            "picks": 2
+        });
+        let legacy_entry: CorpusEntry =
+            serde_json::from_value(legacy_entry_json).expect("decode legacy CorpusEntry");
+        assert_eq!(legacy_entry.new_edges.len(), 100);
+        assert_eq!(
+            legacy_entry.new_edge_count, 100,
+            "legacy CorpusEntry without new_edge_count must recover exact count from new_edges.len()"
+        );
+
+        let sampled_entry_json = serde_json::json!({
+            "id": 1,
+            "parent": 0,
+            "lineage": [],
+            "branch": 1,
+            "found_ms": 20,
+            "new_features": 5000,
+            "new_probes": [],
+            "new_edges": (0..64u32).map(|i| (0u16, 0x1234u64, i)).collect::<Vec<_>>(),
+            "new_edge_count": 5000,
+            "new_syscalls": [],
+            "picks": 1
+        });
+        let sampled_entry: CorpusEntry =
+            serde_json::from_value(sampled_entry_json).expect("decode sampled CorpusEntry");
+        assert_eq!(sampled_entry.new_edges.len(), 64);
+        assert_eq!(sampled_entry.new_edge_count, 5000);
+
+        // Verify load_explore_report and merge_explore_reports both preserve
+        // recovered legacy counts and explicit sampled counts.
+        let mut base_report = ExploreReport {
+            name: "legacy-edge-count".into(),
+            mode: "guided".into(),
+            workers: 1,
+            warm_ms: 0,
+            warm_until_signal: None,
+            quiesce_ms: 0,
+            warm_cache_hit: false,
+            boot_ms: 0.0,
+            elapsed_ms: 100,
+            minimize_ms: 0,
+            record_ms: 0,
+            branches_per_sec: 20.0,
+            total_branches: 2,
+            passed: 2,
+            failed: 0,
+            features: 5100,
+            points: 5100,
+            corpus_size: 2,
+            probes: Vec::new(),
+            max_probes: BTreeMap::new(),
+            max_probes_sum: BTreeMap::new(),
+            guidance: BTreeMap::new(),
+            properties: BTreeMap::new(),
+            unmet_properties: Vec::new(),
+            strict_properties: false,
+            properties_failed: false,
+            verdict: "passed".into(),
+            edge_pauses: 0,
+            sched_fuzz_events: 0,
+            buggify_sites: 0,
+            cross_node_pairs: 0,
+            state_features: 0,
+            cross_node_state_pairs: 0,
+            switch_features: 0,
+            syscall_features: 0,
+            syscalls_dropped: 0,
+            unreached_probes: Vec::new(),
+            trigger_probes: Vec::new(),
+            trigger_forks: 0,
+            sancov: RegionStats::default(),
+            avg_rewind_ms: 0.0,
+            avg_branch_ms: 1.0,
+            first_failure: None,
+            first_failure_ms: None,
+            minimized_failure: None,
+            failure_groups: Vec::new(),
+            errors: 0,
+            first_error: None,
+            aborted_reason: None,
+            reproducer_path: None,
+            recorded_run_id: None,
+            report_html_path: None,
+            report_html_error: None,
+            shard_index: Some(0),
+            shard_count: Some(1),
+            coverage_digest_path: None,
+            corpus_loaded: 0,
+            corpus_dropped: 0,
+            corpus_out_path: None,
+            growth: Vec::new(),
+            corpus: vec![legacy_entry, sampled_entry],
+            outcomes: Vec::new(),
+        };
+        // Strip `new_edge_count` from corpus[0] in serialized JSON to simulate
+        // an exact pre-change report file on disk.
+        let mut raw_json = serde_json::to_value(&base_report).unwrap();
+        raw_json["corpus"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("new_edge_count");
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-legacy-report-edge-count-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let report_path = tmp.join("report.json");
+        std::fs::write(&report_path, serde_json::to_vec(&raw_json).unwrap()).unwrap();
+        let loaded = load_explore_report(&report_path).expect("load legacy report");
+        assert_eq!(loaded.corpus[0].new_edge_count, 100);
+        assert_eq!(loaded.corpus[1].new_edge_count, 5000);
+
+        // Also test merging an in-memory legacy entry whose new_edge_count was 0.
+        base_report.corpus[0].new_edge_count = 0;
+        let merged = merge_explore_reports(&[loaded, base_report], &[], None, None, &[])
+            .expect("merge reports");
+        assert_eq!(merged.corpus[0].new_edge_count, 100);
+        assert_eq!(merged.corpus[1].new_edge_count, 5000);
+        assert_eq!(merged.corpus[2].new_edge_count, 100);
+        assert_eq!(merged.corpus[3].new_edge_count, 5000);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

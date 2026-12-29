@@ -251,16 +251,22 @@ CONFIG_BRIDGE_NETFILTER=y
 
 # runc and crun with cgroup v2 control the device access of a container
 # with a BPF program of type BPF_CGROUP_DEVICE, which they load as root of
-# the VM. Without the `bpf()` system call, runc fails with ENOSYS from
-# `bpf_prog_query`, and without cgroup programs with EINVAL.
+# the VM. Modern tracing eBPF (fentry/fexit trampolines, CO-RE via BTF,
+# kprobes, uprobes, and the /dev/falsim-cov BPF kfunc bridge) requires the
+# JIT, BTF, dynamic ftrace, and BPF events. Unprivileged BPF stays off so
+# only root of the VM loads programs.
 CONFIG_BPF_SYSCALL=y
 CONFIG_CGROUP_BPF=y
-# The programs run in the interpreter, and only root of the VM loads
-# them. Without the JIT, the kinds of program that need it, such as
-# struct_ops and the BPF LSM, do not exist. Other users, root of a user
-# namespace among them, cannot load any.
-# CONFIG_BPF_JIT is not set
+CONFIG_BPF_JIT=y
 CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_UPROBES=y
+CONFIG_UPROBE_EVENTS=y
+CONFIG_BPF_EVENTS=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
 
 # Tools that NixOS tests use. bpftrace attaches to the system call trace
 # events of FTRACE_SYSCALLS. envfs is a FUSE file system; Falsim's init

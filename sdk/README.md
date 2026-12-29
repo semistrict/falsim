@@ -86,6 +86,61 @@ C and Rust also keep each site's kind and name in the binary's
 run reached included, from the binary alone. Outside Falsim there is no
 `/dev/falsim-cov`: a probe does nothing and BUGGIFY is false.
 
+### Kernel eBPF kfuncs (`sdk/c/falsim-bpf.h`)
+
+The guest kernel ships with `CONFIG_BPF_JIT=y`, `CONFIG_DEBUG_INFO_BTF=y`
+(`/sys/kernel/btf/vmlinux`), `CONFIG_BPF_EVENTS=y`, `CONFIG_KPROBES=y`,
+`CONFIG_UPROBES=y`, and `CONFIG_FUNCTION_TRACER=y` (dynamic ftrace trampolines
+for `fentry`/`fexit`), plus a lockless kernel-side `/dev/falsim-cov` kfunc
+bridge callable from tracing, kprobe, uprobe, tracepoint, and raw tracepoint
+eBPF programs.
+
+Include [`c/falsim-bpf.h`](c/falsim-bpf.h) in your `.bpf.c` program to declare
+the `__ksym` kfuncs:
+
+- `bpf_falsim_probe(name)` / `bpf_falsim_probe_buf(buf, len)`: record a named
+  probe hit in `/dev/falsim-cov` with zero VM exits, feeding directly into
+  guided exploration and `trigger_probes`. Names longer than
+  `FALSIM_BPF_NAME_MAX` (256 bytes) return `-ENAMETOOLONG` rather than
+  truncating.
+- `bpf_falsim_probe_max(name, val)` / `bpf_falsim_probe_max_buf(buf, len, val)`:
+  record a continuous maximum `u64` progress value with zero VM exits.
+- `bpf_falsim_state_set(slot, val)` / `bpf_falsim_state_clear(slot)`: update
+  a semantic state slot (`0..31`) in `/dev/falsim-cov` with zero VM exits.
+  Each active `(node, slot, val)` emits a per-node semantic state feature, and
+  matching slot indices active across distinct nodes emit cross-node pair
+  features (use disjoint slot ranges per node between kernel eBPF and userspace
+  `StateScope`, and reuse the same kernel slot index across nodes for
+  cross-node kernel state pairs).
+- `bpf_falsim_fail(id, msg)` / `bpf_falsim_fail_buf(id, buf, len)`: emit a
+  synchronous `always fail <id> <msg>` mark on a dedicated mark buffer so
+  exploration and `falsim check` fail the branch immediately on kernel-detected
+  invariant violations (IDs over 64 bytes keep a 47-byte prefix plus a 16-hex
+  FNV-1a hash suffix; detail messages cap at 160 bytes).
+- `bpf_falsim_point()`: take a synchronous zero-trace-record schedule point
+  exit (matching userspace `falsim_point()`) for mid-syscall preemption or
+  fault injection at rare kernel-internal windows.
+
+All `/dev/falsim-cov` kfuncs use lockless hardware atomics matching the C,
+Rust, Go, and `libvoidstar` userspace SDKs. Overlapping pure-Python
+`falsim.guest` (`sdk/python/falsim/cov.py`) probe/event writers and BPF
+probe/event kfuncs are unsupported even for disjoint names because Python uses
+non-atomic read-modify-write on shared `NAMES_USED`/`EVENTS_USED` counters that
+a kernel hook on a fault or allocation can interrupt; disjoint semantic state
+slots remain safe alongside Python.
+
+To avoid per-branch BPF load and JIT overhead during `falsim cluster explore`,
+compile the `.bpf.o` ahead of time (`clang -O2 -g -target bpf`) and load and
+attach it once during node startup before emitting `setup_complete` (before
+the exploration root snapshot is taken). Because BPF JIT pages, maps, and
+ftrace/kprobe trampolines live in normal guest RAM, every branch rewind
+restores the active programs verbatim with zero reload cost and stays
+bit-for-bit deterministic under `CompareMachine::Every` replay.
+
+For a complete runnable example that attaches `fentry` hooks to detect an
+`O_DIRECT` page-cache violation under `falsim cluster explore`, see
+[`examples/ebpf-direct-io`](../examples/ebpf-direct-io/README.md).
+
 ### Edge coverage
 
 A program built with clang's or rustc's inline 8-bit sanitizer counters

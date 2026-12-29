@@ -28,22 +28,50 @@ cp "$REPO_ROOT/guest/linux/falsim_sdk.h" "$LINUX_SRC/include/linux/falsim_sdk.h"
 cp "$REPO_ROOT/guest/linux/falsim_sdk.c" "$LINUX_SRC/fs/ext4/falsim_sdk.c"
 cp "$REPO_ROOT/guest/linux/falsim_common.h" "$LINUX_SRC/arch/arm64/kernel/falsim_common.h"
 cp "$REPO_ROOT/guest/linux/falsim_common.c" "$LINUX_SRC/arch/arm64/kernel/falsim_common.c"
+cp "$REPO_ROOT/guest/linux/falsim_bpf.c" "$LINUX_SRC/arch/arm64/kernel/falsim_bpf.c"
 cp "$REPO_ROOT/guest/linux/arm64/falsim.c" "$LINUX_SRC/arch/arm64/kernel/falsim.c"
 
 echo "=== 2. Configuring & building ARM64 Linux $LINUX_VERSION Image ==="
+if ! command -v pahole >/dev/null 2>&1; then
+  echo "error: pahole (>= 1.22) is required to build ARM64 guest kernel with CONFIG_DEBUG_INFO_BTF=y" >&2
+  exit 1
+fi
 cd "$LINUX_SRC"
 export KBUILD_BUILD_USER=falsim
 export KBUILD_BUILD_HOST=falsim
 export KBUILD_BUILD_TIMESTAMP="1970-01-01"
-if [ ! -f .config ] || ! grep -qxF "CONFIG_FALSIM_GUEST=y" .config || ! grep -qxF "CONFIG_EVENT_TRACING=y" .config || grep -q "^CONFIG_WLAN=y" .config; then
+if [ ! -f .config ] || ! grep -qxF "CONFIG_FALSIM_GUEST=y" .config || ! grep -qxF "CONFIG_EVENT_TRACING=y" .config || ! grep -qxF "CONFIG_DEBUG_INFO_BTF=y" .config || ! grep -qxF "CONFIG_BPF_JIT=y" .config || grep -q "^CONFIG_WLAN=y" .config; then
   make allnoconfig
   scripts/kconfig/merge_config.sh -m .config "$REPO_ROOT/guest/linux/config-arm64"
-  make olddefconfig
 fi
-grep -qxF "CONFIG_FALSIM_GUEST=y" .config
-grep -qxF "CONFIG_OF_PMEM=y" .config
-grep -qxF "CONFIG_EVENT_TRACING=y" .config
+# Always refresh .config against the current toolchain and pahole version so a
+# cached .config from another builder cannot mask a missing/older pahole.
+make olddefconfig
+check_arm64_config() {
+  local cfg="$1"
+  for sym in \
+    CONFIG_FALSIM_GUEST=y \
+    CONFIG_OF_PMEM=y \
+    CONFIG_EVENT_TRACING=y \
+    CONFIG_BPF_SYSCALL=y \
+    CONFIG_BPF_JIT=y \
+    CONFIG_DEBUG_INFO_BTF=y \
+    CONFIG_BPF_EVENTS=y \
+    CONFIG_KPROBES=y \
+    CONFIG_KPROBE_EVENTS=y \
+    CONFIG_UPROBES=y \
+    CONFIG_UPROBE_EVENTS=y \
+    CONFIG_FUNCTION_TRACER=y \
+    CONFIG_DYNAMIC_FTRACE=y; do
+    if ! grep -qxF "$sym" "$cfg"; then
+      echo "error: ARM64 kernel $cfg missing required $sym (check pahole >= 1.22 and toolchain)" >&2
+      exit 1
+    fi
+  done
+}
+check_arm64_config .config
 make -j"$(nproc)" Image
+check_arm64_config include/config/auto.conf
 cp arch/arm64/boot/Image "$OUT_DIR/Image"
 cp System.map "$OUT_DIR/System.map"
 ls -lh "$OUT_DIR/Image"

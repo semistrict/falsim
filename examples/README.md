@@ -171,3 +171,23 @@ $ nix build github:semistrict/falsim#stamp  # as a derivation
 
 The [deterministic derivations tutorial](../docs/tutorial-derivations.md)
 builds it the same on every machine.
+
+## ebpf-direct-io
+
+A kernel-level `O_DIRECT` invariant checker built with Rust (`libbpf-rs` and
+`libbpf-cargo`), CO-RE eBPF, and Falsim's `/dev/falsim-cov` BPF kfunc bridge
+([`sdk/c/falsim-bpf.h`](../sdk/c/falsim-bpf.h)). A Rust storage service writes
+aligned 4 KiB blocks to an ext4 disk with `O_DIRECT`; a fallback bug omits
+`O_DIRECT` and writes through the Linux page cache. A pair of `fentry` BPF
+programs attached once via a typed `libbpf-rs` skeleton before `setup_complete`
+tracks fsync progress (`bpf_falsim_probe`, `bpf_falsim_probe_max`,
+`bpf_falsim_state_set`) and fails the branch via `bpf_falsim_fail_buf` whenever
+`generic_perform_write` fires for the guarded worker.
+
+```console
+$ python3 ebpf-direct-io/run.py --mode bug              # catches the O_DIRECT violation
+$ python3 ebpf-direct-io/run.py --mode buggify --branches 16
+$ python3 ebpf-direct-io/run.py --mode fix --branches 4
+```
+
+See [`ebpf-direct-io/README.md`](ebpf-direct-io/README.md).

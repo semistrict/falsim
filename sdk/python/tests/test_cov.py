@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from falsim import cov  # noqa: E402
+from falsim import cov  # noqa: E402 -- imported after sys.path setup for local test execution
 
 
 def booted_region(enabled: bool = False, seed: int = 0) -> mmap.mmap:

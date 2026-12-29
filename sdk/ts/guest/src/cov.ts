@@ -374,10 +374,19 @@ export class CoverageRegion {
     if (offset < 0) {
       return;
     }
+    const now = this.backing.readU64(HDR_NOW_NS);
     const cur = this.backing.readU64(offset + SITE_HITS);
-    if (val > cur || (cur === 0n && this.backing.readU8(offset + SITE_STATE) === 0)) {
+    if (val > cur) {
       this.backing.writeU64(offset + SITE_HITS, val);
-      this.backing.writeU64(offset + SITE_CALLS, this.backing.readU64(HDR_NOW_NS));
+      const ts = this.backing.readU64(offset + SITE_CALLS);
+      if (now > ts) {
+        this.backing.writeU64(offset + SITE_CALLS, now);
+      }
+      this.backing.writeU8(offset + SITE_STATE, 1);
+    } else if (cur === 0n && this.backing.readU8(offset + SITE_STATE) === 0) {
+      if (this.backing.readU64(offset + SITE_CALLS) === 0n) {
+        this.backing.writeU64(offset + SITE_CALLS, now);
+      }
       this.backing.writeU8(offset + SITE_STATE, 1);
     }
   }

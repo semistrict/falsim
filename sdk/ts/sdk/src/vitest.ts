@@ -768,7 +768,7 @@ function buildFalsimTest<TNodeName extends string>(
 
   const extended = baseTest.extend<InternalFixtures>({
     _falsimShared: [
-      // oxlint-disable-next-line eslint/no-empty-pattern
+      // oxlint-disable-next-line eslint/no-empty-pattern -- Vitest requires object destructuring for fixture parameters
       async ({}, use) => {
         if (!useFileSnapshot) {
           await use(null);
