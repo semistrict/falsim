@@ -43,7 +43,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["build_native"], "true")
         self.assertEqual(plan["build_debug"], "false")
         self.assertEqual(plan["build_macos"], "false")
-        self.assertEqual(plan["publish_github"], "true")
+        self.assertEqual(plan["reused_binaries"], "false")
         self.assertEqual(plan["run_npm"], "false")
         self.assertEqual(plan["publish_npm"], "false")
         self.assertEqual(plan["commit"], SAMPLE_SHA)
@@ -60,120 +60,67 @@ class PlanTests(unittest.TestCase):
         )
         self.assertEqual(plan["mode"], "release")
         self.assertEqual(plan["tag"], "v0.2.0")
+        self.assertEqual(plan["release_version"], "0.2.0")
         self.assertEqual(plan["binary_release_tag"], "v0.2.0")
+        self.assertEqual(plan["reused_binaries"], "false")
         self.assertEqual(plan["publish"], "true")
         self.assertEqual(plan["build_native"], "true")
         self.assertEqual(plan["build_debug"], "true")
         self.assertEqual(plan["build_macos"], "true")
-        self.assertEqual(plan["publish_github"], "true")
         self.assertEqual(plan["run_npm"], "true")
         self.assertEqual(plan["publish_npm"], "true")
 
-    def test_push_version_tag_rejects_mismatched_npm_version(self) -> None:
-        with self.assertRaises(ValueError):
-            pr.compute_plan(
-                event_name="push",
-                ref_type="tag",
-                ref_name="v0.3.0",
-                sha=SAMPLE_SHA,
-                version="0.3.0",
-                npm_version="0.3.1",
-            )
-
-    def test_push_npm_tag_plans_fast_npm_release(self) -> None:
-        plan = pr.compute_plan(
+    def test_push_version_tag_supports_decoupled_npm_and_rust_versions(self) -> None:
+        npm_bumped = pr.compute_plan(
             event_name="push",
             ref_type="tag",
-            ref_name="npm-v0.3.1",
+            ref_name="v0.3.1",
             sha=SAMPLE_SHA,
             version="0.3.0",
             npm_version="0.3.1",
         )
-        self.assertEqual(plan["mode"], "npm")
-        self.assertEqual(plan["tag"], "npm-v0.3.1")
-        self.assertEqual(plan["version"], "0.3.0")
-        self.assertEqual(plan["npm_version"], "0.3.1")
-        self.assertEqual(plan["binary_release_tag"], "v0.3.0")
-        self.assertEqual(plan["publish"], "true")
-        self.assertEqual(plan["build_native"], "false")
-        self.assertEqual(plan["build_debug"], "false")
-        self.assertEqual(plan["build_macos"], "false")
-        self.assertEqual(plan["publish_github"], "false")
-        self.assertEqual(plan["run_npm"], "true")
-        self.assertEqual(plan["publish_npm"], "true")
-        self.assertEqual(plan["allow_native_drift"], "false")
+        self.assertEqual(npm_bumped["mode"], "release")
+        self.assertEqual(npm_bumped["tag"], "v0.3.1")
+        self.assertEqual(npm_bumped["version"], "0.3.0")
+        self.assertEqual(npm_bumped["npm_version"], "0.3.1")
+        self.assertEqual(npm_bumped["release_version"], "0.3.1")
 
-    def test_push_npm_tag_rejects_mismatched_or_older_npm_version(self) -> None:
+        rust_bumped = pr.compute_plan(
+            event_name="push",
+            ref_type="tag",
+            ref_name="v0.4.0",
+            sha=SAMPLE_SHA,
+            version="0.4.0",
+            npm_version="0.3.1",
+        )
+        self.assertEqual(rust_bumped["tag"], "v0.4.0")
+        self.assertEqual(rust_bumped["release_version"], "0.4.0")
+
         with self.assertRaises(ValueError):
             pr.compute_plan(
                 event_name="push",
                 ref_type="tag",
-                ref_name="npm-v0.3.2",
+                ref_name="v0.5.0",
                 sha=SAMPLE_SHA,
-                version="0.3.0",
+                version="0.4.0",
                 npm_version="0.3.1",
             )
-        with self.assertRaises(ValueError):
-            pr.compute_plan(
-                event_name="push",
-                ref_type="tag",
-                ref_name="npm-v0.2.9",
-                sha=SAMPLE_SHA,
-                version="0.3.0",
-                npm_version="0.2.9",
-            )
 
-    def test_dispatch_npm_dry_run_and_publish(self) -> None:
-        dry = pr.compute_plan(
+    def test_dispatch_release_defaults_to_higher_version_and_respects_force_native(self) -> None:
+        plan = pr.compute_plan(
             event_name="workflow_dispatch",
             ref_type="branch",
             ref_name="main",
             sha=SAMPLE_SHA,
             version="0.3.0",
             npm_version="0.3.1",
-            input_mode="npm",
+            input_mode="release",
             input_publish="false",
+            input_force_native_build="true",
         )
-        self.assertEqual(dry["mode"], "npm")
-        self.assertEqual(dry["tag"], "npm-v0.3.1")
-        self.assertEqual(dry["binary_release_tag"], "v0.3.0")
-        self.assertEqual(dry["build_native"], "false")
-        self.assertEqual(dry["publish_github"], "false")
-        self.assertEqual(dry["run_npm"], "true")
-        self.assertEqual(dry["publish_npm"], "false")
-        self.assertEqual(dry["allow_native_drift"], "false")
-
-        live = pr.compute_plan(
-            event_name="workflow_dispatch",
-            ref_type="branch",
-            ref_name="main",
-            sha=SAMPLE_SHA,
-            version="0.3.0",
-            npm_version="0.3.1",
-            input_mode="npm",
-            input_publish="true",
-            input_binary_release_tag="v0.2.0",
-            input_allow_native_drift="true",
-        )
-        self.assertEqual(live["binary_release_tag"], "v0.2.0")
-        self.assertEqual(live["publish_npm"], "true")
-        self.assertEqual(live["allow_native_drift"], "true")
-
-    def test_dispatch_npm_rejects_bad_binary_release_tag(self) -> None:
-        for bad in (f"sha-{SAMPLE_SHORT}", "npm-v0.3.0", "main", "../v0.3.0", "bad tag"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    pr.compute_plan(
-                        event_name="workflow_dispatch",
-                        ref_type="branch",
-                        ref_name="main",
-                        sha=SAMPLE_SHA,
-                        version="0.3.0",
-                        npm_version="0.3.1",
-                        input_mode="npm",
-                        input_publish="false",
-                        input_binary_release_tag=bad,
-                    )
+        self.assertEqual(plan["tag"], "v0.3.1")
+        self.assertEqual(plan["force_native_build"], "true")
+        self.assertEqual(plan["publish_npm"], "false")
 
     def test_push_mismatched_version_tag_fails(self) -> None:
         with self.assertRaises(ValueError):
@@ -230,13 +177,8 @@ class PlanTests(unittest.TestCase):
         for mode, bad_tag in [
             ("snapshot", "main"),
             ("release", "main"),
-            ("npm", "main"),
             ("snapshot", "v0.2.0"),
-            ("snapshot", "npm-v0.2.1"),
             ("release", f"sha-{SAMPLE_SHORT}"),
-            ("release", "npm-v0.2.1"),
-            ("npm", "v0.2.0"),
-            ("npm", f"sha-{SAMPLE_SHORT}"),
             ("snapshot", "bad tag"),
             ("snapshot", "bad..tag"),
         ]:
@@ -615,39 +557,161 @@ class PublishFlowTests(unittest.TestCase):
         self.assertIn("--clobber", upload_cmds[0])
 
 
-class NpmFastReleaseTests(unittest.TestCase):
-    def test_verify_npm_base_commit_allows_ts_ui_and_docs_only(self) -> None:
+class AutoBinaryReuseTests(unittest.TestCase):
+    def _full_assets(self) -> list[dict]:
+        return [
+            {"name": "checksums.json", "size": 256},
+            *[{"name": name, "size": 1024} for name in pr.NPM_ARCHIVE_ASSETS],
+        ]
+
+    def test_select_latest_native_release_skips_reused_draft_prerelease_and_newer(self) -> None:
+        releases = [
+            {
+                "id": 10,
+                "tag_name": "v0.2.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-20T00:00:00Z",
+                "assets": self._full_assets(),
+            },
+            {
+                "id": 20,
+                "tag_name": "v0.3.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-28T00:00:00Z",
+                "assets": self._full_assets(),
+            },
+            # Chained TS-only release with no binary archives: must be skipped!
+            {
+                "id": 30,
+                "tag_name": "v0.3.1",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-29T00:00:00Z",
+                "assets": [
+                    {"name": "checksums.json", "size": 256},
+                    {"name": "manifest.json", "size": 512},
+                ],
+            },
+            # Draft / prerelease / snapshot must be skipped.
+            {
+                "id": 31,
+                "tag_name": "v0.3.2-rc.1",
+                "draft": False,
+                "prerelease": True,
+                "published_at": "2026-12-29T01:00:00Z",
+                "assets": self._full_assets(),
+            },
+            {
+                "id": 32,
+                "tag_name": f"sha-{SAMPLE_SHORT}",
+                "draft": False,
+                "prerelease": True,
+                "published_at": "2026-12-29T02:00:00Z",
+                "assets": self._full_assets(),
+            },
+            # Newer release than current_tag (backfill scenario) must be skipped.
+            {
+                "id": 40,
+                "tag_name": "v0.4.0",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-30T00:00:00Z",
+                "assets": self._full_assets(),
+            },
+        ]
+        chosen = pr.select_latest_native_release(releases, current_tag="v0.3.2")
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertEqual(chosen["tag_name"], "v0.3.0")
+
+    def test_find_native_changes_ignores_ts_only_and_pure_version_bumps(self) -> None:
+        old_cargo = '[workspace.package]\nversion = "0.3.0"\n\n[workspace.dependencies]\nanyhow = "1"\n'
+        new_cargo = '[workspace.package]\nversion = "0.3.1"\n\n[workspace.dependencies]\nanyhow = "1"\n'
+        old_crate = '[dependencies]\nfalsim-trace = { version = "0.3.0", path = "../falsim-trace" }\n'
+        new_crate = '[dependencies]\nfalsim-trace = { version = "0.3.1", path = "../falsim-trace" }\n'
+        old_lock = (
+            '[[package]]\nname = "anyhow"\nversion = "1.0.90"\n\n'
+            '[[package]]\nname = "falsim"\nversion = "0.3.0"\n\n'
+            '[[package]]\nname = "falsim-core"\nversion = "0.3.0"\n'
+        )
+        new_lock = (
+            '[[package]]\nname = "anyhow"\nversion = "1.0.90"\n\n'
+            '[[package]]\nname = "falsim"\nversion = "0.3.1"\n\n'
+            '[[package]]\nname = "falsim-core"\nversion = "0.3.1"\n'
+        )
         changed = [
+            "VERSION",
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/falsim/Cargo.toml",
             "sdk/ts/sdk/src/cluster.ts",
-            "sdk/ts/guest/src/index.ts",
             "ui/src/routes/index.tsx",
             "npm/falsim/package.json",
-            "npm/falsim/bin/falsim.js",
-            "examples/ping-pong/index.ts",
             "docs/releases.md",
-            "pnpm-lock.yaml",
         ]
+        files = {
+            "refs/tags/v0.3.0:VERSION": "0.3.0\n",
+            "HEAD:VERSION": "0.3.1\n",
+            "refs/tags/v0.3.0:Cargo.toml": old_cargo,
+            "HEAD:Cargo.toml": new_cargo,
+            "refs/tags/v0.3.0:crates/falsim/Cargo.toml": old_crate,
+            "HEAD:crates/falsim/Cargo.toml": new_crate,
+            "refs/tags/v0.3.0:Cargo.lock": old_lock,
+            "HEAD:Cargo.lock": new_lock,
+        }
 
         def fake_runner(argv: Sequence[str]) -> pr.CommandResult:
             if argv[:2] == ["git", "rev-parse"]:
                 return pr.CommandResult(0, SAMPLE_SHA + "\n", "")
             if argv[:4] == ["git", "-c", "core.quotePath=false", "diff"]:
                 return pr.CommandResult(0, "\0".join(changed) + "\0", "")
+            if argv[:2] == ["git", "show"]:
+                key = argv[2]
+                if key in files:
+                    return pr.CommandResult(0, files[key], "")
+                return pr.CommandResult(1, "", "not found")
             raise AssertionError(f"unexpected command: {argv}")
 
-        native = pr.verify_npm_base_commit(
-            binary_release_tag="v0.3.0",
-            runner=fake_runner,
+        self.assertEqual(
+            pr.find_native_changes_between(base_tag="v0.3.0", runner=fake_runner),
+            [],
         )
-        self.assertEqual(native, [])
 
-    def test_verify_npm_base_commit_blocks_native_and_proto_changes(self) -> None:
+    def test_find_native_changes_detects_dependency_or_rust_or_proto_edits(self) -> None:
+        old_lock = (
+            '[[package]]\nname = "anyhow"\nversion = "1.0.90"\n\n'
+            '[[package]]\nname = "falsim"\nversion = "0.3.0"\n'
+        )
+        dep_bumped_lock = (
+            '[[package]]\nname = "anyhow"\nversion = "1.0.91"\n\n'
+            '[[package]]\nname = "falsim"\nversion = "0.3.1"\n'
+        )
+        files = {
+            "refs/tags/v0.3.0:VERSION": "0.3.0\n",
+            "HEAD:VERSION": "0.3.1\n",
+            "refs/tags/v0.3.0:Cargo.lock": old_lock,
+            "HEAD:Cargo.lock": dep_bumped_lock,
+        }
+
+        def lock_runner(argv: Sequence[str]) -> pr.CommandResult:
+            if argv[:2] == ["git", "rev-parse"]:
+                return pr.CommandResult(0, SAMPLE_SHA + "\n", "")
+            if argv[:4] == ["git", "-c", "core.quotePath=false", "diff"]:
+                return pr.CommandResult(0, "Cargo.lock\0sdk/ts/sdk/src/index.ts\0", "")
+            if argv[:2] == ["git", "show"]:
+                return pr.CommandResult(0, files.get(argv[2], ""), "")
+            raise AssertionError(f"unexpected command: {argv}")
+
+        self.assertEqual(
+            pr.find_native_changes_between(base_tag="v0.3.0", runner=lock_runner),
+            ["Cargo.lock"],
+        )
+
         for native_path in (
             "crates/falsim/src/main.rs",
             "proto/falsim/cluster/v1/cluster.proto",
-            "Cargo.toml",
-            "Cargo.lock",
-            "VERSION",
             "guest/linux/patches/0001.patch",
             "nix/release.nix",
             "flake.lock",
@@ -655,29 +719,171 @@ class NpmFastReleaseTests(unittest.TestCase):
             "tools/bundle-darwin-release.sh",
         ):
             with self.subTest(native_path=native_path):
-                def fake_runner(argv: Sequence[str], p: str = native_path) -> pr.CommandResult:
+                def path_runner(argv: Sequence[str], p: str = native_path) -> pr.CommandResult:
                     if argv[:2] == ["git", "rev-parse"]:
                         return pr.CommandResult(0, SAMPLE_SHA + "\n", "")
                     if argv[:4] == ["git", "-c", "core.quotePath=false", "diff"]:
                         return pr.CommandResult(0, f"sdk/ts/sdk/src/index.ts\0{p}\0", "")
+                    if argv[:2] == ["git", "show"]:
+                        return pr.CommandResult(0, "0.3.0\n", "")
                     raise AssertionError(f"unexpected command: {argv}")
 
-                with self.assertRaisesRegex(RuntimeError, "native/protocol files changed"):
-                    pr.verify_npm_base_commit(binary_release_tag="v0.3.0", runner=fake_runner)
-
-                allowed = pr.verify_npm_base_commit(
-                    binary_release_tag="v0.3.0",
-                    allow_native_drift=True,
-                    runner=fake_runner,
+                self.assertEqual(
+                    pr.find_native_changes_between(base_tag="v0.3.0", runner=path_runner),
+                    [native_path],
                 )
-                self.assertEqual(allowed, [native_path])
 
-    def test_verify_npm_base_commit_fails_when_base_tag_missing(self) -> None:
+    def test_resolve_binary_reuse_auto_skips_native_builds_when_only_ts_changed(self) -> None:
+        base_plan = pr.compute_plan(
+            event_name="push",
+            ref_type="tag",
+            ref_name="v0.3.1",
+            sha=SAMPLE_SHA,
+            version="0.3.0",
+            npm_version="0.3.1",
+        )
+        releases_json = json.dumps(
+            [
+                [
+                    {
+                        "id": 20,
+                        "tag_name": "v0.3.0",
+                        "draft": False,
+                        "prerelease": False,
+                        "published_at": "2026-12-28T00:00:00Z",
+                        "assets": self._full_assets(),
+                    }
+                ]
+            ]
+        )
+        fetched = False
+
         def fake_runner(argv: Sequence[str]) -> pr.CommandResult:
-            return pr.CommandResult(1, "", "")
+            nonlocal fetched
+            if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                return pr.CommandResult(0, releases_json, "")
+            if argv[:2] == ["git", "rev-parse"]:
+                return pr.CommandResult(0 if fetched else 1, SAMPLE_SHA + "\n" if fetched else "", "")
+            if argv[:2] == ["git", "fetch"]:
+                fetched = True
+                return pr.CommandResult(0, "", "")
+            if argv[:4] == ["git", "-c", "core.quotePath=false", "diff"]:
+                return pr.CommandResult(0, "sdk/ts/sdk/src/cluster.ts\0npm/falsim/package.json\0", "")
+            if argv[:2] == ["git", "show"]:
+                return pr.CommandResult(0, "0.3.0\n", "")
+            raise AssertionError(f"unexpected command: {argv}")
 
-        with self.assertRaisesRegex(RuntimeError, "not present in local git refs"):
-            pr.verify_npm_base_commit(binary_release_tag="v0.3.0", runner=fake_runner)
+        resolved, reason = pr.resolve_binary_reuse(
+            base_plan, repo="semistrict/falsim", runner=fake_runner
+        )
+        self.assertIn("reusing v0.3.0 binaries", reason)
+        self.assertEqual(resolved["build_native"], "false")
+        self.assertEqual(resolved["build_debug"], "false")
+        self.assertEqual(resolved["build_macos"], "false")
+        self.assertEqual(resolved["reused_binaries"], "true")
+        self.assertEqual(resolved["binary_release_tag"], "v0.3.0")
+        self.assertEqual(resolved["run_npm"], "true")
+        self.assertEqual(resolved["publish_npm"], "true")
+
+    def test_resolve_binary_reuse_fails_closed_on_force_or_errors(self) -> None:
+        forced_plan = pr.compute_plan(
+            event_name="workflow_dispatch",
+            ref_type="branch",
+            ref_name="main",
+            sha=SAMPLE_SHA,
+            version="0.3.0",
+            npm_version="0.3.1",
+            input_mode="release",
+            input_publish="true",
+            input_force_native_build="true",
+        )
+        resolved, reason = pr.resolve_binary_reuse(
+            forced_plan,
+            repo="semistrict/falsim",
+            runner=lambda _argv: (_ for _ in ()).throw(AssertionError("should not query")),
+        )
+        self.assertEqual(resolved["build_native"], "true")
+        self.assertEqual(resolved["reused_binaries"], "false")
+        self.assertIn("force_native_build", reason)
+
+        normal_plan = pr.compute_plan(
+            event_name="push",
+            ref_type="tag",
+            ref_name="v0.3.1",
+            sha=SAMPLE_SHA,
+            version="0.3.0",
+            npm_version="0.3.1",
+        )
+        resolved_err, reason_err = pr.resolve_binary_reuse(
+            normal_plan,
+            repo="semistrict/falsim",
+            runner=lambda _argv: pr.CommandResult(1, "", "api error"),
+        )
+        self.assertEqual(resolved_err["build_native"], "true")
+        self.assertEqual(resolved_err["reused_binaries"], "false")
+        self.assertIn("could not query prior releases", reason_err)
+
+    def test_publish_reused_release_publishes_non_latest_release_pointing_to_base_tag(self) -> None:
+        valid_sha = "c" * 64
+        calls: list[list[str]] = []
+        base_release = {
+            "tag_name": "v0.3.0",
+            "draft": False,
+            "prerelease": False,
+            "assets": self._full_assets(),
+        }
+        remote_checksums = {name: valid_sha for name in pr.NPM_ARCHIVE_ASSETS}
+
+        def fake_runner(argv: Sequence[str]) -> pr.CommandResult:
+            cmd = list(argv)
+            calls.append(cmd)
+            if cmd[:3] == ["gh", "api", "repos/semistrict/falsim/releases/tags/v0.3.0"]:
+                return pr.CommandResult(0, json.dumps(base_release), "")
+            if cmd[:3] == ["gh", "release", "download"]:
+                out_idx = cmd.index("--output") + 1
+                Path(cmd[out_idx]).write_text(json.dumps(remote_checksums), encoding="utf-8")
+                return pr.CommandResult(0, "", "")
+            if cmd[:3] == ["gh", "api", "repos/semistrict/falsim/releases/tags/v0.3.1"]:
+                return pr.CommandResult(1, "", "gh: Not Found (HTTP 404)")
+            if cmd[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                return pr.CommandResult(
+                    0,
+                    json.dumps([[{"id": 999, "tag_name": "v0.3.1", "draft": True}]]),
+                    "",
+                )
+            return pr.CommandResult(0, "", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            assets_dir = Path(td) / "assets"
+            res = pr.publish_reused_release(
+                repo="semistrict/falsim",
+                tag="v0.3.1",
+                version="0.3.0",
+                npm_version="0.3.1",
+                binary_release_tag="v0.3.0",
+                commit=SAMPLE_SHA,
+                assets_dir=assets_dir,
+                runner=fake_runner,
+            )
+            self.assertEqual(res["action"], "published_reused")
+            self.assertEqual(res["binary_release_tag"], "v0.3.0")
+            self.assertEqual(res["deleted_drafts"], [999])
+
+            chk = json.loads((assets_dir / "checksums.json").read_text(encoding="utf-8"))
+            self.assertEqual(chk["releaseTag"], "v0.3.0")
+            manifest = json.loads((assets_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["reused_binaries"])
+            self.assertEqual(manifest["binary_release_tag"], "v0.3.0")
+            self.assertEqual(manifest["npm_version"], "0.3.1")
+
+        create_cmds = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        edit_cmds = [c for c in calls if c[:3] == ["gh", "release", "edit"]]
+        self.assertEqual(len(create_cmds), 1)
+        self.assertIn("--latest=false", create_cmds[0])
+        self.assertIn("--draft", create_cmds[0])
+        self.assertEqual(len(edit_cmds), 1)
+        self.assertIn("--latest=false", edit_cmds[0])
+        self.assertIn("--draft=false", edit_cmds[0])
 
     def test_fetch_npm_checksums_normalizes_legacy_release_and_stamps_release_tag(self) -> None:
         valid_sha = "a" * 64
@@ -685,10 +891,7 @@ class NpmFastReleaseTests(unittest.TestCase):
             "tag_name": "v0.3.0",
             "draft": False,
             "prerelease": False,
-            "assets": [
-                {"name": "checksums.json", "size": 256},
-                *[{"name": name, "size": 1024} for name in pr.NPM_ARCHIVE_ASSETS],
-            ],
+            "assets": self._full_assets(),
         }
         remote_checksums = {name: valid_sha for name in pr.NPM_ARCHIVE_ASSETS}
 
@@ -715,10 +918,7 @@ class NpmFastReleaseTests(unittest.TestCase):
 
     def test_fetch_npm_checksums_fails_closed_without_clobbering_existing_file(self) -> None:
         valid_sha = "b" * 64
-        base_assets = [
-            {"name": "checksums.json", "size": 256},
-            *[{"name": name, "size": 1024} for name in pr.NPM_ARCHIVE_ASSETS],
-        ]
+        base_assets = self._full_assets()
 
         cases = [
             (
@@ -794,14 +994,23 @@ class NpmFastReleaseTests(unittest.TestCase):
                         )
                     self.assertEqual(out_path.read_text(encoding="utf-8"), sentinel)
 
-    def test_set_version_npm_mode_bumps_only_ts_manifests(self) -> None:
+    def test_set_version_decouples_npm_and_rust_modes(self) -> None:
         import subprocess
 
         set_version_bin = TOOLS_DIR / "set-version"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "VERSION").write_text("0.3.0\n", encoding="utf-8")
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.3.0"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "0.3.0"\n', encoding="utf-8"
+            )
+            for crate in ("crates/falsim-init/Cargo.toml", "crates/falsim-swcount/Cargo.toml"):
+                p = root / crate
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('[package]\nversion = "0.3.0"\n', encoding="utf-8")
+            py = root / "sdk/python/pyproject.toml"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8")
             for rel in (
                 "npm/falsim/package.json",
                 "ui/package.json",
@@ -810,34 +1019,59 @@ class NpmFastReleaseTests(unittest.TestCase):
             ):
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(json.dumps({"name": rel, "version": "0.3.0"}, indent=2) + "\n", encoding="utf-8")
+                p.write_text(
+                    json.dumps({"name": rel, "version": "0.3.0"}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
 
-            ok = subprocess.run(
+            ok_npm = subprocess.run(
                 [sys.executable, str(set_version_bin), "--npm", "--root", str(root), "0.3.1"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok_npm.returncode, 0, ok_npm.stderr)
             self.assertEqual((root / "VERSION").read_text(encoding="utf-8").strip(), "0.3.0")
-            self.assertIn('version = "0.3.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
             for rel in (
                 "npm/falsim/package.json",
                 "ui/package.json",
                 "sdk/ts/guest/package.json",
                 "sdk/ts/sdk/package.json",
             ):
-                data = json.loads((root / rel).read_text(encoding="utf-8"))
-                self.assertEqual(data["version"], "0.3.1")
+                self.assertEqual(
+                    json.loads((root / rel).read_text(encoding="utf-8"))["version"],
+                    "0.3.1",
+                )
 
-            older = subprocess.run(
-                [sys.executable, str(set_version_bin), "--npm", "--root", str(root), "0.2.9"],
+            ok_rust = subprocess.run(
+                [
+                    sys.executable,
+                    str(set_version_bin),
+                    "--rust",
+                    "--no-cargo",
+                    "--root",
+                    str(root),
+                    "0.4.0",
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertNotEqual(older.returncode, 0)
-            self.assertIn("cannot be older than native VERSION", older.stderr)
+            self.assertEqual(ok_rust.returncode, 0, ok_rust.stderr)
+            self.assertEqual((root / "VERSION").read_text(encoding="utf-8").strip(), "0.4.0")
+            self.assertIn('version = "0.4.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads((root / "npm/falsim/package.json").read_text(encoding="utf-8"))["version"],
+                "0.3.1",
+            )
+
+            both = subprocess.run(
+                [sys.executable, str(set_version_bin), "--npm", "--rust", "0.5.0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(both.returncode, 0)
 
 
 if __name__ == "__main__":

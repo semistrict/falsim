@@ -63,7 +63,7 @@ test("compareSemver orders stable and prerelease versions", () => {
 
 test("validateNpmPackageMetadata accepts full release with or without releaseTag", () => {
   const withTag = makeFakeRepo({ nativeVersion: "0.3.0", npmVersion: "0.3.0" });
-  const metaWithTag = validateNpmPackageMetadata(withTag);
+  const metaWithTag = validateNpmPackageMetadata(withTag, { binaryReleaseTag: "v0.3.0" });
   assert.equal(metaWithTag.npmVersion, "0.3.0");
   assert.equal(metaWithTag.releaseTag, "v0.3.0");
 
@@ -76,12 +76,12 @@ test("validateNpmPackageMetadata accepts full release with or without releaseTag
       "falsim-x86_64-linux.tar.gz": VALID_SHA,
     },
   });
-  const metaLegacy = validateNpmPackageMetadata(legacy);
+  const metaLegacy = validateNpmPackageMetadata(legacy, { binaryReleaseTag: "v0.3.0" });
   assert.equal(metaLegacy.releaseTag, "v0.3.0");
 });
 
-test("validateNpmPackageMetadata accepts npm-only release when releaseTag matches base native release", () => {
-  const root = makeFakeRepo({
+test("validateNpmPackageMetadata accepts decoupled npm and Rust versions", () => {
+  const npmAhead = makeFakeRepo({
     nativeVersion: "0.3.0",
     npmVersion: "0.3.1",
     checksums: {
@@ -91,13 +91,26 @@ test("validateNpmPackageMetadata accepts npm-only release when releaseTag matche
       "falsim-x86_64-linux.tar.gz": VALID_SHA,
     },
   });
-  const meta = validateNpmPackageMetadata(root, { binaryReleaseTag: "v0.3.0" });
-  assert.equal(meta.nativeVersion, "0.3.0");
-  assert.equal(meta.npmVersion, "0.3.1");
-  assert.equal(meta.releaseTag, "v0.3.0");
+  const metaAhead = validateNpmPackageMetadata(npmAhead, { binaryReleaseTag: "v0.3.0" });
+  assert.equal(metaAhead.npmVersion, "0.3.1");
+  assert.equal(metaAhead.releaseTag, "v0.3.0");
+
+  const rustAhead = makeFakeRepo({
+    nativeVersion: "0.5.0",
+    npmVersion: "0.3.2",
+    checksums: {
+      releaseTag: "v0.5.0",
+      "falsim-aarch64-darwin.tar.gz": VALID_SHA,
+      "falsim-aarch64-linux.tar.gz": VALID_SHA,
+      "falsim-x86_64-linux.tar.gz": VALID_SHA,
+    },
+  });
+  const metaRustAhead = validateNpmPackageMetadata(rustAhead, { binaryReleaseTag: "v0.5.0" });
+  assert.equal(metaRustAhead.npmVersion, "0.3.2");
+  assert.equal(metaRustAhead.releaseTag, "v0.5.0");
 });
 
-test("validateNpmPackageMetadata fails closed on missing or mismatched releaseTag for npm-only release", () => {
+test("validateNpmPackageMetadata fails closed on missing or mismatched releaseTag", () => {
   const missingTag = makeFakeRepo({
     nativeVersion: "0.3.0",
     npmVersion: "0.3.1",
@@ -108,7 +121,7 @@ test("validateNpmPackageMetadata fails closed on missing or mismatched releaseTa
     },
   });
   assert.throws(
-    () => validateNpmPackageMetadata(missingTag),
+    () => validateNpmPackageMetadata(missingTag, { binaryReleaseTag: "v0.3.0" }),
     /must specify releaseTag \(v0\.3\.0\)/,
   );
   // CI PR dry-run mode still succeeds when --allow-empty-checksums is set.
@@ -127,14 +140,17 @@ test("validateNpmPackageMetadata fails closed on missing or mismatched releaseTa
       "falsim-x86_64-linux.tar.gz": VALID_SHA,
     },
   });
-  assert.throws(() => validateNpmPackageMetadata(wrongTag), /releaseTag \(v0\.2\.0\) != expected/);
+  assert.throws(
+    () => validateNpmPackageMetadata(wrongTag, { binaryReleaseTag: "v0.3.0" }),
+    /releaseTag \(v0\.2\.0\) != expected/,
+  );
 });
 
-test("validateNpmPackageMetadata rejects older npm version, manifest drift, and bad checksums", () => {
-  const older = makeFakeRepo({ nativeVersion: "0.3.0", npmVersion: "0.2.9" });
+test("validateNpmPackageMetadata rejects invalid npm semver, manifest drift, and bad checksums", () => {
+  const badVer = makeFakeRepo({ nativeVersion: "0.3.0", npmVersion: "not-semver" });
   assert.throws(
-    () => validateNpmPackageMetadata(older, { allowEmptyChecksums: true }),
-    /older than VERSION/,
+    () => validateNpmPackageMetadata(badVer, { allowEmptyChecksums: true }),
+    /must be valid SemVer/,
   );
 
   const drifted = makeFakeRepo({

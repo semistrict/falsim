@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Set the release version across VERSION, Cargo manifests, Python SDK, UI, and npm.
+"""Set release versions across VERSION/Cargo/Python and npm/UI/TypeScript manifests.
 
-Pass --npm to bump only the TypeScript SDK, Web UI, and npm launcher manifests
-without changing VERSION or native Rust/Python manifests (for fast npm-v* releases).
+Versions for the Rust crates (VERSION + Cargo + Python SDK) and the npm package
+(npm/falsim + ui + sdk/ts) are decoupled:
+  - tools/set-version <version>         Bump both Rust/Python and npm/TS manifests.
+  - tools/set-version --npm <version>   Bump only npm/TS manifests (reuses previous
+                                        native binaries when tagging v<version>).
+  - tools/set-version --rust <version>  Bump only VERSION, Cargo, and Python SDK.
 """
 
 from __future__ import annotations
@@ -27,21 +31,11 @@ SEMVER_RE = re.compile(
 )
 
 
-def _semver_key(raw: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
-    m = SEMVER_RE.fullmatch(raw.strip())
-    if not m:
+def validate_semver(raw: str) -> str:
+    val = raw.strip()
+    if not SEMVER_RE.fullmatch(val):
         raise SystemExit(f"invalid SemVer version: {raw!r}")
-    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    pre_raw = m.group(4)
-    if not pre_raw:
-        return (major, minor, patch, 1, ())
-    parts: list[tuple[int, int | str]] = []
-    for ident in pre_raw.split("."):
-        if ident.isdigit():
-            parts.append((0, int(ident)))
-        else:
-            parts.append((1, ident))
-    return (major, minor, patch, 0, tuple(parts))
+    return val
 
 
 def replace_once(path: pathlib.Path, pattern: str, replacement: str) -> None:
@@ -60,38 +54,7 @@ def update_ts_manifests(root: pathlib.Path, version: str) -> None:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--npm",
-        action="store_true",
-        help="Bump only npm/falsim, ui, and sdk/ts manifests (leaves VERSION and Cargo untouched)",
-    )
-    parser.add_argument(
-        "--root",
-        default="",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument("version", help="SemVer version to set (e.g. 0.3.1)")
-    args = parser.parse_args(argv)
-
-    version = args.version.strip()
-    target_key = _semver_key(version)
-    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
-
-    if args.npm:
-        native_version = (root / "VERSION").read_text(encoding="utf-8").strip()
-        if target_key < _semver_key(native_version):
-            raise SystemExit(
-                f"npm version {version} cannot be older than native VERSION ({native_version})"
-            )
-        update_ts_manifests(root, version)
-        print(
-            f"Updated npm/TS version to {version} "
-            f"(native binaries remain at v{native_version}; push tag npm-v{version} to publish)"
-        )
-        return
-
+def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool = True) -> None:
     (root / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     replace_once(root / "Cargo.toml", r'^version = "[^"]+"', f'version = "{version}"')
     replace_once(
@@ -119,19 +82,53 @@ def main(argv: list[str] | None = None) -> None:
         )
         crate_toml.write_text(new_text, encoding="utf-8")
 
-    update_ts_manifests(root, version)
+    if run_cargo:
+        subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
+        subprocess.run(
+            ["cargo", "update", "--workspace", "--quiet"],
+            cwd=root / "crates" / "falsim-init",
+            check=True,
+        )
+        subprocess.run(
+            ["cargo", "update", "--workspace", "--quiet"],
+            cwd=root / "crates" / "falsim-swcount",
+            check=True,
+        )
 
-    subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
-    subprocess.run(
-        ["cargo", "update", "--workspace", "--quiet"],
-        cwd=root / "crates" / "falsim-init",
-        check=True,
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--npm",
+        action="store_true",
+        help="Bump only npm/falsim, ui, and sdk/ts manifests (leaves VERSION and Cargo untouched)",
     )
-    subprocess.run(
-        ["cargo", "update", "--workspace", "--quiet"],
-        cwd=root / "crates" / "falsim-swcount",
-        check=True,
+    scope.add_argument(
+        "--rust",
+        action="store_true",
+        help="Bump only VERSION, Cargo manifests/lockfiles, and sdk/python (leaves npm/TS untouched)",
     )
+    parser.add_argument("--root", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--no-cargo", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("version", help="SemVer version to set (e.g. 0.3.1)")
+    args = parser.parse_args(argv)
+
+    version = validate_semver(args.version)
+    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
+
+    if args.npm:
+        update_ts_manifests(root, version)
+        print(f"Updated npm/TS version to {version} (tag with v{version} to publish)")
+        return
+
+    if args.rust:
+        update_rust_manifests(root, version, run_cargo=not args.no_cargo)
+        print(f"Updated Rust/Python version to {version} (tag with v{version} to publish)")
+        return
+
+    update_rust_manifests(root, version, run_cargo=not args.no_cargo)
+    update_ts_manifests(root, version)
     print(f"Updated release version to {version}")
 
 

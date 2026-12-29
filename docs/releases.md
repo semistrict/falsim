@@ -9,8 +9,7 @@ source.
 
 | Channel | Tag pattern | Trigger | Marked `latest` | Platforms |
 | --- | --- | --- | --- | --- |
-| Stable release | `v<VERSION>` (e.g. `v0.3.0`) | Push tag `v*` matching `VERSION` | Yes | Linux `x86_64`, Linux `aarch64`, Linux kernel debug symbols, macOS `aarch64`, npm |
-| TypeScript / UI npm release | `npm-v<NPM_VERSION>` (e.g. `npm-v0.3.1`) | Push tag `npm-v*` matching `npm/falsim/package.json` | N/A (npm only) | npm package reusing existing `v<VERSION>` native binaries |
+| Stable release | `v<VERSION>` (e.g. `v0.3.0`, `v0.3.1`) | Push tag `v*` matching `VERSION` or `npm/falsim/package.json` | Yes when native binaries are built; no when reusing previous binaries | Linux `x86_64`, Linux `aarch64`, Linux kernel debug symbols, macOS `aarch64`, npm (native builds skipped automatically when unchanged) |
 | Commit snapshot | `sha-<short12>` (e.g. `sha-3bbcff25f8a6`) | Every push to `main` | No (prerelease) | Linux `x86_64`, Linux `aarch64` |
 | Nix binary cache | `https://falsim.cachix.org` | Every push to `main` and `v*` | N/A | Linux `x86_64` and `aarch64` (`.#kernel`, `.#initrd`, `.#release`) |
 
@@ -114,35 +113,33 @@ hotbed falsim explore --spec spec.json \
 `manifest.json` also records the full 40-character `commit` so callers can
 verify that the tag resolves to the expected full SHA before using the assets.
 
-## Fast TypeScript and UI npm releases (`npm-v*`)
+## Decoupled npm/Rust versions and automatic binary reuse
 
-When a release changes only the TypeScript SDK (`sdk/ts/**`), Web UI (`ui/**`),
-or npm launcher (`npm/falsim/**`) and does not touch Rust crates, guest images,
-or `proto/falsim/cluster/v1/cluster.proto`, you can publish a new npm version
-without rebuilding Linux or macOS binaries:
+The npm package (`npm/falsim`, `ui`, `sdk/ts/*`) and the Rust crates
+(`VERSION`, `Cargo.toml`, `crates/*`, `sdk/python`) have independent versions:
 
 ```sh
-./tools/set-version --npm 0.3.1
-git commit -am "Bump npm package to 0.3.1"
-git tag npm-v0.3.1
-git push origin HEAD npm-v0.3.1
+./tools/set-version --npm 0.3.1   # bump only npm/UI/TS manifests
+./tools/set-version --rust 0.4.0  # bump only VERSION, Cargo, and Python SDK
+./tools/set-version 0.4.0         # bump both in lockstep
 ```
 
-`tools/set-version --npm` bumps `npm/falsim/package.json`, `ui/package.json`,
-`sdk/ts/guest/package.json`, and `sdk/ts/sdk/package.json` while keeping
-`VERSION` and Cargo manifests at the base native release (for example `0.3.0`).
+When you push any `v*` tag (matching `VERSION` or `npm/falsim/package.json`),
+the `release` workflow automatically finds the latest published full native
+`v*` GitHub Release and diffs it against `HEAD`:
 
-The `release` workflow then:
-
-1. Checks `git diff refs/tags/v<VERSION> HEAD` and fails closed if any native
-   binary, kernel/initrd, Nix, or protobuf file changed since `v<VERSION>`.
-2. Skips `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, and GitHub Release
-   creation.
-3. Downloads and validates `checksums.json` from the published `v<VERSION>`
-   GitHub Release and stamps `"releaseTag": "v<VERSION>"` into
-   `npm/falsim/checksums.json`.
-4. Builds the Web UI and TypeScript SDK and publishes `falsim` to npm via OIDC
-   Trusted Publishing.
+1. If no native binary, kernel/initrd, Nix, or protobuf files changed (ignoring
+   pure version-string bumps in `VERSION`, `Cargo.toml`, and `Cargo.lock`):
+   - `linux-x86_64`, `linux-aarch64`, and `macos-aarch64` are skipped.
+   - `publish` fetches and verifies `checksums.json` from that previous native
+     release, stamps `"releaseTag"` with the previous tag (for example
+     `"v0.3.0"`), and creates a lightweight GitHub Release (`--latest=false` so
+     `releases/latest` stays on the release with full platform archives).
+   - `publish-npm` builds the Web UI and TypeScript SDK and publishes `falsim`
+     to npm via OIDC Trusted Publishing with that `checksums.json`.
+2. If any native or protocol file changed (or `force_native_build=true` is set
+   on `workflow_dispatch`), the workflow runs the full Linux + macOS build and
+   marks the new release `latest`.
 
 At runtime, `npm/falsim/bin/falsim.js` resolves `releaseTag` from
 `checksums.json` (falling back to `v<pkg.version>` for older packages), so
@@ -156,11 +153,10 @@ binaries instead of downloading them again.
   that are **both** older than **60 days** and outside the **50 newest**
   `sha-*` prereleases. Stable `v*` releases and other tags are never pruned.
 - **Manual backfill or dry run**: Trigger the `release` workflow via
-  `workflow_dispatch` with `mode=snapshot` (Linux `x86_64` and `aarch64` only),
-  `mode=release` (full Linux + macOS + npm), or `mode=npm` (TS/UI-only npm
-  package reusing `v<VERSION>` binaries, with optional `binary_release_tag` and
-  `allow_native_drift` overrides) and `publish=false` (build and smoke-test
-  only) or `publish=true`.
+  `workflow_dispatch` with `mode=snapshot` (Linux `x86_64` and `aarch64` only)
+  or `mode=release` (auto-reuses previous native binaries when unchanged, with
+  `force_native_build=true` to rebuild unconditionally) and `publish=false`
+  (build and smoke-test only) or `publish=true`.
 - **Fallback for unbuilt commits**: Commits from before snapshot publishing was
   enabled, or feature-branch commits not yet on `main`, return HTTP 404 for
   `sha-<short12>`; callers that accept arbitrary commits can fall back to

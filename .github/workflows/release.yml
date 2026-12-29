@@ -2,42 +2,38 @@
 # - On push to main: immutable Linux (x86_64, aarch64) prereleases tagged
 #   sha-<short12> with flat binaries, guest kernel/initrd, tarballs,
 #   SHA256SUMS, and manifest.json (never marked latest; skips debug and macOS).
-# - On v* tags: full Linux (x86_64, aarch64), kernel debug symbols, and macOS
-#   Apple Silicon (aarch64, Developer ID signed and notarized when Apple
-#   secrets are configured) releases matching VERSION, plus npm publishing.
-# - On npm-v* tags: fast TypeScript SDK / Web UI npm releases matching
-#   npm/falsim/package.json that reuse prebuilt native binaries from the
-#   existing v<VERSION> GitHub Release without running native builds.
+# - On v* tags: versioned releases matching VERSION or npm/falsim/package.json
+#   (Rust crate and npm versions are decoupled). Automatically diffs HEAD
+#   against the latest published full native release: when native binaries,
+#   guest images, Nix files, and protobufs are unchanged, skips Linux/macOS
+#   builds and points the release and npm package at the previous release's
+#   verified binaries; otherwise builds full Linux (x86_64, aarch64), debug
+#   symbols, and macOS (aarch64) releases plus npm publishing.
 name: release
 
 on:
   push:
     branches: ["main"]
-    tags: ["v*", "npm-v*"]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       mode:
-        description: "Build mode: snapshot (Linux amd64+arm64 sha-<12>), release (full Linux+macOS v<VERSION> + npm), or npm (TS/UI-only npm release reusing v<VERSION> binaries)"
+        description: "Build mode: snapshot (Linux amd64+arm64 sha-<12>) or release (v* release; auto-reuses prior native binaries when unchanged)"
         type: choice
         options:
           - snapshot
           - release
-          - npm
         default: snapshot
       publish:
-        description: Publish a GitHub release or npm package (off builds and verifies artifacts only)
+        description: Publish a GitHub release and npm package (off builds and verifies artifacts only)
         type: boolean
         default: false
       tag:
-        description: Release tag override when publish is true (defaults to sha-<12>, v<VERSION>, or npm-v<NPM_VERSION>)
+        description: Release tag override when publish is true (defaults to sha-<12> for snapshot, v<VERSION|NPM_VERSION> for release)
         type: string
         default: ""
-      binary_release_tag:
-        description: "For mode=npm: existing v* GitHub Release tag whose native binaries to reuse (defaults to v<VERSION>)"
-        type: string
-        default: ""
-      allow_native_drift:
-        description: "For mode=npm: allow publishing even when native/protocol files changed since binary_release_tag"
+      force_native_build:
+        description: "For mode=release: rebuild Linux and macOS binaries even when unchanged since the previous release"
         type: boolean
         default: false
 
@@ -57,7 +53,9 @@ jobs:
       mode: ${{ steps.meta.outputs.mode }}
       version: ${{ steps.meta.outputs.version }}
       npm_version: ${{ steps.meta.outputs.npm_version }}
+      release_version: ${{ steps.meta.outputs.release_version }}
       binary_release_tag: ${{ steps.meta.outputs.binary_release_tag }}
+      reused_binaries: ${{ steps.meta.outputs.reused_binaries }}
       commit: ${{ steps.meta.outputs.commit }}
       short_commit: ${{ steps.meta.outputs.short_commit }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -65,21 +63,21 @@ jobs:
       build_native: ${{ steps.meta.outputs.build_native }}
       build_debug: ${{ steps.meta.outputs.build_debug }}
       build_macos: ${{ steps.meta.outputs.build_macos }}
-      publish_github: ${{ steps.meta.outputs.publish_github }}
       run_npm: ${{ steps.meta.outputs.run_npm }}
       publish_npm: ${{ steps.meta.outputs.publish_npm }}
-      allow_native_drift: ${{ steps.meta.outputs.allow_native_drift }}
+      force_native_build: ${{ steps.meta.outputs.force_native_build }}
     steps:
       - uses: actions/checkout@v4
 
       - id: meta
-        name: Validate version, mode, and tag
+        name: Validate version, mode, tag, and detect native binary changes
         env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_BINARY_RELEASE_TAG: ${{ inputs.binary_release_tag }}
-          INPUT_ALLOW_NATIVE_DRIFT: ${{ inputs.allow_native_drift }}
+          INPUT_FORCE_NATIVE_BUILD: ${{ inputs.force_native_build }}
         run: |
           set -euo pipefail
           python3 tools/publish_release.py plan \
@@ -89,24 +87,12 @@ jobs:
             --sha "$GITHUB_SHA" \
             --version-file VERSION \
             --npm-package-json npm/falsim/package.json \
+            --repo "$GH_REPO" \
             --input-mode "${INPUT_MODE:-}" \
             --input-publish "${INPUT_PUBLISH:-}" \
             --input-tag "${INPUT_TAG:-}" \
-            --input-binary-release-tag "${INPUT_BINARY_RELEASE_TAG:-}" \
-            --input-allow-native-drift "${INPUT_ALLOW_NATIVE_DRIFT:-}" \
+            --input-force-native-build "${INPUT_FORCE_NATIVE_BUILD:-}" \
             --github-output "$GITHUB_OUTPUT"
-
-      - name: Verify TS-only changes against base native release
-        if: steps.meta.outputs.mode == 'npm'
-        env:
-          BINARY_RELEASE_TAG: ${{ steps.meta.outputs.binary_release_tag }}
-          ALLOW_NATIVE_DRIFT: ${{ steps.meta.outputs.allow_native_drift }}
-        run: |
-          set -euo pipefail
-          git fetch --depth=1 --no-tags origin "refs/tags/${BINARY_RELEASE_TAG}:refs/tags/${BINARY_RELEASE_TAG}"
-          python3 tools/publish_release.py check-npm-base \
-            --binary-release-tag "$BINARY_RELEASE_TAG" \
-            --allow-native-drift-env "$ALLOW_NATIVE_DRIFT"
 
   linux-x86_64:
     name: Build Linux (x86_64)
@@ -447,10 +433,15 @@ jobs:
     if: |
       !cancelled() &&
       needs.check-version.result == 'success' &&
-      needs.check-version.outputs.publish_github == 'true' &&
-      needs.linux-x86_64.result == 'success' &&
-      needs.linux-aarch64.result == 'success' &&
-      (needs.check-version.outputs.build_macos != 'true' || needs.macos-aarch64.result == 'success')
+      needs.check-version.outputs.publish == 'true' &&
+      (
+        needs.check-version.outputs.build_native != 'true' ||
+        (
+          needs.linux-x86_64.result == 'success' &&
+          needs.linux-aarch64.result == 'success' &&
+          (needs.check-version.outputs.build_macos != 'true' || needs.macos-aarch64.result == 'success')
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -459,16 +450,18 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
+        if: needs.check-version.outputs.build_native == 'true'
         with:
           pattern: release-*
           merge-multiple: true
           path: release-assets
 
       - name: Generate SHA256SUMS, manifest, and release notes
+        if: needs.check-version.outputs.build_native == 'true'
         env:
           MODE: ${{ needs.check-version.outputs.mode }}
           TAG: ${{ needs.check-version.outputs.tag }}
-          VERSION: ${{ needs.check-version.outputs.version }}
+          VERSION: ${{ needs.check-version.outputs.release_version }}
           COMMIT: ${{ needs.check-version.outputs.commit }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -489,12 +482,13 @@ jobs:
             "${notes_args[@]}"
 
       - name: Publish GitHub release
+        if: needs.check-version.outputs.build_native == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           MODE: ${{ needs.check-version.outputs.mode }}
           TAG: ${{ needs.check-version.outputs.tag }}
-          VERSION: ${{ needs.check-version.outputs.version }}
+          VERSION: ${{ needs.check-version.outputs.release_version }}
           COMMIT: ${{ needs.check-version.outputs.commit }}
         run: |
           set -euo pipefail
@@ -511,6 +505,27 @@ jobs:
             --assets-dir release-assets \
             "${notes_args[@]}"
 
+      - name: Publish lightweight GitHub release reusing previous native binaries
+        if: needs.check-version.outputs.reused_binaries == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          NPM_VERSION: ${{ needs.check-version.outputs.npm_version }}
+          BINARY_RELEASE_TAG: ${{ needs.check-version.outputs.binary_release_tag }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py publish-reused \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --npm-version "$NPM_VERSION" \
+            --binary-release-tag "$BINARY_RELEASE_TAG" \
+            --commit "$COMMIT" \
+            --assets-dir release-assets
+
       - uses: actions/upload-artifact@v4
         if: needs.check-version.outputs.mode == 'release'
         with:
@@ -526,7 +541,7 @@ jobs:
       !cancelled() &&
       needs.check-version.result == 'success' &&
       needs.check-version.outputs.run_npm == 'true' &&
-      (needs.check-version.outputs.build_native != 'true' || needs.publish.result == 'success')
+      (needs.check-version.outputs.publish != 'true' || needs.publish.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -547,13 +562,13 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - uses: actions/download-artifact@v4
-        if: needs.check-version.outputs.mode == 'release'
+        if: needs.check-version.outputs.publish == 'true'
         with:
           name: release-checksums
           path: npm/falsim
 
-      - name: Fetch verified checksums from base native release
-        if: needs.check-version.outputs.mode == 'npm'
+      - name: Fetch verified checksums from previous native release (dry run)
+        if: needs.check-version.outputs.publish != 'true' && needs.check-version.outputs.reused_binaries == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -581,4 +596,16 @@ jobs:
       - name: Publish falsim to npm via OIDC Trusted Publishing
         if: needs.check-version.outputs.publish_npm == 'true'
         working-directory: npm/falsim
-        run: npm publish --provenance --access public
+        env:
+          TAG: ${{ needs.check-version.outputs.tag }}
+          NPM_VERSION: ${{ needs.check-version.outputs.npm_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" != "v${NPM_VERSION}" ]]; then
+            existing="$(npm view "falsim@${NPM_VERSION}" version 2>/dev/null || true)"
+            if [[ "$existing" == "$NPM_VERSION" ]]; then
+              echo "falsim@${NPM_VERSION} is already published on npm; skipping npm publish for native-only release ${TAG}."
+              exit 0
+            fi
+          fi
+          npm publish --provenance --access public

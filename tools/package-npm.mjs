@@ -93,17 +93,13 @@ export function validateNpmPackageMetadata(
   repoRoot,
   { allowEmptyChecksums = false, binaryReleaseTag = "" } = {},
 ) {
-  const nativeVersion = fs.readFileSync(path.join(repoRoot, "VERSION"), "utf8").trim();
   const npmDir = path.join(repoRoot, "npm", "falsim");
   const pkg = JSON.parse(fs.readFileSync(path.join(npmDir, "package.json"), "utf8"));
   const npmVersion = typeof pkg.version === "string" ? pkg.version.trim() : "";
 
-  if (!npmVersion) {
-    throw new Error("npm/falsim/package.json version must not be empty");
-  }
-  if (compareSemver(npmVersion, nativeVersion) < 0) {
+  if (!npmVersion || !parseSemver(npmVersion)) {
     throw new Error(
-      `npm/falsim/package.json version (${npmVersion}) is older than VERSION (${nativeVersion})`,
+      `npm/falsim/package.json version must be valid SemVer, got ${JSON.stringify(npmVersion)}`,
     );
   }
 
@@ -137,29 +133,18 @@ export function validateNpmPackageMetadata(
   }
 
   if (!allowEmptyChecksums) {
-    const targetBinaryTag = expectedTag || `v${nativeVersion}`;
-    if (npmVersion !== nativeVersion) {
-      if (!rawReleaseTag) {
+    if (expectedTag) {
+      if (expectedTag !== `v${npmVersion}` && !rawReleaseTag) {
         throw new Error(
-          `npm/falsim/checksums.json must specify releaseTag (${targetBinaryTag}) when npm version (${npmVersion}) differs from VERSION (${nativeVersion})`,
+          `npm/falsim/checksums.json must specify releaseTag (${expectedTag}) when binary release tag differs from npm version (v${npmVersion})`,
         );
       }
-      if (rawReleaseTag !== targetBinaryTag) {
-        throw new Error(
-          `npm/falsim/checksums.json releaseTag (${rawReleaseTag}) != expected binary release tag (${targetBinaryTag})`,
-        );
-      }
-    } else if (expectedTag) {
       const effectiveTag = rawReleaseTag || `v${npmVersion}`;
       if (effectiveTag !== expectedTag) {
         throw new Error(
           `npm/falsim/checksums.json releaseTag (${effectiveTag}) != expected binary release tag (${expectedTag})`,
         );
       }
-    } else if (rawReleaseTag && rawReleaseTag !== targetBinaryTag) {
-      throw new Error(
-        `npm/falsim/checksums.json releaseTag (${rawReleaseTag}) != expected binary release tag (${targetBinaryTag})`,
-      );
     }
 
     for (const key of REQUIRED_ARCHIVES) {
@@ -171,7 +156,6 @@ export function validateNpmPackageMetadata(
   }
 
   return {
-    nativeVersion,
     npmVersion,
     releaseTag: rawReleaseTag || `v${npmVersion}`,
   };
