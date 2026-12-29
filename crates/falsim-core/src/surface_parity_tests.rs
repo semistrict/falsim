@@ -16,7 +16,7 @@ use falsim_trace::cluster::{
 use falsim_vmm::{ClockSource, CpuModel};
 
 use crate::cluster_grpc::{ServeDefaults, decode_explore_params_spec, decode_start_params_spec};
-use crate::compose::parse_compose_str;
+use crate::compose::{from_compose_file, parse_compose_str};
 use crate::home::{Guest, Home};
 use crate::hotbed_backend::{HotbedExploreRequest, HotbedOverrides};
 
@@ -207,22 +207,32 @@ fn grpc_start_params_preserves_cluster_and_node_spec_fields() {
 fn grpc_explore_params_preserves_cluster_and_node_spec_fields() {
     let original = full_cluster_spec();
     let mut val = serde_json::to_value(&original).expect("serialize full ClusterSpecFile");
-    // Inline Explore carries spec-level triggers in `spec_trigger_probes` and
-    // call-level overrides in `trigger_probes`.
-    val["spec_trigger_probes"] = val["trigger_probes"].clone();
+    // Use distinct spec-level vs call-level trigger probes and relative corpus
+    // paths so a swap or missed resolve_path() fails immediately.
+    val["spec_trigger_probes"] = serde_json::json!(original.trigger_probes);
+    val["trigger_probes"] = serde_json::json!(["cli.override_probe"]);
+    val["corpus_in"] = serde_json::json!("rel/corpus-in.json");
+    val["corpus_out"] = serde_json::json!("rel/corpus-out.json");
     let json = serde_json::to_string(&val).expect("serialize ExploreParams payload");
 
-    let decoded = decode_explore_params_spec(&json, &test_defaults())
+    let (decoded_spec, opts) = decode_explore_params_spec(&json, &test_defaults())
         .expect("decode ClusterSpecFile into ExploreParams");
 
-    assert_eq!(decoded.corpus_in, original.corpus_in);
-    assert_eq!(decoded.corpus_out, original.corpus_out);
-    assert_eq!(decoded.trigger_probes, original.trigger_probes);
+    assert_eq!(
+        opts.corpus_in,
+        Some(PathBuf::from("/workspace/rel/corpus-in.json"))
+    );
+    assert_eq!(
+        opts.corpus_out,
+        Some(PathBuf::from("/workspace/rel/corpus-out.json"))
+    );
+    assert_eq!(opts.trigger_probes, vec!["cli.override_probe"]);
+    assert_eq!(opts.sched_fuzz_ppm, original.sched_fuzz_ppm);
 
     let mut expected = original;
     expected.corpus_in = None;
     expected.corpus_out = None;
-    assert_eq!(decoded.spec, expected);
+    assert_eq!(decoded_spec, expected);
 }
 
 #[test]
@@ -413,4 +423,51 @@ fn hotbed_explore_request_preserves_full_cluster_spec() {
     let round_tripped: ClusterSpecFile =
         serde_json::from_value(serialized["spec"].clone()).expect("round-trip Hotbed spec");
     assert_eq!(round_tripped, original);
+}
+
+#[test]
+fn compose_cross_dir_export_preserves_root_uri_and_hash() {
+    let tmp = std::env::temp_dir().join(format!(
+        "falsim-compose-uri-parity-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let src_dir = tmp.join("compose-src");
+    let out_dir = tmp.join("exported");
+    std::fs::create_dir_all(&src_dir).expect("create compose-src dir");
+
+    let compose_path = src_dir.join("compose.yaml");
+    let out_path = out_dir.join("cluster.json");
+    std::fs::write(
+        &compose_path,
+        r#"
+name: uri-export
+services:
+  n1:
+    command: ["/bin/true"]
+    x-falsim:
+      root: "nbd+unix:///tmp/cladefs-root.sock"
+      root_hash: "cladefs:tenant/cell@7:0123456789abcdef"
+"#,
+    )
+    .expect("write compose.yaml");
+
+    let spec = from_compose_file(&compose_path, Some(&out_path)).expect("export compose");
+    assert_eq!(
+        spec.nodes[0].root,
+        Some(PathBuf::from("nbd+unix:///tmp/cladefs-root.sock"))
+    );
+    assert_eq!(
+        spec.nodes[0].root_hash.as_deref(),
+        Some("cladefs:tenant/cell@7:0123456789abcdef")
+    );
+
+    let saved: ClusterSpecFile = serde_json::from_str(
+        &std::fs::read_to_string(&out_path).expect("read exported cluster.json"),
+    )
+    .expect("parse exported cluster.json");
+    assert_eq!(saved.nodes[0].root, spec.nodes[0].root);
+    assert_eq!(saved.nodes[0].root_hash, spec.nodes[0].root_hash);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -1207,32 +1207,123 @@ fn explore_inline_spec(params: &mut ExploreParams, defaults: &ServeDefaults) -> 
     }
 }
 
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct DecodedExploreSpec {
-    pub(crate) spec: ClusterSpecFile,
-    pub(crate) corpus_in: Option<PathBuf>,
-    pub(crate) corpus_out: Option<PathBuf>,
-    pub(crate) trigger_probes: Vec<String>,
+struct ExplorePlan {
+    spec_file: ClusterSpecFile,
+    spec_dir: PathBuf,
+    spec_source: String,
+    opts: ExploreSpecOptions,
+}
+
+fn build_explore_plan(mut params: ExploreParams, defaults: &ServeDefaults) -> Result<ExplorePlan> {
+    let (spec_file, spec_dir, spec_source) = if let Some(spec_path) = params.spec_path.take() {
+        let resolved = resolve_path(spec_path, defaults);
+        let spec_file = parse_spec_file(&resolved)?;
+        let spec_dir = resolved
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| defaults.workdir.clone());
+        let spec_source = std::fs::read_to_string(&resolved)
+            .with_context(|| format!("reading {}", resolved.display()))?;
+        (spec_file, spec_dir, spec_source)
+    } else {
+        if params.nodes.is_empty() {
+            bail!("Explore requires either `spec_path` or at least one inline node");
+        }
+        let spec = explore_inline_spec(&mut params, defaults);
+        let src = serde_json::to_string(&spec)?;
+        (spec, defaults.workdir.clone(), src)
+    };
+    let default_jobs = default_explore_jobs(spec_file.nodes.len());
+    let jobs = params.jobs.unwrap_or(default_jobs).max(1);
+    let jitter_ns = params
+        .jitter_us
+        .map(|u| u.saturating_mul(1_000))
+        .or_else(|| params.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
+    let sancov_filter = crate::explore::SancovFilter::from_scope_and_nodes(
+        params.sancov.as_deref(),
+        params.sancov_nodes,
+    )?;
+    let edge_pause_mode = match params.edge_pause_mode.as_deref() {
+        Some(raw) => raw.parse::<crate::explore::EdgePauseMode>()?,
+        None => crate::explore::EdgePauseMode::Uniform,
+    };
+    let time_budget = params.time_budget_ms.map(Duration::from_millis);
+    let shard = match (params.shard_index, params.shard_count) {
+        (Some(index), Some(count)) => Some(ExploreShard::new(index, count)?),
+        (None, None) => None,
+        _ => bail!("shard_index and shard_count must both be set when sharding"),
+    };
+    let opts = ExploreSpecOptions {
+        mode: params.mode,
+        warm_ms: params.warm_ms,
+        warm_until_signal: params.warm_until_signal,
+        quiesce_ms: params.quiesce_ms,
+        warm_cache: params.warm_cache,
+        branches: crate::explore::effective_explore_branches(params.branches, time_budget),
+        time_budget,
+        sample_ms: params.sample_ms,
+        edge_buckets: params.edge_buckets,
+        sancov_filter,
+        seed: params.seed,
+        jobs,
+        epoch: params.epoch,
+        cpu: defaults.cpu,
+        clock: defaults.clock,
+        mem_mib_override: params.mem_mib,
+        cores_override: params.cores,
+        max_virtual_ms_override: params.max_virtual_ms,
+        nemesis_enabled: params.nemesis_enabled,
+        buggify_enabled: params.buggify,
+        jitter_ns,
+        link_overrides: params.link_overrides,
+        disk_faults: params.disk_faults.filter(DiskFaultConfig::is_configured),
+        run_all: params.all,
+        max_failure_groups: params.max_failure_groups,
+        abort_on_systematic_failure: params.abort_on_systematic_failure,
+        strict_properties: params.strict_properties,
+        edge_pause_ppm: params.edge_pause_ppm,
+        edge_pause_mode,
+        sched_fuzz_ppm: params.sched_fuzz_ppm,
+        record_failure: params.record_failure,
+        record_max_groups: params.record_max_groups,
+        minimize: params.minimize,
+        minimize_max_trials: params.minimize_max_trials,
+        minimize_budget: params.minimize_budget_ms.map(Duration::from_millis),
+        minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),
+        repro_out: params.repro_out.map(|p| resolve_path(p, defaults)),
+        report_html: params.report_html.map(|p| resolve_path(p, defaults)),
+        wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
+        sites_from: params
+            .sites_from
+            .into_iter()
+            .map(|p| resolve_path(p, defaults))
+            .collect(),
+        known_probes: params.known_probes,
+        shard,
+        report_out: params.report_out.map(|p| resolve_path(p, defaults)),
+        coverage_out: params.coverage_out.map(|p| resolve_path(p, defaults)),
+        corpus_in: params.corpus_in.map(|p| resolve_path(p, defaults)),
+        corpus_out: params.corpus_out.map(|p| resolve_path(p, defaults)),
+        trigger_probes: params.trigger_probes,
+    };
+    Ok(ExplorePlan {
+        spec_file,
+        spec_dir,
+        spec_source,
+        opts,
+    })
 }
 
 #[cfg(test)]
 pub(crate) fn decode_explore_params_spec(
     params_json: &str,
     defaults: &ServeDefaults,
-) -> Result<DecodedExploreSpec> {
-    let mut params: ExploreParams =
+) -> Result<(ClusterSpecFile, ExploreSpecOptions)> {
+    let params: ExploreParams =
         serde_json::from_str(params_json).context("invalid params_json for Explore")?;
-    let spec = explore_inline_spec(&mut params, defaults);
-    let corpus_in = params.corpus_in.map(|p| resolve_path(p, defaults));
-    let corpus_out = params.corpus_out.map(|p| resolve_path(p, defaults));
-    let trigger_probes = params.trigger_probes;
-    Ok(DecodedExploreSpec {
-        spec,
-        corpus_in,
-        corpus_out,
-        trigger_probes,
-    })
+    let plan = build_explore_plan(params, defaults)?;
+    Ok((plan.spec_file, plan.opts))
 }
 
 fn handle_worker_op(
@@ -2387,108 +2478,16 @@ fn handle_worker_op(
             }))
         }
         WorkerOp::Explore(p) => {
-            let mut params: ExploreParams = serde_json::from_str(&p.params_json)
+            let params: ExploreParams = serde_json::from_str(&p.params_json)
                 .context("invalid params_json for Explore")?;
-            let (spec_file, spec_dir, spec_source) =
-                if let Some(spec_path) = params.spec_path.take() {
-                    let resolved = resolve_path(spec_path, defaults);
-                    let spec_file = parse_spec_file(&resolved)?;
-                    let spec_dir = resolved
-                        .parent()
-                        .filter(|d| !d.as_os_str().is_empty())
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| defaults.workdir.clone());
-                    let spec_source = std::fs::read_to_string(&resolved)
-                        .with_context(|| format!("reading {}", resolved.display()))?;
-                    (spec_file, spec_dir, spec_source)
-                } else {
-                    if params.nodes.is_empty() {
-                        bail!("Explore requires either `spec_path` or at least one inline node");
-                    }
-                    let spec = explore_inline_spec(&mut params, defaults);
-                    let src = serde_json::to_string(&spec)?;
-                    (spec, defaults.workdir.clone(), src)
-                };
-            let default_jobs = default_explore_jobs(spec_file.nodes.len());
-            let jobs = params.jobs.unwrap_or(default_jobs).max(1);
-            let jitter_ns = params
-                .jitter_us
-                .map(|u| u.saturating_mul(1_000))
-                .or_else(|| params.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
-            let sancov_filter = crate::explore::SancovFilter::from_scope_and_nodes(
-                params.sancov.as_deref(),
-                params.sancov_nodes,
-            )?;
-            let edge_pause_mode = match params.edge_pause_mode.as_deref() {
-                Some(raw) => raw.parse::<crate::explore::EdgePauseMode>()?,
-                None => crate::explore::EdgePauseMode::Uniform,
-            };
-            let time_budget = params.time_budget_ms.map(Duration::from_millis);
-            let shard = match (params.shard_index, params.shard_count) {
-                (Some(index), Some(count)) => Some(ExploreShard::new(index, count)?),
-                (None, None) => None,
-                _ => bail!("shard_index and shard_count must both be set when sharding"),
-            };
-            let opts = ExploreSpecOptions {
-                mode: params.mode,
-                warm_ms: params.warm_ms,
-                warm_until_signal: params.warm_until_signal,
-                quiesce_ms: params.quiesce_ms,
-                warm_cache: params.warm_cache,
-                branches: crate::explore::effective_explore_branches(params.branches, time_budget),
-                time_budget,
-                sample_ms: params.sample_ms,
-                edge_buckets: params.edge_buckets,
-                sancov_filter,
-                seed: params.seed,
-                jobs,
-                epoch: params.epoch,
-                cpu: defaults.cpu,
-                clock: defaults.clock,
-                mem_mib_override: params.mem_mib,
-                cores_override: params.cores,
-                max_virtual_ms_override: params.max_virtual_ms,
-                nemesis_enabled: params.nemesis_enabled,
-                buggify_enabled: params.buggify,
-                jitter_ns,
-                link_overrides: params.link_overrides,
-                disk_faults: params.disk_faults.filter(DiskFaultConfig::is_configured),
-                run_all: params.all,
-                max_failure_groups: params.max_failure_groups,
-                abort_on_systematic_failure: params.abort_on_systematic_failure,
-                strict_properties: params.strict_properties,
-                edge_pause_ppm: params.edge_pause_ppm,
-                edge_pause_mode,
-                sched_fuzz_ppm: params.sched_fuzz_ppm,
-                record_failure: params.record_failure,
-                record_max_groups: params.record_max_groups,
-                minimize: params.minimize,
-                minimize_max_trials: params.minimize_max_trials,
-                minimize_budget: params.minimize_budget_ms.map(Duration::from_millis),
-                minimize_out: params.minimize_out.map(|p| resolve_path(p, defaults)),
-                repro_out: params.repro_out.map(|p| resolve_path(p, defaults)),
-                report_html: params.report_html.map(|p| resolve_path(p, defaults)),
-                wall_timeout: params.wall_timeout_ms.map(Duration::from_millis),
-                sites_from: params
-                    .sites_from
-                    .into_iter()
-                    .map(|p| resolve_path(p, defaults))
-                    .collect(),
-                known_probes: params.known_probes,
-                shard,
-                report_out: params.report_out.map(|p| resolve_path(p, defaults)),
-                coverage_out: params.coverage_out.map(|p| resolve_path(p, defaults)),
-                corpus_in: params.corpus_in.map(|p| resolve_path(p, defaults)),
-                corpus_out: params.corpus_out.map(|p| resolve_path(p, defaults)),
-                trigger_probes: params.trigger_probes,
-            };
+            let plan = build_explore_plan(params, defaults)?;
             let report = explore_cluster_spec(
                 &defaults.home,
                 &defaults.guest,
-                &spec_file,
-                &spec_dir,
-                &spec_source,
-                &opts,
+                &plan.spec_file,
+                &plan.spec_dir,
+                &plan.spec_source,
+                &plan.opts,
                 |_| {},
             )?;
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))

@@ -5,7 +5,7 @@
 Every programmatic capability, spec field, fault primitive, or hypervisor behavior must ship across all applicable surfaces in the same PR: CLI, gRPC (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`), Python SDK (`sdk/python/falsim/`), TypeScript SDK (`sdk/ts/`, when present), declarative specs & Compose (`ClusterSpecFile`, `crates/falsim-core/src/compose.rs`), Hotbed backend, Web UI (`ui/`), and all three hypervisor backends (x86_64 KVM, ARM64 KVM, macOS HVF).
 
 - Read [docs/internals/surface-parity.md](docs/internals/surface-parity.md) for the full contract, narrow allowed exemptions (CLI-only interactive/host-setup commands, SDK-only reactive orchestration, fail-closed Hotbed exemptions), and automated parity tests.
-- When changing `cluster.proto`, regenerate `sdk/python/falsim/_proto/` (and TypeScript bindings when present) in the same commit, and fill out the **Surfaces** checklist in `.github/pull_request_template.md`.
+- When changing `cluster.proto`, regenerate `crates/falsim-core/src/cluster_proto.rs`, `sdk/python/falsim/_proto/`, and TypeScript bindings (when present) in the same commit, and fill out the **Surfaces** checklist in `.github/pull_request_template.md`.
 
 ## File-Path Bulk I/O
 

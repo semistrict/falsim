@@ -35,30 +35,43 @@ class CheckRulesTests(unittest.TestCase):
         self.assertEqual(len(bad_pascal), 1)
         self.assertEqual(bad_pascal[0].rule, "ts-filename-case")
 
-    def test_embedded_source_catches_heredoc_and_multiline_python_script(self) -> None:
+    def test_embedded_source_catches_heredoc_env_prefix_short_shebang_and_ignores_herestring(
+        self,
+    ) -> None:
         bad_sh = "\n".join(["#!/usr/bin/env bash", "python3 - <<'PY'", "print(1)", "PY"])
-        v_sh = check_rules.check_embedded_source_script("tools/demo.sh", bad_sh, set())
+        v_sh = check_rules.check_embedded_source_script("tools/demo.sh", bad_sh)
         self.assertEqual(len(v_sh), 1)
         self.assertEqual(v_sh[0].rule, "no-embedded-source")
 
-        ok_conf = "\n".join(["#!/usr/bin/env bash", "cat > /tmp/app.conf <<EOF", "port: 4222", "EOF"])
-        self.assertEqual(check_rules.check_embedded_source_script("tools/demo.sh", ok_conf, set()), [])
+        bad_env_sh = "\n".join(["#!/usr/bin/env bash", "FOO=1 BAR=2 python3 - <<PY", "print(1)", "PY"])
+        v_env = check_rules.check_embedded_source_script("tools/demo.sh", bad_env_sh)
+        self.assertEqual(len(v_env), 1)
 
-        bad_py = 'SCRIPT = """' + "#!/bin/sh\nset -e\necho hi\n" + '"""\n'
-        v_py = check_rules.check_embedded_source_python("tools/demo.py", bad_py, set())
-        self.assertEqual(len(v_py), 1)
-        self.assertEqual(v_py[0].rule, "no-embedded-source")
+        ok_herestring = "\n".join(["#!/usr/bin/env bash", "python3 -c 'print(1)' <<<input"])
+        self.assertEqual(check_rules.check_embedded_source_script("tools/demo.sh", ok_herestring), [])
+
+        ok_conf = "\n".join(["#!/usr/bin/env bash", "cat > /tmp/app.conf <<EOF", "port: 4222", "EOF"])
+        self.assertEqual(check_rules.check_embedded_source_script("tools/demo.sh", ok_conf), [])
+
+        # Even a 2-line script with a shebang must be caught.
+        short_shebang = 'SCRIPT = """' + "#!/usr/bin/env bash\necho hi\n" + '"""\n'
+        v_short = check_rules.check_embedded_source_python("tools/demo.py", short_shebang)
+        self.assertEqual(len(v_short), 1)
+        self.assertEqual(v_short[0].rule, "no-embedded-source")
 
         docstring_only = '"""Module doc.\n\nimport os\ndef f():\n    pass\n"""\n'
         self.assertEqual(
-            check_rules.check_embedded_source_python("tools/demo.py", docstring_only, set()), []
+            check_rules.check_embedded_source_python("tools/demo.py", docstring_only), []
         )
 
-    def test_python_fspath_restricted_to_host_path_helper(self) -> None:
+    def test_python_fspath_restricted_to_host_path_helpers(self) -> None:
         ok_py = (
             "import os\n"
             "class Cluster:\n"
             "    def _host_path(self, p):\n"
+            "        return os.fspath(p)\n"
+            "    @staticmethod\n"
+            "    def _context_relative_path(p):\n"
             "        return os.fspath(p)\n"
         )
         self.assertEqual(check_rules.check_python_fspath("sdk/python/falsim/cluster.py", ok_py), [])
@@ -73,12 +86,20 @@ class CheckRulesTests(unittest.TestCase):
         self.assertEqual(len(v), 1)
         self.assertEqual(v[0].rule, "no-raw-host-fs-path")
 
-    def test_rust_cluster_grpc_fs_requires_resolve_path(self) -> None:
+    def test_rust_cluster_grpc_fs_handles_multiline_inline_and_unrelated_bindings(self) -> None:
         good_rs = "\n".join(
             [
                 "fn handle_worker_op() {",
-                "    let resolved = resolve_path(PathBuf::from(p.path), defaults);",
-                "    let _ = std::fs::read_to_string(&resolved);",
+                "    WorkerOp::One => {",
+                "        let resolved = resolve_path(PathBuf::from(p.path), defaults);",
+                "        if let Some(parent) = resolved.parent() {",
+                "            std::fs::create_dir_all(parent)?;",
+                "        }",
+                "        let _ = std::fs::read_to_string(&resolved);",
+                "    }",
+                "    WorkerOp::Inline => {",
+                "        let _ = std::fs::read(resolve_path(PathBuf::from(p.path), defaults));",
+                "    }",
                 "}",
             ]
         )
@@ -89,18 +110,38 @@ class CheckRulesTests(unittest.TestCase):
             [],
         )
 
-        bad_rs = "\n".join(
+        # Multiline raw call must be rejected.
+        bad_multiline = "\n".join(
             [
                 "fn handle_worker_op() {",
-                "    let _ = std::fs::read_to_string(&p.path);",
+                "    let _ = std::fs::read(",
+                "        &p.path,",
+                "    );",
                 "}",
             ]
         )
-        v = check_rules.check_rust_cluster_grpc_fs(
-            "crates/falsim-core/src/cluster_grpc.rs", bad_rs
+        v_multi = check_rules.check_rust_cluster_grpc_fs(
+            "crates/falsim-core/src/cluster_grpc.rs", bad_multiline
         )
-        self.assertEqual(len(v), 1)
-        self.assertEqual(v[0].rule, "no-raw-host-fs-path")
+        self.assertEqual(len(v_multi), 1)
+        self.assertEqual(v_multi[0].rule, "no-raw-host-fs-path")
+
+        # Unrelated resolve_path for output must NOT excuse raw `input` binding.
+        bad_unrelated = "\n".join(
+            [
+                "fn handle_worker_op() {",
+                "    let out = resolve_path(PathBuf::from(p.out_path), defaults);",
+                "    let input = p.path;",
+                "    let _ = std::fs::read(&input);",
+                "    let _ = std::fs::write(&out, b\"ok\");",
+                "}",
+            ]
+        )
+        v_unrel = check_rules.check_rust_cluster_grpc_fs(
+            "crates/falsim-core/src/cluster_grpc.rs", bad_unrelated
+        )
+        self.assertEqual(len(v_unrel), 1)
+        self.assertEqual(v_unrel[0].line, 4)
 
     def test_suppression_reasons_python_and_ts(self) -> None:
         self.assertEqual(
@@ -145,7 +186,7 @@ class CheckRulesTests(unittest.TestCase):
             [],
         )
 
-    def test_python_dataclass_kw_only_and_legacy_prefix_lock(self) -> None:
+    def test_python_dataclass_kw_only_init_false_and_override_guards(self) -> None:
         rel = "sdk/python/falsim/types.py"
         kw_only_ok = (
             "from dataclasses import dataclass\n"
@@ -155,50 +196,92 @@ class CheckRulesTests(unittest.TestCase):
         )
         self.assertEqual(check_rules.check_python_dataclasses(rel, kw_only_ok, {})[0], [])
 
-        new_pos_bad = (
-            "from dataclasses import dataclass\n"
-            "@dataclass\n"
+        # kw_only=True class with a field(kw_only=False) positional override must FAIL.
+        kw_override_bad = (
+            "from dataclasses import dataclass, field\n"
+            "@dataclass(kw_only=True)\n"
             "class NewConfig:\n"
-            "    alpha: int = 1\n"
+            "    alpha: int = field(default=1, kw_only=False)\n"
         )
-        v_new, _ = check_rules.check_python_dataclasses(rel, new_pos_bad, {})
-        self.assertEqual(len(v_new), 1)
-        self.assertEqual(v_new[0].rule, "python-dataclass-kw-only")
+        v_ov, _ = check_rules.check_python_dataclasses(rel, kw_override_bad, {})
+        self.assertEqual(len(v_ov), 1)
+        self.assertEqual(v_ov[0].rule, "python-dataclass-kw-only")
 
+        # Legacy class changing a frozen positional field to field(init=False) must FAIL.
         legacy = {f"{rel}:Legacy": ["a", "b"]}
+        init_false_bad = (
+            "from dataclasses import dataclass, field\n"
+            "@dataclass\n"
+            "class Legacy:\n"
+            "    a: int = field(default=1, init=False)\n"
+            "    b: int = 2\n"
+        )
+        v_init, _ = check_rules.check_python_dataclasses(rel, init_false_bad, legacy)
+        self.assertEqual(len(v_init), 1)
+        self.assertEqual(v_init[0].rule, "python-dataclass-kw-only")
+
+        # Appending a new kw_only field or trailing positional field keeps the prefix intact.
         appended_ok = (
-            "from dataclasses import dataclass\n"
+            "from dataclasses import dataclass, field\n"
             "@dataclass\n"
             "class Legacy:\n"
             "    a: int = 1\n"
             "    b: int = 2\n"
-            "    c: int = 3\n"
+            "    c: int = field(default=3, kw_only=True)\n"
         )
         self.assertEqual(check_rules.check_python_dataclasses(rel, appended_ok, legacy)[0], [])
 
-        shifted_bad = (
-            "from dataclasses import dataclass\n"
-            "@dataclass\n"
-            "class Legacy:\n"
-            "    a: int = 1\n"
-            "    inserted: int = 0\n"
-            "    b: int = 2\n"
-        )
-        v_shift, _ = check_rules.check_python_dataclasses(rel, shifted_bad, legacy)
-        self.assertEqual(len(v_shift), 1)
-        self.assertEqual(v_shift[0].rule, "python-dataclass-kw-only")
+    def test_allowlist_ratchet_growth_and_count_pinning(self) -> None:
+        base = {
+            "ts-filename-case": ["ui/src/server/old-file.ts"],
+            "no-embedded-source": {"tests/preempt.sh": 1},
+            "legacy_positional_dataclasses": {"sdk/python/falsim/types.py:Legacy": ["a"]},
+        }
+        grown = {
+            "ts-filename-case": ["ui/src/server/old-file.ts", "ui/src/server/new-bad.ts"],
+            "no-embedded-source": {"tests/preempt.sh": 2},
+            "legacy_positional_dataclasses": {
+                "sdk/python/falsim/types.py:Legacy": ["a", "b"],
+                "sdk/python/falsim/types.py:Added": ["x"],
+            },
+        }
+        growth_v = check_rules.check_allowlist_growth(base, grown, "tools/check-rules-allowlist.json")
+        self.assertEqual(len(growth_v), 4)
+        self.assertTrue(all(v.rule == "allowlist-growth" for v in growth_v))
 
-    def test_allowlist_ratchet_flags_stale_entry(self) -> None:
+        # Count pinning: 2 inline scripts in a file pinned to 1 must fail with 1 violation.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            sh_path = root / "tests" / "preempt.sh"
+            sh_path.parent.mkdir(parents=True)
+            sh_path.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env bash",
+                        "python3 - <<'PY'",
+                        "print(1)",
+                        "PY",
+                        "python3 - <<'PY'",
+                        "print(2)",
+                        "PY",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            # Also verify .venv files are pruned and ignored.
+            venv_py = root / "sdk" / "python" / ".venv" / "lib" / "dep.py"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.write_text("x = 1  # noqa: E402\n", encoding="utf-8")
+
             allow = root / "allow.json"
             allow.write_text(
-                json.dumps({"ts-filename-case": ["ui/src/components/Gone.tsx"]}),
+                json.dumps({"no-embedded-source": {"tests/preempt.sh": 1}}),
                 encoding="utf-8",
             )
             violations = check_rules.run_checks(root=root, allowlist_path=allow)
             self.assertEqual(len(violations), 1)
-            self.assertEqual(violations[0].rule, "stale-allowlist")
+            self.assertEqual(violations[0].rule, "no-embedded-source")
+            self.assertEqual(violations[0].line, 5)
 
 
 if __name__ == "__main__":

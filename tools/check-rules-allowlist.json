@@ -1,5 +1,5 @@
 {
-  "description": "Frozen legacy allowlist for tools/check-rules.py. Entries may only be removed, never added.",
+  "description": "Frozen legacy allowlist for tools/check-rules.py. Entries may only be removed or decremented, never added or grown.",
   "ts-filename-case": [
     "ui/src/components/CommandPalette.tsx",
     "ui/src/components/GuestPathBar.tsx",
@@ -16,11 +16,11 @@
     "ui/src/server/local-only.ts",
     "ui/src/server/pcap-parser.ts"
   ],
-  "no-embedded-source": [
-    "examples/cluster/disk_power_loss.py",
-    "tests/preempt-bench.sh",
-    "tests/preempt.sh"
-  ],
+  "no-embedded-source": {
+    "examples/cluster/disk_power_loss.py": 1,
+    "tests/preempt-bench.sh": 1,
+    "tests/preempt.sh": 1
+  },
   "legacy_positional_dataclasses": {
     "sdk/python/falsim/types.py:Nemesis": [
       "tick_ms",

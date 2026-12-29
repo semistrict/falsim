@@ -7,19 +7,21 @@ Enforces repository conventions that otherwise slip through review:
    frozen legacy allowlist ratchet and exemptions for configs, declarations,
    generated files, TanStack file routes, and example scripts).
 2. no-embedded-source: bans inline multi-line scripts in Python string literals
-   and interpreter heredocs in shell/Nix scripts.
+   and interpreter heredocs in shell/Nix scripts (pinned per-file occurrence
+   counts in the frozen allowlist).
 3. no-raw-host-fs-path: enforces centralized host path resolution
    (`resolve_path` in crates/falsim-core/src/cluster_grpc.rs and `_host_path`
    in sdk/python/falsim/).
 4. require-suppression-reason: requires a justification comment on Python
    (`# noqa`, `# type: ignore`) and TS/JS (`@ts-expect-error`, `@ts-ignore`,
    `@ts-nocheck`, `eslint-disable`, `oxlint-disable`) suppressions.
-5. python-dataclass-kw-only: requires `@dataclass(kw_only=True)` for new public
-   dataclasses in sdk/python/falsim/ and locks positional field prefixes for
-   legacy backwards-compatible dataclasses.
+5. python-dataclass-kw-only: requires keyword-only constructors for new public
+   dataclasses in sdk/python/falsim/ and locks effective positional __init__
+   parameter prefixes for legacy backwards-compatible dataclasses.
 
-    python3 tools/check-rules.py               # whole tree + allowlist ratchet
-    python3 tools/check-rules.py path1 path2   # targeted files
+    python3 tools/check-rules.py                     # whole tree + ratchet
+    python3 tools/check-rules.py --base origin/main  # also reject allowlist growth
+    python3 tools/check-rules.py path1 path2         # targeted files
 """
 
 from __future__ import annotations
@@ -28,7 +30,9 @@ import argparse
 import ast
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tokenize
 from dataclasses import dataclass
@@ -42,6 +46,8 @@ SKIP_DIRS = {
     ".git",
     ".jj",
     ".t3",
+    ".venv",
+    "venv",
     "target",
     "vendor",
     "result",
@@ -63,8 +69,11 @@ TS_EXEMPT_NAME_RE = re.compile(
     r"(?:\.config\.m?c?ts|\.d(?:\.[a-z0-9_-]+)?\.ts|\.gen\.ts)$", re.IGNORECASE
 )
 
+# Command-position interpreter followed by a heredoc (`<<` / `<<-`, NOT `<<<`
+# here-string), allowing leading `VAR=val` assignments or `env`.
 INTERPRETER_HEREDOC_RE = re.compile(
-    r"(?:^|[;&|()]|\benv\s+)\s*(?:python3?|node|sh|bash|zsh|perl|ruby|awk)\b[^\n]*<<-?\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?"
+    r"(?:^|[;&|()])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)?"
+    r"(?:python3?|node|sh|bash|zsh|perl|ruby|awk)\b[^\n]*(?<!<)<<(?!<)-?\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?"
 )
 SHEBANG_RE = re.compile(r"(?m)^#!\s*/")
 PY_CODE_SIG_RE = re.compile(
@@ -75,7 +84,8 @@ PY_CODE_SIG_RE = re.compile(
 )
 
 PY_NOQA_RE = re.compile(
-    r"^#\s*noqa(?:\s*:\s*[A-Za-z0-9_]+(?:\s*,\s*[A-Za-z0-9_]+)*)?(.*)$", re.IGNORECASE
+    r"^#\s*noqa(?:\s*:\s*[A-Za-z0-9_]+(?:\s*,\s*[A-Za-z0-9_]+)*)?(.*)$",
+    re.IGNORECASE,
 )
 PY_TYPE_IGNORE_RE = re.compile(
     r"^#\s*type:\s*ignore(?:\[[^\]]+\])?(.*)$", re.IGNORECASE
@@ -97,10 +107,23 @@ JS_DIRECTIVE_ONLY_RE = re.compile(
     r"^\s*\*?\s*(?:(?:eslint|oxlint)-(?:disable|enable)|@ts-(?:expect-error|ignore|nocheck))\b"
 )
 
-RUST_FS_CALL_RE = re.compile(r"\b(?:std::)?fs::([A-Za-z_][A-Za-z0-9_:]*)\s*\(([^)]*)\)")
+RUST_FS_START_RE = re.compile(r"\b(?:std::)?fs::(?:[A-Za-z_][A-Za-z0-9_]*::)*([a-z_][A-Za-z0-9_]*)\s*\(")
 RUST_RAW_PATH_ARG_RE = re.compile(
     r"\b(?:p|req|params)\.[a-z0-9_]*path\b|\bPathBuf::from\s*\(|\bPath::new\s*\("
 )
+RUST_IDENT_ARG_RE = re.compile(r"^\s*&?\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*$")
+RUST_LET_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*([^;]+);"
+)
+RUST_IF_LET_PARENT_RE = re.compile(
+    r"\bif\s+let\s+Some\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\.parent\s*\("
+)
+RUST_ARM_BOUNDARY_RE = re.compile(
+    r"^\s*(?:WorkerOp::[A-Za-z0-9_]+\s*\(|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+[A-Za-z0-9_]+\s*\()"
+)
+
+# Narrow helper functions in sdk/python/falsim/ allowed to call os.fspath().
+ALLOWED_FSPATH_FUNCS = {"_host_path", "_context_relative_path"}
 
 
 @dataclass(frozen=True)
@@ -118,6 +141,88 @@ def load_allowlist(path: Path = ALLOWLIST_PATH) -> dict:
     if not path.is_file():
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_allowlist_from_git(base_ref: str, allowlist_rel: str, root: Path = ROOT) -> dict | None:
+    proc = subprocess.run(
+        ["git", "show", f"{base_ref}:{allowlist_rel}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        # Allowlist file did not exist at base_ref yet (initial introduction PR).
+        return None
+    return json.loads(proc.stdout)
+
+
+def check_allowlist_growth(
+    base_allowlist: dict, current_allowlist: dict, allow_rel: str
+) -> list[Violation]:
+    """Ensures tools/check-rules-allowlist.json is shrink-only relative to base."""
+    violations: list[Violation] = []
+
+    base_ts = set(base_allowlist.get("ts-filename-case", []))
+    curr_ts = set(current_allowlist.get("ts-filename-case", []))
+    for added in sorted(curr_ts - base_ts):
+        violations.append(
+            Violation(
+                allow_rel,
+                1,
+                "allowlist-growth",
+                f"ts-filename-case allowlist is frozen; cannot add {added!r}",
+            )
+        )
+
+    base_emb_raw = base_allowlist.get("no-embedded-source", {})
+    curr_emb_raw = current_allowlist.get("no-embedded-source", {})
+    base_emb = (
+        {k: int(v) for k, v in base_emb_raw.items()}
+        if isinstance(base_emb_raw, dict)
+        else {k: 1 for k in base_emb_raw}
+    )
+    curr_emb = (
+        {k: int(v) for k, v in curr_emb_raw.items()}
+        if isinstance(curr_emb_raw, dict)
+        else {k: 1 for k in curr_emb_raw}
+    )
+    for path_key, count in sorted(curr_emb.items()):
+        base_count = base_emb.get(path_key, 0)
+        if count > base_count:
+            violations.append(
+                Violation(
+                    allow_rel,
+                    1,
+                    "allowlist-growth",
+                    f"no-embedded-source allowlist is frozen; cannot increase {path_key!r} "
+                    f"from {base_count} to {count}",
+                )
+            )
+
+    base_dc: dict[str, list[str]] = base_allowlist.get("legacy_positional_dataclasses", {})
+    curr_dc: dict[str, list[str]] = current_allowlist.get("legacy_positional_dataclasses", {})
+    for cls_key, fields in sorted(curr_dc.items()):
+        if cls_key not in base_dc:
+            violations.append(
+                Violation(
+                    allow_rel,
+                    1,
+                    "allowlist-growth",
+                    f"legacy_positional_dataclasses is frozen; cannot add {cls_key!r} "
+                    "(use @dataclass(kw_only=True) instead)",
+                )
+            )
+        elif fields != base_dc[cls_key]:
+            violations.append(
+                Violation(
+                    allow_rel,
+                    1,
+                    "allowlist-growth",
+                    f"legacy_positional_dataclasses prefix for {cls_key!r} is frozen and cannot be modified",
+                )
+            )
+    return violations
 
 
 def rel_posix(path: Path, root: Path = ROOT) -> str:
@@ -152,9 +257,7 @@ def check_ts_filename(rel: str, allowlist: set[str]) -> list[Violation]:
     ]
 
 
-def check_embedded_source_script(rel: str, text: str, allowlist: set[str]) -> list[Violation]:
-    if rel in allowlist:
-        return []
+def check_embedded_source_script(rel: str, text: str) -> list[Violation]:
     violations: list[Violation] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         stripped = line.lstrip()
@@ -173,8 +276,8 @@ def check_embedded_source_script(rel: str, text: str, allowlist: set[str]) -> li
     return violations
 
 
-def check_embedded_source_python(rel: str, text: str, allowlist: set[str]) -> list[Violation]:
-    if rel in allowlist or rel in ("tools/check-rules.py", "tools/test_check_rules.py"):
+def check_embedded_source_python(rel: str, text: str) -> list[Violation]:
+    if rel in ("tools/check-rules.py", "tools/test_check_rules.py"):
         return []
     try:
         tree = ast.parse(text, filename=rel)
@@ -202,9 +305,12 @@ def check_embedded_source_python(rel: str, text: str, allowlist: set[str]) -> li
             and id(node) not in docstrings
         ):
             lines = node.value.splitlines()
-            if len(lines) < 3:
+            is_multiline_literal = (node.end_lineno or node.lineno) > node.lineno
+            if len(lines) < 2 or not is_multiline_literal:
                 continue
-            if SHEBANG_RE.search(node.value) or len(PY_CODE_SIG_RE.findall(node.value)) >= 2:
+            has_shebang = bool(SHEBANG_RE.search(node.value))
+            has_multi_code = len(lines) >= 3 and len(PY_CODE_SIG_RE.findall(node.value)) >= 2
+            if has_shebang or has_multi_code:
                 violations.append(
                     Violation(
                         rel,
@@ -226,12 +332,12 @@ def check_python_fspath(rel: str, text: str) -> list[Violation]:
 
     violations: list[Violation] = []
 
-    def visit(node: ast.AST, in_host_path: bool) -> None:
-        next_in_host_path = in_host_path or (
+    def visit(node: ast.AST, in_allowed: bool) -> None:
+        next_in_allowed = in_allowed or (
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "_host_path"
+            and node.name in ALLOWED_FSPATH_FUNCS
         )
-        if isinstance(node, ast.Call) and not next_in_host_path:
+        if isinstance(node, ast.Call) and not next_in_allowed:
             is_fspath = (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "fspath"
@@ -248,56 +354,216 @@ def check_python_fspath(rel: str, text: str) -> list[Violation]:
                     )
                 )
         for child in ast.iter_child_nodes(node):
-            visit(child, next_in_host_path)
+            visit(child, next_in_allowed)
 
     visit(tree, False)
     return violations
 
 
+def _strip_rust_comments_keep_lines(text: str) -> str:
+    """Strips `//` and `/* */` comments from Rust source while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_balanced_call_args(text: str, open_paren_idx: int) -> str:
+    depth = 1
+    i = open_paren_idx + 1
+    n = len(text)
+    in_str = False
+    while i < n and depth > 0:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren_idx + 1 : i]
+        i += 1
+    return text[open_paren_idx + 1 :]
+
+
+def _first_call_arg(args: str) -> str:
+    depth = 0
+    in_str = False
+    i = 0
+    while i < len(args):
+        ch = args[i]
+        if in_str:
+            if ch == "\\" and i + 1 < len(args):
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return args[:i].strip()
+        i += 1
+    return args.strip()
+
+
+def _is_expr_resolved(expr: str, resolved_vars: set[str]) -> bool:
+    expr = expr.strip()
+    if "resolve_path(" in expr:
+        return True
+    m_ident = RUST_IDENT_ARG_RE.match(expr)
+    if m_ident:
+        return m_ident.group(1) in resolved_vars
+    # Allow `resolved.parent()`, `resolved.join(...)`, `&resolved` variants.
+    m_method = re.match(r"^&?\s*([A-Za-z_][A-Za-z0-9_]*)\.(?:parent|join|as_path|to_path_buf)\s*\(", expr)
+    if m_method:
+        return m_method.group(1) in resolved_vars
+    return False
+
+
 def check_rust_cluster_grpc_fs(rel: str, text: str) -> list[Violation]:
     if rel != "crates/falsim-core/src/cluster_grpc.rs":
         return []
-    lines = text.splitlines()
+    raw_lines = text.splitlines()
     start_idx = 0
-    end_idx = len(lines)
-    for idx, line in enumerate(lines):
-        if line.startswith("fn handle_worker_op("):
+    end_idx = len(raw_lines)
+    for idx, line in enumerate(raw_lines):
+        if line.startswith("fn build_explore_plan(") or line.startswith("fn handle_worker_op("):
             start_idx = idx
             break
-    for idx in range(start_idx, len(lines)):
-        if re.match(r"^#\[cfg\((?:test|all\(test\b)", lines[idx].strip()):
+    for idx in range(start_idx, len(raw_lines)):
+        if re.match(r"^#\[cfg\((?:test|all\(test\b)", raw_lines[idx].strip()):
             end_idx = idx
             break
 
+    section_lines = raw_lines[start_idx:end_idx]
+    section_text = "\n".join(section_lines)
+    clean_text = _strip_rust_comments_keep_lines(section_text)
+    clean_lines = clean_text.splitlines()
+
+    # Precompute line offsets in clean_text for mapping match positions -> line numbers.
+    line_starts: list[int] = []
+    pos = 0
+    for ln in clean_lines:
+        line_starts.append(pos)
+        pos += len(ln) + 1
+
+    def offset_to_rel_line(offset: int) -> int:
+        lo, hi = 0, len(line_starts) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if line_starts[mid] <= offset:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return max(0, hi)
+
+    # Track per-arm / per-function resolved path bindings line by line.
+    resolved_vars_at_line: list[set[str]] = []
+    current_vars: set[str] = set()
+    for rel_i, cline in enumerate(clean_lines):
+        if RUST_ARM_BOUNDARY_RE.match(cline):
+            current_vars = set()
+        for m in RUST_LET_BIND_RE.finditer(cline):
+            var_name, rhs = m.group(1), m.group(2)
+            if "resolve_path(" in rhs or any(
+                re.search(rf"\b{re.escape(rv)}\b", rhs) for rv in current_vars
+            ):
+                current_vars.add(var_name)
+            else:
+                current_vars.discard(var_name)
+        for m in RUST_IF_LET_PARENT_RE.finditer(cline):
+            parent_var, base_var = m.group(1), m.group(2)
+            if base_var in current_vars:
+                current_vars.add(parent_var)
+        resolved_vars_at_line.append(set(current_vars))
+
     violations: list[Violation] = []
-    for idx in range(start_idx, end_idx):
-        raw_line = lines[idx]
-        code = raw_line.split("//", 1)[0]
-        match = RUST_FS_CALL_RE.search(code)
-        if not match:
-            continue
-        window = lines[max(start_idx, idx - 2) : idx + 1]
+    for match in RUST_FS_START_RE.finditer(clean_text):
+        rel_line = offset_to_rel_line(match.start())
+        abs_line = start_idx + rel_line + 1
+        window = raw_lines[max(start_idx, abs_line - 3) : abs_line]
         if any("host-path-ok:" in w for w in window):
             continue
-        args = match.group(2)
-        if RUST_RAW_PATH_ARG_RE.search(args):
+        open_paren = match.end() - 1
+        full_args = _extract_balanced_call_args(clean_text, open_paren)
+        first_arg = _first_call_arg(full_args)
+        resolved_vars = resolved_vars_at_line[rel_line]
+        if _is_expr_resolved(first_arg, resolved_vars):
+            continue
+        if RUST_RAW_PATH_ARG_RE.search(first_arg):
             violations.append(
                 Violation(
                     rel,
-                    idx + 1,
+                    abs_line,
                     "no-raw-host-fs-path",
                     "std::fs call passes raw request/unnormalized path; resolve through resolve_path() first",
                 )
             )
-            continue
-        lookback = "\n".join(lines[max(start_idx, idx - 35) : idx + 1])
-        if "resolve_path(" not in lookback:
+        else:
             violations.append(
                 Violation(
                     rel,
-                    idx + 1,
+                    abs_line,
                     "no-raw-host-fs-path",
-                    "std::fs call in cluster_grpc RPC handler without nearby resolve_path() or `// host-path-ok: <reason>`",
+                    f"std::fs call path argument `{first_arg}` is not bound from resolve_path() "
+                    "(or annotate with `// host-path-ok: <reason>`)",
                 )
             )
     return violations
@@ -314,7 +580,6 @@ def _py_has_reason(comment: str, lines: list[str], lineno: int) -> bool:
                 return True
         elif tail:
             return True
-        # Check standalone comment immediately above (skipping other directives).
         prev = lineno - 2
         while prev >= 0:
             prev_line = lines[prev].strip()
@@ -479,7 +744,7 @@ def check_js_suppression_reasons(rel: str, text: str) -> list[Violation]:
 
 
 def _dataclass_decorator_info(class_node: ast.ClassDef) -> tuple[bool, bool]:
-    """Returns (is_dataclass, has_kw_only_true)."""
+    """Returns (is_dataclass, class_default_kw_only)."""
     for dec in class_node.decorator_list:
         if isinstance(dec, ast.Name) and dec.id == "dataclass":
             return True, False
@@ -502,35 +767,52 @@ def _dataclass_decorator_info(class_node: ast.ClassDef) -> tuple[bool, bool]:
     return False, False
 
 
-def _positional_dataclass_fields(class_node: ast.ClassDef) -> list[str]:
-    fields: list[str] = []
+def _is_field_call(expr: ast.expr | None) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    fn = expr.func
+    return (isinstance(fn, ast.Name) and fn.id == "field") or (
+        isinstance(fn, ast.Attribute) and fn.attr == "field"
+    )
+
+
+def _effective_positional_init_params(
+    class_node: ast.ClassDef, class_kw_only: bool
+) -> list[str]:
+    """Computes the exact ordered positional `__init__` parameters for a
+    `@dataclass`, accounting for class-level `kw_only`, `KW_ONLY` sentinels,
+    `ClassVar`, `field(init=False)`, and per-field `field(kw_only=...)`."""
+    default_kw_only = class_kw_only
+    positional: list[str] = []
     for stmt in class_node.body:
         if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
             continue
         ann = stmt.annotation
-        # Stop at `_: KW_ONLY` sentinel.
         if (isinstance(ann, ast.Name) and ann.id == "KW_ONLY") or (
             isinstance(ann, ast.Attribute) and ann.attr == "KW_ONLY"
         ):
-            break
-        # Skip ClassVar fields.
+            default_kw_only = True
+            continue
         if isinstance(ann, ast.Subscript) and (
             (isinstance(ann.value, ast.Name) and ann.value.id == "ClassVar")
             or (isinstance(ann.value, ast.Attribute) and ann.value.attr == "ClassVar")
         ):
             continue
-        # Skip `field(..., kw_only=True)`.
-        if isinstance(stmt.value, ast.Call):
-            is_kw_only_field = any(
-                kw.arg == "kw_only"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-                for kw in stmt.value.keywords
-            )
-            if is_kw_only_field:
-                continue
-        fields.append(stmt.target.id)
-    return fields
+        field_init = True
+        field_kw_only: bool | None = None
+        if _is_field_call(stmt.value):
+            assert isinstance(stmt.value, ast.Call)
+            for kw in stmt.value.keywords:
+                if kw.arg == "init" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                    field_init = kw.value.value
+                elif kw.arg == "kw_only" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                    field_kw_only = kw.value.value
+        if not field_init:
+            continue
+        effective_kw_only = default_kw_only if field_kw_only is None else field_kw_only
+        if not effective_kw_only:
+            positional.append(stmt.target.id)
+    return positional
 
 
 def check_python_dataclasses(
@@ -548,8 +830,11 @@ def check_python_dataclasses(
     for node in tree.body:
         if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
             continue
-        is_dc, kw_only = _dataclass_decorator_info(node)
-        if not is_dc or kw_only:
+        is_dc, class_kw_only = _dataclass_decorator_info(node)
+        if not is_dc:
+            continue
+        actual_pos = _effective_positional_init_params(node, class_kw_only)
+        if not actual_pos:
             continue
         key = f"{rel}:{node.name}"
         if key not in legacy_map:
@@ -558,21 +843,21 @@ def check_python_dataclasses(
                     rel,
                     node.lineno,
                     "python-dataclass-kw-only",
-                    f"public dataclass {node.name} must use @dataclass(kw_only=True) to prevent positional field shifts",
+                    f"public dataclass {node.name} exposes positional __init__ parameter(s) "
+                    f"{actual_pos!r}; use @dataclass(kw_only=True) without kw_only=False overrides",
                 )
             )
             continue
         seen_legacy.add(key)
         expected_prefix = legacy_map[key]
-        actual = _positional_dataclass_fields(node)
-        if actual[: len(expected_prefix)] != expected_prefix:
+        if actual_pos[: len(expected_prefix)] != expected_prefix:
             violations.append(
                 Violation(
                     rel,
                     node.lineno,
                     "python-dataclass-kw-only",
-                    f"legacy positional dataclass {node.name} shifted or removed frozen fields "
-                    f"(expected prefix {expected_prefix!r}, got {actual[:len(expected_prefix)]!r}); "
+                    f"legacy positional dataclass {node.name} shifted or removed frozen __init__ fields "
+                    f"(expected prefix {expected_prefix!r}, got {actual_pos[:len(expected_prefix)]!r}); "
                     "append new fields at the end or mark them kw_only=True",
                 )
             )
@@ -580,12 +865,14 @@ def check_python_dataclasses(
 
 
 def walk_repo(root: Path = ROOT) -> Iterable[Path]:
-    for path in sorted(root.rglob("*")):
-        rel_parts = path.relative_to(root).parts
-        if any(part in SKIP_DIRS for part in rel_parts):
-            continue
-        if path.is_file():
-            yield path
+    collected: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            collected.append(base / name)
+    collected.sort()
+    yield from collected
 
 
 def run_checks(
@@ -593,17 +880,30 @@ def run_checks(
     *,
     root: Path = ROOT,
     allowlist_path: Path = ALLOWLIST_PATH,
+    base_ref: str | None = None,
 ) -> list[Violation]:
     full_tree = paths is None or len(paths) == 0
     targets = list(walk_repo(root)) if full_tree else [Path(p) for p in paths]
     allowlist = load_allowlist(allowlist_path)
     ts_allow = set(allowlist.get("ts-filename-case", []))
-    emb_allow = set(allowlist.get("no-embedded-source", []))
+    raw_emb_allow = allowlist.get("no-embedded-source", {})
+    emb_allow: dict[str, int] = (
+        {k: int(v) for k, v in raw_emb_allow.items()}
+        if isinstance(raw_emb_allow, dict)
+        else {k: 1 for k in raw_emb_allow}
+    )
     dc_legacy: dict[str, list[str]] = allowlist.get("legacy_positional_dataclasses", {})
 
     violations: list[Violation] = []
+    allow_rel = rel_posix(allowlist_path, root)
+
+    if base_ref:
+        base_allow = load_allowlist_from_git(base_ref, allow_rel, root=root)
+        if base_allow is not None:
+            violations.extend(check_allowlist_growth(base_allow, allowlist, allow_rel))
+
     used_ts_allow: set[str] = set()
-    used_emb_allow: set[str] = set()
+    emb_counts: dict[str, int] = {}
     used_dc_legacy: set[str] = set()
 
     for path in targets:
@@ -626,19 +926,19 @@ def run_checks(
             continue
 
         if suffix in (".sh", ".nix"):
-            emb_v = check_embedded_source_script(rel, text, set())
+            emb_v = check_embedded_source_script(rel, text)
             if emb_v:
-                if rel in emb_allow:
-                    used_emb_allow.add(rel)
-                else:
-                    violations.extend(emb_v)
+                emb_counts[rel] = emb_counts.get(rel, 0) + len(emb_v)
+                allowed_count = emb_allow.get(rel, 0)
+                if len(emb_v) > allowed_count:
+                    violations.extend(emb_v[allowed_count:])
         elif suffix == ".py":
-            emb_v = check_embedded_source_python(rel, text, set())
+            emb_v = check_embedded_source_python(rel, text)
             if emb_v:
-                if rel in emb_allow:
-                    used_emb_allow.add(rel)
-                else:
-                    violations.extend(emb_v)
+                emb_counts[rel] = emb_counts.get(rel, 0) + len(emb_v)
+                allowed_count = emb_allow.get(rel, 0)
+                if len(emb_v) > allowed_count:
+                    violations.extend(emb_v[allowed_count:])
             violations.extend(check_python_fspath(rel, text))
             violations.extend(check_python_suppression_reasons(rel, text))
             dc_v, seen_dc = check_python_dataclasses(rel, text, dc_legacy)
@@ -649,9 +949,8 @@ def run_checks(
         elif suffix == ".rs":
             violations.extend(check_rust_cluster_grpc_fs(rel, text))
 
-    # Ratchet check on full-tree runs: stale allowlist entries must be removed.
+    # Ratchet check on full-tree runs: stale or over-provisioned allowlist entries must shrink.
     if full_tree:
-        allow_rel = rel_posix(allowlist_path, root)
         for stale in sorted(ts_allow - used_ts_allow):
             violations.append(
                 Violation(
@@ -661,15 +960,17 @@ def run_checks(
                     f"remove stale ts-filename-case allowlist entry {stale!r}",
                 )
             )
-        for stale in sorted(emb_allow - used_emb_allow):
-            violations.append(
-                Violation(
-                    allow_rel,
-                    1,
-                    "stale-allowlist",
-                    f"remove stale no-embedded-source allowlist entry {stale!r}",
+        for path_key, allowed_count in sorted(emb_allow.items()):
+            observed = emb_counts.get(path_key, 0)
+            if observed < allowed_count:
+                violations.append(
+                    Violation(
+                        allow_rel,
+                        1,
+                        "stale-allowlist",
+                        f"shrink no-embedded-source allowlist entry {path_key!r} from {allowed_count} to {observed}",
+                    )
                 )
-            )
         for stale in sorted(set(dc_legacy.keys()) - used_dc_legacy):
             violations.append(
                 Violation(
@@ -686,11 +987,16 @@ def run_checks(
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
+        "--base",
+        default=None,
+        help="git ref whose tools/check-rules-allowlist.json is the upper bound (rejects allowlist growth)",
+    )
+    ap.add_argument(
         "paths", nargs="*", help="files to check; checks the whole tree when omitted"
     )
     args = ap.parse_args(argv)
     paths = [Path(p) for p in args.paths] if args.paths else None
-    violations = run_checks(paths)
+    violations = run_checks(paths, base_ref=args.base)
     if violations:
         for v in violations:
             print(v.format())

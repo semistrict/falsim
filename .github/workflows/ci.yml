@@ -86,11 +86,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch PR base for allowlist ratchet
+        if: github.event_name == 'pull_request'
+        run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+
       - name: Prose lint
         run: python3 tools/check-prose.py
 
       - name: Convention rules
-        run: python3 tools/check-rules.py
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 tools/check-rules.py --base "${{ github.event.pull_request.base.sha }}"
+          else
+            python3 tools/check-rules.py
+          fi
 
       - name: Rule checker unit tests
         run: python3 -m unittest -v tools/test_check_rules.py

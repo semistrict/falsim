@@ -74,6 +74,7 @@ pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<Cluster
                     *build = crate::oci::rebase_docker_build_spec(build, &abs_compose_dir);
                 }
                 if let Some(root) = &node.root
+                    && !falsim_vmm::ro_block::is_root_uri(root)
                     && !root.is_absolute()
                 {
                     node.root = Some(abs_compose_dir.join(root));

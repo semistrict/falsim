@@ -14,6 +14,7 @@ crates, the C in the QEMU patches and the guest module, and the site.
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -43,6 +44,8 @@ SKIP_DIRS = {
     ".git",
     ".jj",
     ".t3",
+    ".venv",
+    "venv",
     "target",
     "vendor",
     "result",
@@ -159,6 +162,13 @@ def is_exempt(path):
     )
 
 
+# Machine lint rule identifiers (such as eslint/no-underscore-dangle) that
+# embed a banned English word inside a tool-defined identifier.
+LINT_RULE_ID_RE = re.compile(
+    r"(?:(?:eslint|oxlint|@typescript-eslint)/[a-z0-9-]+|\bno-underscore-dangle\b)"
+)
+
+
 def offenders(path):
     """Every (line number, rule, line) this file breaks."""
     found = []
@@ -168,11 +178,13 @@ def offenders(path):
         if EM_DASH in line:
             found.append((n, "em dash", line.strip()))
 
-        # Skip Rust's file lock method and macOS security's keychain subcommand,
-        # while still checking the rest of the line.
+        # Skip Rust's file lock method, macOS security's keychain subcommand,
+        # and tool-defined lint rule identifiers while still checking the rest
+        # of the line.
         text = line.replace(".unlock()", " ") if is_rust else line
         if "unlock-keychain" in text:
             text = text.replace("unlock-keychain", " ")
+        text = LINT_RULE_ID_RE.sub(" ", text)
         lowered = text.lower()
         if BANNED_PHRASE_RE.search(lowered):
             for phrase in BANNED_PHRASES:
@@ -191,13 +203,17 @@ def offenders(path):
 
 
 def walk(root):
-    for path in sorted(root.rglob("*")):
-        # Only the parts below the root: the Nix sandbox itself runs under
-        # /build, which would otherwise match a build directory of the same name.
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        if path.is_file() and path.suffix in CHECKED_SUFFIXES:
-            yield path
+    root_path = Path(root)
+    collected = []
+    for dirpath, dirnames, filenames in os.walk(root_path):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            p = base / name
+            if p.suffix in CHECKED_SUFFIXES:
+                collected.append(p)
+    collected.sort()
+    yield from collected
 
 
 def main():

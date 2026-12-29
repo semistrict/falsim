@@ -554,6 +554,8 @@ class Cluster:
 
         self._backend = backend
         self._hotbed_url = hotbed_url
+        self._corpus_in: Optional[str] = None
+        self._corpus_out: Optional[str] = None
         self._nodes: List[Dict[str, Any]] = []
         self._links: List[Dict[str, Any]] = []
         self._started = False
@@ -568,6 +570,12 @@ class Cluster:
             return _prefix_cwd(raw)
         return raw
 
+    @staticmethod
+    def _context_relative_path(path: Union[str, os.PathLike[str]]) -> str:
+        """Converts a PathLike to its filesystem string without cwd-rebasing
+        (for paths relative to a Docker build context or pre-validation)."""
+        return os.fspath(path)
+
     def _oci_image_ref(self, ref: str) -> str:
         for prefix in ("oci-archive:", "docker-archive:", "oci-dir:"):
             if ref.startswith(prefix):
@@ -581,22 +589,22 @@ class Cluster:
         self, build: Union[str, os.PathLike[str], Dict[str, Any]]
     ) -> Dict[str, Any]:
         if isinstance(build, (str, os.PathLike)):
-            if not str(build).strip():
+            raw_ctx = self._context_relative_path(build)
+            if not raw_ctx.strip():
                 raise ValueError("build context must not be empty")
-            return {"context": self._host_path(build)}
+            return {"context": self._host_path(raw_ctx)}
         if not isinstance(build, dict):
             raise TypeError(
                 "build must be a path string/PathLike or dict with context/dockerfile/target/args"
             )
         ctx = build.get("context", ".")
-        if not isinstance(ctx, (str, os.PathLike)):
-            raise TypeError("build.context must be a string or PathLike")
-        if not str(ctx).strip():
+        raw_ctx = self._context_relative_path(ctx)
+        if not raw_ctx.strip():
             raise ValueError("build.context must not be empty")
-        out: Dict[str, Any] = {"context": self._host_path(ctx)}
+        out: Dict[str, Any] = {"context": self._host_path(raw_ctx)}
         dockerfile = build.get("dockerfile")
         if dockerfile is not None:
-            raw_df = dockerfile if isinstance(dockerfile, str) else str(Path(dockerfile))
+            raw_df = self._context_relative_path(dockerfile)
             if not raw_df.strip():
                 raise ValueError("build.dockerfile must not be empty")
             out["dockerfile"] = raw_df
@@ -847,6 +855,12 @@ class Cluster:
         spec_triggers = getattr(self, "_trigger_probes", None)
         if spec_triggers:
             spec["trigger_probes"] = list(spec_triggers)
+        corpus_in = getattr(self, "_corpus_in", None)
+        if corpus_in is not None:
+            spec["corpus_in"] = corpus_in
+        corpus_out = getattr(self, "_corpus_out", None)
+        if corpus_out is not None:
+            spec["corpus_out"] = corpus_out
         return spec
 
     def to_explore_request(
@@ -2392,6 +2406,24 @@ class Cluster:
             if isinstance(spec.get("trigger_probes"), list)
             else list(self._trigger_probes)
         )
+        raw_corpus_in = spec.get("corpus_in")
+        if isinstance(raw_corpus_in, str) and raw_corpus_in.strip():
+            staged_corpus_in: Optional[str] = (
+                _rebase_relative_path(raw_corpus_in, base_dir)
+                if base_dir
+                else raw_corpus_in
+            )
+        else:
+            staged_corpus_in = getattr(self, "_corpus_in", None)
+        raw_corpus_out = spec.get("corpus_out")
+        if isinstance(raw_corpus_out, str) and raw_corpus_out.strip():
+            staged_corpus_out: Optional[str] = (
+                _rebase_relative_path(raw_corpus_out, base_dir)
+                if base_dir
+                else raw_corpus_out
+            )
+        else:
+            staged_corpus_out = getattr(self, "_corpus_out", None)
 
         staged_network = dict(self._network)
         staged_links = list(self._links)
@@ -2430,6 +2462,8 @@ class Cluster:
         self._faults = staged_faults
         self._nemesis = staged_nemesis
         self._trigger_probes = staged_trigger_probes
+        self._corpus_in = staged_corpus_in
+        self._corpus_out = staged_corpus_out
         self._network = staged_network
         self._links = staged_links
         self._nodes = staged_nodes
@@ -3071,10 +3105,20 @@ class Cluster:
             params["report_out"] = self._host_path(report_out)
         if coverage_out is not None:
             params["coverage_out"] = self._host_path(coverage_out)
-        if corpus_in is not None:
-            params["corpus_in"] = self._host_path(corpus_in)
-        if corpus_out is not None:
-            params["corpus_out"] = self._host_path(corpus_out)
+        eff_corpus_in = (
+            corpus_in
+            if corpus_in is not None
+            else (getattr(self, "_corpus_in", None) if spec_path is None else None)
+        )
+        eff_corpus_out = (
+            corpus_out
+            if corpus_out is not None
+            else (getattr(self, "_corpus_out", None) if spec_path is None else None)
+        )
+        if eff_corpus_in is not None:
+            params["corpus_in"] = self._host_path(eff_corpus_in)
+        if eff_corpus_out is not None:
+            params["corpus_out"] = self._host_path(eff_corpus_out)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:

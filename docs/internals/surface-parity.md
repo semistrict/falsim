@@ -32,10 +32,10 @@ An exemption covers only the platform-bound or absent piece; the rest of the cha
 ## Single authority and automated parity checks
 
 - **One schema authority**: share `ClusterSpecFile`, `NodeSpecFile`, `NemesisSpecFile`, and a single versioned decoder/validator across CLI, gRPC, Compose, Hotbed, restore, and `falsim gc`. Do not duplicate `match version` blocks or hand-copy field lists without parity test coverage.
-- **Proto regeneration**: any edit to `proto/falsim/cluster/v1/cluster.proto` regenerates `sdk/python/falsim/_proto/` (and TypeScript proto bindings when present) in the same commit.
+- **Proto regeneration**: any edit to `proto/falsim/cluster/v1/cluster.proto` regenerates the checked-in Rust bindings (`crates/falsim-core/src/cluster_proto.rs`), `sdk/python/falsim/_proto/`, and TypeScript proto bindings (when present) in the same commit.
 - **Automated parity tests**:
-  - Rust unit tests (`crates/falsim-core/src/surface_parity_tests.rs`) verify that `ClusterSpecFile` and `NodeSpecFile` fields round-trip without silent drops through gRPC `StartParams` / `ExploreParams` and Compose (`x-falsim` + native keys).
-  - Python SDK unit tests (`sdk/python/tests/test_surface_parity.py`) verify that `cluster.proto` RPCs and request fields stay in sync with `_proto/cluster_grpc.py` and `sdk/python/falsim/`, that `Nemesis` / `DiskFaults` / `BranchConfig` match Rust spec structs, and that `Cluster._apply_spec()`, `Cluster.to_spec()`, and `Cluster.to_explore_request()` preserve every field.
+  - Rust unit tests (`crates/falsim-core/src/surface_parity_tests.rs`) verify that `ClusterSpecFile` and `NodeSpecFile` fields round-trip without silent drops through gRPC `StartParams` / `ExploreParams` (sharing the production option builder), Compose (`x-falsim` + native keys + URI export), and `HotbedExploreRequest`.
+  - Python SDK unit tests (`sdk/python/tests/test_surface_parity.py`) verify that `cluster.proto` RPCs, streaming modes, and message field schemas stay in sync with `_proto/cluster_grpc.py`, `_proto/cluster_pb2.py`, and `sdk/python/falsim/`, that `Nemesis` / `DiskFaults` / `BranchConfig` match Rust spec structs, and that `Cluster._apply_spec()`, `Cluster.to_spec()`, and `Cluster.to_explore_request()` preserve every `ClusterSpecFile` field (including `corpus_in` / `corpus_out` and Hotbed fail-closed checks).
   - Mechanical convention checks (`tools/check-rules.py` and `tools/check-prose.py`) run in CI on every PR.
 
 ## The Surfaces section
