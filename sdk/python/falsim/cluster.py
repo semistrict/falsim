@@ -513,6 +513,7 @@ class Cluster:
                 f"sched_fuzz_ppm ({sched_fuzz_val}) must be in 0..=1_000_000"
             )
         self._sched_fuzz_ppm = sched_fuzz_val
+        self._default_sched_fuzz_ppm = sched_fuzz_val
         self._packages = list(packages) if packages is not None else []
         self._seed = seed
         self._schedule = schedule
@@ -526,6 +527,7 @@ class Cluster:
         self._trigger_probes: List[str] = (
             [str(p) for p in trigger_probes] if trigger_probes is not None else []
         )
+        self._default_trigger_probes: List[str] = list(self._trigger_probes)
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
@@ -554,6 +556,8 @@ class Cluster:
 
         self._backend = backend
         self._hotbed_url = hotbed_url
+        self._corpus_in: Optional[str] = None
+        self._corpus_out: Optional[str] = None
         self._nodes: List[Dict[str, Any]] = []
         self._links: List[Dict[str, Any]] = []
         self._started = False
@@ -568,6 +572,12 @@ class Cluster:
             return _prefix_cwd(raw)
         return raw
 
+    @staticmethod
+    def _context_relative_path(path: Union[str, os.PathLike[str]]) -> str:
+        """Converts a PathLike to its filesystem string without cwd-rebasing
+        (for paths relative to a Docker build context or pre-validation)."""
+        return os.fspath(path)
+
     def _oci_image_ref(self, ref: str) -> str:
         for prefix in ("oci-archive:", "docker-archive:", "oci-dir:"):
             if ref.startswith(prefix):
@@ -581,7 +591,7 @@ class Cluster:
         self, build: Union[str, os.PathLike[str], Dict[str, Any]]
     ) -> Dict[str, Any]:
         if isinstance(build, (str, os.PathLike)):
-            raw_ctx = os.fspath(build)
+            raw_ctx = self._context_relative_path(build)
             if not raw_ctx.strip():
                 raise ValueError("build context must not be empty")
             return {"context": self._host_path(raw_ctx)}
@@ -590,13 +600,13 @@ class Cluster:
                 "build must be a path string/PathLike or dict with context/dockerfile/target/args"
             )
         ctx = build.get("context", ".")
-        raw_ctx = os.fspath(ctx)
+        raw_ctx = self._context_relative_path(ctx)
         if not raw_ctx.strip():
             raise ValueError("build.context must not be empty")
         out: Dict[str, Any] = {"context": self._host_path(raw_ctx)}
         dockerfile = build.get("dockerfile")
         if dockerfile is not None:
-            raw_df = os.fspath(dockerfile)
+            raw_df = self._context_relative_path(dockerfile)
             if not raw_df.strip():
                 raise ValueError("build.dockerfile must not be empty")
             out["dockerfile"] = raw_df
@@ -847,6 +857,12 @@ class Cluster:
         spec_triggers = getattr(self, "_trigger_probes", None)
         if spec_triggers:
             spec["trigger_probes"] = list(spec_triggers)
+        corpus_in = getattr(self, "_corpus_in", None)
+        if corpus_in is not None:
+            spec["corpus_in"] = corpus_in
+        corpus_out = getattr(self, "_corpus_out", None)
+        if corpus_out is not None:
+            spec["corpus_out"] = corpus_out
         return spec
 
     def to_explore_request(
@@ -900,7 +916,7 @@ class Cluster:
         Hotbed's L0 bare-metal Falsim bridge (including client-side ELF probe
         extraction from ``sites_from``)."""
         if spec_path is not None:
-            with open(os.fspath(spec_path), "r", encoding="utf-8") as fh:
+            with open(spec_path, "r", encoding="utf-8") as fh:
                 spec_dict = json.load(fh)
         else:
             spec_dict = self.to_spec(
@@ -2195,7 +2211,7 @@ class Cluster:
         )
         if effective_backend == "hotbed":
             if path is not None:
-                with open(os.fspath(path), "r", encoding="utf-8") as fh:
+                with open(path, "r", encoding="utf-8") as fh:
                     spec_dict = json.load(fh)
             else:
                 spec_dict = self.to_spec(
@@ -2366,6 +2382,14 @@ class Cluster:
             if spec.get("slice_us") is not None
             else self._slice_us
         )
+        if spec.get("sched_fuzz_ppm") is not None:
+            staged_sched_fuzz_ppm = int(spec["sched_fuzz_ppm"])
+            if not (0 <= staged_sched_fuzz_ppm <= 1_000_000):
+                raise ClusterError(
+                    f"sched_fuzz_ppm ({staged_sched_fuzz_ppm}) must be in 0..=1_000_000"
+                )
+        else:
+            staged_sched_fuzz_ppm = getattr(self, "_default_sched_fuzz_ppm", 0)
         staged_packages = (
             list(spec["packages"])
             if isinstance(spec.get("packages"), list)
@@ -2379,6 +2403,29 @@ class Cluster:
         staged_nemesis = (
             spec["nemesis"] if spec.get("nemesis") is not None else self._nemesis
         )
+        staged_trigger_probes = (
+            [str(p) for p in spec["trigger_probes"]]
+            if isinstance(spec.get("trigger_probes"), list)
+            else list(getattr(self, "_default_trigger_probes", ()))
+        )
+        raw_corpus_in = spec.get("corpus_in")
+        if isinstance(raw_corpus_in, str) and raw_corpus_in.strip():
+            staged_corpus_in: Optional[str] = (
+                _rebase_relative_path(raw_corpus_in, base_dir)
+                if base_dir
+                else raw_corpus_in
+            )
+        else:
+            staged_corpus_in = None
+        raw_corpus_out = spec.get("corpus_out")
+        if isinstance(raw_corpus_out, str) and raw_corpus_out.strip():
+            staged_corpus_out: Optional[str] = (
+                _rebase_relative_path(raw_corpus_out, base_dir)
+                if base_dir
+                else raw_corpus_out
+            )
+        else:
+            staged_corpus_out = None
 
         staged_network = dict(self._network)
         staged_links = list(self._links)
@@ -2412,9 +2459,13 @@ class Cluster:
         self._stop_when = staged_stop_when
         self._max_virtual_ms = staged_max_virtual_ms
         self._slice_us = staged_slice_us
+        self._sched_fuzz_ppm = staged_sched_fuzz_ppm
         self._packages = staged_packages
         self._faults = staged_faults
         self._nemesis = staged_nemesis
+        self._trigger_probes = staged_trigger_probes
+        self._corpus_in = staged_corpus_in
+        self._corpus_out = staged_corpus_out
         self._network = staged_network
         self._links = staged_links
         self._nodes = staged_nodes
@@ -3015,6 +3066,12 @@ class Cluster:
             spec_triggers = getattr(self, "_trigger_probes", None)
             if spec_triggers:
                 params["spec_trigger_probes"] = list(spec_triggers)
+            spec_corpus_in = getattr(self, "_corpus_in", None)
+            if spec_corpus_in is not None:
+                params["spec_corpus_in"] = self._host_path(spec_corpus_in)
+            spec_corpus_out = getattr(self, "_corpus_out", None)
+            if spec_corpus_out is not None:
+                params["spec_corpus_out"] = self._host_path(spec_corpus_out)
         if time_budget_ms is not None:
             params["time_budget_ms"] = int(time_budget_ms)
         if jobs is not None:

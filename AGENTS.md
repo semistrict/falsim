@@ -1,12 +1,11 @@
 # Falsim Agent Conventions
 
-## CLI-to-SDK Parity
+## Surface Parity
 
-Every programmatic capability exposed through the CLI (`crates/falsim/src/cmd/cluster.rs` and `--node` cluster commands) must also be exposed through the cluster gRPC server (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`) and the Python SDK (`sdk/python/falsim/`).
+Every programmatic capability, spec field, fault primitive, or hypervisor behavior must ship across all applicable surfaces in the same PR: CLI, gRPC (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`), Python SDK (`sdk/python/falsim/`), TypeScript SDK (`sdk/ts/`, when present), declarative specs & Compose (`ClusterSpecFile`, `crates/falsim-core/src/compose.rs`), Hotbed backend, Web UI (`ui/`), and all three hypervisor backends (x86_64 KVM, ARM64 KVM, macOS HVF).
 
-- **Zero gaps from CLI to SDK**: when adding or changing a CLI command, subcommand, or flag that makes sense programmatically, wire the matching gRPC method/field and Python SDK method (`Cluster` and `NodeHandle`, where node-scoped) in the same change, and regenerate `sdk/python/falsim/_proto/`.
-- **SDK-only features are fine**: interactive/reactive orchestration primitives (signals, barriers, live snapshots, fan-out, live screenshots, zero-port gRPC `Tunnel` inspection streams) may live in the gRPC server and SDK without a CLI equivalent.
-- **CLI-only exceptions**: interactive TTY/GUI/host-setup/packager commands (`shell`, `gdb`, `doctor`, `pmu`, `generate`, `bugreport`, `build`) stay CLI-only.
+- Read [docs/internals/surface-parity.md](docs/internals/surface-parity.md) for the full contract, narrow allowed exemptions (CLI-only interactive/host-setup commands, SDK-only reactive orchestration, fail-closed Hotbed exemptions), and automated parity tests.
+- When changing `cluster.proto`, regenerate `crates/falsim-core/src/cluster_proto.rs`, `sdk/python/falsim/_proto/`, and TypeScript bindings (when present) in the same commit, and fill out the **Surfaces** checklist in `.github/pull_request_template.md`.
 
 ## File-Path Bulk I/O
 
@@ -40,10 +39,11 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 
 ## Verification Before Review or Merge
 
-- **Lint and prose (every change)**:
+- **Lint, rules, and prose (every change)**:
   - Run `cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings` on macOS and Linux (`amd64` and `arm64` via `hotbed run --arch <arch>`).
   - When `crates/falsim-init` changes, also check its standalone workspace: `(cd crates/falsim-init && cargo clippy --locked --all-targets -- -D warnings)`.
-  - Run `python3 tools/check-prose.py` on all modified and added files (enforced on docs, scripts, and Rust comments).
+  - Run `python3 tools/check-prose.py` on all modified and added files (enforced on docs, scripts, Rust comments, Python, and TypeScript).
+  - Run `python3 tools/check-rules.py` to verify mechanical conventions (TS `lowerCamelCase` filenames, no embedded multi-line source strings/heredocs, centralized host path resolution, suppression reasons, and Python dataclass positional-order/kw-only guards).
 - **Linux KVM verification (x86_64 and ARM64, via `hotbed run --arch amd64` and `--arch arm64`)**:
   - Build guest images when kernel patches, guest C code, or `falsim-init` change: `nix build .#kernel -o /work/kernel && nix build .#initrd -o /work/initrd`.
   - Export `FALSIM_INITRD=/work/initrd/initrd` and `FALSIM_KERNEL=/work/kernel/vmlinux` on x86_64 or `/work/kernel/Image` on ARM64 (the kernel output filename differs by architecture).

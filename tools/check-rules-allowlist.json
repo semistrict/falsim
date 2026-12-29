@@ -1,0 +1,90 @@
+{
+  "description": "Frozen legacy allowlist for tools/check-rules.py. Entries may only be removed or decremented, never added or grown.",
+  "ts-filename-case": [
+    "ui/src/components/CommandPalette.tsx",
+    "ui/src/components/GuestPathBar.tsx",
+    "ui/src/components/NetEventTable.tsx",
+    "ui/src/components/ProcessTable.tsx",
+    "ui/src/components/charts/CoverageChart.tsx",
+    "ui/src/components/charts/PropertyScorecard.tsx",
+    "ui/src/server/campaign-manager.ts",
+    "ui/src/server/cli-runner.ts",
+    "ui/src/server/falsim-env.test.ts",
+    "ui/src/server/falsim-env.ts",
+    "ui/src/server/grpc-client.ts",
+    "ui/src/server/local-only.test.ts",
+    "ui/src/server/local-only.ts",
+    "ui/src/server/pcap-parser.ts"
+  ],
+  "no-embedded-source": {
+    "examples/cluster/disk_power_loss.py": 1,
+    "sdk/python/tests/test_cluster_paths.py": 1,
+    "sdk/python/tests/test_hotbed_backend.py": 1,
+    "tests/preempt-bench.sh": 1,
+    "tests/preempt.sh": 1
+  },
+  "legacy_positional_dataclasses": {
+    "sdk/python/falsim/types.py:Nemesis": [
+      "tick_ms",
+      "partition_prob_ppm",
+      "heal_prob_ppm",
+      "crash_prob_ppm",
+      "restart_prob_ppm",
+      "max_crashed",
+      "clog_prob_ppm",
+      "pause_prob_ppm",
+      "asymmetric_partition_prob_ppm",
+      "clock_step_prob_ppm",
+      "max_clock_step_ms",
+      "clock_drift_prob_ppm",
+      "max_clock_drift_ppm",
+      "protect_nodes",
+      "replace_prob_ppm",
+      "disk_stall_prob_ppm",
+      "max_disk_stall_ms",
+      "disk_error_prob_ppm",
+      "max_disk_error_ms",
+      "disk_error_io_ppm"
+    ],
+    "sdk/python/falsim/types.py:DiskFaults": [
+      "seed",
+      "read_latency_us",
+      "write_latency_us",
+      "flush_latency_us",
+      "jitter_us",
+      "partial_flush_on_crash_ppm",
+      "torn_write_on_crash_ppm",
+      "io_error_ppm",
+      "arm_after_mount",
+      "fail_writes_only"
+    ],
+    "sdk/python/falsim/types.py:BranchConfig": [
+      "seed",
+      "schedule",
+      "fault_window_from_ms",
+      "fault_window_until_ms",
+      "jitter_ns",
+      "jitter_us",
+      "jitter_ms",
+      "buggify_enabled",
+      "disk_faults"
+    ],
+    "sdk/python/falsim/types.py:SignalEvent": [
+      "seq",
+      "ns",
+      "node",
+      "name",
+      "payload",
+      "barrier",
+      "conn_id"
+    ],
+    "sdk/python/falsim/types.py:ProbeEvent": [
+      "name",
+      "hits",
+      "cluster_ns",
+      "cluster_step",
+      "node",
+      "node_hits"
+    ]
+  }
+}

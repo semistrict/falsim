@@ -16,7 +16,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import publish_release as pr  # noqa: E402
+import publish_release as pr  # noqa: E402 -- imported after sys.path setup for standalone tool test
 
 SAMPLE_SHA = "3bbcff25f8a615534fd0df42b4025972bbe6f1df"
 SAMPLE_SHORT = SAMPLE_SHA[:12]

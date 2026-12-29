@@ -41,6 +41,8 @@ mod run_index;
 pub mod scorecard;
 #[cfg(test)]
 mod settle;
+#[cfg(test)]
+mod surface_parity_tests;
 pub mod source_cache;
 pub mod source_lists;
 pub mod state;

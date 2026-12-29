@@ -215,7 +215,7 @@ def render_snapshot_notes(
         ]
     )
     for name, meta in asset_info.items():
-        size = int(meta["size"])  # type: ignore[arg-type]
+        size = int(meta["size"])  # type: ignore[arg-type] -- manifest metadata values are dynamically typed JSON scalars
         digest = str(meta["sha256"])
         lines.append(f"| `{name}` | {format_mib(size)} | `{digest}` |")
 

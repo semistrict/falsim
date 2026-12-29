@@ -57,15 +57,16 @@ def resolve_hotbed_url(explicit: Optional[str] = None) -> str:
 def extract_probe_sites_from_elf(path: Union[str, os.PathLike[str]]) -> List[str]:
     """Reads probe site names from a 64-bit little-endian ELF's ``falsim_sites``
     section, matching ``falsim_core::coverage::sites_in_elf`` byte-for-byte."""
-    data = Path(path).read_bytes()
+    elf_path = Path(path)
+    data = elf_path.read_bytes()
     if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
-        raise ClusterError(f"{os.fspath(path)!r}: not a little-endian 64-bit ELF")
+        raise ClusterError(f"{str(elf_path)!r}: not a little-endian 64-bit ELF")
 
     def _span(off: int, length: int) -> bytes:
         end = off + length
         if off < 0 or length < 0 or end > len(data):
             raise ClusterError(
-                f"{os.fspath(path)!r}: ELF section offset/size extends past end of file"
+                f"{str(elf_path)!r}: ELF section offset/size extends past end of file"
             )
         return data[off:end]
 
@@ -83,7 +84,7 @@ def extract_probe_sites_from_elf(path: Union[str, os.PathLike[str]]) -> List[str
         return name_off, off, size
 
     if shstrndx >= shnum:
-        raise ClusterError(f"{os.fspath(path)!r}: invalid shstrndx {shstrndx}")
+        raise ClusterError(f"{str(elf_path)!r}: invalid shstrndx {shstrndx}")
     _, strtab_off, strtab_len = _section(shstrndx)
     strtab = _span(strtab_off, strtab_len)
 
