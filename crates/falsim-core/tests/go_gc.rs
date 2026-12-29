@@ -154,6 +154,7 @@ fn go_cluster_spec(root_dir: &Path) -> ClusterSpecFile {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(30_000),
         slice_us: Some(500),
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -342,6 +343,7 @@ fn syscall_busypoll_yields_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(15_000),
         slice_us: Some(500),
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),

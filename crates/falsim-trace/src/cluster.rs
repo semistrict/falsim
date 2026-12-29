@@ -47,6 +47,14 @@ pub struct ClusterSpecFile {
     /// Virtual-time slice per node turn in microseconds (default 50 µs).
     #[serde(default)]
     pub slice_us: Option<u64>,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`, `0` disables).
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_u32",
+        deserialize_with = "deserialize_sched_fuzz_ppm"
+    )]
+    pub sched_fuzz_ppm: u32,
     /// Cluster-wide default Nix installables or `/nix/store/...` paths mounted
     /// at `/nix/store` on every node (merged with each node's `packages`).
     #[serde(default)]
@@ -139,6 +147,19 @@ pub struct FaultSpecFile {
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+fn deserialize_sched_fuzz_ppm<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let ppm = u32::deserialize(deserializer)?;
+    if ppm > 1_000_000 {
+        return Err(serde::de::Error::custom(format!(
+            "sched_fuzz_ppm ({ppm}) must be in 0..=1_000_000"
+        )));
+    }
+    Ok(ppm)
 }
 
 fn is_zero_u64(v: &u64) -> bool {

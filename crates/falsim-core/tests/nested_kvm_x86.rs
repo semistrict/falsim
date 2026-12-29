@@ -142,6 +142,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(30_000),
         slice_us: Some(500),
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -647,6 +648,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(120_000),
         slice_us: Some(500),
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),

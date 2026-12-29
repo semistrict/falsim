@@ -197,6 +197,7 @@ fn parse_compose_str_with_profiles(
         stop_when: x_cluster.stop_when,
         max_virtual_ms: x_cluster.max_virtual_ms,
         slice_us: x_cluster.slice_us,
+        sched_fuzz_ppm: 0,
         packages: x_cluster.packages,
         network,
         faults: x_cluster.faults,

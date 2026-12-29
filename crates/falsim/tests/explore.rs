@@ -87,6 +87,7 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -276,6 +277,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -491,6 +493,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -640,13 +643,238 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
     assert_eq!(rep2.errors, 0);
 }
 
-/// Verifies probe-triggered forks + immediate faults end-to-end through the
-/// `falsim cluster explore --trigger-probe` CLI:
-/// - Guest emits `FALSIM_PROBE("critical_commit")` right before a narrow 4ms
-///   uncommitted crash window; periodic nemesis (`tick_ms = 500`) cannot land
-///   in it, while `--trigger-probe critical_*` forks right at the probe's
-///   slice timestamp with an immediate `Crash` + delayed `Restart`, catches
-///   `"lost-commit-window"`, records it, and replays bit-for-bit.
+/// End-to-end CLI exploration test for `--sched-fuzz-ppm`:
+/// - At `--sched-fuzz-ppm 0`, `sched_fuzz_race all` passes deterministically
+///   across explored branches with `sched_fuzz_events == 0`.
+/// - At `--sched-fuzz-ppm 500000`, `falsim cluster explore` catches the hidden
+///   multi-threaded race with `sched_fuzz_events > 0`, records full keyframes
+///   via `--record-failure`, replays bit-for-bit under `CompareMachine::Every`,
+///   and reproduces identically via `falsim cluster replay-repro`.
+#[cfg(target_os = "linux")]
+#[test]
+fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root-sched-fuzz");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let status = Command::new(&cc)
+        .args(["-static", "-O2", "-pthread", "-o"])
+        .arg(root.0.join("sched_fuzz_race"))
+        .arg(repo().join("crates/falsim-core/tests/guest/sched_fuzz_race.c"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {cc}: {e}"));
+    assert!(
+        status.success(),
+        "{cc} failed to build sched_fuzz_race: {status}"
+    );
+
+    let home_dir = TempDir::new("home-sched-fuzz");
+    let home_path = home_dir.0.join("home");
+    fs::create_dir_all(&home_path).expect("create home dir");
+
+    let spec = ClusterSpecFile {
+        name: "sched-fuzz-explore".into(),
+        mem_mib: Some(128),
+        cores: Some(2),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(15_000),
+        slice_us: None,
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![NodeSpecFile {
+            name: "driver".into(),
+            ip: Some("10.0.0.10".into()),
+            root: Some(root.0.clone()),
+            root_hash: None,
+            image: None,
+            build: None,
+            packages: Vec::new(),
+            entrypoint: None,
+            cwd: None,
+            command: vec!["/sched_fuzz_race".into(), "all".into()],
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(2),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some("driver".into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_image: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
+        }],
+    };
+    let spec_path = home_dir.0.join("spec.json");
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
+
+    let bin = env!("CARGO_BIN_EXE_falsim");
+
+    // 1. Baseline explore with --sched-fuzz-ppm 0 passes all branches cleanly.
+    let base_out = Command::new(bin)
+        .env("FALSIM_HOME", &home_path)
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "flat",
+            "--warm-ms",
+            "0",
+            "--no-warm-cache",
+            "--branches",
+            "3",
+            "--jobs",
+            "1",
+            "--seed",
+            "7",
+            "--epoch",
+            "1700000000",
+            "--sched-fuzz-ppm",
+            "0",
+            "--json",
+        ])
+        .arg(&spec_path)
+        .output()
+        .expect("running baseline falsim cluster explore");
+    assert!(
+        base_out.status.success(),
+        "baseline explore failed ({}): stderr={}",
+        base_out.status,
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    let base_report: ExploreReport =
+        serde_json::from_slice(&base_out.stdout).expect("parse baseline ExploreReport");
+    assert_eq!(base_report.failed, 0, "baseline must not fail: {base_report:?}");
+    assert_eq!(base_report.sched_fuzz_events, 0);
+
+    // 2. Perturbed explore with --sched-fuzz-ppm 500000 catches the race,
+    //    records full keyframes, and exports a standalone reproducer.
+    let repro_path = home_dir.0.join("repro.json");
+    let fuzz_out = Command::new(bin)
+        .env("FALSIM_HOME", &home_path)
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "flat",
+            "--warm-ms",
+            "0",
+            "--no-warm-cache",
+            "--branches",
+            "6",
+            "--jobs",
+            "1",
+            "--seed",
+            "42",
+            "--epoch",
+            "1700000000",
+            "--sched-fuzz-ppm",
+            "500000",
+            "--record-failure",
+            "--repro-out",
+        ])
+        .arg(&repro_path)
+        .arg("--json")
+        .arg(&spec_path)
+        .output()
+        .expect("running perturbed falsim cluster explore");
+    assert!(
+        !fuzz_out.status.success(),
+        "perturbed explore should exit non-zero on caught race"
+    );
+    let fuzz_report: ExploreReport =
+        serde_json::from_slice(&fuzz_out.stdout).expect("parse perturbed ExploreReport");
+    assert!(
+        fuzz_report.failed >= 1,
+        "expected perturbed explore to catch race: {fuzz_report:?}"
+    );
+    assert!(
+        fuzz_report.sched_fuzz_events > 0,
+        "expected sched_fuzz_events > 0: {fuzz_report:?}"
+    );
+    let run_id = fuzz_report
+        .recorded_run_id
+        .as_deref()
+        .expect("expected recorded_run_id");
+
+    // 3. Bit-for-bit whole-machine replay (CompareMachine::Every) and strict
+    //    verification that the driver exited specifically with code 1 and
+    //    `RACE_CAUGHT:` (not an unrelated setup/syscall error exit 2).
+    let home = Home::at(home_path.clone()).expect("open home");
+    let recorded =
+        ClusterRun::open(&home.clusters().join(run_id)).expect("open recorded failing run");
+    let driver_status = recorded
+        .manifest
+        .outcome
+        .as_ref()
+        .and_then(|o| o.nodes.first())
+        .and_then(|n| n.status);
+    let mut driver_out = String::new();
+    recorded
+        .node_run("driver")
+        .expect("open driver node run")
+        .output_lines(None, &mut |line| {
+            driver_out.push_str(&line.text);
+            driver_out.push('\n');
+        })
+        .expect("read driver output");
+    // POSIX wait status encodes normal exit code `c` as `c << 8`.
+    assert!(
+        !recorded.manifest.verdict.passed()
+            && driver_status == Some(1 << 8)
+            && driver_out.contains("RACE_CAUGHT:"),
+        "recorded failing run must fail specifically with exit 1 (wait status 256) and RACE_CAUGHT:, \
+         got verdict={:?} status={:?} output={driver_out:?}",
+        recorded.manifest.verdict,
+        driver_status,
+    );
+    let replay = recorded
+        .replay(&home, falsim_core::run::CompareMachine::Every)
+        .expect("whole-machine replay");
+    assert!(replay.identical, "explore->replay diverged: {replay:?}");
+    assert!(
+        replay.keyframes_compared >= 1,
+        "expected >= 1 keyframe compared"
+    );
+
+    // 4. Standalone reproducer replay preserves sched_fuzz_ppm and reproduces.
+    let repro_out = Command::new(bin)
+        .env("FALSIM_HOME", &home_path)
+        .args(["cluster", "replay-repro", "--json"])
+        .arg(&repro_path)
+        .output()
+        .expect("running falsim cluster replay-repro");
+    assert!(
+        repro_out.status.success(),
+        "replay-repro failed ({}): stderr={}",
+        repro_out.status,
+        String::from_utf8_lossy(&repro_out.stderr)
+    );
+    let repro_json: serde_json::Value =
+        serde_json::from_slice(&repro_out.stdout).expect("parse replay-repro json");
+    assert_eq!(
+        repro_json["reproduced"],
+        serde_json::Value::Bool(true),
+        "reproducer did not reproduce: {repro_json}"
+    );
+}
+
 #[test]
 fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
     let Some(_guest) = require_kvm_and_guest() else {
@@ -676,6 +904,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(1_500),
         slice_us: Some(500),
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile::default(),
         faults: Vec::new(),

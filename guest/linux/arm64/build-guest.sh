@@ -16,6 +16,7 @@ for p in \
   falsim-trace.patch \
   falsim-time.patch \
   falsim-cpus.patch \
+  falsim-sched-fuzz.patch \
   falsim-arm64.patch \
   falsim-arm64-nested-kvm.patch; do
   if ! patch -p1 -d "$LINUX_SRC" --dry-run -R -s -f < "$REPO_ROOT/guest/linux/$p" >/dev/null 2>&1; then
