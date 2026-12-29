@@ -2,20 +2,17 @@
 /*
  * CO-RE eBPF monitor for the `ebpf_direct_io` Falsim example.
  *
+ * Compiled into a typed Rust skeleton by `libbpf-cargo` in `build.rs`.
  * Watches a storage process (`cfg.target_pid`) that is supposed to perform all
  * block writes to its data file with `O_DIRECT`:
  *   - `fentry/ext4_sync_file`: records coverage probes (`bpf_falsim_probe`),
  *     tracks peak fsync progress (`bpf_falsim_probe_max`), and updates a
  *     semantic state slot (`bpf_falsim_state_set`) that pairs with userspace
- *     `FALSIM_STATE_TAG` slots during `falsim cluster explore`.
+ *     `falsim_sdk::state_tag` slots during `falsim cluster explore`.
  *   - `fentry/generic_perform_write`: fires only on buffered filesystem writes
  *     (never on `O_DIRECT` / `iomap_dio_rw`). When triggered by the guarded
  *     storage worker, it records a probe and immediately fails the branch via
  *     `bpf_falsim_fail_buf`.
- *
- * Build:
- *   clang -O2 -g -target bpf -I ../../../sdk/c \
- *       -c direct_io_guard.bpf.c -o direct_io_guard.bpf.o
  */
 #include "falsim-bpf.h"
 
@@ -26,7 +23,7 @@ static long (*bpf_snprintf)(char *str, unsigned int str_size, const char *fmt,
 			    unsigned long long *data, unsigned int data_len) =
 	(void *)165;
 
-/* Shared config/state placed in a writable `.data` array map. */
+/* Shared config/state exposed to Rust via `skel.maps.data_data`. */
 struct direct_io_guard_cfg {
 	unsigned int target_pid;
 	unsigned int armed;
@@ -35,7 +32,7 @@ struct direct_io_guard_cfg {
 };
 
 /* Non-zero initializer guarantees placement in `.data` instead of `.bss`. */
-volatile struct direct_io_guard_cfg cfg = {
+struct direct_io_guard_cfg cfg = {
 	.target_pid = 1,
 };
 

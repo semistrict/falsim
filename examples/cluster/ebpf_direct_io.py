@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Kernel-level `O_DIRECT` invariant monitoring with eBPF and `/dev/falsim-cov` kfuncs.
+"""Kernel-level `O_DIRECT` invariant monitoring with `libbpf-rs` and `/dev/falsim-cov` kfuncs.
 
-Builds `examples/cluster/ebpf_direct_io/direct_io_guard.bpf.o` (CO-RE BPF) and
-`direct_io_service` (static C) into a node rootfs, attaches the `fentry` eBPF
-programs once before `setup_complete`, and runs `falsim cluster explore` from
-the warm root snapshot:
+Builds the standalone Rust crate in `examples/cluster/ebpf_direct_io`
+(`libbpf-rs` + `libbpf-cargo` skeleton embedding `src/bpf/direct_io_guard.bpf.c`),
+stages the binary (and its shared libraries, if dynamically linked) into a guest
+rootfs, attaches the `fentry` eBPF programs once before `setup_complete`, and
+runs `falsim cluster explore` from the warm root snapshot:
 
     # Catch the deterministic buffered-write violation:
     python3 examples/cluster/ebpf_direct_io.py --mode bug
@@ -23,6 +24,8 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,21 +36,40 @@ SDK_DIR = REPO_ROOT / "sdk" / "python"
 EXAMPLE_DIR = Path(__file__).with_name("ebpf_direct_io")
 sys.path.insert(0, str(SDK_DIR))
 
+LDD_PATH_RE = re.compile(r"(?:=>\s+|^\s*)(/\S+)\s+\(0x[0-9a-fA-F]+\)")
+
 
 def build_guest(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "make",
-        "-C",
-        str(EXAMPLE_DIR),
-        f"OUT_DIR={out_dir}",
-        f"SDK_C={REPO_ROOT / 'sdk' / 'c'}",
-    ]
-    if "CLANG" in os.environ:
-        cmd.append(f"CLANG={os.environ['CLANG']}")
-    if "CC" in os.environ:
-        cmd.append(f"CC={os.environ['CC']}")
-    subprocess.run(cmd, check=True)
+    subprocess.run(
+        ["cargo", "build", "--release"],
+        cwd=EXAMPLE_DIR,
+        check=True,
+    )
+    bin_src = EXAMPLE_DIR / "target" / "release" / "ebpf-direct-io"
+    bin_dst = out_dir / "ebpf-direct-io"
+    shutil.copy2(bin_src, bin_dst)
+
+    # Copy dynamic shared libraries (if any) into the minimal guest rootfs so
+    # the binary runs without requiring a full container base image.
+    ldd = subprocess.run(
+        ["ldd", str(bin_src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ldd.returncode == 0:
+        for line in ldd.stdout.splitlines():
+            m = LDD_PATH_RE.search(line)
+            if not m:
+                continue
+            lib_path = Path(m.group(1))
+            if not lib_path.exists():
+                continue
+            dest = out_dir / lib_path.relative_to("/")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if not dest.exists():
+                shutil.copy2(lib_path.resolve(), dest)
 
 
 def spec(root_dir: Path, mode: str, rounds: int) -> dict:
@@ -66,7 +88,7 @@ def spec(root_dir: Path, mode: str, rounds: int) -> dict:
                 "ip": "10.0.0.1",
                 "role": "driver",
                 "root": str(root_dir),
-                "command": ["/direct_io_service", mode, str(rounds)],
+                "command": ["/ebpf-direct-io", mode, str(rounds)],
                 "disk_mib": 16,
                 "disk_mount": "/data",
             }
@@ -87,7 +109,7 @@ async def explore(args: argparse.Namespace, root_dir: Path) -> dict:
     ) as c:
         c.add_node(
             "storage",
-            ["/direct_io_service", args.mode, str(args.rounds)],
+            ["/ebpf-direct-io", args.mode, str(args.rounds)],
             ip="10.0.0.1",
             role="driver",
             root=root_dir,
@@ -120,7 +142,7 @@ def main() -> None:
         "--root-dir",
         type=Path,
         default=None,
-        help="directory for built guest binaries (required to keep artifacts with --write-spec)",
+        help="directory for staged guest rootfs (required to keep artifacts with --write-spec)",
     )
     p.add_argument(
         "--write-spec",
