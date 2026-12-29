@@ -11,6 +11,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   # Line tables keep file:line backtraces on test panics while cutting DWARF
@@ -18,7 +19,284 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Detects which subsystems changed on pull requests so unrelated heavy jobs
+  # skip. On push to main, every output is true.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
+      python_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.python_sdk == 'true' }}
+      web_ui: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web_ui == 'true' }}
+      vm_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.python_sdk == 'true' || steps.filter.outputs.go_sdk == 'true' }}
+      arm64_initrd: ${{ github.event_name == 'pull_request' && steps.filter.outputs.arm64_initrd == 'true' }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'clippy.toml'
+              - 'VERSION'
+              - 'crates/**'
+              - 'guest/**'
+              - 'proto/**'
+              - 'sdk/c/**'
+              - 'sdk/sh/**'
+              - 'nix/kernel.nix'
+              - 'nix/guest.nix'
+              - 'nix/stock-vm.nix'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+              - 'tools/ci/**'
+            python_sdk:
+              - 'sdk/python/**'
+              - 'proto/**'
+              - '.github/workflows/ci.yml'
+            go_sdk:
+              - 'sdk/go/**'
+              - '.github/workflows/ci.yml'
+            web_ui:
+              - 'ui/**'
+              - 'npm/**'
+              - 'tools/package-npm.mjs'
+              - 'VERSION'
+              - '.github/workflows/ci.yml'
+            arm64_initrd:
+              - 'crates/falsim-init/**'
+              - 'crates/falsim-swcount/**'
+              - 'sdk/c/libvoidstar.c'
+              - 'nix/guest.nix'
+              - 'flake.lock'
+
+  # Runs on every pull request and push, including docs-only edits.
+  prose-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prose lint
+        run: python3 tools/check-prose.py
+
+  # Builds the x86_64 guest kernel, initrd, and stock VM at most once per
+  # content hash and stores them in actions/cache so the five VM jobs restore
+  # them in seconds without installing Nix. On push to main, cache misses also
+  # populate the falsim Cachix cache.
+  build-guest:
+    needs: [changes]
+    if: needs.changes.outputs.vm_sdk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      kernel-key: ${{ steps.keys.outputs.kernel }}
+      initrd-key: ${{ steps.keys.outputs.initrd }}
+      stock-vm-key: ${{ steps.keys.outputs.stock-vm }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: keys
+        name: Compute guest cache keys
+        run: |
+          echo "kernel=v1-guest-kernel-x86_64-${{ hashFiles('guest/linux/**', 'nix/kernel.nix', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "initrd=v1-guest-initrd-x86_64-${{ hashFiles('crates/falsim-init/Cargo.toml', 'crates/falsim-init/Cargo.lock', 'crates/falsim-init/src/**', 'sdk/c/libvoidstar.c', 'nix/guest.nix', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
+          echo "stock-vm=v1-stock-vm-x86_64-${{ hashFiles('nix/stock-vm.nix', 'crates/falsim-core/tests/guest/l2_linux_sdk.c', 'sdk/c/**', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
+
+      - id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-guest/kernel
+          key: ${{ steps.keys.outputs.kernel }}
+
+      - id: initrd-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-guest/initrd
+          key: ${{ steps.keys.outputs.initrd }}
+
+      - id: stock-vm-cache
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .ci-guest/stock-vm
+          key: ${{ steps.keys.outputs.stock-vm }}
+
+      - id: plan
+        name: Plan guest builds
+        env:
+          KERNEL_HIT: ${{ steps.kernel-cache.outputs.cache-hit }}
+          INITRD_HIT: ${{ steps.initrd-cache.outputs.cache-hit }}
+          STOCK_VM_HIT: ${{ steps.stock-vm-cache.outputs.cache-hit }}
+          NEED_RUST: ${{ needs.changes.outputs.rust }}
+        run: |
+          need_kernel=$([ "$KERNEL_HIT" = "true" ] && echo false || echo true)
+          need_initrd=$([ "$INITRD_HIT" = "true" ] && echo false || echo true)
+          if [ "$NEED_RUST" = "true" ] && [ "$STOCK_VM_HIT" != "true" ]; then
+            need_stock_vm=true
+          else
+            need_stock_vm=false
+          fi
+          if [ "$need_kernel" = "true" ] || [ "$need_initrd" = "true" ] || [ "$need_stock_vm" = "true" ]; then
+            need_nix=true
+          else
+            need_nix=false
+          fi
+          {
+            echo "need_kernel=$need_kernel"
+            echo "need_initrd=$need_initrd"
+            echo "need_stock_vm=$need_stock_vm"
+            echo "need_nix=$need_nix"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: cachix/install-nix-action@v31
+        if: steps.plan.outputs.need_nix == 'true'
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # Push x86_64 guest outputs to Cachix on main pushes; pull requests read
+      # from Cachix only.
+      - uses: cachix/cachix-action@v18
+        if: steps.plan.outputs.need_nix == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: falsim
+          authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
+
+      - uses: cachix/cachix-action@v18
+        if: steps.plan.outputs.need_nix == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        with:
+          name: falsim
+          skipPush: true
+
+      - name: Build missing guest artifacts
+        if: steps.plan.outputs.need_nix == 'true'
+        env:
+          NEED_KERNEL: ${{ steps.plan.outputs.need_kernel }}
+          NEED_INITRD: ${{ steps.plan.outputs.need_initrd }}
+          NEED_STOCK_VM: ${{ steps.plan.outputs.need_stock_vm }}
+        run: bash tools/ci/build-guest.sh
+
+  # Compiles the falsim CLI and VM integration test binaries once with a single
+  # Rust cache and uploads per-suite tarballs for the five VM test jobs.
+  build-rust:
+    needs: [changes]
+    if: needs.changes.outputs.vm_sdk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vm-tests-build
+
+      - name: Build and stage VM test binaries
+        if: needs.changes.outputs.rust == 'true'
+        run: python3 tools/ci/stage-test-bins.py
+
+      - name: Build and stage SDK binaries
+        if: needs.changes.outputs.rust != 'true'
+        run: python3 tools/ci/stage-test-bins.py --sdk-only
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vm-bins-sdk
+          path: .ci-artifacts/vm-bins-sdk.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          name: vm-bins-core
+          path: .ci-artifacts/vm-bins-core.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          name: vm-bins-cluster
+          path: .ci-artifacts/vm-bins-cluster.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          name: vm-bins-nested-kvm-x86
+          path: .ci-artifacts/vm-bins-nested-kvm-x86.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.rust == 'true'
+        with:
+          name: vm-bins-nested-libs
+          path: .ci-artifacts/vm-bins-nested-libs.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
+  # Builds the static musl falsim binary for nested-kvm in parallel with
+  # build-rust and build-guest.
+  build-musl:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nested-kvm-musl
+
+      # Skip LTO and debuginfo for the inner test binary: opt-level=1 keeps the
+      # static binary small and fast while cutting build time from ~3m to ~15s.
+      - name: Build static falsim for nested KVM
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build --locked --release -p falsim --target x86_64-unknown-linux-musl
+          mkdir -p .ci-artifacts
+          tar -cf .ci-artifacts/falsim-musl.tar -C target/x86_64-unknown-linux-musl/release falsim
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: falsim-musl-bin
+          path: .ci-artifacts/falsim-musl.tar
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+
   lint-and-test:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -48,9 +326,6 @@ jobs:
             . -> target
             crates/falsim-init -> crates/falsim-init/target
 
-      - name: Prose lint
-        run: python3 tools/check-prose.py
-
       - name: Workspace clippy
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
 
@@ -66,8 +341,10 @@ jobs:
         run: cargo test --locked --workspace --test formats -- --nocapture
 
   # End-to-end KVM integration suites (standalone VirtIO, coverage, Go GC)
-  # against the guest kernel and initramfs from the Cachix cache.
+  # using the guest images from build-guest and test binaries from build-rust.
   vm-tests-core:
+    needs: [changes, build-guest, build-rust]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -88,65 +365,55 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache/restore@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: .ci-guest/kernel
+          key: ${{ needs.build-guest.outputs.kernel-key }}
+          fail-on-cache-miss: true
 
-      # Main's kernel comes from the cache. A pull request that changes the
-      # kernel compiles its own.
-      - uses: cachix/cachix-action@v18
+      - uses: actions/cache/restore@v4
         with:
-          name: falsim
-          skipPush: true
+          path: .ci-guest/initrd
+          key: ${{ needs.build-guest.outputs.initrd-key }}
+          fail-on-cache-miss: true
 
-      - name: Build the guest kernel and initramfs
-        run: |
-          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
-          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
-          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          shared-key: falsim-core-dev
+          name: vm-bins-core
+          path: .ci-artifacts
 
-      - name: Build core VM test binaries
+      - name: Unpack test binaries and check prerequisites
         run: |
-          cargo test --locked --no-run -p falsim-core \
-            --test standalone_virtio --test coverage --test go_gc
-
-      - name: Check test prerequisites
-        run: |
+          tar -xf .ci-artifacts/vm-bins-core.tar
           test -r /dev/kvm && test -w /dev/kvm
-          test -f "$PWD/guest-kernel/vmlinux"
-          test -f "$PWD/guest-initrd/initrd"
+          test -f "$PWD/.ci-guest/kernel/vmlinux"
+          test -f "$PWD/.ci-guest/initrd/initrd"
           clang --version
           go version
           mkfs.erofs --version
 
       - name: Standalone VirtIO tests
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test standalone_virtio -- --nocapture
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          .ci-bins/standalone_virtio --nocapture
 
       - name: Coverage tests
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test coverage -- --nocapture
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          .ci-bins/coverage --nocapture
 
       - name: Go GC determinism tests
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test go_gc -- --nocapture
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          .ci-bins/go_gc --nocapture
 
   # Parallel multi-node cluster KVM integration suite.
   vm-tests-cluster:
+    needs: [changes, build-guest, build-rust]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -164,45 +431,42 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache/restore@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: .ci-guest/kernel
+          key: ${{ needs.build-guest.outputs.kernel-key }}
+          fail-on-cache-miss: true
 
-      - uses: cachix/cachix-action@v18
+      - uses: actions/cache/restore@v4
         with:
-          name: falsim
-          skipPush: true
+          path: .ci-guest/initrd
+          key: ${{ needs.build-guest.outputs.initrd-key }}
+          fail-on-cache-miss: true
 
-      - name: Build the guest kernel and initramfs
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-bins-cluster
+          path: .ci-artifacts
+
+      - name: Unpack test binaries and check prerequisites
         run: |
-          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
-          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
-          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: falsim-core-dev
-
-      - name: Check test prerequisites
-        run: |
+          tar -xf .ci-artifacts/vm-bins-cluster.tar
           test -r /dev/kvm && test -w /dev/kvm
-          test -f "$PWD/guest-kernel/vmlinux"
-          test -f "$PWD/guest-initrd/initrd"
+          test -f "$PWD/.ci-guest/kernel/vmlinux"
+          test -f "$PWD/.ci-guest/initrd/initrd"
           mkfs.erofs --version
 
       - name: Cluster parallel tests
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test cluster_parallel -- --nocapture
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          .ci-bins/cluster_parallel --nocapture
 
   # CLI explore integration tests and Python SDK end-to-end tests against the
   # compiled falsim binary.
   vm-tests-sdk:
+    needs: [changes, build-guest, build-rust]
+    if: needs.changes.outputs.vm_sdk == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -223,28 +487,22 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache/restore@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: .ci-guest/kernel
+          key: ${{ needs.build-guest.outputs.kernel-key }}
+          fail-on-cache-miss: true
 
-      - uses: cachix/cachix-action@v18
+      - uses: actions/cache/restore@v4
         with:
-          name: falsim
-          skipPush: true
+          path: .ci-guest/initrd
+          key: ${{ needs.build-guest.outputs.initrd-key }}
+          fail-on-cache-miss: true
 
-      - name: Build the guest kernel and initramfs
-        run: |
-          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
-          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
-          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          shared-key: vm-tests-sdk
+          name: vm-bins-sdk
+          path: .ci-artifacts
 
       - uses: actions/setup-python@v5
         with:
@@ -255,14 +513,12 @@ jobs:
       - name: Install Python SDK and pytest
         run: pip install ./sdk/python pytest pytest-xdist
 
-      - name: Build falsim binary
-        run: cargo build --locked --bin falsim
-
-      - name: Check test prerequisites
+      - name: Unpack binaries and check prerequisites
         run: |
+          tar -xf .ci-artifacts/vm-bins-sdk.tar
           test -r /dev/kvm && test -w /dev/kvm
-          test -f "$PWD/guest-kernel/vmlinux"
-          test -f "$PWD/guest-initrd/initrd"
+          test -f "$PWD/.ci-guest/kernel/vmlinux"
+          test -f "$PWD/.ci-guest/initrd/initrd"
           test -x "$PWD/target/debug/falsim"
           clang --version
           go version
@@ -270,14 +526,14 @@ jobs:
 
       - name: Explore integration tests
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim --test explore -- --nocapture
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          .ci-bins/explore --nocapture
 
       - name: Python SDK end-to-end tests
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
           export FALSIM_BIN="$PWD/target/debug/falsim"
           python -m pytest -n auto -v sdk/python/tests
 
@@ -287,6 +543,8 @@ jobs:
   # GitHub gives no choice of CPU. The tests of a cluster run on AMD and Intel,
   # the two that write their own VMCB on AMD only; the job warns without it.
   nested-kvm:
+    needs: [changes, build-guest, build-rust, build-musl]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -295,7 +553,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends cpio erofs-utils musl-tools
+          sudo apt-get install -y --no-install-recommends cpio erofs-utils
 
       - name: Open /dev/kvm to the build user
         run: |
@@ -312,58 +570,60 @@ jobs:
             echo "::warning::This runner is not AMD, so the SVM tests skip. Rerun this job for a change to nested SVM."
           fi
 
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache/restore@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: .ci-guest/kernel
+          key: ${{ needs.build-guest.outputs.kernel-key }}
+          fail-on-cache-miss: true
 
-      # Main's kernel comes from the cache. A pull request that changes the
-      # kernel compiles its own.
-      - uses: cachix/cachix-action@v18
+      - uses: actions/cache/restore@v4
         with:
-          name: falsim
-          skipPush: true
+          path: .ci-guest/initrd
+          key: ${{ needs.build-guest.outputs.initrd-key }}
+          fail-on-cache-miss: true
 
-      - name: Build the guest kernel and initramfs
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-bins-nested-kvm-x86
+          path: .ci-artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-bins-nested-libs
+          path: .ci-artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: falsim-musl-bin
+          path: .ci-artifacts
+
+      - name: Unpack binaries
         run: |
-          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
-          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
-          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: nested-kvm
-
-      # Skip LTO and debuginfo for the inner test binary: opt-level=1 keeps the
-      # static binary small and fast while cutting build time from ~3m to ~15s.
-      - name: Build the static falsim that runs inside the node
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
-          CARGO_PROFILE_RELEASE_DEBUG: "0"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: cargo build --locked --release -p falsim --target x86_64-unknown-linux-musl
+          tar -xf .ci-artifacts/vm-bins-nested-kvm-x86.tar
+          tar -xf .ci-artifacts/vm-bins-nested-libs.tar
+          mkdir -p .ci-bins/musl
+          tar -xf .ci-artifacts/falsim-musl.tar -C .ci-bins/musl
 
       - name: Nested KVM tests
         env:
           FALSIM_REQUIRE_NESTED_KVM: "1"
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          export FALSIM_LINUX_BIN="$PWD/target/x86_64-unknown-linux-musl/release/falsim"
-          cargo test --locked --no-fail-fast -p falsim-vmm -p falsim-core \
-            --lib --test nested_kvm_x86 -- --nocapture nested_ \
-            --skip nested_kvm_x86_stock_linux_uses_the_nodes_sdk
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          export FALSIM_LINUX_BIN="$PWD/.ci-bins/musl/falsim"
+          status=0
+          .ci-bins/falsim_vmm_lib --nocapture nested_ || status=1
+          .ci-bins/falsim_core_lib --nocapture nested_ || status=1
+          .ci-bins/nested_kvm_x86 --nocapture nested_ \
+            --skip nested_kvm_x86_stock_linux_uses_the_nodes_sdk || status=1
+          exit "$status"
 
   # Runs the stock Firecracker + Linux nested KVM test in its own job so it
   # starts without waiting for the static musl build or sharing vCPUs with the
   # other nested KVM suites.
   nested-kvm-stock-linux:
+    needs: [changes, build-guest, build-rust]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -386,41 +646,44 @@ jobs:
           lscpu | grep -E 'Model name|Virtualization|Hypervisor'
           grep -H . /sys/module/kvm_*/parameters/nested
 
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache/restore@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: .ci-guest/kernel
+          key: ${{ needs.build-guest.outputs.kernel-key }}
+          fail-on-cache-miss: true
 
-      - uses: cachix/cachix-action@v18
+      - uses: actions/cache/restore@v4
         with:
-          name: falsim
-          skipPush: true
+          path: .ci-guest/initrd
+          key: ${{ needs.build-guest.outputs.initrd-key }}
+          fail-on-cache-miss: true
 
-      - name: Build the guest kernel, initramfs, and stock VM
-        run: |
-          nix build -L --no-link --json .#kernel .#initrd .#stock-vm > guest-outputs.json
-          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
-          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
-          ln -s "$(jq -r '.[2].outputs.out' guest-outputs.json)" stock-vm
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache/restore@v4
         with:
-          shared-key: falsim-core-dev
+          path: .ci-guest/stock-vm
+          key: ${{ needs.build-guest.outputs.stock-vm-key }}
+          fail-on-cache-miss: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vm-bins-nested-kvm-x86
+          path: .ci-artifacts
+
+      - name: Unpack test binary
+        run: tar -xf .ci-artifacts/vm-bins-nested-kvm-x86.tar
 
       - name: Nested KVM stock Linux test
         env:
           FALSIM_REQUIRE_NESTED_KVM: "1"
         run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          export FALSIM_STOCK_VM="$PWD/stock-vm"
-          cargo test --locked -p falsim-core --test nested_kvm_x86 \
-            -- --nocapture --exact nested_kvm_x86_stock_linux_uses_the_nodes_sdk
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          export FALSIM_STOCK_VM="$PWD/.ci-guest/stock-vm"
+          .ci-bins/nested_kvm_x86 --nocapture --exact nested_kvm_x86_stock_linux_uses_the_nodes_sdk
 
   macos-clippy:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -439,6 +702,8 @@ jobs:
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
 
   web-ui:
+    needs: [changes]
+    if: needs.changes.outputs.web_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -477,6 +742,8 @@ jobs:
           node tools/package-npm.mjs --skip-ui-build --allow-empty-checksums
 
   python-sdk:
+    needs: [changes]
+    if: needs.changes.outputs.python_sdk == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -499,17 +766,13 @@ jobs:
       - name: Test
         run: python -m pytest sdk/python/tests
 
-  # Pushes the guest kernel, its debug output and the initramfs to the binary
-  # cache nix/module.nix names, so that users need not compile a kernel. Only
-  # main's builds go there: a pull request gets no token.
-  push-guest-to-cachix:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+  # Verifies the ARM64 initramfs (including falsim-swcount) on PRs that touch
+  # guest userspace so ARM64 regressions fail before reaching main.
+  arm64-initrd:
+    needs: [changes]
+    if: needs.changes.outputs.arm64_initrd == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -521,7 +784,43 @@ jobs:
       - uses: cachix/cachix-action@v18
         with:
           name: falsim
+          skipPush: true
+
+      - name: Build the ARM64 initramfs
+        run: nix build -L --no-link .#initrd
+
+  # Pushes the ARM64 guest kernel, its debug output, and the initramfs to the
+  # binary cache nix/module.nix names. The x86_64 guest outputs are pushed by
+  # build-guest above. A sentinel cache skips Nix when no ARM64 guest input
+  # changed since the last main build.
+  push-guest-to-cachix-arm64:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: arm64-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-guest/arm64-cachix-pushed
+          key: v1-cachix-guest-arm64-${{ hashFiles('guest/linux/**', 'crates/falsim-init/Cargo.toml', 'crates/falsim-init/Cargo.lock', 'crates/falsim-init/src/**', 'crates/falsim-swcount/Cargo.toml', 'crates/falsim-swcount/Cargo.lock', 'crates/falsim-swcount/.cargo/config.toml', 'crates/falsim-swcount/src/**', 'sdk/c/libvoidstar.c', 'nix/kernel.nix', 'nix/guest.nix', 'flake.lock') }}
+
+      - uses: cachix/install-nix-action@v31
+        if: steps.arm64-cache.outputs.cache-hit != 'true'
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - uses: cachix/cachix-action@v18
+        if: steps.arm64-cache.outputs.cache-hit != 'true'
+        with:
+          name: falsim
           authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
 
-      - name: Build the guest kernel and initramfs
-        run: nix build -L --no-link .#kernel .#initrd
+      - name: Build and push the ARM64 guest kernel and initramfs
+        if: steps.arm64-cache.outputs.cache-hit != 'true'
+        run: |
+          nix build -L --no-link .#kernel .#initrd
+          mkdir -p .ci-guest
+          date -u +%Y-%m-%dT%H:%M:%SZ > .ci-guest/arm64-cachix-pushed

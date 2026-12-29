@@ -7,6 +7,9 @@ recordings/
 *.log
 
 # Build outputs and caches.
+.ci-artifacts/
+.ci-bins/
+.ci-guest/
 result
 result-*
 target/
