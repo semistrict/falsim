@@ -87,6 +87,7 @@
 
 #define FALSIM_BPF_NAME_MAX		256U
 #define FALSIM_BPF_FAIL_ID_MAX		64U
+#define FALSIM_BPF_FAIL_ID_SCAN_MAX	1024U
 #define FALSIM_BPF_FAIL_MSG_MAX		160U
 #define FALSIM_BPF_FAIL_PREFIX		"falsim-sdk 1 always fail "
 
@@ -325,9 +326,10 @@ static notrace int falsim_cov_record_probe_max(const char *name, size_t max_len,
 static notrace int falsim_bpf_emit_fail(const char *id, size_t id_max,
 					const char *msg, size_t msg_max)
 {
+	static const char hex[] = "0123456789abcdef";
 	char line[sizeof(FALSIM_BPF_FAIL_PREFIX) + FALSIM_BPF_FAIL_ID_MAX +
 		  1 + FALSIM_BPF_FAIL_MSG_MAX + 1];
-	size_t id_len, msg_len, pos, i;
+	size_t full_id_len, copy_len, msg_len, pos, i;
 	u32 pid, tid;
 
 	if (!falsim_running)
@@ -335,20 +337,37 @@ static notrace int falsim_bpf_emit_fail(const char *id, size_t id_max,
 	if (!id || !id_max)
 		return -EINVAL;
 
-	id_len = strnlen(id, min_t(size_t, id_max, FALSIM_BPF_FAIL_ID_MAX));
-	if (!id_len)
+	full_id_len = strnlen(id, min_t(size_t, id_max, FALSIM_BPF_FAIL_ID_SCAN_MAX));
+	if (!full_id_len)
 		return -EINVAL;
 
 	pos = sizeof(FALSIM_BPF_FAIL_PREFIX) - 1;
 	memcpy(line, FALSIM_BPF_FAIL_PREFIX, pos);
 
-	for (i = 0; i < id_len; i++) {
+	/*
+	 * Preserve distinctness for invariant IDs longer than 64 bytes by
+	 * keeping a 47-byte sanitized prefix plus "_" and a 16-hex-digit
+	 * FNV-1a hash of the full ID (47 + 1 + 16 = 64 bytes), so failure
+	 * deduplication and minimization never merge distinct long IDs and a
+	 * detected violation is never dropped.
+	 */
+	copy_len = full_id_len <= FALSIM_BPF_FAIL_ID_MAX ?
+		   full_id_len : (FALSIM_BPF_FAIL_ID_MAX - 17U);
+	for (i = 0; i < copy_len; i++) {
 		unsigned char c = (unsigned char)id[i];
 
 		if (c <= 0x20 || c >= 0x7f)
 			line[pos++] = '_';
 		else
 			line[pos++] = (char)c;
+	}
+	if (full_id_len > FALSIM_BPF_FAIL_ID_MAX) {
+		u64 h = falsim_cov_hash(id, full_id_len);
+		int shift;
+
+		line[pos++] = '_';
+		for (shift = 60; shift >= 0; shift -= 4)
+			line[pos++] = hex[(h >> shift) & 0xfU];
 	}
 
 	msg_len = (msg && msg_max) ?
@@ -476,7 +495,7 @@ __bpf_kfunc notrace int bpf_falsim_state_clear(u32 slot)
 __bpf_kfunc notrace int bpf_falsim_fail(const char *id__str,
 					const char *msg__str)
 {
-	return falsim_bpf_emit_fail(id__str, FALSIM_BPF_FAIL_ID_MAX,
+	return falsim_bpf_emit_fail(id__str, FALSIM_BPF_FAIL_ID_SCAN_MAX,
 				    msg__str, FALSIM_BPF_FAIL_MSG_MAX);
 }
 
@@ -489,7 +508,7 @@ __bpf_kfunc notrace int bpf_falsim_fail(const char *id__str,
 __bpf_kfunc notrace int bpf_falsim_fail_buf(const char *id__str,
 					    const char *msg, u32 msg__sz)
 {
-	return falsim_bpf_emit_fail(id__str, FALSIM_BPF_FAIL_ID_MAX,
+	return falsim_bpf_emit_fail(id__str, FALSIM_BPF_FAIL_ID_SCAN_MAX,
 				    msg, msg__sz);
 }
 

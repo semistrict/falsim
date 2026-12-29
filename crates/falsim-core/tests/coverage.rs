@@ -2217,6 +2217,36 @@ fn node_state_slots(c: &Cluster) -> Option<(u64, [u64; coverage::STATE_SLOTS])> 
     out
 }
 
+fn run_to_end_ok(c: &mut Cluster) -> ClusterOutcome {
+    struct ExitWatcher {
+        marks: falsim_trace::InitMarks,
+        status: Option<i32>,
+    }
+    impl ClusterObserver for ExitWatcher {
+        fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+            if node == 0
+                && let Ok(ev) = falsim_trace::Event::decode(step, record)
+                && let Some(falsim_init::Mark::Exit { status }) = self.marks.mark(&ev)
+            {
+                self.status = Some(status);
+            }
+        }
+    }
+    let mut obs = ExitWatcher {
+        marks: falsim_trace::InitMarks::default(),
+        status: None,
+    };
+    let out = c.run(&mut obs, None, None).expect("running the cluster");
+    assert_eq!(out.stop, ClusterStop::Completed, "expected Completed stop");
+    assert_eq!(
+        obs.status,
+        Some(0),
+        "guest driver exited with non-zero wait status {:?}",
+        obs.status
+    );
+    out
+}
+
 /// End-to-end verification of the guest kernel's eBPF JIT, BTF, fentry/raw_tp
 /// attachments, and lockless `/dev/falsim-cov` BPF kfunc bridge:
 /// - `fentry/ksys_sync` and `raw_tp/sys_enter` call `bpf_falsim_probe`,
@@ -2263,11 +2293,12 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
     {
         let prep = make_prep("basic", Keyframes::Take);
         let mut c = Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot basic");
-        let basic_out = run_to_end(&mut c);
+        let basic_out = run_to_end_ok(&mut c);
         basic_steps = basic_out.nodes[0].steps;
 
         let cov = node_coverage(&c);
         let probes = cov.probes();
+        assert_eq!(probes.get("ebpf_guest_checks_ok"), Some(&1), "probes={probes:?}");
         assert_eq!(probes.get("ebpf_fentry_sync"), Some(&3), "probes={probes:?}");
         assert_eq!(probes.get("ebpf_buf_sync"), Some(&3), "probes={probes:?}");
         assert!(
@@ -2320,8 +2351,9 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         let prep = make_prep("clear_state", Keyframes::Skip);
         let mut c =
             Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot clear_state");
-        run_to_end(&mut c);
+        run_to_end_ok(&mut c);
 
+        assert_eq!(node_coverage(&c).probes().get("ebpf_guest_checks_ok"), Some(&1));
         let (mask, vals) = node_state_slots(&c).expect("userspace slot 0 active");
         assert_ne!(mask & (1u64 << 0), 0);
         assert_eq!(vals[0], 42);
@@ -2333,10 +2365,11 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         let prep = make_prep("concurrent_race", Keyframes::Take);
         let mut c =
             Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot race");
-        run_to_end(&mut c);
+        run_to_end_ok(&mut c);
 
         let cov = node_coverage(&c);
         let probes = cov.probes();
+        assert_eq!(probes.get("ebpf_guest_checks_ok"), Some(&1), "probes={probes:?}");
         assert_eq!(probes.get("ebpf_fentry_sync"), Some(&20), "probes={probes:?}");
         assert_eq!(probes.get("user_race_only"), Some(&50), "probes={probes:?}");
         assert_eq!(
@@ -2363,7 +2396,8 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         let prep = make_prep("point", Keyframes::Take);
         let mut c =
             Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot point");
-        let point_out = run_to_end(&mut c);
+        let point_out = run_to_end_ok(&mut c);
+        assert_eq!(node_coverage(&c).probes().get("ebpf_guest_checks_ok"), Some(&1));
         assert!(
             point_out.nodes[0].steps >= basic_steps + 3,
             "3 bpf_falsim_point() calls must produce >= 3 extra VM steps: point={} basic={}",
@@ -2387,9 +2421,10 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
     {
         let prep = make_prep("name_limit", Keyframes::Skip);
         let mut c = Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot name_limit");
-        run_to_end(&mut c);
+        run_to_end_ok(&mut c);
 
         let cov = node_coverage(&c);
+        assert_eq!(cov.probes().get("ebpf_guest_checks_ok"), Some(&1));
         let mut expected_256 = "a".repeat(255);
         expected_256.push('1');
         assert_eq!(
@@ -2430,9 +2465,10 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         let root_ram = c.ram_hashes().expect("root ram hash");
 
         // Branch 1: run to completion.
-        run_to_end(&mut c);
+        run_to_end_ok(&mut c);
         let cov1 = node_coverage(&c);
         let end_ram1 = c.ram_hashes().expect("end ram hash 1");
+        assert_eq!(cov1.probes().get("ebpf_guest_checks_ok"), Some(&1));
         assert_eq!(cov1.probes().get("ebpf_fentry_sync"), Some(&4));
         assert_eq!(cov1.probes().get("user_after_root"), Some(&1));
         let (_, vals1) = node_state_slots(&c).expect("state slots 1");
@@ -2446,8 +2482,9 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         assert_eq!(node_coverage(&c).probes().get("ebpf_fentry_sync"), None);
 
         // Branch 2: re-executing from the snapshot produces identical probes and RAM.
-        run_to_end(&mut c);
+        run_to_end_ok(&mut c);
         let cov2 = node_coverage(&c);
+        assert_eq!(cov2.probes().get("ebpf_guest_checks_ok"), Some(&1));
         assert_eq!(cov2.probes().get("ebpf_fentry_sync"), Some(&4));
         assert_eq!(cov2.probes().get("user_after_root"), Some(&1));
         assert_eq!(

@@ -20,6 +20,7 @@ struct ebpf_cov_cfg {
 	unsigned int target_pid;
 	unsigned int fail_on_hit;
 	unsigned int fail_buf_on_hit;
+	unsigned int fail_long_id_mode;
 	unsigned int point_on_hit;
 	unsigned int clear_state_on_hit;
 	unsigned int race_mode;
@@ -105,6 +106,17 @@ int on_ksys_sync(unsigned long long *ctx)
 
 		bpf_snprintf(msg, sizeof(msg), "sync_hit=%llu", args, sizeof(args));
 		bpf_falsim_fail_buf("ebpf_buf_invariant", msg, sizeof(msg));
+	}
+
+	if (cfg.fail_long_id_mode) {
+		if (n == 1)
+			bpf_falsim_fail(
+				"ebpf_long_invariant_0123456789012345678901234567890123456789_aaaa_alpha",
+				"first long id");
+		else if (n == 2)
+			bpf_falsim_fail(
+				"ebpf_long_invariant_0123456789012345678901234567890123456789_aaaa_beta",
+				"second long id");
 	}
 
 	return 0;

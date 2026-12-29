@@ -33,11 +33,13 @@
  *     atomics with zero VM exits. They are concurrency-safe with other kernel
  *     eBPF programs in any context (syscall, page fault, softirq, hardirq, KVM
  *     ioctl) and with userspace SDKs that use lockless atomics (C, Rust, Go,
- *     and libvoidstar). Pure-Python `falsim.guest` (`sdk/python/falsim/cov.py`)
- *     uses non-atomic read-modify-write for probe/event updates without
- *     hardware atomics, so avoid firing BPF probe/event kfuncs from uprobes
- *     inside Python's `cov.py` helpers; disjoint semantic state slots
- *     (`bpf_falsim_state_set`/`clear`) stay safe even alongside Python.
+ *     and libvoidstar). Overlapping pure-Python `falsim.guest`
+ *     (`sdk/python/falsim/cov.py`) probe/event writers and BPF probe/event
+ *     kfuncs are unsupported even for disjoint names, because Python uses
+ *     non-atomic read-modify-write on shared `NAMES_USED`/`EVENTS_USED` header
+ *     counters that any kernel hook on a fault or allocation can interrupt.
+ *     Disjoint semantic state slots (`bpf_falsim_state_set`/`clear`) remain
+ *     safe alongside Python.
  *   - `bpf_falsim_fail` and `bpf_falsim_fail_buf` emit a synchronous
  *     `falsim-sdk 1 always fail <id> <msg>` mark (one VM exit) using a
  *     dedicated kernel mark buffer so ordinary trace emission never blocks or
@@ -72,6 +74,12 @@
 /* Maximum probe name length in bytes; longer names return -ENAMETOOLONG. */
 #define FALSIM_BPF_NAME_MAX 256U
 
+/* Maximum emitted invariant ID length (longer IDs get a 16-hex FNV-1a suffix). */
+#define FALSIM_BPF_FAIL_ID_MAX 64U
+
+/* Maximum detail message length emitted by bpf_falsim_fail* (truncated past 160). */
+#define FALSIM_BPF_FAIL_MSG_MAX 160U
+
 /*
  * Record a named probe hit in /dev/falsim-cov (zero VM exits).
  * Integrates automatically with coverage guidance and `trigger_probes`.
@@ -104,9 +112,12 @@ extern int bpf_falsim_probe_max_buf(const char *name, unsigned int name__sz,
 
 /*
  * Set semantic state slot `slot` (0..31) to `val` in /dev/falsim-cov (zero
- * exits). Kernel state slots pair automatically with userspace StateScope
- * slots during guided exploration; reserve a disjoint range (for example,
- * slots 16..31) for kernel eBPF programs when userspace uses lower slots.
+ * exits). Each active `(node, slot, val)` emits a per-node guided-exploration
+ * feature, and matching slot indices active simultaneously on distinct cluster
+ * nodes emit cross-node state-pair features. Reserve disjoint slot ranges on a
+ * node (for example, slots 16..31 for kernel eBPF and 0..15 for userspace
+ * StateScope) so kernel and userspace do not overwrite each other, and use the
+ * same kernel slot index across nodes to pair kernel states across the cluster.
  */
 extern int bpf_falsim_state_set(unsigned int slot,
 				unsigned long long val) __ksym;
@@ -119,6 +130,10 @@ extern int bpf_falsim_state_clear(unsigned int slot) __ksym;
 /*
  * Report a kernel-detected invariant violation as `always fail <id> <msg>`
  * (synchronous VM exit). Pass "" for `msg__str` if no detail message is needed.
+ * Whitespace/control bytes in `id__str` are replaced with `_`. IDs longer than
+ * FALSIM_BPF_FAIL_ID_MAX (64 bytes) keep a 47-byte prefix plus `_<16-hex-fnv1a>`
+ * so distinct long IDs never collapse; detail messages truncate past
+ * FALSIM_BPF_FAIL_MSG_MAX (160 bytes).
  * Returns 0 on success, -ENODEV outside Falsim, -EINVAL if `id__str` is empty,
  * or -EBUSY only on recursive re-entry into `bpf_falsim_fail*`.
  */

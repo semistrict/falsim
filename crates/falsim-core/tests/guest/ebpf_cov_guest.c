@@ -38,6 +38,7 @@ struct ebpf_cov_cfg {
 	uint32_t target_pid;
 	uint32_t fail_on_hit;
 	uint32_t fail_buf_on_hit;
+	uint32_t fail_long_id_mode;
 	uint32_t point_on_hit;
 	uint32_t clear_state_on_hit;
 	uint32_t race_mode;
@@ -465,6 +466,8 @@ int main(int argc, char **argv)
 		cfg->fail_on_hit = 2;
 	else if (strcmp(mode, "fail_buf") == 0)
 		cfg->fail_buf_on_hit = 1;
+	else if (strcmp(mode, "fail_long_id") == 0)
+		cfg->fail_long_id_mode = 1;
 	else if (strcmp(mode, "point") == 0)
 		cfg->point_on_hit = 1;
 	else if (strcmp(mode, "clear_state") == 0)
@@ -561,7 +564,10 @@ int main(int argc, char **argv)
 	attr.map_fd = (uint32_t)data_map_fd;
 	attr.key = (uint64_t)(uintptr_t)&key;
 	attr.value = (uint64_t)(uintptr_t)data_buf;
-	if (sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)) == 0) {
+	if (sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)) != 0) {
+		fprintf(stderr, "BPF_MAP_LOOKUP_ELEM failed: %s\n", strerror(errno));
+		rc = 22;
+	} else {
 		printf("ebpf_done mode=%s sync_hits=%u raw_tp_hits=%u point_hits=%u point_ret=%d long_ok=%d long_over=%d long_max_over=%d\n",
 		       mode, cfg->sync_hits, cfg->raw_tp_hits, cfg->point_hits,
 		       cfg->point_ret, cfg->long_ok_ret, cfg->long_over_ret,
@@ -583,6 +589,9 @@ int main(int argc, char **argv)
 			rc = 21;
 		}
 	}
+
+	if (rc == 0)
+		FALSIM_PROBE("ebpf_guest_checks_ok");
 
 	close(raw_tp_link);
 	close(fentry_link);

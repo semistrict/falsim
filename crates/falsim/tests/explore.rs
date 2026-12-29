@@ -1234,6 +1234,11 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             report.probes
         );
         assert!(
+            report.probes.iter().any(|p| p == "ebpf_guest_checks_ok"),
+            "expected ebpf_guest_checks_ok in report.probes: {:?}",
+            report.probes
+        );
+        assert!(
             report.trigger_forks >= 1,
             "expected trigger_forks >= 1 from ebpf_fentry_sync: {report:?}"
         );
@@ -1305,6 +1310,71 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         assert!(
             rep.identical,
             "mode={mode}: recorded eBPF failure replay diverged: {rep:?}"
+        );
+    }
+
+    // 3. Invariant IDs longer than 64 bytes that share a 64-byte prefix must
+    //    produce distinct 64-byte hashed IDs (<47-byte prefix>_<16-hex>).
+    {
+        let home_dir = TempDir::new("ebpf-explore-fail-long-id");
+        let home_path = home_dir.0.join("home");
+        let spec_path = home_dir.0.join("cluster.json");
+        let spec = make_spec("ebpf-fail-long-id", "fail_long_id");
+        fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
+            .env("FALSIM_HOME", &home_path)
+            .args([
+                "cluster",
+                "explore",
+                "--mode",
+                "guided",
+                "--warm-ms",
+                "0",
+                "--branches",
+                "1",
+                "--jobs",
+                "1",
+                "--seed",
+                "17",
+                "--no-warm-cache",
+                "--json",
+            ])
+            .arg(&spec_path)
+            .output()
+            .expect("running falsim cluster explore fail_long_id");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected failing explore exit code 1 for fail_long_id, got {:?}\nstderr={}\nstdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let report: ExploreReport =
+            serde_json::from_slice(&out.stdout).expect("parse fail_long_id ExploreReport");
+        let fail = report.first_failure.as_ref().expect("first_failure");
+        let prefix = "ebpf_long_invariant_012345678901234567890123456_";
+        assert_eq!(prefix.len(), 48);
+        let r1 = fail
+            .failure_reasons
+            .iter()
+            .find(|r| r.contains(prefix) && r.contains("first long id"))
+            .unwrap_or_else(|| panic!("missing first long id failure: {:?}", fail.failure_reasons));
+        let r2 = fail
+            .failure_reasons
+            .iter()
+            .find(|r| r.contains(prefix) && r.contains("second long id"))
+            .unwrap_or_else(|| panic!("missing second long id failure: {:?}", fail.failure_reasons));
+        fn extract_id<'a>(reason: &'a str, prefix: &str) -> &'a str {
+            let start = reason.find(prefix).expect("prefix");
+            &reason[start..start + 64]
+        }
+        let id1 = extract_id(r1, prefix);
+        let id2 = extract_id(r2, prefix);
+        assert_ne!(
+            id1, id2,
+            "distinct >64-byte invariant IDs must not collide after hashing: id1={id1} id2={id2}"
         );
     }
 }

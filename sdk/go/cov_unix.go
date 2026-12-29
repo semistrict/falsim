@@ -243,32 +243,38 @@ func ProbeMax(name string, value uint64) {
 	if off < 0 {
 		return
 	}
+	now := atomic.LoadUint64(covU64(region, covOffNowNs))
 	hitsPtr := covU64(region, off+covSiteOffHits)
+	callsPtr := covU64(region, off+covSiteOffCall)
 	metaPtr := covU32(region, off+covSiteOffMeta)
+	setStateOne := func() {
+		for {
+			old := atomic.LoadUint32(metaPtr)
+			if (old>>24)&0xff == 1 {
+				return
+			}
+			if atomic.CompareAndSwapUint32(metaPtr, old, (old&0x00ffffff)|(1<<24)) {
+				return
+			}
+		}
+	}
 	for {
 		cur := atomic.LoadUint64(hitsPtr)
 		if value <= cur {
 			if cur == 0 && (atomic.LoadUint32(metaPtr)>>24)&0xff == 0 {
-				old := atomic.LoadUint32(metaPtr)
-				if (old>>24)&0xff == 0 && atomic.CompareAndSwapUint32(metaPtr, old, (old&0x00ffffff)|(1<<24)) {
-					now := atomic.LoadUint64(covU64(region, covOffNowNs))
-					atomic.StoreUint64(covU64(region, off+covSiteOffCall), now)
-				}
+				atomic.CompareAndSwapUint64(callsPtr, 0, now)
+				setStateOne()
 			}
 			return
 		}
 		if atomic.CompareAndSwapUint64(hitsPtr, cur, value) {
-			now := atomic.LoadUint64(covU64(region, covOffNowNs))
-			atomic.StoreUint64(covU64(region, off+covSiteOffCall), now)
 			for {
-				old := atomic.LoadUint32(metaPtr)
-				if (old>>24)&0xff == 1 {
-					break
-				}
-				if atomic.CompareAndSwapUint32(metaPtr, old, (old&0x00ffffff)|(1<<24)) {
+				ts := atomic.LoadUint64(callsPtr)
+				if now <= ts || atomic.CompareAndSwapUint64(callsPtr, ts, now) {
 					break
 				}
 			}
+			setStateOne()
 			return
 		}
 	}

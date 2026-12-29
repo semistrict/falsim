@@ -43,25 +43,35 @@ export KBUILD_BUILD_TIMESTAMP="1970-01-01"
 if [ ! -f .config ] || ! grep -qxF "CONFIG_FALSIM_GUEST=y" .config || ! grep -qxF "CONFIG_EVENT_TRACING=y" .config || ! grep -qxF "CONFIG_DEBUG_INFO_BTF=y" .config || ! grep -qxF "CONFIG_BPF_JIT=y" .config || grep -q "^CONFIG_WLAN=y" .config; then
   make allnoconfig
   scripts/kconfig/merge_config.sh -m .config "$REPO_ROOT/guest/linux/config-arm64"
-  make olddefconfig
 fi
-for sym in \
-  CONFIG_FALSIM_GUEST=y \
-  CONFIG_OF_PMEM=y \
-  CONFIG_EVENT_TRACING=y \
-  CONFIG_BPF_SYSCALL=y \
-  CONFIG_BPF_JIT=y \
-  CONFIG_DEBUG_INFO_BTF=y \
-  CONFIG_BPF_EVENTS=y \
-  CONFIG_KPROBES=y \
-  CONFIG_FUNCTION_TRACER=y \
-  CONFIG_DYNAMIC_FTRACE=y; do
-  if ! grep -qxF "$sym" .config; then
-    echo "error: ARM64 kernel .config missing required $sym (check pahole >= 1.22 and toolchain)" >&2
-    exit 1
-  fi
-done
+# Always refresh .config against the current toolchain and pahole version so a
+# cached .config from another builder cannot mask a missing/older pahole.
+make olddefconfig
+check_arm64_config() {
+  local cfg="$1"
+  for sym in \
+    CONFIG_FALSIM_GUEST=y \
+    CONFIG_OF_PMEM=y \
+    CONFIG_EVENT_TRACING=y \
+    CONFIG_BPF_SYSCALL=y \
+    CONFIG_BPF_JIT=y \
+    CONFIG_DEBUG_INFO_BTF=y \
+    CONFIG_BPF_EVENTS=y \
+    CONFIG_KPROBES=y \
+    CONFIG_KPROBE_EVENTS=y \
+    CONFIG_UPROBES=y \
+    CONFIG_UPROBE_EVENTS=y \
+    CONFIG_FUNCTION_TRACER=y \
+    CONFIG_DYNAMIC_FTRACE=y; do
+    if ! grep -qxF "$sym" "$cfg"; then
+      echo "error: ARM64 kernel $cfg missing required $sym (check pahole >= 1.22 and toolchain)" >&2
+      exit 1
+    fi
+  done
+}
+check_arm64_config .config
 make -j"$(nproc)" Image
+check_arm64_config include/config/auto.conf
 cp arch/arm64/boot/Image "$OUT_DIR/Image"
 cp System.map "$OUT_DIR/System.map"
 ls -lh "$OUT_DIR/Image"
