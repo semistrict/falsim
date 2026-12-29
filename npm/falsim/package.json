@@ -59,6 +59,18 @@
     "./register": {
       "types": "./sdk/host/register.d.ts",
       "import": "./sdk/host/register.js"
+    },
+    "./vite": {
+      "types": "./sdk/host/vite.d.ts",
+      "import": "./sdk/host/vite.js"
+    },
+    "./vitest": {
+      "types": "./sdk/host/vitest.d.ts",
+      "import": "./sdk/host/vitest.js"
+    },
+    "./playwright": {
+      "types": "./sdk/host/playwright.d.ts",
+      "import": "./sdk/host/playwright.js"
     }
   },
   "publishConfig": {

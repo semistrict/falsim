@@ -346,9 +346,17 @@ and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
   `defineBranch`, `Cluster` / `Simulation`, `NodeHandle`, `SnapshotHandle`,
   `CheckpointHandle`, zero-port `inspect` (`TunnelConnection` + `LocalTcpProxy`),
   `runs`, `hid`, and `HotbedBackend`.
+- **`falsim/vitest`**, **`falsim/vite`**, and **`falsim/playwright`**:
+  first-principles Vitest test fixtures with file-scoped `ready()` warmup and
+  VM snapshotting, automatic in-place `restore()` for sequential tests and CoW
+  `fork()` for `test.concurrent(...)`, hierarchical `.snapshot(name, setup)`
+  derivation, snapshot-backed `fast-check` property testing (`test.prop(...)`),
+  coverage-guided exploration (`test.explore(...)`), direct `.yaml` Compose
+  imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port CDP browser
+  connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).
 
 Declare single-node, multi-node, or Docker Compose workloads and run them
-directly via the CLI:
+directly via the CLI or Vitest:
 
 ```sh
 # Generate a typed .d.yaml.ts declaration for direct `import compose from "./compose.yaml"`
@@ -356,6 +364,9 @@ npx falsim codegen examples/umami_playwright/compose.yaml
 
 # Run a declarative TypeScript workload
 npx falsim run examples/umamiPlaywright.ts
+
+# Run snapshot-backed Vitest suites (sequential restores, parallel forks, and fast-check properties)
+vp test run examples/seededUsers.test.ts
 
 # Run coverage-guided exploration on a declarative workload
 npx falsim explore examples/probeMaze.ts --mode guided --branches 2000

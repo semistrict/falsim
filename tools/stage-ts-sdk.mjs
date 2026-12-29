@@ -26,8 +26,28 @@ if (!fs.existsSync(path.join(hostDist, "index.js"))) {
 
 fs.rmSync(targetRoot, { recursive: true, force: true });
 fs.mkdirSync(path.join(targetRoot, "proto", "falsim", "cluster", "v1"), { recursive: true });
-fs.cpSync(guestDist, path.join(targetRoot, "guest"), { recursive: true });
-fs.cpSync(hostDist, path.join(targetRoot, "host"), { recursive: true });
+function copyDistWithoutSourceMaps(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDistWithoutSourceMaps(srcPath, dstPath);
+    } else if (entry.name.endsWith(".map")) {
+      continue;
+    } else if (entry.name.endsWith(".js") || entry.name.endsWith(".d.ts")) {
+      const content = fs
+        .readFileSync(srcPath, "utf8")
+        .replace(/\n?\/\/# sourceMappingURL=[^\n]*\n?$/, "\n");
+      fs.writeFileSync(dstPath, content, "utf8");
+    } else {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+copyDistWithoutSourceMaps(guestDist, path.join(targetRoot, "guest"));
+copyDistWithoutSourceMaps(hostDist, path.join(targetRoot, "host"));
 fs.copyFileSync(
   protoFile,
   path.join(targetRoot, "proto", "falsim", "cluster", "v1", "cluster.proto"),

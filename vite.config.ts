@@ -1,4 +1,6 @@
+import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
+import { falsimComposePlugin } from "./sdk/ts/sdk/src/vite.ts";
 
 const IGNORE_PATTERNS = [
   "crates/**",
@@ -26,6 +28,13 @@ const IGNORE_PATTERNS = [
 ];
 
 export default defineConfig({
+  plugins: [falsimComposePlugin()],
+  test: {
+    environment: "node",
+    testTimeout: 60_000,
+    hookTimeout: 180_000,
+    include: ["sdk/ts/sdk/test/vitest.test.ts", "examples/**/*.test.ts"],
+  },
   fmt: {
     ignorePatterns: [
       ...IGNORE_PATTERNS,

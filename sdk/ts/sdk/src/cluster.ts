@@ -172,6 +172,9 @@ export class TunnelConnection {
 export class SnapshotHandle<TNodeName extends string = string> {
   private readonly cluster: Cluster<TNodeName>;
   public readonly name: string;
+  private savedTempDir: string | null = null;
+  private savedPath: string | null = null;
+  private savingPromise: Promise<string> | null = null;
 
   constructor(cluster: Cluster<TNodeName>, name: string) {
     this.cluster = cluster;
@@ -186,6 +189,89 @@ export class SnapshotHandle<TNodeName extends string = string> {
   /** Saves this snapshot directly to a `.rwcsnap` file on disk. */
   save(outPath: PathInput): Promise<string> {
     return this.cluster.saveSnapshot(outPath, { name: this.name });
+  }
+
+  /**
+   * Lazily persists this snapshot to a reusable `.rwcsnap` file on disk and
+   * forks a fresh, independent `Cluster` instance from it.
+   *
+   * Call `cleanupForkCache()` (or close the owning test fixture) once all forks
+   * have been launched to remove the temporary `.rwcsnap` file.
+   */
+  async fork<TName extends string = TNodeName>(
+    opts: {
+      name?: string;
+      snapshotPath?: PathInput;
+      keyframes?: boolean;
+      echo?: boolean;
+      clock?: string;
+      cpu?: string;
+      falsimBin?: string;
+      target?: string;
+      socketPath?: string;
+      dedicated?: boolean;
+    } = {},
+  ): Promise<Cluster<TName>> {
+    let snapPath: string;
+    if (opts.snapshotPath !== undefined) {
+      snapPath = toPathString(opts.snapshotPath);
+      if (!fs.existsSync(snapPath)) {
+        await this.save(snapPath);
+      }
+    } else if (this.savedPath !== null) {
+      snapPath = this.savedPath;
+    } else {
+      if (this.savingPromise === null) {
+        this.savingPromise = (async () => {
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-fork-"));
+          const dest = path.join(tmpDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.rwcsnap`);
+          try {
+            await this.save(dest);
+            this.savedTempDir = tmpDir;
+            this.savedPath = dest;
+            return dest;
+          } catch (err) {
+            try {
+              fs.rmSync(tmpDir, { recursive: true, force: true });
+            } catch {
+              // Ignore temp cleanup errors.
+            }
+            this.savingPromise = null;
+            throw err;
+          }
+        })();
+      }
+      snapPath = await this.savingPromise;
+    }
+
+    const effectiveTarget = opts.target ?? process.env.FALSIM_GRPC_TARGET;
+    const dedicated = opts.dedicated ?? !effectiveTarget;
+    return Cluster.fromSnapshot<TName>(snapPath, {
+      name: opts.name ?? `${this.name}-fork`,
+      keyframes: opts.keyframes,
+      echo: opts.echo,
+      clock: opts.clock,
+      cpu: opts.cpu,
+      falsimBin: opts.falsimBin,
+      target: effectiveTarget,
+      socketPath: opts.socketPath,
+      dedicated,
+    });
+  }
+
+  /** Deletes any temporary `.rwcsnap` file created by `fork()`. */
+  cleanupForkCache(): void {
+    const dir = this.savedTempDir;
+    this.savedTempDir = null;
+    this.savedPath = null;
+    this.savingPromise = null;
+    if (dir !== null) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Ignore temp cleanup errors.
+      }
+    }
   }
 
   /**

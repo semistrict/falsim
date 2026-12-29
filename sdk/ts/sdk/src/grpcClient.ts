@@ -51,8 +51,98 @@ function falsimHome(): string {
   return path.join(os.homedir(), ".local", "share", "falsim");
 }
 
+function releaseCacheDirs(): string[] {
+  const dirs: string[] = [];
+  if (process.env.FALSIM_CACHE_DIR) {
+    dirs.push(path.join(process.env.FALSIM_CACHE_DIR, "releases"));
+  }
+  if (process.platform === "darwin") {
+    dirs.push(path.join(os.homedir(), "Library", "Caches", "falsim", "releases"));
+  } else {
+    const xdg = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
+    dirs.push(path.join(xdg, "falsim", "releases"));
+  }
+  return dirs;
+}
+
+function releasePlatformDir(): string {
+  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : process.arch;
+  return `${process.platform}-${arch}`;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findCachedReleaseBin(): string | null {
+  const plat = releasePlatformDir();
+  for (const base of releaseCacheDirs()) {
+    if (!fs.existsSync(base)) continue;
+    let versions: string[];
+    try {
+      versions = fs.readdirSync(base).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const ver of versions) {
+      const platDir = path.join(base, ver, plat);
+      const direct = path.join(platDir, "bin", "falsim");
+      if (isExecutableFile(direct)) return direct;
+      if (!fs.existsSync(platDir)) continue;
+      try {
+        for (const sub of fs.readdirSync(platDir)) {
+          const nested = path.join(platDir, sub, "bin", "falsim");
+          if (isExecutableFile(nested)) return nested;
+        }
+      } catch {
+        // Ignore unreadable cache entries.
+      }
+    }
+  }
+  return null;
+}
+
+function buildFalsimSpawnEnv(bin: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (!path.isAbsolute(bin)) return env;
+  const binDir = path.dirname(bin);
+  const root = path.dirname(binDir);
+  const shareDir = path.join(root, "share", "falsim");
+  if (fs.existsSync(shareDir)) {
+    if (!env.FALSIM_KERNEL) {
+      const kernelName = process.arch === "arm64" ? "Image" : "vmlinux";
+      const k = path.join(shareDir, kernelName);
+      if (fs.existsSync(k)) env.FALSIM_KERNEL = k;
+    }
+    if (!env.FALSIM_INITRD) {
+      const initrd = path.join(shareDir, "initrd");
+      if (fs.existsSync(initrd)) env.FALSIM_INITRD = initrd;
+    }
+  }
+  const extraDirs = [path.join(root, "tools"), path.join(root, "libexec", "falsim")].filter((d) =>
+    fs.existsSync(d),
+  );
+  if (extraDirs.length > 0) {
+    const cur = env.PATH ?? "";
+    const existing = new Set(cur.split(path.delimiter));
+    const missing = extraDirs.filter((d) => !existing.has(d));
+    if (missing.length > 0) {
+      env.PATH = cur
+        ? `${cur}${path.delimiter}${missing.join(path.delimiter)}`
+        : missing.join(path.delimiter);
+    }
+  }
+  return env;
+}
+
 /**
- * Locates the `falsim` CLI binary: explicit arg -> `FALSIM_BIN` -> `PATH` -> `"falsim"`.
+ * Locates the `falsim` CLI binary: explicit arg -> `FALSIM_BIN` -> `PATH` ->
+ * cached release binary -> `"falsim"`.
  */
 export function findFalsimBin(explicit?: string | null): string {
   if (explicit) return explicit;
@@ -63,15 +153,14 @@ export function findFalsimBin(explicit?: string | null): string {
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;
     const candidate = path.join(dir, "falsim");
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // Continue scanning PATH.
+    if (isExecutableFile(candidate)) {
+      return candidate;
     }
   }
+
+  const cached = findCachedReleaseBin();
+  if (cached) return cached;
+
   return "falsim";
 }
 
@@ -601,6 +690,7 @@ export class AsyncGrpcClient {
 
       const child = spawn(bin, args, {
         stdio: ["pipe", "pipe", "inherit"],
+        env: buildFalsimSpawnEnv(bin),
       });
       this.proc = child;
 
