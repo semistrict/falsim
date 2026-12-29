@@ -772,6 +772,7 @@ enum WorkerOp {
     NetEvents(NetEventsRequest),
     Crash(NodeRequest),
     Restart(NodeRequest),
+    ReplaceNode(NodeRequest),
     Pause(NodeRequest),
     Resume(NodeRequest),
     StepClock(StepClockRequest),
@@ -815,6 +816,7 @@ enum WorkerResp {
     Json(String),
     ClusterTime(ClusterTimeResponse),
     BootCount(BootCountResponse),
+    ReplaceNode(ReplaceNodeResponse),
     Release(ReleaseResponse),
     Partition(PartitionResponse),
     Until(UntilResponse),
@@ -1060,7 +1062,7 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         rack: n.rack,
         dc: n.dc,
         root: n.root.map(|p| {
-            if falsim_vmm::ro_block::is_nbd_unix_uri(&p) {
+            if falsim_vmm::ro_block::is_root_uri(&p) {
                 p
             } else {
                 resolve_path(p, defaults)
@@ -1393,6 +1395,16 @@ fn handle_worker_op(
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
                 boot_count,
+            }))
+        }
+        WorkerOp::ReplaceNode(p) => {
+            let s = require_session(session)?;
+            let (boot_count, incarnation) = s.replace_node(&p.node)?;
+            Ok(WorkerResp::ReplaceNode(ReplaceNodeResponse {
+                cluster_ns: s.cluster_ns(),
+                cluster_step: s.cluster_step(),
+                boot_count,
+                incarnation,
             }))
         }
         WorkerOp::Coverage(p) => {
@@ -2731,6 +2743,19 @@ impl ClusterService for ClusterGrpcService {
         }
     }
 
+    async fn replace_node(
+        &self,
+        req: Request<NodeRequest>,
+    ) -> std::result::Result<Response<ReplaceNodeResponse>, Status> {
+        match self
+            .call_worker(WorkerOp::ReplaceNode(req.into_inner()))
+            .await?
+        {
+            WorkerResp::ReplaceNode(r) => Ok(Response::new(r)),
+            _ => Err(Status::internal("unexpected worker response variant")),
+        }
+    }
+
     async fn pause(
         &self,
         req: Request<NodeRequest>,
@@ -3299,6 +3324,7 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::Heal { ns }
         | NetEvent::NodeCrash { ns, .. }
         | NetEvent::NodeRestart { ns, .. }
+        | NetEvent::NodeReplace { ns, .. }
         | NetEvent::LinkUpdated { ns, .. }
         | NetEvent::Clog { ns, .. }
         | NetEvent::Unclog { ns, .. }
@@ -3324,6 +3350,7 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         }
         NetEvent::NodeCrash { node: n, .. }
         | NetEvent::NodeRestart { node: n, .. }
+        | NetEvent::NodeReplace { node: n, .. }
         | NetEvent::NodePause { node: n, .. }
         | NetEvent::NodeResume { node: n, .. }
         | NetEvent::ClockStep { node: n, .. }

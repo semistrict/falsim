@@ -29,6 +29,7 @@ ENV_BACKEND = "FALSIM_BACKEND"
 ENV_HOTBED_URL = "HOTBED_FALSIM_URL"
 
 _KIND_PROBE = 1
+_KIND_MAX = 4
 
 
 def resolve_backend(explicit: Optional[str] = None) -> str:
@@ -100,7 +101,7 @@ def extract_probe_sites_from_elf(path: Union[str, os.PathLike[str]]) -> List[str
             if len(record) <= 1:
                 continue
             kind = record[0]
-            if kind & _KIND_PROBE:
+            if kind & (_KIND_PROBE | _KIND_MAX):
                 probes.add(record[1:].decode("utf-8", errors="replace"))
     return sorted(probes)
 

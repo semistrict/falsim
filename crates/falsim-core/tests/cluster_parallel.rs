@@ -4274,3 +4274,1000 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         .expect("replay wave2 run");
     assert!(rep.identical, "wave2 replay diverged: {rep:?}");
 }
+
+/// Verifies permanent node replacement (`FaultKind::ReplaceNode`):
+/// - Ordinary `Crash` + `Restart` preserves `/data/sentinel` and keeps incarnation at 0.
+/// - `ReplaceNode` on both a running node and a crashed node completely wipes `/data`
+///   (forcing fresh ext4 formatting in `falsim-init`), increments the permanent incarnation
+///   counter exposed via `FALSIM_NODE_INCARNATION`, `/dev/falsim-cov` offset 116, and
+///   `GET http://falsim/meta`.
+/// - Works cleanly under both `fast_restart = true` (reusing `#35` `RestartTemplate`) and
+///   `fast_restart = false` (cold boot), and replays bit-for-bit (`CompareMachine::Every`).
+/// - Interactive `ClusterSession::replace_node`, pre-replacement `rewind()`, and v15
+///   `save_snapshot`/`restore_snapshot` restore pre-wipe `/data/sentinel` and preserve
+///   incarnation across snapshot roundtrips.
+#[test]
+fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let srv_script = include_str!("fixtures/replace_node_srv.sh");
+    let drv_script = include_str!("fixtures/replace_node_drv.sh");
+
+    let build_spec = || {
+        let mut srv = node_spec("srv", "10.0.0.1", "service", srv_script, 0, 0);
+        srv.disk_mib = Some(32);
+        srv.disk_mount = Some("/data".into());
+        let drv = node_spec("drv", "10.0.0.2", "driver", drv_script, 0, 0);
+        ClusterSpecFile {
+            name: "replace-node-e2e".into(),
+            mem_mib: Some(128),
+            cores: Some(1),
+            stop_when: Some("driver".into()),
+            max_virtual_ms: Some(8_000),
+            slice_us: None,
+            packages: Vec::new(),
+            network: NetworkSpecFile {
+                subnet: Some("10.0.0.0/24".into()),
+                latency_ms: Some(1),
+                latency_us: None,
+                jitter_ms: None,
+                jitter_us: None,
+                drop_ppm: Some(0),
+                duplicate_ppm: Some(0),
+                links: Vec::new(),
+            },
+            faults: vec![
+                // Ordinary crash + restart preserves /data/sentinel (incarnation stays 0).
+                FaultSpecFile {
+                    at_ms: 250,
+                    kind: "crash".into(),
+                    groups: Vec::new(),
+                    blocked: Vec::new(),
+                    node: Some("srv".into()),
+                },
+                FaultSpecFile {
+                    at_ms: 450,
+                    kind: "restart".into(),
+                    groups: Vec::new(),
+                    blocked: Vec::new(),
+                    node: Some("srv".into()),
+                },
+                // ReplaceNode on running srv wipes /data and bumps incarnation to 1.
+                FaultSpecFile {
+                    at_ms: 950,
+                    kind: "replace_node".into(),
+                    groups: Vec::new(),
+                    blocked: Vec::new(),
+                    node: Some("srv".into()),
+                },
+                // Crash srv then ReplaceNode on crashed srv wipes /data again (incarnation 2).
+                FaultSpecFile {
+                    at_ms: 1_550,
+                    kind: "crash".into(),
+                    groups: Vec::new(),
+                    blocked: Vec::new(),
+                    node: Some("srv".into()),
+                },
+                FaultSpecFile {
+                    at_ms: 1_750,
+                    kind: "replace_node".into(),
+                    groups: Vec::new(),
+                    blocked: Vec::new(),
+                    node: Some("srv".into()),
+                },
+            ],
+            nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
+            nodes: vec![srv, drv],
+        }
+    };
+
+    let parse_field = |line: &str, key: &str| -> String {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {line:?}"))
+            .to_string()
+    };
+
+    for fast_restart in [true, false] {
+        let tmp = TempHome::new(if fast_restart { "replace-fast" } else { "replace-cold" });
+        let spec = build_spec();
+        let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+        let opts = ClusterRunOptions {
+            seed: 91,
+            schedule: 0,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            fast_restart: Some(fast_restart),
+            ..ClusterRunOptions::default()
+        };
+        let prep = prepare_cluster(
+            &tmp.home,
+            &guest,
+            &spec,
+            PathBuf::from(".").as_path(),
+            &spec_src,
+            &opts,
+        )
+        .expect("prepare replace_node cluster");
+        let recorded = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+            .expect("record replace_node run");
+        let replayed = recorded
+            .replay(&tmp.home, CompareMachine::Every)
+            .expect("replay replace_node run");
+        assert!(
+            replayed.identical,
+            "replace_node replay (fast_restart={fast_restart}) diverged: {replayed:?}"
+        );
+
+        let outcome = recorded.manifest.outcome.as_ref().expect("outcome");
+        assert_eq!(outcome.replacements, 2, "expected 2 replacements");
+        let srv_res = outcome.nodes.iter().find(|n| n.name == "srv").expect("srv result");
+        assert_eq!(srv_res.incarnation, 2, "srv final incarnation must be 2");
+        assert_eq!(srv_res.boot_count, 4, "srv boot_count must be 4");
+
+        let net_evs = recorded.net_events().expect("net events");
+        let replace_evs: Vec<(u32, u32)> = net_evs
+            .iter()
+            .filter_map(|e| match *e {
+                NetEvent::NodeReplace {
+                    node: 0,
+                    boot_count,
+                    incarnation,
+                    ..
+                } => Some((boot_count, incarnation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replace_evs, vec![(3, 1), (4, 2)]);
+
+        let srv_stdout = node_stdout_text(&recorded, "srv");
+        let drv_stdout = node_stdout_text(&recorded, "drv");
+        let boots: Vec<&str> = srv_stdout
+            .lines()
+            .filter(|l| l.starts_with("REP_BOOT "))
+            .collect();
+        assert_eq!(
+            boots.len(),
+            4,
+            "fast_restart={fast_restart}: expected 4 boots, got:\n{srv_stdout}"
+        );
+        // Boot 1: initial empty disk, incarnation 0.
+        assert_eq!(parse_field(boots[0], "n="), "1");
+        assert_eq!(parse_field(boots[0], "sentinel="), "absent");
+        assert_eq!(parse_field(boots[0], "env_inc="), "0");
+        assert_eq!(parse_field(boots[0], "cov_inc="), "0");
+        assert_eq!(parse_field(boots[0], "has_meta_inc="), "0");
+        // Boot 2: ordinary restart preserves /data/sentinel and keeps incarnation 0.
+        assert_eq!(parse_field(boots[1], "n="), "2");
+        assert_eq!(parse_field(boots[1], "sentinel="), "inc-0-boot-1");
+        assert_eq!(parse_field(boots[1], "env_inc="), "0");
+        assert_eq!(parse_field(boots[1], "cov_inc="), "0");
+        assert_eq!(parse_field(boots[1], "has_meta_inc="), "0");
+        // Boot 3: ReplaceNode on running srv wipes /data/sentinel, inc=1.
+        assert_eq!(parse_field(boots[2], "n="), "1");
+        assert_eq!(parse_field(boots[2], "sentinel="), "absent");
+        assert_eq!(parse_field(boots[2], "env_inc="), "1");
+        assert_eq!(parse_field(boots[2], "cov_inc="), "1");
+        assert_eq!(parse_field(boots[2], "has_meta_inc="), "1");
+        // Boot 4: ReplaceNode on crashed srv wipes /data/sentinel again, inc=2.
+        assert_eq!(parse_field(boots[3], "n="), "1");
+        assert_eq!(parse_field(boots[3], "sentinel="), "absent");
+        assert_eq!(parse_field(boots[3], "env_inc="), "2");
+        assert_eq!(parse_field(boots[3], "cov_inc="), "2");
+        assert_eq!(parse_field(boots[3], "has_meta_inc="), "1");
+
+        assert!(
+            drv_stdout.contains("DRV_R1=srv-inc0-b1-prev:absent")
+                && drv_stdout.contains("DRV_R2=srv-inc0-b2-prev:inc-0-boot-1")
+                && drv_stdout.contains("DRV_R3=srv-inc1-b1-prev:absent")
+                && drv_stdout.contains("DRV_R4=srv-inc2-b1-prev:absent"),
+            "fast_restart={fast_restart}: driver TCP responses mismatch:\n{drv_stdout}"
+        );
+    }
+
+    // Interactive session: ReplaceNode + rewind past ReplaceNode restores pre-wipe disk
+    // and incarnation, and v15 save_snapshot/restore_snapshot preserves incarnation.
+    let tmp_sess = TempHome::new("replace-session-rewind");
+    let mut srv = node_spec("srv", "10.0.0.1", "service", srv_script, 0, 0);
+    srv.disk_mib = Some(32);
+    srv.disk_mount = Some("/data".into());
+    let sess_spec = ClusterSpecFile {
+        name: "replace-session".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(8_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![srv],
+    };
+    let opts = ClusterRunOptions {
+        seed: 55,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        fast_restart: Some(true),
+        ..ClusterRunOptions::default()
+    };
+    let mut session = ClusterSession::start(
+        tmp_sess.home.clone(),
+        &guest,
+        &sess_spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start replace session");
+
+    let _ = session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance past boot 1");
+    let status0 = session.status().expect("status 0");
+    assert_eq!(status0.nodes[0].incarnation, 0);
+    let (cp_before_replace, _, _) = session
+        .checkpoint(Some("before-replace".into()))
+        .expect("checkpoint before replace");
+
+    let (boot_after, inc_after) = session.replace_node("srv").expect("replace_node");
+    assert_eq!((boot_after, inc_after), (2, 1));
+    assert_eq!(session.status().expect("status 1").nodes[0].incarnation, 1);
+    let _ = session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance after replace");
+    let (after_lines, _) = session
+        .logs("srv", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("stdout after replace");
+    let after_replace_out = after_lines.join("\n");
+    let rep_boot_line = after_replace_out
+        .lines()
+        .rfind(|l| l.starts_with("REP_BOOT "))
+        .expect("post-replace boot line");
+    assert_eq!(parse_field(rep_boot_line, "sentinel="), "absent");
+    assert_eq!(parse_field(rep_boot_line, "env_inc="), "1");
+
+    // Save v15 snapshot at incarnation 1 and verify start_from_snapshot preserves
+    // both node incarnation AND cumulative cluster replacements count (#8300).
+    let snap_path = tmp_sess.dir.join("after-replace.rwcsnap");
+    session
+        .save_snapshot(None, &snap_path)
+        .expect("save v15 snapshot");
+    let mut restored_sess = ClusterSession::start_from_snapshot(
+        tmp_sess.home.clone(),
+        &snap_path,
+        None,
+        Keyframes::Take,
+        false,
+    )
+    .expect("restore v15 snapshot");
+    assert_eq!(
+        restored_sess.status().expect("restored status").nodes[0].incarnation,
+        1,
+        "restored v15 snapshot must preserve node incarnation"
+    );
+    let snap_run = restored_sess
+        .finish(Some(true), None)
+        .expect("finish restored v15 snapshot");
+    assert_eq!(
+        snap_run.manifest.outcome.as_ref().expect("snap outcome").replacements,
+        1,
+        "restored v15 snapshot must preserve cumulative cluster replacements"
+    );
+
+    // Rewind back past ReplaceNode: incarnation returns to 0 and ordinary restart
+    // observes the pre-replacement /data/sentinel!
+    let _ = session
+        .rewind(&cp_before_replace, None)
+        .expect("rewind before replace");
+    assert_eq!(session.status().expect("status rewound").nodes[0].incarnation, 0);
+    session.crash("srv").expect("crash after rewind");
+    session.restart("srv").expect("restart after rewind");
+    let _ = session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance after rewind+restart");
+    let (rewound_lines, _) = session
+        .logs("srv", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("stdout after rewind");
+    let rewound_out = rewound_lines.join("\n");
+    let rewound_boot = rewound_out
+        .lines()
+        .rfind(|l| l.starts_with("REP_BOOT "))
+        .expect("rewound boot line");
+    assert_eq!(
+        parse_field(rewound_boot, "sentinel="),
+        "inc-0-boot-1",
+        "rewinding past ReplaceNode must restore pre-replacement /data/sentinel: {rewound_out}"
+    );
+    assert_eq!(parse_field(rewound_boot, "env_inc="), "0");
+
+    // Rewind with an immediate BranchConfig ReplaceNode must keep fresh trace
+    // encoders and replay bit-for-bit under CompareMachine::Every (#8298).
+    let imm_branch = falsim_vmm::cluster::BranchConfig {
+        seed: 999,
+        schedule: 3,
+        fault_window: 0..u64::MAX,
+        faults: vec![falsim_vmm::net::FaultKind::ReplaceNode { node: 0 }],
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let _ = session
+        .rewind(&cp_before_replace, Some(&imm_branch))
+        .expect("rewind with immediate ReplaceNode");
+    assert_eq!(session.status().expect("status imm").nodes[0].incarnation, 1);
+    let _ = session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance after immediate branch ReplaceNode");
+    let imm_run = session
+        .finish(Some(true), None)
+        .expect("finish immediate branch ReplaceNode");
+    let imm_replayed = imm_run
+        .replay(&tmp_sess.home, CompareMachine::Every)
+        .expect("replay immediate branch ReplaceNode");
+    assert!(
+        imm_replayed.identical,
+        "immediate branch ReplaceNode replay diverged: {imm_replayed:?}"
+    );
+
+    // Regression test (#8301): replacing a completed node in a stop_when=all
+    // session must fire its recorded pinned ReplaceNode during standalone replay.
+    let tmp_done = TempHome::new("replace-after-exit");
+    let done_node = node_spec(
+        "n0",
+        "10.0.0.1",
+        "service",
+        "echo EXIT_BOOT inc=${FALSIM_NODE_INCARNATION:-unset}",
+        0,
+        0,
+    );
+    let done_spec = ClusterSpecFile {
+        name: "replace-after-exit".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![done_node],
+    };
+    let mut done_sess = ClusterSession::start(
+        tmp_done.home.clone(),
+        &guest,
+        &done_spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start replace-after-exit session");
+    let _ = done_sess.advance(None, None, None).expect("run boot 1 to exit");
+    let (b2, i1) = done_sess.replace_node("n0").expect("replace exited node");
+    assert_eq!((b2, i1), (2, 1));
+    let _ = done_sess.advance(None, None, None).expect("run boot 2 to exit");
+    let done_run = done_sess.finish(None, None).expect("finish replace-after-exit");
+    let done_replayed = done_run
+        .replay(&tmp_done.home, CompareMachine::Every)
+        .expect("replay replace-after-exit");
+    assert!(
+        done_replayed.identical,
+        "replace-after-exit replay diverged: {done_replayed:?}"
+    );
+    assert!(
+        done_run
+            .net_events()
+            .expect("done net events")
+            .iter()
+            .any(|e| matches!(e, NetEvent::NodeReplace { node: 0, boot_count: 2, incarnation: 1, .. }))
+    );
+
+    // Regression test (#8297, #8327): if cold ReplaceNode fails mid-boot on
+    // EITHER a live running node OR a crashed node (e.g. kernel missing), the
+    // live VM and disk wipe are rolled back so the running VM keeps working
+    // and a subsequent ordinary restart still sees the pre-failure /data/sentinel.
+    let tmp_fail = TempHome::new("replace-fail-rollback");
+    let kernel_copy = tmp_fail.dir.join("kernel-ephemeral");
+    fs::copy(&guest.kernel, &kernel_copy).expect("copy kernel");
+    let ephemeral_guest = Guest {
+        kernel: kernel_copy.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+    };
+    let mut cold_opts = opts.clone();
+    cold_opts.fast_restart = Some(false);
+    let mut fail_sess = ClusterSession::start(
+        tmp_fail.home.clone(),
+        &ephemeral_guest,
+        &sess_spec,
+        PathBuf::from(".").as_path(),
+        &cold_opts,
+    )
+    .expect("start fail-rollback session");
+    let _ = fail_sess
+        .advance(Some(250_000_000), None, None)
+        .expect("advance boot 1");
+
+    // 1. Live node failure: kernel removed while srv is RUNNING (#8327).
+    fs::remove_file(&kernel_copy).expect("remove kernel to force live ReplaceNode boot error");
+    assert!(
+        fail_sess.replace_node("srv").is_err(),
+        "live ReplaceNode must fail when kernel cannot be loaded"
+    );
+    let live_st = fail_sess.status().expect("status after failed live replace");
+    assert_eq!(live_st.nodes[0].incarnation, 0);
+    assert!(!live_st.nodes[0].crashed, "live node must remain running after failed ReplaceNode");
+    // Live VM must still advance cleanly after rollback.
+    let _ = fail_sess
+        .advance(Some(50_000_000), None, None)
+        .expect("advance live node after failed ReplaceNode");
+    fs::copy(&guest.kernel, &kernel_copy).expect("restore kernel");
+
+    // 2. Crashed node failure: disk wipe rolled back so ordinary restart keeps /data/sentinel.
+    fail_sess.crash("srv").expect("crash srv");
+    fs::remove_file(&kernel_copy).expect("remove kernel to force crashed ReplaceNode boot error");
+    assert!(
+        fail_sess.replace_node("srv").is_err(),
+        "crashed ReplaceNode must fail when kernel cannot be loaded"
+    );
+    assert_eq!(
+        fail_sess.status().expect("status after failed replace").nodes[0].incarnation,
+        0
+    );
+    fs::copy(&guest.kernel, &kernel_copy).expect("restore kernel");
+    fail_sess.restart("srv").expect("ordinary restart after failed ReplaceNode");
+    let _ = fail_sess
+        .advance(Some(250_000_000), None, None)
+        .expect("advance after rollback restart");
+    let (rb_lines, _) = fail_sess
+        .logs("srv", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("logs after rollback restart");
+    let rb_boot = rb_lines
+        .join("\n")
+        .lines()
+        .rfind(|l| l.starts_with("REP_BOOT "))
+        .expect("rollback boot line")
+        .to_string();
+    assert_eq!(
+        parse_field(&rb_boot, "sentinel="),
+        "inc-0-boot-1",
+        "failed ReplaceNode must roll back disk wipe so ordinary restart keeps /data/sentinel: {rb_lines:?}"
+    );
+    assert_eq!(parse_field(&rb_boot, "env_inc="), "0");
+
+    // Regression test (#8328): repeated live fast replacements without external
+    // checkpoints must reclaim outgoing template VMs instead of leaking one
+    // parked VM per replacement.
+    let tmp_retain = TempHome::new("replace-fast-no-vm-leak");
+    let mut retain_spec = done_spec.clone();
+    retain_spec.name = "replace-fast-retain".into();
+    retain_spec.nodes[0].command = vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()];
+    let retain_src = serde_json::to_string(&retain_spec).expect("serialize retain spec");
+    let mut retain_prep = prepare_cluster(
+        &tmp_retain.home,
+        &guest,
+        &retain_spec,
+        PathBuf::from(".").as_path(),
+        &retain_src,
+        &opts,
+    )
+    .expect("prepare retain cluster");
+    retain_prep.cluster_config.parallel = false;
+    let mut retain_cl =
+        Cluster::boot(retain_prep.cluster_config, DirtyLog::On).expect("boot retain cluster");
+    let mut retain_obs = CaptureObserver {
+        records: vec![Vec::new()],
+        net: Vec::new(),
+    };
+    let _ = retain_cl
+        .run(&mut retain_obs, Some(40_000_000), None)
+        .expect("warm retain cluster");
+    for expected_inc in 1..=3u32 {
+        retain_cl
+            .apply_fault_now(
+                &falsim_vmm::net::FaultKind::ReplaceNode { node: 0 },
+                &mut retain_obs,
+            )
+            .expect("live fast ReplaceNode");
+        assert_eq!(retain_cl.node_incarnation(0), expected_inc);
+        assert_eq!(
+            retain_cl.local_parked_vm_count(),
+            0,
+            "live fast replacement {expected_inc} must not leak outgoing template VMs into parked_machines"
+        );
+        let _ = retain_cl
+            .run(&mut retain_obs, Some(20_000_000), None)
+            .expect("advance after live fast ReplaceNode");
+    }
+
+    // Regression test (#8332): failed branch_in_place rollback on a crashed
+    // local node preserves the prior switch replacement count.
+    let tmp_br = TempHome::new("replace-branch-rollback-count");
+    let br_kernel = tmp_br.dir.join("kernel-ephemeral");
+    fs::copy(&guest.kernel, &br_kernel).expect("copy branch kernel");
+    let br_guest = Guest {
+        kernel: br_kernel.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+    };
+    let mut br_prep = prepare_cluster(
+        &tmp_br.home,
+        &br_guest,
+        &retain_spec,
+        PathBuf::from(".").as_path(),
+        &retain_src,
+        &cold_opts,
+    )
+    .expect("prepare branch rollback cluster");
+    br_prep.cluster_config.parallel = false;
+    let mut br_cl =
+        Cluster::boot(br_prep.cluster_config, DirtyLog::On).expect("boot branch rollback cluster");
+    let mut br_obs = CaptureObserver {
+        records: vec![Vec::new()],
+        net: Vec::new(),
+    };
+    br_cl
+        .apply_fault_now(
+            &falsim_vmm::net::FaultKind::ReplaceNode { node: 0 },
+            &mut br_obs,
+        )
+        .expect("initial ReplaceNode");
+    br_cl
+        .apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut br_obs)
+        .expect("crash replaced node");
+    assert_eq!(
+        br_cl
+            .current_outcome(ClusterStop::Completed)
+            .replacements,
+        1
+    );
+    fs::remove_file(&br_kernel).expect("remove kernel for branch rollback");
+    let mut bad_branch = falsim_vmm::cluster::BranchConfig::default();
+    bad_branch.faults.push(falsim_vmm::net::FaultKind::ReplaceNode { node: 0 });
+    assert!(
+        br_cl.branch_in_place(&bad_branch).is_err(),
+        "branch_in_place with missing kernel must fail"
+    );
+    assert_eq!(
+        br_cl
+            .current_outcome(ClusterStop::Completed)
+            .replacements,
+        1,
+        "failed branch_in_place rollback must preserve prior replacement count"
+    );
+    assert_eq!(br_cl.node_incarnation(0), 1);
+
+    // Regression test (#8341): retrying a mixed timed batch where a scripted
+    // Partition commits before a nemesis ReplaceNode fails (missing kernel)
+    // must commit a single coordinator step so CompareMachine::Every replay
+    // matches bit-for-bit.
+    let tmp_retry = TempHome::new("replace-mixed-batch-retry-replay");
+    let retry_kernel = tmp_retry.dir.join("kernel-ephemeral");
+    fs::copy(&guest.kernel, &retry_kernel).expect("copy retry kernel");
+    let retry_guest = Guest {
+        kernel: retry_kernel.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+    };
+    let retry_spec = ClusterSpecFile {
+        name: "replace-mixed-retry".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: vec![FaultSpecFile {
+            at_ms: 80,
+            kind: "partition".into(),
+            groups: vec![vec!["n0".into()], vec!["n1".into()]],
+            blocked: Vec::new(),
+            node: None,
+        }],
+        nemesis: Some(falsim_trace::cluster::NemesisSpecFile {
+            tick_ms: 80,
+            partition_prob_ppm: 0,
+            asymmetric_partition_prob_ppm: 0,
+            heal_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            restart_prob_ppm: 0,
+            replace_prob_ppm: 1_000_000,
+            max_crashed: 1,
+            clog_prob_ppm: 0,
+            pause_prob_ppm: 0,
+            clock_step_prob_ppm: 0,
+            max_clock_step_ms: 0,
+            clock_drift_prob_ppm: 0,
+            max_clock_drift_ppm: 0,
+            protect_nodes: Vec::new(),
+        }),
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![
+            node_spec("n0", "10.0.0.1", "service", "sleep 2", 0, 0),
+            node_spec("n1", "10.0.0.2", "service", "sleep 2", 0, 0),
+        ],
+    };
+    let mut retry_opts = cold_opts.clone();
+    retry_opts.nemesis_enabled = true;
+    let mut retry_sess = ClusterSession::start(
+        tmp_retry.home.clone(),
+        &retry_guest,
+        &retry_spec,
+        PathBuf::from(".").as_path(),
+        &retry_opts,
+    )
+    .expect("start mixed-batch retry session");
+    let _ = retry_sess
+        .advance(Some(40_000_000), None, None)
+        .expect("advance before 80ms batch");
+    fs::remove_file(&retry_kernel).expect("remove kernel before 80ms batch");
+    assert!(
+        retry_sess.advance(Some(80_000_000), None, None).is_err(),
+        "80ms mixed Partition + nemesis ReplaceNode batch must fail without kernel"
+    );
+    fs::copy(&guest.kernel, &retry_kernel).expect("restore kernel for retry");
+    let _ = retry_sess
+        .advance(Some(120_000_000), None, None)
+        .expect("retry advance after restoring kernel");
+    let retry_run = retry_sess.finish(None, None).expect("finish retried run");
+    let retry_replayed = retry_run
+        .replay(&tmp_retry.home, CompareMachine::Every)
+        .expect("replay retried mixed-batch run");
+    assert!(
+        retry_replayed.identical,
+        "retried mixed-batch run must replay bit-for-bit: {retry_replayed:?}"
+    );
+    let retry_net = retry_run.net_events().expect("retry net events");
+    assert!(retry_net.iter().any(|e| matches!(e, NetEvent::Partition { ns: 80_000_000, .. })));
+    assert!(retry_net.iter().any(|e| matches!(e, NetEvent::NodeReplace { ns: 80_000_000, .. })));
+}
+
+/// Verifies first-class heterogeneous / mixed-version per-node rootfs clusters:
+/// - `host-a` boots build `v1` rootfs and `host-b` boots build `v2` rootfs (as
+///   distinct `.erofs` images when `mkfs.erofs` is installed, else distinct dirs).
+/// - Fast pre-mount restart (`RestartTemplate`) and `ReplaceNode` keep each
+///   node's rootfs isolated (never sharing templates across nodes).
+/// - `ClusterRun::record` + `replay(CompareMachine::Every)` matches bit-for-bit.
+/// - `explore_cluster_spec` with `sites_from: [v1_bin, v2_bin]` reaches probes,
+///   max-probes, BUGGIFY sites, and SanCov edges cleanly across both builds.
+#[test]
+fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
+    let has_clang = std::process::Command::new(&clang)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let cc = if has_clang {
+        clang.clone()
+    } else {
+        std::env::var("CC").unwrap_or_else(|_| "cc".into())
+    };
+    if !std::process::Command::new(&cc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skipped: no C compiler ({cc}) available");
+        return;
+    }
+
+    let tmp = TempHome::new("mixed-version-rootfs");
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sdk = repo.join("sdk/c");
+    let src = repo.join("crates/falsim-core/tests/guest/mixed_rootfs_node.c");
+    let has_erofs = std::process::Command::new("mkfs.erofs")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let build_root = |ver: u32| -> (PathBuf, PathBuf) {
+        let root_dir = tmp.dir.join(format!("root-v{ver}"));
+        fs::create_dir_all(root_dir.join("etc")).expect("mkdir etc");
+        fs::write(root_dir.join("etc/node-version"), format!("rootfs-v{ver}\n"))
+            .expect("write version file");
+        let bin = root_dir.join("mixed_node");
+        let mut cmd = std::process::Command::new(&cc);
+        cmd.args(["-static", "-O2", "-o"])
+            .arg(&bin)
+            .arg(format!("-DMIXED_NODE_VER={ver}"))
+            .arg("-I")
+            .arg(&sdk)
+            .arg(&src);
+        if has_clang {
+            cmd.args([
+                "-fsanitize-coverage=inline-8bit-counters,pc-table",
+                "-fno-sanitize-link-runtime",
+            ])
+            .arg(format!("-Wl,-T,{}", sdk.join("falsim-cov.ld").display()))
+            .arg(sdk.join("falsim-cov.c"));
+        }
+        let st = cmd.status().expect("compile mixed_rootfs_node.c");
+        assert!(st.success(), "failed to compile mixed_rootfs_node v{ver}");
+
+        if has_erofs {
+            let img = tmp.dir.join(format!("root-v{ver}.erofs"));
+            let st = std::process::Command::new("mkfs.erofs")
+                .args(["-T", "0", "-U", "00000000-0000-0000-0000-000000000000"])
+                .arg(&img)
+                .arg(&root_dir)
+                .status()
+                .expect("run mkfs.erofs");
+            assert!(st.success(), "mkfs.erofs failed for v{ver}");
+            (img, bin)
+        } else {
+            (root_dir, bin)
+        }
+    };
+
+    let (root_v1, bin_v1) = build_root(1);
+    let (root_v2, bin_v2) = build_root(2);
+
+    let make_node = |name: &str, ip: &str, root: &PathBuf, loops: &str| {
+        let mut n = node_spec(name, ip, "service", "", 0, 0);
+        n.root = Some(root.clone());
+        n.command = vec!["/mixed_node".into(), loops.into()];
+        n.disk_mib = Some(16);
+        n.disk_mount = Some("/data".into());
+        n
+    };
+
+    // 1. Record + replay with per-node fast_restart + ReplaceNode across heterogeneous roots.
+    let spec = ClusterSpecFile {
+        name: "mixed-version-replay".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 80,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("host-a".into()),
+            },
+            FaultSpecFile {
+                at_ms: 140,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("host-a".into()),
+            },
+            FaultSpecFile {
+                at_ms: 160,
+                kind: "replace_node".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("host-b".into()),
+            },
+        ],
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![
+            make_node("host-a", "10.0.0.1", &root_v1, "6"),
+            make_node("host-b", "10.0.0.2", &root_v2, "6"),
+        ],
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize mixed spec");
+    let opts = ClusterRunOptions {
+        seed: 123,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        fast_restart: Some(true),
+        ..ClusterRunOptions::default()
+    };
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare mixed cluster");
+    let recorded = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record mixed cluster");
+    let replayed = recorded
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay mixed cluster");
+    assert!(
+        replayed.identical,
+        "mixed-version cluster replay diverged: {replayed:?}"
+    );
+
+    // Regression test (#8334): flipping only the outer manifest `root_blk` bit
+    // must be rejected by public `ClusterRun::replay` (parity with GC/prune).
+    let mut bad_root_run = recorded.clone();
+    bad_root_run.manifest.nodes[0].root_blk = !bad_root_run.manifest.nodes[0].spec.job.root_blk;
+    assert!(
+        bad_root_run.replay(&tmp.home, CompareMachine::Never).is_err(),
+        "ClusterRun::replay must reject mismatched manifest root_blk"
+    );
+
+    let out_a = node_stdout_text(&recorded, "host-a");
+    let out_b = node_stdout_text(&recorded, "host-b");
+    let a_boots: Vec<&str> = out_a
+        .lines()
+        .filter(|l| l.starts_with("MIXED_BOOT "))
+        .collect();
+    let b_boots: Vec<&str> = out_b
+        .lines()
+        .filter(|l| l.starts_with("MIXED_BOOT "))
+        .collect();
+    assert_eq!(a_boots.len(), 2, "host-a expected 2 boots:\n{out_a}");
+    assert!(
+        a_boots.iter().all(|l| *l == "MIXED_BOOT bin=v1 rootfs=rootfs-v1 inc=0"),
+        "host-a must stay on v1 rootfs across fast restart: {a_boots:?}"
+    );
+    assert_eq!(b_boots.len(), 2, "host-b expected 2 boots:\n{out_b}");
+    assert_eq!(b_boots[0], "MIXED_BOOT bin=v2 rootfs=rootfs-v2 inc=0");
+    assert_eq!(b_boots[1], "MIXED_BOOT bin=v2 rootfs=rootfs-v2 inc=1");
+
+    // 2. Per-node SanCov, probes, max_probes, BUGGIFY, sites_in_elf, and warm
+    //    checkpoint/rewind branching across both heterogeneous rootfs builds.
+    let sites_v1 = falsim_core::coverage::sites_in_elf(&fs::read(&bin_v1).expect("read v1"))
+        .expect("sites_in_elf v1");
+    let sites_v2 = falsim_core::coverage::sites_in_elf(&fs::read(&bin_v2).expect("read v2"))
+        .expect("sites_in_elf v2");
+    assert!(sites_v1.iter().any(|(k, n)| (*k & 1) != 0 && n == "mixed.v1_only"));
+    assert!(sites_v1.iter().any(|(k, n)| (*k & 4) != 0 && n == "mixed.v1_max"));
+    assert!(sites_v2.iter().any(|(k, n)| (*k & 1) != 0 && n == "mixed.v2_only"));
+    assert!(sites_v2.iter().any(|(k, n)| (*k & 4) != 0 && n == "mixed.v2_max"));
+
+    let explore_spec = ClusterSpecFile {
+        name: "mixed-version-explore".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(1_500),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![
+            make_node("host-a", "10.0.0.1", &root_v1, "4"),
+            make_node("host-b", "10.0.0.2", &root_v2, "4"),
+        ],
+    };
+    let explore_src = serde_json::to_string(&explore_spec).expect("serialize explore spec");
+    let explore_prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &explore_spec,
+        PathBuf::from(".").as_path(),
+        &explore_src,
+        &opts,
+    )
+    .expect("prepare mixed explore cluster");
+    let mut cl = Cluster::boot(explore_prep.cluster_config.clone(), DirtyLog::On)
+        .expect("boot mixed explore cluster");
+    let mut warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cl
+        .run(&mut warm_obs, Some(40_000_000), None)
+        .expect("warm mixed cluster");
+    let warm_cp = cl.checkpoint().expect("warm checkpoint");
+
+    // Branch 1: BUGGIFY enabled + nemesis with ReplaceNode across both builds.
+    let branch_cfg = falsim_vmm::cluster::BranchConfig {
+        seed: 700,
+        schedule: 1,
+        fault_window: 40_000_000..u64::MAX,
+        buggify_enabled: true,
+        nemesis: Some(falsim_vmm::net::NemesisConfig {
+            tick_ns: 80_000_000,
+            crash_prob_ppm: 100_000,
+            restart_prob_ppm: 300_000,
+            replace_prob_ppm: 250_000,
+            max_crashed: 1,
+            eligible_nodes: vec![0, 1],
+            ..falsim_vmm::net::NemesisConfig::default()
+        }),
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let mut obs_b1 = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cl
+        .rewind_with_branch(warm_cp, &branch_cfg)
+        .expect("rewind branch 1");
+    let _ = cl.run(&mut obs_b1, None, None).expect("run branch 1");
+
+    let covs = cl.coverage().expect("read branch 1 coverage");
+    let cov_a = covs[0].as_ref().expect("host-a coverage");
+    let cov_b = covs[1].as_ref().expect("host-b coverage");
+    assert!(cov_a.probes().contains_key("mixed.v1_only"), "host-a missing v1 probe: {:?}", cov_a.probes());
+    assert!(cov_a.probes().contains_key("mixed.shared"));
+    assert!(!cov_a.probes().contains_key("mixed.v2_only"), "host-a must not see v2 probe");
+    assert!(cov_a.max_probes().get("mixed.v1_max").copied().unwrap_or(0) >= 1);
+
+    assert!(cov_b.probes().contains_key("mixed.v2_only"), "host-b missing v2 probe: {:?}", cov_b.probes());
+    assert!(cov_b.probes().contains_key("mixed.shared"));
+    assert!(!cov_b.probes().contains_key("mixed.v1_only"), "host-b must not see v1 probe");
+    assert!(cov_b.max_probes().get("mixed.v2_max").copied().unwrap_or(0) >= 2);
+
+    if has_clang {
+        assert_eq!(cov_a.stats.sancov_modules, 1, "host-a sancov_modules");
+        assert_eq!(cov_b.stats.sancov_modules, 1, "host-b sancov_modules");
+        assert!(cov_a.edges_reached() > 0, "host-a must record SanCov edges");
+        assert!(
+            cov_b.edges_reached() > cov_a.edges_reached(),
+            "v2 binary with extra branches must record more SanCov edges than v1 even at identical /mixed_node path: v1={} v2={}",
+            cov_a.edges_reached(),
+            cov_b.edges_reached()
+        );
+    }
+
+    // Branch 2: rewind back to warm_cp and inject explicit ReplaceNode on host-a;
+    // verify host-a stays on v1 rootfs with inc=1 and host-b stays on v2 with inc=0.
+    let mut branch2 = falsim_vmm::cluster::BranchConfig {
+        seed: 701,
+        schedule: 2,
+        fault_window: 40_000_000..u64::MAX,
+        buggify_enabled: false,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    branch2.delayed_faults.push((
+        20_000_000,
+        falsim_vmm::net::FaultKind::ReplaceNode { node: 0 },
+    ));
+    let _ = cl
+        .rewind_with_branch(warm_cp, &branch2)
+        .expect("rewind branch 2");
+    assert_eq!(cl.node_incarnation(0), 0);
+    assert_eq!(cl.node_incarnation(1), 0);
+    let mut obs_b2 = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cl.run(&mut obs_b2, None, None).expect("run branch 2");
+    assert_eq!(cl.node_incarnation(0), 1);
+    assert_eq!(cl.node_incarnation(1), 0);
+}

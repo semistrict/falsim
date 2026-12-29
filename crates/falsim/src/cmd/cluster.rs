@@ -1373,7 +1373,7 @@ fn cmd_explore(
             let sites = falsim_core::coverage::sites_in_elf(&bytes)
                 .with_context(|| format!("parsing falsim_sites from {}", bin.display()))?;
             for (kind, name) in sites {
-                if kind & falsim_vmm::coverage::KIND_PROBE != 0 {
+                if kind & (falsim_vmm::coverage::KIND_PROBE | falsim_vmm::coverage::KIND_MAX) != 0 {
                     known_probes.push(name);
                 }
             }
@@ -2857,6 +2857,7 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::Heal { ns }
         | NetEvent::NodeCrash { ns, .. }
         | NetEvent::NodeRestart { ns, .. }
+        | NetEvent::NodeReplace { ns, .. }
         | NetEvent::LinkUpdated { ns, .. }
         | NetEvent::Clog { ns, .. }
         | NetEvent::Unclog { ns, .. }
@@ -2882,6 +2883,7 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         }
         NetEvent::NodeCrash { node: n, .. }
         | NetEvent::NodeRestart { node: n, .. }
+        | NetEvent::NodeReplace { node: n, .. }
         | NetEvent::NodePause { node: n, .. }
         | NetEvent::NodeResume { node: n, .. }
         | NetEvent::ClockStep { node: n, .. }

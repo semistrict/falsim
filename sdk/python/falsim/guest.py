@@ -33,7 +33,15 @@ import socket
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
-from .cov import buggify, probe, probe_max, probe_min, state_clear, state_tag
+from .cov import (
+    buggify,
+    node_incarnation,
+    probe,
+    probe_max,
+    probe_min,
+    state_clear,
+    state_tag,
+)
 from .types import ClusterError
 
 __all__ = [
@@ -41,6 +49,7 @@ __all__ = [
     "barrier",
     "buggify",
     "meta",
+    "node_incarnation",
     "probe",
     "probe_max",
     "probe_min",

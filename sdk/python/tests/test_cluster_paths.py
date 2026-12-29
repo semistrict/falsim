@@ -38,6 +38,7 @@ def _import_cluster():
         pb2.MinimizeReproducerRequest = _Msg
         pb2.OpenInspectionRequest = _Msg
         pb2.ForwardSpecMsg = _Msg
+        pb2.NodeRequest = _Msg
         proto_pkg.cluster_pb2 = pb2
 
         grpc_mod = types.ModuleType("falsim.grpc_client")
@@ -565,6 +566,83 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             )
             with self.assertRaises(self.cluster_mod.ClusterError):
                 asyncio.run(c.explore(spec_path=spec_path, backend="hotbed"))
+
+    def test_replace_node_rpc_and_nemesis_replace_prob_ppm(self) -> None:
+        from falsim.types import Nemesis
+
+        # Legacy positional signature must keep max_crashed at index 5 and replace_prob_ppm at 0.
+        nem_pos = Nemesis(100, 0, 0, 0, 0, 0)
+        self.assertEqual(nem_pos.max_crashed, 0)
+        self.assertEqual(nem_pos.replace_prob_ppm, 0)
+
+        # Default Nemesis omits replace_prob_ppm so legacy specs remain unchanged.
+        nem_default = Nemesis(crash_prob_ppm=50_000).to_dict()
+        self.assertNotIn("replace_prob_ppm", nem_default)
+
+        nem_replace = Nemesis(replace_prob_ppm=25_000, max_crashed=1).to_dict()
+        self.assertEqual(nem_replace["replace_prob_ppm"], 25_000)
+
+        seen: list[str] = []
+
+        class _FakeStub:
+            async def ReplaceNode(self, req):
+                seen.append(req.node)
+                return SimpleNamespace(
+                    boot_count=2,
+                    incarnation=1,
+                    cluster_ns=123_000,
+                    cluster_step=45,
+                )
+
+        class _FakeGrpc:
+            is_local_target = True
+
+            async def invoke(self, fn):
+                return await fn(_FakeStub())
+
+        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+        c._grpc = _FakeGrpc()
+        c._started = True
+
+        res = asyncio.run(c.replace_node("host-a"))
+        self.assertEqual(
+            res,
+            {
+                "boot_count": 2,
+                "incarnation": 1,
+                "cluster_ns": 123_000,
+                "cluster_step": 45,
+            },
+        )
+        self.assertEqual(seen, ["host-a"])
+
+        from falsim.node import NodeHandle
+
+        h = NodeHandle(c, "host-b")
+        res_h = asyncio.run(h.replace_node())
+        self.assertEqual(res_h["incarnation"], 1)
+        self.assertEqual(res_h["boot_count"], 2)
+        self.assertEqual(seen, ["host-a", "host-b"])
+
+    def test_heterogeneous_per_node_roots_preserve_uris_and_resolve_local_erofs(self) -> None:
+        cwd = os.getcwd()
+
+        class _FakeGrpc:
+            is_local_target = True
+
+        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+        c._grpc = _FakeGrpc()
+        c._nodes = []
+        c._started = False
+
+        c.add_node("host-a", ["/app/srv"], root="cladefs-snap://fsnap-v1", root_hash="h1")
+        c.add_node("host-b", ["/app/srv"], root="./builds/v2.erofs")
+        c.add_node("host-c", ["/app/srv"], root="nbd+unix:///run/hotbed/v3.nbd")
+
+        self.assertEqual(c._nodes[0]["root"], "cladefs-snap://fsnap-v1")
+        self.assertEqual(c._nodes[0]["root_hash"], "h1")
+        self.assertEqual(c._nodes[1]["root"], os.path.join(cwd, "./builds/v2.erofs"))
+        self.assertEqual(c._nodes[2]["root"], "nbd+unix:///run/hotbed/v3.nbd")
 
 
 if __name__ == "__main__":

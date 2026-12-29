@@ -198,11 +198,16 @@ class HotbedBackendTests(unittest.TestCase):
     def test_extract_probe_sites_from_elf_matches_section_format(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             elf_path = Path(tmp) / "guest-bin"
-            # kind 1 = probe, kind 2 = buggify (excluded from probe list)
+            # kind 1 = probe, kind 2 = buggify (excluded), kind 4 = max probe (included)
             elf_path.write_bytes(
-                _build_minimal_elf_with_sites(b"\x01alpha\x00\x02bug_site\x00\x01beta\x00\x01alpha\x00")
+                _build_minimal_elf_with_sites(
+                    b"\x01alpha\x00\x02bug_site\x00\x04max_depth\x00\x01beta\x00\x01alpha\x00"
+                )
             )
-            self.assertEqual(extract_probe_sites_from_elf(elf_path), ["alpha", "beta"])
+            self.assertEqual(
+                extract_probe_sites_from_elf(elf_path),
+                ["alpha", "beta", "max_depth"],
+            )
 
             bad_path = Path(tmp) / "not-elf"
             bad_path.write_bytes(b"#!/bin/sh\n")

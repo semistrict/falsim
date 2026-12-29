@@ -102,6 +102,10 @@ class NodeHandle:
     async def restart(self) -> Dict[str, Any]:
         return await self._cluster.restart(self.name)
 
+    async def replace_node(self) -> Dict[str, Any]:
+        """Permanently replaces this node with a fresh empty disk and incremented incarnation."""
+        return await self._cluster.replace_node(self.name)
+
     async def coverage(self) -> Dict[str, Any]:
         """This node's coverage so far, read from its coverage region (see
         :meth:`Cluster.coverage`)."""

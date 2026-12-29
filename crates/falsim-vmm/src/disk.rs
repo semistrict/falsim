@@ -955,6 +955,12 @@ impl BackingFile {
 ///
 /// Shares unmodified 4 MiB L2 block-table leaves, CoW free-slot bitmap leaves,
 /// and its backing-file generation via [`Arc`], holding a pin on `log_len` so
+/// Pre-allocated empty backing file for transactional [`VirtualDisk::commit_wipe`].
+#[derive(Debug)]
+pub struct StagedDiskWipe {
+    backing: Arc<BackingFile>,
+}
+
 /// slots needed by this checkpoint are never overwritten or truncated while it
 /// stays alive.
 #[derive(Clone, Debug)]
@@ -2441,6 +2447,43 @@ impl VirtualDisk {
             }
         }
         Ok(true)
+    }
+
+    /// Fallibly pre-allocates a fresh backing file generation for a
+    /// transactional [`VirtualDisk::commit_wipe`] without mutating live disk
+    /// state.
+    pub fn stage_wipe(&self) -> Result<StagedDiskWipe> {
+        let backing = BackingFile::create(self.owner_id, self.spill_dir.as_deref())?;
+        Ok(StagedDiskWipe { backing })
+    }
+
+    /// Infallibly swaps in a pre-allocated [`StagedDiskWipe`], resetting all
+    /// base-image fallthrough, committed blocks, dirty volatile sectors, and
+    /// disk counters while preserving capacity, faults, `rng_state`, and every
+    /// existing [`DiskCheckpoint`] handle (so `rewind(&cp)` can restore
+    /// pre-wipe sectors intact, including on transactional rollback).
+    pub fn commit_wipe(&mut self, staged: StagedDiskWipe) {
+        self.backing = staged.backing;
+        self.base = None;
+        self.log_len = 0;
+        self.free_bitmap = FreeSlotBitmap::default();
+        self.committed = BlockMap::default();
+        self.dirty = Arc::new(BTreeMap::new());
+        self.dirty_sector_count = 0;
+        self.stats = DiskStats {
+            capacity_bytes: self.capacity_bytes,
+            ..DiskStats::default()
+        };
+    }
+
+    /// Replaces the disk's contents with a fresh all-zero disk of the exact
+    /// same capacity (`ReplaceNode` / permanent pod replacement semantics),
+    /// clearing any base image fallthrough, committed blocks, and dirty
+    /// volatile sectors.
+    pub fn wipe(&mut self) -> Result<()> {
+        let staged = self.stage_wipe()?;
+        self.commit_wipe(staged);
+        Ok(())
     }
 
     /// Captures a fast, zero-byte-copy in-memory checkpoint sharing all
@@ -5191,6 +5234,97 @@ mod tests {
         assert!(fresh.read_sectors(0, &mut blk_buf).unwrap());
         assert_eq!(blk_buf, [0x77u8; BLOCK_SIZE]);
         fresh.assert_invariants();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wipe_clears_committed_dirty_and_base_and_rewinds_to_pre_wipe_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-disk-wipe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.img");
+        let mut base_bytes = vec![0u8; BLOCK_SIZE * 4];
+        base_bytes[..BLOCK_SIZE].fill(0xAA);
+        base_bytes[BLOCK_SIZE..BLOCK_SIZE * 2].fill(0xBB);
+        fs::write(&base_path, &base_bytes).unwrap();
+
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: (BLOCK_SIZE * 64) as u64,
+            base_image: Some(base_path),
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .expect("open disk with base image");
+
+        // Write committed block 2 and dirty block 3 on top of base blocks 0..2.
+        assert!(disk.write_sectors(2 * SECTORS_PER_BLOCK, &[0xCCu8; BLOCK_SIZE], false).unwrap());
+        disk.flush().unwrap();
+        assert!(disk.write_sectors(3 * SECTORS_PER_BLOCK, &[0xDDu8; BLOCK_SIZE], false).unwrap());
+
+        let faults = DiskFaultConfig {
+            io_error_ppm: 1234,
+            read_latency_us: 5000,
+            write_latency_us: 7000,
+            ..DiskFaultConfig::default()
+        };
+        disk.set_faults(faults);
+        let cp_before = disk.checkpoint();
+        let cap_before = disk.capacity_bytes();
+
+        // Wipe simulates permanent pod replacement: fresh empty disk of same capacity.
+        disk.wipe().expect("wipe disk");
+        assert_eq!(disk.capacity_bytes(), cap_before);
+        assert_eq!(disk.faults(), faults);
+        assert_eq!(disk.stats().committed_blocks, 0);
+        assert_eq!(disk.stats().dirty_sectors, 0);
+        disk.assert_invariants();
+
+        // Every former base, committed, and dirty block must read back as zero.
+        let mut buf = [0xFFu8; BLOCK_SIZE];
+        for blk in 0..4u64 {
+            assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
+            assert_eq!(buf, [0u8; BLOCK_SIZE], "block {blk} must be zero after wipe");
+        }
+
+        // New post-wipe writes work and can be checkpointed independently.
+        assert!(disk.write_sectors(0, &[0xEEu8; BLOCK_SIZE], true).unwrap());
+        let cp_after = disk.checkpoint();
+
+        // Rewinding past the wipe restores base, committed, and dirty blocks intact.
+        disk.rewind(&cp_before);
+        disk.assert_invariants();
+        for (blk, expected) in [(0u64, 0xAAu8), (1, 0xBB), (2, 0xCC), (3, 0xDD)] {
+            assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
+            assert_eq!(buf, [expected; BLOCK_SIZE], "block {blk} mismatch after pre-wipe rewind");
+        }
+
+        // Rewinding forward to the post-wipe checkpoint restores post-wipe state.
+        disk.rewind(&cp_after);
+        disk.assert_invariants();
+        assert!(disk.read_sectors(0, &mut buf).unwrap());
+        assert_eq!(buf, [0xEEu8; BLOCK_SIZE]);
+        for blk in 1..4u64 {
+            assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
+            assert_eq!(buf, [0u8; BLOCK_SIZE]);
+        }
+
+        // Transactional stage_wipe failure (e.g. spill_dir points to a regular file ->
+        // ENOTDIR even under root) must leave live disk state completely untouched
+        // and post-error usable (#8297).
+        let not_a_dir = dir.join("not-a-dir");
+        fs::write(&not_a_dir, b"file").unwrap();
+        disk.spill_dir = Some(not_a_dir);
+        let stats_before_err = disk.stats();
+        assert!(disk.stage_wipe().is_err());
+        assert_eq!(disk.stats(), stats_before_err);
+        assert!(disk.read_sectors(0, &mut buf).unwrap());
+        assert_eq!(buf, [0xEEu8; BLOCK_SIZE]);
+        disk.assert_invariants();
 
         let _ = fs::remove_dir_all(&dir);
     }

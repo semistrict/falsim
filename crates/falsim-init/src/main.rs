@@ -813,6 +813,59 @@ fn default_libvoidstar(root: &Path, env: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+/// Reads the permanent node replacement incarnation counter (`HDR_NODE_INCARNATION`,
+/// offset 116) from `/dev/falsim-cov` (or `/dev/falsum-cov`) if a valid v3
+/// coverage region is present. Invoked right before spawning the guest process
+/// (after `Mark::PreMount`) so both fast-restart template rewinds and cold boots
+/// expose the updated `FALSIM_NODE_INCARNATION` environment variable.
+fn read_node_incarnation() -> Option<u32> {
+    use std::os::fd::AsRawFd;
+
+    const COV_MAGIC: [u8; 4] = *b"FCOV";
+    const COV_VERSION: u32 = 3;
+    const COV_VERSION_OFF: usize = 4;
+    const COV_INCARNATION_OFF: usize = 116;
+    const PAGE_LEN: usize = 4096;
+
+    let file = File::open("/dev/falsim-cov")
+        .or_else(|_| File::open("/dev/falsum-cov"))
+        .ok()?;
+    // SAFETY: read-only shared mapping of the first 4 KiB header page of the
+    // coverage region, unmapped immediately before returning.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE_LEN,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    // SAFETY: `mmap` succeeded for `PAGE_LEN` readable bytes.
+    let page = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), PAGE_LEN) };
+    let val = if page[..4] == COV_MAGIC
+        && u32::from_le_bytes(page[COV_VERSION_OFF..COV_VERSION_OFF + 4].try_into().ok()?)
+            == COV_VERSION
+    {
+        Some(u32::from_le_bytes(
+            page[COV_INCARNATION_OFF..COV_INCARNATION_OFF + 4]
+                .try_into()
+                .ok()?,
+        ))
+    } else {
+        None
+    };
+    // SAFETY: `ptr` was returned by `mmap` with length `PAGE_LEN`.
+    unsafe {
+        libc::munmap(ptr, PAGE_LEN);
+    }
+    val
+}
+
 /// Runs the job and reaps every process until its main process exits,
 /// then stops the rest. Returns the main process's wait status.
 fn spawn_and_reap(job: &Job, root: &str, swcount_active: bool) -> Result<i32> {
@@ -839,6 +892,11 @@ fn spawn_and_reap(job: &Job, root: &str, swcount_active: bool) -> Result<i32> {
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
+    if !job.env.iter().any(|(k, _)| k == "FALSIM_NODE_INCARNATION")
+        && let Some(incarnation) = read_node_incarnation()
+    {
+        cmd.env("FALSIM_NODE_INCARNATION", incarnation.to_string());
+    }
 
     // In the child: into the job's own namespaces when it has any, then
     // into the root, then the working directory, then the job's identity,
