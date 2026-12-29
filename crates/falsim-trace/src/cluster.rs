@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ebpf::EbpfSpec;
 use crate::machine::{ClockSource, CpuModel};
 use crate::manifest::{RunId, Spec};
 use crate::verdict::Verdict;
@@ -77,6 +78,10 @@ pub struct ClusterSpecFile {
     /// trigger high-priority targeted fault forks during `falsim cluster explore`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_probes: Vec<String>,
+    /// Cluster-wide declarative eBPF tracing & invariant detection programs
+    /// attached by `falsim-init` on every node (merged before each node's `ebpf`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebpf: Vec<EbpfSpec>,
     pub nodes: Vec<NodeSpecFile>,
 }
 
@@ -350,6 +355,10 @@ pub struct NodeSpecFile {
     /// (mirrors Docker Compose `extra_hosts`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_hosts: Vec<String>,
+    /// Declarative or precompiled eBPF programs attached by `falsim-init`
+    /// before this node's command starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebpf: Vec<EbpfSpec>,
 }
 
 /// An inline file written into a node's filesystem before its command starts.

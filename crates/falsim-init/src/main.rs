@@ -6,6 +6,8 @@
 //! Nothing here reads the clock or any other source of variation, so the
 //! init is as deterministic as the rest of the guest.
 
+mod ebpf;
+
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -300,11 +302,13 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
+    let ebpf_guards = ebpf::load_and_attach(&job.ebpf)?;
+
     if let Some(program) = &job.boot {
-        return boot(program, &job, root, swcount_active);
+        return boot(program, &job, root, swcount_active, ebpf_guards);
     }
     mark(&Mark::Start);
-    finish(&job, root, swcount_active)
+    finish(&job, root, swcount_active, ebpf_guards)
 }
 
 /// Checks `/dev/falsim-swcount` for `SWCOUNT_FLAG_ACTIVE` and, when enabled,
@@ -348,8 +352,17 @@ fn setup_swcount() -> Result<bool> {
 }
 
 /// Runs the job to its end, then reports its outputs and its status.
-fn finish(job: &Job, root: &str, swcount_active: bool) -> Result<()> {
+fn finish(
+    job: &Job,
+    root: &str,
+    swcount_active: bool,
+    ebpf_guards: ebpf::EbpfAttachments,
+) -> Result<()> {
     let status = spawn_and_reap(job, root, swcount_active)?;
+    // Detach eBPF hooks once the workload and all its children are reaped so
+    // post-exit init housekeeping (`nar_hash`, `libc::sync`) never fires user
+    // hooks.
+    drop(ebpf_guards);
     if status == 0 {
         for output in &job.outputs {
             match nar_hash(&within(root, output)) {
@@ -373,7 +386,13 @@ fn finish(job: &Job, root: &str, swcount_active: bool) -> Result<()> {
 /// booted program does not decide when the run ends, and the marks of the
 /// run are the same as without it. Returns only when `program` cannot
 /// start before the fork.
-fn boot(program: &str, job: &Job, root: &str, swcount_active: bool) -> Result<()> {
+fn boot(
+    program: &str,
+    job: &Job,
+    root: &str,
+    swcount_active: bool,
+    ebpf_guards: ebpf::EbpfAttachments,
+) -> Result<()> {
     // The booted program sees init's root, so the job must see it too.
     if root != "/" {
         return Err(format!(
@@ -436,13 +455,16 @@ fn boot(program: &str, job: &Job, root: &str, swcount_active: bool) -> Result<()
             // The orphans of the job come to the helper, not to PID 1.
             // SAFETY: prctl with integer arguments only.
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
-            if let Err(e) = finish(job, root, swcount_active) {
+            if let Err(e) = finish(job, root, swcount_active, ebpf_guards) {
                 eprintln!("falsim-init: {e}");
                 mark(&Mark::Exit { status: 127 << 8 });
             }
             power_off();
         }
         helper => {
+            // The helper process holds the BPF FDs open for the workload's
+            // lifetime; drop PID 1's duplicate references before exec.
+            drop(ebpf_guards);
             // SAFETY: a file descriptor of this process.
             unsafe { libc::close(read_end) };
             mark(&Mark::Helper { pid: helper as u32 });
@@ -2931,6 +2953,7 @@ mod tests {
             net: None,
             disk_mount: None,
             root_blk: false,
+            ebpf: Vec::new(),
         };
         assert_eq!(
             resolve(&job, "/").unwrap(),

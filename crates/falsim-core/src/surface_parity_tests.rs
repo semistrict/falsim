@@ -13,6 +13,9 @@ use falsim_trace::cluster::{
     ClusterSpecFile, DockerBuildSpec, FaultSpecFile, LinkSpecFile, NemesisSpecFile,
     NetworkSpecFile, NodeFileSpec, NodeSpecFile,
 };
+use falsim_trace::ebpf::{
+    EbpfAttach, EbpfCmpOp, EbpfCond, EbpfExpr, EbpfHook, EbpfProgram, EbpfSpec, EbpfStmt,
+};
 use falsim_vmm::{ClockSource, CpuModel};
 
 use crate::cluster_grpc::{ServeDefaults, decode_explore_params_spec, decode_start_params_spec};
@@ -105,6 +108,19 @@ fn full_cluster_spec() -> ClusterSpecFile {
         corpus_in: Some(PathBuf::from("/workspace/corpus-in.json")),
         corpus_out: Some(PathBuf::from("/workspace/corpus-out.json")),
         trigger_probes: vec!["raft.append_entries".to_string(), "syscall:fsync".to_string()],
+        ebpf: vec![EbpfSpec::Program(EbpfProgram {
+            name: Some("cluster-prog".to_string()),
+            track_procs: Vec::new(),
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Fentry {
+                    func: "ksys_sync".to_string(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: "ebpf_cluster_sync".to_string(),
+                }],
+            }],
+        })],
         nodes: vec![
             NodeSpecFile {
                 name: "n1".to_string(),
@@ -147,6 +163,36 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 }],
                 aliases: vec!["primary".to_string()],
                 extra_hosts: vec!["peer.local:10.42.0.11".to_string()],
+                ebpf: vec![
+                    EbpfSpec::Program(EbpfProgram {
+                        name: Some("node-prog".to_string()),
+                        track_procs: vec!["app".to_string()],
+                        hooks: vec![EbpfHook {
+                            attach: EbpfAttach::Fexit {
+                                func: "ext4_buffered_write_iter".to_string(),
+                            },
+                            filter: Some(EbpfCond::And {
+                                conds: vec![
+                                    EbpfCond::ProcEq {
+                                        name: "app".to_string(),
+                                    },
+                                    EbpfCond::Cmp {
+                                        op: EbpfCmpOp::Gt,
+                                        lhs: EbpfExpr::Retval,
+                                        rhs: EbpfExpr::Int { value: 0 },
+                                    },
+                                ],
+                            }),
+                            ops: vec![EbpfStmt::Probe {
+                                name: "ebpf_node_write".to_string(),
+                            }],
+                        }],
+                    }),
+                    EbpfSpec::Object {
+                        name: Some("raw-obj".to_string()),
+                        bytes: b"\x7fELF\x02\x01\x01\x00".to_vec(),
+                    },
+                ],
             },
             NodeSpecFile {
                 name: "n2".to_string(),
@@ -180,6 +226,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+                ebpf: Vec::new(),
             },
         ],
     }
@@ -291,6 +338,16 @@ x-falsim:
   trigger_probes:
     - raft.append_entries
     - syscall:fsync
+  ebpf:
+    - kind: program
+      name: compose-cluster-ebpf
+      hooks:
+        - attach:
+            kind: fentry
+            func: ksys_sync
+          ops:
+            - kind: probe
+              name: ebpf_compose_sync
 services:
   n1:
     command: ["/bin/app", "--serve"]
@@ -324,6 +381,26 @@ services:
         - path: /etc/app.conf
           contents: "mode=deterministic\n"
           mode: 420
+      ebpf:
+        - kind: program
+          name: compose-node-ebpf
+          hooks:
+            - attach:
+                kind: fexit
+                func: vfs_write
+              filter:
+                kind: cmp
+                op: gt
+                lhs:
+                  kind: retval
+                rhs:
+                  kind: int
+                  value: 0
+              ops:
+                - kind: probe_max
+                  name: ebpf_write
+                  value:
+                    kind: retval
   n2:
     image: alpine:3.20
     entrypoint: ["/bin/entrypoint"]
@@ -350,6 +427,7 @@ services:
         spec.trigger_probes,
         vec!["raft.append_entries", "syscall:fsync"]
     );
+    assert_eq!(spec.ebpf.len(), 1);
     assert_eq!(spec.network.subnet.as_deref(), Some("10.42.0.0/24"));
     assert_eq!(spec.network.links.len(), 1);
     assert_eq!(spec.faults.len(), 1);
@@ -380,6 +458,7 @@ services:
     assert!(n1.nested_kvm);
     assert_eq!(n1.aliases, vec!["primary"]);
     assert_eq!(n1.extra_hosts, vec!["peer.local:10.42.0.11"]);
+    assert_eq!(n1.ebpf.len(), 1);
 }
 
 #[test]

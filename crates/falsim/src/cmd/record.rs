@@ -2705,6 +2705,7 @@ fn prepare_image(
         net: None,
         disk_mount: None,
         root_blk,
+        ebpf: Vec::new(),
     };
     let source = Source::Image {
         root: root.display().to_string(),
@@ -2785,6 +2786,7 @@ fn prepare_oci_workload(
         net: None,
         disk_mount: None,
         root_blk: false,
+        ebpf: Vec::new(),
     };
     let source = Source::Image {
         root: resolved.image_path.display().to_string(),
@@ -2951,6 +2953,7 @@ fn prepare_store_command(
         net: None,
         disk_mount: None,
         root_blk: false,
+        ebpf: Vec::new(),
     };
     let source = Source::Store {
         paths: paths.iter().map(|p| p.display().to_string()).collect(),
@@ -3207,6 +3210,7 @@ fn execute(
             .trim()
             .to_string(),
         job: prepared.job.clone(),
+        ebpf_objects: Vec::new(),
     }
     .with_stall_max(machine.stall_max);
     let loudness = if machine.quiet {

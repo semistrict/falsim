@@ -16,6 +16,7 @@ import {
   durationToUs,
   type Duration,
 } from "./duration.js";
+import { normalizeEbpfSpecs, type EbpfInput, type EbpfSpec } from "./ebpf.js";
 import { AsyncGrpcClient, type TunnelReader, type TunnelWriter } from "./grpcClient.js";
 import * as hid from "./hid.js";
 import {
@@ -728,6 +729,7 @@ export interface ClusterOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  ebpf?: EbpfInput;
   corpusIn?: PathInput;
   corpusOut?: PathInput;
   keyframes?: boolean;
@@ -938,6 +940,7 @@ export class Cluster<TNodeName extends string = string> {
   private nemesisEnabled?: boolean;
   private buggifyConfig?: boolean;
   private triggerProbes: string[];
+  private ebpfSpecs: EbpfSpec[];
   private corpusIn?: string;
   private corpusOut?: string;
   private keyframes?: boolean;
@@ -1020,6 +1023,7 @@ export class Cluster<TNodeName extends string = string> {
     this.nemesisEnabled = opts.nemesisEnabled;
     this.buggifyConfig = opts.buggify;
     this.triggerProbes = opts.triggerProbes ? opts.triggerProbes.map(String) : [];
+    this.ebpfSpecs = normalizeEbpfSpecs(opts.ebpf);
     this.corpusIn = opts.corpusIn !== undefined ? this.hostPath(opts.corpusIn) : undefined;
     this.corpusOut = opts.corpusOut !== undefined ? this.hostPath(opts.corpusOut) : undefined;
     this.keyframes = opts.keyframes;
@@ -1455,6 +1459,10 @@ export class Cluster<TNodeName extends string = string> {
         ? [...opts.extraHosts]
         : Object.entries(opts.extraHosts).map(([h, ip]) => `${h}:${ip}`);
     }
+    if (opts.ebpf !== undefined) {
+      const specs = normalizeEbpfSpecs(opts.ebpf);
+      if (specs.length > 0) node.ebpf = specs;
+    }
 
     this.nodesList.push(node);
     return new NodeHandle(this as unknown as Cluster<TName>, name);
@@ -1600,6 +1608,10 @@ export class Cluster<TNodeName extends string = string> {
     if (diskImage !== undefined) target.disk_image = this.hostPath(diskImage);
     if (diskMount !== undefined) target.disk_mount = diskMount;
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
+    if (patch.ebpf !== undefined) {
+      const existing = Array.isArray(target.ebpf) ? (target.ebpf as EbpfSpec[]) : [];
+      target.ebpf = [...existing, ...normalizeEbpfSpecs(patch.ebpf)];
+    }
     if (patch.root !== undefined) target.root = this.hostPath(patch.root);
     if (patch.image !== undefined) {
       target.image = normalizeOciImageRef(patch.image, this.grpc.isLocalTarget);
@@ -1675,6 +1687,7 @@ export class Cluster<TNodeName extends string = string> {
     if (this.faults.length > 0) spec.faults = [...this.faults];
     if (this.nemesisConfig !== undefined) spec.nemesis = { ...this.nemesisConfig };
     if (this.triggerProbes.length > 0) spec.trigger_probes = [...this.triggerProbes];
+    if (this.ebpfSpecs.length > 0) spec.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.corpusIn !== undefined) spec.corpus_in = this.corpusIn;
     if (this.corpusOut !== undefined) spec.corpus_out = this.corpusOut;
     return spec;
@@ -1885,6 +1898,9 @@ export class Cluster<TNodeName extends string = string> {
     const stagedTriggerProbes = Array.isArray(spec.trigger_probes)
       ? spec.trigger_probes.map(String)
       : [...this.triggerProbes];
+    const stagedEbpf = Array.isArray(spec.ebpf)
+      ? normalizeEbpfSpecs(spec.ebpf as EbpfInput)
+      : [...this.ebpfSpecs];
     const stagedCorpusIn =
       typeof spec.corpus_in === "string" && spec.corpus_in.trim()
         ? baseDir
@@ -1947,6 +1963,7 @@ export class Cluster<TNodeName extends string = string> {
     this.sliceUs = stagedSliceUs;
     this.schedFuzzPpm = stagedSchedFuzzPpm;
     this.triggerProbes = stagedTriggerProbes;
+    this.ebpfSpecs = stagedEbpf;
     this.corpusIn = stagedCorpusIn;
     this.corpusOut = stagedCorpusOut;
     this.packages = stagedPackages;
@@ -2015,6 +2032,7 @@ export class Cluster<TNodeName extends string = string> {
       params.fault_window_until_ms = Math.trunc(this.faultWindowUntilMs);
     }
     if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
+    if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.nemesisEnabled !== undefined) params.nemesis_enabled = Boolean(this.nemesisEnabled);
     if (this.buggifyConfig !== undefined) params.buggify = Boolean(this.buggifyConfig);
     if (this.keyframes !== undefined) params.keyframes = Boolean(this.keyframes);
@@ -3724,6 +3742,7 @@ export class Cluster<TNodeName extends string = string> {
       if (this.faults.length > 0) params.faults = this.faults;
       if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
       if (this.triggerProbes.length > 0) params.spec_trigger_probes = [...this.triggerProbes];
+      if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
       if (this.corpusIn !== undefined) params.spec_corpus_in = this.hostPath(this.corpusIn);
       if (this.corpusOut !== undefined) params.spec_corpus_out = this.hostPath(this.corpusOut);
     }

@@ -300,6 +300,7 @@ pub(crate) mod tests {
             virtio_devices: true,
             cmdline: BASE_CMDLINE.into(),
             job,
+            ebpf_objects: Vec::new(),
         }
     }
 
@@ -325,6 +326,7 @@ pub(crate) mod tests {
             net: None,
             disk_mount: None,
             root_blk: false,
+            ebpf: Vec::new(),
         }
     }
 

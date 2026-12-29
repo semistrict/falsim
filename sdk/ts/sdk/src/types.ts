@@ -717,6 +717,7 @@ export interface NodeOptions {
   files?: Record<string, NodeFileEntry>;
   aliases?: readonly string[];
   extraHosts?: Record<string, string> | readonly string[];
+  ebpf?: import("./ebpf.js").EbpfInput;
 }
 
 export interface LinkOptions {

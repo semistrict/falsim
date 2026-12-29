@@ -24,6 +24,7 @@ from typing import (
 
 from . import hid
 from ._proto import cluster_pb2
+from .ebpf import EbpfInput, normalize_ebpf_specs
 from .grpc_client import (
     AsyncGrpcClient,
     TunnelReader,
@@ -474,6 +475,7 @@ class Cluster:
         nemesis_enabled: Optional[bool] = None,
         buggify: Optional[bool] = None,
         trigger_probes: Optional[Sequence[str]] = None,
+        ebpf: Optional[EbpfInput] = None,
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
@@ -528,6 +530,8 @@ class Cluster:
             [str(p) for p in trigger_probes] if trigger_probes is not None else []
         )
         self._default_trigger_probes: List[str] = list(self._trigger_probes)
+        self._ebpf: List[Dict[str, Any]] = normalize_ebpf_specs(ebpf)
+        self._default_ebpf: List[Dict[str, Any]] = list(self._ebpf)
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
@@ -676,6 +680,7 @@ class Cluster:
         ] = None,
         aliases: Optional[Sequence[str]] = None,
         extra_hosts: Optional[Union[Dict[str, str], Sequence[str]]] = None,
+        ebpf: Optional[EbpfInput] = None,
     ) -> NodeHandle:
         """Registers a node before calling :meth:`start`."""
         if self._started:
@@ -785,6 +790,10 @@ class Cluster:
                 node["extra_hosts"] = [f"{h}:{ip}" for h, ip in extra_hosts.items()]
             else:
                 node["extra_hosts"] = list(extra_hosts)
+        if ebpf is not None:
+            specs = normalize_ebpf_specs(ebpf)
+            if specs:
+                node["ebpf"] = specs
         self._nodes.append(node)
         return NodeHandle(self, name)
 
@@ -857,6 +866,9 @@ class Cluster:
         spec_triggers = getattr(self, "_trigger_probes", None)
         if spec_triggers:
             spec["trigger_probes"] = list(spec_triggers)
+        spec_ebpf = getattr(self, "_ebpf", None)
+        if spec_ebpf:
+            spec["ebpf"] = [dict(e) for e in spec_ebpf]
         corpus_in = getattr(self, "_corpus_in", None)
         if corpus_in is not None:
             spec["corpus_in"] = corpus_in
@@ -1050,6 +1062,9 @@ class Cluster:
             params["fault_window_until_ms"] = self._fault_window_until_ms
         if self._nemesis is not None:
             params["nemesis"] = self._nemesis
+        spec_ebpf = getattr(self, "_ebpf", None)
+        if spec_ebpf:
+            params["ebpf"] = [dict(e) for e in spec_ebpf]
         if self._nemesis_enabled is not None:
             params["nemesis_enabled"] = self._nemesis_enabled
         if self._buggify is not None:
@@ -2506,6 +2521,11 @@ class Cluster:
             if isinstance(spec.get("trigger_probes"), list)
             else list(getattr(self, "_default_trigger_probes", ()))
         )
+        staged_ebpf = (
+            normalize_ebpf_specs(spec["ebpf"])
+            if isinstance(spec.get("ebpf"), list)
+            else list(getattr(self, "_default_ebpf", ()))
+        )
         raw_corpus_in = spec.get("corpus_in")
         if isinstance(raw_corpus_in, str) and raw_corpus_in.strip():
             staged_corpus_in: Optional[str] = (
@@ -2562,6 +2582,7 @@ class Cluster:
         self._faults = staged_faults
         self._nemesis = staged_nemesis
         self._trigger_probes = staged_trigger_probes
+        self._ebpf = staged_ebpf
         self._corpus_in = staged_corpus_in
         self._corpus_out = staged_corpus_out
         self._network = staged_network
@@ -2603,6 +2624,7 @@ class Cluster:
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
         mem_mib: Optional[int] = None,
+        ebpf: Optional[EbpfInput] = None,
     ) -> NodeHandle:
         """Applies pre-start overrides to an already-registered or Compose-loaded node."""
         if self._started:
@@ -2641,6 +2663,9 @@ class Cluster:
             staged["disk_mib"] = int(disk_mib)
         if mem_mib is not None:
             staged["mem_mib"] = int(mem_mib)
+        if ebpf is not None:
+            existing = list(staged.get("ebpf") or [])
+            staged["ebpf"] = existing + normalize_ebpf_specs(ebpf)
 
         target.clear()
         target.update(staged)
@@ -3164,6 +3189,9 @@ class Cluster:
             spec_triggers = getattr(self, "_trigger_probes", None)
             if spec_triggers:
                 params["spec_trigger_probes"] = list(spec_triggers)
+            spec_ebpf = getattr(self, "_ebpf", None)
+            if spec_ebpf:
+                params["ebpf"] = [dict(e) for e in spec_ebpf]
             spec_corpus_in = getattr(self, "_corpus_in", None)
             if spec_corpus_in is not None:
                 params["spec_corpus_in"] = self._host_path(spec_corpus_in)

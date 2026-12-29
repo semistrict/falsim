@@ -94,6 +94,7 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        ebpf: Vec::new(),
     }
 }
 
@@ -122,6 +123,7 @@ fn three_node_tcp_spec(faults: Vec<FaultSpecFile>, latency_us: u64) -> ClusterSp
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec(
                 "s1",
@@ -521,6 +523,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec(
                 "srv",
@@ -884,6 +887,7 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec("srv", "10.0.0.1", "service", "exit 7", 0, 0),
             node_spec(
@@ -1036,6 +1040,7 @@ fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec("n0", "10.0.0.1", "service", "sleep 2; echo n0", 0, 0),
             node_spec("n1", "10.0.0.2", "service", "sleep 2; echo n1", 0, 0),
@@ -1199,6 +1204,7 @@ fn local_full_restore_failure_preserves_vm_and_checkpoints() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo n0", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1284,6 +1290,7 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1377,6 +1384,7 @@ fn restored_two_node_cluster_rewinds_modified_nonzero_origin_pages_cleanly() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec("a", "10.0.0.1", "service", "sleep 2; echo a", 0, 0),
             node_spec(
@@ -1495,6 +1503,7 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1633,6 +1642,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
             nodes: vec![node],
         };
         let opts = ClusterRunOptions {
@@ -1816,6 +1826,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![node_spec(
             "n0",
             "10.0.0.1",
@@ -1916,6 +1927,7 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2110,6 +2122,7 @@ fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2201,6 +2214,7 @@ fn recorded_branch_in_place_replays_and_seeks_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2382,6 +2396,7 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![n0],
     };
     let opts = ClusterRunOptions {
@@ -2593,6 +2608,7 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2769,6 +2785,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
             nodes: vec![n0],
         };
         let spec_src = serde_json::to_string(&spec).unwrap();
@@ -2869,6 +2886,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![svc, drv],
     };
     let net_opts = ClusterRunOptions {
@@ -2988,6 +3006,7 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![srv, cli],
     };
     let spec_src = serde_json::to_string(&spec).unwrap();
@@ -3129,6 +3148,7 @@ fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds()
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec(
                 "n0",
@@ -3366,6 +3386,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![svc, drv],
     };
     let opts = ClusterRunOptions {
@@ -3550,6 +3571,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![srv, drv],
     };
 
@@ -3976,6 +3998,7 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![svc, drv],
     };
     let opts = ClusterRunOptions {
@@ -4148,6 +4171,7 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![n0],
     };
     let spec_src = serde_json::to_string(&spec).unwrap();
@@ -4423,6 +4447,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
             nodes: vec![srv, drv],
         }
     };
@@ -4558,6 +4583,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![srv],
     };
     let opts = ClusterRunOptions {
@@ -4716,6 +4742,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![done_node],
     };
     let mut done_sess = ClusterSession::start(
@@ -4981,6 +5008,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             node_spec("n0", "10.0.0.1", "service", "sleep 2", 0, 0),
             node_spec("n1", "10.0.0.2", "service", "sleep 2", 0, 0),
@@ -5161,6 +5189,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             make_node("host-a", "10.0.0.1", &root_v1, "6"),
             make_node("host-b", "10.0.0.2", &root_v2, "6"),
@@ -5254,6 +5283,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             make_node("host-a", "10.0.0.1", &root_v1, "4"),
             make_node("host-b", "10.0.0.2", &root_v2, "4"),
@@ -5398,6 +5428,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "driver".into(),
             ip: Some("10.0.0.10".into()),
@@ -5430,6 +5461,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
             files: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+        ebpf: Vec::new(),
         }],
     };
 
@@ -5801,6 +5833,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![srv, drv],
     };
 
@@ -5948,6 +5981,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![srv, peer],
     };
 

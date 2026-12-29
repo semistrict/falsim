@@ -2963,6 +2963,17 @@ pub fn prepare_cluster(
             let (host, ip) = parse_extra_host_entry(&n.name, raw_host)?;
             node_hosts.push((ip, host));
         }
+        let mut merged_ebpf = spec_file.ebpf.clone();
+        merged_ebpf.extend(n.ebpf.iter().cloned());
+        let ebpf_objects = crate::ebpf::compile_specs(&merged_ebpf)
+            .with_context(|| format!("compiling eBPF programs for node {:?}", n.name))?;
+        let job_ebpf: Vec<falsim_init::JobEbpf> = ebpf_objects
+            .iter()
+            .map(|o| falsim_init::JobEbpf {
+                name: o.name.clone(),
+                path: o.path.clone(),
+            })
+            .collect();
         let job = Job {
             program: None,
             argv,
@@ -2995,6 +3006,7 @@ pub fn prepare_cluster(
                 None
             },
             root_blk,
+            ebpf: job_ebpf,
         };
 
         let (resolved_disk_image, disk_image_hash_bytes, disk_image_hash) = match &n.disk_image {
@@ -3056,6 +3068,7 @@ pub fn prepare_cluster(
             virtio_devices: false,
             cmdline: BASE_CMDLINE.to_string(),
             job,
+            ebpf_objects,
         };
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
         let x86_nested_kvm = cfg!(target_arch = "x86_64") && n.nested_kvm;

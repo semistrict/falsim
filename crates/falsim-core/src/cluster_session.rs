@@ -4904,7 +4904,9 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
                     net: None,
                     disk_mount: None,
                     root_blk: false,
+                    ebpf: Vec::new(),
                 },
+                ebpf_objects: Vec::new(),
             },
         })
         .collect();
