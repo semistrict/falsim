@@ -4318,7 +4318,10 @@ impl Devices {
             );
         }
         let mut buf_b = [0u8; 8];
-        read_ram(shared + pv::SHARED_SWCOUNT_BUF, &mut buf_b)?;
+        let swc_gpa = shared
+            .checked_add(pv::SHARED_SWCOUNT_BUF)
+            .context("restored snapshot shared swcount_buf offset overflow")?;
+        read_ram(swc_gpa, &mut buf_b)?;
         let buf = u64::from_le_bytes(buf_b);
         if buf == 0 || !buf.is_multiple_of(PAGE_SIZE as u64) {
             bail!("restored snapshot has invalid swcount_buf GPA {buf:#x}");

@@ -2139,10 +2139,16 @@ impl Machine {
             Ok(())
         };
         let mut ver = [0u8; 4];
-        read_staged(shared + crate::pv::SHARED_INTERFACE, &mut ver)?;
+        let ver_gpa = shared
+            .checked_add(crate::pv::SHARED_INTERFACE)
+            .context("keyframe shared interface offset overflow")?;
+        read_staged(ver_gpa, &mut ver)?;
         crate::pv::check_interface(u32::from_le_bytes(ver))?;
         let mut trace_flags_b = [0u8; 4];
-        read_staged(shared + crate::pv::SHARED_TRACE_FLAGS, &mut trace_flags_b)?;
+        let flags_gpa = shared
+            .checked_add(crate::pv::SHARED_TRACE_FLAGS)
+            .context("keyframe shared trace flags offset overflow")?;
+        read_staged(flags_gpa, &mut trace_flags_b)?;
         let trace_flags = u32::from_le_bytes(trace_flags_b);
         let _ = crate::Devices::validate_swcount_in_ram(
             self.dev.swcount_enabled,

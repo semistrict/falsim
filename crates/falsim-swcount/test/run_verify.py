@@ -223,7 +223,7 @@ def check_llsc_retry_determinism(tmp_path):
             }
             out, err = run_cmd([str(SWC_BIN), str(bin_path), str(retries)], env=env)
             text = out.decode(errors="replace").strip()
-            if text != "LLSC_DET_OK 2000 2000 200 1":
+            if text != "LLSC_DET_OK 2000 2000 200 1 200":
                 raise AssertionError(
                     f"llsc_det unexpected output for interval={interval} retries={retries}: {text!r}"
                 )

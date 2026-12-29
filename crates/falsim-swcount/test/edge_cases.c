@@ -78,6 +78,15 @@ static void test_efault_syscalls(void) {
     c3_buf[100] = 1; /* non-zero byte past struct clone_args (88 bytes) */
     r = syscall(SYS_clone3, c3_buf, sizeof(c3_buf));
     if (r != -1 || errno != E2BIG) die("clone3 non-zero trailing extension must return E2BIG");
+
+    /* Out-of-range user stack address must return EINVAL without creating a child. */
+    memset(c3_buf, 0, sizeof(c3_buf));
+    uint64_t hi_stack = 0x0080000000000000ULL;
+    uint64_t hi_sz = 4096ULL;
+    memcpy(c3_buf + 40, &hi_stack, 8);
+    memcpy(c3_buf + 48, &hi_sz, 8);
+    r = syscall(SYS_clone3, c3_buf, 88);
+    if (r != -1 || errno != EINVAL) die("clone3 out-of-range stack must return EINVAL");
 }
 
 /* 2. execveat AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH on memfd, and missing PT_INTERP. */
@@ -371,6 +380,51 @@ static void test_thread_reclaim_loop(void) {
     }
 }
 
+/* 7. Recoverable execution fault on PROT_NONE page repaired by guest SIGSEGV handler. */
+static void *g_prot_none_page = NULL;
+static volatile sig_atomic_t g_exec_faults = 0;
+
+static void exec_fault_handler(int sig, siginfo_t *si, void *uctx) {
+    (void)sig;
+    (void)uctx;
+    if (si->si_addr == g_prot_none_page) {
+        g_exec_faults++;
+        if (mprotect(g_prot_none_page, 4096, PROT_READ | PROT_EXEC) != 0) {
+            _exit(88);
+        }
+    }
+}
+
+static void test_recoverable_exec_fault(void) {
+    uint32_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) die("mmap prot_none exec page");
+    /* mov w0, #77; ret */
+    page[0] = 0x528009A0u;
+    page[1] = 0xD65F03C0u;
+    __builtin___clear_cache((char *)page, (char *)(page + 2));
+    if (mprotect(page, 4096, PROT_NONE) != 0) die("mprotect PROT_NONE");
+
+    g_prot_none_page = page;
+    g_exec_faults = 0;
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = exec_fault_handler;
+    sa.sa_flags = SA_SIGINFO;
+    if (sigaction(SIGSEGV, &sa, &old) != 0) die("sigaction SIGSEGV exec_fault");
+
+    int (*fn)(void) = (int (*)(void))page;
+    int got = fn();
+    if (sigaction(SIGSEGV, &old, NULL) != 0) die("restore SIGSEGV");
+    munmap(page, 4096);
+
+    if (g_exec_faults != 1 || got != 77) {
+        fprintf(stderr, "FAIL: recoverable exec fault faults=%d got=%d (expected 1, 77)\n",
+                (int)g_exec_faults, got);
+        exit(1);
+    }
+}
+
 int main(void) {
     test_efault_syscalls();
     test_execve_semantics();
@@ -378,6 +432,7 @@ int main(void) {
     test_private_vm_clone_custom_stack();
     test_self_modifying_ic_ivau();
     test_thread_reclaim_loop();
+    test_recoverable_exec_fault();
     printf("EDGE_CASES_OK\n");
     return 0;
 }

@@ -103,6 +103,28 @@ static uint64_t run_spin_before_stxr(volatile uint64_t *slot, uint32_t spins) {
     return *slot;
 }
 
+/* Free-lock spinlock acquire/release loop: must never livelock at interval=1. */
+static uint64_t run_free_spinlock(uint32_t iters) {
+    volatile uint32_t lock = 0;
+    uint64_t acquired = 0;
+    for (uint32_t i = 0; i < iters; i++) {
+        uint32_t old = 0;
+        uint32_t st = 0;
+        __asm__ volatile(
+            "1:\n"
+            "ldaxr %w[old], [%[ptr]]\n"
+            "cbnz  %w[old], 1b\n"
+            "stlxr %w[st], %w[one], [%[ptr]]\n"
+            "cbnz  %w[st], 1b\n"
+            : [old] "=&r"(old), [st] "=&r"(st)
+            : [ptr] "r"(&lock), [one] "r"(1u)
+            : "memory");
+        acquired++;
+        __atomic_store_n(&lock, 0u, __ATOMIC_RELEASE);
+    }
+    return acquired;
+}
+
 int main(int argc, char **argv) {
     /* Parse single digit branchlessly so argv parsing itself does not vary branch count. */
     uint32_t retries = (argc > 1) ? (uint32_t)(unsigned char)(argv[1][0] - '0') : 0;
@@ -115,14 +137,17 @@ int main(int argc, char **argv) {
     uint64_t rb = run_llsc_w17(&b, 2000, retries);
     uint64_t rc = run_page_crossing_llsc(&c, 200);
     uint64_t rd = run_spin_before_stxr(&d, spins);
-    if (ra != 2000 || rb != 2000 || rc != 200 || rd != 1) {
-        fprintf(stderr, "FAIL: unexpected sums ra=%llu rb=%llu rc=%llu rd=%llu\n",
+    uint64_t re = run_free_spinlock(200);
+    if (ra != 2000 || rb != 2000 || rc != 200 || rd != 1 || re != 200) {
+        fprintf(stderr, "FAIL: unexpected sums ra=%llu rb=%llu rc=%llu rd=%llu re=%llu\n",
                 (unsigned long long)ra, (unsigned long long)rb,
-                (unsigned long long)rc, (unsigned long long)rd);
+                (unsigned long long)rc, (unsigned long long)rd,
+                (unsigned long long)re);
         return 1;
     }
-    printf("LLSC_DET_OK %llu %llu %llu %llu\n",
+    printf("LLSC_DET_OK %llu %llu %llu %llu %llu\n",
            (unsigned long long)ra, (unsigned long long)rb,
-           (unsigned long long)rc, (unsigned long long)rd);
+           (unsigned long long)rc, (unsigned long long)rd,
+           (unsigned long long)re);
     return 0;
 }
