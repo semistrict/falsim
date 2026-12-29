@@ -2,6 +2,9 @@
 """Demonstrates `http://falsim` virtual coordinator signaling, barriers,
 partition-immunity, and snapshot branching using the async Python SDK.
 
+Loads the 3-node Python stack from `examples/cluster/control_http/compose.yaml`
+(`python:3.13-alpine`, works on both Linux KVM and macOS HVF with zero Nix).
+
 Guest workloads talk plain HTTP to `http://falsim` (10.0.0.254):
   - `GET  http://falsim/meta`             -> node identity & peer list
   - `POST http://falsim/signal/<name>`    -> one-way structured signal
@@ -13,7 +16,6 @@ stays reachable even across `c.partition(...)`, and replays bit-for-bit via
 """
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
@@ -22,45 +24,15 @@ sys.path.insert(0, str(SDK_DIR))
 
 from falsim import Cluster
 
-GUEST_DIR = Path(__file__).with_name("control_http")
-NODE_SCRIPT = (GUEST_DIR / "node.py").read_text(encoding="utf-8")
-
-
-def guest_files() -> dict[str, str]:
-    files = {"/build/node.py": NODE_SCRIPT}
-    for py in sorted((SDK_DIR / "falsim").glob("*.py")):
-        files[f"/build/falsim__{py.name}"] = py.read_text(encoding="utf-8")
-    return files
+COMPOSE_PATH = Path(__file__).with_name("control_http") / "compose.yaml"
 
 
 async def main() -> None:
-    py_erofs = os.environ.get("FALSIM_PYTHON_EROFS")
-    node_kwargs = {"root": py_erofs} if py_erofs else {"packages": ["nixpkgs#python3"]}
-
-    async with Cluster(
-        "control-http-demo",
-        latency_ms=1,
-        jitter_us=100,
-        mem_mib=192,
-        stop_when="all",
-        max_virtual_ms=30_000,
-        slice_us=250,
-    ) as c:
-        files = guest_files()
-        for i in range(1, 4):
-            c.add_node(
-                f"n{i}",
-                ["python3", "-u", "/build/node.py"],
-                ip=f"10.0.0.{i}",
-                role="driver",
-                files=files,
-                **node_kwargs,
-            )
-
+    async with Cluster() as c:
+        await c.load_compose(COMPOSE_PATH)
         await c.start()
 
-        # 1. Wait until all 3 nodes report `ready` via `POST http://falsim/signal/ready`
-        #    (simple user-code loop on top of `wait_signal`).
+        # 1. Wait until all 3 nodes report `ready` via `POST http://falsim/signal/ready`.
         ready_nodes = {}
         while len(ready_nodes) < 3:
             sig = await c.wait_signal("ready", timeout_ms=20_000)
@@ -77,7 +49,7 @@ async def main() -> None:
             assert sig is not None
             waiting.add(sig.node)
         print(
-            f"[host] all 3 nodes blocked at /barrier/dispatch (even while n1 is partitioned!)",
+            "[host] all 3 nodes blocked at /barrier/dispatch (even while n1 is partitioned!)",
             flush=True,
         )
 

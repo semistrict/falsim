@@ -9,16 +9,18 @@ streak length it reaches, so `falsim cluster explore`'s guided mode keeps the
 run that got furthest and forks it after its streak, while a flat sweep of
 seeds starts every run over.
 
+Loads the 3-node cluster from `examples/cluster/probe_maze/compose.yaml`
+(`python:3.13-alpine`, works on both Linux KVM and macOS HVF with zero Nix):
+
     # Explore through the Python SDK (`falsim cluster serve` underneath):
     python3 examples/cluster/probe_maze.py --mode guided --branches 2000 --time-budget-s 300
     python3 examples/cluster/probe_maze.py --mode flat   --branches 2000 --time-budget-s 300
 
-    # Or write the cluster spec for the CLI:
-    python3 examples/cluster/probe_maze.py --write-spec /tmp/probe_maze.json
-    falsim cluster explore /tmp/probe_maze.json --mode guided --branches 100000 --time-budget 300 \\
-        --warm-ms 5 --json
+    # Or explore directly from the Compose file via CLI:
+    falsim cluster explore examples/cluster/probe_maze/compose.yaml --mode guided --branches 100000 --time-budget 300 --warm-ms 5 --json
 
-Requires `nix` on PATH for `nixpkgs#python3`.
+    # Or write the cluster spec JSON for the CLI:
+    python3 examples/cluster/probe_maze.py --write-spec /tmp/probe_maze.json
 """
 
 import argparse
@@ -30,13 +32,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = REPO_ROOT / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("probe_maze")
+COMPOSE_PATH = GUEST_DIR / "compose.yaml"
 sys.path.insert(0, str(SDK_DIR))
 
-# The guest side of the SDK, which needs only the standard library.
-GUEST_MODULES = ["__init__.py", "cov.py", "guest.py", "hid.py", "types.py"]
+PYTHON_IMAGE = "python:3.13-alpine"
+GUEST_MODULES = ["__init__.py", "cov.py", "guest.py", "types.py"]
 
 
-def guest_files(script: str) -> dict:
+def guest_files(script: str) -> dict[str, str]:
     files = {f"/build/{script}": (GUEST_DIR / script).read_text(encoding="utf-8")}
     for name in GUEST_MODULES:
         files[f"/build/falsim__{name}"] = (SDK_DIR / "falsim" / name).read_text(
@@ -52,25 +55,25 @@ NODES = [
 ]
 
 
-def command(script: str, depth: int) -> list:
+def command(script: str, depth: int) -> list[str]:
     cmd = ["python3", "-u", f"/build/{script}"]
     return cmd + [str(depth)] if script == "client.py" else cmd
 
 
 def spec(depth: int) -> dict:
-    """The cluster as `falsim cluster explore` reads it."""
+    """The cluster as `falsim cluster explore` reads it (no SDK dependencies)."""
     return {
         "name": "probe-maze",
         "mem_mib": 192,
         "stop_when": "driver",
         "max_virtual_ms": 20_000,
-        "packages": ["nixpkgs#python3"],
         "network": {"subnet": "10.0.0.0/24", "latency_us": 500, "jitter_us": 100},
         "nodes": [
             {
                 "name": name,
                 "ip": ip,
                 "role": role,
+                "image": PYTHON_IMAGE,
                 "command": command(script, depth),
                 "files": [
                     {"path": path, "contents": contents}
@@ -85,23 +88,9 @@ def spec(depth: int) -> dict:
 async def explore(args: argparse.Namespace) -> dict:
     from falsim import Cluster
 
-    async with Cluster(
-        "probe-maze",
-        latency_us=500,
-        jitter_us=100,
-        mem_mib=192,
-        stop_when="driver",
-        max_virtual_ms=20_000,
-    ) as c:
-        for name, ip, script, role in NODES:
-            c.add_node(
-                name,
-                command(script, args.depth),
-                ip=ip,
-                role=role,
-                packages=["nixpkgs#python3"],
-                files=guest_files(script),
-            )
+    async with Cluster() as c:
+        await c.load_compose(COMPOSE_PATH)
+        c.configure_node("client", command=command("client.py", args.depth))
         return await c.explore(
             mode=args.mode,
             branches=args.branches,

@@ -72,6 +72,10 @@ def main() -> None:
         )
         page = context.new_page()
         page.goto(f"{server_url}/client?mode=buggy", wait_until="networkidle", timeout=30_000)
+        for _ in range(3):
+            if page.evaluate("() => Boolean(window.__scrollClient)"):
+                break
+            page.reload(wait_until="networkidle", timeout=30_000)
         page.evaluate("() => window.__scrollClient.waitReady()")
         print("CLIENT_CHROMIUM_READY", flush=True)
 

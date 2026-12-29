@@ -1,0 +1,101 @@
+name: jepsen-nats-2.12.1
+
+x-falsim:
+  mem_mib: 256
+  stop_when: driver
+  max_virtual_ms: 180000
+  slice_us: 500
+  network:
+    subnet: 10.0.0.0/24
+    latency_ms: 1
+
+x-nats-common: &nats-common
+  image: nats:2.12.1-alpine
+  entrypoint:
+    - /bin/sh
+    - /build/run_nats.sh
+  environment:
+    NATS_STORE_DIR: /data/nats-data
+    NATS_SYNC_INTERVAL: 2m
+  volumes:
+    - ./run_nats.sh:/build/run_nats.sh:ro
+    - natsdata:/data
+  mem_limit: 256m
+
+services:
+  n1:
+    <<: *nats-common
+    command: ["n1"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.1
+    x-falsim:
+      role: service
+      zone: az-1
+      disk_mib: 64
+
+  n2:
+    <<: *nats-common
+    command: ["n2"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.2
+    x-falsim:
+      role: service
+      zone: az-2
+      disk_mib: 64
+
+  n3:
+    <<: *nats-common
+    command: ["n3"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.3
+    x-falsim:
+      role: service
+      zone: az-3
+      disk_mib: 64
+
+  control:
+    build:
+      context: .
+      dockerfile: Dockerfile.jepsen
+    command:
+      - java
+      - -Xms256m
+      - -Xmx512m
+      - -XX:ActiveProcessorCount=1
+      - -Djava.awt.headless=true
+      - -Djava.net.preferIPv4Stack=true
+      - -jar
+      - /opt/jepsen/jepsen-nats.jar
+      - --nodes
+      - n1,n2,n3
+      - --nemesis
+      - kill
+      - --db-targets
+      - all
+      - --time-limit
+      - "16"
+      - --final-time-limit
+      - "12"
+      - --initial-quiet-period
+      - "2"
+      - --rate
+      - "20"
+      - --concurrency
+      - "3"
+      - --nemesis-interval
+      - "4"
+    environment:
+      HOME: /tmp
+      TMPDIR: /tmp
+    networks:
+      default:
+        ipv4_address: 10.0.0.10
+    mem_limit: 1024m
+    x-falsim:
+      role: driver
+
+volumes:
+  natsdata:

@@ -17,10 +17,9 @@ the matching Falsim hypervisor fault (`asymmetric_partition`, `heal`, `pause`,
 `resume`, `crash`, `restart`, `step_clock`, `set_clock_drift`) and releases the
 barrier.
 
-Build the two EROFS images once via:
-    examples/cluster/jepsen_nats/build_images.sh
-
-Then run:
+Loads the 4-VM cluster from `examples/cluster/jepsen_nats/compose.yaml`
+(`nats:2.12.1-alpine` + multi-stage `Dockerfile.jepsen`, works on both Linux
+KVM and macOS HVF with zero manual EROFS builds):
     python3 examples/cluster/jepsen_nats.py --scenario healthy
     python3 examples/cluster/jepsen_nats.py --scenario crash-loss
     python3 examples/cluster/jepsen_nats.py --scenario ab --replay
@@ -31,37 +30,16 @@ Then run:
 import argparse
 import asyncio
 import json
-import os
-import platform
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = REPO_ROOT / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("jepsen_nats")
+COMPOSE_PATH = GUEST_DIR / "compose.yaml"
 sys.path.insert(0, str(SDK_DIR))
 
 from falsim import Cluster
-
-
-def resolve_images() -> tuple[str, str]:
-    arch = platform.machine().lower()
-    subdir = "arm64-erofs" if arch in ("arm64", "aarch64") else "x86_64-erofs"
-    nats_erofs = os.environ.get(
-        "FALSIM_NATS_EROFS",
-        str(REPO_ROOT / "target" / subdir / "nats-2.12.1.erofs"),
-    )
-    jepsen_erofs = os.environ.get(
-        "FALSIM_JEPSEN_NATS_EROFS",
-        str(REPO_ROOT / "target" / subdir / "jepsen-nats.erofs"),
-    )
-    for label, path in [("NATS", nats_erofs), ("Jepsen", jepsen_erofs)]:
-        if not Path(path).is_file():
-            raise FileNotFoundError(
-                f"{label} EROFS image not found at {path}.\n"
-                f"Build both images with `examples/cluster/jepsen_nats/build_images.sh`."
-            )
-    return nats_erofs, jepsen_erofs
 
 
 async def apply_rewind_fault(
@@ -139,8 +117,6 @@ async def apply_rewind_fault(
 
 
 async def run_jepsen_scenario(
-    nats_erofs: str,
-    jepsen_erofs: str,
     *,
     label: str,
     nemesis: str,
@@ -154,10 +130,8 @@ async def run_jepsen_scenario(
     expect_valid: bool,
     verify_replay: bool,
 ) -> dict:
-    run_nats_sh = (GUEST_DIR / "run_nats.sh").read_text(encoding="utf-8")
-
     jepsen_cmd = [
-        "/opt/java/openjdk/bin/java",
+        "java",
         "-Xms256m",
         "-Xmx512m",
         "-XX:ActiveProcessorCount=1",
@@ -185,45 +159,15 @@ async def run_jepsen_scenario(
         str(nemesis_interval),
     ]
 
-    async with Cluster(
-        f"jepsen-nats-2.12.1-{label}",
-        latency_ms=1,
-        mem_mib=256,
-        stop_when="driver",
-        max_virtual_ms=180_000,
-        slice_us=500,
-        keyframes=False,
-    ) as c:
+    async with Cluster(keyframes=False) as c:
+        await c.load_compose(COMPOSE_PATH, name=f"jepsen-nats-2.12.1-{label}")
         for i in range(1, 4):
-            c.add_node(
+            c.configure_node(
                 f"n{i}",
-                ["/bin/sh", "/build/run_nats.sh", f"n{i}"],
-                ip=f"10.0.0.{i}",
-                role="service",
-                zone=f"az-{i}",
-                mem_mib=256,
-                env=[
-                    "NATS_STORE_DIR=/data/nats-data",
-                    f"NATS_SYNC_INTERVAL={sync_interval}",
-                ],
-                root=nats_erofs,
-                files={"/build/run_nats.sh": run_nats_sh},
+                env={"NATS_SYNC_INTERVAL": sync_interval},
                 disk_mib=disk_mib,
-                disk_mount="/data",
             )
-        control = c.add_node(
-            "control",
-            jepsen_cmd,
-            ip="10.0.0.10",
-            role="driver",
-            mem_mib=1024,
-            env=[
-                "HOME=/tmp",
-                "TMPDIR=/tmp",
-                "PATH=/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin",
-            ],
-            root=jepsen_erofs,
-        )
+        control = c.configure_node("control", command=jepsen_cmd)
 
         await c.start()
         faults_applied: list[dict] = []
@@ -324,13 +268,10 @@ async def main() -> None:
         help="Verify bit-for-bit deterministic replay after each Jepsen run.",
     )
     args = parser.parse_args()
-    nats_erofs, jepsen_erofs = resolve_images()
 
     summary: dict[str, object] = {}
     if args.scenario in ("healthy", "all"):
         summary["healthy"] = await run_jepsen_scenario(
-            nats_erofs,
-            jepsen_erofs,
             label="healthy",
             nemesis="none",
             time_limit=10,
@@ -341,8 +282,6 @@ async def main() -> None:
         )
     if args.scenario in ("crash-loss", "ab", "all"):
         summary["crash-loss-2m"] = await run_jepsen_scenario(
-            nats_erofs,
-            jepsen_erofs,
             label="sync-2m",
             nemesis="kill",
             db_targets="all",
@@ -355,8 +294,6 @@ async def main() -> None:
         )
     if args.scenario in ("ab", "all"):
         summary["crash-safe-always"] = await run_jepsen_scenario(
-            nats_erofs,
-            jepsen_erofs,
             label="sync-always",
             nemesis="kill",
             db_targets="all",
@@ -369,8 +306,6 @@ async def main() -> None:
         )
     if args.scenario in ("chaos", "all"):
         summary["chaos"] = await run_jepsen_scenario(
-            nats_erofs,
-            jepsen_erofs,
             label="chaos",
             nemesis="partition,pause,clock,kill",
             db_targets="one,majority,all",

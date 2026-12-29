@@ -1,0 +1,14 @@
+FROM clojure:temurin-21-tools-deps-bookworm AS builder
+
+WORKDIR /work
+COPY deps.edn build.clj ./
+COPY src ./src
+RUN clj -T:build uber
+
+FROM eclipse-temurin:21-jdk-jammy
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /work/target/jepsen-nats.jar /opt/jepsen/jepsen-nats.jar
