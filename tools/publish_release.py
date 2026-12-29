@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""Plan, stage, publish, and prune Falsim GitHub Releases.
+
+Supports two modes sharing one asset layout and SHA-256 verification format:
+  - release:  full Linux (x86_64, aarch64), debug symbols, and macOS (aarch64)
+              versioned release tagged v<VERSION> (marked latest, triggers npm).
+  - snapshot: Linux (x86_64, aarch64) immutable prerelease tagged sha-<12>
+              published automatically on pushes to main (never marked latest).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+SCHEMA_VERSION = 1
+DEFAULT_KEEP_MIN = 50
+DEFAULT_KEEP_DAYS = 60
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_TAG_RE = re.compile(r"^sha-[0-9a-f]{12}$")
+VERSION_TAG_RE = re.compile(r"^v[0-9]")
+SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+
+SNAPSHOT_ASSETS = (
+    "falsim-x86_64-linux.tar.gz",
+    "falsim-linux-amd64",
+    "vmlinux-linux-amd64",
+    "initrd-linux-amd64",
+    "falsim-aarch64-linux.tar.gz",
+    "falsim-linux-arm64",
+    "Image-linux-arm64",
+    "initrd-linux-arm64",
+)
+
+RELEASE_ASSETS = (
+    "falsim-aarch64-darwin.tar.gz",
+    "falsim-aarch64-linux.tar.gz",
+    "falsim-x86_64-linux.tar.gz",
+    "falsim-debug-aarch64-linux.tar.gz",
+    "falsim-debug-x86_64-linux.tar.gz",
+    "falsim-linux-amd64",
+    "vmlinux-linux-amd64",
+    "initrd-linux-amd64",
+    "falsim-linux-arm64",
+    "Image-linux-arm64",
+    "initrd-linux-arm64",
+)
+
+NPM_ARCHIVE_ASSETS = (
+    "falsim-aarch64-darwin.tar.gz",
+    "falsim-aarch64-linux.tar.gz",
+    "falsim-x86_64-linux.tar.gz",
+)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+Runner = Callable[[Sequence[str]], CommandResult]
+
+
+def default_runner(argv: Sequence[str]) -> CommandResult:
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+def expected_assets(mode: str) -> tuple[str, ...]:
+    if mode == "snapshot":
+        return SNAPSHOT_ASSETS
+    if mode == "release":
+        return RELEASE_ASSETS
+    raise ValueError(f"unsupported mode: {mode!r}")
+
+
+def validate_tag(tag: str, mode: str) -> str:
+    tag = tag.strip()
+    if not tag:
+        raise ValueError("release tag must not be empty")
+    if tag == "main":
+        raise ValueError("release tag must not be 'main' (collides with refs/heads/main)")
+    if ".." in tag or not SAFE_TAG_RE.fullmatch(tag):
+        raise ValueError(f"invalid release tag: {tag!r}")
+    if mode == "snapshot" and VERSION_TAG_RE.match(tag):
+        raise ValueError(f"snapshot mode refuses version tag {tag!r}")
+    if mode == "release" and SHA_TAG_RE.fullmatch(tag):
+        raise ValueError(f"release mode refuses snapshot tag {tag!r}")
+    return tag
+
+
+def compute_plan(
+    *,
+    event_name: str,
+    ref_type: str,
+    ref_name: str,
+    sha: str,
+    version: str,
+    input_mode: str = "",
+    input_publish: str = "",
+    input_tag: str = "",
+) -> dict[str, str]:
+    commit = sha.strip().lower()
+    if not SHA40_RE.fullmatch(commit):
+        raise ValueError(f"expected 40-char hex commit SHA, got {sha!r}")
+    short_commit = commit[:12]
+
+    version = version.strip()
+    if not version:
+        raise ValueError("VERSION must not be empty")
+
+    if event_name == "push":
+        if ref_type == "tag":
+            mode = "release"
+            tag = ref_name.strip()
+            publish = True
+            if not tag.startswith("v") or tag[1:] != version:
+                raise ValueError(f"tag {tag!r} does not match VERSION ({version})")
+        elif ref_type == "branch":
+            if ref_name.strip() != "main":
+                raise ValueError(f"push snapshot builds only run on main, got {ref_name!r}")
+            mode = "snapshot"
+            tag = f"sha-{short_commit}"
+            publish = True
+        else:
+            raise ValueError(f"unsupported push ref type: {ref_type!r}")
+    elif event_name == "workflow_dispatch":
+        mode = (input_mode or "snapshot").strip()
+        if mode not in ("snapshot", "release"):
+            raise ValueError(f"invalid workflow_dispatch mode: {mode!r}")
+        publish = input_publish.strip().lower() == "true"
+        default_tag = f"sha-{short_commit}" if mode == "snapshot" else f"v{version}"
+        tag = validate_tag(input_tag or default_tag, mode)
+    else:
+        raise ValueError(f"unsupported GitHub event: {event_name!r}")
+
+    validate_tag(tag, mode)
+    is_release = mode == "release"
+    return {
+        "mode": mode,
+        "version": version,
+        "commit": commit,
+        "short_commit": short_commit,
+        "tag": tag,
+        "publish": "true" if publish else "false",
+        "build_debug": "true" if is_release else "false",
+        "build_macos": "true" if is_release else "false",
+        "publish_npm": "true" if (is_release and publish) else "false",
+    }
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def format_mib(size_bytes: int) -> str:
+    return f"{size_bytes / (1024 * 1024):.1f} MiB"
+
+
+def render_snapshot_notes(
+    *,
+    repo: str,
+    tag: str,
+    commit: str,
+    short_commit: str,
+    subject: str,
+    asset_info: dict[str, dict[str, object]],
+) -> str:
+    lines = [
+        f"Immutable Linux snapshot build for `main` commit `{commit}`.",
+        "",
+    ]
+    if subject.strip():
+        lines.extend([f"Commit subject: {subject.strip()}", ""])
+
+    lines.extend(
+        [
+            "## Assets",
+            "",
+            "| Asset | Size | SHA-256 |",
+            "| --- | ---: | --- |",
+        ]
+    )
+    for name, meta in asset_info.items():
+        size = int(meta["size"])  # type: ignore[arg-type]
+        digest = str(meta["sha256"])
+        lines.append(f"| `{name}` | {format_mib(size)} | `{digest}` |")
+
+    lines.extend(
+        [
+            "",
+            "## Download and verify (Linux x86_64)",
+            "",
+            "```sh",
+            f'TAG="{tag}"',
+            f'BASE="https://github.com/{repo}/releases/download/${{TAG}}"',
+            'curl -fsSLO "${BASE}/SHA256SUMS"',
+            'curl -fsSLO "${BASE}/falsim-linux-amd64"',
+            'curl -fsSLO "${BASE}/vmlinux-linux-amd64"',
+            'curl -fsSLO "${BASE}/initrd-linux-amd64"',
+            "sha256sum -c --ignore-missing SHA256SUMS",
+            "chmod 0755 falsim-linux-amd64",
+            "```",
+            "",
+            "On Linux `aarch64`, download `falsim-linux-arm64`, `Image-linux-arm64`,",
+            "and `initrd-linux-arm64` instead. Self-contained archives",
+            "`falsim-x86_64-linux.tar.gz` and `falsim-aarch64-linux.tar.gz` also",
+            "bundle static `mkfs.erofs`, `dump.erofs`, and `tar`.",
+            "",
+            f"Nix store outputs for `{short_commit}` are also pushed to `https://falsim.cachix.org`.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def prepare_assets(
+    *,
+    mode: str,
+    assets_dir: Path,
+    tag: str,
+    version: str,
+    commit: str,
+    repo: str,
+    subject: str = "",
+    notes_out: Path | None = None,
+) -> list[Path]:
+    commit = commit.strip().lower()
+    if not SHA40_RE.fullmatch(commit):
+        raise ValueError(f"expected 40-char hex commit SHA, got {commit!r}")
+    short_commit = commit[:12]
+    validate_tag(tag, mode)
+
+    required = expected_assets(mode)
+    missing = [name for name in required if not (assets_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"missing required {mode} assets: {', '.join(missing)}")
+
+    empty = [name for name in required if (assets_dir / name).stat().st_size == 0]
+    if empty:
+        raise ValueError(f"empty {mode} assets: {', '.join(empty)}")
+
+    asset_info: dict[str, dict[str, object]] = {}
+    sha_lines: list[str] = []
+    for name in required:
+        path = assets_dir / name
+        digest = sha256_file(path)
+        size = path.stat().st_size
+        asset_info[name] = {"sha256": digest, "size": size}
+        sha_lines.append(f"{digest}  {name}")
+
+    sha_path = assets_dir / "SHA256SUMS"
+    atomic_write_text(sha_path, "\n".join(sha_lines) + "\n")
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": mode,
+        "tag": tag,
+        "version": version.strip(),
+        "commit": commit,
+        "short_commit": short_commit,
+        "assets": asset_info,
+    }
+    manifest_path = assets_dir / "manifest.json"
+    atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+
+    upload_files = [assets_dir / name for name in required]
+    upload_files.extend([sha_path, manifest_path])
+
+    if mode == "release":
+        checksums = {name: asset_info[name]["sha256"] for name in NPM_ARCHIVE_ASSETS}
+        checksums_path = assets_dir / "checksums.json"
+        atomic_write_text(checksums_path, json.dumps(checksums, indent=2) + "\n")
+        upload_files.append(checksums_path)
+
+    if notes_out is not None:
+        notes = render_snapshot_notes(
+            repo=repo,
+            tag=tag,
+            commit=commit,
+            short_commit=short_commit,
+            subject=subject,
+            asset_info=asset_info,
+        )
+        atomic_write_text(notes_out, notes)
+
+    return upload_files
+
+
+def _parse_iso8601(raw: str | None) -> dt.datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def flatten_paginated_json(raw: str) -> list[dict]:
+    if not raw.strip():
+        return []
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise ValueError("expected JSON list from gh api --paginate --slurp")
+    flat: list[dict] = []
+    for item in data:
+        if isinstance(item, list):
+            flat.extend(elem for elem in item if isinstance(elem, dict))
+        elif isinstance(item, dict):
+            flat.append(item)
+    return flat
+
+
+def select_snapshots_to_prune(
+    releases: Iterable[dict],
+    *,
+    current_tag: str,
+    now: dt.datetime,
+    keep_min: int = DEFAULT_KEEP_MIN,
+    keep_days: int = DEFAULT_KEEP_DAYS,
+) -> list[dict]:
+    if keep_min < 1:
+        raise ValueError("keep_min must be >= 1")
+    if keep_days < 0:
+        raise ValueError("keep_days must be >= 0")
+
+    now_utc = now.astimezone(dt.timezone.utc)
+    cutoff = now_utc - dt.timedelta(days=keep_days)
+
+    candidates: list[tuple[dt.datetime, int, dict]] = []
+    saw_current = False
+    for rel in releases:
+        if rel.get("draft") is not False:
+            continue
+        if rel.get("prerelease") is not True:
+            continue
+        tag = rel.get("tag_name")
+        if not isinstance(tag, str) or not SHA_TAG_RE.fullmatch(tag):
+            continue
+        if tag == current_tag:
+            saw_current = True
+        ts = _parse_iso8601(rel.get("published_at")) or _parse_iso8601(rel.get("created_at"))
+        if ts is None:
+            continue
+        rel_id = int(rel.get("id") or 0)
+        candidates.append((ts, rel_id, rel))
+
+    # Newest first; break timestamp ties by release id descending.
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    # Reserve one slot for current_tag when it is a sha-* snapshot not yet
+    # visible in the list endpoint.
+    current_is_sha = bool(SHA_TAG_RE.fullmatch(current_tag))
+    effective_keep_min = keep_min if (saw_current or not current_is_sha) else max(keep_min - 1, 0)
+
+    to_prune: list[dict] = []
+    for idx, (ts, _rel_id, rel) in enumerate(candidates):
+        if rel.get("tag_name") == current_tag:
+            continue
+        if idx < effective_keep_min:
+            continue
+        if ts >= cutoff:
+            continue
+        to_prune.append(rel)
+    return to_prune
+
+
+def _is_not_found(res: CommandResult) -> bool:
+    combined = f"{res.stdout}\n{res.stderr}".lower()
+    return "http 404" in combined or "not found" in combined or "reference does not exist" in combined
+
+
+def _run_checked(runner: Runner, argv: Sequence[str]) -> CommandResult:
+    res = runner(argv)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({res.returncode}): {' '.join(argv)}\n"
+            f"stdout: {res.stdout.strip()}\n"
+            f"stderr: {res.stderr.strip()}"
+        )
+    return res
+
+
+def list_repo_releases(repo: str, runner: Runner) -> list[dict]:
+    res = _run_checked(
+        runner,
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+    )
+    return flatten_paginated_json(res.stdout)
+
+
+def publish_release(
+    *,
+    mode: str,
+    repo: str,
+    tag: str,
+    version: str,
+    commit: str,
+    assets_dir: Path,
+    notes_file: Path | None = None,
+    prune: bool = True,
+    keep_min: int = DEFAULT_KEEP_MIN,
+    keep_days: int = DEFAULT_KEEP_DAYS,
+    now: dt.datetime | None = None,
+    runner: Runner = default_runner,
+) -> dict[str, object]:
+    commit = commit.strip().lower()
+    if not SHA40_RE.fullmatch(commit):
+        raise ValueError(f"expected 40-char hex commit SHA, got {commit!r}")
+    short_commit = commit[:12]
+    validate_tag(tag, mode)
+
+    upload_names = list(expected_assets(mode)) + ["SHA256SUMS", "manifest.json"]
+    if mode == "release":
+        upload_names.append("checksums.json")
+
+    upload_paths = [assets_dir / name for name in upload_names]
+    missing = [p.name for p in upload_paths if not p.is_file() or p.stat().st_size == 0]
+    if missing:
+        raise FileNotFoundError(f"staged files missing or empty before publish: {', '.join(missing)}")
+
+    if mode == "snapshot" and (notes_file is None or not notes_file.is_file()):
+        raise FileNotFoundError("snapshot publish requires an existing --notes-file")
+
+    # 1. Check whether a published (non-draft) release already exists for tag.
+    view_res = runner(["gh", "api", f"repos/{repo}/releases/tags/{tag}"])
+    already_published = False
+    if view_res.returncode == 0:
+        already_published = True
+    elif not _is_not_found(view_res):
+        raise RuntimeError(
+            f"failed to query release {tag}: {view_res.stderr.strip() or view_res.stdout.strip()}"
+        )
+
+    action = ""
+    deleted_drafts: list[int] = []
+    if already_published:
+        if mode == "snapshot":
+            action = "skipped_existing"
+            print(f"Snapshot release {tag} already exists; preserving immutable assets.")
+        else:
+            action = "updated_existing"
+            _run_checked(
+                runner,
+                [
+                    "gh",
+                    "release",
+                    "upload",
+                    tag,
+                    "--repo",
+                    repo,
+                    "--clobber",
+                    *[str(p) for p in upload_paths],
+                ],
+            )
+    else:
+        # 2. Delete any stale draft release for this tag before creating a fresh one.
+        existing = list_repo_releases(repo, runner)
+        for rel in existing:
+            if rel.get("draft") is True and rel.get("tag_name") == tag and rel.get("id"):
+                rel_id = int(rel["id"])
+                del_res = runner(["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/{rel_id}"])
+                if del_res.returncode == 0:
+                    deleted_drafts.append(rel_id)
+                elif not _is_not_found(del_res):
+                    raise RuntimeError(
+                        f"failed to delete stale draft {rel_id}: {del_res.stderr.strip()}"
+                    )
+
+        # 3. Stage all assets into a draft release, then publish atomically.
+        create_cmd = [
+            "gh",
+            "release",
+            "create",
+            tag,
+            "--repo",
+            repo,
+            "--draft",
+            "--target",
+            commit,
+        ]
+        if mode == "snapshot":
+            assert notes_file is not None
+            create_cmd.extend(
+                [
+                    "--prerelease",
+                    "--latest=false",
+                    "--title",
+                    f"Falsim main ({short_commit})",
+                    "--notes-file",
+                    str(notes_file),
+                ]
+            )
+        else:
+            create_cmd.extend(
+                [
+                    "--title",
+                    f"Falsim v{version.strip()}",
+                    "--generate-notes",
+                ]
+            )
+        create_cmd.extend(str(p) for p in upload_paths)
+        _run_checked(runner, create_cmd)
+
+        edit_cmd = ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"]
+        if mode == "snapshot":
+            edit_cmd.extend(["--prerelease", "--latest=false"])
+        _run_checked(runner, edit_cmd)
+        action = "published"
+
+    pruned_tags: list[str] = []
+    if mode == "snapshot" and prune:
+        all_releases = list_repo_releases(repo, runner)
+        stale = select_snapshots_to_prune(
+            all_releases,
+            current_tag=tag,
+            now=now or dt.datetime.now(dt.timezone.utc),
+            keep_min=keep_min,
+            keep_days=keep_days,
+        )
+        for rel in stale:
+            rel_id = rel.get("id")
+            stale_tag = rel.get("tag_name")
+            if not rel_id or not stale_tag:
+                continue
+            del_rel = runner(["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/{rel_id}"])
+            if del_rel.returncode != 0 and not _is_not_found(del_rel):
+                print(
+                    f"warning: failed to delete old snapshot release {stale_tag} (id {rel_id}): "
+                    f"{del_rel.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                continue
+            del_tag = runner(
+                ["gh", "api", "-X", "DELETE", f"repos/{repo}/git/refs/tags/{stale_tag}"]
+            )
+            if del_tag.returncode != 0 and not _is_not_found(del_tag):
+                print(
+                    f"warning: failed to delete old snapshot tag {stale_tag}: "
+                    f"{del_tag.stderr.strip()}",
+                    file=sys.stderr,
+                )
+            pruned_tags.append(str(stale_tag))
+
+    return {
+        "action": action,
+        "tag": tag,
+        "deleted_drafts": deleted_drafts,
+        "pruned_tags": pruned_tags,
+    }
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    version = Path(args.version_file).read_text(encoding="utf-8").strip()
+    plan = compute_plan(
+        event_name=args.event_name,
+        ref_type=args.ref_type,
+        ref_name=args.ref_name,
+        sha=args.sha,
+        version=version,
+        input_mode=args.input_mode,
+        input_publish=args.input_publish,
+        input_tag=args.input_tag,
+    )
+    if args.github_output:
+        out_path = Path(args.github_output)
+        with out_path.open("a", encoding="utf-8", newline="\n") as fh:
+            for key, value in plan.items():
+                fh.write(f"{key}={value}\n")
+    for key, value in plan.items():
+        print(f"{key}={value}")
+    return 0
+
+
+def _cmd_prepare(args: argparse.Namespace) -> int:
+    files = prepare_assets(
+        mode=args.mode,
+        assets_dir=Path(args.assets_dir),
+        tag=args.tag,
+        version=args.version,
+        commit=args.commit,
+        repo=args.repo,
+        subject=args.subject,
+        notes_out=Path(args.notes_out) if args.notes_out else None,
+    )
+    sha_text = (Path(args.assets_dir) / "SHA256SUMS").read_text(encoding="utf-8")
+    print(sha_text, end="")
+    print(f"Prepared {len(files)} upload file(s) for {args.mode} {args.tag}.")
+    return 0
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    result = publish_release(
+        mode=args.mode,
+        repo=args.repo,
+        tag=args.tag,
+        version=args.version,
+        commit=args.commit,
+        assets_dir=Path(args.assets_dir),
+        notes_file=Path(args.notes_file) if args.notes_file else None,
+        prune=not args.no_prune,
+        keep_min=args.keep_min,
+        keep_days=args.keep_days,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_plan = sub.add_parser("plan", help="Validate inputs and emit workflow outputs")
+    p_plan.add_argument("--event-name", required=True)
+    p_plan.add_argument("--ref-type", default="")
+    p_plan.add_argument("--ref-name", default="")
+    p_plan.add_argument("--sha", required=True)
+    p_plan.add_argument("--version-file", default="VERSION")
+    p_plan.add_argument("--input-mode", default="")
+    p_plan.add_argument("--input-publish", default="")
+    p_plan.add_argument("--input-tag", default="")
+    p_plan.add_argument("--github-output", default="")
+    p_plan.set_defaults(func=_cmd_plan)
+
+    p_prep = sub.add_parser("prepare", help="Verify assets and generate SHA256SUMS/manifest.json")
+    p_prep.add_argument("--mode", choices=("snapshot", "release"), required=True)
+    p_prep.add_argument("--assets-dir", required=True)
+    p_prep.add_argument("--tag", required=True)
+    p_prep.add_argument("--version", required=True)
+    p_prep.add_argument("--commit", required=True)
+    p_prep.add_argument("--repo", required=True)
+    p_prep.add_argument("--subject", default="")
+    p_prep.add_argument("--notes-out", default="")
+    p_prep.set_defaults(func=_cmd_prepare)
+
+    p_pub = sub.add_parser("publish", help="Atomically publish GitHub Release and prune snapshots")
+    p_pub.add_argument("--mode", choices=("snapshot", "release"), required=True)
+    p_pub.add_argument("--repo", required=True)
+    p_pub.add_argument("--tag", required=True)
+    p_pub.add_argument("--version", required=True)
+    p_pub.add_argument("--commit", required=True)
+    p_pub.add_argument("--assets-dir", required=True)
+    p_pub.add_argument("--notes-file", default="")
+    p_pub.add_argument("--no-prune", action="store_true")
+    p_pub.add_argument("--keep-min", type=int, default=DEFAULT_KEEP_MIN)
+    p_pub.add_argument("--keep-days", type=int, default=DEFAULT_KEEP_DAYS)
+    p_pub.set_defaults(func=_cmd_publish)
+
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"publish_release: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
