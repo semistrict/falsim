@@ -472,6 +472,7 @@ class Cluster:
         nemesis: Optional[Union[Nemesis, Dict[str, Any]]] = None,
         nemesis_enabled: Optional[bool] = None,
         buggify: Optional[bool] = None,
+        trigger_probes: Optional[Sequence[str]] = None,
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
@@ -515,6 +516,9 @@ class Cluster:
         self._nemesis = nemesis.to_dict() if isinstance(nemesis, Nemesis) else nemesis
         self._nemesis_enabled = nemesis_enabled
         self._buggify = buggify
+        self._trigger_probes: List[str] = (
+            [str(p) for p in trigger_probes] if trigger_probes is not None else []
+        )
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
@@ -831,6 +835,9 @@ class Cluster:
             spec["faults"] = list(self._faults)
         if self._nemesis is not None:
             spec["nemesis"] = dict(self._nemesis)
+        spec_triggers = getattr(self, "_trigger_probes", None)
+        if spec_triggers:
+            spec["trigger_probes"] = list(spec_triggers)
         return spec
 
     def to_explore_request(
@@ -875,6 +882,7 @@ class Cluster:
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
         known_probes: Optional[Sequence[str]] = None,
+        trigger_probes: Optional[Sequence[str]] = None,
         shards: int = 1,
         override: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
@@ -950,6 +958,8 @@ class Cluster:
             options["wall_timeout_ms"] = int(wall_timeout_ms)
         if sancov_nodes is not None:
             options["sancov_nodes"] = [str(n) for n in sancov_nodes]
+        if trigger_probes:
+            options["trigger_probes"] = [str(p) for p in trigger_probes]
 
         probes = collect_known_probes(
             known_probes=known_probes,
@@ -1362,6 +1372,8 @@ class Cluster:
         partial_flush_on_crash_ppm: int = 0,
         torn_write_on_crash_ppm: int = 0,
         io_error_ppm: int = 0,
+        arm_after_mount: bool = False,
+        fail_writes_only: bool = False,
     ) -> Dict[str, Any]:
         """Configures deterministic disk fault injection on ``node``'s virtual disk."""
         cfg = faults if faults is not None else DiskFaults(
@@ -1373,6 +1385,8 @@ class Cluster:
             partial_flush_on_crash_ppm=partial_flush_on_crash_ppm,
             torn_write_on_crash_ppm=torn_write_on_crash_ppm,
             io_error_ppm=io_error_ppm,
+            arm_after_mount=arm_after_mount,
+            fail_writes_only=fail_writes_only,
         )
         req = cluster_pb2.SetDiskFaultsRequest(
             node=node,
@@ -1384,11 +1398,72 @@ class Cluster:
             partial_flush_on_crash_ppm=int(cfg.partial_flush_on_crash_ppm),
             torn_write_on_crash_ppm=int(cfg.torn_write_on_crash_ppm),
             io_error_ppm=int(cfg.io_error_ppm),
+            arm_after_mount=bool(cfg.arm_after_mount),
+            fail_writes_only=bool(cfg.fail_writes_only),
         )
         resp = await self._grpc.invoke(lambda s: s.SetDiskFaults(req))
         return {
             "cluster_ns": int(resp.cluster_ns),
             "cluster_step": int(resp.cluster_step),
+        }
+
+    async def stall_disk(
+        self,
+        node: str,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Deterministically stalls ``virtio-blk`` completions on ``node`` until ``until_ns``."""
+        req = cluster_pb2.StallDiskRequest(node=node)
+        if duration_ms is not None:
+            req.duration_ms = int(duration_ms)
+        if duration_us is not None:
+            req.duration_us = int(duration_us)
+        if duration_ns is not None:
+            req.duration_ns = int(duration_ns)
+        resp = await self._grpc.invoke(lambda s: s.StallDisk(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "until_ns": int(resp.until_ns),
+        }
+
+    async def unstall_disk(self, node: str) -> Dict[str, Any]:
+        """Immediately clears an active disk stall on ``node`` and drains queued I/O."""
+        resp = await self._grpc.invoke(
+            lambda s: s.UnstallDisk(cluster_pb2.NodeRequest(node=node))
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
+
+    async def set_disk_error(
+        self,
+        node: str,
+        io_error_ppm: int,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Injects a bounded transient ``EIO`` burst on ``node``'s virtual disk."""
+        req = cluster_pb2.SetDiskErrorRequest(
+            node=node, io_error_ppm=int(io_error_ppm)
+        )
+        if duration_ms is not None:
+            req.duration_ms = int(duration_ms)
+        if duration_us is not None:
+            req.duration_us = int(duration_us)
+        if duration_ns is not None:
+            req.duration_ns = int(duration_ns)
+        resp = await self._grpc.invoke(lambda s: s.SetDiskError(req))
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "until_ns": int(resp.until_ns),
         }
 
     async def clog_link(
@@ -2717,6 +2792,7 @@ class Cluster:
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
         known_probes: Optional[Sequence[str]] = None,
+        trigger_probes: Optional[Sequence[str]] = None,
         shard_index: Optional[int] = None,
         shard_count: Optional[int] = None,
         backend: Optional[str] = None,
@@ -2820,6 +2896,7 @@ class Cluster:
                 wall_timeout_ms=wall_timeout_ms,
                 sites_from=sites_from,
                 known_probes=known_probes,
+                trigger_probes=trigger_probes,
                 shards=shards,
                 override=hotbed_override,
             )
@@ -2896,6 +2973,9 @@ class Cluster:
                 params["faults"] = self._faults
             if self._nemesis is not None:
                 params["nemesis"] = self._nemesis
+            spec_triggers = getattr(self, "_trigger_probes", None)
+            if spec_triggers:
+                params["spec_trigger_probes"] = list(spec_triggers)
         if time_budget_ms is not None:
             params["time_budget_ms"] = int(time_budget_ms)
         if jobs is not None:
@@ -2947,6 +3027,8 @@ class Cluster:
             params["sites_from"] = [self._host_path(p) for p in sites_from]
         if known_probes:
             params["known_probes"] = [str(p) for p in known_probes]
+        if trigger_probes:
+            params["trigger_probes"] = [str(p) for p in trigger_probes]
         if shard_index is not None or shard_count is not None:
             if shard_index is None or shard_count is None:
                 raise ClusterError("shard_index and shard_count must be set together")

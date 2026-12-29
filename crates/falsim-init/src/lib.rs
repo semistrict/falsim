@@ -53,6 +53,10 @@ pub enum Mark {
     /// mounting the persistent block disk and starting the job. Emitted only
     /// when booted with [`PRE_MOUNT_CMDLINE_FLAG`] for fast crash-restarts.
     PreMount,
+    /// Persistent block disk mount succeeded in `falsim-init`. Used by
+    /// `DiskFaultConfig::arm_after_mount` to arm disk I/O errors immediately
+    /// after `mount_disk` succeeds on both initial boot and crash-restarts.
+    DiskMounted,
 }
 
 /// Kernel command-line token asking `falsim-init` to emit [`Mark::PreMount`]
@@ -84,6 +88,7 @@ const INSPECT_END_MARK: &str = "inspect-end";
 const PROBE_MARK: &str = "probe";
 const HELPER_MARK: &str = "helper";
 const PRE_MOUNT_MARK: &str = "pre-mount";
+const DISK_MOUNTED_MARK: &str = "disk-mounted";
 
 impl Mark {
     /// The mark a write to /dev/falsim holds, if it is one of these.
@@ -114,6 +119,7 @@ impl Mark {
                 pid: pid.parse().ok()?,
             }),
             (PRE_MOUNT_MARK, None) if text.starts_with(MARK_PREFIX) => Some(Mark::PreMount),
+            (DISK_MOUNTED_MARK, None) if text.starts_with(MARK_PREFIX) => Some(Mark::DiskMounted),
             _ => None,
         }
     }
@@ -132,6 +138,7 @@ impl std::fmt::Display for Mark {
             Mark::Probe(probe) => write!(f, "{MARK_PREFIX}{PROBE_MARK} {}", probe.name()),
             Mark::Helper { pid } => write!(f, "{MARK_PREFIX}{HELPER_MARK} {pid}"),
             Mark::PreMount => write!(f, "{MARK_PREFIX}{PRE_MOUNT_MARK}"),
+            Mark::DiskMounted => write!(f, "{MARK_PREFIX}{DISK_MOUNTED_MARK}"),
         }
     }
 }
@@ -1068,6 +1075,7 @@ mod tests {
             Mark::InspectEnd(InspectStatus::NotFound),
             Mark::Helper { pid: 34 },
             Mark::PreMount,
+            Mark::DiskMounted,
         ]
         .into_iter()
         .chain(Probe::ALL.map(Mark::Probe));
@@ -1438,6 +1446,8 @@ mod tests {
     fn pre_mount_mark_accepts_only_falsim_prefix() {
         assert_eq!(Mark::parse("falsim-pre-mount"), Some(Mark::PreMount));
         assert_eq!(Mark::parse("falsum-pre-mount"), None);
+        assert_eq!(Mark::parse("falsim-disk-mounted"), Some(Mark::DiskMounted));
+        assert_eq!(Mark::parse("falsum-disk-mounted"), None);
         // Historical marks still accept the legacy prefix for replay.
         assert_eq!(Mark::parse("falsum-start"), Some(Mark::Start));
         assert_eq!(Mark::parse("falsum-exit 0"), Some(Mark::Exit { status: 0 }));

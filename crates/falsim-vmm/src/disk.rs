@@ -60,7 +60,7 @@ static NEXT_DISK_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// All fields default to `0`, preserving zero-latency, all-or-nothing volatile
 /// write-cache power-loss semantics when unconfigured.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct DiskFaultConfig {
     /// Deterministic PRNG seed for disk latency jitter, I/O errors, partial
     /// flushes, and torn writes.
@@ -93,6 +93,102 @@ pub struct DiskFaultConfig {
     /// to fail with `BLK_STATUS_IOERR` (`EIO`).
     #[serde(default)]
     pub io_error_ppm: u32,
+    /// When `true`, `io_error_ppm` and transient `FaultKind::SetDiskError`
+    /// bursts stay disarmed while `falsim-init` formats and mounts the disk on
+    /// initial boot and crash-restarts, arming immediately after `mount_disk`
+    /// succeeds (`Mark::DiskMounted` / `Mark::Start`). Crash-time
+    /// `partial_flush_on_crash_ppm` and `torn_write_on_crash_ppm` stay active
+    /// unconditionally.
+    #[serde(default)]
+    pub arm_after_mount: bool,
+    /// When `true`, injected `BLK_STATUS_IOERR` faults apply only to write and
+    /// flush operations (`VIRTIO_BLK_T_OUT` / `VIRTIO_BLK_T_FLUSH`), allowing
+    /// reads (`VIRTIO_BLK_T_IN`) to succeed and modeling read-only / write-
+    /// failing storage.
+    #[serde(default)]
+    pub fail_writes_only: bool,
+}
+
+impl Serialize for DiskFaultConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let human = serializer.is_human_readable();
+        let mut len = 8usize;
+        if !human || self.arm_after_mount {
+            len += 1;
+        }
+        if !human || self.fail_writes_only {
+            len += 1;
+        }
+        let mut st = serializer.serialize_struct("DiskFaultConfig", len)?;
+        st.serialize_field("seed", &self.seed)?;
+        st.serialize_field("read_latency_us", &self.read_latency_us)?;
+        st.serialize_field("write_latency_us", &self.write_latency_us)?;
+        st.serialize_field("flush_latency_us", &self.flush_latency_us)?;
+        st.serialize_field("jitter_us", &self.jitter_us)?;
+        st.serialize_field("partial_flush_on_crash_ppm", &self.partial_flush_on_crash_ppm)?;
+        st.serialize_field("torn_write_on_crash_ppm", &self.torn_write_on_crash_ppm)?;
+        st.serialize_field("io_error_ppm", &self.io_error_ppm)?;
+        if !human || self.arm_after_mount {
+            st.serialize_field("arm_after_mount", &self.arm_after_mount)?;
+        }
+        if !human || self.fail_writes_only {
+            st.serialize_field("fail_writes_only", &self.fail_writes_only)?;
+        }
+        st.end()
+    }
+}
+
+/// Serde adapter preserving the frozen 8-field v3..v14 positional `bincode`
+/// layout of [`DiskFaultConfig`] inside persisted [`DiskSnapshot`]s and
+/// legacy v3 keyframes while new boolean fields ride in the v15 extension
+/// trailer.
+pub mod disk_fault_v14 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::DiskFaultConfig;
+
+    #[derive(Serialize, Deserialize)]
+    struct WireV14 {
+        seed: u64,
+        read_latency_us: u64,
+        write_latency_us: u64,
+        flush_latency_us: u64,
+        jitter_us: u64,
+        partial_flush_on_crash_ppm: u32,
+        torn_write_on_crash_ppm: u32,
+        io_error_ppm: u32,
+    }
+
+    pub fn serialize<S: Serializer>(v: &DiskFaultConfig, s: S) -> Result<S::Ok, S::Error> {
+        WireV14 {
+            seed: v.seed,
+            read_latency_us: v.read_latency_us,
+            write_latency_us: v.write_latency_us,
+            flush_latency_us: v.flush_latency_us,
+            jitter_us: v.jitter_us,
+            partial_flush_on_crash_ppm: v.partial_flush_on_crash_ppm,
+            torn_write_on_crash_ppm: v.torn_write_on_crash_ppm,
+            io_error_ppm: v.io_error_ppm,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DiskFaultConfig, D::Error> {
+        let w = WireV14::deserialize(d)?;
+        Ok(DiskFaultConfig {
+            seed: w.seed,
+            read_latency_us: w.read_latency_us,
+            write_latency_us: w.write_latency_us,
+            flush_latency_us: w.flush_latency_us,
+            jitter_us: w.jitter_us,
+            partial_flush_on_crash_ppm: w.partial_flush_on_crash_ppm,
+            torn_write_on_crash_ppm: w.torn_write_on_crash_ppm,
+            io_error_ppm: w.io_error_ppm,
+            arm_after_mount: false,
+            fail_writes_only: false,
+        })
+    }
 }
 
 impl DiskFaultConfig {
@@ -106,6 +202,12 @@ impl DiskFaultConfig {
             || self.partial_flush_on_crash_ppm > 0
             || self.torn_write_on_crash_ppm > 0
             || self.io_error_ppm > 0
+    }
+
+    /// Returns true if any fault rate or policy flag (`arm_after_mount`,
+    /// `fail_writes_only`) is configured.
+    pub fn is_configured(&self) -> bool {
+        self.is_active() || self.arm_after_mount || self.fail_writes_only
     }
 }
 
@@ -192,10 +294,21 @@ pub struct DiskSnapshot {
     /// 512-byte offsets (`ZERO_PAGE` when `sector_mask == 0xFF` and all zero).
     pub dirty_hashes: Vec<(u64, u8, [u8; 32])>,
     pub stats: DiskStats,
-    #[serde(default)]
+    #[serde(default, with = "disk_fault_v14")]
     pub faults: DiskFaultConfig,
     #[serde(default)]
     pub rng_state: u64,
+    /// Whether `falsim-init` has already mounted this disk in the current boot.
+    /// Skipped from the v4..v14 bincode body and carried in the v15
+    /// `ClusterDiskFaultExtension` trailer so legacy snapshots remain
+    /// byte-for-byte decodable.
+    #[serde(skip)]
+    pub disk_mounted: bool,
+    /// Active transient `io_error_ppm` override installed by
+    /// `FaultKind::SetDiskError`, skipped from the v4..v14 bincode body and
+    /// carried in the v15 trailer.
+    #[serde(skip)]
+    pub transient_io_error_ppm: Option<u32>,
 }
 
 impl DiskSnapshot {
@@ -246,6 +359,11 @@ impl DiskSnapshot {
             if !seen_dirty.insert(blk_idx) {
                 bail!("disk snapshot contains duplicate dirty block {blk_idx}");
             }
+        }
+        if let Some(ppm) = self.transient_io_error_ppm
+            && ppm > 1_000_000
+        {
+            bail!("disk snapshot transient_io_error_ppm {ppm} exceeds 1_000_000");
         }
         Ok(())
     }
@@ -977,6 +1095,8 @@ pub struct DiskCheckpoint {
     stats: DiskStats,
     faults: DiskFaultConfig,
     rng_state: u64,
+    disk_mounted: bool,
+    transient_io_error_ppm: Option<u32>,
 }
 
 /// Fully staged, verified snapshot restore ready to be installed atomically
@@ -993,6 +1113,8 @@ pub struct StagedDiskRestore {
     stats: DiskStats,
     faults: DiskFaultConfig,
     rng_state: u64,
+    disk_mounted: bool,
+    transient_io_error_ppm: Option<u32>,
 }
 
 /// File-backed, sparse, deterministic virtual block device with volatile
@@ -1019,6 +1141,8 @@ pub struct VirtualDisk {
     stats: DiskStats,
     faults: DiskFaultConfig,
     rng_state: u64,
+    disk_mounted: bool,
+    transient_io_error_ppm: Option<u32>,
 }
 
 fn splitmix64_next(state: &mut u64) -> u64 {
@@ -1153,6 +1277,8 @@ struct DiskTransferHeader {
     stats: DiskStats,
     faults: DiskFaultConfig,
     rng_state: u64,
+    disk_mounted: bool,
+    transient_io_error_ppm: Option<u32>,
 }
 
 impl VirtualDisk {
@@ -1210,6 +1336,8 @@ impl VirtualDisk {
             },
             faults: DiskFaultConfig::default(),
             rng_state: 0,
+            disk_mounted: false,
+            transient_io_error_ppm: None,
         })
     }
 
@@ -1246,6 +1374,20 @@ impl VirtualDisk {
         self.faults
     }
 
+    /// Captures the current fault RNG state and cumulative disk stats so a
+    /// fallible host I/O error can roll back per-request latency/RNG/stats
+    /// draws before returning `Err` (#8336).
+    pub fn fault_rng_and_stats(&self) -> (u64, DiskStats) {
+        (self.rng_state, self.stats)
+    }
+
+    /// Restores fault RNG state and cumulative disk stats previously captured
+    /// with [`Self::fault_rng_and_stats`].
+    pub fn restore_fault_rng_and_stats(&mut self, rng_state: u64, stats: DiskStats) {
+        self.rng_state = rng_state;
+        self.stats = stats;
+    }
+
     /// Samples deterministic virtual-time delay (ns) for a disk operation with
     /// base latency `base_us` plus configured uniform `[0, jitter_us]`.
     pub fn sample_io_delay_ns(&mut self, base_us: u64) -> u64 {
@@ -1259,10 +1401,50 @@ impl VirtualDisk {
         ns
     }
 
+    /// Returns `true` if `falsim-init` has already mounted this disk in the
+    /// current boot.
+    pub fn is_mounted(&self) -> bool {
+        self.disk_mounted
+    }
+
+    /// Updates whether the guest has finished mounting this disk in the current
+    /// boot (set to `true` on PID 1 `Mark::DiskMounted` / `Mark::Start` and
+    /// cleared to `false` on power loss / reboot).
+    pub fn set_mounted(&mut self, mounted: bool) {
+        self.disk_mounted = mounted;
+    }
+
+    /// Active transient `io_error_ppm` override installed by
+    /// `FaultKind::SetDiskError`, if any.
+    pub fn transient_io_error_ppm(&self) -> Option<u32> {
+        self.transient_io_error_ppm
+    }
+
+    /// Sets or clears a bounded transient `io_error_ppm` override without
+    /// altering the baseline [`DiskFaultConfig`].
+    pub fn set_transient_io_error_ppm(&mut self, ppm: Option<u32>) {
+        self.transient_io_error_ppm = ppm.map(|p| p.min(1_000_000));
+    }
+
     /// Returns `true` if the current I/O operation should deterministically
     /// fail with `BLK_STATUS_IOERR` (`EIO`).
     pub fn should_fail_io(&mut self) -> bool {
-        let ppm = self.faults.io_error_ppm;
+        self.should_fail_io_op(true)
+    }
+
+    /// Returns `true` if a disk I/O operation (`is_write_or_flush = true` for
+    /// `WRITE`/`FLUSH`, `false` for `READ`) should deterministically fail with
+    /// `BLK_STATUS_IOERR` (`EIO`).
+    pub fn should_fail_io_op(&mut self, is_write_or_flush: bool) -> bool {
+        if self.faults.arm_after_mount && !self.disk_mounted {
+            return false;
+        }
+        if self.faults.fail_writes_only && !is_write_or_flush {
+            return false;
+        }
+        let ppm = self
+            .transient_io_error_ppm
+            .unwrap_or(self.faults.io_error_ppm);
         if ppm == 0 {
             return false;
         }
@@ -2171,6 +2353,8 @@ impl VirtualDisk {
             }
             self.stats.dirty_dropped_on_crash += total_dirty;
             self.stats.power_losses += 1;
+            self.disk_mounted = false;
+            self.transient_io_error_ppm = None;
             return Ok(PowerLossOutcome {
                 dirty_dropped: total_dirty,
                 partial_flushed: 0,
@@ -2298,6 +2482,8 @@ impl VirtualDisk {
         self.stats.partial_flushed_on_crash += total_partial;
         self.stats.dirty_dropped_on_crash += dropped;
         self.stats.power_losses += 1;
+        self.disk_mounted = false;
+        self.transient_io_error_ppm = None;
         Ok(PowerLossOutcome {
             dirty_dropped: dropped,
             partial_flushed: total_partial,
@@ -2470,6 +2656,8 @@ impl VirtualDisk {
         self.committed = BlockMap::default();
         self.dirty = Arc::new(BTreeMap::new());
         self.dirty_sector_count = 0;
+        self.disk_mounted = false;
+        self.transient_io_error_ppm = None;
         self.stats = DiskStats {
             capacity_bytes: self.capacity_bytes,
             ..DiskStats::default()
@@ -2506,6 +2694,8 @@ impl VirtualDisk {
             stats: self.stats,
             faults: self.faults,
             rng_state: self.rng_state,
+            disk_mounted: self.disk_mounted,
+            transient_io_error_ppm: self.transient_io_error_ppm,
         }
     }
 
@@ -2542,6 +2732,8 @@ impl VirtualDisk {
         self.stats = cp.stats;
         self.faults = cp.faults;
         self.rng_state = cp.rng_state;
+        self.disk_mounted = cp.disk_mounted;
+        self.transient_io_error_ppm = cp.transient_io_error_ppm;
 
         let pinned = self.backing.max_live_pin();
         let target_len = cp.log_len.max(pinned);
@@ -2695,6 +2887,8 @@ impl VirtualDisk {
             stats: self.stats(),
             faults: self.faults,
             rng_state: self.rng_state,
+            disk_mounted: self.disk_mounted,
+            transient_io_error_ppm: self.transient_io_error_ppm,
         })
     }
 
@@ -2733,6 +2927,8 @@ impl VirtualDisk {
             stats: staged.stats,
             faults: staged.faults,
             rng_state: staged.rng_state,
+            disk_mounted: staged.disk_mounted,
+            transient_io_error_ppm: staged.transient_io_error_ppm,
         })
     }
 
@@ -2889,6 +3085,8 @@ impl VirtualDisk {
             stats: snap.stats,
             faults: snap.faults,
             rng_state: snap.rng_state,
+            disk_mounted: snap.disk_mounted,
+            transient_io_error_ppm: snap.transient_io_error_ppm,
         })
     }
 
@@ -2910,6 +3108,8 @@ impl VirtualDisk {
         self.stats = staged.stats;
         self.faults = staged.faults;
         self.rng_state = staged.rng_state;
+        self.disk_mounted = staged.disk_mounted;
+        self.transient_io_error_ppm = staged.transient_io_error_ppm;
     }
 
     /// Creates an isolated deep clone of this disk on a fresh unlinked backing
@@ -2947,6 +3147,8 @@ impl VirtualDisk {
             stats: self.stats,
             faults: self.faults,
             rng_state: self.rng_state,
+            disk_mounted: self.disk_mounted,
+            transient_io_error_ppm: self.transient_io_error_ppm,
         })
     }
 
@@ -3037,6 +3239,8 @@ impl VirtualDisk {
             stats: self.stats,
             faults: self.faults,
             rng_state: self.rng_state,
+            disk_mounted: self.disk_mounted,
+            transient_io_error_ppm: self.transient_io_error_ppm,
         };
         let hdr_bytes = match bincode::serialize(&header) {
             Ok(b) => b,
@@ -3589,6 +3793,8 @@ impl VirtualDisk {
             stats: hdr.stats,
             faults: hdr.faults,
             rng_state: hdr.rng_state,
+            disk_mounted: hdr.disk_mounted,
+            transient_io_error_ppm: hdr.transient_io_error_ppm,
         })
     }
 
@@ -3892,6 +4098,7 @@ mod tests {
             partial_flush_on_crash_ppm: 500_000,
             torn_write_on_crash_ppm: 250_000,
             io_error_ppm: 200_000,
+            ..DiskFaultConfig::default()
         };
         assert!(faults.is_active());
 
@@ -5325,6 +5532,130 @@ mod tests {
         assert!(disk.read_sectors(0, &mut buf).unwrap());
         assert_eq!(buf, [0xEEu8; BLOCK_SIZE]);
         disk.assert_invariants();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arm_after_mount_and_fail_writes_only_and_transient_errors_behave_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-disk-arm-mount-{}-{}",
+            std::process::id(),
+            NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut disk = VirtualDisk::new(1);
+        disk.rng_state = 11;
+        disk.set_faults(DiskFaultConfig {
+            io_error_ppm: 1_000_000,
+            partial_flush_on_crash_ppm: 1_000_000,
+            arm_after_mount: true,
+            fail_writes_only: true,
+            ..DiskFaultConfig::default()
+        });
+        assert!(!disk.is_mounted());
+        assert!(disk.faults().is_configured());
+
+        // Before mount, both baseline and transient I/O errors stay disarmed.
+        disk.set_transient_io_error_ppm(Some(1_000_000));
+        assert!(!disk.should_fail_io_op(false));
+        assert!(!disk.should_fail_io_op(true));
+        assert_eq!(disk.stats().io_errors_injected, 0);
+
+        // Writes during mount succeed and populate the write cache.
+        assert!(disk.write_sectors(0, &[0xABu8; SECTOR_SIZE], false).unwrap());
+        let cp_pre = disk.checkpoint();
+
+        // Arming after mount enables write/flush failures while reads still pass
+        // because `fail_writes_only` is true.
+        disk.set_mounted(true);
+        assert!(disk.is_mounted());
+        assert!(!disk.should_fail_io_op(false));
+        assert!(disk.should_fail_io_op(true));
+        assert_eq!(disk.stats().io_errors_injected, 1);
+
+        // Updating baseline faults preserves `disk_mounted`, and clearing
+        // transient override falls back to baseline (0 ppm).
+        disk.set_faults(DiskFaultConfig {
+            io_error_ppm: 0,
+            partial_flush_on_crash_ppm: 1_000_000,
+            arm_after_mount: true,
+            fail_writes_only: false,
+            ..DiskFaultConfig::default()
+        });
+        assert!(disk.is_mounted());
+        assert!(disk.should_fail_io_op(false)); // transient 1_000_000 active
+        disk.set_transient_io_error_ppm(None);
+        assert!(!disk.should_fail_io_op(false));
+        assert!(!disk.should_fail_io_op(true));
+
+        // Snapshot + transfer file roundtrip preserve mount/arming/transient state.
+        disk.set_transient_io_error_ppm(Some(500_000));
+        let mut store = MemPages::default();
+        let snap = disk.snapshot_to_pages(&mut store).unwrap();
+        assert!(snap.disk_mounted);
+        assert_eq!(snap.transient_io_error_ppm, Some(500_000));
+        assert!(snap.faults.arm_after_mount);
+        snap.validate_structure().unwrap();
+
+        let mut bad_snap = snap.clone();
+        bad_snap.transient_io_error_ppm = Some(1_000_001);
+        assert!(bad_snap.validate_structure().is_err());
+
+        let xfer = dir.join("disk.xfer");
+        disk.export_transfer_file(&xfer).unwrap();
+        let imported = VirtualDisk::import_transfer_file(&xfer, Some(dir.as_path())).unwrap();
+        assert!(imported.is_mounted());
+        assert_eq!(imported.transient_io_error_ppm(), Some(500_000));
+        assert!(imported.faults().arm_after_mount);
+
+        // Power loss resets `disk_mounted` and `transient_io_error_ppm`, while
+        // keeping `partial_flush_on_crash_ppm` active.
+        disk.set_faults(DiskFaultConfig {
+            io_error_ppm: 1_000_000,
+            partial_flush_on_crash_ppm: 1_000_000,
+            arm_after_mount: true,
+            fail_writes_only: false,
+            ..DiskFaultConfig::default()
+        });
+        let crash = disk.on_power_loss_detail().unwrap();
+        assert!(!disk.is_mounted());
+        assert_eq!(disk.transient_io_error_ppm(), None);
+        assert_eq!(crash.partial_flushed, 1);
+        assert!(!disk.should_fail_io_op(true)); // disarmed again for reboot mount
+
+        // Rewinding to pre-mount checkpoint restores exact pre-mount state.
+        disk.rewind(&cp_pre);
+        assert!(!disk.is_mounted());
+        assert_eq!(disk.transient_io_error_ppm(), Some(1_000_000));
+
+        // Restoring from post-mount snapshot restores mounted + transient state.
+        disk.restore_from_pages(&snap, &store).unwrap();
+        assert!(disk.is_mounted());
+        assert_eq!(disk.transient_io_error_ppm(), Some(500_000));
+
+        // Legacy v14 bincode serialization adapter encodes exact 8-field layout.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct V14Wrap {
+            #[serde(with = "disk_fault_v14")]
+            f: DiskFaultConfig,
+        }
+        let encoded = bincode::serialize(&V14Wrap {
+            f: DiskFaultConfig {
+                io_error_ppm: 123,
+                arm_after_mount: true,
+                fail_writes_only: true,
+                ..DiskFaultConfig::default()
+            },
+        })
+        .unwrap();
+        assert_eq!(encoded.len(), 5 * 8 + 3 * 4);
+        let decoded: V14Wrap = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.f.io_error_ppm, 123);
+        assert!(!decoded.f.arm_after_mount);
+        assert!(!decoded.f.fail_writes_only);
 
         let _ = fs::remove_dir_all(&dir);
     }

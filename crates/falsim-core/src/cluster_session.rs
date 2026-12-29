@@ -366,7 +366,10 @@ fn is_meaningful_net_progress(event: &NetEvent) -> bool {
         | NetEvent::ClockDrift { .. }
         | NetEvent::NemesisToggled { .. }
         | NetEvent::BuggifyToggled { .. }
-        | NetEvent::DiskPowerLoss { .. } => true,
+        | NetEvent::DiskPowerLoss { .. }
+        | NetEvent::DiskStall { .. }
+        | NetEvent::DiskUnstall { .. }
+        | NetEvent::DiskError { .. } => true,
     }
 }
 
@@ -799,6 +802,7 @@ const SAVED_SNAP_VERSION_V11: u32 = 11;
 const SAVED_SNAP_VERSION_V12: u32 = 12;
 const SAVED_SNAP_VERSION_V13: u32 = 13;
 const SAVED_SNAP_VERSION_V14: u32 = 14;
+const SAVED_SNAP_VERSION_V15: u32 = 15;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -818,9 +822,11 @@ const SAVED_SNAP_VERSION_V14: u32 = 14;
 /// per-keyframe [`crate::cluster::ClusterRootBlkExtension`] carrying optional
 /// read-only root `virtio-blk` snapshots. 15: v14 followed by per-keyframe
 /// [`crate::cluster::ClusterIncarnationExtension`] carrying per-node permanent
-/// replacement incarnation counters. Unshipped dev versions 5 and 6 are
-/// rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 15;
+/// replacement incarnation counters. 16: v15 followed by per-keyframe
+/// [`crate::cluster::ClusterDiskFaultExtension`] carrying disk mount/arming
+/// state, transient disk errors, and `virtio-blk` stall state. Unshipped dev
+/// versions 5 and 6 are rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 16;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -900,6 +906,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::extract_incarnation_ext)
         .collect();
     out.extend_from_slice(&bincode::serialize(&inc_exts)?);
+    let disk_fault_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_disk_fault_ext)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&disk_fault_exts)?);
     Ok(out)
 }
 
@@ -1084,6 +1096,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
     );
     let raw = match version {
         SAVED_SNAP_VERSION
+        | SAVED_SNAP_VERSION_V15
         | SAVED_SNAP_VERSION_V14
         | SAVED_SNAP_VERSION_V13
         | SAVED_SNAP_VERSION_V12
@@ -1105,42 +1118,66 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
                 bincode::deserialize_from(&mut rest)?;
-            let (branch_exts, nested_exts, root_blk_exts, inc_exts) = if version
-                == SAVED_SNAP_VERSION
-            {
-                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                    bincode::deserialize_from(&mut rest)?;
-                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                    bincode::deserialize_from(&mut rest)?;
-                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                    bincode::deserialize_from(&mut rest)?;
-                let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
-                    crate::cluster::bincode_deserialize_exact(rest)?;
-                (
-                    branch_exts,
-                    Some(nested_exts),
-                    Some(root_blk_exts),
-                    Some(inc_exts),
-                )
-            } else if version == SAVED_SNAP_VERSION_V14 {
-                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                    bincode::deserialize_from(&mut rest)?;
-                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                    bincode::deserialize_from(&mut rest)?;
-                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                    crate::cluster::bincode_deserialize_exact(rest)?;
-                (branch_exts, Some(nested_exts), Some(root_blk_exts), None)
-            } else if version == SAVED_SNAP_VERSION_V13 {
-                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                    bincode::deserialize_from(&mut rest)?;
-                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                    crate::cluster::bincode_deserialize_exact(rest)?;
-                (branch_exts, Some(nested_exts), None, None)
-            } else {
-                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                    crate::cluster::bincode_deserialize_exact(rest)?;
-                (branch_exts, None, None, None)
-            };
+            let (branch_exts, nested_exts, root_blk_exts, inc_exts, disk_fault_exts) =
+                if version == SAVED_SNAP_VERSION {
+                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    (
+                        branch_exts,
+                        Some(nested_exts),
+                        Some(root_blk_exts),
+                        Some(inc_exts),
+                        Some(disk_fault_exts),
+                    )
+                } else if version == SAVED_SNAP_VERSION_V15 {
+                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    (
+                        branch_exts,
+                        Some(nested_exts),
+                        Some(root_blk_exts),
+                        Some(inc_exts),
+                        None,
+                    )
+                } else if version == SAVED_SNAP_VERSION_V14 {
+                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    (
+                        branch_exts,
+                        Some(nested_exts),
+                        Some(root_blk_exts),
+                        None,
+                        None,
+                    )
+                } else if version == SAVED_SNAP_VERSION_V13 {
+                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    (branch_exts, Some(nested_exts), None, None, None)
+                } else {
+                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    (branch_exts, None, None, None, None)
+                };
             if carries.len() != snap.keyframes.len() {
                 bail!(
                     "cluster snapshot carries coverage for {} keyframes, has {}",
@@ -1196,6 +1233,15 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                     snap.keyframes.len()
                 );
             }
+            if let Some(disk_fault_exts) = disk_fault_exts.as_ref()
+                && disk_fault_exts.len() != snap.keyframes.len()
+            {
+                bail!(
+                    "cluster snapshot carries disk-fault extensions for {} keyframes, has {}",
+                    disk_fault_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
             for (idx, ((((kf, c), sc_json), vext), bext)) in snap
                 .keyframes
                 .iter_mut()
@@ -1222,6 +1268,9 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 }
                 if let Some(inc_exts) = inc_exts.as_ref() {
                     crate::cluster::restore_incarnation_ext(kf, inc_exts[idx].clone())?;
+                }
+                if let Some(disk_fault_exts) = disk_fault_exts.as_ref() {
+                    crate::cluster::restore_disk_fault_ext(kf, disk_fault_exts[idx].clone())?;
                 }
             }
             RawSavedSnapshot {
@@ -1838,6 +1887,57 @@ impl ClusterSession {
         Ok(())
     }
 
+/// Recovers `disk_mounted` for every legacy v3..v14 keyframe in `keyframes`
+/// (`!kf.has_disk_fault_ext`) from PID 1 `Mark::DiskMounted` / `Mark::Start`
+/// records within each boot (`step_base..=step_base + kf.step`). This ensures
+/// both live disks restored by `Cluster::restore` and any re-encoded v15
+/// keyframes/recordings preserve exact mount provenance matching replay from
+/// boot (#8340).
+fn recover_legacy_disk_mounted(
+    keyframes: &mut [ClusterKeyframe],
+    node_records: &[Vec<(u64, Vec<u8>)>],
+) {
+    for kf in keyframes {
+        if kf.has_disk_fault_ext {
+            continue;
+        }
+        for (idx, node) in kf.nodes.iter_mut().enumerate() {
+            let Some(disk) = node.disk.as_mut() else {
+                continue;
+            };
+            let Some(node_kf) = node.keyframe.as_ref() else {
+                disk.disk_mounted = false;
+                continue;
+            };
+            let Some(recs) = node_records.get(idx) else {
+                continue;
+            };
+            let boot_start = node.step_base;
+            let boot_end = boot_start.saturating_add(node_kf.step);
+            let mounted = recs.iter().any(|(step, raw)| {
+                if *step < boot_start || *step > boot_end {
+                    return false;
+                }
+                let Ok(ev) = Event::decode(*step, raw) else {
+                    return false;
+                };
+                if ev.pid != 1 {
+                    return false;
+                }
+                let EventKind::Mark { text } = &ev.kind else {
+                    return false;
+                };
+                matches!(
+                    text.as_str(),
+                    "falsim-disk-mounted" | "falsim-start" | "falsum-start"
+                )
+            });
+            disk.disk_mounted = mounted;
+        }
+        kf.has_disk_fault_ext = true;
+    }
+}
+
     /// Starts a new independent interactive cluster session directly from a
     /// saved snapshot file produced by [`ClusterSession::save_snapshot`].
     ///
@@ -1853,7 +1953,8 @@ impl ClusterSession {
         let bytes = fs::read(path)
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
         let mut store = Store::open(&home.store())?;
-        let saved = decode_saved_snapshot(&bytes, &mut store)?;
+        let mut saved = decode_saved_snapshot(&bytes, &mut store)?;
+        Self::recover_legacy_disk_mounted(&mut saved.keyframes, &saved.node_records);
         let mut manifest = saved.manifest;
         let recorded_faults = saved.recorded_faults;
         let net_events = saved.net_events;
@@ -2547,6 +2648,49 @@ impl ClusterSession {
     pub fn set_disk_faults(&mut self, node: &str, faults: DiskFaultConfig) -> Result<()> {
         let idx = self.node_index(node)?;
         self.apply_interactive_fault(FaultKind::SetDiskFaults { node: idx, faults })
+    }
+
+    /// Deterministically stalls `virtio-blk` completions on `node` for
+    /// `duration_ns` virtual time (modeling hung SSDs or cloud volumes),
+    /// returning the cluster virtual timestamp `until_ns` when the stall heals.
+    pub fn stall_disk(&mut self, node: &str, duration_ns: u64) -> Result<u64> {
+        let idx = self.node_index(node)?;
+        let until_ns = self.cluster.cluster_ns().saturating_add(duration_ns);
+        self.apply_interactive_fault(FaultKind::StallDisk {
+            node: idx,
+            until_ns,
+        })?;
+        Ok(until_ns)
+    }
+
+    /// Immediately clears an active `FaultKind::StallDisk` on `node` and
+    /// drains queued `virtio-blk` requests.
+    pub fn unstall_disk(&mut self, node: &str) -> Result<()> {
+        let idx = self.node_index(node)?;
+        self.apply_interactive_fault(FaultKind::UnstallDisk { node: idx })
+    }
+
+    /// Injects a bounded transient `BLK_STATUS_IOERR` burst (`io_error_ppm` in
+    /// `0..=1_000_000`) on `node`'s virtual disk for `duration_ns` virtual time
+    /// (or clears it immediately when `io_error_ppm == 0`), returning `until_ns`.
+    pub fn set_disk_error(
+        &mut self,
+        node: &str,
+        io_error_ppm: u32,
+        duration_ns: u64,
+    ) -> Result<u64> {
+        let idx = self.node_index(node)?;
+        let until_ns = if io_error_ppm == 0 {
+            self.cluster.cluster_ns()
+        } else {
+            self.cluster.cluster_ns().saturating_add(duration_ns)
+        };
+        self.apply_interactive_fault(FaultKind::SetDiskError {
+            node: idx,
+            io_error_ppm,
+            until_ns,
+        })?;
+        Ok(until_ns)
     }
 
     /// Delays (clogs) all packets on `from -> to` (and optionally `to -> from`)
@@ -4367,6 +4511,7 @@ mod saved_snapshot_tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
+            has_disk_fault_ext: true,
         };
         SavedClusterSnapshot {
             manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
@@ -5154,6 +5299,7 @@ mod saved_snapshot_tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
+            has_disk_fault_ext: true,
         };
         let make_state = |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| {
             SessionBranchState {
@@ -5400,7 +5546,7 @@ mod saved_snapshot_tests {
 
         let mut mismatch_v15 = v14_bytes;
         mismatch_v15[SAVED_SNAP_MAGIC.len()..SAVED_SNAP_MAGIC.len() + 4]
-            .copy_from_slice(&SAVED_SNAP_VERSION.to_le_bytes());
+            .copy_from_slice(&SAVED_SNAP_VERSION_V15.to_le_bytes());
         let bad_inc_exts = vec![crate::cluster::ClusterIncarnationExtension {
             node_incarnations: vec![1, 2],
         }];
@@ -5790,5 +5936,152 @@ mod saved_snapshot_tests {
         assert_eq!(matched.payload, r#"{"nodes":2}"#);
         assert!(!matched.barrier);
         assert!(matched.seq >= MARK_SIGNAL_SEQ_BASE);
+    }
+
+    #[test]
+    fn saved_snapshot_v15_disk_fault_trailer_roundtrip_and_gc_reject_contradictions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-snap-v15-disk-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = Store::open(&tmp.join("store")).expect("open store");
+
+        let mut node_kf = falsim_vmm::snapshot::Keyframe::default();
+        let mut blk = falsim_vmm::virtio_blk::VirtioBlk::new(1024 * 1024).snapshot();
+        blk.stalled = true;
+        node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
+            blk: Some(blk),
+            ..Default::default()
+        });
+        let node = ClusterNodeKeyframe {
+            keyframe: Some(node_kf),
+            idle: false,
+            net_rx_pending: false,
+            cluster_ns: 10,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            boot_count: 1,
+            incarnation: 0,
+            step_base: 0,
+            exited: false,
+            paused: false,
+            clock_drift_ppm: None,
+            reset_switches_next: false,
+            reset_io_next: false,
+            disk: Some(falsim_vmm::disk::DiskSnapshot {
+                capacity_bytes: (2 * falsim_vmm::disk::BLOCK_SIZE) as u64,
+                committed_hashes: Vec::new(),
+                dirty_hashes: Vec::new(),
+                base_image: None,
+                base_image_hash: None,
+                stats: falsim_vmm::disk::DiskStats::default(),
+                faults: DiskFaultConfig {
+                    io_error_ppm: 100_000,
+                    arm_after_mount: true,
+                    fail_writes_only: true,
+                    ..DiskFaultConfig::default()
+                },
+                rng_state: 3,
+                disk_mounted: true,
+                transient_io_error_ppm: Some(400_000),
+            }),
+            pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
+            coverage_carry: None,
+        };
+        let mut snap = sample_snapshot(vec![node]);
+        snap.keyframes[0].switch.stalled_disks.insert(0, 90_000_000);
+        snap.keyframes[0]
+            .switch
+            .disk_errors
+            .insert(0, (400_000, 120_000_000));
+
+        // Consistent v15 saved snapshot succeeds in both restore and GC.
+        let bytes = encode_saved_snapshot(&snap).expect("encode valid v15 snapshot");
+        let decoded = decode_saved_snapshot(&bytes, &mut store).expect("decode valid v15");
+        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v15");
+        let d = decoded.keyframes[0].nodes[0].disk.as_ref().unwrap();
+        assert!(d.faults.arm_after_mount);
+        assert!(d.faults.fail_writes_only);
+        assert!(d.disk_mounted);
+        assert_eq!(d.transient_io_error_ppm, Some(400_000));
+        assert!(
+            decoded.keyframes[0].nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .virtio_state()
+                .blk
+                .as_ref()
+                .unwrap()
+                .stalled
+        );
+
+        // Contradictory switch/disk states must be rejected identically by restore and GC (#8313).
+        let mut orphan_stall = snap.clone();
+        orphan_stall.keyframes[0].switch.stalled_disks.clear();
+        assert_both_reject(
+            &encode_saved_snapshot(&orphan_stall).expect("encode orphan stall"),
+            &mut store,
+            "v15 saved snapshot blk_stalled without switch stalled_disks",
+        );
+
+        let mut mismatched_err = snap.clone();
+        mismatched_err.keyframes[0]
+            .switch
+            .disk_errors
+            .insert(0, (250_000, 120_000_000));
+        assert_both_reject(
+            &encode_saved_snapshot(&mismatched_err).expect("encode mismatched error rate"),
+            &mut store,
+            "v15 saved snapshot mismatched switch vs disk transient_io_error_ppm",
+        );
+
+        let mut trailing = bytes.clone();
+        trailing.push(0xAA);
+        assert_both_reject(
+            &trailing,
+            &mut store,
+            "v15 saved snapshot trailing byte",
+        );
+
+        // #8340: Recovering legacy v3..v14 mount provenance from PID 1 Start/DiskMounted
+        // marks restores disk_mounted=true post-Start and false pre-Start/post-crash.
+        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
+            r.extend_from_slice(&10u16.to_le_bytes());
+            r.extend_from_slice(&0u16.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&pid.to_le_bytes());
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(payload.as_bytes());
+            falsim_trace::stamped(&r, 0)
+        };
+        let mut legacy_pre = snap.keyframes[0].clone();
+        legacy_pre.has_disk_fault_ext = false;
+        legacy_pre.nodes[0].step_base = 0;
+        legacy_pre.nodes[0].keyframe.as_mut().unwrap().step = 50;
+        legacy_pre.nodes[0].disk.as_mut().unwrap().disk_mounted = false;
+
+        let mut legacy_post = legacy_pre.clone();
+        legacy_post.nodes[0].keyframe.as_mut().unwrap().step = 200;
+
+        let mut legacy_boot2_pre = legacy_pre.clone();
+        legacy_boot2_pre.nodes[0].step_base = 301;
+        legacy_boot2_pre.nodes[0].keyframe.as_mut().unwrap().step = 40;
+
+        let mut legacy_kfs = vec![legacy_pre, legacy_post, legacy_boot2_pre];
+        let recs = vec![vec![(120u64, make_mark(1, "falsim-start"))]];
+        ClusterSession::recover_legacy_disk_mounted(&mut legacy_kfs, &recs);
+        assert!(!legacy_kfs[0].nodes[0].disk.as_ref().unwrap().disk_mounted);
+        assert!(legacy_kfs[1].nodes[0].disk.as_ref().unwrap().disk_mounted);
+        assert!(!legacy_kfs[2].nodes[0].disk.as_ref().unwrap().disk_mounted);
+        assert!(legacy_kfs.iter().all(|k| k.has_disk_fault_ext));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

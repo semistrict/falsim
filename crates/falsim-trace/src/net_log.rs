@@ -34,6 +34,9 @@ const TAG_NEMESIS_TOGGLED: u8 = 16;
 const TAG_BUGGIFY_TOGGLED: u8 = 17;
 const TAG_DISK_POWER_LOSS: u8 = 18;
 const TAG_NODE_REPLACE: u8 = 19;
+const TAG_DISK_STALL: u8 = 20;
+const TAG_DISK_UNSTALL: u8 = 21;
+const TAG_DISK_ERROR: u8 = 22;
 
 /// Direction for node-level network clogging (`FaultKind::ClogNode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +171,21 @@ pub enum NetEvent {
         boot_count: u32,
         incarnation: u32,
     },
+    DiskStall {
+        ns: u64,
+        node: usize,
+        until_ns: u64,
+    },
+    DiskUnstall {
+        ns: u64,
+        node: usize,
+    },
+    DiskError {
+        ns: u64,
+        node: usize,
+        io_error_ppm: u32,
+        until_ns: u64,
+    },
 }
 
 impl NetEvent {
@@ -192,7 +210,10 @@ impl NetEvent {
             | NetEvent::NemesisToggled { ns, .. }
             | NetEvent::BuggifyToggled { ns, .. }
             | NetEvent::DiskPowerLoss { ns, .. }
-            | NetEvent::NodeReplace { ns, .. } => ns,
+            | NetEvent::NodeReplace { ns, .. }
+            | NetEvent::DiskStall { ns, .. }
+            | NetEvent::DiskUnstall { ns, .. }
+            | NetEvent::DiskError { ns, .. } => ns,
         }
     }
 
@@ -503,6 +524,29 @@ fn encode_event_body(ev: &NetEvent, prev_ns: &mut u64, out: &mut Vec<u8>) {
             put_varint(out, u64::from(*boot_count));
             put_varint(out, u64::from(*incarnation));
         }
+        NetEvent::DiskStall { node, until_ns, .. } => {
+            out.push(TAG_DISK_STALL);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+            put_varint(out, *until_ns);
+        }
+        NetEvent::DiskUnstall { node, .. } => {
+            out.push(TAG_DISK_UNSTALL);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+        }
+        NetEvent::DiskError {
+            node,
+            io_error_ppm,
+            until_ns,
+            ..
+        } => {
+            out.push(TAG_DISK_ERROR);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+            put_varint(out, u64::from(*io_error_ppm));
+            put_varint(out, *until_ns);
+        }
     }
 }
 
@@ -670,6 +714,21 @@ fn decode_event_body(mut s: &[u8], prev_ns: &mut u64) -> io::Result<NetEvent> {
             node: get_varint(&mut s)? as usize,
             boot_count: get_varint(&mut s)? as u32,
             incarnation: get_varint(&mut s)? as u32,
+        },
+        TAG_DISK_STALL => NetEvent::DiskStall {
+            ns,
+            node: get_varint(&mut s)? as usize,
+            until_ns: get_varint(&mut s)?,
+        },
+        TAG_DISK_UNSTALL => NetEvent::DiskUnstall {
+            ns,
+            node: get_varint(&mut s)? as usize,
+        },
+        TAG_DISK_ERROR => NetEvent::DiskError {
+            ns,
+            node: get_varint(&mut s)? as usize,
+            io_error_ppm: get_varint(&mut s)? as u32,
+            until_ns: get_varint(&mut s)?,
         },
         other => {
             return Err(io::Error::new(
@@ -861,5 +920,48 @@ mod tests {
         body.push(0xAA);
         let mut bad_prev = 0u64;
         assert!(decode_event_body(&body, &mut bad_prev).is_err());
+    }
+
+    #[test]
+    fn disk_stall_unstall_and_error_events_roundtrip_in_net_log() {
+        let events = vec![
+            NetEvent::DiskStall {
+                ns: 10_000_000,
+                node: 0,
+                until_ns: 60_000_000,
+            },
+            NetEvent::DiskError {
+                ns: 20_000_000,
+                node: 1,
+                io_error_ppm: 500_000,
+                until_ns: 70_000_000,
+            },
+            NetEvent::DiskUnstall {
+                ns: 60_000_000,
+                node: 0,
+            },
+            NetEvent::DiskError {
+                ns: 70_000_000,
+                node: 1,
+                io_error_ppm: 0,
+                until_ns: 70_000_000,
+            },
+        ];
+        for ev in &events {
+            assert!(ev.is_fault());
+        }
+        let mut buf = Vec::new();
+        {
+            let mut w = NetLogWriter::new(&mut buf);
+            for ev in &events {
+                w.record(ev).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let decoded: Vec<NetEvent> = NetLogReader::new(buf.as_slice())
+            .unwrap()
+            .collect::<io::Result<_>>()
+            .unwrap();
+        assert_eq!(decoded, events);
     }
 }

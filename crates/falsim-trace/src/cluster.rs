@@ -65,6 +65,10 @@ pub struct ClusterSpecFile {
     /// to save the exploration corpus to. Overridden by `--corpus-out`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corpus_out: Option<PathBuf>,
+    /// Optional probe names (exact, `*` glob, or `"syscall:<name>"`) that
+    /// trigger high-priority targeted fault forks during `falsim cluster explore`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_probes: Vec<String>,
     pub nodes: Vec<NodeSpecFile>,
 }
 
@@ -114,7 +118,8 @@ pub struct LinkSpecFile {
 pub struct FaultSpecFile {
     pub at_ms: u64,
     /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`,
-    /// `"restart"`, `"replace_node"`.
+    /// `"restart"`, `"replace_node"`, `"stall_disk"`, `"unstall_disk"`,
+    /// `"set_disk_error"`.
     pub kind: String,
     #[serde(default)]
     pub groups: Vec<Vec<String>>,
@@ -122,6 +127,14 @@ pub struct FaultSpecFile {
     pub blocked: Vec<(String, String)>,
     #[serde(default)]
     pub node: Option<String>,
+    /// Optional end timestamp in cluster virtual milliseconds for bounded
+    /// faults (`"stall_disk"`, `"set_disk_error"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// Optional error rate in parts per million (`0..=1_000_000`) for
+    /// `"set_disk_error"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_error_ppm: Option<u32>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -166,6 +179,16 @@ pub struct NemesisSpecFile {
     pub clock_drift_prob_ppm: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_clock_drift_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_stall_prob_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_disk_stall_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_error_prob_ppm: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_disk_error_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_error_io_ppm: u32,
     #[serde(default)]
     pub protect_nodes: Vec<String>,
 }

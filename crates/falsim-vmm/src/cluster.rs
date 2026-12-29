@@ -260,6 +260,23 @@ pub trait ClusterObserver {
     ) -> bool {
         false
     }
+    /// Whether this observer inspects per-node guest syscall coverage after
+    /// each committed cluster round (used by `explore`'s `syscall:<name>`
+    /// trigger watcher without perturbing slice horizons or guest scheduling).
+    fn wants_syscall_round_watch(&self) -> bool {
+        false
+    }
+    /// Called after each committed node slice (including the final slice before
+    /// exit) when [`Self::wants_syscall_round_watch`] is `true`, stamped with
+    /// the exact committed `slice_ns` passed to [`Self::node_slice_time`].
+    fn on_round_syscalls(
+        &mut self,
+        _slice_ns: u64,
+        _node: usize,
+        _vm_gen: u64,
+        _syscall_clear_gen: u64,
+        _raw_syscalls: Option<&[u8]>,
+    ) {}
 }
 
 /// Serializable state of one node inside a [`ClusterKeyframe`].
@@ -328,6 +345,12 @@ pub struct ClusterKeyframe {
     /// keyframe time (persisted out-of-band as JSON in v11). Empty on legacy v3..v10.
     #[serde(skip)]
     pub dynamic_faults: Vec<(u64, FaultKind)>,
+    /// True when this keyframe was captured by or decoded from v15+ (carrying
+    /// `ClusterDiskFaultExtension`); false on legacy v3..v14 keyframes so
+    /// replay comparison ignores v15-only `disk_mounted` state that legacy
+    /// recordings never persisted.
+    #[serde(skip)]
+    pub has_disk_fault_ext: bool,
 }
 
 /// In-memory trace encoders for one cluster node (`None` when crashed).
@@ -1017,6 +1040,8 @@ enum WorkerReq {
     CommitStagedDisk,
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
+    SetDiskStalled { stalled: bool, drain: bool },
+    SetTransientDiskError(Option<u32>),
     EnableDirtyLog,
     DisableDirtyLog,
     Checkpoint,
@@ -1126,6 +1151,10 @@ type CheckedOutTemplate = (Box<Machine>, u64, Option<Box<Coverage>>);
 enum WorkerResp {
     Meta(Result<NodeMeta>),
     Booted(Result<(NodeMeta, Option<Box<Coverage>>)>),
+    /// Updated node metadata alongside a fallible operation result so callers
+    /// still reconcile partial-commit clock/idle state before propagating `Err`
+    /// and can poison the cluster when `irreversible` is true.
+    MetaResult(Option<NodeMeta>, std::result::Result<(), (bool, anyhow::Error)>),
     RestoredInPlace(Result<(NodeMeta, usize)>),
     Slice(Box<Result<SliceReply>>),
     DeliverRx(Result<(bool, NodeMeta)>),
@@ -2197,6 +2226,37 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::SetDiskStalled { stalled, drain } => match machine.as_mut() {
+                Some(m) => {
+                    let res = m.set_disk_stalled(stalled, drain);
+                    let meta = NodeMeta::from_machine(m);
+                    WorkerResp::MetaResult(Some(meta), res)
+                }
+                None => WorkerResp::MetaResult(
+                    None,
+                    if stalled {
+                        Err((false, anyhow!("node VM is not running")))
+                    } else {
+                        Ok(())
+                    },
+                ),
+            },
+            WorkerReq::SetTransientDiskError(ppm) => {
+                let res = match &disk {
+                    Some(d) => d
+                        .lock()
+                        .map_err(|_| anyhow!("virtual disk lock poisoned"))
+                        .map(|mut g| g.set_transient_io_error_ppm(ppm)),
+                    None => {
+                        if ppm.is_some() {
+                            Err(anyhow!("node does not have a virtual disk attached"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::EnableDirtyLog => {
                 let res = match machine.as_mut() {
                     Some(m) => m.enable_dirty_log_transition(),
@@ -2607,17 +2667,22 @@ mod proc_worker {
         crate::virtio_mmio::VirtioDevicesSnapshot,
         Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
+        bool,
     );
 
     impl IpcKeyframe {
         fn pack(kf: Keyframe) -> Self {
             let virtio = kf.virtio_state().clone();
             let root_blk = virtio.root_blk.clone();
+            let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
             let idle = kf.monitor_idle();
-            Self(kf, virtio, root_blk, idle)
+            Self(kf, virtio, root_blk, idle, blk_stalled)
         }
         fn unpack(mut self) -> Keyframe {
             self.1.root_blk = self.2;
+            if let Some(blk) = self.1.blk.as_mut() {
+                blk.stalled = self.4;
+            }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
             self.0
@@ -2630,19 +2695,50 @@ mod proc_worker {
         crate::virtio_mmio::VirtioDevicesSnapshot,
         Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
+        bool,
     );
 
     impl IpcPreparedKeyframe {
         fn pack(pkf: PreparedKeyframe) -> Self {
             let virtio = pkf.virtio_state().clone();
             let root_blk = virtio.root_blk.clone();
+            let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
             let idle = pkf.monitor_idle();
-            Self(pkf, virtio, root_blk, idle)
+            Self(pkf, virtio, root_blk, idle, blk_stalled)
         }
         fn unpack(mut self) -> PreparedKeyframe {
             self.1.root_blk = self.2;
+            if let Some(blk) = self.1.blk.as_mut() {
+                blk.stalled = self.4;
+            }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
+            self.0
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct IpcDiskSnapshot(
+        crate::disk::DiskSnapshot,
+        bool,
+        bool,
+        bool,
+        Option<u32>,
+    );
+
+    impl IpcDiskSnapshot {
+        fn pack(snap: crate::disk::DiskSnapshot) -> Self {
+            let arm = snap.faults.arm_after_mount;
+            let fwo = snap.faults.fail_writes_only;
+            let mounted = snap.disk_mounted;
+            let transient = snap.transient_io_error_ppm;
+            Self(snap, arm, fwo, mounted, transient)
+        }
+        fn unpack(mut self) -> crate::disk::DiskSnapshot {
+            self.0.faults.arm_after_mount = self.1;
+            self.0.faults.fail_writes_only = self.2;
+            self.0.disk_mounted = self.3;
+            self.0.transient_io_error_ppm = self.4;
             self.0
         }
     }
@@ -2738,13 +2834,15 @@ mod proc_worker {
             spill_dir: Option<PathBuf>,
         },
         StageRestoreDisk {
-            snap: Option<Box<crate::disk::DiskSnapshot>>,
+            snap: Option<Box<IpcDiskSnapshot>>,
             pages: PageSource,
             spill_dir: Option<PathBuf>,
         },
         CommitStagedDisk,
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
+        SetDiskStalled { stalled: bool, drain: bool },
+        SetTransientDiskError(Option<u32>),
         EnableDirtyLog,
         DisableDirtyLog,
         Checkpoint,
@@ -2812,10 +2910,17 @@ mod proc_worker {
         Shutdown,
     }
 
+    pub(super) type IpcDiskSnapshotResult =
+        std::result::Result<Option<(IpcDiskSnapshot, Option<MemPages>)>, String>;
+
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireResp {
         Meta(std::result::Result<NodeMeta, String>),
         Booted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
+        MetaResult(
+            Option<NodeMeta>,
+            std::result::Result<(), (bool, String)>,
+        ),
         RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
@@ -2826,7 +2931,7 @@ mod proc_worker {
         NonDestructive(Box<std::result::Result<(IpcKeyframe, MemPages, NodeEncoders), String>>),
         Encoders(Box<NodeEncoders>),
         DiskStats(Option<crate::disk::DiskStats>),
-        DiskSnapshot(Box<std::result::Result<Option<DiskSnapshotPayload>, String>>),
+        DiskSnapshot(Box<IpcDiskSnapshotResult>),
         Framebuffer(Box<std::result::Result<Option<FramebufferFrame>, String>>),
         Coverage(Box<std::result::Result<Option<Vec<u8>>, String>>),
         CoverageWritten(std::result::Result<(), String>),
@@ -2938,6 +3043,10 @@ mod proc_worker {
                                     WireResp::Booted(r) => {
                                         WorkerResp::Booted(r.map_err(|e| anyhow!(e)))
                                     }
+                                    WireResp::MetaResult(meta, r) => WorkerResp::MetaResult(
+                                        meta,
+                                        r.map_err(|(irrev, e)| (irrev, anyhow!(e))),
+                                    ),
                                     WireResp::RestoredInPlace(r) => {
                                         WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
                                     }
@@ -2972,7 +3081,12 @@ mod proc_worker {
                                     WireResp::Encoders(e) => WorkerResp::Encoders(e),
                                     WireResp::DiskStats(s) => WorkerResp::DiskStats(s),
                                     WireResp::DiskSnapshot(r) => WorkerResp::DiskSnapshot(
-                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                        Box::new(
+                                            (*r).map(|opt| {
+                                                opt.map(|(s, pages)| (s.unpack(), pages))
+                                            })
+                                            .map_err(|e| anyhow!(e)),
+                                        ),
                                     ),
                                     WireResp::Framebuffer(r) => WorkerResp::Framebuffer(Box::new(
                                         (*r).map_err(|e| anyhow!(e)),
@@ -3149,13 +3263,17 @@ mod proc_worker {
                     pages,
                     spill_dir,
                 } => WireReq::StageRestoreDisk {
-                    snap,
+                    snap: snap.map(|b| Box::new(IpcDiskSnapshot::pack(*b))),
                     pages,
                     spill_dir,
                 },
                 WorkerReq::CommitStagedDisk => WireReq::CommitStagedDisk,
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
+                WorkerReq::SetDiskStalled { stalled, drain } => {
+                    WireReq::SetDiskStalled { stalled, drain }
+                }
+                WorkerReq::SetTransientDiskError(ppm) => WireReq::SetTransientDiskError(ppm),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
@@ -3802,6 +3920,7 @@ mod proc_worker {
                 }
                 WireReq::DiskSnapshot { store_path } => {
                     let res = worker_snapshot_disk(&disk, store_path.as_deref(), &mut store_cache)
+                        .map(|opt| opt.map(|(s, pages)| (IpcDiskSnapshot::pack(s), pages)))
                         .map_err(|e| format!("{e:#}"));
                     WireResp::DiskSnapshot(Box::new(res))
                 }
@@ -3834,7 +3953,7 @@ mod proc_worker {
                     let res = worker_stage_disk(
                         &disk,
                         &mut store_cache,
-                        snap.map(|b| *b),
+                        snap.map(|b| b.unpack()),
                         pages,
                         spill_dir.as_deref(),
                     )
@@ -3869,6 +3988,41 @@ mod proc_worker {
                             .map_err(|_| "virtual disk lock poisoned".to_string())
                             .map(|mut g| g.set_faults(faults)),
                         None => Err("node does not have a virtual disk attached".to_string()),
+                    };
+                    WireResp::ResultUnit(res)
+                }
+                WireReq::SetDiskStalled { stalled, drain } => {
+                    match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => {
+                            let res = m
+                                .set_disk_stalled(stalled, drain)
+                                .map_err(|(irrev, e)| (irrev, format!("{e:#}")));
+                            let meta = NodeMeta::from_machine(m);
+                            WireResp::MetaResult(Some(meta), res)
+                        }
+                        None => WireResp::MetaResult(
+                            None,
+                            if stalled {
+                                Err((false, "node VM is not running".to_string()))
+                            } else {
+                                Ok(())
+                            },
+                        ),
+                    }
+                }
+                WireReq::SetTransientDiskError(ppm) => {
+                    let res = match &disk {
+                        Some(d) => d
+                            .lock()
+                            .map_err(|_| "virtual disk lock poisoned".to_string())
+                            .map(|mut g| g.set_transient_io_error_ppm(ppm)),
+                        None => {
+                            if ppm.is_some() {
+                                Err("node does not have a virtual disk attached".to_string())
+                            } else {
+                                Ok(())
+                            }
+                        }
                     };
                     WireResp::ResultUnit(res)
                 }
@@ -6746,6 +6900,109 @@ impl LiveNode {
         }
     }
 
+    /// Returns whether this node currently has a virtual disk attached,
+    /// matching `Cluster::restore` and `on_restart` (including diskless
+    /// snapshot restores under a `disk_mib` override).
+    fn has_attached_disk(&self) -> bool {
+        match &self.backend {
+            NodeBackend::Local(_) => self.disk.is_some(),
+            NodeBackend::Worker(_) => self.disk_stats().ok().flatten().is_some(),
+        }
+    }
+
+    fn set_disk_stalled(&mut self, stalled: bool) -> std::result::Result<(), (bool, anyhow::Error)> {
+        if stalled && !self.is_alive() {
+            return Err((false, anyhow!("node {} is not running", self.cfg.name)));
+        }
+        // When clearing a stall on an exited node (`self.exited && !stalled`),
+        // clear `blk.stalled` on the still-present VM without draining queued
+        // requests or advancing its clock so later keyframes stay consistent
+        // with `switch.stalled_disks`.
+        let drain = !self.exited;
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                let Some(m) = opt.as_deref_mut() else {
+                    if stalled {
+                        return Err((false, anyhow!("node {} is not running", self.cfg.name)));
+                    }
+                    return Ok(());
+                };
+                let res = m.set_disk_stalled(stalled, drain);
+                let meta = NodeMeta::from_machine(m);
+                let meta_now = meta.now;
+                self.meta = Some(meta);
+                if drain {
+                    let new_cns = self.local_to_cluster_ns(meta_now);
+                    if new_cns > self.cluster_ns {
+                        self.cluster_ns = new_cns;
+                    }
+                }
+                res
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetDiskStalled { stalled, drain })
+                    .map_err(|e| (false, e))?;
+                match w.recv().map_err(|e| (false, e))? {
+                    WorkerResp::MetaResult(meta, res) => {
+                        if let Some(meta) = meta {
+                            let meta_now = meta.now;
+                            self.meta = Some(meta);
+                            if drain {
+                                let new_cns = self.local_to_cluster_ns(meta_now);
+                                if new_cns > self.cluster_ns {
+                                    self.cluster_ns = new_cns;
+                                }
+                            }
+                        }
+                        res.map_err(|(irrev, e)| {
+                            (
+                                irrev,
+                                e.context(format!("set_disk_stalled on node {}", self.cfg.name)),
+                            )
+                        })
+                    }
+                    _ => Err((
+                        false,
+                        anyhow!(
+                            "unexpected response to SetDiskStalled from node {}",
+                            self.cfg.name
+                        ),
+                    )),
+                }
+            }
+        }
+    }
+
+    fn set_transient_disk_error(&mut self, ppm: Option<u32>) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(_) => {
+                let Some(disk) = self.disk.as_ref() else {
+                    if ppm.is_some() {
+                        bail!("node {} does not have a virtual disk attached", self.cfg.name);
+                    }
+                    return Ok(());
+                };
+                let mut g = disk
+                    .lock()
+                    .map_err(|_| anyhow!("virtual disk lock poisoned"))?;
+                g.set_transient_io_error_ppm(ppm);
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetTransientDiskError(ppm))?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!("set_transient_disk_error on node {}", self.cfg.name)
+                    }),
+                    _ => bail!(
+                        "unexpected response to SetTransientDiskError from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
     fn ensure_local_machine_mut(
         &mut self,
         dirty_log: DirtyLog,
@@ -6936,6 +7193,7 @@ pub struct Cluster {
 
 struct ClusterFaultHooks<'a> {
     nodes: &'a mut [LiveNode],
+    poisoned: &'a mut Option<String>,
     cluster_ns: u64,
     min_skew_ns: i64,
     dirty_log: DirtyLog,
@@ -7136,6 +7394,59 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             bail!("disk fault target node index {idx} out of range");
         };
         node.set_disk_faults(faults)
+    }
+
+    fn on_set_disk_stalled(&mut self, at_ns: u64, idx: usize, stalled: bool) -> Result<()> {
+        let Some(node) = self.nodes.get_mut(idx) else {
+            bail!("set_disk_stalled target node index {idx} out of range");
+        };
+        if !stalled && node.is_alive() && !node.paused && !node.is_runnable() {
+            let wake = at_ns.max(self.cluster_ns).max(node.cluster_ns);
+            let mut target_local = node.cluster_to_local_ns(wake);
+            if let Some(deadline_local) = node.timer_deadline()
+                && node.local_deadline_to_cluster_ns(deadline_local) <= wake
+            {
+                target_local = target_local.max(deadline_local);
+            }
+            node.cluster_ns = wake;
+            node.advance_idle_to(target_local)?;
+        }
+        node.set_disk_stalled(stalled).map_err(|(irreversible, e)| {
+            if irreversible && self.poisoned.is_none() {
+                *self.poisoned = Some(format!(
+                    "irreversible partial virtio-blk unstall failure on node {}: {e:#}",
+                    node.cfg.name
+                ));
+            }
+            e
+        })
+    }
+
+    fn on_set_transient_disk_error(&mut self, idx: usize, io_error_ppm: Option<u32>) -> Result<()> {
+        let Some(node) = self.nodes.get_mut(idx) else {
+            bail!("transient disk error target node index {idx} out of range");
+        };
+        node.set_transient_disk_error(io_error_ppm)
+    }
+
+    fn node_has_disk(&self, idx: usize) -> bool {
+        self.nodes
+            .get(idx)
+            .is_some_and(|n| n.is_alive() && n.has_attached_disk())
+    }
+
+    fn node_is_exited(&self, idx: usize) -> bool {
+        self.nodes.get(idx).is_some_and(|n| n.exited)
+    }
+
+    fn validate_disk_target(&self, idx: usize) -> Result<()> {
+        let Some(node) = self.nodes.get(idx) else {
+            bail!("disk fault target node index {idx} out of range");
+        };
+        if !node.has_attached_disk() {
+            bail!("node {} does not have a virtual disk attached", node.cfg.name);
+        }
+        Ok(())
     }
 }
 
@@ -9279,6 +9590,7 @@ impl Cluster {
                 }
                 let mut hooks = ClusterFaultHooks {
                     nodes: &mut self.nodes,
+                    poisoned: &mut self.poisoned,
                     cluster_ns: self.cluster_ns,
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,
@@ -9324,6 +9636,7 @@ impl Cluster {
                     }
                     let mut hooks = ClusterFaultHooks {
                         nodes: &mut self.nodes,
+                        poisoned: &mut self.poisoned,
                         cluster_ns: self.cluster_ns,
                         min_skew_ns: self.min_skew_ns,
                         dirty_log: self.dirty_log,
@@ -10794,6 +11107,7 @@ impl Cluster {
                 .collect(),
             node_base_seeds: self.nodes.iter().map(|n| n.cfg.base_seed).collect(),
             dynamic_faults: self.switch.dynamic_faults().to_vec(),
+            has_disk_fault_ext: true,
         })
     }
 
@@ -11413,6 +11727,7 @@ impl Cluster {
         let at_ns = self.cluster_ns;
         let mut hooks = ClusterFaultHooks {
             nodes: &mut self.nodes,
+            poisoned: &mut self.poisoned,
             cluster_ns: self.cluster_ns,
             min_skew_ns: self.min_skew_ns,
             dirty_log: self.dirty_log,
@@ -11785,22 +12100,26 @@ impl Cluster {
                 return Ok(self.outcome(ClusterStop::TimedOut));
             }
             let pinned_fired = {
-                let mut hooks = ClusterFaultHooks {
-                    nodes: &mut self.nodes,
-                    cluster_ns: self.cluster_ns,
-                    min_skew_ns: self.min_skew_ns,
-                    dirty_log: self.dirty_log,
-                    edge_pause_ppm: self.switch.config().edge_pause_ppm,
-                    edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    deadline,
-                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
+                let fire_res = {
+                    let mut hooks = ClusterFaultHooks {
+                        nodes: &mut self.nodes,
+                        poisoned: &mut self.poisoned,
+                        cluster_ns: self.cluster_ns,
+                        min_skew_ns: self.min_skew_ns,
+                        dirty_log: self.dirty_log,
+                        edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                        edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                        deadline,
+                        has_cluster_checkpoints: !self.checkpoints.is_empty(),
+                    };
+                    self.switch.fire_next_pinned_fault_with(
+                        self.cluster_ns,
+                        self.cluster_step,
+                        &mut net_events,
+                        &mut hooks,
+                    )
                 };
-                match self.switch.fire_next_pinned_fault_with(
-                    self.cluster_ns,
-                    self.cluster_step,
-                    &mut net_events,
-                    &mut hooks,
-                ) {
+                match fire_res {
                     Ok(v) => v,
                     Err(err) if self.poisoned.is_none() && is_template_boot_timeout(&err) => {
                         return Ok(self.outcome(ClusterStop::TimedOut));
@@ -12234,6 +12553,34 @@ impl Cluster {
                 if let SliceOutcome::Stopped(stop) = reply.outcome {
                     self.nodes[idx].exited = true;
                     self.nodes[idx].last_stop = Some(stop);
+                }
+
+                if obs.wants_syscall_round_watch() {
+                    let node = &self.nodes[idx];
+                    match &node.backend {
+                        NodeBackend::Local(Some(m)) => {
+                            m.with_coverage_slices(|_region, syscalls| {
+                                obs.on_round_syscalls(
+                                    slice_cns,
+                                    idx,
+                                    node.vm_gen,
+                                    node.syscall_clear_gen,
+                                    syscalls,
+                                );
+                            })?;
+                        }
+                        NodeBackend::Local(None) => {}
+                        NodeBackend::Worker(_) => {
+                            let syscalls = node.read_syscall_coverage_raw()?;
+                            obs.on_round_syscalls(
+                                slice_cns,
+                                idx,
+                                node.vm_gen,
+                                node.syscall_clear_gen,
+                                syscalls.as_deref(),
+                            );
+                        }
+                    }
                 }
 
                 if let Some(pw) = probe_watch.as_mut()
@@ -12750,6 +13097,7 @@ impl Cluster {
             let fire_res = {
                 let mut hooks = ClusterFaultHooks {
                     nodes: &mut self.nodes,
+                    poisoned: &mut self.poisoned,
                     cluster_ns: self.cluster_ns,
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,

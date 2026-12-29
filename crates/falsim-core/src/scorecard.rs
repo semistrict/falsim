@@ -615,6 +615,8 @@ mod tests {
             verdict: "failed".to_string(),
             edge_pauses: 77,
             buggify_sites: 0,
+            trigger_probes: Vec::new(),
+            trigger_forks: 0,
             cross_node_pairs: 0,
             state_features: 0,
             cross_node_state_pairs: 0,

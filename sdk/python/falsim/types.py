@@ -46,6 +46,11 @@ class Nemesis:
     max_clock_drift_ppm: int = 0
     protect_nodes: List[str] = field(default_factory=list)
     replace_prob_ppm: int = 0
+    disk_stall_prob_ppm: int = 0
+    max_disk_stall_ms: int = 0
+    disk_error_prob_ppm: int = 0
+    max_disk_error_ms: int = 0
+    disk_error_io_ppm: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -71,6 +76,16 @@ class Nemesis:
             d["clock_drift_prob_ppm"] = int(self.clock_drift_prob_ppm)
         if self.max_clock_drift_ppm:
             d["max_clock_drift_ppm"] = int(self.max_clock_drift_ppm)
+        if self.disk_stall_prob_ppm:
+            d["disk_stall_prob_ppm"] = int(self.disk_stall_prob_ppm)
+        if self.max_disk_stall_ms:
+            d["max_disk_stall_ms"] = int(self.max_disk_stall_ms)
+        if self.disk_error_prob_ppm:
+            d["disk_error_prob_ppm"] = int(self.disk_error_prob_ppm)
+        if self.max_disk_error_ms:
+            d["max_disk_error_ms"] = int(self.max_disk_error_ms)
+        if self.disk_error_io_ppm:
+            d["disk_error_io_ppm"] = int(self.disk_error_io_ppm)
         return d
 
 
@@ -86,9 +101,11 @@ class DiskFaults:
     partial_flush_on_crash_ppm: int = 0
     torn_write_on_crash_ppm: int = 0
     io_error_ppm: int = 0
+    arm_after_mount: bool = False
+    fail_writes_only: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "seed": int(self.seed),
             "read_latency_us": int(self.read_latency_us),
             "write_latency_us": int(self.write_latency_us),
@@ -98,6 +115,11 @@ class DiskFaults:
             "torn_write_on_crash_ppm": int(self.torn_write_on_crash_ppm),
             "io_error_ppm": int(self.io_error_ppm),
         }
+        if self.arm_after_mount:
+            d["arm_after_mount"] = True
+        if self.fail_writes_only:
+            d["fail_writes_only"] = True
+        return d
 
 
 @dataclass

@@ -354,6 +354,7 @@ fn main() -> Result<()> {
             wall_timeout: Some(Duration::from_secs(60)),
             sites_from: Vec::new(),
             known_probes: Vec::new(),
+            trigger_probes: Vec::new(),
             shard: None,
             report_out: None,
             coverage_out: None,

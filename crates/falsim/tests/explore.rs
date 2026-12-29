@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use falsim_core::cluster::ClusterRun;
 use falsim_core::explore::ExploreReport;
+use falsim_core::run::CompareMachine;
 use falsim_core::{Guest, Home};
 use falsim_trace::cluster::{ClusterSpecFile, ClusterVerdict, NetworkSpecFile, NodeSpecFile};
 
@@ -101,6 +102,7 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -289,6 +291,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             mk_node("n1", "10.0.0.1", "driver"),
             mk_node("n2", "10.0.0.2", "driver"),
@@ -503,6 +506,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             mk_node("n0", "10.0.0.1", "1"),
             mk_node("n1", "10.0.0.2", "2"),
@@ -634,4 +638,212 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         "out-of-range node lineage must be cleanly dropped without failing the run"
     );
     assert_eq!(rep2.errors, 0);
+}
+
+/// Verifies probe-triggered forks + immediate faults end-to-end through the
+/// `falsim cluster explore --trigger-probe` CLI:
+/// - Guest emits `FALSIM_PROBE("critical_commit")` right before a narrow 4ms
+///   uncommitted crash window; periodic nemesis (`tick_ms = 500`) cannot land
+///   in it, while `--trigger-probe critical_*` forks right at the probe's
+///   slice timestamp with an immediate `Crash` + delayed `Restart`, catches
+///   `"lost-commit-window"`, records it, and replays bit-for-bit.
+#[test]
+fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root-trigger-window");
+    let home_dir = TempDir::new("home-trigger-window");
+    let home_path = home_dir.0.join("home");
+    fs::create_dir_all(&home_path).expect("create home dir");
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let status = Command::new(&cc)
+        .args(["-static", "-O2", "-o"])
+        .arg(root.0.join("trigger_window"))
+        .arg("-I")
+        .arg(repo.join("sdk/c"))
+        .arg(repo.join("crates/falsim-core/tests/guest/trigger_window.c"))
+        .status()
+        .expect("compile trigger_window");
+    assert!(status.success(), "{cc} failed compiling trigger_window");
+
+    let spec = ClusterSpecFile {
+        name: "probe-trigger-window".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(1_500),
+        slice_us: Some(500),
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: Vec::new(),
+        nemesis: Some(falsim_trace::cluster::NemesisSpecFile {
+            tick_ms: 500,
+            partition_prob_ppm: 0,
+            asymmetric_partition_prob_ppm: 0,
+            heal_prob_ppm: 0,
+            crash_prob_ppm: 100_000,
+            restart_prob_ppm: 1_000_000,
+            replace_prob_ppm: 0,
+            max_crashed: 1,
+            clog_prob_ppm: 0,
+            pause_prob_ppm: 0,
+            clock_step_prob_ppm: 0,
+            max_clock_step_ms: 0,
+            clock_drift_prob_ppm: 0,
+            max_clock_drift_ppm: 0,
+            disk_stall_prob_ppm: 0,
+            max_disk_stall_ms: 0,
+            disk_error_prob_ppm: 0,
+            max_disk_error_ms: 0,
+            disk_error_io_ppm: 0,
+            protect_nodes: vec!["drv".into()],
+        }),
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        nodes: vec![
+            NodeSpecFile {
+                name: "svc".into(),
+                ip: Some("10.0.0.1".into()),
+                root: Some(root.0.clone()),
+                root_hash: None,
+                image: None,
+                build: None,
+                packages: Vec::new(),
+                entrypoint: None,
+                cwd: None,
+                command: vec!["/trigger_window".into()],
+                env: Vec::new(),
+                uid: None,
+                gid: None,
+                mem_mib: Some(128),
+                cores: Some(1),
+                clock_skew_ms: 0,
+                clock_drift_ppm: 0,
+                role: Some("service".into()),
+                zone: None,
+                rack: None,
+                dc: None,
+                display: false,
+                display_width: None,
+                display_height: None,
+                disk_mib: Some(32),
+                disk_image: None,
+                disk_mount: Some("/data".into()),
+                nested_kvm: false,
+                files: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
+            },
+            NodeSpecFile {
+                name: "drv".into(),
+                ip: Some("10.0.0.2".into()),
+                root: None,
+                root_hash: None,
+                image: None,
+                build: None,
+                packages: Vec::new(),
+                entrypoint: None,
+                cwd: None,
+                command: vec!["/bin/sh".into(), "-c".into(), "sleep 0.9".into()],
+                env: Vec::new(),
+                uid: None,
+                gid: None,
+                mem_mib: Some(128),
+                cores: Some(1),
+                clock_skew_ms: 0,
+                clock_drift_ppm: 0,
+                role: Some("driver".into()),
+                zone: None,
+                rack: None,
+                dc: None,
+                display: false,
+                display_width: None,
+                display_height: None,
+                disk_mib: None,
+                disk_image: None,
+                disk_mount: None,
+                nested_kvm: false,
+                files: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
+            },
+        ],
+    };
+
+    let spec_path = home_dir.0.join("cluster.json");
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
+        .env("FALSIM_HOME", &home_path)
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "guided",
+            "--warm-ms",
+            "20",
+            "--sample-ms",
+            "100",
+            "--branches",
+            "8",
+            "--jobs",
+            "1",
+            "--seed",
+            "5",
+            "--nemesis",
+            "--no-warm-cache",
+            "--record-failure",
+            "--trigger-probe",
+            "critical_*",
+            "--json",
+        ])
+        .arg(&spec_path)
+        .output()
+        .expect("running falsim cluster explore --trigger-probe");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected failing explore exit code 1, got {:?}\nstderr={}\nstdout={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let report: ExploreReport =
+        serde_json::from_slice(&out.stdout).expect("parse trigger ExploreReport");
+    assert!(
+        report.trigger_forks >= 1,
+        "expected probe-triggered forks >= 1: {report:?}"
+    );
+    assert_eq!(report.trigger_probes, vec!["critical_*"]);
+    assert!(
+        report.failed >= 1,
+        "expected probe-triggered crash to catch lost-commit-window: {report:?}"
+    );
+    let fail = report.first_failure.as_ref().expect("first failure");
+    assert!(
+        fail.failure_reasons
+            .iter()
+            .any(|r| r.contains("lost-commit-window")),
+        "unexpected failure reasons: {:?}",
+        fail.failure_reasons
+    );
+
+    let run_id = report
+        .recorded_run_id
+        .as_deref()
+        .expect("recorded failing run id");
+    let home = Home::at(home_path).expect("open home");
+    let recorded = ClusterRun::find(&home, run_id).expect("open recorded run");
+    let rep = recorded
+        .replay(&home, CompareMachine::Every)
+        .expect("replay recorded probe-triggered failure");
+    assert!(
+        rep.identical,
+        "probe-triggered recorded failure replay diverged: {rep:?}"
+    );
 }
