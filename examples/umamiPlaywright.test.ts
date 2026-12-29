@@ -13,8 +13,8 @@
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose from "./umami_playwright/compose.yaml";
-import { dispatchUmamiSpec } from "./umami_playwright/specRunner.ts";
+import compose from "./umami-playwright/compose.yaml";
+import { dispatchUmamiSpec } from "./umami-playwright/specRunner.ts";
 
 const test = createFalsimTest({
   compose,

@@ -51,7 +51,7 @@ services:
       role: service
 
   desktop:
-    build: ../umami_playwright/browser
+    build: ../umami-playwright/browser
     command:
       - /bin/sh
       - /build/desktop_start.sh

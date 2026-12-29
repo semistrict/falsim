@@ -94,6 +94,9 @@ export interface VitestTestApi<TContext extends object = Record<string, unknown>
   sequential: VitestTestApi<TContext>;
   only: VitestTestApi<TContext>;
   skip: VitestTestApi<TContext>;
+  fails: VitestTestApi<TContext>;
+  skipIf: (condition: unknown) => VitestTestApi<TContext>;
+  runIf: (condition: unknown) => VitestTestApi<TContext>;
   todo: (name: string) => void;
   for: <T>(
     cases: readonly T[],

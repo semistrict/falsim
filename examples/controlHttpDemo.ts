@@ -1,7 +1,7 @@
 /**
  * Demonstrates `http://falsim` virtual coordinator signaling, barriers,
  * partition-immunity, and snapshot branching using Docker Compose + typed
- * codegen (`control_http/compose.d.yaml.ts`).
+ * codegen (`control-http/compose.d.yaml.ts`).
  *
  * Run with:
  *   npx falsim run examples/controlHttpDemo.ts
@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { defineWorkload } from "falsim";
-import compose, { services } from "./control_http/compose.yaml";
+import compose, { services } from "./control-http/compose.yaml";
 
 export default defineWorkload({
   compose,

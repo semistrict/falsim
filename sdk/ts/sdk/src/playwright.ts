@@ -9,6 +9,8 @@
 import { createRequire } from "node:module";
 import path from "node:path";
 
+import type { Browser, BrowserContext, BrowserType, Page } from "playwright-core";
+
 import {
   inspect,
   type ClusterInspection,
@@ -18,36 +20,9 @@ import {
 import type { Duration } from "./duration.js";
 import { ClusterError } from "./types.js";
 
-/** Minimal structural types for Playwright's CDP API (avoids hard runtime coupling). */
-export interface PlaywrightPageLike {
-  url(): string;
-  title(): Promise<string>;
-  evaluate<T = unknown>(fn: string | ((...args: never[]) => T), arg?: unknown): Promise<T>;
-  screenshot(opts?: Record<string, unknown>): Promise<Buffer>;
-  close(): Promise<void>;
-  [key: string]: unknown;
-}
+export type { Browser, BrowserContext, BrowserType, Page };
 
-export interface PlaywrightContextLike {
-  pages(): PlaywrightPageLike[];
-  newPage(): Promise<PlaywrightPageLike>;
-  close(): Promise<void>;
-  [key: string]: unknown;
-}
-
-export interface PlaywrightBrowserLike {
-  contexts(): PlaywrightContextLike[];
-  newPage(): Promise<PlaywrightPageLike>;
-  close(): Promise<void>;
-  [key: string]: unknown;
-}
-
-export interface PlaywrightChromiumLike {
-  connectOverCDP(
-    endpointURL: string,
-    opts?: { timeout?: number; [key: string]: unknown },
-  ): Promise<PlaywrightBrowserLike>;
-}
+export type PlaywrightChromium = Pick<BrowserType<Browser>, "connectOverCDP">;
 
 export interface ConnectPlaywrightOptions {
   /** Guest TCP port exposing Chromium's DevTools Protocol (default: `9222`). */
@@ -55,7 +30,7 @@ export interface ConnectPlaywrightOptions {
   /** CDP connection timeout in milliseconds (default: `15_000`). */
   timeoutMs?: number;
   /** Optional Playwright `chromium` object (resolved automatically from `playwright` / `playwright-core` if omitted). */
-  chromium?: PlaywrightChromiumLike;
+  chromium?: PlaywrightChromium;
 }
 
 /**
@@ -63,14 +38,14 @@ export interface ConnectPlaywrightOptions {
  * Implements `Symbol.asyncDispose` so `await using pw = await connectPlaywright(...)`
  * tears down both Playwright and the local gRPC tunnel proxy cleanly.
  */
-export class PlaywrightSession<TBrowser extends PlaywrightBrowserLike = PlaywrightBrowserLike> {
-  public readonly browser: TBrowser;
+export class PlaywrightSession {
+  public readonly browser: Browser;
   public readonly proxy: LocalTcpProxy;
   private readonly ownedInspection: ClusterInspection | null;
   private closed = false;
 
   constructor(
-    browser: TBrowser,
+    browser: Browser,
     proxy: LocalTcpProxy,
     ownedInspection: ClusterInspection | null = null,
   ) {
@@ -80,17 +55,17 @@ export class PlaywrightSession<TBrowser extends PlaywrightBrowserLike = Playwrig
   }
 
   /** All open browser contexts inside the in-VM Chromium instance. */
-  get contexts(): PlaywrightContextLike[] {
+  get contexts(): BrowserContext[] {
     return this.browser.contexts();
   }
 
   /** All open pages across all contexts inside the in-VM Chromium instance. */
-  get pages(): PlaywrightPageLike[] {
+  get pages(): Page[] {
     return this.browser.contexts().flatMap((c) => c.pages());
   }
 
   /** The first open page inside the in-VM Chromium instance (throws if none exist). */
-  get page(): PlaywrightPageLike {
+  get page(): Page {
     const first = this.pages[0];
     if (!first) {
       throw new ClusterError("in-VM Chromium browser has no open pages");
@@ -126,9 +101,7 @@ export class PlaywrightSession<TBrowser extends PlaywrightBrowserLike = Playwrig
 }
 
 /** Resolves Playwright's `chromium` launcher from `playwright` or `playwright-core`. */
-export function resolvePlaywrightChromium(
-  explicit?: PlaywrightChromiumLike,
-): PlaywrightChromiumLike {
+export function resolvePlaywrightChromium(explicit?: PlaywrightChromium): PlaywrightChromium {
   if (explicit) return explicit;
   const roots = [path.join(process.cwd(), "package.json"), import.meta.url];
   const pkgs = ["playwright", "playwright-core"] as const;
@@ -141,7 +114,7 @@ export function resolvePlaywrightChromium(
     }
     for (const pkg of pkgs) {
       try {
-        const mod = req(pkg) as { chromium?: PlaywrightChromiumLike };
+        const mod = req(pkg) as { chromium?: PlaywrightChromium };
         if (mod?.chromium && typeof mod.chromium.connectOverCDP === "function") {
           return mod.chromium;
         }
@@ -160,21 +133,19 @@ export function resolvePlaywrightChromium(
  * Connects host Playwright over CDP to a Chromium browser running inside `node`
  * on an active `ClusterInspection` fork using a local gRPC `Tunnel` proxy.
  */
-export async function connectPlaywright<
-  TBrowser extends PlaywrightBrowserLike = PlaywrightBrowserLike,
->(
+export async function connectPlaywright(
   inspection: ClusterInspection,
   node: string,
   opts: ConnectPlaywrightOptions = {},
-): Promise<PlaywrightSession<TBrowser>> {
+): Promise<PlaywrightSession> {
   const chromium = resolvePlaywrightChromium(opts.chromium);
   const port = opts.port ?? 9222;
   const proxy = await inspection.openLocalProxy(node, port);
   try {
-    const browser = (await chromium.connectOverCDP(proxy.url, {
+    const browser = await chromium.connectOverCDP(proxy.url, {
       timeout: opts.timeoutMs ?? 15_000,
-    })) as TBrowser;
-    return new PlaywrightSession<TBrowser>(browser, proxy, null);
+    });
+    return new PlaywrightSession(browser, proxy, null);
   } catch (err) {
     await proxy.close().catch(() => {});
     throw err;
@@ -182,28 +153,26 @@ export async function connectPlaywright<
 }
 
 /**
- * Opens a read-only inspection fork of `clusterOrId` at `at` (e.g. `"5.5s"`)
+ * Opens a read-only inspection fork of `clusterId` at `at` (e.g. `"5.5s"`)
  * and connects Playwright directly to the in-VM Chromium on `node`.
  */
-export async function openPlaywrightAt<
-  TBrowser extends PlaywrightBrowserLike = PlaywrightBrowserLike,
->(
+export async function openPlaywrightAt(
   clusterId: string,
   node: string,
   opts: ConnectPlaywrightOptions &
     Omit<ClusterInspectionOptions, "at"> & {
       at?: Duration;
     } = {},
-): Promise<PlaywrightSession<TBrowser>> {
+): Promise<PlaywrightSession> {
   const { port, timeoutMs, chromium, ...inspectOpts } = opts;
   const insp = await inspect(clusterId, inspectOpts);
   try {
-    const session = await connectPlaywright<TBrowser>(insp, node, {
+    const session = await connectPlaywright(insp, node, {
       port,
       timeoutMs,
       chromium,
     });
-    return new PlaywrightSession<TBrowser>(session.browser, session.proxy, insp);
+    return new PlaywrightSession(session.browser, session.proxy, insp);
   } catch (err) {
     await insp.close().catch(() => {});
     throw err;

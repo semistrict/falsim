@@ -28,7 +28,7 @@ export default defineWorkload({
       role: "service",
       command: ["/bin/sh", "/build/server.sh"],
       files: {
-        "/build/server.sh": readRelativeFile(import.meta.url, "./fragile_rpc/server.sh"),
+        "/build/server.sh": readRelativeFile(import.meta.url, "./fragile-rpc/server.sh"),
       },
     }),
     client: defineNode({
@@ -36,7 +36,7 @@ export default defineWorkload({
       role: "driver",
       command: ["/bin/sh", "/build/client.sh"],
       files: {
-        "/build/client.sh": readRelativeFile(import.meta.url, "./fragile_rpc/client.sh"),
+        "/build/client.sh": readRelativeFile(import.meta.url, "./fragile-rpc/client.sh"),
       },
     }),
   },

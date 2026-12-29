@@ -1,7 +1,7 @@
 /**
  * 2-VM deterministic lossless video pixel-comparison for GitHub Markdown
  * scroll jank. Frame analysis and fidelity gates live in
- * `./scroll_jank/videoHarness.ts`.
+ * `./scroll-jank/videoHarness.ts`.
  *
  * Run with:
  *   npx falsim run examples/scrollJankVideo.ts
@@ -13,7 +13,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { defineWorkload } from "falsim";
-import compose from "./scroll_jank/compose.yaml";
+import compose from "./scroll-jank/compose.yaml";
 import {
   flagFloat,
   flagInt,
@@ -21,7 +21,7 @@ import {
   runScrollBranch,
   verifyVideoGates,
   type BranchResult,
-} from "./scroll_jank/videoHarness.ts";
+} from "./scroll-jank/videoHarness.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 

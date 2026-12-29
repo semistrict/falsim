@@ -1,6 +1,6 @@
 /**
  * Probe Maze: a bug behind a chain of races, for comparing guided vs flat
- * exploration modes. Loaded from `probe_maze/compose.yaml` via typed codegen.
+ * exploration modes. Loaded from `probe-maze/compose.yaml` via typed codegen.
  *
  * Run with:
  *   npx falsim explore examples/probeMaze.ts --mode guided --branches 2000
@@ -9,7 +9,7 @@
  */
 
 import { defineWorkload } from "falsim";
-import compose from "./probe_maze/compose.yaml";
+import compose from "./probe-maze/compose.yaml";
 
 export default defineWorkload((args) => {
   const depth = typeof args.flags.depth === "string" ? Number.parseInt(args.flags.depth, 10) : 12;

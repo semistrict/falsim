@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Browser, BrowserContext, Page } from "playwright-core";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 import { falsimComposePlugin } from "../dist/vite.js";
-import { connectPlaywright, PlaywrightSession } from "../dist/playwright.js";
+import {
+  connectPlaywright,
+  PlaywrightSession,
+  resolvePlaywrightChromium,
+} from "../dist/playwright.js";
 import {
   createFalsimTest,
   registerFalsimMatchers,
@@ -115,19 +120,23 @@ describe("falsim/vitest helpers", () => {
       evaluate: async () => "ok",
       screenshot: async () => Buffer.alloc(0),
       close: async () => {},
-    };
+    } as unknown as Page;
+    const fakeContext = {
+      pages: () => [fakePage],
+      newPage: async () => fakePage,
+      close: async () => {},
+    } as unknown as BrowserContext;
+    const fakeBrowser = {
+      contexts: () => [fakeContext],
+      newPage: async () => fakePage,
+      close: async () => {
+        browserClosed = true;
+      },
+    } as unknown as Browser;
     const fakeChromium = {
       async connectOverCDP(endpoint: string) {
         connectedEndpoint = endpoint;
-        return {
-          contexts: () => [
-            { pages: () => [fakePage], newPage: async () => fakePage, close: async () => {} },
-          ],
-          newPage: async () => fakePage,
-          close: async () => {
-            browserClosed = true;
-          },
-        };
+        return fakeBrowser;
       },
     };
 
@@ -137,12 +146,18 @@ describe("falsim/vitest helpers", () => {
     });
     expect(pw).toBeInstanceOf(PlaywrightSession);
     expect(connectedEndpoint).toBe("http://127.0.0.1:49222");
-    expect(await pw.page.title()).toBe("Umami");
+    const page: Page = pw.page;
+    expect(await page.title()).toBe("Umami");
     expect(pw.pages).toHaveLength(1);
 
     await pw.close();
     expect(browserClosed).toBe(true);
     expect(proxyClosed).toBe(true);
+  });
+
+  test("resolvePlaywrightChromium locates the optional playwright-core peer dependency", () => {
+    const chromium = resolvePlaywrightChromium();
+    expect(typeof chromium.connectOverCDP).toBe("function");
   });
 
   test("resolveFastCheck accepts an explicit fast-check module", () => {

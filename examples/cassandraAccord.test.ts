@@ -9,7 +9,7 @@
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose from "./cassandra_accord/compose.yaml";
+import compose from "./cassandra-accord/compose.yaml";
 
 const test = createFalsimTest({
   compose,

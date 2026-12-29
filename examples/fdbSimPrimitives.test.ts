@@ -8,7 +8,7 @@
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose from "./fdb_sim_primitives/compose.yaml";
+import compose from "./fdb-sim-primitives/compose.yaml";
 
 const test = createFalsimTest({
   compose,

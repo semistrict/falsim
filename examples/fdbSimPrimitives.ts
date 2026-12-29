@@ -1,6 +1,6 @@
 /**
  * Demonstrates all six FoundationDB-inspired Falsim simulation primitives
- * using `examples/fdb_sim_primitives/compose.yaml` + typed codegen:
+ * using `examples/fdb-sim-primitives/compose.yaml` + typed codegen:
  *   1. Network clogging (`clogLink` / `unclogLink`)
  *   2. Node vCPU pause/resume (`pause` / `resume`)
  *   3. Dynamic mid-run clock faults (`clock.step` + `clock.setDrift`)
@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { defineWorkload } from "falsim";
-import compose from "./fdb_sim_primitives/compose.yaml";
+import compose from "./fdb-sim-primitives/compose.yaml";
 
 export default defineWorkload({
   compose,

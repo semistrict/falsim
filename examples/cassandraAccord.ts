@@ -1,6 +1,6 @@
 /**
  * Deterministic 3-node Apache Cassandra 6.0 (CEP-15 Accord) protocol stress
- * test loaded from `cassandra_accord/compose.yaml` via typed codegen.
+ * test loaded from `cassandra-accord/compose.yaml` via typed codegen.
  *
  * Run with:
  *   npx falsim run examples/cassandraAccord.ts
@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload } from "falsim";
-import compose from "./cassandra_accord/compose.yaml";
+import compose from "./cassandra-accord/compose.yaml";
 
 export default defineWorkload({
   compose,

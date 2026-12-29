@@ -21,7 +21,7 @@ export default defineWorkload({
       packages: ["nixpkgs#python3"],
       command: ["/bin/sh", "/build/api.sh"],
       files: {
-        "/build/api.sh": readRelativeFile(import.meta.url, "./nix_http/api.sh"),
+        "/build/api.sh": readRelativeFile(import.meta.url, "./nix-http/api.sh"),
       },
     }),
     client: defineNode({
@@ -30,7 +30,7 @@ export default defineWorkload({
       packages: ["nixpkgs#curl"],
       command: ["/bin/sh", "/build/client.sh"],
       files: {
-        "/build/client.sh": readRelativeFile(import.meta.url, "./nix_http/client.sh"),
+        "/build/client.sh": readRelativeFile(import.meta.url, "./nix-http/client.sh"),
       },
     }),
   },

@@ -1,6 +1,6 @@
 /**
  * In-guest workload using `falsim/guest` (`meta`, `signal`, `barrier`).
- * Runs inside each `node:22-alpine` VM in `control_http/compose.yaml`.
+ * Runs inside each `node:22-alpine` VM in `control-http/compose.yaml`.
  */
 
 import { barrier, meta, signal } from "falsim/guest";

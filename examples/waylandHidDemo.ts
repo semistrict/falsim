@@ -1,7 +1,7 @@
 /**
  * Native Wayland Chromium demo driven purely by Falsim's deterministic
  * paravirtual HID devices (`/dev/input/event0` pointer + `/dev/input/event1`
- * keyboard) loaded from `wayland_hid/compose.yaml` via typed codegen.
+ * keyboard) loaded from `wayland-hid/compose.yaml` via typed codegen.
  *
  * Run with:
  *   npx falsim run examples/waylandHidDemo.ts
@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload } from "falsim";
-import compose from "./wayland_hid/compose.yaml";
+import compose from "./wayland-hid/compose.yaml";
 
 export default defineWorkload({
   compose,

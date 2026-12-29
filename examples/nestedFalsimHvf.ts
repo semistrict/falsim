@@ -33,7 +33,7 @@ export default defineWorkload({
     nestedKvm: true,
     command: ["/bin/sh", "/tmp/run_examples.sh"],
     files: {
-      "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./nested_falsim/run_examples.sh"),
+      "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./nested-falsim/run_examples.sh"),
     },
   }),
 

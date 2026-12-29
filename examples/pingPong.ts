@@ -8,8 +8,8 @@
 import assert from "node:assert/strict";
 import { defineNode, defineWorkload, readRelativeFile } from "falsim";
 
-const serverSh = readRelativeFile(import.meta.url, "./ping_pong/server.sh");
-const clientSh = readRelativeFile(import.meta.url, "./ping_pong/client.sh");
+const serverSh = readRelativeFile(import.meta.url, "./ping-pong/server.sh");
+const clientSh = readRelativeFile(import.meta.url, "./ping-pong/client.sh");
 
 export default defineWorkload({
   name: "ping-pong-sdk",

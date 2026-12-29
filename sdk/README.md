@@ -360,7 +360,7 @@ directly via the CLI or Vitest:
 
 ```sh
 # Generate a typed .d.yaml.ts declaration for direct `import compose from "./compose.yaml"`
-npx falsim codegen examples/umami_playwright/compose.yaml
+npx falsim codegen examples/umami-playwright/compose.yaml
 
 # Run a declarative TypeScript workload
 npx falsim run examples/umamiPlaywright.ts

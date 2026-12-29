@@ -15,7 +15,7 @@ import fc from "fast-check";
 import { describe, expect } from "vite-plus/test";
 import type { NodeHandle } from "falsim";
 import { createFalsimTest } from "falsim/vitest";
-import compose, { type ServiceName } from "./seeded_users/compose.yaml";
+import compose, { type ServiceName } from "./seeded-users/compose.yaml";
 
 const SEEDED_USERS = [
   { id: "alice", role: "admin", balance: 500 },

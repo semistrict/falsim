@@ -2,7 +2,7 @@
 """In-guest Playwright test runner for the 3-VM PostgreSQL + Umami + Playwright example.
 
 Bind-mounted into the `browser` VM at `/build/runner.py` by
-`examples/cluster/umami_playwright/compose.yaml`.
+`examples/umami-playwright/compose.yaml`.
 
 Lifecycle:
   1. Waits for Umami (`http://app:3000`) to come up.

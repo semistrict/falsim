@@ -8,7 +8,7 @@
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose, { services } from "./control_http/compose.yaml";
+import compose, { services } from "./control-http/compose.yaml";
 
 // Boots all 3 VMs ONCE, parks them at `/barrier/dispatch` while `n1` is
 // partitioned, and snapshots. Every test below restores from that snapshot in ms.
