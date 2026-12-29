@@ -8,28 +8,29 @@
 
 use std::collections::VecDeque;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
 use crate::virtio_mmio::{
-    Desc, INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
+    Desc, INT_CONFIG, INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
     REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
     REG_INTERRUPT_ACK, REG_INTERRUPT_STATUS, REG_MAGIC, REG_QUEUE_DESC_HIGH, REG_QUEUE_DESC_LOW,
     REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
     REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
-    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, VIRTIO_F_VERSION_1,
-    VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION, VIRTIO_RING_F_EVENT_IDX,
-    VIRTIO_RING_F_INDIRECT_DESC, VIRTIO_VENDOR_ID, VRING_DESC_F_WRITE, VringState,
-    check_avail_pending, gpa_slice_mut, negotiate_status, preflight_event_idx,
+    REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, STATUS_DRIVER_OK,
+    STATUS_FEATURES_OK, VIRTIO_F_VERSION_1, VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC,
+    VIRTIO_MMIO_VERSION, VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC, VIRTIO_VENDOR_ID,
+    VRING_DESC_F_WRITE, VringState, check_avail_pending, gpa_slice_mut, preflight_event_idx,
     preflight_push_used_at, push_used, read_avail_head, read_chain_readable, read_used_event,
-    record_dirty, restore_queues, set_high, set_low, vring_need_event, walk_chain_with_indirect,
-    writable_capacity, write_avail_event,
+    record_dirty, restore_queues, set_high, set_low, validate_sync_vring, vring_need_event,
+    walk_chain_with_indirect, writable_capacity, write_avail_event,
 };
 
 const VIRTIO_ID_NET: u32 = 1;
 const VIRTIO_NET_F_CSUM: u32 = 1 << 0;
 const VIRTIO_NET_F_GUEST_CSUM: u32 = 1 << 1;
+const VIRTIO_NET_F_MTU: u32 = 1 << 3;
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
 const VIRTIO_NET_F_GUEST_TSO4: u32 = 1 << 7;
 const VIRTIO_NET_F_HOST_TSO4: u32 = 1 << 11;
@@ -38,12 +39,45 @@ const VIRTIO_NET_F_MRG_RXBUF: u32 = 1 << 15;
 const OFFERED_LEGACY_FEATURES_LOW: u32 = VIRTIO_NET_F_MAC;
 const OFFERED_FAST_FEATURES_LOW: u32 = VIRTIO_NET_F_CSUM
     | VIRTIO_NET_F_GUEST_CSUM
+    | VIRTIO_NET_F_MTU
     | VIRTIO_NET_F_MAC
     | VIRTIO_NET_F_GUEST_TSO4
     | VIRTIO_NET_F_HOST_TSO4
     | VIRTIO_NET_F_MRG_RXBUF
     | VIRTIO_RING_F_INDIRECT_DESC
     | VIRTIO_RING_F_EVENT_IDX;
+
+/// Standard Ethernet MTU advertised via `VIRTIO_NET_F_MTU` in fast-path mode.
+const ETH_MTU: u16 = 1500;
+
+fn offered_features_for(fast_path: bool) -> u64 {
+    let low = if fast_path {
+        OFFERED_FAST_FEATURES_LOW
+    } else {
+        OFFERED_LEGACY_FEATURES_LOW
+    };
+    VIRTIO_F_VERSION_1 | u64::from(low)
+}
+
+/// Validates VirtIO 1.2 feature acceptance and §5.1.3.1 offload dependencies
+/// (`HOST_TSO4 => CSUM`, `GUEST_TSO4 => GUEST_CSUM`).
+fn validate_net_driver_features(driver_features: u64, fast_path: bool) -> bool {
+    let offered = offered_features_for(fast_path);
+    if (driver_features & VIRTIO_F_VERSION_1) == 0 || (driver_features & !offered) != 0 {
+        return false;
+    }
+    if (driver_features & u64::from(VIRTIO_NET_F_HOST_TSO4)) != 0
+        && (driver_features & u64::from(VIRTIO_NET_F_CSUM)) == 0
+    {
+        return false;
+    }
+    if (driver_features & u64::from(VIRTIO_NET_F_GUEST_TSO4)) != 0
+        && (driver_features & u64::from(VIRTIO_NET_F_GUEST_CSUM)) == 0
+    {
+        return false;
+    }
+    true
+}
 
 const QUEUE_NUM_MAX: u32 = 256;
 
@@ -81,6 +115,45 @@ pub struct VirtioNetSnapshot {
     pub interrupt_status: u32,
     pub queues: Vec<VringState>,
     pub tx_queue: Vec<(u64, Vec<u8>)>,
+}
+
+impl VirtioNetSnapshot {
+    /// Validates structural invariants shared by restore and `falsim gc`.
+    pub fn validate(&self) -> Result<()> {
+        if self.queues.len() != 2 {
+            bail!(
+                "virtio-net snapshot contains {} queues (expected 2)",
+                self.queues.len()
+            );
+        }
+        if (self.interrupt_status & !(INT_VRING | INT_CONFIG)) != 0 {
+            bail!(
+                "virtio-net snapshot has invalid interrupt_status {:#x}",
+                self.interrupt_status
+            );
+        }
+        for (idx, q) in self.queues.iter().enumerate() {
+            validate_sync_vring("virtio-net", idx, q, QUEUE_NUM_MAX)?;
+        }
+        Ok(())
+    }
+
+    /// Validates that accepted `driver_features` are permitted under
+    /// `fast_path` (shared by restore and `falsim gc`). Snapshots taken before
+    /// `STATUS_FEATURES_OK` is set are allowed to carry in-progress writes.
+    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+        if (self.status & STATUS_FEATURES_OK) != 0
+            && !validate_net_driver_features(self.driver_features, fast_path)
+        {
+            bail!(
+                "virtio-net snapshot has invalid accepted driver_features {:#x} \
+                 for fast_path={fast_path} (offered {:#x})",
+                self.driver_features,
+                offered_features_for(fast_path)
+            );
+        }
+        Ok(())
+    }
 }
 
 /// VirtIO-MMIO v2 `virtio-net` device (queue 0 = RX, queue 1 = TX).
@@ -132,25 +205,51 @@ impl VirtioNet {
         }
     }
 
-    fn offered_features(&self) -> u64 {
-        VIRTIO_F_VERSION_1 | u64::from(self.offered_features_low())
+    fn accepted_features(&self) -> u64 {
+        if (self.status & STATUS_FEATURES_OK) != 0
+            && validate_net_driver_features(self.driver_features, self.fast_path)
+        {
+            self.driver_features
+        } else {
+            0
+        }
+    }
+
+    fn driver_ready(&self) -> bool {
+        !self.fast_path || (self.status & STATUS_DRIVER_OK) != 0
     }
 
     fn event_idx_enabled(&self) -> bool {
-        (self.driver_features & u64::from(VIRTIO_RING_F_EVENT_IDX)) != 0
+        (self.accepted_features() & u64::from(VIRTIO_RING_F_EVENT_IDX)) != 0
     }
 
     fn indirect_desc_enabled(&self) -> bool {
-        (self.driver_features & u64::from(VIRTIO_RING_F_INDIRECT_DESC)) != 0
+        (self.accepted_features() & u64::from(VIRTIO_RING_F_INDIRECT_DESC)) != 0
     }
 
     fn mrg_rxbuf_enabled(&self) -> bool {
-        (self.driver_features & u64::from(VIRTIO_NET_F_MRG_RXBUF)) != 0
+        (self.accepted_features() & u64::from(VIRTIO_NET_F_MRG_RXBUF)) != 0
+    }
+
+    fn host_csum_enabled(&self) -> bool {
+        (self.accepted_features() & u64::from(VIRTIO_NET_F_CSUM)) != 0
+    }
+
+    fn host_tso4_enabled(&self) -> bool {
+        let mask = u64::from(VIRTIO_NET_F_CSUM | VIRTIO_NET_F_HOST_TSO4);
+        (self.accepted_features() & mask) == mask
     }
 
     fn guest_tso4_enabled(&self) -> bool {
         let mask = u64::from(VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_GUEST_TSO4);
-        (self.driver_features & mask) == mask
+        (self.accepted_features() & mask) == mask
+    }
+
+    /// Returns true when the guest has negotiated `VIRTIO_NET_F_GUEST_TSO4`
+    /// (with `VIRTIO_NET_F_GUEST_CSUM`) and can accept coalesced IPv4 TSO4
+    /// super-frames directly on its RX ring.
+    pub fn accepts_tso4_rx(&self) -> bool {
+        self.fast_path && self.driver_ready() && self.guest_tso4_enabled()
     }
 
     pub fn snapshot(&self) -> VirtioNetSnapshot {
@@ -197,9 +296,9 @@ impl VirtioNet {
         self.tx_queue.clear();
     }
 
-    /// Returns true if the guest `rx` ring is ready.
+    /// Returns true if the guest `rx` ring is ready to accept inbound frames.
     pub fn rx_ready(&self) -> bool {
-        self.queues[0].is_valid(QUEUE_NUM_MAX)
+        self.driver_ready() && self.queues[0].is_valid(QUEUE_NUM_MAX)
     }
 
     /// Drains all Ethernet frames transmitted by the guest since the last call.
@@ -219,7 +318,7 @@ impl VirtioNet {
         ram_base: u64,
         ram: &mut Mapping,
     ) -> Result<(bool, NetWriteOutcome)> {
-        if !self.queues[0].is_valid(QUEUE_NUM_MAX) {
+        if !self.driver_ready() || !self.queues[0].is_valid(QUEUE_NUM_MAX) {
             return Ok((false, NetWriteOutcome::default()));
         }
 
@@ -231,6 +330,7 @@ impl VirtioNet {
         }
 
         let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
+        let mut patch_csum: Option<(usize, [u8; 2])> = None;
         if frame.len() > ETH_MTU_FRAME_LEN
             && self.guest_tso4_enabled()
             && let Some(tso) = parse_ipv4_tcp_gso(frame)
@@ -241,6 +341,11 @@ impl VirtioNet {
             hdr[4..6].copy_from_slice(&(tso.gso_size as u16).to_le_bytes());
             hdr[6..8].copy_from_slice(&(tso.csum_start as u16).to_le_bytes());
             hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+            let want = ipv4_tcp_pseudo_checksum(frame, tso.ihl, tso.ip_tot_len).to_be_bytes();
+            let csum_pos = tso.csum_start + 16;
+            if frame[csum_pos..csum_pos + 2] != want {
+                patch_csum = Some((VIRTIO_NET_HDR_LEN + csum_pos, want));
+            }
         }
 
         let total_len = VIRTIO_NET_HDR_LEN + frame.len();
@@ -344,6 +449,7 @@ impl VirtioNet {
                     &chain,
                     &hdr,
                     frame,
+                    patch_csum,
                     off,
                     take,
                     ram_base,
@@ -373,18 +479,13 @@ impl VirtioNet {
             ));
         }
 
-        // Non-mergeable RX path: find the first chain with capacity >= total_len,
-        // completing undersized chains with used_len = 0 without mutating RAM.
-        let old_used = self.queues[0].next_used;
-        let mut delivered = false;
-        for _ in 0..pending {
-            let head = read_avail_head(
-                &self.queues[0],
-                QUEUE_NUM_MAX,
-                self.queues[0].next_avail,
-                ram_base,
-                ram,
-            )?;
+        // Non-mergeable RX path: stage all skipped undersized heads and the
+        // first fitting chain before mutating guest RAM or queue cursors.
+        let mut skipped_short: Vec<u16> = Vec::new();
+        let mut selected: Option<(u16, Vec<Desc>)> = None;
+        for i in 0..pending {
+            let avail_idx = self.queues[0].next_avail.wrapping_add(i);
+            let head = read_avail_head(&self.queues[0], QUEUE_NUM_MAX, avail_idx, ram_base, ram)?;
             let chain = walk_chain_with_indirect(
                 &self.queues[0],
                 QUEUE_NUM_MAX,
@@ -394,31 +495,18 @@ impl VirtioNet {
                 ram,
             )?;
             let cap = writable_capacity(&chain, ram_base, ram)?;
-            preflight_push_used_at(&self.queues[0], QUEUE_NUM_MAX, 0, ram_base, ram)?;
-            self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
+            preflight_push_used_at(&self.queues[0], QUEUE_NUM_MAX, i, ram_base, ram)?;
             if cap >= total_len {
-                write_chain_from_two_slices(
-                    &chain,
-                    &hdr,
-                    frame,
-                    0,
-                    total_len,
-                    ram_base,
-                    ram,
-                    &mut dirty_pages,
-                )?;
-                push_used(
-                    &mut self.queues[0],
-                    QUEUE_NUM_MAX,
-                    head,
-                    total_len as u32,
-                    ram_base,
-                    ram,
-                    &mut dirty_pages,
-                )?;
-                delivered = true;
+                selected = Some((head, chain));
                 break;
             }
+            skipped_short.push(head);
+        }
+
+        // Commit phase.
+        let old_used = self.queues[0].next_used;
+        for head in skipped_short {
+            self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
             push_used(
                 &mut self.queues[0],
                 QUEUE_NUM_MAX,
@@ -429,6 +517,37 @@ impl VirtioNet {
                 &mut dirty_pages,
             )?;
         }
+        let delivered = if let Some((head, chain)) = selected {
+            // VirtIO 1.2 §5.1.6.4.1 requires num_buffers = 1 without MRG_RXBUF;
+            // preserve legacy 0 bytes when replaying pre-fast-path recordings.
+            if self.fast_path {
+                hdr[10..12].copy_from_slice(&1u16.to_le_bytes());
+            }
+            write_chain_from_two_slices(
+                &chain,
+                &hdr,
+                frame,
+                patch_csum,
+                0,
+                total_len,
+                ram_base,
+                ram,
+                &mut dirty_pages,
+            )?;
+            self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
+            push_used(
+                &mut self.queues[0],
+                QUEUE_NUM_MAX,
+                head,
+                total_len as u32,
+                ram_base,
+                ram,
+                &mut dirty_pages,
+            )?;
+            true
+        } else {
+            false
+        };
 
         if self.queues[0].next_used != old_used {
             self.finish_rx_notifications(use_event_idx, old_used, ram_base, ram, &mut dirty_pages)?;
@@ -475,10 +594,16 @@ impl VirtioNet {
     /// Reads a VirtIO-MMIO register at `offset`.
     pub fn read(&self, offset: u16, size: usize) -> u64 {
         if offset >= REG_CONFIG_BASE {
+            let mut cfg = [0u8; 12];
+            cfg[0..6].copy_from_slice(&self.mac);
+            if self.fast_path {
+                // VirtIO 1.2 §5.1.4: mtu sits at offset 10..12.
+                cfg[10..12].copy_from_slice(&ETH_MTU.to_le_bytes());
+            }
             let cfg_off = usize::from(offset - REG_CONFIG_BASE);
             let mut val = 0u64;
             for i in 0..size.min(8) {
-                if let Some(&b) = self.mac.get(cfg_off + i) {
+                if let Some(&b) = cfg.get(cfg_off + i) {
                     val |= u64::from(b) << (i * 8);
                 }
             }
@@ -569,6 +694,7 @@ impl VirtioNet {
                 if v == 1 {
                     self.process_tx(now_ns, ram_base, ram, &mut dirty_pages)?;
                 } else if v == 0
+                    && self.driver_ready()
                     && self.event_idx_enabled()
                     && self.queues[0].is_valid(QUEUE_NUM_MAX)
                 {
@@ -589,8 +715,12 @@ impl VirtioNet {
             REG_STATUS => {
                 if v == 0 {
                     self.reset();
+                } else if (v & STATUS_FEATURES_OK) != 0
+                    && !validate_net_driver_features(self.driver_features, self.fast_path)
+                {
+                    self.status = v & !STATUS_FEATURES_OK;
                 } else {
-                    self.status = negotiate_status(v, self.driver_features, self.offered_features());
+                    self.status = v;
                 }
             }
             _ => {}
@@ -608,11 +738,13 @@ impl VirtioNet {
         ram: &mut Mapping,
         dirty: &mut Vec<usize>,
     ) -> Result<()> {
-        if !self.queues[1].is_valid(QUEUE_NUM_MAX) {
+        if !self.driver_ready() || !self.queues[1].is_valid(QUEUE_NUM_MAX) {
             return Ok(());
         }
         let use_event_idx = self.event_idx_enabled();
         let allow_indirect = self.indirect_desc_enabled();
+        let allow_csum = self.host_csum_enabled();
+        let allow_tso4 = self.host_tso4_enabled();
         if use_event_idx {
             preflight_event_idx(&self.queues[1], QUEUE_NUM_MAX, ram_base, ram)?;
         }
@@ -656,9 +788,19 @@ impl VirtioNet {
             self.queues[1].next_avail = self.queues[1].next_avail.wrapping_add(1);
             if pkt.len() > VIRTIO_NET_HDR_LEN {
                 let hdr = &pkt[..VIRTIO_NET_HDR_LEN];
-                let mut frame = pkt[VIRTIO_NET_HDR_LEN..].to_vec();
-                normalize_tx_frame(hdr, &mut frame);
-                self.tx_queue.push_back((now_ns, frame));
+                let frame = pkt[VIRTIO_NET_HDR_LEN..].to_vec();
+                if self.fast_path {
+                    emit_normalized_tx_frames(
+                        now_ns,
+                        hdr,
+                        frame,
+                        allow_csum,
+                        allow_tso4,
+                        &mut self.tx_queue,
+                    );
+                } else {
+                    self.tx_queue.push_back((now_ns, frame));
+                }
             }
             push_used(&mut self.queues[1], QUEUE_NUM_MAX, head, 0, ram_base, ram, dirty)?;
         }
@@ -685,16 +827,18 @@ impl VirtioNet {
 }
 
 /// Copies `len` bytes starting at `start_off` from the logical concatenation
-/// `a ++ b` into the writable descriptors of `chain`. Callers must preflight
-/// `chain` via [`writable_capacity`] first.
+/// `a ++ b` (optionally overriding 2 bytes at `patch` in logical coordinates)
+/// into the writable descriptors of `chain`. Callers must preflight `chain`
+/// via [`writable_capacity`] first.
 #[allow(
     clippy::too_many_arguments,
-    reason = "scatter-gather write across two source slices into guest RAM"
+    reason = "scatter-gather write across two source slices with optional 2-byte checksum seed patch"
 )]
 fn write_chain_from_two_slices(
     chain: &[Desc],
     a: &[u8],
     b: &[u8],
+    patch: Option<(usize, [u8; 2])>,
     start_off: usize,
     len: usize,
     ram_base: u64,
@@ -710,6 +854,7 @@ fn write_chain_from_two_slices(
         if (d.flags & VRING_DESC_F_WRITE) == 0 || d.len == 0 {
             continue;
         }
+        let d_start_logical = logical;
         let mut dst_off = 0usize;
         let d_len = (d.len as usize).min(end - logical);
         let dst = gpa_slice_mut(ram, ram_base, d.addr, d_len)?;
@@ -726,6 +871,14 @@ fn write_chain_from_two_slices(
                 dst[dst_off..dst_off + n].copy_from_slice(&b[b_off..b_off + n]);
                 logical += n;
                 dst_off += n;
+            }
+        }
+        if let Some((p_off, p_bytes)) = patch {
+            for (idx, &byte) in p_bytes.iter().enumerate() {
+                let target = p_off + idx;
+                if target >= d_start_logical && target < d_start_logical + d_len {
+                    dst[target - d_start_logical] = byte;
+                }
             }
         }
         record_dirty(dirty, ram_base, d.addr, d_len);
@@ -847,6 +1000,24 @@ fn complete_partial_checksum(frame: &mut [u8], csum_start: usize, csum_offset: u
     frame[csum_pos..csum_pos + 2].copy_from_slice(&csum.to_be_bytes());
 }
 
+/// Computes the non-inverted 16-bit IPv4 TCP pseudo-header sum (including
+/// `tcp_len = ip_tot_len - ihl`) required by VirtIO 1.2 §5.1.6.4.1 so
+/// completing the checksum from `csum_start` yields a valid full TCP checksum.
+fn ipv4_tcp_pseudo_checksum(frame: &[u8], ihl: usize, ip_tot_len: usize) -> u16 {
+    let tcp_len = (ip_tot_len - ihl) as u16;
+    let mut sum = 0u32;
+    sum += u32::from(u16::from_be_bytes([frame[26], frame[27]]));
+    sum += u32::from(u16::from_be_bytes([frame[28], frame[29]]));
+    sum += u32::from(u16::from_be_bytes([frame[30], frame[31]]));
+    sum += u32::from(u16::from_be_bytes([frame[32], frame[33]]));
+    sum += 6u32;
+    sum += u32::from(tcp_len);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
 /// Computes and writes the full IPv4 TCP checksum for an Ethernet/IPv4/TCP frame.
 fn write_ipv4_tcp_checksum(frame: &mut [u8], ihl: usize, ip_tot_len: usize) {
     let tcp_start = 14 + ihl;
@@ -856,31 +1027,38 @@ fn write_ipv4_tcp_checksum(frame: &mut [u8], ihl: usize, ip_tot_len: usize) {
     }
     frame[tcp_start + 16] = 0;
     frame[tcp_start + 17] = 0;
-    let tcp_len = (ip_tot_len - ihl) as u16;
-    let mut sum = 0u32;
-    sum += u32::from(u16::from_be_bytes([frame[26], frame[27]]));
-    sum += u32::from(u16::from_be_bytes([frame[28], frame[29]]));
-    sum += u32::from(u16::from_be_bytes([frame[30], frame[31]]));
-    sum += u32::from(u16::from_be_bytes([frame[32], frame[33]]));
-    sum += 6u32;
-    sum += u32::from(tcp_len);
+    let mut sum = u32::from(ipv4_tcp_pseudo_checksum(frame, ihl, ip_tot_len));
     sum += ones_complement_sum(&frame[tcp_start..tcp_end]);
     let csum = fold_ones_complement(sum);
     frame[tcp_start + 16..tcp_start + 18].copy_from_slice(&csum.to_be_bytes());
 }
 
-/// Normalizes a guest TX Ethernet frame according to its 12-byte
-/// `virtio_net_hdr_v1`:
-/// - Non-GSO frames with `NEEDS_CSUM` get their L4 checksum completed in place
-///   so every <= 1514-byte wire frame carries valid checksums.
-/// - Oversized IPv4 TSO4 super-frames (`> 1514` bytes) stay intact for
-///   zero-copy GSO delivery through `NetSwitch` to peer `VirtioNet` RX rings.
-/// - Small TSO4 frames (`<= 1514` bytes, e.g. from small MSS connections) get a
-///   full TCP checksum so they travel cleanly as standard single frames.
-fn normalize_tx_frame(hdr: &[u8], frame: &mut [u8]) {
+/// Normalizes a fast-path guest TX Ethernet frame according to its 12-byte
+/// `virtio_net_hdr_v1` and pushes one or more frames onto `out`:
+/// - Non-GSO frames with `NEEDS_CSUM` (when `VIRTIO_NET_F_CSUM` was accepted)
+///   get their L4 checksum completed in place.
+/// - IPv4 TSO4 super-frames (when `VIRTIO_NET_F_HOST_TSO4` was accepted) whose
+///   `gso_size` matches standard 1500-byte Ethernet MTU and `len > 1514` stay
+///   intact for zero-copy GSO delivery through `NetSwitch` (with their TCP
+///   checksum field seeded to the VirtIO 1.2 §5.1.6.4.1 pseudo-header sum
+///   including full `tcp_len`). Note that `NetSwitch` applies link delay,
+///   drop, and duplication decisions per coalesced super-frame as an
+///   intentional performance tradeoff for `cluster explore`.
+/// - TSO4 frames with a custom/smaller `gso_size` or total length `<= 1514`
+///   are segmented at TX using the exact requested `gso_size` so MSS semantics
+///   are never lost.
+fn emit_normalized_tx_frames(
+    now_ns: u64,
+    hdr: &[u8],
+    mut frame: Vec<u8>,
+    allow_csum: bool,
+    allow_tso4: bool,
+    out: &mut VecDeque<(u64, Vec<u8>)>,
+) {
     let flags = hdr[0];
     let gso_type = hdr[1] & VIRTIO_NET_HDR_GSO_TYPE_MASK;
-    if gso_type == VIRTIO_NET_HDR_GSO_TCPV4 {
+    if gso_type == VIRTIO_NET_HDR_GSO_TCPV4 && allow_tso4 {
+        let req_gso_size = usize::from(u16::from_le_bytes([hdr[4], hdr[5]]));
         if frame.len() >= 34
             && frame.len() <= 14 + 65_535
             && frame[12] == 0x08
@@ -888,37 +1066,54 @@ fn normalize_tx_frame(hdr: &[u8], frame: &mut [u8]) {
             && (frame[14] >> 4) == 4
         {
             let ihl = usize::from(frame[14] & 0x0f) * 4;
-            if ihl >= 20 && 14 + ihl <= frame.len() {
-                if u16::from_be_bytes([frame[16], frame[17]]) == 0 {
-                    let tot = (frame.len() - 14) as u16;
-                    frame[16..18].copy_from_slice(&tot.to_be_bytes());
-                    frame[24] = 0;
-                    frame[25] = 0;
-                    let ip_csum = fold_ones_complement(ones_complement_sum(&frame[14..14 + ihl]));
-                    frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
-                }
-                if frame.len() <= ETH_MTU_FRAME_LEN {
-                    let ip_tot_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
-                    if frame[23] == 6 && ip_tot_len >= ihl + 20 && 14 + ip_tot_len <= frame.len() {
-                        write_ipv4_tcp_checksum(frame, ihl, ip_tot_len);
-                    }
-                }
+            if ihl >= 20 && 14 + ihl <= frame.len() && u16::from_be_bytes([frame[16], frame[17]]) == 0
+            {
+                let tot = (frame.len() - 14) as u16;
+                frame[16..18].copy_from_slice(&tot.to_be_bytes());
+                frame[24] = 0;
+                frame[25] = 0;
+                let ip_csum = fold_ones_complement(ones_complement_sum(&frame[14..14 + ihl]));
+                frame[24..26].copy_from_slice(&ip_csum.to_be_bytes());
             }
         }
-    } else if gso_type == VIRTIO_NET_HDR_GSO_NONE && (flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
+        if req_gso_size > 0
+            && let Some(tso) = parse_ipv4_tcp_gso(&frame)
+        {
+            if req_gso_size != tso.gso_size || frame.len() <= ETH_MTU_FRAME_LEN {
+                if let Some(segs) = segment_tso4_frame_with_mss(&frame, req_gso_size) {
+                    for seg in segs {
+                        out.push_back((now_ns, seg));
+                    }
+                    return;
+                }
+            } else {
+                // Keep the 64 KiB super-frame intact with VirtIO 1.2 §5.1.6.4.1
+                // pseudo-header seed (including full tcp_len).
+                let pseudo = ipv4_tcp_pseudo_checksum(&frame, tso.ihl, tso.ip_tot_len);
+                frame[tso.csum_start + 16..tso.csum_start + 18]
+                    .copy_from_slice(&pseudo.to_be_bytes());
+                out.push_back((now_ns, frame));
+                return;
+            }
+        }
+        out.push_back((now_ns, frame));
+    } else if gso_type == VIRTIO_NET_HDR_GSO_NONE
+        && (flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
+        && allow_csum
+    {
         let csum_start = usize::from(u16::from_le_bytes([hdr[6], hdr[7]]));
         let csum_offset = usize::from(u16::from_le_bytes([hdr[8], hdr[9]]));
-        complete_partial_checksum(frame, csum_start, csum_offset);
+        complete_partial_checksum(&mut frame, csum_start, csum_offset);
+        out.push_back((now_ns, frame));
+    } else {
+        out.push_back((now_ns, frame));
     }
 }
 
-/// Segments an oversized IPv4 TCP TSO4 super-frame (`> 1514` bytes) into
-/// standard `<= 1514`-byte Ethernet/IPv4/TCP segments with valid IPv4 header
-/// checksums and full TCP checksums (for `.pcap` export).
-///
-/// Returns `None` for normal (`<= 1514` byte) or non-IPv4/TCP frames.
-pub fn segment_tso4_frame(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
-    if frame.len() <= ETH_MTU_FRAME_LEN {
+/// Segments an IPv4 TCP TSO4 frame into MSS-sized Ethernet/IPv4/TCP segments
+/// with valid IPv4 header checksums and full TCP checksums using `mss`.
+pub fn segment_tso4_frame_with_mss(frame: &[u8], mss: usize) -> Option<Vec<Vec<u8>>> {
+    if mss == 0 {
         return None;
     }
     let tso = parse_ipv4_tcp_gso(frame)?;
@@ -934,10 +1129,10 @@ pub fn segment_tso4_frame(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
         frame[tso.csum_start + 7],
     ]);
     let orig_flags = frame[tso.csum_start + 13];
-    let total_chunks = payload.len().div_ceil(tso.gso_size);
+    let total_chunks = payload.len().div_ceil(mss);
     let mut out = Vec::with_capacity(total_chunks);
     let mut payload_off = 0usize;
-    for (idx, chunk) in payload.chunks(tso.gso_size).enumerate() {
+    for (idx, chunk) in payload.chunks(mss).enumerate() {
         let seg_ip_tot = tso.ihl + tso.tcp_hdr_len + chunk.len();
         let mut seg = Vec::with_capacity(14 + seg_ip_tot);
         seg.extend_from_slice(&frame[..tso.hdr_len]);
@@ -969,6 +1164,19 @@ pub fn segment_tso4_frame(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
         payload_off += chunk.len();
     }
     Some(out)
+}
+
+/// Segments an oversized IPv4 TCP TSO4 super-frame (`> 1514` bytes) into
+/// standard `<= 1514`-byte Ethernet/IPv4/TCP segments with valid IPv4 header
+/// checksums and full TCP checksums (for non-TSO peers and `.pcap` export).
+///
+/// Returns `None` for normal (`<= 1514` byte) or non-IPv4/TCP frames.
+pub fn segment_tso4_frame(frame: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if frame.len() <= ETH_MTU_FRAME_LEN {
+        return None;
+    }
+    let tso = parse_ipv4_tcp_gso(frame)?;
+    segment_tso4_frame_with_mss(frame, tso.gso_size)
 }
 
 #[cfg(test)]
@@ -1162,24 +1370,43 @@ mod tests {
     }
 
     #[test]
-    fn tx_completes_partial_checksum_and_small_tso4() {
+    fn tx_completes_partial_checksum_and_segments_custom_mss_tso4() {
         // Non-GSO partial checksum (odd-length TCP payload).
         let payload = b"hello virtio csum!";
-        let mut frame = build_ipv4_tcp_frame(payload, false);
+        let frame = build_ipv4_tcp_frame(payload, false);
         let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
         hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
         hdr[1] = VIRTIO_NET_HDR_GSO_NONE;
         hdr[6..8].copy_from_slice(&34u16.to_le_bytes());
         hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
-        normalize_tx_frame(&hdr, &mut frame);
-        assert!(verify_ipv4_tcp_checksum(&frame));
+        let mut out = VecDeque::new();
+        emit_normalized_tx_frames(10, &hdr, frame, true, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(verify_ipv4_tcp_checksum(&out[0].1));
 
-        // Small TSO4 frame (<= 1514 bytes) gets full TCP checksum so it travels cleanly.
-        let mut small_tso = build_ipv4_tcp_frame(&[0x77; 1000], true);
+        // 1,000-byte TSO4 with gso_size=536 must segment into 536 + 464 byte packets.
+        let small_tso = build_ipv4_tcp_frame(&[0x77; 1000], true);
         hdr[1] = VIRTIO_NET_HDR_GSO_TCPV4;
         hdr[4..6].copy_from_slice(&536u16.to_le_bytes());
-        normalize_tx_frame(&hdr, &mut small_tso);
-        assert!(verify_ipv4_tcp_checksum(&small_tso));
+        out.clear();
+        emit_normalized_tx_frames(20, &hdr, small_tso, true, true, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1.len(), 54 + 536);
+        assert_eq!(out[1].1.len(), 54 + 464);
+        assert!(verify_ipv4_tcp_checksum(&out[0].1));
+        assert!(verify_ipv4_tcp_checksum(&out[1].1));
+        assert_eq!(out[0].1[47] & (0x01 | 0x08), 0);
+        assert_eq!(out[1].1[47] & 0x19, 0x19);
+
+        // 3,000-byte TSO4 with custom gso_size=536 must preserve 536-byte MSS on TX.
+        let custom_tso = build_ipv4_tcp_frame(&[0x33; 3000], true);
+        out.clear();
+        emit_normalized_tx_frames(30, &hdr, custom_tso, true, true, &mut out);
+        assert_eq!(out.len(), 3000usize.div_ceil(536));
+        for seg in &out {
+            assert!(seg.1.len() <= 54 + 536);
+            assert!(verify_ipv4_tcp_checksum(&seg.1));
+        }
     }
 
     #[test]
@@ -1189,6 +1416,7 @@ mod tests {
 
         let offered = dev.read(REG_DEVICE_FEATURES, 4) as u32;
         assert_eq!(offered, OFFERED_FAST_FEATURES_LOW);
+        assert_eq!(dev.read(REG_CONFIG_BASE + 10, 2), u64::from(ETH_MTU));
 
         // Negotiate all fast-path features.
         dev.write(REG_DRIVER_FEATURES_SEL, 0, 0, 0, &mut ram).unwrap();
@@ -1205,16 +1433,13 @@ mod tests {
         .unwrap();
         dev.write(
             REG_STATUS,
-            u64::from(crate::virtio_mmio::STATUS_FEATURES_OK | crate::virtio_mmio::STATUS_DRIVER_OK),
+            u64::from(STATUS_FEATURES_OK | STATUS_DRIVER_OK),
             0,
             0,
             &mut ram,
         )
         .unwrap();
-        assert_ne!(
-            dev.read(REG_STATUS, 4) as u32 & crate::virtio_mmio::STATUS_FEATURES_OK,
-            0
-        );
+        assert_ne!(dev.read(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
 
         // Set up RX queue (q0, size 32) at 0x1000/0x2000/0x3000 and TX queue (q1, size 16) at 0x4000/0x5000/0x6000.
         for (qsel, qnum, d, dr, dv) in [
@@ -1283,7 +1508,10 @@ mod tests {
         );
         let sent = dev.take_tx_frames();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, tso_frame);
+        let mut expected_wire = tso_frame.clone();
+        let expected_pseudo = ipv4_tcp_pseudo_checksum(&expected_wire, 20, 20 + 20 + payload.len());
+        expected_wire[50..52].copy_from_slice(&expected_pseudo.to_be_bytes());
+        assert_eq!(sent[0].1, expected_wire);
 
         // Post only 2 × 2048-byte RX buffers (4096 < 10066): must NOT deliver or mutate RAM.
         for i in 0..2u16 {
@@ -1339,7 +1567,15 @@ mod tests {
             let start = if i == 0 { VIRTIO_NET_HDR_LEN } else { 0 };
             reassembled.extend_from_slice(&ram.as_slice()[buf_off + start..buf_off + len]);
         }
-        assert_eq!(reassembled, tso_frame);
+        assert_eq!(reassembled, expected_wire);
+        // Completing the partial checksum from csum_start per VirtIO 1.2 §5.1.6.4.1
+        // must yield a valid full IPv4 TCP checksum over the entire super-frame.
+        let mut completed = reassembled.clone();
+        complete_partial_checksum(&mut completed, 34, 16);
+        assert!(
+            verify_ipv4_tcp_checksum(&completed),
+            "RX NEEDS_CSUM seed did not complete to a valid full TCP checksum"
+        );
         // RX avail_event tracks next_avail - 1 = 4.
         assert_eq!(
             u16::from_le_bytes([
@@ -1368,5 +1604,116 @@ mod tests {
             seg_payload.extend_from_slice(&seg[54..]);
         }
         assert_eq!(seg_payload, payload);
+    }
+
+    #[test]
+    fn feature_rejection_non_merged_num_buffers_transactional_rx_and_snapshot_validation() {
+        let mut ram = Mapping::anonymous(128 * 1024).unwrap();
+
+        // 1. Legacy TX must not mutate NEEDS_CSUM bytes even if guest sets NEEDS_CSUM.
+        let mut legacy = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x01]);
+        legacy.write(REG_QUEUE_SEL, 1, 0, 0, &mut ram).unwrap();
+        legacy.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
+        legacy.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
+        legacy.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
+        legacy.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
+        legacy.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+        let raw_frame = build_ipv4_tcp_frame(b"legacy", false);
+        let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
+        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+        hdr[6..8].copy_from_slice(&34u16.to_le_bytes());
+        hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x400c].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x400c..0x400c + raw_frame.len()].copy_from_slice(&raw_frame);
+        write_desc(&mut ram, 0x1000, 0, 0x4000, (12 + raw_frame.len()) as u32, 0, 0);
+        ram.as_mut_slice()[0x2002..0x2004].copy_from_slice(&1u16.to_le_bytes());
+        ram.as_mut_slice()[0x2004..0x2006].copy_from_slice(&0u16.to_le_bytes());
+        legacy.write(REG_QUEUE_NOTIFY, 1, 10, 0, &mut ram).unwrap();
+        assert_eq!(legacy.take_tx_frames()[0].1, raw_frame);
+
+        // 2. Rejecting HOST_TSO4 without CSUM (and unoffered features) clears FEATURES_OK
+        //    and keeps all fast-path features disabled.
+        let mut dev = VirtioNet::with_fast_path([0x02, 0x52, 0x57, 0x00, 0x00, 0x02], true);
+        dev.write(REG_DRIVER_FEATURES_SEL, 0, 0, 0, &mut ram).unwrap();
+        dev.write(
+            REG_DRIVER_FEATURES,
+            u64::from(VIRTIO_NET_F_MAC | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_RING_F_EVENT_IDX),
+            0,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        dev.write(REG_DRIVER_FEATURES_SEL, 1, 0, 0, &mut ram).unwrap();
+        dev.write(REG_DRIVER_FEATURES, u64::from(VIRTIO_F_VERSION_1_HIGH), 0, 0, &mut ram)
+            .unwrap();
+        dev.write(REG_STATUS, u64::from(STATUS_FEATURES_OK), 0, 0, &mut ram)
+            .unwrap();
+        assert_eq!(dev.read(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
+        assert!(!dev.event_idx_enabled());
+        assert!(!dev.host_tso4_enabled());
+
+        // 3. Fast-path without MRG_RXBUF: num_buffers=1 on RX, and malformed later chain
+        //    after an undersized descriptor rolls back with zero cursor/used mutation.
+        dev.write(REG_DRIVER_FEATURES_SEL, 0, 0, 0, &mut ram).unwrap();
+        dev.write(
+            REG_DRIVER_FEATURES,
+            u64::from(VIRTIO_NET_F_MAC | VIRTIO_RING_F_EVENT_IDX),
+            0,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        dev.write(
+            REG_STATUS,
+            u64::from(STATUS_FEATURES_OK | STATUS_DRIVER_OK),
+            0,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        assert_ne!(dev.read(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
+        dev.write(REG_QUEUE_SEL, 0, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DESC_LOW, 0x5000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DRIVER_LOW, 0x6000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_DEVICE_LOW, 0x7000, 0, 0, &mut ram).unwrap();
+        dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+
+        // Descriptor 0: undersized 16B buffer; Descriptor 1: cyclic (0 -> 1 -> 1).
+        write_desc(&mut ram, 0x5000, 0, 0x8000, 16, VRING_DESC_F_WRITE, 0);
+        write_desc(
+            &mut ram,
+            0x5000,
+            1,
+            0x9000,
+            2048,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            1,
+        );
+        ram.as_mut_slice()[0x6002..0x6004].copy_from_slice(&2u16.to_le_bytes());
+        ram.as_mut_slice()[0x6004..0x6006].copy_from_slice(&0u16.to_le_bytes());
+        ram.as_mut_slice()[0x6006..0x6008].copy_from_slice(&1u16.to_le_bytes());
+        assert!(dev.push_rx_frame(&[0xaa; 60], 0, &mut ram).is_err());
+        assert_eq!(dev.snapshot().queues[0].next_avail, 0);
+        assert_eq!(dev.snapshot().queues[0].next_used, 0);
+
+        // Fix descriptor 1 and verify delivery sets num_buffers = 1.
+        write_desc(&mut ram, 0x5000, 1, 0x9000, 2048, VRING_DESC_F_WRITE, 0);
+        let (delivered, _) = dev.push_rx_frame(&[0xaa; 60], 0, &mut ram).unwrap();
+        assert!(delivered);
+        assert_eq!(
+            u16::from_le_bytes([ram.as_slice()[0x900a], ram.as_slice()[0x900b]]),
+            1
+        );
+
+        // 4. Snapshot validation catches bad features against legacy manifest and bad cursors.
+        let snap = dev.snapshot();
+        snap.validate().unwrap();
+        snap.validate_features(true).unwrap();
+        assert!(snap.validate_features(false).is_err());
+
+        let mut bad_cursor = snap.clone();
+        bad_cursor.queues[0].next_used = bad_cursor.queues[0].next_avail.wrapping_add(1);
+        assert!(bad_cursor.validate().is_err());
     }
 }

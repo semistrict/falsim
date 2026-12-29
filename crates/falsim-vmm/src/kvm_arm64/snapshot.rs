@@ -1048,6 +1048,9 @@ impl Machine {
             bail!("cannot restore x86 nested KVM state onto an ARM64 KVM machine");
         }
         devices.virtio.validate()?;
+        devices
+            .virtio
+            .validate_features(self.config.virtio_fast_path)?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(

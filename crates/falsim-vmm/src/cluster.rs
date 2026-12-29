@@ -337,6 +337,8 @@ struct NodeMeta {
     now: u64,
     is_idle: bool,
     net_rx_pending: bool,
+    net_rx_ready: bool,
+    net_accepts_tso4: bool,
     timer_deadline: Option<u64>,
     stopped: Option<Stop>,
     can_restore_in_place: bool,
@@ -349,6 +351,8 @@ impl NodeMeta {
             now: m.now(),
             is_idle: m.is_idle(),
             net_rx_pending: m.net_rx_pending(),
+            net_rx_ready: m.net_rx_ready(),
+            net_accepts_tso4: m.net_accepts_tso4(),
             timer_deadline: m.timer_deadline(),
             stopped: m.stopped(),
             can_restore_in_place: m.can_restore_in_place(),
@@ -10217,6 +10221,26 @@ impl Cluster {
             return Ok(());
         }
 
+        // If the destination's RX ring is ready and does not accept TSO4
+        // super-frames, segment into standard <= 1514-byte fully-checksummed
+        // packets through `pending_rx` so non-TSO peers never stall or see
+        // unsegmented partial-checksum frames.
+        let needs_tso_split = self.nodes[dst]
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.net_rx_ready && !m.net_accepts_tso4);
+        if needs_tso_split
+            && let Some(segs) = crate::virtio_net::segment_tso4_frame(&frame.frame)
+        {
+            for seg in segs {
+                let mut seg_frame = frame.clone();
+                seg_frame.frame = seg;
+                self.nodes[dst].pending_rx.push_back(seg_frame);
+            }
+            self.drain_pending_rx(dst, events)?;
+            return Ok(());
+        }
+
         let delivered = self.nodes[dst].deliver_rx_frame(&frame.frame)?;
         if delivered {
             self.switch.note_delivered_at(delivered_at, &frame, events);
@@ -10231,6 +10255,21 @@ impl Cluster {
 
     fn drain_pending_rx(&mut self, idx: usize, events: &mut Vec<NetEvent>) -> Result<()> {
         while let Some(front) = self.nodes[idx].pending_rx.front().cloned() {
+            let needs_tso_split = self.nodes[idx]
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.net_rx_ready && !m.net_accepts_tso4);
+            if needs_tso_split
+                && let Some(segs) = crate::virtio_net::segment_tso4_frame(&front.frame)
+            {
+                self.nodes[idx].pending_rx.pop_front();
+                for seg in segs.into_iter().rev() {
+                    let mut seg_frame = front.clone();
+                    seg_frame.frame = seg;
+                    self.nodes[idx].pending_rx.push_front(seg_frame);
+                }
+                continue;
+            }
             let delivered_at = front.deliver_at_ns.max(self.nodes[idx].cluster_ns);
             let delivered = self.nodes[idx].deliver_rx_frame(&front.frame)?;
             if delivered {
@@ -11882,6 +11921,8 @@ mod tests {
             now: 500,
             is_idle: false,
             net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
             timer_deadline: None,
             stopped: None,
             can_restore_in_place: false,
@@ -11892,6 +11933,8 @@ mod tests {
             now: 500,
             is_idle: false,
             net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
             timer_deadline: None,
             stopped: None,
             can_restore_in_place: false,

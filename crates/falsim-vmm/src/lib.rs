@@ -2231,6 +2231,20 @@ impl Machine {
         self.dev.net_rx_pending
     }
 
+    pub(crate) fn net_rx_ready(&self) -> bool {
+        if let Some(vnet) = self.virtio_net.as_ref() {
+            vnet.rx_ready()
+        } else {
+            self.dev.net_rx_slots > 0
+        }
+    }
+
+    pub(crate) fn net_accepts_tso4(&self) -> bool {
+        self.virtio_net
+            .as_ref()
+            .is_some_and(virtio_net::VirtioNet::accepts_tso4_rx)
+    }
+
     /// The armed local timer deadline in guest virtual nanoseconds, if any.
     pub fn timer_deadline(&self) -> Option<u64> {
         self.dev.clock.deadline

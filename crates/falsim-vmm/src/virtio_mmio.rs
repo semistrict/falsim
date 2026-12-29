@@ -370,9 +370,13 @@ pub fn walk_chain_with_indirect(
             if !allow_indirect {
                 bail!("virtqueue indirect descriptor used without VIRTIO_RING_F_INDIRECT_DESC");
             }
-            if !out.is_empty() || (d.flags & (VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)) != 0 {
+            // Per VirtIO 1.2 section 2.7.5.3.2, a driver may chain direct
+            // descriptors before a single indirect table and the device MUST
+            // ignore VRING_DESC_F_WRITE on the indirect descriptor itself;
+            // only VRING_DESC_F_NEXT is disallowed on the indirect descriptor.
+            if (d.flags & VRING_DESC_F_NEXT) != 0 {
                 bail!(
-                    "virtqueue indirect descriptor at {idx} has invalid chaining or flags {:#x}",
+                    "virtqueue indirect descriptor at {idx} must not set VRING_DESC_F_NEXT ({:#x})",
                     d.flags
                 );
             }
@@ -414,6 +418,12 @@ pub fn walk_chain_with_indirect(
                 if (sub.flags & VRING_DESC_F_INDIRECT) != 0 {
                     bail!("virtqueue nested indirect descriptor at {sub_idx}");
                 }
+                if out.len() >= q.num as usize {
+                    bail!(
+                        "virtqueue expanded indirect chain exceeds queue size {}",
+                        q.num
+                    );
+                }
                 out.push(sub);
                 if (sub.flags & VRING_DESC_F_NEXT) == 0 {
                     break;
@@ -421,6 +431,9 @@ pub fn walk_chain_with_indirect(
                 sub_idx = sub.next;
             }
             break;
+        }
+        if out.len() >= q.num as usize {
+            bail!("virtqueue descriptor chain exceeds queue size {}", q.num);
         }
         out.push(d);
         if (d.flags & VRING_DESC_F_NEXT) == 0 {
@@ -850,6 +863,9 @@ impl VirtioDevicesSnapshot {
         if let Some(vsock) = self.vsock.as_ref() {
             vsock.validate()?;
         }
+        if let Some(net) = self.net.as_ref() {
+            net.validate()?;
+        }
         if let Some(blk) = self.blk.as_ref() {
             blk.validate()?;
         }
@@ -858,6 +874,19 @@ impl VirtioDevicesSnapshot {
         }
         if let Some(rng) = self.rng.as_ref() {
             rng.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Validates that negotiated `virtio-net` and `virtio-blk` feature bits
+    /// agree with the manifest's `virtio_fast_path` policy (shared across
+    /// restore paths and `falsim gc`).
+    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+        if let Some(net) = self.net.as_ref() {
+            net.validate_features(fast_path)?;
+        }
+        if let Some(blk) = self.blk.as_ref() {
+            blk.validate_features(fast_path)?;
         }
         Ok(())
     }
@@ -1039,11 +1068,42 @@ mod tests {
         // Rejected when allow_indirect is false.
         assert!(walk_chain_with_indirect(&q, 8, 0, false, 0, &ram).is_err());
 
-        // Accepted when allow_indirect is true.
+        // Accepted when allow_indirect is true (including when outer WRITE flag is set).
+        ram.as_mut_slice()[0x100c..0x100e]
+            .copy_from_slice(&(VRING_DESC_F_INDIRECT | VRING_DESC_F_WRITE).to_le_bytes());
         let chain = walk_chain_with_indirect(&q, 8, 0, true, 0, &ram).unwrap();
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0].addr, 0x5000);
         assert_eq!(chain[1].addr, 0x5010);
+
+        // Direct descriptor prefix chained into an indirect table is valid (VirtIO 1.2 §2.7.5.3.2).
+        ram.as_mut_slice()[0x1010..0x1018].copy_from_slice(&0x5020u64.to_le_bytes());
+        ram.as_mut_slice()[0x1018..0x101c].copy_from_slice(&8u32.to_le_bytes());
+        ram.as_mut_slice()[0x101c..0x101e].copy_from_slice(&VRING_DESC_F_NEXT.to_le_bytes());
+        ram.as_mut_slice()[0x101e..0x1020].copy_from_slice(&0u16.to_le_bytes());
+        let prefixed = walk_chain_with_indirect(&q, 8, 1, true, 0, &ram).unwrap();
+        assert_eq!(prefixed.len(), 3);
+        assert_eq!(prefixed[0].addr, 0x5020);
+        assert_eq!(prefixed[1].addr, 0x5000);
+        assert_eq!(prefixed[2].addr, 0x5010);
+
+        // Indirect chain exceeding q.num (8) is rejected.
+        for i in 0..9u16 {
+            let off = 0x6000 + usize::from(i) * 16;
+            let flags = if i < 8 { VRING_DESC_F_NEXT } else { 0 };
+            let next = if i < 8 { i + 1 } else { 0 };
+            ram.as_mut_slice()[off..off + 8].copy_from_slice(&0x5000u64.to_le_bytes());
+            ram.as_mut_slice()[off + 8..off + 12].copy_from_slice(&4u32.to_le_bytes());
+            ram.as_mut_slice()[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
+            ram.as_mut_slice()[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
+        }
+        ram.as_mut_slice()[0x1020..0x1028].copy_from_slice(&0x6000u64.to_le_bytes());
+        ram.as_mut_slice()[0x1028..0x102c].copy_from_slice(&(9u32 * 16).to_le_bytes());
+        ram.as_mut_slice()[0x102c..0x102e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
+        assert!(walk_chain_with_indirect(&q, 8, 2, true, 0, &ram).is_err());
+
+        // Restore descriptor 0 flags without WRITE for the remaining negative tests.
+        ram.as_mut_slice()[0x100c..0x100e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
 
         // Nested indirect descriptor is rejected.
         ram.as_mut_slice()[0x401c..0x401e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());

@@ -1274,6 +1274,14 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                 (false, None) => {}
             }
             let v = vkf.virtio_state();
+            v.validate_features(node_m.virtio_fast_path)
+                .with_context(|| {
+                    format!(
+                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) VirtIO features \
+                         disagree with manifest virtio_fast_path={}",
+                        node_m.name, node_m.virtio_fast_path
+                    )
+                })?;
             let v2_expected = node_m.virtio_devices && node_m.virtio_devices_v2;
             if !v2_expected {
                 if v.has_v2_devices() {
@@ -3136,12 +3144,14 @@ impl ClusterRun {
         let mut cluster = self.open_cluster_at(home, from_ns)?;
 
         write_pcap_header(out)?;
+        let segment_tso4 = self.manifest.nodes.iter().any(|n| n.virtio_fast_path);
         let mut observer = PcapObserver {
             out,
             epoch_secs,
             from_ns,
             to_ns,
             filter,
+            segment_tso4,
             packets: 0,
             bytes: 0,
             error: None,
@@ -6626,6 +6636,7 @@ struct PcapObserver<'a> {
     from_ns: u64,
     to_ns: Option<u64>,
     filter: Option<(usize, [u8; 6])>,
+    segment_tso4: bool,
     packets: u64,
     bytes: u64,
     error: Option<anyhow::Error>,
@@ -6646,7 +6657,9 @@ impl ClusterObserver for PcapObserver<'_> {
                 return;
             }
         }
-        if let Some(segments) = falsim_vmm::virtio_net::segment_tso4_frame(frame) {
+        if self.segment_tso4
+            && let Some(segments) = falsim_vmm::virtio_net::segment_tso4_frame(frame)
+        {
             for seg in segments {
                 if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, &seg) {
                     self.error = Some(e.into());

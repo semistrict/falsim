@@ -649,6 +649,9 @@ impl Machine {
         }
         // Validate VirtIO snapshot payloads before mutating any live state.
         devices.virtio.validate()?;
+        devices
+            .virtio
+            .validate_features(self.config.virtio_fast_path)?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(
@@ -755,6 +758,9 @@ impl Machine {
         }
         // Validate VirtIO snapshot payloads before mutating any live state.
         devices.virtio.validate()?;
+        devices
+            .virtio
+            .validate_features(self.config.virtio_fast_path)?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(

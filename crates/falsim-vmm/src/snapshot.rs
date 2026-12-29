@@ -743,6 +743,9 @@ impl Machine {
             (None, None) => {}
         }
         devices.virtio.validate()?;
+        devices
+            .virtio
+            .validate_features(self.config.virtio_fast_path)?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(cov.addr, u64::from(cov.size), PAGE_SIZE as u64)?;
