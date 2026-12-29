@@ -3105,6 +3105,12 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
         }
     }
 
+    let sig_sp: u64;
+    // SAFETY: Reading current stack pointer is always safe.
+    unsafe {
+        asm!("mov {}, sp", out(reg) sig_sp, options(nomem, nostack));
+    }
+
     let tls_ptr = if in_shadow {
         let tp = uc.uc_mcontext.regs[15] as *mut SwcTls;
         // SAFETY: `x15` holds this thread's valid `*mut SwcTls` inside shadow code.
@@ -3117,7 +3123,22 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
         }
         tp
     } else {
-        g.tls_head
+        // Identify the interrupted thread by matching `sig_sp` against each
+        // thread's `dbi_stack`, falling back to `g.tls_head`.
+        let mut found = g.tls_head;
+        let mut t = g.tls_head;
+        while !t.is_null() {
+            // SAFETY: `t` is valid for process lifetime.
+            let lo = unsafe { (*t).dbi_stack_base as u64 };
+            let hi = lo.wrapping_add(SWC_DBI_STACK_SIZE as u64);
+            if sig_sp >= lo && sig_sp <= hi {
+                found = t;
+                break;
+            }
+            // SAFETY: `t` is valid.
+            t = unsafe { (*t).next_tls };
+        }
+        found
     };
 
     let guest_sa = g.guest_sa[sig as usize];
@@ -3148,12 +3169,36 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
     let handler_direct = unsafe { (*handler_ent).shadow_direct_pc() };
     global_unlock(g);
 
-    let sig_sp: u64;
-    // SAFETY: Reading current stack pointer is always safe.
-    unsafe {
-        asm!("mov {}, sp", out(reg) sig_sp, options(nomem, nostack));
-    }
-    let guest_sig_sp = sig_sp.wrapping_sub(256) & !15;
+    // Preserve `dbi_stack_top` and signal-trampoline save slots so signals
+    // arriving while blocked in a syscall (`!in_shadow`, running on the DBI
+    // stack) or nested signals never overwrite the suspended `swc_slow_svc`
+    // `SwcRegs` frame at the top of `dbi_stack`.
+    // SAFETY: `tls_ptr` is valid for this thread's lifetime.
+    let (saved_dbi_top, saved_sig_host_sp, saved_sig_callee, guest_sig_sp) = unsafe {
+        let dbi_lo = (*tls_ptr).dbi_stack_base as u64;
+        let dbi_top = (*tls_ptr).dbi_stack_top;
+        let on_dbi_stack = sig_sp >= dbi_lo && sig_sp <= dbi_top;
+        let gsp = if on_dbi_stack {
+            // Run the guest signal handler on the guest's own stack when the
+            // signal interrupted a blocking syscall on `dbi_stack`, and move
+            // `dbi_stack_top` below our current signal frame for any slow-path
+            // translations or syscalls invoked inside the handler.
+            (*tls_ptr).dbi_stack_top = sig_sp.wrapping_sub(256) & !15;
+            if (*tls_ptr).guest_sp_save != 0 {
+                (*tls_ptr).guest_sp_save.wrapping_sub(256) & !15
+            } else {
+                (*tls_ptr).dbi_stack_top.wrapping_sub(256) & !15
+            }
+        } else {
+            sig_sp.wrapping_sub(256) & !15
+        };
+        (
+            dbi_top,
+            (*tls_ptr).sig_ret_host_sp,
+            (*tls_ptr).sig_ret_callee,
+            gsp,
+        )
+    };
 
     // SAFETY: `handler_direct` is translated code and `tls_ptr` is valid.
     unsafe {
@@ -3165,6 +3210,9 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
             uctx_raw as u64,
             guest_sig_sp,
         );
+        (*tls_ptr).dbi_stack_top = saved_dbi_top;
+        (*tls_ptr).sig_ret_host_sp = saved_sig_host_sp;
+        (*tls_ptr).sig_ret_callee = saved_sig_callee;
     }
 
     if in_shadow {

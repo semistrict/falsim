@@ -102,15 +102,17 @@ static int run_spin_mode(void) {
     printf("SPIN_START=1\n");
     fflush(stdout);
     uint64_t acc = 1;
-    for (uint64_t i = 0;; i++) {
+    uint64_t i = 0;
+    while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
         if ((acc ^ i) & 1ULL) {
             acc = (acc >> 1) ^ 0x517cc1b7ULL;
         } else {
             acc = (acc << 1) + i + 7;
         }
         __asm__ volatile("" : "+r"(acc));
+        i++;
     }
-    return 0;
+    return (int)acc;
 }
 
 int main(int argc, char **argv) {
