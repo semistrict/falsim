@@ -17,4 +17,4 @@ blake3 = "1"
 # Per-page compression; guest pages are mostly sparse.
 zstd = "0.13"
 # The sorted copy of the index, mapped into memory.
-falsim-mapped = { version = "0.2.0", path = "../falsim-mapped" }
+falsim-mapped = { version = "0.3.0", path = "../falsim-mapped" }

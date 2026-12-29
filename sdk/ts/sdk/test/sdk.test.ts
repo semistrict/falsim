@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
@@ -11,6 +12,7 @@ import {
   ClusterError,
   DeadlockError,
   DiskFaults,
+  HotbedBackend,
   Nemesis,
   ProbeEvent,
   SignalEvent,
@@ -25,21 +27,48 @@ import {
   durationToNs,
   durationToPositiveSecs,
   durationToUs,
+  emitHotbedProgress,
+  estimateHotbedMemBytes,
   extractProbeSitesFromElf,
   hid,
   hostPath,
   isComposeRef,
   isDefinedWorkload,
-  registerComposeImportHook,
   normalizeBuildSpec,
+  normalizeHotbedOverrides,
   normalizeOciImageRef,
   parseComposeMetadataFromString,
   parseDurationSecs,
+  parseHotbedOverride,
   parseWorkloadArgs,
   rebaseOciImageRef,
   rebaseRelativePath,
+  registerComposeImportHook,
   renderComposeCodegen,
   resolveLocalClusterSelector,
+  type ClusterAdvanceResult,
+  type ClusterRunResult,
+  type ClusterSpecFile,
+  type ClusterStartResult,
+  type ClusterVerdict,
+  type DiskFaultsSpec,
+  type ExploreFailureGroup,
+  type ExploreLineageStep,
+  type ExploreOutcome,
+  type ExploreReport,
+  type ExploreWireOptions,
+  type HotbedArtifactOverrides,
+  type HotbedExploreOptions,
+  type HotbedExploreRequest,
+  type HotbedManagedArtifact,
+  type HotbedProgressEvent,
+  type HotbedRunOptions,
+  type HotbedShardInfo,
+  type HotbedStartedEvent,
+  type NemesisSpecFile,
+  type NetworkSpecFile,
+  type NodeFileSpec,
+  type NodeSpecFile,
 } from "../dist/index.js";
 
 const tempDirs: string[] = [];
@@ -289,6 +318,45 @@ describe("types, HID, and transactional Cluster state", () => {
       "probe-alpha",
       "probe-and-bug",
     ]);
+
+    // Big-endian 64-bit ELF (ELFDATA2MSB) must produce identical results.
+    const beElfPath = path.join(dir, "sample-be.elf");
+    const beElf = Buffer.alloc(total);
+    beElf.set([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x02, 0x01], 0);
+    beElf.writeBigUInt64BE(BigInt(shoff), 0x28);
+    beElf.writeUInt16BE(64, 0x3a);
+    beElf.writeUInt16BE(3, 0x3c);
+    beElf.writeUInt16BE(1, 0x3e);
+    shstrtab.copy(beElf, 64);
+    sitesData.copy(beElf, 64 + shstrtab.length);
+
+    beElf.writeUInt32BE(1, s1);
+    beElf.writeBigUInt64BE(64n, s1 + 0x18);
+    beElf.writeBigUInt64BE(BigInt(shstrtab.length), s1 + 0x20);
+
+    beElf.writeUInt32BE(11, s2);
+    beElf.writeBigUInt64BE(BigInt(64 + shstrtab.length), s2 + 0x18);
+    beElf.writeBigUInt64BE(BigInt(sitesData.length), s2 + 0x20);
+
+    fs.writeFileSync(beElfPath, beElf);
+    assert.deepEqual(extractProbeSitesFromElf(beElfPath), [
+      "max-progress",
+      "probe-alpha",
+      "probe-and-bug",
+    ]);
+
+    // Corrupted shoff overflow and undersized shentsize must reject cleanly.
+    const badShoffPath = path.join(dir, "bad-shoff.elf");
+    const badShoff = Buffer.from(elf);
+    badShoff.writeBigUInt64LE(0xffff_ffff_ffff_ffffn, 0x28);
+    fs.writeFileSync(badShoffPath, badShoff);
+    assert.throws(() => extractProbeSitesFromElf(badShoffPath), /extends past end/);
+
+    const badEntPath = path.join(dir, "bad-ent.elf");
+    const badEnt = Buffer.from(elf);
+    badEnt.writeUInt16LE(16, 0x3a);
+    fs.writeFileSync(badEntPath, badEnt);
+    assert.throws(() => extractProbeSitesFromElf(badEntPath), /invalid ELF section header size/);
   });
 
   test("Nemesis encodes replaceProbPpm when set", () => {
@@ -495,11 +563,7 @@ services:
     const exploreReq = c.toExploreRequest({
       diskFaults: { torn_write_on_crash_ppm: 1_000_000 } as Record<string, unknown>,
     });
-    assert.equal(
-      ((exploreReq.options as Record<string, unknown>).disk_faults as Record<string, unknown>)
-        .torn_write_on_crash_ppm,
-      1_000_000,
-    );
+    assert.equal(exploreReq.options.disk_faults?.torn_write_on_crash_ppm, 1_000_000);
 
     const s0 = SignalEvent.fromWire({
       seq: "4611686018427387904",
@@ -520,5 +584,405 @@ services:
     assert.equal(s0.seqBigInt, 4611686018427387904n);
     assert.equal(s1.seqBigInt, 4611686018427387905n);
     assert.notEqual(s0.seq, s1.seq);
+  });
+});
+
+describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
+  const VALID_SHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  test("parseHotbedOverride and normalizeHotbedOverrides support JSON, shorthands, and objects", () => {
+    assert.equal(parseHotbedOverride(null, "--override-falsim"), null);
+    assert.equal(parseHotbedOverride("   ", "--override-falsim"), null);
+
+    const fromJson = parseHotbedOverride(
+      JSON.stringify({ url: "https://example.test/falsim", sha256: VALID_SHA, version: "v0.3.0" }),
+      "--override-falsim",
+    );
+    assert.deepEqual(fromJson, {
+      url: "https://example.test/falsim",
+      sha256: VALID_SHA,
+      version: "v0.3.0",
+    });
+
+    const fromHash = parseHotbedOverride(
+      `https://example.test/vmlinux#${VALID_SHA.toUpperCase()}`,
+      "--override-kernel",
+    );
+    assert.deepEqual(fromHash, {
+      url: "https://example.test/vmlinux",
+      sha256: VALID_SHA,
+    });
+
+    const fromComma = parseHotbedOverride(
+      `v0.3.0,https://example.test/initrd,${VALID_SHA}`,
+      "--override-initrd",
+    );
+    assert.deepEqual(fromComma, {
+      version: "v0.3.0",
+      url: "https://example.test/initrd",
+      sha256: VALID_SHA,
+    });
+
+    const artifact: HotbedManagedArtifact = {
+      url: "https://example.test/falsim",
+      sha256: VALID_SHA,
+    };
+    const normalized: HotbedArtifactOverrides | undefined = normalizeHotbedOverrides({
+      falsim: artifact,
+      kernel: `https://example.test/vmlinux#${VALID_SHA}`,
+      initrd: null,
+    });
+    assert.deepEqual(normalized, {
+      falsim: { url: "https://example.test/falsim", sha256: VALID_SHA },
+      kernel: { url: "https://example.test/vmlinux", sha256: VALID_SHA },
+    });
+    assert.equal(normalizeHotbedOverrides({ falsim: null, kernel: undefined }), undefined);
+
+    assert.throws(() => parseHotbedOverride("{bad json", "ov"), /invalid JSON/);
+    assert.throws(() => parseHotbedOverride('{"url":"https://a"}', "ov"), /non-empty 'sha256'/);
+    assert.throws(() => parseHotbedOverride("https://a#short", "ov"), /64-hex SHA-256/);
+    assert.throws(() => parseHotbedOverride("bogus", "ov"), /must be JSON, URL#SHA256/);
+  });
+
+  test("estimateHotbedMemBytes clamps between 4 GiB and 32 GiB", () => {
+    const MIB = 1024 * 1024;
+    const GIB = 1024 * 1024 * 1024;
+
+    const small: ClusterSpecFile = {
+      name: "small",
+      mem_mib: 128,
+      nodes: [{ name: "n1", command: ["/bin/true"] }],
+    };
+    assert.equal(estimateHotbedMemBytes(small, 1), 4 * GIB);
+
+    const medium: ClusterSpecFile = {
+      name: "medium",
+      mem_mib: 512,
+      nodes: [
+        { name: "n1", mem_mib: 1024, disk_mib: 512, command: ["/bin/true"] },
+        { name: "n2", disk_mib: 256, command: ["/bin/true"] },
+      ],
+    };
+    assert.equal(estimateHotbedMemBytes(medium, 4), 14_848 * MIB);
+
+    const huge: ClusterSpecFile = {
+      name: "huge",
+      mem_mib: 4096,
+      nodes: [
+        { name: "n1", command: ["/bin/true"] },
+        { name: "n2", command: ["/bin/true"] },
+      ],
+    };
+    assert.equal(estimateHotbedMemBytes(huge, 8), 32 * GIB);
+  });
+
+  test("HotbedBackend and Cluster.explore/runSpec match Hotbed L0 bridge contract end-to-end", async () => {
+    const receivedRequests: Array<{ method: string; url: string; body: unknown }> = [];
+    const progressPosts: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const parsedBody = rawBody ? (JSON.parse(rawBody) as unknown) : null;
+        receivedRequests.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "",
+          body: parsedBody,
+        });
+
+        if (req.url === "/progress-hook") {
+          progressPosts.push(parsedBody as Record<string, unknown>);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end('{"ok":true}');
+          return;
+        }
+
+        if (req.url === "/explore") {
+          const report: ExploreReport = {
+            name: "hb-parity",
+            mode: "guided",
+            workers: 4,
+            warm_ms: 50,
+            boot_ms: 15.0,
+            elapsed_ms: 1200,
+            branches_per_sec: 16.5,
+            total_branches: 20,
+            passed: 19,
+            failed: 1,
+            features: 88,
+            points: 60,
+            corpus_size: 7,
+            probes: ["lease_ok"],
+            unreached_probes: [],
+            sancov: {
+              sites_full: 0,
+              names_full: 0,
+              sancov_modules: 0,
+              sancov_partial: 0,
+              sancov_lost: 0,
+              modules_full: 0,
+              events_dropped: 0,
+            },
+            avg_rewind_ms: 1.1,
+            first_failure: null,
+            first_failure_ms: null,
+            errors: 0,
+            first_error: null,
+            recorded_run_id: null,
+            verdict: "failed",
+            growth: [],
+            corpus: [],
+            outcomes: [],
+          };
+          const ndjson = [
+            JSON.stringify({
+              type: "started",
+              run_id: "fsim-ts-1",
+              shards: [{ shard: 0, node: "ubu1", state: "running" }],
+            }),
+            JSON.stringify({
+              type: "progress",
+              branches: 10,
+              passed: 10,
+              failed: 0,
+              branches_per_sec: 14.2,
+              features: 44,
+              elapsed_ms: 600,
+              status: "running",
+            }),
+            JSON.stringify({
+              type: "result",
+              run_id: "fsim-ts-1",
+              report,
+              artifacts: {
+                "report.html": "runs/fsim-ts-1/artifacts/report.html",
+                "repro.json": "repro.json",
+              },
+            }),
+          ].join("\n");
+          res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+          res.end(`${ndjson}\n`);
+          return;
+        }
+
+        if (req.url === "/run") {
+          const verdict: ClusterVerdict = { state: "passed" };
+          const runResult: ClusterRunResult = {
+            id: "cluster-ts-1",
+            name: "hb-parity",
+            verdict,
+          };
+          const ndjson = [
+            JSON.stringify({
+              type: "started",
+              run_id: "fsim-run-1",
+              shards: [{ shard: 0, node: "ubu1", state: "running" }],
+            }),
+            JSON.stringify({
+              type: "result",
+              run_id: "fsim-run-1",
+              report: runResult,
+              artifacts: {},
+            }),
+          ].join("\n");
+          res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+          res.end(`${ndjson}\n`);
+          return;
+        }
+
+        if (req.url === "/runs/fsim-ts-1/artifacts/report.html") {
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("<html>ts-scorecard</html>");
+          return;
+        }
+        if (req.url === "/runs/fsim-ts-1/artifacts/repro.json") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end('{"version":1,"repro":true}');
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const dir = makeTempDir("falsim-hb-ts-");
+      const reproDir = path.join(dir, "repros");
+      fs.mkdirSync(reproDir, { recursive: true });
+      const htmlPath = path.join(dir, "scorecard.html");
+      const reportPath = path.join(dir, "report.json");
+
+      const c = new Cluster({
+        name: "hb-parity",
+        memMib: 512,
+        backend: "hotbed",
+        hotbedUrl: baseUrl,
+      });
+      c.addNode("n1", ["/bin/true"], { root: "cladefs-snap://fsnap-1", diskMib: 256 });
+
+      const startedEvents: HotbedStartedEvent[] = [];
+      const progressEvents: HotbedProgressEvent[] = [];
+
+      const report = await c.explore({
+        branches: 20,
+        jobs: 4,
+        shards: 2,
+        arch: "amd64",
+        node: "ubu1",
+        timeoutSeconds: 900,
+        knownProbes: ["lease_ok"],
+        hotbedOverride: {
+          falsim: `https://example.test/falsim#${VALID_SHA}`,
+        },
+        reportOut: reportPath,
+        reportHtml: htmlPath,
+        reproOut: reproDir,
+        onStarted: (ev) => {
+          startedEvents.push(ev);
+        },
+        onProgress: (ev) => {
+          progressEvents.push(ev);
+        },
+        forwardProgress: {
+          url: `${baseUrl}/progress-hook`,
+          label: "suite-test",
+          budgetMs: 2000,
+          minIntervalMs: 0,
+        },
+      });
+
+      assert.equal(report.total_branches, 20);
+      assert.equal(report.failed, 1);
+      assert.equal(startedEvents.length, 1);
+      assert.equal(startedEvents[0].run_id, "fsim-ts-1");
+      assert.deepEqual(startedEvents[0].shards, [{ shard: 0, node: "ubu1", state: "running" }]);
+      assert.equal(progressEvents.length, 1);
+      assert.equal(progressEvents[0].branches, 10);
+      assert.equal(fs.readFileSync(htmlPath, "utf8"), "<html>ts-scorecard</html>");
+      const expectedRepro = path.join(reproDir, "repro.json");
+      assert.equal(fs.readFileSync(expectedRepro, "utf8"), '{"version":1,"repro":true}');
+      assert.equal(report.reproducer_path, expectedRepro);
+      assert.equal(report.report_html_path, htmlPath);
+      assert.ok(fs.existsSync(reportPath));
+
+      const explorePost = receivedRequests.find((r) => r.url === "/explore");
+      assert.ok(explorePost);
+      const exploreReq = explorePost.body as HotbedExploreRequest;
+      assert.equal(exploreReq.arch, "amd64");
+      assert.equal(exploreReq.node, "ubu1");
+      assert.equal(exploreReq.cpus, 4);
+      assert.equal(exploreReq.timeout_seconds, 900);
+      assert.equal(exploreReq.want_report_html, true);
+      assert.equal(exploreReq.want_repro, true);
+      assert.equal(exploreReq.mem_bytes, estimateHotbedMemBytes(c.toSpec(), 4));
+      assert.deepEqual(exploreReq.override, {
+        falsim: { url: "https://example.test/falsim", sha256: VALID_SHA },
+      });
+
+      // Verify /run dispatch + typed ClusterRunResult with ClusterVerdict.
+      const runRes = await c.runSpec(undefined, {
+        seed: 7,
+        arch: "amd64",
+        node: "ubu1",
+        timeoutSeconds: 300,
+        hotbedOverride: {
+          kernel: { url: "https://example.test/vmlinux", sha256: VALID_SHA },
+        },
+      });
+      assert.equal(runRes.id, "cluster-ts-1");
+      assert.deepEqual(runRes.verdict, { state: "passed" });
+
+      const runPost = receivedRequests.find((r) => r.url === "/run");
+      assert.ok(runPost);
+      const runBody = runPost.body as Record<string, unknown>;
+      assert.equal(runBody.arch, "amd64");
+      assert.equal(runBody.node, "ubu1");
+      assert.equal(runBody.cpus, 1);
+      assert.equal(runBody.timeout_seconds, 300);
+      assert.deepEqual(runBody.override, {
+        kernel: { url: "https://example.test/vmlinux", sha256: VALID_SHA },
+      });
+
+      // Advisory progress telemetry forwarded to mock progress URL.
+      await emitHotbedProgress("manual-check", 50, { url: `${baseUrl}/progress-hook` });
+      assert.ok(progressPosts.length >= 1);
+
+      // Direct HotbedBackend instantiation check + type coverage anchor.
+      const hb = new HotbedBackend(baseUrl);
+      const directExploreOpts: HotbedExploreOptions = { arch: "amd64" };
+      const directRunOpts: HotbedRunOptions = { arch: "amd64" };
+      assert.ok(hb.baseUrl === baseUrl && directExploreOpts.arch && directRunOpts.arch);
+
+      // Compile-time assertions that all exported wire/report types are assignable.
+      const _file: NodeFileSpec = { path: "/etc/a", contents: "ok" };
+      const _node: NodeSpecFile = { name: "n1", files: [_file] };
+      const _net: NetworkSpecFile = { latency_us: 100 };
+      const _nem: NemesisSpecFile = { tick_ms: 50 };
+      const _df: DiskFaultsSpec = { io_error_ppm: 10 };
+      const _wireOpts: ExploreWireOptions = { mode: "guided", disk_faults: _df };
+      const _step: ExploreLineageStep = {
+        from_ns: 0,
+        seed: 1,
+        schedule: 0,
+        buggify: false,
+        nemesis: false,
+        force_buggify: [],
+        faults: [],
+        delayed_faults: [],
+      };
+      const _outcome: ExploreOutcome = {
+        seed: 1,
+        schedule: 0,
+        passed: true,
+        stop: "completed",
+        cluster_ns: 10,
+        cluster_step: 2,
+        wall_ms: 5,
+        rewind_us: 100,
+        pages_rewritten: 0,
+        failure_reasons: [],
+        depth: 0,
+        lineage: [_step],
+        features: 1,
+        new_features: 1,
+        corpus_entry: null,
+        at_ms: 5,
+        budget_cutoff: false,
+        error: null,
+        max_probes: {},
+      };
+      const _group: ExploreFailureGroup = {
+        signature: "sig",
+        count: 1,
+        first_seed: 1,
+        first_schedule: 0,
+        first_depth: 0,
+        first_cluster_ns: 10,
+        failure_reasons: ["boom"],
+      };
+      const _shard: HotbedShardInfo = { shard: 0, node: "ubu1", state: "running" };
+      const _startRes: ClusterStartResult | null = null;
+      const _advRes: ClusterAdvanceResult | null = null;
+      assert.ok(
+        _node &&
+          _net &&
+          _nem &&
+          _wireOpts &&
+          _outcome &&
+          _group &&
+          _shard &&
+          _startRes === null &&
+          _advRes === null,
+      );
+    } finally {
+      server.close();
+    }
   });
 });

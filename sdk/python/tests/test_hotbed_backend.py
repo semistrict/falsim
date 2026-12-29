@@ -17,29 +17,37 @@ SDK_ROOT = Path(__file__).resolve().parents[1]
 if str(SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(SDK_ROOT))
 
-from falsim import Cluster, ClusterError, HotbedBackend, extract_probe_sites_from_elf
+from falsim import (
+    Cluster,
+    ClusterError,
+    HotbedBackend,
+    estimate_hotbed_mem_bytes,
+    extract_probe_sites_from_elf,
+    parse_hotbed_override,
+)
 
 
-def _build_minimal_elf_with_sites(records: bytes) -> bytes:
-    """Builds a minimal 64-bit little-endian ELF containing a `falsim_sites` section."""
+def _build_minimal_elf_with_sites(records: bytes, *, big_endian: bool = False) -> bytes:
+    """Builds a minimal 64-bit ELF containing a `falsim_sites` section."""
+    endian = ">" if big_endian else "<"
     shstr = b"\x00.shstrtab\x00falsim_sites\x00"
     data_off = 64
     str_off = data_off + len(records)
     sh_off = (str_off + len(shstr) + 7) & ~7
     buf = bytearray(sh_off + 3 * 64)
-    buf[0:6] = b"\x7fELF\x02\x01"
-    struct.pack_into("<Q", buf, 0x28, sh_off)
-    struct.pack_into("<H", buf, 0x3A, 64)
-    struct.pack_into("<H", buf, 0x3C, 3)
-    struct.pack_into("<H", buf, 0x3E, 1)
+    buf[0:6] = b"\x7fELF\x02\x02" if big_endian else b"\x7fELF\x02\x01"
+    struct.pack_into(f"{endian}Q", buf, 0x28, sh_off)
+    struct.pack_into(f"{endian}H", buf, 0x3A, 64)
+    struct.pack_into(f"{endian}H", buf, 0x3C, 3)
+    struct.pack_into(f"{endian}H", buf, 0x3E, 1)
     buf[data_off:str_off] = records
     buf[str_off : str_off + len(shstr)] = shstr
 
     def _hdr(idx: int, name_off: int, off: int, size: int) -> None:
         at = sh_off + idx * 64
-        struct.pack_into("<I", buf, at, name_off)
-        struct.pack_into("<Q", buf, at + 0x18, off)
-        struct.pack_into("<Q", buf, at + 0x20, size)
+        struct.pack_into(f"{endian}I", buf, at, name_off)
+        struct.pack_into(f"{endian}Q", buf, at + 0x18, off)
+        struct.pack_into(f"{endian}Q", buf, at + 0x20, size)
 
     _hdr(1, 1, str_off, len(shstr))
     _hdr(2, 11, data_off, len(records))
@@ -116,8 +124,8 @@ class _MockHotbedHandler(BaseHTTPRequestHandler):
                     "run_id": "fsim-99",
                     "report": report,
                     "artifacts": {
-                        "report_html": "runs/fsim-99/artifacts/report.html",
-                        "repro_json": "repro.json",
+                        "report.html": "runs/fsim-99/artifacts/report.html",
+                        "repro.json": "repro.json",
                     },
                 }),
             ]
@@ -209,10 +217,58 @@ class HotbedBackendTests(unittest.TestCase):
                 ["alpha", "beta", "max_depth"],
             )
 
+            be_path = Path(tmp) / "guest-bin-be"
+            be_path.write_bytes(
+                _build_minimal_elf_with_sites(
+                    b"\x01alpha\x00\x02bug_site\x00\x04max_depth\x00\x01beta\x00",
+                    big_endian=True,
+                )
+            )
+            self.assertEqual(
+                extract_probe_sites_from_elf(be_path),
+                ["alpha", "beta", "max_depth"],
+            )
+
             bad_path = Path(tmp) / "not-elf"
             bad_path.write_bytes(b"#!/bin/sh\n")
             with self.assertRaises(ClusterError):
                 extract_probe_sites_from_elf(bad_path)
+
+    def test_parse_hotbed_override_and_estimate_mem_bytes(self) -> None:
+        sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        self.assertEqual(
+            parse_hotbed_override(f"https://example.test/falsim#{sha.upper()}", "ov"),
+            {"url": "https://example.test/falsim", "sha256": sha},
+        )
+        self.assertEqual(
+            parse_hotbed_override(
+                json.dumps({"url": "https://example.test/k", "sha256": sha, "version": "v0.3.0"}),
+                "ov",
+            ),
+            {"url": "https://example.test/k", "sha256": sha, "version": "v0.3.0"},
+        )
+        with self.assertRaises(ClusterError):
+            parse_hotbed_override("https://example.test/falsim#short", "ov")
+
+        gib = 1024 * 1024 * 1024
+        mib = 1024 * 1024
+        self.assertEqual(
+            estimate_hotbed_mem_bytes({"mem_mib": 128, "nodes": [{"name": "n1"}]}, 1),
+            4 * gib,
+        )
+        self.assertEqual(
+            estimate_hotbed_mem_bytes(
+                {
+                    "mem_mib": 512,
+                    "nodes": [
+                        {"name": "n1", "mem_mib": 1024, "disk_mib": 512},
+                        {"name": "n2", "disk_mib": 256},
+                    ],
+                },
+                4,
+            ),
+            14_848 * mib,
+        )
 
     def test_cluster_explore_hotbed_backend_streams_progress_and_downloads_artifacts(self) -> None:
         async def _run() -> None:
@@ -220,10 +276,13 @@ class HotbedBackendTests(unittest.TestCase):
                 elf_path = Path(tmp) / "svc"
                 elf_path.write_bytes(_build_minimal_elf_with_sites(b"\x01lease_ok\x00"))
                 html_out = Path(tmp) / "out" / "scorecard.html"
-                repro_out = Path(tmp) / "out" / "repro.json"
+                repro_dir = Path(tmp) / "repros"
+                repro_dir.mkdir()
                 report_out = Path(tmp) / "out" / "report.json"
 
+                started_events: list[dict] = []
                 progress_events: list[dict] = []
+                sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 # Notice: falsim_bin points to a nonexistent path to prove the
                 # Hotbed backend never spawns `falsim cluster serve` locally.
                 c = Cluster(
@@ -236,27 +295,46 @@ class HotbedBackendTests(unittest.TestCase):
                 report = await c.explore(
                     branches=30,
                     shards=4,
+                    arch="amd64",
+                    node="ubu1",
+                    cpus=4,
+                    timeout_seconds=900,
+                    hotbed_override={"falsim": f"https://example.test/falsim#{sha}"},
                     sites_from=[elf_path],
                     known_probes=["manual_probe"],
                     report_html=html_out,
-                    repro_out=repro_out,
+                    repro_out=repro_dir,
                     report_out=report_out,
+                    on_started=started_events.append,
                     on_progress=progress_events.append,
                 )
                 self.assertEqual(report["total_branches"], 30)
                 self.assertEqual(report["failed"], 1)
                 self.assertEqual(report["probes"], ["lease_ok", "manual_probe"])
+                self.assertEqual(len(started_events), 1)
+                self.assertEqual(started_events[0]["run_id"], "fsim-99")
                 self.assertEqual(len(progress_events), 1)
                 self.assertEqual(progress_events[0]["branches"], 15)
                 self.assertEqual(html_out.read_text(), "<html>hotbed-scorecard</html>")
-                self.assertEqual(repro_out.read_text(), '{"version":1,"repro":true}')
+                expected_repro = repro_dir / "repro.json"
+                self.assertEqual(expected_repro.read_text(), '{"version":1,"repro":true}')
                 self.assertEqual(json.loads(report_out.read_text())["total_branches"], 30)
                 self.assertEqual(report["report_html_path"], str(html_out))
-                self.assertEqual(report["reproducer_path"], str(repro_out))
+                self.assertEqual(report["reproducer_path"], str(expected_repro))
 
                 path, req = _MockHotbedHandler.received_requests[0]
                 self.assertEqual(path, "/explore")
                 self.assertEqual(req["shards"], 4)
+                self.assertEqual(req["arch"], "amd64")
+                self.assertEqual(req["node"], "ubu1")
+                self.assertEqual(req["cpus"], 4)
+                self.assertEqual(req["timeout_seconds"], 900)
+                self.assertTrue(req["want_report_html"])
+                self.assertTrue(req["want_repro"])
+                self.assertEqual(
+                    req["override"],
+                    {"falsim": {"url": "https://example.test/falsim", "sha256": sha}},
+                )
                 self.assertEqual(req["known_probes"], ["lease_ok", "manual_probe"])
                 self.assertTrue(req["options"]["want_report_html"])
                 self.assertTrue(req["options"]["want_repro"])

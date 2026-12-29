@@ -12,10 +12,10 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-falsim-init = { version = "0.2.0", path = "../falsim-init" }
-falsim-trace = { version = "0.2.0", path = "../falsim-trace" }
-falsim-store = { version = "0.2.0", path = "../falsim-store" }
-falsim-vmm = { version = "0.2.0", path = "../falsim-vmm" }
+falsim-init = { version = "0.3.0", path = "../falsim-init" }
+falsim-trace = { version = "0.3.0", path = "../falsim-trace" }
+falsim-store = { version = "0.3.0", path = "../falsim-store" }
+falsim-vmm = { version = "0.3.0", path = "../falsim-vmm" }
 # Keyframes on disk.
 bincode = "1"
 # .fls exports and OCI container layers: tar, zstd, and pure-Rust gzip.

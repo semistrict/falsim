@@ -33,6 +33,8 @@ from .grpc_client import (
 from .hotbed import (
     HotbedBackend,
     collect_known_probes,
+    estimate_hotbed_mem_bytes,
+    normalize_hotbed_overrides,
     resolve_backend,
 )
 from .node import NodeHandle
@@ -922,7 +924,12 @@ class Cluster:
         known_probes: Optional[Sequence[str]] = None,
         trigger_probes: Optional[Sequence[str]] = None,
         shards: int = 1,
-        override: Optional[Dict[str, Optional[str]]] = None,
+        arch: Optional[str] = None,
+        node: Optional[str] = None,
+        mem_bytes: Optional[int] = None,
+        cpus: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
     ) -> Dict[str, Any]:
         """Builds a self-contained ``POST /explore`` request payload for
         Hotbed's L0 bare-metal Falsim bridge (including client-side ELF probe
@@ -1018,16 +1025,35 @@ class Cluster:
             known_probes=known_probes,
             sites_from=sites_from,
         )
-        override_payload = {"falsim": None, "kernel": None, "initrd": None}
-        if override:
-            override_payload.update(override)
-        return {
+        req: Dict[str, Any] = {
             "spec": spec_dict,
             "options": options,
             "known_probes": probes,
             "shards": max(1, int(shards)),
-            "override": override_payload,
+            "mem_bytes": (
+                int(mem_bytes)
+                if mem_bytes is not None
+                else estimate_hotbed_mem_bytes(spec_dict, jobs if jobs is not None else 1)
+            ),
         }
+        if arch is not None and arch.strip():
+            req["arch"] = arch.strip()
+        if node is not None and node.strip():
+            req["node"] = node.strip()
+        if cpus is not None:
+            req["cpus"] = int(cpus)
+        elif jobs is not None:
+            req["cpus"] = max(1, int(jobs))
+        if timeout_seconds is not None:
+            req["timeout_seconds"] = int(timeout_seconds)
+        if want_report_html:
+            req["want_report_html"] = True
+        if want_repro:
+            req["want_repro"] = True
+        normalized_override = normalize_hotbed_overrides(override)
+        if normalized_override is not None:
+            req["override"] = normalized_override
+        return req
 
     def _build_start_params(self) -> Dict[str, Any]:
         if not self._nodes:
@@ -2301,8 +2327,15 @@ class Cluster:
         fork_workers: Optional[int] = None,
         backend: Optional[str] = None,
         hotbed_url: Optional[str] = None,
-        hotbed_override: Optional[Dict[str, Optional[str]]] = None,
+        hotbed_override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
+        arch: Optional[str] = None,
+        node: Optional[str] = None,
+        mem_bytes: Optional[int] = None,
+        cpus: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        on_started: Optional[Callable[[Dict[str, Any]], Any]] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        forward_progress: Union[bool, Dict[str, Any]] = False,
     ) -> Dict[str, Any]:
         effective_backend = resolve_backend(
             backend if backend is not None else getattr(self, "_backend", None)
@@ -2351,8 +2384,19 @@ class Cluster:
             res = await hb.run(
                 spec_dict,
                 opts,
+                arch=arch,
+                node=node,
+                mem_bytes=(
+                    mem_bytes
+                    if mem_bytes is not None
+                    else estimate_hotbed_mem_bytes(spec_dict, 1)
+                ),
+                cpus=cpus if cpus is not None else 1,
+                timeout_seconds=timeout_seconds,
                 override=hotbed_override,
+                on_started=on_started,
                 on_progress=on_progress,
+                forward_progress=forward_progress,
             )
             self._finished = True
             self.result = res
@@ -3000,8 +3044,17 @@ class Cluster:
         backend: Optional[str] = None,
         shards: int = 1,
         hotbed_url: Optional[str] = None,
-        hotbed_override: Optional[Dict[str, Optional[str]]] = None,
+        hotbed_override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
+        arch: Optional[str] = None,
+        node: Optional[str] = None,
+        mem_bytes: Optional[int] = None,
+        cpus: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        want_report_html: Optional[bool] = None,
+        want_repro: Optional[bool] = None,
+        on_started: Optional[Callable[[Dict[str, Any]], Any]] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        forward_progress: Union[bool, Dict[str, Any]] = False,
     ) -> Dict[str, Any]:
         """Explores the cluster from a warm root over worker processes, as
         ``falsim cluster explore`` does.
@@ -3103,13 +3156,24 @@ class Cluster:
                 minimize=minimize,
                 minimize_max_trials=minimize_max_trials,
                 minimize_budget_ms=minimize_budget_ms,
-                want_report_html=report_html is not None,
-                want_repro=(repro_out is not None or minimize_out is not None),
+                want_report_html=(
+                    want_report_html if want_report_html is not None else (report_html is not None)
+                ),
+                want_repro=(
+                    want_repro
+                    if want_repro is not None
+                    else (repro_out is not None or minimize_out is not None)
+                ),
                 wall_timeout_ms=wall_timeout_ms,
                 sites_from=sites_from,
                 known_probes=known_probes,
                 trigger_probes=trigger_probes,
                 shards=shards,
+                arch=arch,
+                node=node,
+                mem_bytes=mem_bytes,
+                cpus=cpus,
+                timeout_seconds=timeout_seconds,
                 override=hotbed_override,
             )
             hb = HotbedBackend(
@@ -3129,11 +3193,20 @@ class Cluster:
                 req_payload["options"],
                 known_probes=req_payload["known_probes"],
                 shards=req_payload["shards"],
-                override=req_payload["override"],
+                arch=req_payload.get("arch"),
+                node=req_payload.get("node"),
+                mem_bytes=req_payload.get("mem_bytes"),
+                cpus=req_payload.get("cpus"),
+                timeout_seconds=req_payload.get("timeout_seconds"),
+                want_report_html=req_payload.get("want_report_html"),
+                want_repro=req_payload.get("want_repro"),
+                override=req_payload.get("override"),
                 report_out=report_out,
                 report_html=report_html,
                 repro_out=repro_out if repro_out is not None else minimize_out,
+                on_started=on_started,
                 on_progress=on_progress,
+                forward_progress=forward_progress,
             )
 
         params: Dict[str, Any] = {

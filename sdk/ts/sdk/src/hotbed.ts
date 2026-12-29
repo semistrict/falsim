@@ -1,21 +1,159 @@
 /**
  * Async HTTP NDJSON backend for Hotbed's L0 bare-metal Falsim bridge.
- * Parity with `sdk/python/falsim/hotbed.py`.
+ * Parity with `crates/falsim-core/src/hotbed_backend.rs` and `sdk/python/falsim/hotbed.py`.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
 import { toPathString } from "./paths.js";
-import { ClusterError, type PathInput } from "./types.js";
+import {
+  ClusterError,
+  type ClusterRunResult,
+  type ClusterSpecFile,
+  type ExploreReport,
+  type ExploreWireOptions,
+  type PathInput,
+  type RunWireOptions,
+} from "./types.js";
 
 export const ENV_BACKEND = "FALSIM_BACKEND";
 export const ENV_HOTBED_URL = "HOTBED_FALSIM_URL";
+export const ENV_HOTBED_PROGRESS_URL = "HOTBED_PROGRESS_URL";
 
 const KIND_PROBE = 1;
 const KIND_MAX = 4;
+const MIB = 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export type FalsimBackend = "local" | "hotbed";
+
+/** Structured managed-artifact reference matching Hotbed's `ManagedArtifact` schema. */
+export interface HotbedManagedArtifact {
+  url: string;
+  sha256: string;
+  version?: string;
+}
+
+/** Structured wire `override` payload sent to Hotbed's L0 Falsim bridge. */
+export interface HotbedArtifactOverrides {
+  falsim?: HotbedManagedArtifact;
+  kernel?: HotbedManagedArtifact;
+  initrd?: HotbedManagedArtifact;
+}
+
+/** Input accepted per artifact override slot (structured object or string shorthand). */
+export type HotbedArtifactOverrideInput = HotbedManagedArtifact | string | null | undefined;
+
+/** Caller-facing override map accepting structured artifacts or string shorthands. */
+export interface HotbedOverride {
+  falsim?: HotbedArtifactOverrideInput;
+  kernel?: HotbedArtifactOverrideInput;
+  initrd?: HotbedArtifactOverrideInput;
+}
+
+/** Per-shard placement entry reported in Hotbed `started` NDJSON events. */
+export interface HotbedShardInfo {
+  shard: number;
+  node: string;
+  state: string;
+}
+
+/** Initial `started` event emitted by Hotbed's `/explore` and `/run` NDJSON stream. */
+export interface HotbedStartedEvent {
+  type: "started";
+  run_id: string;
+  shards?: HotbedShardInfo[];
+}
+
+/** Live `progress` event emitted by Hotbed's `/explore` and `/run` NDJSON stream. */
+export interface HotbedProgressEvent {
+  type: "progress";
+  branches: number;
+  passed: number;
+  failed: number;
+  branches_per_sec: number;
+  features: number;
+  elapsed_ms: number;
+  status?: string;
+}
+
+export type StartedCallback = (event: HotbedStartedEvent) => void | Promise<void>;
+export type ProgressCallback = (event: HotbedProgressEvent) => void | Promise<void>;
+
+/** Configuration for forwarding Hotbed L0 stream telemetry to `$HOTBED_PROGRESS_URL`. */
+export interface HotbedProgressForwardOptions {
+  /** Override `$HOTBED_PROGRESS_URL`. */
+  url?: string | null;
+  /** Short label prefix included in status messages (defaults to `spec.name`). */
+  label?: string;
+  /** Expected wall-time budget in milliseconds used to compute percent complete. */
+  budgetMs?: number;
+  /** Minimum interval in milliseconds between forwarded progress updates (default: 10000). */
+  minIntervalMs?: number;
+}
+
+/** Wire payload for `POST $HOTBED_FALSIM_URL/explore`. */
+export interface HotbedExploreRequest {
+  spec: ClusterSpecFile;
+  options: ExploreWireOptions;
+  known_probes: string[];
+  shards: number;
+  arch?: string;
+  node?: string;
+  mem_bytes?: number;
+  cpus?: number;
+  timeout_seconds?: number;
+  want_report_html?: boolean;
+  want_repro?: boolean;
+  override?: HotbedArtifactOverrides;
+}
+
+/** Wire payload for `POST $HOTBED_FALSIM_URL/run`. */
+export interface HotbedRunRequest {
+  spec: ClusterSpecFile;
+  options: RunWireOptions;
+  arch?: string;
+  node?: string;
+  mem_bytes?: number;
+  cpus?: number;
+  timeout_seconds?: number;
+  override?: HotbedArtifactOverrides;
+}
+
+/** Options for `HotbedBackend.explore()`. */
+export interface HotbedExploreOptions {
+  knownProbes?: readonly string[];
+  shards?: number;
+  arch?: string;
+  node?: string;
+  memBytes?: number;
+  cpus?: number;
+  timeoutSeconds?: number;
+  wantReportHtml?: boolean;
+  wantRepro?: boolean;
+  override?: HotbedOverride | HotbedArtifactOverrides | null;
+  reportOut?: PathInput;
+  reportHtml?: PathInput;
+  reproOut?: PathInput;
+  onStarted?: StartedCallback;
+  onProgress?: ProgressCallback;
+  forwardProgress?: boolean | HotbedProgressForwardOptions;
+}
+
+/** Options for `HotbedBackend.run()`. */
+export interface HotbedRunOptions {
+  arch?: string;
+  node?: string;
+  memBytes?: number;
+  cpus?: number;
+  timeoutSeconds?: number;
+  override?: HotbedOverride | HotbedArtifactOverrides | null;
+  onStarted?: StartedCallback;
+  onProgress?: ProgressCallback;
+  forwardProgress?: boolean | HotbedProgressForwardOptions;
+}
 
 /** Resolves the execution backend (`"local"` or `"hotbed"`). */
 export function resolveBackend(explicit?: string | null): FalsimBackend {
@@ -46,8 +184,160 @@ export function resolveHotbedUrl(explicit?: string | null): string {
 }
 
 /**
- * Reads probe site names from a 64-bit little-endian ELF's `falsim_sites`
- * section, matching `falsim_core::coverage::sites_in_elf` byte-for-byte.
+ * Parses a Hotbed `ManagedArtifact` override from a structured object, JSON
+ * string (`{"url","sha256","version"?}`), `URL#SHA256` shorthand, or
+ * comma-separated `URL,SHA256` / `VERSION,URL,SHA256` shorthand.
+ */
+export function parseHotbedOverride(
+  raw: HotbedArtifactOverrideInput,
+  label = "override",
+): HotbedManagedArtifact | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "object") {
+    if (Array.isArray(raw)) {
+      throw new ClusterError(`${label} must be a ManagedArtifact object or string`);
+    }
+    const rec = raw as unknown as Record<string, unknown>;
+    const sha = typeof rec.sha256 === "string" ? rec.sha256.trim() : "";
+    if (!sha) {
+      throw new ClusterError(`${label} must include non-empty 'sha256'`);
+    }
+    const url = typeof rec.url === "string" ? rec.url.trim() : "";
+    const version =
+      typeof rec.version === "string" && rec.version.trim() ? rec.version.trim() : undefined;
+    const out: HotbedManagedArtifact = { url, sha256: sha };
+    if (version !== undefined) out.version = version;
+    return out;
+  }
+
+  const text = raw.trim();
+  if (!text) return null;
+
+  if (text.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      throw new ClusterError(
+        `invalid JSON for ${label}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new ClusterError(`${label} JSON must be an object`);
+    }
+    const rec = parsed as Record<string, unknown>;
+    const sha = typeof rec.sha256 === "string" ? rec.sha256.trim() : "";
+    if (!sha) {
+      throw new ClusterError(`${label} JSON must include non-empty 'sha256'`);
+    }
+    const url = typeof rec.url === "string" ? rec.url.trim() : "";
+    const version =
+      typeof rec.version === "string" && rec.version.trim() ? rec.version.trim() : undefined;
+    const out: HotbedManagedArtifact = { url, sha256: sha };
+    if (version !== undefined) out.version = version;
+    return out;
+  }
+
+  const hashIdx = text.lastIndexOf("#");
+  if (hashIdx !== -1) {
+    const url = text.slice(0, hashIdx).trim();
+    const sha = text
+      .slice(hashIdx + 1)
+      .trim()
+      .toLowerCase();
+    if (!url || !SHA256_HEX_RE.test(sha)) {
+      throw new ClusterError(
+        `${label} requires a valid URL and 64-hex SHA-256 (got ${JSON.stringify(raw)})`,
+      );
+    }
+    return { url, sha256: sha };
+  }
+
+  const parts = text.split(",").map((p) => p.trim());
+  if (parts.length === 2 && parts[0] && SHA256_HEX_RE.test(parts[1])) {
+    return { url: parts[0], sha256: parts[1].toLowerCase() };
+  }
+  if (parts.length === 3 && parts[0] && parts[1] && SHA256_HEX_RE.test(parts[2])) {
+    return { version: parts[0], url: parts[1], sha256: parts[2].toLowerCase() };
+  }
+
+  throw new ClusterError(
+    `${label} must be JSON, URL#SHA256, URL,SHA256, or VERSION,URL,SHA256 (got ${JSON.stringify(raw)})`,
+  );
+}
+
+/** Normalizes a caller-supplied override map into Hotbed's structured wire schema. */
+export function normalizeHotbedOverrides(
+  override?: HotbedOverride | HotbedArtifactOverrides | null,
+): HotbedArtifactOverrides | undefined {
+  if (!override) return undefined;
+  const out: HotbedArtifactOverrides = {};
+  const falsim = parseHotbedOverride(override.falsim, "override.falsim");
+  if (falsim) out.falsim = falsim;
+  const kernel = parseHotbedOverride(override.kernel, "override.kernel");
+  if (kernel) out.kernel = kernel;
+  const initrd = parseHotbedOverride(override.initrd, "override.initrd");
+  if (initrd) out.initrd = initrd;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Estimates the cgroup v2 `memory.high` reservation (in bytes) for a Hotbed L0
+ * Falsim shard running `jobs` parallel workers over `spec`.
+ *
+ * Each worker holds guest RAM, RAM-backed `/data` disks, warm-root snapshot
+ * state, and CoW pages; undersizing causes cgroup v2 throttling without
+ * OOM-killing.
+ */
+export function estimateHotbedMemBytes(spec: ClusterSpecFile, jobs = 1): number {
+  const defaultMem = Math.trunc(spec.mem_mib ?? 256);
+  let perWorkerMib = 0;
+  for (const node of spec.nodes ?? []) {
+    perWorkerMib += Math.trunc(node.mem_mib ?? defaultMem);
+    perWorkerMib += Math.trunc(node.disk_mib ?? 0);
+  }
+  const effectiveJobs = Math.max(1, Math.trunc(jobs || 1));
+  const estMib = Math.floor((perWorkerMib * effectiveJobs * 3) / 2) + 1024;
+  return Math.max(4 * GIB, Math.min(32 * GIB, estMib * MIB));
+}
+
+/**
+ * Sends an advisory live-progress update to `$HOTBED_PROGRESS_URL` (no-op when
+ * unset; network errors are swallowed so telemetry never fails a simulation).
+ */
+export async function emitHotbedProgress(
+  status: string,
+  percent: number | null = null,
+  opts: { url?: string | null; timeoutMs?: number } = {},
+): Promise<void> {
+  const rawUrl = opts.url !== undefined ? opts.url : process.env[ENV_HOTBED_PROGRESS_URL];
+  const url = rawUrl?.trim();
+  if (!url) return;
+  const bodyObj: Record<string, unknown> = { status };
+  if (percent !== null && Number.isFinite(percent)) {
+    bodyObj.percent = Math.max(0, Math.min(100, Math.trunc(percent)));
+  }
+  const controller = new AbortController();
+  const timeoutMs = Math.max(100, Math.trunc(opts.timeoutMs ?? 2000));
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyObj),
+      signal: controller.signal,
+    });
+  } catch {
+    // Telemetry is advisory; never fail exploration if progress reporting drops.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Reads probe site names from a 64-bit ELF's `falsim_sites` section (both
+ * little-endian and big-endian ELF64), aligning with
+ * `falsim_core::coverage::sites_in_elf`.
  */
 export function extractProbeSitesFromElf(filePath: PathInput): string[] {
   const rawPath = toPathString(filePath);
@@ -59,39 +349,53 @@ export function extractProbeSitesFromElf(filePath: PathInput): string[] {
     data[2] !== 0x4c ||
     data[3] !== 0x46 ||
     data[4] !== 0x02 ||
-    data[5] !== 0x01
+    (data[5] !== 0x01 && data[5] !== 0x02)
   ) {
-    throw new ClusterError(`${JSON.stringify(rawPath)}: not a little-endian 64-bit ELF`);
+    throw new ClusterError(`${JSON.stringify(rawPath)}: not a 64-bit ELF`);
   }
+  const bigEndian = data[5] === 0x02;
+  const fileLen = BigInt(data.length);
 
-  const span = (off: number, length: number): Buffer => {
-    const end = off + length;
-    if (off < 0 || length < 0 || end > data.length) {
+  const readU16 = (buf: Buffer, off: number): number =>
+    bigEndian ? buf.readUInt16BE(off) : buf.readUInt16LE(off);
+  const readU32 = (buf: Buffer, off: number): number =>
+    bigEndian ? buf.readUInt32BE(off) : buf.readUInt32LE(off);
+  const readU64 = (buf: Buffer, off: number): bigint =>
+    bigEndian ? buf.readBigUInt64BE(off) : buf.readBigUInt64LE(off);
+
+  const span = (off: bigint, length: bigint): Buffer => {
+    if (off < 0n || length < 0n || off + length > fileLen) {
       throw new ClusterError(
         `${JSON.stringify(rawPath)}: ELF section offset/size extends past end of file`,
       );
     }
-    return data.subarray(off, end);
+    return data.subarray(Number(off), Number(off + length));
   };
 
-  const shoff = Number(data.readBigUInt64LE(0x28));
-  const shentsize = data.readUInt16LE(0x3a);
-  const shnum = data.readUInt16LE(0x3c);
-  const shstrndx = data.readUInt16LE(0x3e);
+  const shoff = readU64(data, 0x28);
+  const shentsize = readU16(data, 0x3a);
+  const shnum = readU16(data, 0x3c);
+  const shstrndx = readU16(data, 0x3e);
 
-  const section = (index: number): { nameOff: number; off: number; size: number } => {
-    const at = shoff + index * shentsize;
-    const hdr = span(at, 0x28);
-    return {
-      nameOff: hdr.readUInt32LE(0),
-      off: Number(hdr.readBigUInt64LE(0x18)),
-      size: Number(hdr.readBigUInt64LE(0x20)),
-    };
-  };
-
+  if (shentsize < 0x28) {
+    throw new ClusterError(
+      `${JSON.stringify(rawPath)}: invalid ELF section header size ${shentsize}`,
+    );
+  }
   if (shstrndx >= shnum) {
     throw new ClusterError(`${JSON.stringify(rawPath)}: invalid shstrndx ${shstrndx}`);
   }
+
+  const section = (index: number): { nameOff: number; off: bigint; size: bigint } => {
+    const at = shoff + BigInt(index) * BigInt(shentsize);
+    const hdr = span(at, 0x28n);
+    return {
+      nameOff: readU32(hdr, 0),
+      off: readU64(hdr, 0x18),
+      size: readU64(hdr, 0x20),
+    };
+  };
+
   const strSec = section(shstrndx);
   const strtab = span(strSec.off, strSec.size);
 
@@ -154,6 +458,30 @@ function artifactUrl(baseUrl: string, runId: string, artifactRef: string): strin
   return `${baseUrl}/runs/${runId}/artifacts/${clean}`;
 }
 
+function resolveArtifactRef(
+  artifacts: Record<string, unknown>,
+  dottedKey: string,
+  underscoredKey: string,
+): string | null {
+  const dotted = artifacts[dottedKey];
+  if (typeof dotted === "string" && dotted.trim()) return dotted.trim();
+  const underscored = artifacts[underscoredKey];
+  if (typeof underscored === "string" && underscored.trim()) return underscored.trim();
+  return null;
+}
+
+function resolveReproDest(dest: PathInput): string {
+  const destPath = toPathString(dest);
+  try {
+    if (fs.existsSync(destPath) && fs.statSync(destPath).isDirectory()) {
+      return path.join(destPath, "repro.json");
+    }
+  } catch {
+    // Path does not exist yet; treat as a file path.
+  }
+  return destPath;
+}
+
 function writeBytesAtomic(dest: PathInput, payload: Uint8Array): string {
   const destPath = toPathString(dest);
   const dir = path.dirname(destPath);
@@ -191,13 +519,16 @@ async function downloadArtifact(url: string, dest: PathInput): Promise<string> {
   return writeBytesAtomic(dest, buf);
 }
 
-export interface HotbedOverride {
-  falsim?: string | null;
-  kernel?: string | null;
-  initrd?: string | null;
+function parseShardInfos(raw: unknown): HotbedShardInfo[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      shard: Number(item.shard ?? 0),
+      node: String(item.node ?? ""),
+      state: String(item.state ?? ""),
+    }));
 }
-
-export type ProgressCallback = (event: Record<string, unknown>) => void | Promise<void>;
 
 /** Client for Hotbed's L0 bare-metal Falsim HTTP NDJSON bridge. */
 export class HotbedBackend {
@@ -207,13 +538,19 @@ export class HotbedBackend {
     this.baseUrl = resolveHotbedUrl(baseUrl);
   }
 
-  private async postNdjsonStream(
+  private async postNdjsonStream<TReport>(
     endpointPath: string,
     payload: Record<string, unknown>,
-    onProgress?: ProgressCallback,
+    callbacks: {
+      onStarted?: StartedCallback;
+      onProgress?: ProgressCallback;
+      forwardProgress?: boolean | HotbedProgressForwardOptions;
+      defaultLabel?: string;
+      defaultBudgetMs?: number;
+    } = {},
   ): Promise<{
     runId: string;
-    report: Record<string, unknown>;
+    report: TReport;
     artifacts: Record<string, unknown>;
   }> {
     const url = `${this.baseUrl}/${endpointPath.replace(/^\/+/, "")}`;
@@ -234,10 +571,21 @@ export class HotbedBackend {
       throw new ClusterError(`POST ${url} returned an empty response body`);
     }
 
+    const fwdCfg: HotbedProgressForwardOptions | null =
+      callbacks.forwardProgress === true
+        ? {}
+        : callbacks.forwardProgress && typeof callbacks.forwardProgress === "object"
+          ? callbacks.forwardProgress
+          : null;
+    const fwdLabel = fwdCfg?.label || callbacks.defaultLabel || "falsim";
+    const fwdBudgetMs = fwdCfg?.budgetMs ?? callbacks.defaultBudgetMs;
+    const fwdMinIntervalMs = Math.max(0, Math.trunc(fwdCfg?.minIntervalMs ?? 10_000));
+    let lastFwdMs = 0;
+
     const decoder = new TextDecoder();
     let buffer = "";
     let runId = "";
-    let finalReport: Record<string, unknown> | null = null;
+    let finalReport: TReport | null = null;
     let finalArtifacts: Record<string, unknown> = {};
 
     const processLine = async (rawLine: string) => {
@@ -254,20 +602,64 @@ export class HotbedBackend {
       const evType = ev.type;
       if (evType === "started") {
         if (typeof ev.run_id === "string" && ev.run_id) runId = ev.run_id;
+        const startedEv: HotbedStartedEvent = {
+          type: "started",
+          run_id: runId,
+        };
+        const shards = parseShardInfos(ev.shards);
+        if (shards !== undefined) startedEv.shards = shards;
+        if (fwdCfg) {
+          void emitHotbedProgress(`${fwdLabel}: started (${runId || "pending"})`, 0, {
+            url: fwdCfg.url,
+          });
+        }
+        if (callbacks.onStarted) await callbacks.onStarted(startedEv);
       } else if (evType === "progress") {
-        if (onProgress) await onProgress(ev);
+        const progressEv: HotbedProgressEvent = {
+          type: "progress",
+          branches: Number(ev.branches ?? 0),
+          passed: Number(ev.passed ?? 0),
+          failed: Number(ev.failed ?? 0),
+          branches_per_sec: Number(ev.branches_per_sec ?? 0),
+          features: Number(ev.features ?? 0),
+          elapsed_ms: Number(ev.elapsed_ms ?? 0),
+        };
+        if (typeof ev.status === "string" && ev.status) {
+          progressEv.status = ev.status;
+        }
+        if (fwdCfg) {
+          const nowMs = Date.now();
+          if (nowMs - lastFwdMs >= fwdMinIntervalMs) {
+            lastFwdMs = nowMs;
+            const pct =
+              fwdBudgetMs && fwdBudgetMs > 0
+                ? Math.min(99, Math.trunc((progressEv.elapsed_ms / fwdBudgetMs) * 100))
+                : null;
+            void emitHotbedProgress(
+              `${fwdLabel}: ${progressEv.branches} branches (${progressEv.branches_per_sec.toFixed(1)}/s, ${progressEv.features} feat)`,
+              pct,
+              { url: fwdCfg.url },
+            );
+          }
+        }
+        if (callbacks.onProgress) await callbacks.onProgress(progressEv);
       } else if (evType === "result") {
         if (typeof ev.run_id === "string" && ev.run_id) runId = ev.run_id;
         if (!ev.report || typeof ev.report !== "object") {
-          throw new ClusterError(`Hotbed bridge result missing report object`);
+          throw new ClusterError("Hotbed bridge result missing report object");
         }
-        finalReport = ev.report as Record<string, unknown>;
+        finalReport = ev.report as TReport;
         if (ev.artifacts && typeof ev.artifacts === "object") {
           finalArtifacts = ev.artifacts as Record<string, unknown>;
         }
+        if (fwdCfg) {
+          void emitHotbedProgress(`${fwdLabel}: completed (${runId || "done"})`, 100, {
+            url: fwdCfg.url,
+          });
+        }
       } else if (evType === "error") {
-        const code = ev.code ? `[${ev.code}] ` : "";
-        const msg = ev.message || "unknown error";
+        const code = ev.code ? `[${String(ev.code)}] ` : "";
+        const msg = ev.message ? String(ev.message) : "unknown error";
         throw new ClusterError(`Hotbed L0 execution failed: ${code}${msg}`);
       }
     };
@@ -301,49 +693,68 @@ export class HotbedBackend {
   }
 
   async explore(
-    spec: Record<string, unknown>,
-    options: Record<string, unknown>,
-    opts: {
-      knownProbes?: readonly string[];
-      shards?: number;
-      override?: HotbedOverride;
-      reportOut?: PathInput;
-      reportHtml?: PathInput;
-      reproOut?: PathInput;
-      onProgress?: ProgressCallback;
-    } = {},
-  ): Promise<Record<string, unknown>> {
-    const overridePayload = {
-      falsim: opts.override?.falsim ?? null,
-      kernel: opts.override?.kernel ?? null,
-      initrd: opts.override?.initrd ?? null,
-    };
-    const requestPayload = {
+    spec: ClusterSpecFile,
+    options: ExploreWireOptions,
+    opts: HotbedExploreOptions = {},
+  ): Promise<ExploreReport> {
+    const requestPayload: HotbedExploreRequest = {
       spec,
       options: { ...options },
       known_probes: [...(opts.knownProbes ?? [])],
       shards: Math.max(1, Math.trunc(opts.shards ?? 1)),
-      override: overridePayload,
     };
+    if (opts.arch !== undefined && opts.arch.trim()) {
+      requestPayload.arch = opts.arch.trim();
+    }
+    if (opts.node !== undefined && opts.node.trim()) {
+      requestPayload.node = opts.node.trim();
+    }
+    if (opts.memBytes !== undefined) {
+      requestPayload.mem_bytes = Math.trunc(opts.memBytes);
+    }
+    if (opts.cpus !== undefined) {
+      requestPayload.cpus = Math.trunc(opts.cpus);
+    }
+    if (opts.timeoutSeconds !== undefined) {
+      requestPayload.timeout_seconds = Math.trunc(opts.timeoutSeconds);
+    }
+    const wantReportHtml =
+      opts.wantReportHtml ?? (opts.reportHtml !== undefined || Boolean(options.want_report_html));
+    const wantRepro =
+      opts.wantRepro ?? (opts.reproOut !== undefined || Boolean(options.want_repro));
+    if (wantReportHtml) requestPayload.want_report_html = true;
+    if (wantRepro) requestPayload.want_repro = true;
 
-    const { runId, report, artifacts } = await this.postNdjsonStream(
+    const normalizedOverride = normalizeHotbedOverrides(opts.override);
+    if (normalizedOverride) {
+      requestPayload.override = normalizedOverride;
+    }
+
+    const { runId, report, artifacts } = await this.postNdjsonStream<ExploreReport>(
       "/explore",
-      requestPayload,
-      opts.onProgress,
+      requestPayload as unknown as Record<string, unknown>,
+      {
+        onStarted: opts.onStarted,
+        onProgress: opts.onProgress,
+        forwardProgress: opts.forwardProgress,
+        defaultLabel: `falsim ${spec.name || "explore"}`,
+        defaultBudgetMs:
+          typeof options.time_budget_ms === "number" ? options.time_budget_ms : undefined,
+      },
     );
 
     if (opts.reportHtml !== undefined) {
-      const htmlRef = artifacts.report_html;
-      if (typeof htmlRef === "string" && htmlRef) {
+      const htmlRef = resolveArtifactRef(artifacts, "report.html", "report_html");
+      if (htmlRef) {
         const url = artifactUrl(this.baseUrl, runId, htmlRef);
         report.report_html_path = await downloadArtifact(url, opts.reportHtml);
       }
     }
     if (opts.reproOut !== undefined) {
-      const reproRef = artifacts.repro_json;
-      if (typeof reproRef === "string" && reproRef) {
+      const reproRef = resolveArtifactRef(artifacts, "repro.json", "repro_json");
+      if (reproRef) {
         const url = artifactUrl(this.baseUrl, runId, reproRef);
-        report.reproducer_path = await downloadArtifact(url, opts.reproOut);
+        report.reproducer_path = await downloadArtifact(url, resolveReproDest(opts.reproOut));
       }
     }
     if (opts.reportOut !== undefined) {
@@ -353,24 +764,46 @@ export class HotbedBackend {
   }
 
   async run(
-    spec: Record<string, unknown>,
-    options: Record<string, unknown> = {},
-    opts: {
-      override?: HotbedOverride;
-      onProgress?: ProgressCallback;
-    } = {},
-  ): Promise<Record<string, unknown>> {
-    const overridePayload = {
-      falsim: opts.override?.falsim ?? null,
-      kernel: opts.override?.kernel ?? null,
-      initrd: opts.override?.initrd ?? null,
-    };
-    const requestPayload = {
+    spec: ClusterSpecFile,
+    options: RunWireOptions = {},
+    opts: HotbedRunOptions = {},
+  ): Promise<ClusterRunResult> {
+    const requestPayload: HotbedRunRequest = {
       spec,
       options: { ...options },
-      override: overridePayload,
     };
-    const { report } = await this.postNdjsonStream("/run", requestPayload, opts.onProgress);
+    if (opts.arch !== undefined && opts.arch.trim()) {
+      requestPayload.arch = opts.arch.trim();
+    }
+    if (opts.node !== undefined && opts.node.trim()) {
+      requestPayload.node = opts.node.trim();
+    }
+    if (opts.memBytes !== undefined) {
+      requestPayload.mem_bytes = Math.trunc(opts.memBytes);
+    }
+    if (opts.cpus !== undefined) {
+      requestPayload.cpus = Math.trunc(opts.cpus);
+    }
+    if (opts.timeoutSeconds !== undefined) {
+      requestPayload.timeout_seconds = Math.trunc(opts.timeoutSeconds);
+    }
+    const normalizedOverride = normalizeHotbedOverrides(opts.override);
+    if (normalizedOverride) {
+      requestPayload.override = normalizedOverride;
+    }
+
+    const { report } = await this.postNdjsonStream<ClusterRunResult>(
+      "/run",
+      requestPayload as unknown as Record<string, unknown>,
+      {
+        onStarted: opts.onStarted,
+        onProgress: opts.onProgress,
+        forwardProgress: opts.forwardProgress,
+        defaultLabel: `falsim ${spec.name || "run"}`,
+        defaultBudgetMs:
+          typeof options.wall_timeout_ms === "number" ? options.wall_timeout_ms : undefined,
+      },
+    );
     return report;
   }
 }

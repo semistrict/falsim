@@ -25,7 +25,10 @@ if TYPE_CHECKING:
     )
     from .hotbed import (
         HotbedBackend,
+        emit_hotbed_progress,
+        estimate_hotbed_mem_bytes,
         extract_probe_sites_from_elf,
+        parse_hotbed_override,
     )
     from .hid import (
         ABS_X,
@@ -63,7 +66,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "discover_app_socket": (".grpc_client", "discover_app_socket"),
     "find_falsim_bin": (".grpc_client", "find_falsim_bin"),
     "HotbedBackend": (".hotbed", "HotbedBackend"),
+    "emit_hotbed_progress": (".hotbed", "emit_hotbed_progress"),
+    "estimate_hotbed_mem_bytes": (".hotbed", "estimate_hotbed_mem_bytes"),
     "extract_probe_sites_from_elf": (".hotbed", "extract_probe_sites_from_elf"),
+    "parse_hotbed_override": (".hotbed", "parse_hotbed_override"),
     "NodeHandle": (".node", "NodeHandle"),
     "BranchConfig": (".types", "BranchConfig"),
     "ClusterError": (".types", "ClusterError"),
@@ -120,7 +126,10 @@ __all__ = [
     "discover_app_socket",
     "find_falsim_bin",
     "HotbedBackend",
+    "emit_hotbed_progress",
+    "estimate_hotbed_mem_bytes",
     "extract_probe_sites_from_elf",
+    "parse_hotbed_override",
     "guest",
     "EV_SYN",
     "EV_KEY",

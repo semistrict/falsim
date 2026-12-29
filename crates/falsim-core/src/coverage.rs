@@ -636,19 +636,48 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
             .and_then(|end| elf.get(off..end))
             .context("the ELF names bytes past its end")
     };
-    let u16_at =
-        |off: usize| -> anyhow::Result<u16> { Ok(u16::from_le_bytes(span(off, 2)?.try_into()?)) };
-    let u32_at =
-        |off: usize| -> anyhow::Result<u32> { Ok(u32::from_le_bytes(span(off, 4)?.try_into()?)) };
-    let u64_at =
-        |off: usize| -> anyhow::Result<u64> { Ok(u64::from_le_bytes(span(off, 8)?.try_into()?)) };
-    if elf.get(..6) != Some(&[0x7f, b'E', b'L', b'F', 2, 1][..]) {
-        bail!("not a little-endian 64-bit ELF");
+    if elf.get(..5) != Some(&[0x7f, b'E', b'L', b'F', 2][..]) {
+        bail!("not a 64-bit ELF");
     }
-    let shoff = u64_at(0x28)? as usize;
+    let big_endian = match elf.get(5) {
+        Some(1) => false,
+        Some(2) => true,
+        _ => bail!("not a 64-bit ELF"),
+    };
+    let u16_at = |off: usize| -> anyhow::Result<u16> {
+        let b: [u8; 2] = span(off, 2)?.try_into()?;
+        Ok(if big_endian {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
+    };
+    let u32_at = |off: usize| -> anyhow::Result<u32> {
+        let b: [u8; 4] = span(off, 4)?.try_into()?;
+        Ok(if big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    };
+    let u64_at = |off: usize| -> anyhow::Result<u64> {
+        let b: [u8; 8] = span(off, 8)?.try_into()?;
+        Ok(if big_endian {
+            u64::from_be_bytes(b)
+        } else {
+            u64::from_le_bytes(b)
+        })
+    };
+    let shoff = usize::try_from(u64_at(0x28)?).context("the ELF's section header offset overflows")?;
     let shentsize = u16_at(0x3a)? as usize;
     let shnum = u16_at(0x3c)? as usize;
     let shstrndx = u16_at(0x3e)? as usize;
+    if shentsize < 0x28 {
+        bail!("the ELF's section header entry size ({shentsize}) is smaller than 40 bytes");
+    }
+    if shstrndx >= shnum {
+        bail!("the ELF's shstrndx ({shstrndx}) is out of range for shnum ({shnum})");
+    }
     let section = |i: usize| -> anyhow::Result<(u32, usize, usize)> {
         let at = i
             .checked_mul(shentsize)
@@ -656,8 +685,8 @@ pub fn sites_in_elf(elf: &[u8]) -> anyhow::Result<Vec<(u8, String)>> {
             .context("the ELF's section headers overflow")?;
         Ok((
             u32_at(at)?,
-            u64_at(at + 0x18)? as usize,
-            u64_at(at + 0x20)? as usize,
+            usize::try_from(u64_at(at + 0x18)?).context("the ELF section offset overflows")?,
+            usize::try_from(u64_at(at + 0x20)?).context("the ELF section size overflows")?,
         ))
     };
     let (_, strtab, strtab_len) = section(shstrndx)?;
@@ -878,6 +907,33 @@ mod tests {
         let mut bad = elf.clone();
         bad[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(sites_in_elf(&bad).is_err());
+
+        // Big-endian 64-bit ELF (ELFDATA2MSB) is also supported.
+        let records = b"\x01be-probe\0\x04be-max\0";
+        let shstr = b"\0.shstrtab\0falsim_sites\0";
+        let data_off = 64usize;
+        let str_off = data_off + records.len();
+        let sh_off = (str_off + shstr.len()).next_multiple_of(8);
+        let mut be = vec![0u8; sh_off + 3 * 64];
+        be[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 2]);
+        be[0x28..0x30].copy_from_slice(&(sh_off as u64).to_be_bytes());
+        be[0x3a..0x3c].copy_from_slice(&64u16.to_be_bytes());
+        be[0x3c..0x3e].copy_from_slice(&3u16.to_be_bytes());
+        be[0x3e..0x40].copy_from_slice(&1u16.to_be_bytes());
+        be[data_off..str_off].copy_from_slice(records);
+        be[str_off..str_off + shstr.len()].copy_from_slice(shstr);
+        let mut be_hdr = |i: usize, name: u32, off: usize, len: usize| {
+            let at = sh_off + i * 64;
+            be[at..at + 4].copy_from_slice(&name.to_be_bytes());
+            be[at + 0x18..at + 0x20].copy_from_slice(&(off as u64).to_be_bytes());
+            be[at + 0x20..at + 0x28].copy_from_slice(&(len as u64).to_be_bytes());
+        };
+        be_hdr(1, 1, str_off, shstr.len());
+        be_hdr(2, 11, data_off, records.len());
+        assert_eq!(
+            sites_in_elf(&be).expect("a big-endian 64-bit ELF"),
+            [(1, "be-probe".to_string()), (4, "be-max".to_string())]
+        );
     }
 
     #[test]
