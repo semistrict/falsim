@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// a replay hands this file to the init the run was recorded with.
 pub const JOB_PATH: &str = "/falsum/job.json";
 
+/// Directory inside the initramfs where compiled node eBPF ELF64 objects are
+/// staged for `falsim-init` to load and attach before starting the job.
+pub const EBPF_DIR: &str = "/falsim/ebpf";
+
 /// Where a job with a root filesystem has its root, as init sees it: init
 /// chroots the job into it, so the paths init reports for the job's files,
 /// such as those in its memory map, start with it.
@@ -471,6 +475,11 @@ pub struct Job {
     /// with no `virtio-fs` mounts so legacy job JSON stays unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub virtio_mounts: Vec<JobVirtioMount>,
+    /// Compiled eBPF ELF64 objects staged in the initramfs that `falsim-init`
+    /// loads and attaches before starting the job. Omitted when empty so
+    /// legacy jobs and run IDs stay byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebpf: Vec<JobEbpf>,
 }
 
 /// One read-only host bind mount exposed through `virtio-fs`
@@ -483,6 +492,16 @@ pub struct JobVirtioMount {
     pub target: String,
     /// Whether the mount point is a directory (`true`) or a regular file (`false`).
     pub is_dir: bool,
+}
+
+/// One eBPF ELF64 object staged inside the initramfs for `falsim-init` to load
+/// and attach before spawning the guest workload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobEbpf {
+    /// Human-readable program label for init diagnostics.
+    pub name: String,
+    /// Absolute path inside the initramfs (e.g. `"/falsim/ebpf/0.bpf.o"`).
+    pub path: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1322,6 +1341,7 @@ mod tests {
             disk_mount: None,
             root_blk: false,
             virtio_mounts: Vec::new(),
+            ebpf: Vec::new(),
         }
     }
 

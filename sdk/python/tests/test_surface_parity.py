@@ -33,7 +33,7 @@ from typing import Any
 
 from google.protobuf.descriptor import FieldDescriptor
 
-from falsim import BranchConfig, Cluster, ClusterError, DiskFaults, Nemesis, types as falsim_types
+from falsim import BranchConfig, Cluster, ClusterError, DiskFaults, Nemesis, ebpf, types as falsim_types
 from falsim._proto import cluster_grpc, cluster_pb2
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -576,6 +576,12 @@ class SurfaceParityTests(unittest.TestCase):
             "corpus_in": "corpus/in.json",
             "corpus_out": "corpus/out.json",
             "trigger_probes": ["raft.append", "syscall:fsync"],
+            "ebpf": [
+                ebpf.program(
+                    [ebpf.fentry("ksys_sync", [ebpf.probe("ebpf_parity_sync")])],
+                    name="cluster-sync",
+                )
+            ],
             "nodes": [
                 {
                     "name": "n1",
@@ -589,6 +595,22 @@ class SurfaceParityTests(unittest.TestCase):
                     "dc": "dc1",
                     "disk_mib": 64,
                     "disk_mount": "/data",
+                    "ebpf": [
+                        ebpf.program(
+                            [
+                                ebpf.fexit(
+                                    "ext4_buffered_write_iter",
+                                    [ebpf.probe("ebpf_write")],
+                                    when=ebpf.all_of(
+                                        ebpf.proc_eq("srv"),
+                                        ebpf.gt(ebpf.retval(), 0),
+                                    ),
+                                )
+                            ],
+                            name="node-write",
+                            track_proc="srv",
+                        )
+                    ],
                 },
                 {
                     "name": "n2",
@@ -678,6 +700,7 @@ class SurfaceParityTests(unittest.TestCase):
         self.assertNotIn("corpus_out", reloaded)
         self.assertNotIn("sched_fuzz_ppm", reloaded)
         self.assertNotIn("trigger_probes", reloaded)
+        self.assertNotIn("ebpf", reloaded)
 
     def test_apply_spec_rejects_invalid_sched_fuzz_without_mutating_state(self) -> None:
         cluster = Cluster("keep-me", sched_fuzz_ppm=1_000, dedicated=True)

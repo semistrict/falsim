@@ -25,6 +25,7 @@ use falsim_trace::cluster::{
     ClusterSpecFile, DockerBuildSpec, FaultSpecFile, NemesisSpecFile, NetworkSpecFile,
     NodeFileSpec, NodeMountSpec, NodeSpecFile,
 };
+use falsim_trace::ebpf::EbpfSpec;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 
@@ -235,6 +236,7 @@ fn parse_compose_str_with_profiles(
         corpus_in: x_cluster.corpus_in,
         corpus_out: x_cluster.corpus_out,
         trigger_probes: x_cluster.trigger_probes,
+        ebpf: x_cluster.ebpf,
         nodes,
     })
 }
@@ -352,6 +354,8 @@ struct ComposeClusterFalsim {
     corpus_out: Option<PathBuf>,
     #[serde(default)]
     trigger_probes: Vec<String>,
+    #[serde(default)]
+    ebpf: Vec<EbpfSpec>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -456,6 +460,8 @@ struct ComposeNodeFalsim {
     files: Vec<NodeFileSpec>,
     #[serde(default)]
     mounts: Vec<NodeMountSpec>,
+    #[serde(default)]
+    ebpf: Vec<EbpfSpec>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -849,6 +855,7 @@ fn convert_service(
         mounts,
         aliases,
         extra_hosts,
+        ebpf: x.map(|xr| xr.ebpf.clone()).unwrap_or_default(),
     })
 }
 

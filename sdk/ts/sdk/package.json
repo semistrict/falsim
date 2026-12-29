@@ -1,6 +1,6 @@
 {
   "name": "falsim-sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Async TypeScript host orchestrator SDK, declarative workload DSL, and Docker Compose codegen for Falsim",
   "license": "MIT",
@@ -15,6 +15,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./ebpf": {
+      "types": "./dist/ebpf.d.ts",
+      "import": "./dist/ebpf.js"
     },
     "./runner": {
       "types": "./dist/runner.d.ts",
@@ -41,7 +45,7 @@
     "sync-proto": "node -e \"const fs=require('node:fs'),p=require('node:path');const s=p.resolve('../../../proto/falsim/cluster/v1/cluster.proto');if(fs.existsSync(s)){fs.mkdirSync(p.resolve('proto/falsim/cluster/v1'),{recursive:true});fs.copyFileSync(s,p.resolve('proto/falsim/cluster/v1/cluster.proto'));}\"",
     "build": "pnpm run sync-proto && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/sdk.test.ts test/e2e.test.ts"
+    "test": "node --test test/sdk.test.ts test/ebpf.test.ts test/e2e.test.ts"
   },
   "dependencies": {
     "@grpc/grpc-js": "catalog:",

@@ -24,6 +24,7 @@ from typing import (
 
 from . import hid
 from ._proto import cluster_pb2
+from .ebpf import EbpfInput, normalize_ebpf_specs
 from .grpc_client import (
     AsyncGrpcClient,
     TunnelReader,
@@ -32,6 +33,8 @@ from .grpc_client import (
 from .hotbed import (
     HotbedBackend,
     collect_known_probes,
+    estimate_hotbed_mem_bytes,
+    normalize_hotbed_overrides,
     resolve_backend,
 )
 from .node import NodeHandle
@@ -474,6 +477,7 @@ class Cluster:
         nemesis_enabled: Optional[bool] = None,
         buggify: Optional[bool] = None,
         trigger_probes: Optional[Sequence[str]] = None,
+        ebpf: Optional[EbpfInput] = None,
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
@@ -528,6 +532,8 @@ class Cluster:
             [str(p) for p in trigger_probes] if trigger_probes is not None else []
         )
         self._default_trigger_probes: List[str] = list(self._trigger_probes)
+        self._ebpf: List[Dict[str, Any]] = normalize_ebpf_specs(ebpf)
+        self._default_ebpf: List[Dict[str, Any]] = list(self._ebpf)
         self._keyframes = keyframes
         self._echo = echo
         self._wall_timeout_ms = wall_timeout_ms
@@ -684,6 +690,7 @@ class Cluster:
         ] = None,
         aliases: Optional[Sequence[str]] = None,
         extra_hosts: Optional[Union[Dict[str, str], Sequence[str]]] = None,
+        ebpf: Optional[EbpfInput] = None,
     ) -> NodeHandle:
         """Registers a node before calling :meth:`start`."""
         if self._started:
@@ -814,6 +821,10 @@ class Cluster:
                 node["extra_hosts"] = [f"{h}:{ip}" for h, ip in extra_hosts.items()]
             else:
                 node["extra_hosts"] = list(extra_hosts)
+        if ebpf is not None:
+            specs = normalize_ebpf_specs(ebpf)
+            if specs:
+                node["ebpf"] = specs
         self._nodes.append(node)
         return NodeHandle(self, name)
 
@@ -886,6 +897,9 @@ class Cluster:
         spec_triggers = getattr(self, "_trigger_probes", None)
         if spec_triggers:
             spec["trigger_probes"] = list(spec_triggers)
+        spec_ebpf = getattr(self, "_ebpf", None)
+        if spec_ebpf:
+            spec["ebpf"] = [dict(e) for e in spec_ebpf]
         corpus_in = getattr(self, "_corpus_in", None)
         if corpus_in is not None:
             spec["corpus_in"] = corpus_in
@@ -939,7 +953,12 @@ class Cluster:
         known_probes: Optional[Sequence[str]] = None,
         trigger_probes: Optional[Sequence[str]] = None,
         shards: int = 1,
-        override: Optional[Dict[str, Optional[str]]] = None,
+        arch: Optional[str] = None,
+        node: Optional[str] = None,
+        mem_bytes: Optional[int] = None,
+        cpus: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
     ) -> Dict[str, Any]:
         """Builds a self-contained ``POST /explore`` request payload for
         Hotbed's L0 bare-metal Falsim bridge (including client-side ELF probe
@@ -1035,16 +1054,35 @@ class Cluster:
             known_probes=known_probes,
             sites_from=sites_from,
         )
-        override_payload = {"falsim": None, "kernel": None, "initrd": None}
-        if override:
-            override_payload.update(override)
-        return {
+        req: Dict[str, Any] = {
             "spec": spec_dict,
             "options": options,
             "known_probes": probes,
             "shards": max(1, int(shards)),
-            "override": override_payload,
+            "mem_bytes": (
+                int(mem_bytes)
+                if mem_bytes is not None
+                else estimate_hotbed_mem_bytes(spec_dict, jobs if jobs is not None else 1)
+            ),
         }
+        if arch is not None and arch.strip():
+            req["arch"] = arch.strip()
+        if node is not None and node.strip():
+            req["node"] = node.strip()
+        if cpus is not None:
+            req["cpus"] = int(cpus)
+        elif jobs is not None:
+            req["cpus"] = max(1, int(jobs))
+        if timeout_seconds is not None:
+            req["timeout_seconds"] = int(timeout_seconds)
+        if want_report_html:
+            req["want_report_html"] = True
+        if want_repro:
+            req["want_repro"] = True
+        normalized_override = normalize_hotbed_overrides(override)
+        if normalized_override is not None:
+            req["override"] = normalized_override
+        return req
 
     def _build_start_params(self) -> Dict[str, Any]:
         if not self._nodes:
@@ -1079,6 +1117,9 @@ class Cluster:
             params["fault_window_until_ms"] = self._fault_window_until_ms
         if self._nemesis is not None:
             params["nemesis"] = self._nemesis
+        spec_ebpf = getattr(self, "_ebpf", None)
+        if spec_ebpf:
+            params["ebpf"] = [dict(e) for e in spec_ebpf]
         if self._nemesis_enabled is not None:
             params["nemesis_enabled"] = self._nemesis_enabled
         if self._buggify is not None:
@@ -2356,8 +2397,15 @@ class Cluster:
         fork_workers: Optional[int] = None,
         backend: Optional[str] = None,
         hotbed_url: Optional[str] = None,
-        hotbed_override: Optional[Dict[str, Optional[str]]] = None,
+        hotbed_override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
+        arch: Optional[str] = None,
+        node: Optional[str] = None,
+        mem_bytes: Optional[int] = None,
+        cpus: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        on_started: Optional[Callable[[Dict[str, Any]], Any]] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        forward_progress: Union[bool, Dict[str, Any]] = False,
     ) -> Dict[str, Any]:
         effective_backend = resolve_backend(
             backend if backend is not None else getattr(self, "_backend", None)
@@ -2412,8 +2460,19 @@ class Cluster:
             res = await hb.run(
                 spec_dict,
                 opts,
+                arch=arch,
+                node=node,
+                mem_bytes=(
+                    mem_bytes
+                    if mem_bytes is not None
+                    else estimate_hotbed_mem_bytes(spec_dict, 1)
+                ),
+                cpus=cpus if cpus is not None else 1,
+                timeout_seconds=timeout_seconds,
                 override=hotbed_override,
+                on_started=on_started,
                 on_progress=on_progress,
+                forward_progress=forward_progress,
             )
             self._finished = True
             self.result = res
@@ -2595,6 +2654,11 @@ class Cluster:
             if isinstance(spec.get("trigger_probes"), list)
             else list(getattr(self, "_default_trigger_probes", ()))
         )
+        staged_ebpf = (
+            normalize_ebpf_specs(spec["ebpf"])
+            if isinstance(spec.get("ebpf"), list)
+            else list(getattr(self, "_default_ebpf", ()))
+        )
         raw_corpus_in = spec.get("corpus_in")
         if isinstance(raw_corpus_in, str) and raw_corpus_in.strip():
             staged_corpus_in: Optional[str] = (
@@ -2651,6 +2715,7 @@ class Cluster:
         self._faults = staged_faults
         self._nemesis = staged_nemesis
         self._trigger_probes = staged_trigger_probes
+        self._ebpf = staged_ebpf
         self._corpus_in = staged_corpus_in
         self._corpus_out = staged_corpus_out
         self._network = staged_network
@@ -2692,6 +2757,7 @@ class Cluster:
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
         mem_mib: Optional[int] = None,
+        ebpf: Optional[EbpfInput] = None,
     ) -> NodeHandle:
         """Applies pre-start overrides to an already-registered or Compose-loaded node."""
         if self._started:
@@ -2730,6 +2796,9 @@ class Cluster:
             staged["disk_mib"] = int(disk_mib)
         if mem_mib is not None:
             staged["mem_mib"] = int(mem_mib)
+        if ebpf is not None:
+            existing = list(staged.get("ebpf") or [])
+            staged["ebpf"] = existing + normalize_ebpf_specs(ebpf)
 
         target.clear()
         target.update(staged)
@@ -3064,8 +3133,17 @@ class Cluster:
         backend: Optional[str] = None,
         shards: int = 1,
         hotbed_url: Optional[str] = None,
-        hotbed_override: Optional[Dict[str, Optional[str]]] = None,
+        hotbed_override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
+        arch: Optional[str] = None,
+        node: Optional[str] = None,
+        mem_bytes: Optional[int] = None,
+        cpus: Optional[int] = None,
+        timeout_seconds: Optional[int] = None,
+        want_report_html: Optional[bool] = None,
+        want_repro: Optional[bool] = None,
+        on_started: Optional[Callable[[Dict[str, Any]], Any]] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        forward_progress: Union[bool, Dict[str, Any]] = False,
     ) -> Dict[str, Any]:
         """Explores the cluster from a warm root over worker processes, as
         ``falsim cluster explore`` does.
@@ -3167,13 +3245,24 @@ class Cluster:
                 minimize=minimize,
                 minimize_max_trials=minimize_max_trials,
                 minimize_budget_ms=minimize_budget_ms,
-                want_report_html=report_html is not None,
-                want_repro=(repro_out is not None or minimize_out is not None),
+                want_report_html=(
+                    want_report_html if want_report_html is not None else (report_html is not None)
+                ),
+                want_repro=(
+                    want_repro
+                    if want_repro is not None
+                    else (repro_out is not None or minimize_out is not None)
+                ),
                 wall_timeout_ms=wall_timeout_ms,
                 sites_from=sites_from,
                 known_probes=known_probes,
                 trigger_probes=trigger_probes,
                 shards=shards,
+                arch=arch,
+                node=node,
+                mem_bytes=mem_bytes,
+                cpus=cpus,
+                timeout_seconds=timeout_seconds,
                 override=hotbed_override,
             )
             hb = HotbedBackend(
@@ -3200,11 +3289,20 @@ class Cluster:
                 req_payload["options"],
                 known_probes=req_payload["known_probes"],
                 shards=req_payload["shards"],
-                override=req_payload["override"],
+                arch=req_payload.get("arch"),
+                node=req_payload.get("node"),
+                mem_bytes=req_payload.get("mem_bytes"),
+                cpus=req_payload.get("cpus"),
+                timeout_seconds=req_payload.get("timeout_seconds"),
+                want_report_html=req_payload.get("want_report_html"),
+                want_repro=req_payload.get("want_repro"),
+                override=req_payload.get("override"),
                 report_out=report_out,
                 report_html=report_html,
                 repro_out=repro_out if repro_out is not None else minimize_out,
+                on_started=on_started,
                 on_progress=on_progress,
+                forward_progress=forward_progress,
             )
 
         params: Dict[str, Any] = {
@@ -3260,6 +3358,9 @@ class Cluster:
             spec_triggers = getattr(self, "_trigger_probes", None)
             if spec_triggers:
                 params["spec_trigger_probes"] = list(spec_triggers)
+            spec_ebpf = getattr(self, "_ebpf", None)
+            if spec_ebpf:
+                params["ebpf"] = [dict(e) for e in spec_ebpf]
             spec_corpus_in = getattr(self, "_corpus_in", None)
             if spec_corpus_in is not None:
                 params["spec_corpus_in"] = self._host_path(spec_corpus_in)

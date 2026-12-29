@@ -12,6 +12,7 @@ import { Cluster, type ExploreOptions } from "./cluster.js";
 import { codegenComposeFile } from "./composeCodegen.js";
 import { registerComposeImportHook } from "./composeLoader.js";
 import { durationToMs } from "./duration.js";
+import { normalizeEbpfSpecs } from "./ebpf.js";
 import type { NodeHandle } from "./node.js";
 import { normalizeBuildSpec, normalizeOciImageRef } from "./paths.js";
 import { ClusterError } from "./types.js";
@@ -198,6 +199,7 @@ const SUPPORTED_SERVICE_OVERRIDE_KEYS = new Set([
   "mounts",
   "aliases",
   "extraHosts",
+  "ebpf",
 ]);
 
 function applyServiceOverrides(
@@ -282,6 +284,10 @@ function applyServiceOverrides(
     if (diskImage !== undefined) target.disk_image = cluster.hostPath(diskImage);
 
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
+    if (patch.ebpf !== undefined) {
+      const existing = Array.isArray(target.ebpf) ? (target.ebpf as unknown[]) : [];
+      target.ebpf = [...existing, ...normalizeEbpfSpecs(patch.ebpf)];
+    }
     if (patch.root !== undefined) target.root = cluster.hostPath(patch.root);
     if (patch.rootHash !== undefined) target.root_hash = patch.rootHash;
     if (patch.image !== undefined) {
@@ -360,6 +366,10 @@ export async function configureClusterFromWorkload(
     applyServiceOverrides(cluster, spec, composeDef.services);
     if (composeDef.name) {
       spec.name = composeDef.name;
+    }
+    if (composeDef.ebpf !== undefined) {
+      const existing = Array.isArray(spec.ebpf) ? (spec.ebpf as unknown[]) : [];
+      spec.ebpf = [...existing, ...normalizeEbpfSpecs(composeDef.ebpf)];
     }
     const loaded = cluster.applySpec(spec, { baseDir: path.dirname(resolved) });
     Object.assign(nodes, loaded);

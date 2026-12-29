@@ -127,8 +127,8 @@ export class Nemesis {
     this.diskErrorIoPpm = config.diskErrorIoPpm ?? 0;
   }
 
-  toWire(): Record<string, unknown> {
-    const out: Record<string, unknown> = {
+  toWire(): NemesisSpecFile {
+    const out: NemesisSpecFile = {
       tick_ms: Math.trunc(this.tickMs),
       partition_prob_ppm: Math.trunc(this.partitionProbPpm),
       heal_prob_ppm: Math.trunc(this.healProbPpm),
@@ -176,7 +176,7 @@ export class Nemesis {
   }
 }
 
-export type NemesisInput = Nemesis | NemesisConfig | Record<string, unknown>;
+export type NemesisInput = Nemesis | NemesisConfig | NemesisSpecFile | Record<string, unknown>;
 
 function pickNum(obj: Record<string, unknown>, camel: string, snake: string): number | undefined {
   const raw = obj[camel] !== undefined ? obj[camel] : obj[snake];
@@ -188,7 +188,7 @@ function pickBool(obj: Record<string, unknown>, camel: string, snake: string): b
   return raw !== undefined && raw !== null ? Boolean(raw) : undefined;
 }
 
-export function nemesisToWire(input: NemesisInput): Record<string, unknown> {
+export function nemesisToWire(input: NemesisInput): NemesisSpecFile {
   if (input instanceof Nemesis) {
     return input.toWire();
   }
@@ -261,8 +261,8 @@ export class DiskFaults {
     this.failWritesOnly = Boolean(config.failWritesOnly ?? false);
   }
 
-  toWire(): Record<string, number | boolean> {
-    const out: Record<string, number | boolean> = {
+  toWire(): DiskFaultsSpec {
+    const out: DiskFaultsSpec = {
       seed: Math.trunc(this.seed),
       read_latency_us: Math.trunc(this.readLatencyUs),
       write_latency_us: Math.trunc(this.writeLatencyUs),
@@ -278,9 +278,13 @@ export class DiskFaults {
   }
 }
 
-export type DiskFaultsInput = DiskFaults | DiskFaultsConfig | Record<string, unknown>;
+export type DiskFaultsInput =
+  | DiskFaults
+  | DiskFaultsConfig
+  | DiskFaultsSpec
+  | Record<string, unknown>;
 
-export function diskFaultsToWire(input: DiskFaultsInput): Record<string, number | boolean> {
+export function diskFaultsToWire(input: DiskFaultsInput): DiskFaultsSpec {
   if (input instanceof DiskFaults) {
     return input.toWire();
   }
@@ -750,6 +754,7 @@ export interface NodeOptions {
   mounts?: readonly NodeMountSpec[];
   aliases?: readonly string[];
   extraHosts?: Record<string, string> | readonly string[];
+  ebpf?: import("./ebpf.js").EbpfInput;
 }
 
 export interface LinkOptions {
@@ -774,4 +779,585 @@ export interface NetworkOptions {
   jitterUs?: number;
   dropPpm?: number;
   duplicatePpm?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Wire spec types (matching `falsim_trace::cluster::ClusterSpecFile` & friends)
+// ---------------------------------------------------------------------------
+
+/** Inline file written into a guest node before its command starts (`NodeFileSpec`). */
+export interface NodeFileSpec {
+  path: string;
+  contents: string;
+  mode?: number;
+}
+
+/** Wire Dockerfile build configuration (`DockerBuildSpec`). */
+export interface DockerBuildWireSpec {
+  context: string;
+  dockerfile?: string;
+  target?: string;
+  args?: Record<string, string>;
+}
+
+/** Per-directed-link network override (`LinkSpecFile`). */
+export interface LinkSpecFile {
+  from: string;
+  to: string;
+  latency_ms?: number;
+  latency_us?: number;
+  jitter_ms?: number;
+  jitter_us?: number;
+  drop_ppm?: number;
+}
+
+/** Cluster network settings in a wire spec (`NetworkSpecFile`). */
+export interface NetworkSpecFile {
+  subnet?: string;
+  latency_ms?: number;
+  latency_us?: number;
+  jitter_ms?: number;
+  jitter_us?: number;
+  drop_ppm?: number;
+  duplicate_ppm?: number;
+  links?: LinkSpecFile[];
+}
+
+/** Scripted fault entry in a wire spec (`FaultSpecFile`). */
+export interface FaultSpecFile {
+  at_ms: number;
+  kind: string;
+  groups?: string[][];
+  blocked?: [string, string][];
+  node?: string;
+  until_ms?: number;
+  io_error_ppm?: number;
+  mounts?: NodeMountSpec[];
+}
+
+/** Schedule-driven nemesis wire settings (`NemesisSpecFile`). */
+export interface NemesisSpecFile {
+  tick_ms?: number;
+  partition_prob_ppm?: number;
+  heal_prob_ppm?: number;
+  crash_prob_ppm?: number;
+  restart_prob_ppm?: number;
+  replace_prob_ppm?: number;
+  max_crashed?: number;
+  clog_prob_ppm?: number;
+  pause_prob_ppm?: number;
+  asymmetric_partition_prob_ppm?: number;
+  clock_step_prob_ppm?: number;
+  max_clock_step_ms?: number;
+  clock_drift_prob_ppm?: number;
+  max_clock_drift_ppm?: number;
+  disk_stall_prob_ppm?: number;
+  max_disk_stall_ms?: number;
+  disk_error_prob_ppm?: number;
+  max_disk_error_ms?: number;
+  disk_error_io_ppm?: number;
+  protect_nodes?: string[];
+}
+
+/** Deterministic disk fault injection wire settings (`DiskFaultConfig`). */
+export interface DiskFaultsSpec {
+  seed?: number;
+  read_latency_us?: number;
+  write_latency_us?: number;
+  flush_latency_us?: number;
+  jitter_us?: number;
+  partial_flush_on_crash_ppm?: number;
+  torn_write_on_crash_ppm?: number;
+  io_error_ppm?: number;
+  arm_after_mount?: boolean;
+  fail_writes_only?: boolean;
+}
+
+/** One node entry in a declarative wire cluster spec (`NodeSpecFile`). */
+export interface NodeSpecFile {
+  name: string;
+  ip?: string;
+  root?: string;
+  root_hash?: string;
+  packages?: string[];
+  image?: string;
+  build?: DockerBuildWireSpec;
+  entrypoint?: string[];
+  cwd?: string;
+  command?: string[];
+  env?: string[];
+  uid?: number;
+  gid?: number;
+  mem_mib?: number;
+  cores?: number;
+  clock_skew_ms?: number;
+  clock_drift_ppm?: number;
+  role?: "service" | "driver" | string;
+  zone?: string;
+  rack?: string;
+  dc?: string;
+  display?: boolean;
+  display_width?: number;
+  display_height?: number;
+  disk_mib?: number;
+  disk_image?: string;
+  disk_mount?: string;
+  nested_kvm?: boolean;
+  files?: NodeFileSpec[];
+  mounts?: NodeMountSpec[];
+  aliases?: string[];
+  extra_hosts?: string[];
+  ebpf?: import("./ebpf.js").EbpfSpec[];
+}
+
+/** Declarative cluster specification (`ClusterSpecFile`). */
+export interface ClusterSpecFile {
+  name: string;
+  mem_mib?: number;
+  cores?: number;
+  stop_when?: "all" | "any" | "driver" | string;
+  max_virtual_ms?: number;
+  slice_us?: number;
+  sched_fuzz_ppm?: number;
+  packages?: string[];
+  network?: NetworkSpecFile;
+  faults?: FaultSpecFile[];
+  nemesis?: NemesisSpecFile;
+  corpus_in?: string;
+  corpus_out?: string;
+  trigger_probes?: string[];
+  ebpf?: import("./ebpf.js").EbpfSpec[];
+  nodes: NodeSpecFile[];
+}
+
+/** Wire `options` object submitted to `/explore`. */
+export interface ExploreWireOptions {
+  mode?: "guided" | "flat" | string;
+  branches?: number;
+  time_budget_ms?: number;
+  sample_ms?: number;
+  edge_buckets?: "presence" | "afl" | string;
+  sancov?: "all" | "services" | "service" | "none" | string;
+  sancov_nodes?: string[];
+  warm_ms?: number;
+  warm_until_signal?: string;
+  quiesce_ms?: number;
+  warm_cache?: boolean;
+  seed?: number;
+  jobs?: number;
+  epoch?: number;
+  mem_mib?: number;
+  cores?: number;
+  max_virtual_ms?: number;
+  nemesis_enabled?: boolean;
+  buggify?: boolean;
+  jitter_ms?: number;
+  jitter_us?: number;
+  disk_faults?: DiskFaultsSpec;
+  all?: boolean;
+  max_failure_groups?: number;
+  abort_on_systematic_failure?: boolean;
+  strict_properties?: boolean;
+  edge_pause_ppm?: number;
+  edge_pause_mode?: "uniform" | "adaptive" | string;
+  sched_fuzz_ppm?: number;
+  record_failure?: boolean;
+  record_max_groups?: number;
+  minimize?: boolean;
+  minimize_max_trials?: number;
+  minimize_budget_ms?: number;
+  wall_timeout_ms?: number;
+  trigger_probes?: string[];
+  want_report_html?: boolean;
+  want_repro?: boolean;
+  [key: string]: unknown;
+}
+
+/** Wire `options` object submitted to `/run`. */
+export interface RunWireOptions {
+  seed?: number;
+  schedule?: number;
+  epoch?: number;
+  mem_mib?: number;
+  cores?: number;
+  max_virtual_ms?: number;
+  nemesis_enabled?: boolean;
+  buggify?: boolean;
+  keyframes?: boolean;
+  wall_timeout_ms?: number;
+  sched_fuzz_ppm?: number;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Report, verdict, and live session result types
+// ---------------------------------------------------------------------------
+
+/** Why a cluster execution stopped (`ClusterStop`). */
+export type ClusterStop =
+  | "completed"
+  | "stalled"
+  | "max_virtual_time"
+  | "timed_out"
+  | "paused"
+  | string;
+
+/** Immediate or delayed fault action recorded in an exploration lineage (`BranchFault`). */
+export type ExploreBranchFault =
+  | "heal"
+  | "unclog_all"
+  | { partition: { groups: number[][] } }
+  | { asymmetric_partition: { blocked: [number, number][] } }
+  | { pause: { node: number } }
+  | { resume: { node: number } }
+  | { clog_link: { from: number; to: number; until_ns: number } }
+  | { clog_node: { node: number; until_ns: number } }
+  | { crash: { node: number } }
+  | { restart: { node: number } }
+  | { replace_node: { node: number } }
+  | { step_clock: { node: number; delta_ns: number } }
+  | { set_clock_drift: { node: number; drift_ppm: number } }
+  | { set_edge_pause: { ppm: number; adaptive: boolean } }
+  | { stall_disk: { node: number; until_ns: number } }
+  | { unstall_disk: { node: number } }
+  | { set_disk_error: { node: number; io_error_ppm: number; until_ns: number } }
+  | Record<string, unknown>;
+
+/** One step of an exploration branch's lineage (`LineageStep`). */
+export interface ExploreLineageStep {
+  from_ns: number;
+  seed: number;
+  schedule: number;
+  buggify: boolean;
+  nemesis: boolean;
+  force_buggify: [number, boolean][];
+  faults: ExploreBranchFault[];
+  delayed_faults: [number, ExploreBranchFault][];
+}
+
+/** Outcome of one explored branch (`BranchOutcome`). */
+export interface ExploreOutcome {
+  seed: number;
+  schedule: number;
+  passed: boolean;
+  stop: ClusterStop;
+  cluster_ns: number;
+  cluster_step: number;
+  wall_ms: number;
+  rewind_us: number;
+  pages_rewritten: number;
+  failure_reasons: string[];
+  depth: number;
+  lineage: ExploreLineageStep[];
+  features: number;
+  new_features: number;
+  corpus_entry: number | null;
+  at_ms: number;
+  budget_cutoff: boolean;
+  error: string | null;
+  max_probes: Record<string, number>;
+}
+
+/** Summary of one distinct failure signature observed during exploration (`FailureGroup`). */
+export interface ExploreFailureGroup {
+  signature: string;
+  count: number;
+  first_seed: number;
+  first_schedule: number;
+  first_depth: number;
+  first_cluster_ns: number;
+  failure_reasons: string[];
+  recorded_run_id?: string | null;
+}
+
+/** Guest coverage region overflow & SanCov mapping counters (`RegionStats`). */
+export interface ExploreRegionStats {
+  sites_full: number;
+  names_full: number;
+  sancov_modules: number;
+  sancov_partial: number;
+  sancov_lost: number;
+  modules_full: number;
+  events_dropped: number;
+}
+
+/** Best live Antithesis guidance observation for one guided assertion (`GuidanceSummary`). */
+export interface ExploreGuidanceSummary {
+  kind: "numeric" | "boolean" | string;
+  maximize: boolean;
+  best_value: number;
+  hits: number;
+}
+
+/** Campaign-level property catalog summary aggregated across branches (`PropertySummary`). */
+export interface ExplorePropertySummary {
+  kind: "always" | "always_or_unreachable" | "sometimes" | "reachable" | "unreachable" | string;
+  must_hit: boolean;
+  registered: boolean;
+  hits: number;
+  true_hits: number;
+  false_hits: number;
+  branches_hit: number;
+  branches_true: number;
+  branches_false: number;
+}
+
+/** One coverage growth timeline sample (`GrowthPoint`). */
+export interface ExploreGrowthPoint {
+  at_ms: number;
+  branches: number;
+  features: number;
+  points: number;
+  corpus: number;
+}
+
+/** One retained corpus entry in an exploration report (`CorpusEntry`). */
+export interface ExploreCorpusEntry {
+  id: number;
+  parent: number | null;
+  lineage: ExploreLineageStep[];
+  branch: number;
+  found_ms: number;
+  new_features: number;
+  new_probes: string[];
+  new_edges?: [number, number, number][];
+  new_edge_count?: number;
+  new_syscalls?: [number, string][];
+  new_states?: string[];
+  picks: number;
+}
+
+export interface ExploreProbeDivergence {
+  at_ns: number;
+  node: string;
+  passing?: string | null;
+  failing?: string | null;
+}
+
+export interface ExploreNetDivergence {
+  at_ns: number;
+  passing?: string | null;
+  failing?: string | null;
+}
+
+export interface ExploreLogDivergence {
+  at_ns: number;
+  node: string;
+  line_index: number;
+  passing?: string | null;
+  failing?: string | null;
+}
+
+/** Divergence diff between minimized failing run and closest passing sibling (`DivergenceDiff`). */
+export interface ExploreDivergenceDiff {
+  fork_at_ns: number;
+  passing_lineage: ExploreLineageStep[];
+  boundary_reached: boolean;
+  trace_truncated?: boolean;
+  truncated_streams?: string[];
+  earliest_kind?: string | null;
+  earliest_ns?: number | null;
+  first_probe?: ExploreProbeDivergence | null;
+  failing_only_probes?: string[];
+  passing_only_probes?: string[];
+  divergent_edges?: number;
+  first_net_event?: ExploreNetDivergence | null;
+  first_log?: ExploreLogDivergence | null;
+}
+
+/** Summary of inline failure minimization & divergence diffing (`MinimizedFailure`). */
+export interface ExploreMinimizedFailure {
+  original_steps: number;
+  minimized_steps: number;
+  original_mutations: number;
+  minimized_mutations: number;
+  materialized_mutations?: number | null;
+  nemesis_materialized_faults?: number;
+  trials: number;
+  error_trials?: number;
+  incomplete?: boolean;
+  error?: string | null;
+  elapsed_ms: number;
+  outcome: ExploreOutcome;
+  divergence?: ExploreDivergenceDiff | null;
+  reproducer_path?: string | null;
+}
+
+/** Structured campaign result returned by `Cluster.explore()` and `HotbedBackend.explore()` (`ExploreReport`). */
+export interface ExploreReport {
+  name: string;
+  mode: string;
+  workers: number;
+  warm_ms: number;
+  warm_until_signal?: string | null;
+  quiesce_ms?: number;
+  warm_cache_hit?: boolean;
+  boot_ms: number;
+  elapsed_ms: number;
+  minimize_ms?: number;
+  record_ms?: number;
+  branches_per_sec: number;
+  total_branches: number;
+  passed: number;
+  failed: number;
+  features: number;
+  points: number;
+  corpus_size: number;
+  probes: string[];
+  max_probes?: Record<string, number>;
+  max_probes_sum?: Record<string, number>;
+  guidance?: Record<string, ExploreGuidanceSummary>;
+  properties?: Record<string, ExplorePropertySummary>;
+  unmet_properties?: string[];
+  strict_properties?: boolean;
+  properties_failed?: boolean;
+  verdict?: "passed" | "failed" | "error" | string;
+  edge_pauses?: number;
+  sched_fuzz_events?: number;
+  buggify_sites?: number;
+  trigger_probes?: string[];
+  trigger_forks?: number;
+  cross_node_pairs?: number;
+  state_features?: number;
+  cross_node_state_pairs?: number;
+  switch_features?: number;
+  syscall_features?: number;
+  syscalls_dropped?: number;
+  unreached_probes: string[];
+  sancov: ExploreRegionStats;
+  avg_rewind_ms: number;
+  avg_branch_ms?: number;
+  first_failure: ExploreOutcome | null;
+  first_failure_ms: number | null;
+  minimized_failure?: ExploreMinimizedFailure | null;
+  failure_groups?: ExploreFailureGroup[];
+  errors: number;
+  first_error: ExploreOutcome | null;
+  aborted_reason?: string | null;
+  reproducer_path?: string | null;
+  recorded_run_id: string | null;
+  report_html_path?: string | null;
+  report_html_error?: string | null;
+  shard_index?: number | null;
+  shard_count?: number | null;
+  coverage_digest_path?: string | null;
+  corpus_loaded?: number;
+  corpus_dropped?: number;
+  corpus_out_path?: string | null;
+  growth: ExploreGrowthPoint[];
+  corpus: ExploreCorpusEntry[];
+  outcomes: ExploreOutcome[];
+}
+
+/** Whole-cluster pass/fail verdict (`ClusterVerdict`). */
+export type ClusterVerdict =
+  | { state: "unfinished" }
+  | { state: "passed" }
+  | { state: "failed"; reasons: string[] };
+
+/** Per-node final outcome inside `ClusterRunOutcome` (`ClusterNodeResult`). */
+export interface ClusterNodeResult {
+  name: string;
+  role: string;
+  steps: number;
+  local_ns: number;
+  boot_count: number;
+  incarnation?: number;
+  status: number | null;
+  verdict: unknown;
+}
+
+/** Recorded outcome of a cluster execution (`ClusterRunOutcome`). */
+export interface ClusterRunOutcome {
+  stop: ClusterStop;
+  cluster_ns: number;
+  cluster_step: number;
+  wall_ms: number;
+  nodes: ClusterNodeResult[];
+  tx_frames: number;
+  delivered_frames: number;
+  dropped_frames: number;
+  duplicated_frames: number;
+  partitions: number;
+  crashes: number;
+  restarts: number;
+  replacements?: number;
+}
+
+/** Result returned by `Cluster.runSpec()` and `HotbedBackend.run()`. */
+export interface ClusterRunResult {
+  id?: string;
+  name?: string;
+  verdict: ClusterVerdict | "passed" | "failed" | string;
+  trace_hash?: string | null;
+  outcome?: ClusterRunOutcome | null;
+  probes?: Record<string, number>;
+  buggify_sites?: Record<string, boolean>;
+  reports?: unknown[];
+  branches?: ForkBranchResult[];
+  [key: string]: unknown;
+}
+
+/** Per-node live snapshot returned by `start()` / `status()` / `advance()` (`NodeStatus`). */
+export interface NodeStatus {
+  name: string;
+  ip: string;
+  mac: string;
+  role: string;
+  zone?: string;
+  rack?: string;
+  dc?: string;
+  step: number;
+  local_ns: number;
+  boot_count: number;
+  incarnation: number;
+  crashed: boolean;
+  paused: boolean;
+  exited: boolean;
+  exit_code: number | null;
+}
+
+/** One guest connection parked on `http://falsim/barrier/<name>` (`ParkedBarrier`). */
+export interface ParkedBarrier {
+  node: string;
+  name: string;
+}
+
+/** Cumulative virtual switch counters (`NetStats`). */
+export interface ClusterNetStats {
+  tx_frames: number;
+  delivered_frames: number;
+  dropped_frames: number;
+  duplicated_frames: number;
+  partitions: number;
+  crashes: number;
+  restarts: number;
+  clogs?: number;
+  pauses?: number;
+}
+
+/** Live cluster status returned by `Cluster.start()` and `Cluster.status()` (`ClusterStatus`). */
+export interface ClusterStartResult {
+  id: string;
+  name: string;
+  seed: number;
+  schedule: number;
+  cluster_ns: number;
+  cluster_step: number;
+  nemesis_enabled: boolean;
+  buggify_enabled: boolean;
+  stats: ClusterNetStats;
+  active_partitions: [string, string][];
+  waiting_barriers: ParkedBarrier[];
+  probes: Record<string, number>;
+  nodes: NodeStatus[];
+  failure_reasons?: string[];
+}
+
+/** Result returned by `Cluster.advance()` (`AdvanceResult`). */
+export interface ClusterAdvanceResult {
+  cluster_ns: number;
+  cluster_step: number;
+  stop: ClusterStop;
+  nodes: NodeStatus[];
 }

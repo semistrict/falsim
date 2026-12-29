@@ -15544,6 +15544,7 @@ mod tests {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+            ebpf: Vec::new(),
             nodes: vec![falsim_trace::cluster::NodeSpecFile {
                 name: "n1".into(),
                 ip: Some("10.0.0.1".into()),
@@ -15577,6 +15578,7 @@ mod tests {
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
                 mounts: Vec::new(),
+                ebpf: Vec::new(),
             }],
         };
         let src = serde_json::to_string(&spec).expect("encode spec");
@@ -16784,6 +16786,7 @@ mod tests {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+            ebpf: Vec::new(),
             nodes: Vec::new(),
         };
         let branch_template = BranchConfig {
@@ -18434,6 +18437,7 @@ mod tests {
                 corpus_in: None,
                 corpus_out: None,
                 trigger_probes: Vec::new(),
+                ebpf: Vec::new(),
                 nodes: Vec::new(),
             },
             spec_dir: "/tmp".into(),

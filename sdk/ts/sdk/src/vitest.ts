@@ -653,7 +653,7 @@ function collectComposeInputPaths(
 }
 
 function inferNodeNamesFromStatus<TNodeName extends string>(
-  status: Record<string, unknown>,
+  status: { nodes?: ReadonlyArray<{ name?: unknown }> },
   fallbackDef: AnyWorkloadDefinition,
 ): TNodeName[] {
   if (Array.isArray(status.nodes)) {
@@ -1384,13 +1384,24 @@ function buildFalsimTest<TNodeName extends string>(
         await configureClusterFromWorkload(cluster as unknown as Cluster<string>, def);
         const report = await cluster.explore(mergedExplore);
         const verdict = String(report.verdict ?? "passed");
-        if (verdict !== "passed") {
+        const failed =
+          verdict !== "passed" ||
+          report.properties_failed === true ||
+          report.failed > 0 ||
+          report.errors > 0;
+        if (failed) {
           const summary = JSON.stringify(
             {
               verdict,
-              violations: report.violations,
-              reproducer: report.reproducer,
-              branches_run: report.branches_run,
+              total_branches: report.total_branches,
+              failed: report.failed,
+              errors: report.errors,
+              properties_failed: report.properties_failed,
+              unmet_properties: report.unmet_properties,
+              first_failure: report.first_failure,
+              failure_groups: report.failure_groups,
+              reproducer_path: report.reproducer_path,
+              recorded_run_id: report.recorded_run_id,
             },
             null,
             2,

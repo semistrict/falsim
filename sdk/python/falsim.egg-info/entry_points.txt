@@ -1,0 +1,2 @@
+[pytest11]
+falsim = falsim_sdk.pytest_plugin

@@ -5093,7 +5093,9 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
                     disk_mount: None,
                     root_blk: false,
                     virtio_mounts: Vec::new(),
+                    ebpf: Vec::new(),
                 },
+                ebpf_objects: Vec::new(),
             },
         })
         .collect();
@@ -6833,6 +6835,133 @@ mod saved_snapshot_tests {
         let bad_node_bytes = encode_saved_snapshot(&bad_node).expect("encode bad node");
         assert!(decode_saved_snapshot(&bad_node_bytes, &mut store).is_err());
         assert!(decode_saved_snapshot_live_assets(&bad_node_bytes).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn crashed_node_virtio_fs_reboot_bundle_validation_matches_between_restore_and_gc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-snap-reboot-vfs-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create tmp");
+        let home = Home::at(tmp.clone()).expect("open home");
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).expect("create src");
+        fs::write(src_dir.join("hello.txt"), b"hello-world").expect("write hello");
+        let (_tree, bundle_hash) = crate::files_bundle::seal_mounts_to_bundle(
+            &home,
+            &[crate::files_bundle::HostMountSpec {
+                host_path: src_dir.clone(),
+                guest_path: "/app".into(),
+                read_only: true,
+            }],
+        )
+        .expect("seal bundle");
+
+        // Case 1: Crashed node (`keyframe: None`) with a missing reboot bundle hash
+        // must fail closed in both GC and `ClusterSession::start_from_snapshot`.
+        let missing_node = ClusterNodeKeyframe {
+            keyframe: None,
+            idle: false,
+            net_rx_pending: false,
+            cluster_ns: 10,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            boot_count: 1,
+            incarnation: 0,
+            step_base: 0,
+            exited: true,
+            paused: false,
+            clock_drift_ppm: None,
+            reset_switches_next: false,
+            reset_io_next: false,
+            disk: None,
+            pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
+            coverage_carry: None,
+            virtio_fs_bundle_hash: Some([0xAB; 32]),
+            virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
+        };
+        let missing_snap = sample_snapshot(vec![missing_node]);
+        let missing_bytes = encode_saved_snapshot(&missing_snap).expect("encode missing");
+        let missing_path = tmp.join("missing.csnap");
+        fs::write(&missing_path, &missing_bytes).expect("write missing snap");
+        assert!(
+            decode_saved_snapshot_live_assets_with_home(&missing_bytes, Some(&home)).is_err(),
+            "GC must reject crashed node with missing reboot bundle"
+        );
+        let Err(err) = ClusterSession::start_from_snapshot(
+            home.clone(),
+            &missing_path,
+            None,
+            Keyframes::Skip,
+            false,
+        ) else {
+            panic!("start_from_snapshot must reject crashed node with missing reboot bundle");
+        };
+        assert!(
+            format!("{err:#}").contains("validating reboot virtio-fs bundle"),
+            "unexpected error: {err:#}"
+        );
+
+        // Case 2: Crashed node (`keyframe: None`) with an existing reboot bundle whose
+        // contents contradict `virtio_fs_prior_read_set` must fail closed in both GC
+        // and `ClusterSession::start_from_snapshot`.
+        let mut bad_read_set = falsim_vmm::virtio_fs::FuseReadSet::default();
+        bad_read_set.record(
+            "app/hello.txt".into(),
+            falsim_vmm::virtio_fs::ObservedPath::File {
+                mode: 0o444,
+                size: 11,
+                content_hash: [0xFF; 32],
+            },
+        );
+        let mismatch_node = ClusterNodeKeyframe {
+            keyframe: None,
+            idle: false,
+            net_rx_pending: false,
+            cluster_ns: 10,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            boot_count: 1,
+            incarnation: 0,
+            step_base: 0,
+            exited: true,
+            paused: false,
+            clock_drift_ppm: None,
+            reset_switches_next: false,
+            reset_io_next: false,
+            disk: None,
+            pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
+            coverage_carry: None,
+            virtio_fs_bundle_hash: Some(bundle_hash),
+            virtio_fs_prior_read_set: bad_read_set,
+        };
+        let mismatch_snap = sample_snapshot(vec![mismatch_node]);
+        let mismatch_bytes = encode_saved_snapshot(&mismatch_snap).expect("encode mismatch");
+        let mismatch_path = tmp.join("mismatch.csnap");
+        fs::write(&mismatch_path, &mismatch_bytes).expect("write mismatch snap");
+        assert!(
+            decode_saved_snapshot_live_assets_with_home(&mismatch_bytes, Some(&home)).is_err(),
+            "GC must reject crashed node with contradicting prior_boots_read_set"
+        );
+        let Err(err) = ClusterSession::start_from_snapshot(
+            home.clone(),
+            &mismatch_path,
+            None,
+            Keyframes::Skip,
+            false,
+        ) else {
+            panic!("start_from_snapshot must reject crashed node with contradicting prior read set");
+        };
+        assert!(
+            format!("{err:#}").contains("prior-boot virtio-fs read set contradicts"),
+            "unexpected error: {err:#}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -164,7 +164,7 @@ impl SpecExt for Spec {
 
         let mut initrd =
             fs::read(&self.initrd).with_context(|| format!("reading {}", self.initrd.display()))?;
-        initrd.extend_from_slice(&job_archive(&self.job)?);
+        initrd.extend_from_slice(&job_archive(&self.job, &self.ebpf_objects)?);
         let (image, root_blk, root_blk_hash) = if self.job.root_blk {
             (None, self.image.clone(), self.image_hash.clone())
         } else {
@@ -212,9 +212,12 @@ impl SpecExt for Spec {
     }
 }
 
-/// The per-run archive: the job itself, and any files it brings into
-/// /build (Nix's passAsFile attributes).
-fn job_archive(job: &Job) -> Result<Vec<u8>> {
+/// The per-run archive: the job itself, any compiled eBPF ELF64 objects, and
+/// any files it brings into /build (Nix's passAsFile attributes).
+fn job_archive(
+    job: &Job,
+    ebpf_objects: &[falsim_trace::ebpf::CompiledEbpfObject],
+) -> Result<Vec<u8>> {
     let mut a = cpio::Archive::new();
     a.dir("/falsum", 0o755);
     a.file(
@@ -222,6 +225,13 @@ fn job_archive(job: &Job) -> Result<Vec<u8>> {
         0o644,
         &serde_json::to_vec_pretty(job)?,
     );
+    if !ebpf_objects.is_empty() {
+        a.dir("/falsim", 0o755);
+        a.dir(falsim_init::EBPF_DIR, 0o755);
+        for obj in ebpf_objects {
+            a.file(&obj.path, 0o644, &obj.elf);
+        }
+    }
     Ok(a.finish())
 }
 
@@ -3355,7 +3365,9 @@ pub(crate) mod tests {
                 disk_mount: None,
                 root_blk: false,
                 virtio_mounts: Vec::new(),
+                ebpf: Vec::new(),
             },
+            ebpf_objects: Vec::new(),
         }
     }
 

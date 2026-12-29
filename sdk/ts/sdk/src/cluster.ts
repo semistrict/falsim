@@ -16,14 +16,20 @@ import {
   durationToUs,
   type Duration,
 } from "./duration.js";
+import { normalizeEbpfSpecs, type EbpfInput, type EbpfSpec } from "./ebpf.js";
 import { AsyncGrpcClient, type TunnelReader, type TunnelWriter } from "./grpcClient.js";
 import * as hid from "./hid.js";
 import {
   HotbedBackend,
   collectKnownProbes,
+  estimateHotbedMemBytes,
+  normalizeHotbedOverrides,
   resolveBackend,
+  type HotbedExploreRequest,
   type HotbedOverride,
+  type HotbedProgressForwardOptions,
   type ProgressCallback,
+  type StartedCallback,
 } from "./hotbed.js";
 import { NodeHandle, type WaitTimeoutOptions } from "./node.js";
 import {
@@ -50,23 +56,35 @@ import {
   type BranchInput,
   type CatToFileResult,
   type CheckpointResult,
+  type ClusterAdvanceResult,
+  type ClusterRunResult,
+  type ClusterSpecFile,
+  type ClusterStartResult,
   type ClusterTimeResult,
   type DiskFaultsConfig,
   type DiskFaultsInput,
+  type ExploreReport,
+  type ExploreWireOptions,
+  type FaultSpecFile,
   type ForkRunReport,
   type ForwardSpec,
   type InspectionInfo,
   type LinkOptions,
+  type LinkSpecFile,
   type LogsResult,
   type NemesisInput,
   type NodeMountSpec,
+  type NemesisSpecFile,
+  type NetworkSpecFile,
   type NodeOptions,
+  type NodeSpecFile,
   type PartitionResult,
   type PathInput,
   type ReleaseResult,
   type ReplaceNodeResult,
   type RewindResult,
   type RunForkTreeOptions,
+  type RunWireOptions,
   type SnapshotResult,
   type ToggleBuggifyResult,
   type ToggleNemesisResult,
@@ -729,6 +747,7 @@ export interface ClusterOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  ebpf?: EbpfInput;
   corpusIn?: PathInput;
   corpusOut?: PathInput;
   keyframes?: boolean;
@@ -802,7 +821,16 @@ export interface ExploreOptions {
   shards?: number;
   hotbedUrl?: string;
   hotbedOverride?: HotbedOverride;
+  arch?: string;
+  node?: string;
+  memBytes?: number;
+  cpus?: number;
+  timeoutSeconds?: number;
+  wantReportHtml?: boolean;
+  wantRepro?: boolean;
+  onStarted?: StartedCallback;
   onProgress?: ProgressCallback;
+  forwardProgress?: boolean | HotbedProgressForwardOptions;
 }
 
 export interface NetworkController<TNodeName extends string = string> {
@@ -935,10 +963,11 @@ export class Cluster<TNodeName extends string = string> {
   private faults: Array<Record<string, unknown>>;
   private faultWindowFromMs?: number;
   private faultWindowUntilMs?: number;
-  private nemesisConfig?: Record<string, unknown>;
+  private nemesisConfig?: NemesisSpecFile;
   private nemesisEnabled?: boolean;
   private buggifyConfig?: boolean;
   private triggerProbes: string[];
+  private ebpfSpecs: EbpfSpec[];
   private corpusIn?: string;
   private corpusOut?: string;
   private keyframes?: boolean;
@@ -1021,6 +1050,7 @@ export class Cluster<TNodeName extends string = string> {
     this.nemesisEnabled = opts.nemesisEnabled;
     this.buggifyConfig = opts.buggify;
     this.triggerProbes = opts.triggerProbes ? opts.triggerProbes.map(String) : [];
+    this.ebpfSpecs = normalizeEbpfSpecs(opts.ebpf);
     this.corpusIn = opts.corpusIn !== undefined ? this.hostPath(opts.corpusIn) : undefined;
     this.corpusOut = opts.corpusOut !== undefined ? this.hostPath(opts.corpusOut) : undefined;
     this.keyframes = opts.keyframes;
@@ -1463,6 +1493,10 @@ export class Cluster<TNodeName extends string = string> {
         ? [...opts.extraHosts]
         : Object.entries(opts.extraHosts).map(([h, ip]) => `${h}:${ip}`);
     }
+    if (opts.ebpf !== undefined) {
+      const specs = normalizeEbpfSpecs(opts.ebpf);
+      if (specs.length > 0) node.ebpf = specs;
+    }
 
     this.nodesList.push(node);
     return new NodeHandle(this as unknown as Cluster<TName>, name);
@@ -1608,6 +1642,10 @@ export class Cluster<TNodeName extends string = string> {
     if (diskImage !== undefined) target.disk_image = this.hostPath(diskImage);
     if (diskMount !== undefined) target.disk_mount = diskMount;
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
+    if (patch.ebpf !== undefined) {
+      const existing = Array.isArray(target.ebpf) ? (target.ebpf as EbpfSpec[]) : [];
+      target.ebpf = [...existing, ...normalizeEbpfSpecs(patch.ebpf)];
+    }
     if (patch.root !== undefined) target.root = this.hostPath(patch.root);
     if (patch.image !== undefined) {
       target.image = normalizeOciImageRef(patch.image, this.grpc.isLocalTarget);
@@ -1665,17 +1703,15 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   /** Serializes this simulation's declarative configuration into a `ClusterSpecFile` object. */
-  toSpec(
-    opts: { memMib?: number; cores?: number; maxVirtualMs?: number } = {},
-  ): Record<string, unknown> {
+  toSpec(opts: { memMib?: number; cores?: number; maxVirtualMs?: number } = {}): ClusterSpecFile {
     if (this.nodesList.length === 0) {
       throw new ClusterError("toSpec() requires at least one node registered via addNode()");
     }
-    const network: Record<string, unknown> = { ...this.networkConfig };
+    const network: NetworkSpecFile = { ...(this.networkConfig as NetworkSpecFile) };
     if (this.linksList.length > 0) {
-      network.links = this.linksList.map((l) => ({ ...l }));
+      network.links = this.linksList.map((l) => ({ ...(l as unknown as LinkSpecFile) }));
     }
-    const spec: Record<string, unknown> = {
+    const spec: ClusterSpecFile = {
       name: this.name,
       mem_mib: Math.trunc(opts.memMib ?? this.memMib),
       cores: Math.trunc(opts.cores ?? this.cores),
@@ -1683,28 +1719,28 @@ export class Cluster<TNodeName extends string = string> {
       max_virtual_ms: Math.trunc(opts.maxVirtualMs ?? this.maxVirtualMs),
       network,
       packages: [...this.packages],
-      nodes: this.nodesList.map((n) => ({ ...n })),
+      nodes: this.nodesList.map((n) => ({ ...(n as unknown as NodeSpecFile) })),
     };
     if (this.sliceUs !== undefined) spec.slice_us = Math.trunc(this.sliceUs);
     if (this.schedFuzzPpm > 0) spec.sched_fuzz_ppm = this.schedFuzzPpm;
-    if (this.faults.length > 0) spec.faults = [...this.faults];
-    if (this.nemesisConfig !== undefined) spec.nemesis = { ...this.nemesisConfig };
+    if (this.faults.length > 0) {
+      spec.faults = this.faults.map((f) => ({ ...(f as unknown as FaultSpecFile) }));
+    }
+    if (this.nemesisConfig !== undefined) {
+      spec.nemesis = { ...(this.nemesisConfig as NemesisSpecFile) };
+    }
     if (this.triggerProbes.length > 0) spec.trigger_probes = [...this.triggerProbes];
+    if (this.ebpfSpecs.length > 0) spec.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.corpusIn !== undefined) spec.corpus_in = this.corpusIn;
     if (this.corpusOut !== undefined) spec.corpus_out = this.corpusOut;
     return spec;
   }
 
   /** Builds a self-contained `POST /explore` request payload for Hotbed's L0 bridge. */
-  toExploreRequest(
-    opts: ExploreOptions & { wantReportHtml?: boolean; wantRepro?: boolean } = {},
-  ): Record<string, unknown> {
-    const specDict =
+  toExploreRequest(opts: ExploreOptions = {}): HotbedExploreRequest {
+    const specDict: ClusterSpecFile =
       opts.specPath !== undefined
-        ? (JSON.parse(fs.readFileSync(toPathString(opts.specPath), "utf8")) as Record<
-            string,
-            unknown
-          >)
+        ? (JSON.parse(fs.readFileSync(toPathString(opts.specPath), "utf8")) as ClusterSpecFile)
         : this.toSpec({
             memMib: opts.memMib,
             cores: opts.cores,
@@ -1728,8 +1764,12 @@ export class Cluster<TNodeName extends string = string> {
     const warmMs = opts.warm !== undefined ? durationToMs(opts.warm) : (opts.warmMs ?? 50);
     const timeBudgetMs =
       opts.timeBudget !== undefined ? durationToMs(opts.timeBudget) : opts.timeBudgetMs;
+    const wantReportHtml = Boolean(opts.wantReportHtml ?? opts.reportHtml !== undefined);
+    const wantRepro = Boolean(
+      opts.wantRepro ?? (opts.reproOut !== undefined || opts.minimizeOut !== undefined),
+    );
 
-    const options: Record<string, unknown> = {
+    const options: ExploreWireOptions = {
       mode: opts.mode ?? "guided",
       sample_ms: Math.trunc(opts.sampleMs ?? 20),
       edge_buckets: opts.edgeBuckets ?? "presence",
@@ -1748,16 +1788,17 @@ export class Cluster<TNodeName extends string = string> {
       sched_fuzz_ppm: effSchedFuzzPpm,
       record_failure: Boolean(opts.recordFailure ?? false),
       minimize: Boolean(opts.minimize ?? false),
-      want_report_html: Boolean(opts.wantReportHtml ?? false),
-      want_repro: Boolean(opts.wantRepro ?? false),
+      want_report_html: wantReportHtml,
+      want_repro: wantRepro,
     };
     if (opts.triggerProbes && opts.triggerProbes.length > 0) {
       options.trigger_probes = opts.triggerProbes.map(String);
     }
     if (opts.branches !== undefined) options.branches = Math.trunc(opts.branches);
     if (timeBudgetMs !== undefined) options.time_budget_ms = Math.trunc(timeBudgetMs);
-    if (opts.warmUntilSignal !== undefined)
+    if (opts.warmUntilSignal !== undefined) {
       options.warm_until_signal = String(opts.warmUntilSignal);
+    }
     if (opts.jobs !== undefined) options.jobs = Math.trunc(opts.jobs);
     if (opts.epoch !== undefined) options.epoch = Math.trunc(opts.epoch);
     else if (this.epoch !== undefined) options.epoch = Math.trunc(this.epoch);
@@ -1792,18 +1833,26 @@ export class Cluster<TNodeName extends string = string> {
       knownProbes: opts.knownProbes,
       sitesFrom: opts.sitesFrom,
     });
-    const overridePayload = {
-      falsim: opts.hotbedOverride?.falsim ?? null,
-      kernel: opts.hotbedOverride?.kernel ?? null,
-      initrd: opts.hotbedOverride?.initrd ?? null,
-    };
-    return {
+    const req: HotbedExploreRequest = {
       spec: specDict,
       options,
       known_probes: probes,
       shards: Math.max(1, Math.trunc(opts.shards ?? 1)),
-      override: overridePayload,
+      mem_bytes:
+        opts.memBytes !== undefined
+          ? Math.trunc(opts.memBytes)
+          : estimateHotbedMemBytes(specDict, opts.jobs ?? 1),
     };
+    if (opts.arch !== undefined && opts.arch.trim()) req.arch = opts.arch.trim();
+    if (opts.node !== undefined && opts.node.trim()) req.node = opts.node.trim();
+    if (opts.cpus !== undefined) req.cpus = Math.trunc(opts.cpus);
+    else if (opts.jobs !== undefined) req.cpus = Math.max(1, Math.trunc(opts.jobs));
+    if (opts.timeoutSeconds !== undefined) req.timeout_seconds = Math.trunc(opts.timeoutSeconds);
+    if (wantReportHtml) req.want_report_html = true;
+    if (wantRepro) req.want_repro = true;
+    const normalizedOverride = normalizeHotbedOverrides(opts.hotbedOverride);
+    if (normalizedOverride) req.override = normalizedOverride;
+    return req;
   }
 
   /**
@@ -1811,7 +1860,7 @@ export class Cluster<TNodeName extends string = string> {
    * atomically (stage-then-commit transactional state).
    */
   applySpec(
-    spec: Record<string, unknown>,
+    spec: ClusterSpecFile | Record<string, unknown>,
     opts: { baseDir?: string } = {},
   ): Record<TNodeName, NodeHandle<TNodeName>> {
     if (this.started) {
@@ -1912,6 +1961,9 @@ export class Cluster<TNodeName extends string = string> {
     const stagedTriggerProbes = Array.isArray(spec.trigger_probes)
       ? spec.trigger_probes.map(String)
       : [...this.triggerProbes];
+    const stagedEbpf = Array.isArray(spec.ebpf)
+      ? normalizeEbpfSpecs(spec.ebpf as EbpfInput)
+      : [...this.ebpfSpecs];
     const stagedCorpusIn =
       typeof spec.corpus_in === "string" && spec.corpus_in.trim()
         ? baseDir
@@ -1974,6 +2026,7 @@ export class Cluster<TNodeName extends string = string> {
     this.sliceUs = stagedSliceUs;
     this.schedFuzzPpm = stagedSchedFuzzPpm;
     this.triggerProbes = stagedTriggerProbes;
+    this.ebpfSpecs = stagedEbpf;
     this.corpusIn = stagedCorpusIn;
     this.corpusOut = stagedCorpusOut;
     this.packages = stagedPackages;
@@ -2042,6 +2095,7 @@ export class Cluster<TNodeName extends string = string> {
       params.fault_window_until_ms = Math.trunc(this.faultWindowUntilMs);
     }
     if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
+    if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.nemesisEnabled !== undefined) params.nemesis_enabled = Boolean(this.nemesisEnabled);
     if (this.buggifyConfig !== undefined) params.buggify = Boolean(this.buggifyConfig);
     if (this.keyframes !== undefined) params.keyframes = Boolean(this.keyframes);
@@ -2052,9 +2106,9 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   /** Boots all configured VMs and begins deterministic recording. */
-  async start(): Promise<Record<string, unknown>> {
+  async start(): Promise<ClusterStartResult> {
     const params = this.buildStartParams();
-    const res = await this.grpc.invokeJson("Start", {
+    const res = await this.grpc.invokeJson<ClusterStartResult>("Start", {
       params_json: JSON.stringify(params),
     });
     this.started = true;
@@ -2153,8 +2207,8 @@ export class Cluster<TNodeName extends string = string> {
     return report;
   }
 
-  async status(): Promise<Record<string, unknown>> {
-    return this.grpc.invokeJson("Status", {});
+  async status(): Promise<ClusterStartResult> {
+    return this.grpc.invokeJson<ClusterStartResult>("Status", {});
   }
 
   /**
@@ -2172,9 +2226,9 @@ export class Cluster<TNodeName extends string = string> {
           untilMs?: number;
           wallTimeoutMs?: number;
         } = {},
-  ): Promise<Record<string, unknown>> {
+  ): Promise<ClusterAdvanceResult> {
     if (typeof durationOrOpts === "string" || typeof durationOrOpts === "number") {
-      return this.grpc.invokeJson("Advance", {
+      return this.grpc.invokeJson<ClusterAdvanceResult>("Advance", {
         ns: durationToNs(durationOrOpts, "ms"),
       });
     }
@@ -2192,7 +2246,7 @@ export class Cluster<TNodeName extends string = string> {
     if ("wallTimeoutMs" in durationOrOpts && durationOrOpts.wallTimeoutMs !== undefined) {
       req.wall_timeout_ms = Math.trunc(durationOrOpts.wallTimeoutMs);
     }
-    return this.grpc.invokeJson("Advance", req);
+    return this.grpc.invokeJson<ClusterAdvanceResult>("Advance", req);
   }
 
   async waitSignal(
@@ -2761,9 +2815,12 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   async nodesIn(opts: { zone?: string; rack?: string; dc?: string } = {}): Promise<TNodeName[]> {
-    const info = this.started
-      ? (((await this.status()).nodes as Array<Record<string, unknown>>) ?? [])
-      : this.nodesList;
+    const info: ReadonlyArray<{
+      name?: unknown;
+      zone?: unknown;
+      rack?: unknown;
+      dc?: unknown;
+    }> = this.started ? ((await this.status()).nodes ?? []) : this.nodesList;
     const out: TNodeName[] = [];
     for (const n of info) {
       if (opts.zone !== undefined && n.zone !== opts.zone) continue;
@@ -3241,9 +3298,16 @@ export class Cluster<TNodeName extends string = string> {
       backend?: string;
       hotbedUrl?: string;
       hotbedOverride?: HotbedOverride;
+      arch?: string;
+      node?: string;
+      memBytes?: number;
+      cpus?: number;
+      timeoutSeconds?: number;
+      onStarted?: StartedCallback;
       onProgress?: ProgressCallback;
+      forwardProgress?: boolean | HotbedProgressForwardOptions;
     } = {},
-  ): Promise<Record<string, unknown>> {
+  ): Promise<ClusterRunResult> {
     const effectiveBackend = resolveBackend(opts.backend ?? this.backend);
     if (effectiveBackend === "hotbed") {
       if (
@@ -3255,9 +3319,9 @@ export class Cluster<TNodeName extends string = string> {
           "forkCacheDir, forkCacheKey, and forkWorkers are not yet supported with backend='hotbed'; use backend='local'",
         );
       }
-      const specDict =
+      const specDict: ClusterSpecFile =
         specPath !== undefined && specPath !== null
-          ? (JSON.parse(fs.readFileSync(toPathString(specPath), "utf8")) as Record<string, unknown>)
+          ? (JSON.parse(fs.readFileSync(toPathString(specPath), "utf8")) as ClusterSpecFile)
           : this.toSpec({
               memMib: opts.memMib,
               cores: opts.cores,
@@ -3265,19 +3329,23 @@ export class Cluster<TNodeName extends string = string> {
             });
       if (
         Array.isArray(specDict.nodes) &&
-        specDict.nodes.some(
-          (n) =>
-            n &&
-            typeof n === "object" &&
-            Array.isArray((n as Record<string, unknown>).mounts) &&
-            ((n as Record<string, unknown>).mounts as unknown[]).length > 0,
-        )
+        specDict.nodes.some((n) => Array.isArray(n.mounts) && n.mounts.length > 0)
       ) {
         throw new ClusterError(
           "local host `mounts` are not supported with backend='hotbed'; use backend='local'",
         );
       }
-      const wireOpts: Record<string, unknown> = {};
+      if (
+        Array.isArray(specDict.faults) &&
+        specDict.faults.some(
+          (f) => f.kind === "mount_files" || (Array.isArray(f.mounts) && f.mounts.length > 0),
+        )
+      ) {
+        throw new ClusterError(
+          "scripted `mount_files` faults are not supported with backend='hotbed'; use backend='local'",
+        );
+      }
+      const wireOpts: RunWireOptions = {};
       if (opts.seed !== undefined) wireOpts.seed = Math.trunc(opts.seed);
       if (opts.schedule !== undefined) wireOpts.schedule = Math.trunc(opts.schedule);
       if (opts.epoch !== undefined) wireOpts.epoch = Math.trunc(opts.epoch);
@@ -3294,8 +3362,15 @@ export class Cluster<TNodeName extends string = string> {
       }
       const hb = new HotbedBackend(opts.hotbedUrl ?? this.hotbedUrl);
       const res = await hb.run(specDict, wireOpts, {
+        arch: opts.arch,
+        node: opts.node,
+        memBytes: opts.memBytes ?? estimateHotbedMemBytes(specDict, 1),
+        cpus: opts.cpus ?? 1,
+        timeoutSeconds: opts.timeoutSeconds,
         override: opts.hotbedOverride,
+        onStarted: opts.onStarted,
         onProgress: opts.onProgress,
+        forwardProgress: opts.forwardProgress,
       });
       this.finished = true;
       this.result = res;
@@ -3322,7 +3397,7 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.forkCacheDir !== undefined) req.fork_cache_dir = this.hostPath(opts.forkCacheDir);
     if (opts.forkCacheKey !== undefined) req.fork_cache_key = opts.forkCacheKey;
     if (opts.forkWorkers !== undefined) req.fork_workers = Math.trunc(opts.forkWorkers);
-    const res = await this.grpc.invokeJson("RunSpec", req);
+    const res = await this.grpc.invokeJson<ClusterRunResult>("RunSpec", req);
     this.finished = true;
     this.result = res;
     return res;
@@ -3645,7 +3720,7 @@ export class Cluster<TNodeName extends string = string> {
     };
   }
 
-  async explore(opts: ExploreOptions = {}): Promise<Record<string, unknown>> {
+  async explore(opts: ExploreOptions = {}): Promise<ExploreReport> {
     const mode = opts.mode ?? "guided";
     const edgeBuckets = opts.edgeBuckets ?? "presence";
     const edgePauseMode = opts.edgePauseMode ?? "uniform";
@@ -3703,11 +3778,12 @@ export class Cluster<TNodeName extends string = string> {
         edgePauseMode,
         sancov,
         sancovNodes: nodesList,
-        wantReportHtml: opts.reportHtml !== undefined,
-        wantRepro: opts.reproOut !== undefined || opts.minimizeOut !== undefined,
+        wantReportHtml: opts.wantReportHtml ?? opts.reportHtml !== undefined,
+        wantRepro:
+          opts.wantRepro ?? (opts.reproOut !== undefined || opts.minimizeOut !== undefined),
       });
-      const specDict = reqPayload.spec as Record<string, unknown>;
-      if (specDict && (specDict.corpus_in !== undefined || specDict.corpus_out !== undefined)) {
+      const specDict = reqPayload.spec;
+      if (specDict.corpus_in !== undefined || specDict.corpus_out !== undefined) {
         throw new ClusterError(
           "spec corpus_in and corpus_out are not yet supported with backend='hotbed'; use backend='local'",
         );
@@ -3715,27 +3791,41 @@ export class Cluster<TNodeName extends string = string> {
       if (
         specDict &&
         Array.isArray(specDict.nodes) &&
-        specDict.nodes.some(
-          (n) =>
-            n &&
-            typeof n === "object" &&
-            Array.isArray((n as Record<string, unknown>).mounts) &&
-            ((n as Record<string, unknown>).mounts as unknown[]).length > 0,
-        )
+        specDict.nodes.some((n) => Array.isArray(n.mounts) && n.mounts.length > 0)
       ) {
         throw new ClusterError(
           "local host `mounts` are not supported with backend='hotbed'; use backend='local'",
         );
       }
+      if (
+        specDict &&
+        Array.isArray(specDict.faults) &&
+        specDict.faults.some(
+          (f) => f.kind === "mount_files" || (Array.isArray(f.mounts) && f.mounts.length > 0),
+        )
+      ) {
+        throw new ClusterError(
+          "scripted `mount_files` faults are not supported with backend='hotbed'; use backend='local'",
+        );
+      }
       const hb = new HotbedBackend(opts.hotbedUrl ?? this.hotbedUrl);
-      return hb.explore(specDict, reqPayload.options as Record<string, unknown>, {
-        knownProbes: reqPayload.known_probes as string[],
-        shards: reqPayload.shards as number,
-        override: reqPayload.override as HotbedOverride,
+      return hb.explore(specDict, reqPayload.options, {
+        knownProbes: reqPayload.known_probes,
+        shards: reqPayload.shards,
+        arch: reqPayload.arch,
+        node: reqPayload.node,
+        memBytes: reqPayload.mem_bytes,
+        cpus: reqPayload.cpus,
+        timeoutSeconds: reqPayload.timeout_seconds,
+        wantReportHtml: reqPayload.want_report_html,
+        wantRepro: reqPayload.want_repro,
+        override: reqPayload.override,
         reportOut: opts.reportOut,
         reportHtml: opts.reportHtml,
         reproOut: opts.reproOut ?? opts.minimizeOut,
+        onStarted: opts.onStarted,
         onProgress: opts.onProgress,
+        forwardProgress: opts.forwardProgress,
       });
     }
 
@@ -3799,6 +3889,7 @@ export class Cluster<TNodeName extends string = string> {
       if (this.faults.length > 0) params.faults = this.faults;
       if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
       if (this.triggerProbes.length > 0) params.spec_trigger_probes = [...this.triggerProbes];
+      if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
       if (this.corpusIn !== undefined) params.spec_corpus_in = this.hostPath(this.corpusIn);
       if (this.corpusOut !== undefined) params.spec_corpus_out = this.hostPath(this.corpusOut);
     }
@@ -3851,7 +3942,7 @@ export class Cluster<TNodeName extends string = string> {
       params.sancov_nodes = nodesList;
     }
 
-    return this.grpc.invokeJson("Explore", {
+    return this.grpc.invokeJson<ExploreReport>("Explore", {
       params_json: JSON.stringify(params),
     });
   }

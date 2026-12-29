@@ -14031,7 +14031,11 @@ impl Cluster {
                     open_ro_fhs: BTreeMap::new(),
                     read_set: nk.virtio_fs_prior_read_set.clone(),
                 };
-                crate::virtio_fs::validate_files_state(&dummy, &BTreeSet::new(), None)
+                crate::virtio_fs::validate_files_state(
+                    &dummy,
+                    &std::collections::BTreeSet::new(),
+                    None,
+                )
                     .with_context(|| {
                         format!(
                             "validating prior-boot virtio-fs read set for cluster node {}",

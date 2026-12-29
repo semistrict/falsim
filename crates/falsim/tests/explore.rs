@@ -104,6 +104,7 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -137,6 +138,7 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
         }],
     };
     let spec_path = home_dir.0.join("cluster.json");
@@ -270,6 +272,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
     };
 
     let spec = ClusterSpecFile {
@@ -296,6 +299,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             mk_node("n1", "10.0.0.1", "driver"),
             mk_node("n2", "10.0.0.2", "driver"),
@@ -486,6 +490,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
     };
 
     let corpus_path = home_dir.0.join("corpus.json");
@@ -513,6 +518,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             mk_node("n0", "10.0.0.1", "1"),
             mk_node("n1", "10.0.0.2", "2"),
@@ -691,6 +697,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "driver".into(),
             ip: Some("10.0.0.10".into()),
@@ -724,6 +731,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
         }],
     };
     let spec_path = home_dir.0.join("spec.json");
@@ -938,6 +946,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             NodeSpecFile {
                 name: "svc".into(),
@@ -972,6 +981,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
             },
             NodeSpecFile {
                 name: "drv".into(),
@@ -1006,6 +1016,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
             },
         ],
     };
@@ -1145,6 +1156,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -1178,6 +1190,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
         }],
     };
 
@@ -1389,4 +1402,175 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             "distinct >64-byte invariant IDs must not collide after hashing: id1={id1} id2={id2}"
         );
     }
+}
+
+/// Verifies `falsim cluster explore` with pure-Rust host-compiled declarative
+/// eBPF probes (both spec-inline `ebpf` and CLI `--ebpf <program.json>`)
+/// attached automatically by `falsim-init` before workload start (zero clang,
+/// zero guest loader).
+#[test]
+fn declarative_ebpf_explore_and_cli_flag() {
+    if require_kvm_and_guest().is_none() {
+        return;
+    }
+    let tmp = TempDir::new("decl-ebpf-explore");
+    let home_path = tmp.0.join("home");
+    let spec_path = tmp.0.join("cluster.json");
+    let cli_prog_path = tmp.0.join("sync_probe.json");
+
+    let cli_prog = falsim_trace::ebpf::EbpfSpec::Program(falsim_trace::ebpf::EbpfProgram {
+        name: Some("cli-sync".into()),
+        track_procs: Vec::new(),
+        hooks: vec![falsim_trace::ebpf::EbpfHook {
+            attach: falsim_trace::ebpf::EbpfAttach::Fentry {
+                func: "ksys_sync".into(),
+            },
+            filter: None,
+            ops: vec![
+                falsim_trace::ebpf::EbpfStmt::Inc {
+                    counter: "cli_syncs".into(),
+                    delta: 1,
+                },
+                falsim_trace::ebpf::EbpfStmt::Probe {
+                    name: "ebpf_cli_flag_sync".into(),
+                },
+                falsim_trace::ebpf::EbpfStmt::ProbeMax {
+                    name: "ebpf_cli_flag_sync_max".into(),
+                    value: falsim_trace::ebpf::EbpfExpr::Counter {
+                        name: "cli_syncs".into(),
+                    },
+                },
+            ],
+        }],
+    });
+    fs::write(
+        &cli_prog_path,
+        serde_json::to_string_pretty(&cli_prog).expect("serialize cli ebpf json"),
+    )
+    .expect("write cli ebpf json");
+
+    let spec = ClusterSpecFile {
+        name: "decl-ebpf-explore".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        ebpf: vec![falsim_trace::ebpf::EbpfSpec::Program(
+            falsim_trace::ebpf::EbpfProgram {
+                name: Some("spec-fexit".into()),
+                track_procs: Vec::new(),
+                hooks: vec![falsim_trace::ebpf::EbpfHook {
+                    attach: falsim_trace::ebpf::EbpfAttach::Fexit {
+                        func: "ksys_sync".into(),
+                    },
+                    filter: None,
+                    ops: vec![falsim_trace::ebpf::EbpfStmt::Probe {
+                        name: "ebpf_spec_fexit_sync".into(),
+                    }],
+                }],
+            },
+        )],
+        nodes: vec![NodeSpecFile {
+            name: "n1".into(),
+            ip: Some("10.0.0.1".into()),
+            root: None,
+            root_hash: None,
+            packages: Vec::new(),
+            mounts: Vec::new(),
+            image: None,
+            build: None,
+            entrypoint: None,
+            cwd: None,
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '{\"antithesis_setup\":{\"status\":\"complete\"}}\n' >> /dev/falsim; /falsim/tools/bin/sync; /falsim/tools/bin/sync".into(),
+            ],
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(1),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some("driver".into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_image: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
+            ebpf: Vec::new(),
+        }],
+    };
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
+        .env("FALSIM_HOME", &home_path)
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "guided",
+            "--warm-until-signal",
+            "setup_complete",
+            "--sample-ms",
+            "20",
+            "--branches",
+            "3",
+            "--jobs",
+            "2",
+            "--seed",
+            "9",
+            "--no-warm-cache",
+            "--ebpf",
+        ])
+        .arg(&cli_prog_path)
+        .arg("--json")
+        .arg(&spec_path)
+        .output()
+        .expect("running falsim cluster explore declarative ebpf");
+    assert!(
+        out.status.success(),
+        "declarative explore failed: {:?}\nstderr={}\nstdout={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: ExploreReport =
+        serde_json::from_slice(&out.stdout).expect("parse declarative ExploreReport");
+    assert_eq!(report.verdict, "passed");
+    assert_eq!(report.total_branches, 3);
+    assert!(
+        report.probes.iter().any(|p| p == "ebpf_spec_fexit_sync"),
+        "expected spec-inline eBPF probe across explored branches: {:?}",
+        report.probes
+    );
+    assert!(
+        report.probes.iter().any(|p| p == "ebpf_cli_flag_sync"),
+        "expected CLI --ebpf probe across explored branches: {:?}",
+        report.probes
+    );
+    assert_eq!(
+        report.max_probes.get("ebpf_cli_flag_sync_max"),
+        Some(&2),
+        "expected probe_max=2 across rewound branches: {:?}",
+        report.max_probes
+    );
 }

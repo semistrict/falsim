@@ -146,6 +146,7 @@ fn go_cluster_spec(root_dir: &Path) -> ClusterSpecFile {
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
     };
 
     ClusterSpecFile {
@@ -167,6 +168,7 @@ fn go_cluster_spec(root_dir: &Path) -> ClusterSpecFile {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             make_node("g1", "10.0.0.1", "/bin/go_stress", "driver"),
             make_node("g2", "10.0.0.2", "/bin/go_stripped", "driver"),
@@ -356,6 +358,7 @@ fn syscall_busypoll_yields_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -389,6 +392,7 @@ fn syscall_busypoll_yields_deterministically() {
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
         mounts: Vec::new(),
+        ebpf: Vec::new(),
         }],
     };
 

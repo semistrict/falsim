@@ -20,7 +20,8 @@ use falsim_core::explore::{
     merge_explore_report_files, write_explore_report_atomic,
 };
 use falsim_core::hotbed_backend::{
-    ExecutionBackend, explore_via_hotbed, resolve_hotbed_url,
+    ExecutionBackend, HotbedDispatchOptions, HotbedOverrides, estimate_hotbed_mem_bytes,
+    explore_via_hotbed, parse_hotbed_override, resolve_hotbed_url,
 };
 use falsim_core::{Guest, Home, Keyframes};
 use falsim_trace::cluster::ClusterVerdict;
@@ -209,6 +210,10 @@ pub(crate) struct ClusterRunArgs {
     /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
     #[arg(long, value_name = "N")]
     pub(crate) fork_workers: Option<usize>,
+    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
+    /// every node in the cluster (repeatable).
+    #[arg(long = "ebpf", value_name = "PATH")]
+    pub(crate) ebpf: Vec<PathBuf>,
     #[command(flatten)]
     pub(crate) common: ClusterCommonArgs,
 }
@@ -361,6 +366,30 @@ pub(crate) struct ClusterExploreArgs {
     /// Override `$HOTBED_FALSIM_URL` when `--backend hotbed` is used.
     #[arg(long = "hotbed-url", value_name = "URL")]
     pub(crate) hotbed_url: Option<String>,
+    /// Target architecture (`amd64` or `arm64`) when `--backend hotbed` is used.
+    #[arg(long = "hotbed-arch", value_name = "ARCH")]
+    pub(crate) hotbed_arch: Option<String>,
+    /// Pin execution to a specific Hotbed worker node when `--backend hotbed` is used.
+    #[arg(long = "hotbed-node", value_name = "NODE")]
+    pub(crate) hotbed_node: Option<String>,
+    /// Memory reservation in bytes for each Hotbed shard (`--backend hotbed`).
+    #[arg(long = "hotbed-mem-bytes", value_name = "BYTES")]
+    pub(crate) hotbed_mem_bytes: Option<u64>,
+    /// CPU reservation for each Hotbed shard (`--backend hotbed`).
+    #[arg(long = "hotbed-cpus", value_name = "CPUS")]
+    pub(crate) hotbed_cpus: Option<u32>,
+    /// Whole-shard timeout in seconds when `--backend hotbed` is used.
+    #[arg(long = "hotbed-timeout-seconds", value_name = "SECS")]
+    pub(crate) hotbed_timeout_seconds: Option<u32>,
+    /// Override managed `falsim` binary on Hotbed (JSON, `URL#SHA256`, or `[VERSION,]URL,SHA256`).
+    #[arg(long = "override-falsim", value_name = "SPEC")]
+    pub(crate) override_falsim: Option<String>,
+    /// Override managed guest kernel on Hotbed (JSON, `URL#SHA256`, or `[VERSION,]URL,SHA256`).
+    #[arg(long = "override-kernel", value_name = "SPEC")]
+    pub(crate) override_kernel: Option<String>,
+    /// Override managed guest initrd on Hotbed (JSON, `URL#SHA256`, or `[VERSION,]URL,SHA256`).
+    #[arg(long = "override-initrd", value_name = "SPEC")]
+    pub(crate) override_initrd: Option<String>,
     /// Base RNG seed for deterministic branch generation.
     #[arg(long, default_value_t = 0)]
     pub(crate) seed: u64,
@@ -412,6 +441,10 @@ pub(crate) struct ClusterExploreArgs {
     /// timestamp (repeatable).
     #[arg(long = "trigger-probe", value_name = "NAME")]
     pub(crate) trigger_probes: Vec<String>,
+    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
+    /// every node in the cluster (repeatable).
+    #[arg(long = "ebpf", value_name = "PATH")]
+    pub(crate) ebpf: Vec<PathBuf>,
     /// Evaluate all branches instead of stopping at the first failure.
     #[arg(long)]
     pub(crate) all: bool,
@@ -1380,13 +1413,39 @@ fn build_options(
     })
 }
 
+fn load_cli_ebpf_file(path: &std::path::Path) -> Result<falsim_trace::ebpf::EbpfSpec> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading --ebpf file {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string);
+    if bytes.starts_with(b"\x7fELF") {
+        return Ok(falsim_trace::ebpf::EbpfSpec::Object { name, bytes });
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("--ebpf file {} is neither ELF64 nor UTF-8 JSON", path.display()))?;
+    if let Ok(spec) = serde_json::from_str::<falsim_trace::ebpf::EbpfSpec>(&text) {
+        return Ok(spec);
+    }
+    let mut prog: falsim_trace::ebpf::EbpfProgram = serde_json::from_str(&text)
+        .with_context(|| format!("parsing --ebpf JSON {}", path.display()))?;
+    if prog.name.is_none() {
+        prog.name = name;
+    }
+    Ok(falsim_trace::ebpf::EbpfSpec::Program(prog))
+}
+
 fn cmd_explore(
     home: &Home,
     args: ClusterExploreArgs,
     progress: crate::progress::Format,
 ) -> Result<ExitCode> {
     let backend = ExecutionBackend::resolve(args.backend.as_deref())?;
-    let spec_file = parse_spec_file(&args.spec)?;
+    let mut spec_file = parse_spec_file(&args.spec)?;
+    for path in &args.ebpf {
+        spec_file.ebpf.push(load_cli_ebpf_file(path)?);
+    }
 
     let mut known_probes: Vec<String> = match args.known_probes_file.as_deref() {
         Some(path) => load_known_probes_file(path)?,
@@ -1553,16 +1612,73 @@ fn cmd_explore(
         let url = resolve_hotbed_url(args.hotbed_url.as_deref())?;
         let repro_dest = args.repro_out.as_deref().or(args.minimize_out.as_deref());
         let json_progress = progress == crate::progress::Format::Json;
+        let overrides = HotbedOverrides {
+            falsim: args
+                .override_falsim
+                .as_deref()
+                .map(|raw| parse_hotbed_override(raw, "--override-falsim"))
+                .transpose()?,
+            kernel: args
+                .override_kernel
+                .as_deref()
+                .map(|raw| parse_hotbed_override(raw, "--override-kernel"))
+                .transpose()?,
+            initrd: args
+                .override_initrd
+                .as_deref()
+                .map(|raw| parse_hotbed_override(raw, "--override-initrd"))
+                .transpose()?,
+        };
+        let eff_jobs = args.jobs.unwrap_or(1).max(1);
+        let dispatch = HotbedDispatchOptions {
+            shards: args.shards,
+            arch: args.hotbed_arch.clone(),
+            node: args.hotbed_node.clone(),
+            mem_bytes: Some(
+                args.hotbed_mem_bytes
+                    .unwrap_or_else(|| estimate_hotbed_mem_bytes(&spec_file, eff_jobs)),
+            ),
+            cpus: args.hotbed_cpus.or_else(|| u32::try_from(eff_jobs).ok()),
+            timeout_seconds: args.hotbed_timeout_seconds,
+            overrides: (!overrides.is_empty()).then_some(overrides),
+        };
         let report = explore_via_hotbed(
             &url,
             &spec_file,
             serde_json::Value::Object(options),
             &known_probes,
-            args.shards,
-            None,
+            &dispatch,
             args.report_out.as_deref(),
             args.report_html.as_deref(),
             repro_dest,
+            |ev| {
+                if json_progress {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "started",
+                            "run_id": ev.run_id,
+                            "shards": ev.shards,
+                        })
+                    );
+                } else if !args.json && !ev.run_id.is_empty() {
+                    let placement = ev
+                        .shards
+                        .iter()
+                        .map(|s| format!("shard#{}@{}", s.shard, s.node))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    eprintln!(
+                        "  [hotbed] run {} started ({})",
+                        ev.run_id,
+                        if placement.is_empty() {
+                            "scheduled"
+                        } else {
+                            &placement
+                        }
+                    );
+                }
+            },
             |ev| {
                 if json_progress {
                     eprintln!(
@@ -2289,7 +2405,10 @@ fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
-    let spec_file = parse_spec_file(&args.spec)?;
+    let mut spec_file = parse_spec_file(&args.spec)?;
+    for path in &args.ebpf {
+        spec_file.ebpf.push(load_cli_ebpf_file(path)?);
+    }
     let spec_dir = args
         .spec
         .parent()

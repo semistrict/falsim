@@ -13,12 +13,17 @@ use falsim_trace::cluster::{
     ClusterSpecFile, DockerBuildSpec, FaultSpecFile, LinkSpecFile, NemesisSpecFile,
     NetworkSpecFile, NodeFileSpec, NodeSpecFile,
 };
+use falsim_trace::ebpf::{
+    EbpfAttach, EbpfCmpOp, EbpfCond, EbpfExpr, EbpfHook, EbpfProgram, EbpfSpec, EbpfStmt,
+};
 use falsim_vmm::{ClockSource, CpuModel};
 
 use crate::cluster_grpc::{ServeDefaults, decode_explore_params_spec, decode_start_params_spec};
 use crate::compose::{from_compose_file, parse_compose_str};
 use crate::home::{Guest, Home};
-use crate::hotbed_backend::{HotbedExploreRequest, HotbedOverrides};
+use crate::hotbed_backend::{
+    HotbedExploreRequest, HotbedManagedArtifact, HotbedOverrides, estimate_hotbed_mem_bytes,
+};
 
 fn test_defaults() -> ServeDefaults {
     ServeDefaults {
@@ -110,6 +115,19 @@ fn full_cluster_spec() -> ClusterSpecFile {
         corpus_in: Some(PathBuf::from("/workspace/corpus-in.json")),
         corpus_out: Some(PathBuf::from("/workspace/corpus-out.json")),
         trigger_probes: vec!["raft.append_entries".to_string(), "syscall:fsync".to_string()],
+        ebpf: vec![EbpfSpec::Program(EbpfProgram {
+            name: Some("cluster-prog".to_string()),
+            track_procs: Vec::new(),
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Fentry {
+                    func: "ksys_sync".to_string(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: "ebpf_cluster_sync".to_string(),
+                }],
+            }],
+        })],
         nodes: vec![
             NodeSpecFile {
                 name: "n1".to_string(),
@@ -157,6 +175,36 @@ fn full_cluster_spec() -> ClusterSpecFile {
                     target: "/build/tests".to_string(),
                     read_only: true,
                 }],
+                ebpf: vec![
+                    EbpfSpec::Program(EbpfProgram {
+                        name: Some("node-prog".to_string()),
+                        track_procs: vec!["app".to_string()],
+                        hooks: vec![EbpfHook {
+                            attach: EbpfAttach::Fexit {
+                                func: "ext4_buffered_write_iter".to_string(),
+                            },
+                            filter: Some(EbpfCond::And {
+                                conds: vec![
+                                    EbpfCond::ProcEq {
+                                        name: "app".to_string(),
+                                    },
+                                    EbpfCond::Cmp {
+                                        op: EbpfCmpOp::Gt,
+                                        lhs: EbpfExpr::Retval,
+                                        rhs: EbpfExpr::Int { value: 0 },
+                                    },
+                                ],
+                            }),
+                            ops: vec![EbpfStmt::Probe {
+                                name: "ebpf_node_write".to_string(),
+                            }],
+                        }],
+                    }),
+                    EbpfSpec::Object {
+                        name: Some("raw-obj".to_string()),
+                        bytes: b"\x7fELF\x02\x01\x01\x00".to_vec(),
+                    },
+                ],
             },
             NodeSpecFile {
                 name: "n2".to_string(),
@@ -191,6 +239,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
                 mounts: Vec::new(),
+                ebpf: Vec::new(),
             },
         ],
     }
@@ -302,6 +351,16 @@ x-falsim:
   trigger_probes:
     - raft.append_entries
     - syscall:fsync
+  ebpf:
+    - kind: program
+      name: compose-cluster-ebpf
+      hooks:
+        - attach:
+            kind: fentry
+            func: ksys_sync
+          ops:
+            - kind: probe
+              name: ebpf_compose_sync
 services:
   n1:
     command: ["/bin/app", "--serve"]
@@ -339,6 +398,26 @@ services:
         - source: /workspace/tests
           target: /build/tests
           read_only: true
+      ebpf:
+        - kind: program
+          name: compose-node-ebpf
+          hooks:
+            - attach:
+                kind: fexit
+                func: vfs_write
+              filter:
+                kind: cmp
+                op: gt
+                lhs:
+                  kind: retval
+                rhs:
+                  kind: int
+                  value: 0
+              ops:
+                - kind: probe_max
+                  name: ebpf_write
+                  value:
+                    kind: retval
   n2:
     image: alpine:3.20
     entrypoint: ["/bin/entrypoint"]
@@ -365,6 +444,7 @@ services:
         spec.trigger_probes,
         vec!["raft.append_entries", "syscall:fsync"]
     );
+    assert_eq!(spec.ebpf.len(), 1);
     assert_eq!(spec.network.subnet.as_deref(), Some("10.42.0.0/24"));
     assert_eq!(spec.network.links.len(), 1);
     assert_eq!(spec.faults.len(), 1);
@@ -399,6 +479,7 @@ services:
     assert_eq!(n1.mounts[0].source, PathBuf::from("/workspace/tests"));
     assert_eq!(n1.mounts[0].target, "/build/tests");
     assert!(n1.mounts[0].read_only);
+    assert_eq!(n1.ebpf.len(), 1);
 }
 
 #[test]
@@ -422,6 +503,7 @@ services:
 #[test]
 fn hotbed_explore_request_preserves_full_cluster_spec() {
     let original = full_cluster_spec();
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let req = HotbedExploreRequest {
         spec: original.clone(),
         options: serde_json::json!({
@@ -431,8 +513,19 @@ fn hotbed_explore_request_preserves_full_cluster_spec() {
         }),
         known_probes: vec!["raft.append_entries".to_string()],
         shards: 2,
+        arch: Some("amd64".to_string()),
+        node: Some("ubu1".to_string()),
+        mem_bytes: Some(estimate_hotbed_mem_bytes(&original, 4)),
+        cpus: Some(4),
+        timeout_seconds: Some(600),
+        want_report_html: true,
+        want_repro: true,
         override_spec: Some(HotbedOverrides {
-            falsim: Some("sha-abc123".to_string()),
+            falsim: Some(HotbedManagedArtifact {
+                url: "https://example.test/falsim".to_string(),
+                sha256: sha.to_string(),
+                version: Some("v0.3.0".to_string()),
+            }),
             kernel: None,
             initrd: None,
         }),
@@ -441,6 +534,15 @@ fn hotbed_explore_request_preserves_full_cluster_spec() {
     let round_tripped: ClusterSpecFile =
         serde_json::from_value(serialized["spec"].clone()).expect("round-trip Hotbed spec");
     assert_eq!(round_tripped, original);
+    assert_eq!(serialized["arch"], "amd64");
+    assert_eq!(serialized["node"], "ubu1");
+    assert_eq!(serialized["cpus"], 4);
+    assert_eq!(serialized["timeout_seconds"], 600);
+    assert_eq!(serialized["want_report_html"], true);
+    assert_eq!(serialized["want_repro"], true);
+    assert_eq!(serialized["override"]["falsim"]["sha256"], sha);
+    assert_eq!(serialized["override"]["falsim"]["url"], "https://example.test/falsim");
+    assert!(serialized.get("override_spec").is_none());
 }
 
 #[test]

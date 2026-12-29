@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: falsim
+Version: 0.3.0
+Summary: Async gRPC cluster SDK, assertions, and test marks for Falsim
+License-Expression: MIT
+Project-URL: Repository, https://github.com/semistrict/falsim
+Requires-Python: >=3.10
+Requires-Dist: grpclib>=0.4.7
+Requires-Dist: protobuf>=7.36.2

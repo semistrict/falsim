@@ -844,7 +844,9 @@ fn selftest_spec(guest: &Guest) -> Spec {
             disk_mount: None,
             root_blk: false,
             virtio_mounts: Vec::new(),
+            ebpf: Vec::new(),
         },
+        ebpf_objects: Vec::new(),
     }
 }
 

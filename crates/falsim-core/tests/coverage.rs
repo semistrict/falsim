@@ -110,6 +110,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -143,6 +144,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
             mounts: Vec::new(),
+            ebpf: Vec::new(),
         }],
     }
 }

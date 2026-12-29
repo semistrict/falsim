@@ -174,20 +174,22 @@ builds it the same on every machine.
 
 ## ebpf-direct-io
 
-A kernel-level `O_DIRECT` invariant checker built with Rust (`libbpf-rs` and
-`libbpf-cargo`), CO-RE eBPF, and Falsim's `/dev/falsim-cov` BPF kfunc bridge
-([`sdk/c/falsim-bpf.h`](../sdk/c/falsim-bpf.h)). A Rust storage service writes
-aligned 4 KiB blocks to an ext4 disk with `O_DIRECT`; a fallback bug omits
-`O_DIRECT` and writes through the Linux page cache. A pair of `fentry` BPF
-programs attached once via a typed `libbpf-rs` skeleton before `setup_complete`
-tracks fsync progress (`bpf_falsim_probe`, `bpf_falsim_probe_max`,
-`bpf_falsim_state_set`) and fails the branch via `bpf_falsim_fail_buf` whenever
-`generic_perform_write` fires for the guarded worker.
+A kernel-level `O_DIRECT` invariant checker written directly in TypeScript with
+`defineWorkload` and Falsim's built-in Drizzle-style `falsim/ebpf` DSL
+(`defineEbpf`, `fentry`, `fexit`, `eq`, `gt`, `and`, zero C eBPF code, zero
+`clang`/LLVM, zero `libbpf`, and zero guest loader). A Python storage worker
+writes page-aligned 4 KiB blocks to an ext4 VirtIO-blk disk with `O_DIRECT`; a
+fallback bug omits `O_DIRECT` and writes through the Linux page cache. Falsim
+compiles the declarative `fentry("ext4_sync_file")` and
+`fexit("generic_perform_write")` hooks on the host in pure Rust and attaches
+them in `falsim-init` before the guest process starts, tracking fsync progress
+(`probe`, `probeMax`, state slots) and failing the branch synchronously via
+`fail(...)` whenever a buffered write fires.
 
 ```console
-$ python3 ebpf-direct-io/run.py --mode bug              # catches the O_DIRECT violation
-$ python3 ebpf-direct-io/run.py --mode buggify --branches 16
-$ python3 ebpf-direct-io/run.py --mode fix --branches 4
+$ npx falsim explore ebpf-direct-io/index.ts --case bug                   # catches the O_DIRECT violation
+$ npx falsim explore ebpf-direct-io/index.ts --case buggify --branches 16 --buggify
+$ npx falsim explore ebpf-direct-io/index.ts --case fix --branches 4
 ```
 
 See [`ebpf-direct-io/README.md`](ebpf-direct-io/README.md).

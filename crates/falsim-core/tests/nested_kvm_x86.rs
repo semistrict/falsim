@@ -154,6 +154,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![
             NodeSpecFile {
                 name: "l1".into(),
@@ -188,6 +189,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
                 mounts: Vec::new(),
+        ebpf: Vec::new(),
             },
             NodeSpecFile {
                 name: "peer".into(),
@@ -222,6 +224,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
                 mounts: Vec::new(),
+        ebpf: Vec::new(),
             },
         ],
     }
@@ -662,6 +665,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "l1".into(),
             ip: Some("10.0.0.1".into()),
@@ -699,6 +703,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
             mounts: Vec::new(),
+        ebpf: Vec::new(),
         }],
     };
 
