@@ -13,7 +13,7 @@
 
 import assert from "node:assert/strict";
 import { Cluster, defineWorkload } from "falsim";
-import { compose, type ServiceName } from "./jepsen_nats/compose.falsim.ts";
+import compose, { type ServiceName } from "./jepsen_nats/compose.yaml";
 
 interface JepsenFaultCmd {
   op: string;

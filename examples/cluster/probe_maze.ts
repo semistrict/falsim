@@ -9,7 +9,7 @@
  */
 
 import { defineWorkload } from "falsim";
-import { compose } from "./probe_maze/compose.falsim.ts";
+import compose from "./probe_maze/compose.yaml";
 
 export default defineWorkload((args) => {
   const depth =

@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { defineWorkload, inspect } from "falsim";
-import { compose, type ServiceName } from "./inspect_tcp_ssh/compose.falsim.ts";
+import compose, { type ServiceName } from "./inspect_tcp_ssh/compose.yaml";
 
 export default defineWorkload({
   compose,

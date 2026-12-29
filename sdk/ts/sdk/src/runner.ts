@@ -9,13 +9,13 @@ import { pathToFileURL } from "node:url";
 
 import { Cluster, type ExploreOptions } from "./cluster.js";
 import { codegenComposeFile } from "./compose-codegen.js";
+import { registerComposeImportHook } from "./compose-loader.js";
 import type { NodeHandle } from "./node.js";
 import { ClusterError } from "./types.js";
 import {
   composeInputPath,
   hasTopology,
   isComposeRef,
-  isComposeSchema,
   isDefinedWorkload,
   workloadToClusterOptions,
   type AnyWorkloadDefinition,
@@ -111,6 +111,7 @@ function boolFlag(flags: Record<string, string | boolean>, key: string): boolean
 
 /** Dynamically imports a workload `.ts` / `.mts` / `.js` / `.mjs` module. */
 export async function loadWorkloadModule(filePath: string): Promise<DefinedWorkload> {
+  registerComposeImportHook();
   const abs = path.resolve(filePath);
   if (!fs.existsSync(abs)) {
     throw new ClusterError(`workload file not found: ${abs}`);
@@ -226,10 +227,9 @@ export async function configureClusterFromWorkload(
     const resolved = cluster.hostPath(composePath);
     const conv = await cluster.fromCompose(composePath);
     const spec = conv.spec as Record<string, unknown>;
-    const refOverrides =
-      isComposeRef(composeDef.compose) || isComposeSchema(composeDef.compose)
-        ? composeDef.compose.overrides
-        : undefined;
+    const refOverrides = isComposeRef(composeDef.compose)
+      ? composeDef.compose.overrides
+      : undefined;
     applyServiceOverrides(cluster, spec, refOverrides);
     applyServiceOverrides(cluster, spec, composeDef.services);
     if (composeDef.name) {
@@ -534,8 +534,8 @@ export async function runCli(
           "Usage: falsim codegen <compose.yaml> [OPTIONS]",
           "",
           "Options:",
-          "  --out <FILE>         Output TypeScript path (default: <stem>.falsim.ts)",
-          "  --sdk-import <MOD>   Import specifier for ComposeSchema (default: falsim)",
+          "  --out <FILE>         Output declaration path (default: <stem>.d.<ext>.ts)",
+          "  --sdk-import <MOD>   Import specifier for ComposeFile (default: falsim)",
           "  --check              Exit non-zero if generated output differs from disk",
           "  -h, --help           Show this help",
           "",

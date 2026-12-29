@@ -38,6 +38,10 @@
     "./runner": {
       "types": "./sdk/host/runner.d.ts",
       "import": "./sdk/host/runner.js"
+    },
+    "./register": {
+      "types": "./sdk/host/register.d.ts",
+      "import": "./sdk/host/register.js"
     }
   },
   "main": "./sdk/host/index.js",

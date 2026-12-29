@@ -13,7 +13,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { defineWorkload, type NodeHandle } from "falsim";
-import { compose, type ServiceName } from "./scroll_jank/compose.falsim.ts";
+import compose, { type ServiceName } from "./scroll_jank/compose.yaml";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..");

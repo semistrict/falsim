@@ -351,7 +351,7 @@ Declare single-node, multi-node, or Docker Compose workloads and run them
 directly via the CLI:
 
 ```sh
-# Generate typed service names and ports from a Docker Compose file
+# Generate a typed .d.yaml.ts declaration for direct `import compose from "./compose.yaml"`
 npx falsim codegen examples/cluster/umami_playwright/compose.yaml
 
 # Run a declarative TypeScript workload

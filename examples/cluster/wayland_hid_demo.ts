@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload } from "falsim";
-import { compose } from "./wayland_hid/compose.falsim.ts";
+import compose from "./wayland_hid/compose.yaml";
 
 export default defineWorkload({
   compose,

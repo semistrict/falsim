@@ -158,6 +158,8 @@ export {
   type ComposeServiceMeta,
 } from "./compose-codegen.js";
 
+export { registerComposeImportHook } from "./compose-loader.js";
+
 export {
   COMPOSE_BRAND,
   WORKLOAD_BRAND,
@@ -168,15 +170,13 @@ export {
   defineNode,
   defineWorkload,
   isComposeRef,
-  isComposeSchema,
   isDefinedWorkload,
   readRelativeFile,
   resolveRelativePath,
   type AnyWorkloadDefinition,
+  type ComposeFile,
   type ComposeInput,
   type ComposeRef,
-  type ComposeSchema,
-  type ComposeServiceSchema,
   type ComposeWorkload,
   type CustomWorkload,
   type DefinedWorkload,

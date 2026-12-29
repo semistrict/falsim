@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload, type Cluster } from "falsim";
-import { compose, type ServiceName } from "./umami_playwright/compose.falsim.ts";
+import compose, { type ServiceName } from "./umami_playwright/compose.yaml";
 
 const SPECS = [
   "create_website",

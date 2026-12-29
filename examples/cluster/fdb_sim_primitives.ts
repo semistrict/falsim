@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { defineWorkload } from "falsim";
-import { compose } from "./fdb_sim_primitives/compose.falsim.ts";
+import compose from "./fdb_sim_primitives/compose.yaml";
 
 export default defineWorkload({
   compose,

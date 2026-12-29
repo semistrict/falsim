@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Cluster, defineWorkload } from "falsim";
-import { compose, type ServiceName } from "./foundationdb/compose.falsim.ts";
+import compose, { type ServiceName } from "./foundationdb/compose.yaml";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..");
