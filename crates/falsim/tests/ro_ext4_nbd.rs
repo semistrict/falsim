@@ -94,17 +94,19 @@ fn find_static_busybox() -> Option<PathBuf> {
 
 fn build_ext4_rootfs(dir: &Path, mkfs: &Path, busybox: &Path) -> PathBuf {
     let root_tree = dir.join("tree");
-    fs::create_dir_all(root_tree.join("bin")).unwrap();
-    fs::create_dir_all(root_tree.join("etc")).unwrap();
+    fs::create_dir_all(root_tree.join("bin")).expect("create bin dir");
+    fs::create_dir_all(root_tree.join("etc")).expect("create etc dir");
     for d in ["dev", "proc", "sys", "tmp", "run", "data"] {
-        fs::create_dir_all(root_tree.join(d)).unwrap();
+        fs::create_dir_all(root_tree.join(d)).expect("create mountpoint dir");
     }
     let dst_bb = root_tree.join("bin/busybox");
-    fs::copy(busybox, &dst_bb).unwrap();
+    fs::copy(busybox, &dst_bb).expect("copy busybox");
     for applet in ["sh", "cat", "echo", "mkdir", "touch", "sync", "ls", "grep", "head", "wc", "sleep"] {
-        std::os::unix::fs::symlink("busybox", root_tree.join("bin").join(applet)).unwrap();
+        std::os::unix::fs::symlink("busybox", root_tree.join("bin").join(applet))
+            .expect("symlink busybox applet");
     }
-    fs::write(root_tree.join("etc/marker.txt"), "immutable-ext4-root-ok\n").unwrap();
+    fs::write(root_tree.join("etc/marker.txt"), "immutable-ext4-root-ok\n")
+        .expect("write marker file");
 
     let img_path = dir.join("rootfs.ext4");
     let status = Command::new(mkfs)
@@ -203,8 +205,8 @@ fn serve_nbd_conn(mut stream: std::os::unix::net::UnixStream, data: &[u8]) {
         if stream.read_exact(&mut hdr).is_err() {
             return;
         }
-        let opt = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
-        let len = u32::from_be_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let opt = u32::from_be_bytes(hdr[8..12].try_into().expect("4 bytes"));
+        let len = u32::from_be_bytes(hdr[12..16].try_into().expect("4 bytes")) as usize;
         let mut payload = vec![0u8; len];
         if stream.read_exact(&mut payload).is_err() {
             return;
@@ -237,14 +239,14 @@ fn serve_nbd_conn(mut stream: std::os::unix::net::UnixStream, data: &[u8]) {
         if stream.read_exact(&mut req).is_err() {
             return;
         }
-        let magic = u32::from_be_bytes(req[0..4].try_into().unwrap());
+        let magic = u32::from_be_bytes(req[0..4].try_into().expect("4 bytes"));
         if magic != NBD_REQ_MAGIC {
             return;
         }
-        let cmd = u16::from_be_bytes(req[6..8].try_into().unwrap());
+        let cmd = u16::from_be_bytes(req[6..8].try_into().expect("2 bytes"));
         let handle = &req[8..16];
-        let offset = u64::from_be_bytes(req[16..24].try_into().unwrap()) as usize;
-        let len = u32::from_be_bytes(req[24..28].try_into().unwrap()) as usize;
+        let offset = u64::from_be_bytes(req[16..24].try_into().expect("8 bytes")) as usize;
+        let len = u32::from_be_bytes(req[24..28].try_into().expect("4 bytes")) as usize;
         match cmd {
             NBD_CMD_READ => {
                 let mut rep = [0u8; 16];
@@ -335,7 +337,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         echo PASS_ALL";
 
     // 1. Local immutable .ext4 file on /dev/pmem0 + writable /data virtio-blk.
-    let home_pmem = Home::at(tmp.0.join("home-pmem")).unwrap();
+    let home_pmem = Home::at(tmp.0.join("home-pmem")).expect("create pmem home");
     let spec_pmem = ClusterSpecFile {
         name: "ext4-pmem".into(),
         network: NetworkSpecFile::default(),
@@ -354,7 +356,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         faults: Vec::new(),
         nemesis: None,
     };
-    let spec_pmem_json = serde_json::to_string(&spec_pmem).unwrap();
+    let spec_pmem_json = serde_json::to_string(&spec_pmem).expect("serialize pmem spec");
     let opts = ClusterRunOptions {
         seed: 7,
         schedule: 0,
@@ -395,7 +397,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
 
     // 2. Read-only ext4 over nbd+unix:// (virtio-blk "falsim-root") + writable /data ("falsum-vda").
     let nbd = MockNbdServer::start(&tmp.0, Arc::new(ext4_bytes));
-    let home_nbd = Home::at(tmp.0.join("home-nbd")).unwrap();
+    let home_nbd = Home::at(tmp.0.join("home-nbd")).expect("create nbd home");
     let pinned_hash = format!("cladefs:test/rootfs@1:{hash_before}");
     let spec_nbd = ClusterSpecFile {
         name: "ext4-nbd".into(),
@@ -415,7 +417,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         faults: Vec::new(),
         nemesis: None,
     };
-    let spec_nbd_json = serde_json::to_string_pretty(&spec_nbd).unwrap();
+    let spec_nbd_json = serde_json::to_string_pretty(&spec_nbd).expect("serialize nbd spec");
     let prepared_nbd =
         prepare_cluster(&home_nbd, &guest, &spec_nbd, &tmp.0, &spec_nbd_json, &opts)
             .expect("prepare ext4 nbd cluster");
@@ -435,15 +437,17 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
     assert!(replay_nbd.identical, "ext4 nbd replay diverged: {replay_nbd:?}");
 
     // Backing ext4 image bytes must remain 100% untouched.
-    let hash_after = blake3::hash(&fs::read(&ext4_path).unwrap()).to_hex().to_string();
+    let hash_after = blake3::hash(&fs::read(&ext4_path).expect("re-read ext4"))
+        .to_hex()
+        .to_string();
     assert_eq!(hash_before, hash_after, "backing ext4 image was mutated");
 
     // 3. Sharded CLI explore (0/2 and 1/2) over nbd+unix:// + --progress json +
     // --known-probes-file + --coverage-out + `falsim cluster merge-reports`.
     let spec_nbd_path = tmp.0.join("spec-nbd.json");
-    fs::write(&spec_nbd_path, &spec_nbd_json).unwrap();
+    fs::write(&spec_nbd_path, &spec_nbd_json).expect("write spec-nbd.json");
     let probes_path = tmp.0.join("known-probes.json");
-    fs::write(&probes_path, r#"["never_hit_probe"]"#).unwrap();
+    fs::write(&probes_path, r#"["never_hit_probe"]"#).expect("write known-probes.json");
 
     let falsim_bin = env!("CARGO_BIN_EXE_falsim");
     let mut shard_reports = Vec::new();
