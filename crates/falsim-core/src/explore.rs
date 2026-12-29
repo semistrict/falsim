@@ -2184,10 +2184,14 @@ impl WarmCluster {
             // `observer` so both lifecycle tracking (#1560) and divergence
             // diffing (#1552) observe the exact branching fault, enforcing the
             // effective trial/budget wall deadline on any lazy restart template
-            // boot before mutating cluster state.
+            // boot before mutating cluster state. Filter faults against
+            // `branch.fault_window.end` at the actual cluster virtual time here
+            // (and identically in `record_failing_lineage`) so legacy recorded
+            // `ApplyBranch` replays stay bit-for-bit unchanged (#8281, #8288).
+            let effective_branch = filter_branch_for_quiesce(branch, self.cluster.cluster_ns());
             if let Some(timed_out) = self
                 .cluster
-                .branch_in_place_observed_with_deadline(branch, &mut observer, deadline)?
+                .branch_in_place_observed_with_deadline(&effective_branch, &mut observer, deadline)?
             {
                 outcome = Some(timed_out);
                 break;
@@ -4301,6 +4305,7 @@ fn normalize_seed_lineage(
     let fault_end = template.fault_window.end;
     let mut prev_raw = 0u64;
     let mut prev_rebased = current_root_ns;
+    let mut saw_delayed_crash = false;
     let mut out = Vec::with_capacity(lineage.len());
     for (idx, step) in lineage.iter().enumerate() {
         if idx > 0 && step.from_ns < prev_raw {
@@ -4311,6 +4316,12 @@ fn normalize_seed_lineage(
             return None;
         }
         if template.nemesis.is_none() && step.nemesis {
+            return None;
+        }
+        // Reject seeds that turn nemesis off after an earlier step queued a
+        // delayed Crash, because removing `switch.config.nemesis` would drop
+        // `max_crashed` enforcement before the pending crash fires (#8289).
+        if saw_delayed_crash && !step.nemesis {
             return None;
         }
         let rebased_from = if idx == 0 {
@@ -4353,6 +4364,9 @@ fn normalize_seed_lineage(
                 template.nemesis.as_ref(),
                 edge_pause_adaptive,
             )?;
+            if matches!(rf, BranchFault::Crash { .. }) {
+                saw_delayed_crash = true;
+            }
             rebased_delayed.push((*delay_ns, rf));
         }
         prev_rebased = rebased_from;
@@ -10389,6 +10403,71 @@ fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchCon
     b
 }
 
+/// Filters immediate and delayed branch faults against `branch.fault_window.end`
+/// at the actual pause timestamp `at_ns` before applying or recording a branch,
+/// keeping new exploration runs strictly outside the recovery tail while
+/// leaving legacy recorded `ApplyBranch` replays bit-for-bit untouched (#8288).
+fn filter_branch_for_quiesce(branch: &BranchConfig, at_ns: u64) -> BranchConfig {
+    let fault_end = branch.fault_window.end;
+    if fault_end == u64::MAX || (branch.faults.is_empty() && branch.delayed_faults.is_empty()) {
+        return branch.clone();
+    }
+    let mut out = branch.clone();
+    if at_ns >= fault_end {
+        out.faults.clear();
+        out.delayed_faults.clear();
+        return out;
+    }
+    out.faults = branch
+        .faults
+        .iter()
+        .filter_map(|kind| match kind {
+            FaultKind::ClogNode {
+                node,
+                until_ns,
+                mode,
+            } => {
+                let clamped = (*until_ns).min(fault_end);
+                (clamped > at_ns).then_some(FaultKind::ClogNode {
+                    node: *node,
+                    until_ns: clamped,
+                    mode: *mode,
+                })
+            }
+            other => Some(other.clone()),
+        })
+        .collect();
+    out.delayed_faults = branch
+        .delayed_faults
+        .iter()
+        .filter_map(|(delay_ns, kind)| {
+            let fire_ns = at_ns.saturating_add(*delay_ns);
+            if fire_ns >= fault_end {
+                return None;
+            }
+            match kind {
+                FaultKind::ClogNode {
+                    node,
+                    until_ns,
+                    mode,
+                } => {
+                    let clamped = (*until_ns).min(fault_end);
+                    (clamped > fire_ns).then_some((
+                        *delay_ns,
+                        FaultKind::ClogNode {
+                            node: *node,
+                            until_ns: clamped,
+                            mode: *mode,
+                        },
+                    ))
+                }
+                other => Some((*delay_ns, other.clone())),
+            }
+        })
+        .collect();
+    out
+}
+
 /// Returns `true` only when a recorded failure's verdict reproduces the exact
 /// failure observed during exploration (matching failing node set, assertions,
 /// exit statuses, and stop failure reasons rather than merely checking
@@ -10505,7 +10584,8 @@ fn record_failing_lineage(
                 }
             }
             let branch = lineage_step_branch(branch_template, step);
-            session.branch_in_place(&branch)?;
+            let effective = filter_branch_for_quiesce(&branch, session.cluster_ns());
+            session.branch_in_place(&effective)?;
         }
     }
     if !stopped {
@@ -17127,6 +17207,68 @@ mod tests {
             normalize_seed_lineage(&hit_driver, 20_000_000, 20_000_000, 2, &driver_template, false)
                 .is_none()
         );
+        // Reject delayed Crash followed by a step that turns nemesis off (#8289).
+        let mut delayed_crash_step = step(20_000_000, 1, true, vec![BranchFault::Crash { node: 0 }]);
+        delayed_crash_step
+            .delayed_faults
+            .push((20_000_000, BranchFault::Crash { node: 1 }));
+        let disable_nemesis_step = step(25_000_000, 2, false, vec![]);
+        assert!(
+            normalize_seed_lineage(
+                &[delayed_crash_step.clone(), disable_nemesis_step],
+                20_000_000,
+                20_000_000,
+                2,
+                &permissive_template,
+                false,
+            )
+            .is_none()
+        );
+        let keep_nemesis_step = step(25_000_000, 2, true, vec![]);
+        assert!(
+            normalize_seed_lineage(
+                &[delayed_crash_step, keep_nemesis_step],
+                20_000_000,
+                20_000_000,
+                2,
+                &permissive_template,
+                false,
+            )
+            .is_some()
+        );
+
+        // `filter_branch_for_quiesce` drops delayed faults crossing
+        // `fault_window.end` at actual pause time without changing VMM
+        // `ApplyBranch` replay semantics (#8288).
+        let branch_with_delayed = BranchConfig {
+            fault_window: 0..900_000_000,
+            faults: vec![FaultKind::ClogNode {
+                node: 0,
+                until_ns: 950_000_000,
+                mode: ClogMode::All,
+            }],
+            delayed_faults: vec![
+                (20_000_000, FaultKind::Heal),
+                (10_000_000, FaultKind::Pause { node: 0 }),
+            ],
+            ..BranchConfig::default()
+        };
+        let filtered = filter_branch_for_quiesce(&branch_with_delayed, 880_000_000);
+        assert_eq!(
+            filtered.faults,
+            vec![FaultKind::ClogNode {
+                node: 0,
+                until_ns: 900_000_000,
+                mode: ClogMode::All,
+            }]
+        );
+        assert_eq!(
+            filtered.delayed_faults,
+            vec![(10_000_000, FaultKind::Pause { node: 0 })]
+        );
+        let past_quiesce = filter_branch_for_quiesce(&branch_with_delayed, 900_000_000);
+        assert!(past_quiesce.faults.is_empty());
+        assert!(past_quiesce.delayed_faults.is_empty());
 
         // Live Search:
         // - Flat mode ignores seed_lineages and runs fresh roots only (#8269).
