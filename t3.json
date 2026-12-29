@@ -1,0 +1,27 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Dev UI",
+      "command": "pnpm --dir ui dev",
+      "icon": "play",
+      "stopOnSettle": true
+    },
+    {
+      "name": "Build UI",
+      "command": "pnpm --dir ui build",
+      "icon": "build"
+    },
+    {
+      "name": "Check Changed",
+      "command": "python3 tools/check-changed.py --compact",
+      "icon": "test"
+    },
+    {
+      "name": "Setup Worktree",
+      "command": "node tools/setup-worktree.mjs",
+      "icon": "configure",
+      "runOnWorktreeCreate": true
+    }
+  ]
+}
