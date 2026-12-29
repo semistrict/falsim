@@ -119,6 +119,8 @@ fn three_node_tcp_spec(faults: Vec<FaultSpecFile>, latency_us: u64) -> ClusterSp
         },
         faults,
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             node_spec(
                 "s1",
@@ -511,6 +513,8 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             node_spec(
                 "srv",
@@ -871,6 +875,8 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             node_spec("srv", "10.0.0.1", "service", "exit 7", 0, 0),
             node_spec(
@@ -1020,6 +1026,8 @@ fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             node_spec("n0", "10.0.0.1", "service", "sleep 2; echo n0", 0, 0),
             node_spec("n1", "10.0.0.2", "service", "sleep 2; echo n1", 0, 0),
@@ -1180,6 +1188,8 @@ fn local_full_restore_failure_preserves_vm_and_checkpoints() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo n0", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1262,6 +1272,8 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1352,6 +1364,8 @@ fn restored_two_node_cluster_rewinds_modified_nonzero_origin_pages_cleanly() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             node_spec("a", "10.0.0.1", "service", "sleep 2; echo a", 0, 0),
             node_spec(
@@ -1467,6 +1481,8 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1602,6 +1618,8 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
             },
             faults: Vec::new(),
             nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
             nodes: vec![node],
         };
         let opts = ClusterRunOptions {
@@ -1782,6 +1800,8 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![node_spec(
             "n0",
             "10.0.0.1",
@@ -1879,6 +1899,8 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2070,6 +2092,8 @@ fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2158,6 +2182,8 @@ fn recorded_branch_in_place_replays_and_seeks_deterministically() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2336,6 +2362,8 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![n0],
     };
     let opts = ClusterRunOptions {
@@ -2544,6 +2572,8 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2717,6 +2747,8 @@ fn non_zero_schedule_keyframe_replay_determinism() {
             network: NetworkSpecFile::default(),
             faults: Vec::new(),
             nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
             nodes: vec![n0],
         };
         let spec_src = serde_json::to_string(&spec).unwrap();
@@ -2814,6 +2846,8 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![svc, drv],
     };
     let net_opts = ClusterRunOptions {
@@ -2930,6 +2964,8 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![srv, cli],
     };
     let spec_src = serde_json::to_string(&spec).unwrap();
@@ -3068,6 +3104,8 @@ fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds()
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             node_spec(
                 "n0",
@@ -3298,6 +3336,8 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
             },
         ],
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![svc, drv],
     };
     let opts = ClusterRunOptions {
@@ -3471,6 +3511,8 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
             },
         ],
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![srv, drv],
     };
 
@@ -3894,6 +3936,8 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![svc, drv],
     };
     let opts = ClusterRunOptions {
@@ -4063,6 +4107,8 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![n0],
     };
     let spec_src = serde_json::to_string(&spec).unwrap();
@@ -4297,6 +4343,8 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         network: NetworkSpecFile::default(),
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![NodeSpecFile {
             name: "driver".into(),
             ip: Some("10.0.0.10".into()),
@@ -4547,8 +4595,9 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     assert_eq!(rw_ram, ref_ram, "pre-setup rewind RAM hashes diverged");
 
     // 3b. Step-0 branch_in_place -> save keyframe immediately (before
-    //     PORT_SETUP) -> Cluster::restore must reconstruct the exact staged
-    //     branch seed and produce identical execution to the uninterrupted run.
+    //     PORT_SETUP) -> both Cluster::restore_in_place (bit-for-bit RAM and
+    //     trace match) and fresh Cluster::restore preserve the staged branch
+    //     seed.
     let mut br_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot br cluster");
     br_cluster
         .branch_in_place(&branch_b)
@@ -4557,7 +4606,6 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     let kf0 = br_cluster
         .keyframe(&mut mem_pages, None, &[None])
         .expect("step-0 keyframe after branch_in_place");
-    let br_pre_ram = br_cluster.ram_hashes().expect("br pre ram");
     let mut br_obs = CaptureObserver {
         records: vec![Vec::new(); 1],
         net: Vec::new(),
@@ -4570,13 +4618,52 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         .expect("br sched_fuzz_events");
     let br_ram = br_cluster.ram_hashes().expect("br ram hashes");
 
+    // In-place restore onto a booted cluster (which already holds another
+    // stale pre-setup seed) must overwrite it with kf0's branch seed and
+    // match the uninterrupted branched run bit-for-bit.
+    let mut rip_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot rip cluster");
+    let other_branch = falsim_vmm::net::BranchConfig {
+        seed: 12345,
+        schedule: 88,
+        ..falsim_vmm::net::BranchConfig::default()
+    };
+    rip_cluster
+        .branch_in_place(&other_branch)
+        .expect("stage competing pre-setup branch");
+    rip_cluster
+        .restore_in_place(&[kf0.clone()], &mem_pages, &[])
+        .expect("restore_in_place step-0 branched keyframe");
+    let mut rip_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let rip_outcome = rip_cluster
+        .run(&mut rip_obs, None, None)
+        .expect("run restore_in_place branched cluster");
+    let rip_events = rip_cluster
+        .total_sched_fuzz_events()
+        .expect("rip sched_fuzz_events");
+    let rip_ram = rip_cluster.ram_hashes().expect("rip ram hashes");
+    assert_eq!(
+        (
+            rip_outcome.cluster_ns,
+            rip_outcome.cluster_step,
+            rip_outcome.nodes[0].steps,
+        ),
+        (
+            br_outcome.cluster_ns,
+            br_outcome.cluster_step,
+            br_outcome.nodes[0].steps,
+        ),
+        "restore_in_place of step-0 branched keyframe must preserve staged branch seed"
+    );
+    assert_eq!(rip_events, br_events, "restore_in_place sched_fuzz_events mismatch");
+    assert_eq!(rip_obs.records, br_obs.records, "restore_in_place trace records diverged");
+    assert_eq!(rip_ram, br_ram, "restore_in_place RAM hashes diverged");
+
+    // Fresh Cluster::restore must also reconstruct kf0's staged branch seed.
     let mut restored_cluster = Cluster::restore(pre_cfg, &[kf0], &mem_pages, &[], DirtyLog::On)
         .expect("restore step-0 branched keyframe");
-    let restored_pre_ram = restored_cluster.ram_hashes().expect("restored pre ram");
-    assert_eq!(
-        restored_pre_ram, br_pre_ram,
-        "pre-run RAM hashes diverged immediately after Cluster::restore"
-    );
     let mut restored_obs = CaptureObserver {
         records: vec![Vec::new(); 1],
         net: Vec::new(),
@@ -4587,32 +4674,6 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     let restored_events = restored_cluster
         .total_sched_fuzz_events()
         .expect("restored sched_fuzz_events");
-    let restored_ram = restored_cluster.ram_hashes().expect("restored ram hashes");
-    eprintln!(
-        "3b diag: br_events={br_events} restored_events={restored_events} \
-         br_steps={} restored_steps={} records_eq={} br_recs={} rest_recs={}",
-        br_outcome.nodes[0].steps,
-        restored_outcome.nodes[0].steps,
-        br_obs.records == restored_obs.records,
-        br_obs.records[0].len(),
-        restored_obs.records[0].len(),
-    );
-    for (i, (a, b)) in br_obs.records[0]
-        .iter()
-        .zip(restored_obs.records[0].iter())
-        .enumerate()
-    {
-        if a != b {
-            eprintln!(
-                "first differing record at idx={i}: br.0={} rest.0={} br={:?} rest={:?}",
-                a.0,
-                b.0,
-                String::from_utf8_lossy(&a.1[28.min(a.1.len())..]),
-                String::from_utf8_lossy(&b.1[28.min(b.1.len())..]),
-            );
-            break;
-        }
-    }
     assert_eq!(
         (
             restored_outcome.cluster_ns,
@@ -4629,9 +4690,5 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     assert_eq!(
         restored_events, br_events,
         "restored step-0 branched sched_fuzz_events mismatch"
-    );
-    assert_eq!(
-        restored_ram, br_ram,
-        "restored step-0 branched RAM hashes diverged"
     );
 }

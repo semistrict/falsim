@@ -31,6 +31,7 @@
 //! and an active site fires on a share of its calls.
 
 pub mod cov;
+pub use cov::{STATE_SLOTS, state_clear, state_tag, state_tag_str};
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};

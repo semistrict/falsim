@@ -151,6 +151,8 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             NodeSpecFile {
                 name: "l1".into(),
@@ -654,6 +656,8 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![NodeSpecFile {
             name: "l1".into(),
             ip: Some("10.0.0.1".into()),

@@ -135,6 +135,23 @@ pub const HDR_EDGE_PAUSES: usize = 104;
 /// on cold edges `count <= 4`, decaying on warm/hot loops and skipping
 /// saturated edges `count == 255`).
 pub const HDR_EDGE_PAUSE_MODE: usize = 112;
+/// Number of zero-exit semantic state slots in the coverage region header.
+/// Guests tag distributed protocol phases (for example Draining, Fencing,
+/// Leader, Recovering) via `falsim_sdk::state_tag(slot, value)` with a plain
+/// shared-memory store (zero VM exits), and guided exploration hashes both
+/// per-node state values and simultaneous cross-node state pairs into
+/// high-signal coverage features.
+pub const STATE_SLOTS: usize = 32;
+/// Per-slot active flags (`STATE_SLOTS` independent bytes at offset 128..160,
+/// `0` = inactive, `1` = active). Using one byte per slot lets multiple guest
+/// processes across C, Rust, and Python update distinct slots without sharing
+/// a mask word, and lets `state_clear` deactivate a slot with a single atomic
+/// byte store without zeroing the payload (preventing a concurrent `state_tag`
+/// from ever publishing an invented zero state).
+pub const HDR_STATE_ACTIVE: usize = 128;
+/// Base byte offset of the [`STATE_SLOTS`] little-endian `u64` semantic state
+/// values (`HDR_STATE_SLOTS + slot * 8`, 8-byte aligned at 160..416).
+pub const HDR_STATE_SLOTS: usize = 160;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;
@@ -207,11 +224,164 @@ pub const DEFAULT_FIRE_PPM: u32 = 250_000;
 const PPM: u64 = 1_000_000;
 
 const _: () = assert!(HDR_EVENTS_USED + 4 <= MODULES_OFFSET);
+const _: () = assert!(HDR_STATE_ACTIVE + STATE_SLOTS <= HDR_STATE_SLOTS);
+const _: () = assert!(HDR_STATE_SLOTS.is_multiple_of(8));
+const _: () = assert!(HDR_STATE_SLOTS + STATE_SLOTS * 8 <= MODULES_OFFSET);
 const _: () = assert!(MODULES_OFFSET + MODULES * MODULE_SIZE == SITES_OFFSET);
 const _: () = assert!(SITES_OFFSET + SITES * SITE_SIZE == NAMES_OFFSET);
 const _: () = assert!(NAMES_OFFSET + NAMES_LEN == EVENTS_OFFSET);
 const _: () = assert!(EVENTS_OFFSET + EVENTS * EVENT_SIZE == CONTROL_LEN);
 const _: () = assert!(MOD_STATE + 4 <= MODULE_SIZE);
+
+/// Checks whether any byte in a 64-byte slice has `counters[i] & !seen[i] != 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chunk64_has_new_presence_avx2(c_ptr: *const u8, s_ptr: *const u8) -> bool {
+    use std::arch::x86_64::{
+        _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256,
+    };
+    // SAFETY: Caller guarantees `c_ptr` and `s_ptr` are valid for 64 readable bytes
+    // and AVX2 is supported on this CPU.
+    unsafe {
+        let c0 = _mm256_loadu_si256(c_ptr.cast());
+        let s0 = _mm256_loadu_si256(s_ptr.cast());
+        let d0 = _mm256_andnot_si256(s0, c0);
+        let c1 = _mm256_loadu_si256(c_ptr.add(32).cast());
+        let s1 = _mm256_loadu_si256(s_ptr.add(32).cast());
+        let d1 = _mm256_andnot_si256(s1, c1);
+        let any = _mm256_or_si256(d0, d1);
+        _mm256_testz_si256(any, any) == 0
+    }
+}
+
+/// Checks whether any byte in a 64-byte slice differs between `counters` and `last`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn chunk64_has_afl_delta_avx2(c_ptr: *const u8, l_ptr: *const u8) -> bool {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256,
+    };
+    // SAFETY: Caller guarantees `c_ptr` and `l_ptr` are valid for 64 readable bytes
+    // and AVX2 is supported on this CPU.
+    unsafe {
+        let c0 = _mm256_loadu_si256(c_ptr.cast());
+        let l0 = _mm256_loadu_si256(l_ptr.cast());
+        let d0 = _mm256_xor_si256(c0, l0);
+        let c1 = _mm256_loadu_si256(c_ptr.add(32).cast());
+        let l1 = _mm256_loadu_si256(l_ptr.add(32).cast());
+        let d1 = _mm256_xor_si256(c1, l1);
+        let any = _mm256_or_si256(d0, d1);
+        _mm256_testz_si256(any, any) == 0
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn chunk64_has_new_presence_neon(c: &[u8; 64], s: &[u8; 64]) -> bool {
+    use std::arch::aarch64::{vbicq_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let c_ptr = c.as_ptr();
+    let s_ptr = s.as_ptr();
+    // SAFETY: `c` and `s` are 64-byte arrays, so all 4 16-byte loads are in bounds;
+    // NEON is mandatory on aarch64.
+    unsafe {
+        let d0 = vbicq_u8(vld1q_u8(c_ptr), vld1q_u8(s_ptr));
+        let d1 = vbicq_u8(vld1q_u8(c_ptr.add(16)), vld1q_u8(s_ptr.add(16)));
+        let d2 = vbicq_u8(vld1q_u8(c_ptr.add(32)), vld1q_u8(s_ptr.add(32)));
+        let d3 = vbicq_u8(vld1q_u8(c_ptr.add(48)), vld1q_u8(s_ptr.add(48)));
+        let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+        vmaxvq_u8(any) != 0
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn chunk64_has_afl_delta_neon(c: &[u8; 64], l: &[u8; 64]) -> bool {
+    use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let c_ptr = c.as_ptr();
+    let l_ptr = l.as_ptr();
+    // SAFETY: `c` and `l` are 64-byte arrays, so all 4 16-byte loads are in bounds;
+    // NEON is mandatory on aarch64.
+    unsafe {
+        let d0 = veorq_u8(vld1q_u8(c_ptr), vld1q_u8(l_ptr));
+        let d1 = veorq_u8(vld1q_u8(c_ptr.add(16)), vld1q_u8(l_ptr.add(16)));
+        let d2 = veorq_u8(vld1q_u8(c_ptr.add(32)), vld1q_u8(l_ptr.add(32)));
+        let d3 = veorq_u8(vld1q_u8(c_ptr.add(48)), vld1q_u8(l_ptr.add(48)));
+        let any = vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3));
+        vmaxvq_u8(any) != 0
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn chunk64_has_new_presence_scalar(c: &[u8; 64], s: &[u8; 64]) -> bool {
+    let mut any = 0u64;
+    for k in 0..8 {
+        let off = k * 8;
+        let cw = u64::from_le_bytes(c[off..off + 8].try_into().expect("8 bytes"));
+        let sw = u64::from_le_bytes(s[off..off + 8].try_into().expect("8 bytes"));
+        any |= cw & !sw;
+    }
+    any != 0
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn chunk64_has_afl_delta_scalar(c: &[u8; 64], l: &[u8; 64]) -> bool {
+    let mut any = 0u64;
+    for k in 0..8 {
+        let off = k * 8;
+        let cw = u64::from_le_bytes(c[off..off + 8].try_into().expect("8 bytes"));
+        let lw = u64::from_le_bytes(l[off..off + 8].try_into().expect("8 bytes"));
+        any |= cw ^ lw;
+    }
+    any != 0
+}
+
+/// Fast SIMD / 64-byte cacheline check returning `true` iff any byte in `c`
+/// satisfies `(c[i] & !s[i]) != 0` (used by `EdgeBuckets::Presence` scanning).
+#[inline]
+pub fn chunk64_has_new_presence(c: &[u8; 64], s: &[u8; 64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support;
+            // `c` and `s` are 64-byte arrays.
+            return unsafe { chunk64_has_new_presence_avx2(c.as_ptr(), s.as_ptr()) };
+        }
+        chunk64_has_new_presence_scalar(c, s)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        chunk64_has_new_presence_neon(c, s)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        chunk64_has_new_presence_scalar(c, s)
+    }
+}
+
+/// Fast SIMD / 64-byte cacheline check returning `true` iff any byte in `c`
+/// differs from `l` (`c[i] != l[i]`, used by `EdgeBuckets::Afl` scanning).
+#[inline]
+pub fn chunk64_has_afl_delta(c: &[u8; 64], l: &[u8; 64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support;
+            // `c` and `l` are 64-byte arrays.
+            return unsafe { chunk64_has_afl_delta_avx2(c.as_ptr(), l.as_ptr()) };
+        }
+        chunk64_has_afl_delta_scalar(c, l)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        chunk64_has_afl_delta_neon(c, l)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        chunk64_has_afl_delta_scalar(c, l)
+    }
+}
 
 /// A site's name hash: 64-bit FNV-1a of its bytes, with 0 (an empty table
 /// entry) moved to 1.
@@ -833,10 +1003,52 @@ impl Coverage {
         true
     }
 
+    /// Reads the active semantic state bitmask (`0..STATE_SLOTS`) and slot
+    /// values directly from a validated raw coverage region without
+    /// allocating. Returns `None` when the region header is invalid or no
+    /// semantic state slots are active.
+    pub fn read_raw_state_slots(region: &[u8]) -> Option<(u64, [u64; STATE_SLOTS])> {
+        if region.len() < CONTROL_LEN
+            || u32_at(region, HDR_MAGIC) != MAGIC
+            || u32_at(region, HDR_VERSION) != VERSION
+        {
+            return None;
+        }
+        // Fast 32-byte word check skips all slot reads when no guest uses state tags.
+        let active_bytes = &region[HDR_STATE_ACTIVE..HDR_STATE_ACTIVE + STATE_SLOTS];
+        let any = u64_at(active_bytes, 0)
+            | u64_at(active_bytes, 8)
+            | u64_at(active_bytes, 16)
+            | u64_at(active_bytes, 24);
+        if any == 0 {
+            return None;
+        }
+        let mut mask = 0u64;
+        let mut values = [0u64; STATE_SLOTS];
+        for (slot, &flag) in active_bytes.iter().enumerate() {
+            if flag != 0 {
+                mask |= 1u64 << slot;
+                values[slot] = u64_at(region, HDR_STATE_SLOTS + slot * 8);
+            }
+        }
+        (mask != 0).then_some((mask, values))
+    }
+
+    /// Parses only the control header, site table, event log, stats, and
+    /// BUGGIFY config from `region` (skipping the up to 4 MiB SanCov edge
+    /// counter arena), or `None` when `region` holds no valid header.
+    pub fn parse_control(region: &[u8]) -> Option<Coverage> {
+        Self::parse_inner(region, false)
+    }
+
     /// Parses a region's bytes, or None when the region holds no valid
     /// header (a guest that never got to boot it). The bytes need only run
     /// through the claimed counter space ([`used_len`]).
     pub fn parse(region: &[u8]) -> Option<Coverage> {
+        Self::parse_inner(region, true)
+    }
+
+    fn parse_inner(region: &[u8], include_edges: bool) -> Option<Coverage> {
         if region.len() < CONTROL_LEN
             || u32_at(region, HDR_MAGIC) != MAGIC
             || u32_at(region, HDR_VERSION) != VERSION
@@ -871,22 +1083,25 @@ impl Coverage {
                 },
             );
         }
-        let counters_cap = region.len().saturating_sub(COUNTERS_OFFSET);
         let mut edges = BTreeMap::new();
-        for i in 0..MODULES {
-            let e = &region[MODULES_OFFSET + i * MODULE_SIZE..MODULES_OFFSET + (i + 1) * MODULE_SIZE];
-            let key = u64_at(e, MOD_KEY);
-            if key == 0 || u32_at(e, MOD_STATE) != MODULE_READY {
-                continue;
-            }
-            let off = u32_at(e, MOD_OFFSET) as usize;
-            let len = u32_at(e, MOD_LEN) as usize;
-            let run = off
-                .checked_add(len)
-                .filter(|end| *end <= counters_cap)
-                .and_then(|end| region.get(COUNTERS_OFFSET + off..COUNTERS_OFFSET + end));
-            if let Some(run) = run {
-                edges.insert(key, run.to_vec());
+        if include_edges {
+            let counters_cap = region.len().saturating_sub(COUNTERS_OFFSET);
+            for i in 0..MODULES {
+                let e = &region
+                    [MODULES_OFFSET + i * MODULE_SIZE..MODULES_OFFSET + (i + 1) * MODULE_SIZE];
+                let key = u64_at(e, MOD_KEY);
+                if key == 0 || u32_at(e, MOD_STATE) != MODULE_READY {
+                    continue;
+                }
+                let off = u32_at(e, MOD_OFFSET) as usize;
+                let len = u32_at(e, MOD_LEN) as usize;
+                let run = off
+                    .checked_add(len)
+                    .filter(|end| *end <= counters_cap)
+                    .and_then(|end| region.get(COUNTERS_OFFSET + off..COUNTERS_OFFSET + end));
+                if let Some(run) = run {
+                    edges.insert(key, run.to_vec());
+                }
             }
         }
         let claimed = u32_at(region, HDR_EVENTS_USED) as usize;
@@ -920,6 +1135,28 @@ impl Coverage {
             },
             syscalls: SyscallCoverage::default(),
         })
+    }
+
+    /// Parses only control metadata (sites, events, stats, BUGGIFY) and
+    /// optional guest kernel syscall coverage, skipping SanCov edge arrays.
+    pub fn parse_control_with_syscalls(
+        region: Option<&[u8]>,
+        syscall_bytes: Option<&[u8]>,
+    ) -> Option<Coverage> {
+        let mut cov = region.and_then(Coverage::parse_control);
+        let syscalls = syscall_bytes.and_then(SyscallCoverage::parse);
+        match (cov.as_mut(), syscalls) {
+            (Some(c), Some(sc)) => {
+                c.syscalls = sc;
+                cov
+            }
+            (Some(_), None) => cov,
+            (None, Some(sc)) => Some(Coverage {
+                syscalls: sc,
+                ..Coverage::default()
+            }),
+            (None, None) => None,
+        }
     }
 
     /// Parses a coverage region and optional guest kernel syscall-coverage
@@ -957,6 +1194,12 @@ impl Coverage {
                 *a = a.saturating_add(*b);
             }
         }
+        self.absorb_control(other);
+    }
+
+    /// Adds `other`'s non-edge coverage (sites, stats, events, syscalls) into
+    /// `self` without copying or saturating SanCov edge counter arrays.
+    pub fn absorb_control(&mut self, other: &Coverage) {
         for (hash, site) in &other.sites {
             let entry = self.sites.entry(*hash).or_insert_with(|| Site {
                 calls: 0,
@@ -2350,5 +2593,87 @@ mod tests {
         assert_eq!(active_counters_len_in(&large, large_size), mod_off + mod_len);
         let parsed = Coverage::parse(&large).expect("large region parses");
         assert_eq!(parsed.edges[&0xdead_beef][123], 9);
+    }
+
+    #[test]
+    fn raw_state_slots_and_parse_control_behave_accurately() {
+        let mut region = vec![0u8; CONTROL_LEN + 4096];
+        // Uninitialized header returns None.
+        assert_eq!(Coverage::read_raw_state_slots(&region), None);
+        assert_eq!(Coverage::parse_control(&region), None);
+
+        region[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        // Zero mask returns None even with valid header.
+        assert_eq!(Coverage::read_raw_state_slots(&region), None);
+
+        // Slot 0 = explicit 0 (distinguishable from unset via active byte 0),
+        // slot 3 = 0xdeadbeef, slot 31 = u64::MAX.
+        region[HDR_STATE_ACTIVE] = 1;
+        region[HDR_STATE_ACTIVE + 3] = 1;
+        region[HDR_STATE_ACTIVE + 31] = 1;
+        region[HDR_STATE_SLOTS..HDR_STATE_SLOTS + 8].copy_from_slice(&0u64.to_le_bytes());
+        region[HDR_STATE_SLOTS + 3 * 8..HDR_STATE_SLOTS + 4 * 8]
+            .copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        region[HDR_STATE_SLOTS + 31 * 8..HDR_STATE_SLOTS + 32 * 8]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let (got_mask, got_vals) = Coverage::read_raw_state_slots(&region).expect("state slots");
+        assert_eq!(got_mask, (1u64 << 0) | (1u64 << 3) | (1u64 << 31));
+        assert_eq!(got_vals[0], 0);
+        assert_eq!(got_vals[3], 0xdead_beef);
+        assert_eq!(got_vals[31], u64::MAX);
+
+        // Clearing slot 3's active byte hides it without needing to zero its payload.
+        region[HDR_STATE_ACTIVE + 3] = 0;
+        let (got_mask2, _) = Coverage::read_raw_state_slots(&region).expect("remaining slots");
+        assert_eq!(got_mask2, (1u64 << 0) | (1u64 << 31));
+
+        // Add a ready module and a probe site; parse_control skips edge arrays
+        // while matching sites and stats identically.
+        let hash = name_hash(b"ctrl-probe");
+        let off = SITES_OFFSET + first_site(hash) * SITE_SIZE;
+        region[off + SITE_HASH..off + SITE_HASH + 8].copy_from_slice(&hash.to_le_bytes());
+        region[off + SITE_KIND] = KIND_PROBE;
+        region[off + SITE_HITS..off + SITE_HITS + 8].copy_from_slice(&5u64.to_le_bytes());
+        region[HDR_COUNTERS_USED..HDR_COUNTERS_USED + 4].copy_from_slice(&4096u32.to_le_bytes());
+        region[MODULES_OFFSET + MOD_KEY..MODULES_OFFSET + MOD_KEY + 8]
+            .copy_from_slice(&0x1234u64.to_le_bytes());
+        region[MODULES_OFFSET + MOD_OFFSET..MODULES_OFFSET + MOD_OFFSET + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        region[MODULES_OFFSET + MOD_LEN..MODULES_OFFSET + MOD_LEN + 4]
+            .copy_from_slice(&4096u32.to_le_bytes());
+        region[MODULES_OFFSET + MOD_STATE..MODULES_OFFSET + MOD_STATE + 4]
+            .copy_from_slice(&MODULE_READY.to_le_bytes());
+        region[COUNTERS_OFFSET + 17] = 3;
+
+        let full = Coverage::parse(&region).expect("full parse");
+        let ctrl = Coverage::parse_control(&region).expect("control parse");
+        assert_eq!(full.edges[&0x1234][17], 3);
+        assert!(ctrl.edges.is_empty());
+        assert_eq!(ctrl.sites, full.sites);
+        assert_eq!(ctrl.stats, full.stats);
+        assert_eq!(ctrl.events, full.events);
+    }
+
+    #[test]
+    fn chunk64_simd_predicates_match_scalar_at_every_byte_position() {
+        let zero = [0u8; 64];
+        assert!(!chunk64_has_new_presence(&zero, &zero));
+        assert!(!chunk64_has_afl_delta(&zero, &zero));
+
+        for pos in 0..64 {
+            for val in [1u8, 0x80, 0xff] {
+                let mut c = [0u8; 64];
+                let mut s = [0u8; 64];
+                c[pos] = val;
+                assert!(chunk64_has_new_presence(&c, &s));
+                assert!(chunk64_has_afl_delta(&c, &s));
+                s[pos] = 0xff;
+                assert!(!chunk64_has_new_presence(&c, &s));
+                let mut l = [0u8; 64];
+                l[pos] = val;
+                assert!(!chunk64_has_afl_delta(&c, &l));
+            }
+        }
     }
 }

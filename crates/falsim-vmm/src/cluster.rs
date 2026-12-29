@@ -5001,6 +5001,45 @@ impl LiveNode {
         ))
     }
 
+    /// Zero-copy control-only coverage (sites, events, stats, BUGGIFY,
+    /// syscalls; skipping SanCov edge arrays) for the node's current live boot.
+    fn live_coverage_control(&self) -> Result<Option<Coverage>> {
+        match &self.backend {
+            NodeBackend::Local(Some(m)) => m.with_coverage_slices(|region, syscalls| {
+                Coverage::parse_control_with_syscalls(region, syscalls)
+            }),
+            NodeBackend::Local(None) => Ok(None),
+            NodeBackend::Worker(_) => {
+                let region = self.read_coverage_region()?;
+                let syscalls = self.read_syscall_coverage_raw()?;
+                Ok(Coverage::parse_control_with_syscalls(
+                    region.as_deref(),
+                    syscalls.as_deref(),
+                ))
+            }
+        }
+    }
+
+    /// Control-only coverage over all boots (sites, events, stats, BUGGIFY,
+    /// syscalls) without allocating or copying SanCov edge counter arrays.
+    fn coverage_control(&self) -> Result<Option<Coverage>> {
+        let now = self.live_coverage_control()?;
+        Ok(match (now, &self.coverage_carry) {
+            (Some(mut now), Some(carry)) => {
+                now.absorb_control(carry);
+                Some(now)
+            }
+            (Some(now), None) => Some(now),
+            (None, Some(carry)) => {
+                let mut stripped = Coverage::default();
+                stripped.absorb_control(carry);
+                stripped.buggify = carry.buggify;
+                Some(stripped)
+            }
+            (None, None) => None,
+        })
+    }
+
     /// The node's coverage over all its boots: its region now, with what
     /// earlier boots counted before a crash took their RAM. Slice horizons are
     /// stamped into `HDR_NOW_NS` in cluster virtual time directly before each
@@ -10608,6 +10647,21 @@ impl Cluster {
     /// coverage from earlier crashed boots).
     pub fn live_coverage(&self) -> Result<Vec<Option<Coverage>>> {
         self.nodes.iter().map(LiveNode::live_coverage).collect()
+    }
+
+    /// Every node's control-only coverage over all its boots (sites, events,
+    /// stats, BUGGIFY, syscalls) without copying SanCov edge counter arrays.
+    pub fn coverage_control(&self) -> Result<Vec<Option<Coverage>>> {
+        self.nodes.iter().map(LiveNode::coverage_control).collect()
+    }
+
+    /// Every node's control-only coverage for its current live boot only,
+    /// without copying SanCov edge counter arrays.
+    pub fn live_coverage_control(&self) -> Result<Vec<Option<Coverage>>> {
+        self.nodes
+            .iter()
+            .map(LiveNode::live_coverage_control)
+            .collect()
     }
 
     /// Returns `true` if any node carries pre-crash coverage from an earlier
