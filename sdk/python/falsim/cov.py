@@ -31,6 +31,7 @@ Pure Python standard library, for guests with nothing else installed.
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import mmap
 import os
@@ -341,7 +342,8 @@ def probe_min(name: str, value: int) -> None:
 
 def state_tag(slot: int, value: int) -> None:
     """Tags semantic state `slot` (0..STATE_SLOTS-1) with `value` in the
-    shared coverage header using plain per-slot stores (zero VM exits)."""
+    shared coverage header using a single aligned 64-bit store followed by the
+    per-slot active byte store (zero VM exits, no transient-zero window)."""
     if slot < 0 or slot >= STATE_SLOTS:
         return
     r = _get()
@@ -349,7 +351,7 @@ def state_tag(slot: int, value: int) -> None:
         return
     val = int(value) & _MASK
     with r.lock:
-        r.set_u64(STATE_SLOTS_OFFSET + slot * 8, val)
+        ctypes.c_uint64.from_buffer(r.m, STATE_SLOTS_OFFSET + slot * 8).value = val
         r.m[STATE_ACTIVE_OFFSET + slot] = 1
 
 

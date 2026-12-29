@@ -246,6 +246,45 @@ class CovTest(unittest.TestCase):
             struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 5 * 8)[0], 0xCAFEBABE
         )
 
+    def test_state_tag_repeated_overwrite_never_publishes_transient_zero(self) -> None:
+        if not hasattr(os, "fork"):
+            self.skipTest("requires os.fork")
+        import ctypes
+
+        m = mmap.mmap(-1, cov.CONTROL_LEN, flags=mmap.MAP_SHARED)
+        struct.pack_into("<II", m, 0, cov.MAGIC, cov.VERSION)
+        self.use(m)
+
+        val_a = 0x0123456789ABCDEF
+        val_b = 0xFEDCBA9876543210
+        cov.state_tag(0, val_a)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                for i in range(50_000):
+                    cov.state_tag(0, val_a if (i & 1) == 0 else val_b)
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+
+        bad = []
+        slot_word = ctypes.c_uint64.from_buffer(m, cov.STATE_SLOTS_OFFSET)
+        try:
+            while True:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+                if m[cov.STATE_ACTIVE_OFFSET] != 0:
+                    seen = slot_word.value
+                    if seen not in (val_a, val_b):
+                        bad.append(seen)
+                        break
+                if wpid == pid:
+                    self.assertEqual(status, 0)
+                    break
+        finally:
+            del slot_word
+        self.assertEqual(bad, [], f"observed torn/zero state during overwrite: {bad!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

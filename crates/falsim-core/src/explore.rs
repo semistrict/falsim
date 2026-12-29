@@ -580,6 +580,22 @@ struct RunResult {
     executed_steps: Option<usize>,
 }
 
+/// Applies the worker's actually-executed prefix of `requested` onto `outcome`
+/// (`outcome.lineage` and `outcome.depth`), returning the kept prefix.
+fn apply_executed_lineage(
+    outcome: &mut BranchOutcome,
+    requested: &[LineageStep],
+    executed_steps: Option<usize>,
+) -> Vec<LineageStep> {
+    let executed = match executed_steps {
+        Some(n) if n < requested.len() => requested[..n].to_vec(),
+        _ => requested.to_vec(),
+    };
+    outcome.lineage = executed.clone();
+    outcome.depth = executed.len().saturating_sub(1);
+    executed
+}
+
 #[derive(Serialize, Deserialize)]
 enum ExploreReq {
     Init {
@@ -4111,7 +4127,7 @@ fn rebase_and_validate_branch_fault(
         return None;
     }
     if let BranchFault::SetEdgePause { ppm, adaptive } = fault {
-        if !edge_pause_adaptive || *ppm > 1_000_000 {
+        if !edge_pause_adaptive || !*adaptive || *ppm > 1_000_000 {
             return None;
         }
         return Some(BranchFault::SetEdgePause {
@@ -4222,7 +4238,7 @@ fn rebase_and_validate_branch_fault(
             Some(BranchFault::Crash { node: *node })
         }
         BranchFault::Restart { node } => {
-            if (nem.restart_prob_ppm == 0 && nem.crash_prob_ppm == 0) || !eligible(*node) {
+            if nem.restart_prob_ppm == 0 || !eligible(*node) {
                 return None;
             }
             Some(BranchFault::Restart { node: *node })
@@ -4868,6 +4884,9 @@ struct Search<'a> {
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
     pending_seeds: VecDeque<Vec<LineageStep>>,
+    /// `(seed, schedule)` pairs already reserved by imported seed roots so
+    /// fresh root generation never duplicates in-flight or completed seeds.
+    reserved_roots: HashSet<(u64, u64)>,
     corpus_loaded: usize,
     corpus_dropped: usize,
     outcomes: Vec<BranchOutcome>,
@@ -4928,6 +4947,14 @@ impl<'a> Search<'a> {
                 cfg.seed_lineages.iter().cloned().collect()
             } else {
                 VecDeque::new()
+            },
+            reserved_roots: if cfg.mode == ExploreMode::Guided {
+                cfg.seed_lineages
+                    .iter()
+                    .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
+                    .collect()
+            } else {
+                HashSet::new()
             },
             corpus_loaded: 0,
             corpus_dropped: cfg.seed_dropped,
@@ -5064,18 +5091,25 @@ impl<'a> Search<'a> {
     }
 
     /// A step at `from_ns` with the next seed and schedule, as the flat
-    /// sweep numbers them.
+    /// sweep numbers them, skipping any `(seed, schedule)` reserved by an
+    /// imported corpus root.
     fn fresh_step(&mut self, from_ns: u64) -> LineageStep {
-        self.salt += 1;
-        LineageStep {
-            from_ns,
-            seed: self.cfg.base_seed.wrapping_add(self.salt),
-            schedule: self.salt,
-            buggify: self.cfg.template.buggify_enabled,
-            nemesis: self.cfg.template.nemesis.is_some(),
-            force_buggify: Vec::new(),
-            faults: Vec::new(),
-            delayed_faults: Vec::new(),
+        loop {
+            self.salt += 1;
+            let seed = self.cfg.base_seed.wrapping_add(self.salt);
+            let schedule = self.salt;
+            if !self.reserved_roots.contains(&(seed, schedule)) {
+                return LineageStep {
+                    from_ns,
+                    seed,
+                    schedule,
+                    buggify: self.cfg.template.buggify_enabled,
+                    nemesis: self.cfg.template.nemesis.is_some(),
+                    force_buggify: Vec::new(),
+                    faults: Vec::new(),
+                    delayed_faults: Vec::new(),
+                };
+            }
         }
     }
 
@@ -5107,17 +5141,27 @@ impl<'a> Search<'a> {
         if self.out_of_budget() {
             return None;
         }
-        if self.cfg.mode == ExploreMode::Guided
-            && let Some(lineage) = self.pending_seeds.pop_front()
-        {
-            self.dispatched += 1;
-            return Some(Job {
-                lineage,
-                parent: None,
-                target: None,
-                op: None,
-                is_seed: true,
-            });
+        if self.cfg.mode == ExploreMode::Guided && !self.pending_seeds.is_empty() {
+            if self
+                .cfg
+                .time_budget
+                .is_some_and(|b| self.started.elapsed() >= b / 2)
+            {
+                // Reserve at least the second half of time-budgeted campaigns
+                // strictly for fresh mutations/forks instead of seed replays.
+                self.pending_seeds.clear();
+            } else if (self.corpus.is_empty() || self.dispatched.is_multiple_of(2))
+                && let Some(lineage) = self.pending_seeds.pop_front()
+            {
+                self.dispatched += 1;
+                return Some(Job {
+                    lineage,
+                    parent: None,
+                    target: None,
+                    op: None,
+                    is_seed: true,
+                });
+            }
         }
         if let Some(b) = burst.as_mut() {
             if b.remaining > 0 && b.epoch == self.novel_point_epoch {
@@ -6169,10 +6213,7 @@ impl<'a> Search<'a> {
         let branch = self.outcomes.len();
         let is_root = job.parent.is_none();
         self.completed_runs += 1;
-        let executed_lineage: Vec<LineageStep> = match executed_steps {
-            Some(n) if n < job.lineage.len() => job.lineage[..n].to_vec(),
-            _ => job.lineage.clone(),
-        };
+        let executed_lineage = apply_executed_lineage(&mut outcome, &job.lineage, executed_steps);
         if job.is_seed {
             if executed_lineage.is_empty() {
                 self.corpus_dropped += 1;
@@ -7522,12 +7563,17 @@ impl ExplorePool {
                         let res = worker
                             .run(&steps, None, false, timeout_ms)
                             .map(|r| {
-                                let mut outcome = match r {
-                                    Ok(r) => r.outcome,
+                                let outcome = match r {
+                                    Ok(mut r) => {
+                                        apply_executed_lineage(
+                                            &mut r.outcome,
+                                            lineage,
+                                            r.executed_steps,
+                                        );
+                                        r.outcome
+                                    }
                                     Err(e) => BranchOutcome::errored(lineage.clone(), e),
                                 };
-                                outcome.lineage = lineage.clone();
-                                outcome.depth = lineage.len().saturating_sub(1);
                                 (idx, outcome)
                             });
                         if res.is_err() {
@@ -7581,8 +7627,7 @@ impl ExplorePool {
             .context("explore pool has no workers")?;
         let mut res = worker.run_with_trace(&steps, None, false, timeout_ms, Some(fork_at_ns))?;
         if let Ok(run) = &mut res {
-            run.outcome.lineage = lineage.to_vec();
-            run.outcome.depth = lineage.len().saturating_sub(1);
+            apply_executed_lineage(&mut run.outcome, lineage, run.executed_steps);
         }
         Ok(res)
     }
@@ -8312,8 +8357,7 @@ pub fn replay_minimized_reproducer(
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
-    run.outcome.lineage = repro.lineage.clone();
-    run.outcome.depth = repro.lineage.len().saturating_sub(1);
+    apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     Ok(run.outcome)
 }
 
@@ -8360,8 +8404,7 @@ pub fn replay_minimized_reproducer_with_record(
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
-    run.outcome.lineage = repro.lineage.clone();
-    run.outcome.depth = repro.lineage.len().saturating_sub(1);
+    apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     let outcome = run.outcome;
     drop(warm);
 
@@ -8974,9 +9017,14 @@ fn minimize_lineage_with_progress(
             if !outcome_matches_failure(&out, fail) {
                 continue;
             }
-            out.lineage = cand.clone();
-            out.depth = cand.len().saturating_sub(1);
-            winners.push((orig_idx, cand, out));
+            let effective = if !out.lineage.is_empty() && out.lineage.len() < cand.len() {
+                out.lineage.clone()
+            } else {
+                cand
+            };
+            out.lineage = effective.clone();
+            out.depth = effective.len().saturating_sub(1);
+            winners.push((orig_idx, effective, out));
         }
         *trials += completed;
         if let Some(err) = batch.transport_error {
@@ -10663,6 +10711,13 @@ pub fn explore_cluster_spec(
         opts.shard,
         effective_max_branches.max(1),
     );
+    // Attribute shared pre-flight `--corpus-in` rejections to shard 0 only so
+    // `merge_explore_reports` does not multiply the same invalid entry by the
+    // shard count.
+    let shard_preflight_dropped = match opts.shard {
+        Some(sh) if sh.index > 0 => 0,
+        _ => loaded_corpus.dropped,
+    };
 
     let cfg = SearchConfig {
         mode: opts.mode,
@@ -10678,7 +10733,7 @@ pub fn explore_cluster_spec(
         edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
         base_edge_pause_ppm: opts.edge_pause_ppm,
         seed_lineages: shard_seeds,
-        seed_dropped: loaded_corpus.dropped,
+        seed_dropped: shard_preflight_dropped,
     };
     let started = Instant::now();
     let found = pool.search(&cfg, on_outcome)?;
@@ -17022,6 +17077,44 @@ mod tests {
             normalize_seed_lineage(&ep_step, 20_000_000, 20_000_000, 2, &permissive_template, true)
                 .is_some()
         );
+        // Reject SetEdgePause with adaptive=false even when adaptive mode is on (#8284).
+        let ep_uniform_step = vec![LineageStep {
+            from_ns: 20_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::SetEdgePause {
+                ppm: 1_000_000,
+                adaptive: false,
+            }],
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage(
+                &ep_uniform_step,
+                20_000_000,
+                20_000_000,
+                2,
+                &permissive_template,
+                true
+            )
+            .is_none()
+        );
+        // Reject Restart when restart_prob_ppm == 0 even if crash_prob_ppm > 0 (#8284).
+        let mut crash_only = permissive_template.clone();
+        crash_only.nemesis.as_mut().unwrap().restart_prob_ppm = 0;
+        let restart_step = vec![step(
+            20_000_000,
+            1,
+            true,
+            vec![BranchFault::Restart { node: 0 }],
+        )];
+        assert!(
+            normalize_seed_lineage(&restart_step, 20_000_000, 20_000_000, 2, &crash_only, false)
+                .is_none()
+        );
         let mut driver_template = permissive_template.clone();
         driver_template.nemesis.as_mut().unwrap().eligible_nodes = vec![0];
         let hit_driver = vec![step(
@@ -17046,9 +17139,25 @@ mod tests {
         assert_eq!(fj0.lineage.len(), 1);
         assert_eq!(fj0.lineage[0].seed, flat_cfg.base_seed + 1);
 
-        // - Guided mode runs seeds first, truncates unexecuted seed suffix
-        //   (#8268), keeps operational worker errors visible (#8272), and forks
-        //   immediately from the seeded frontier.
+        // - Fresh root generation skips (seed, schedule) pairs already reserved
+        //   by imported seeds even while those seeds are in flight (#8282).
+        let mut dup_cfg = config(ExploreMode::Guided);
+        dup_cfg.base_seed = 9;
+        dup_cfg.max_branches = 2;
+        dup_cfg.seed_lineages = vec![vec![step(50_000_000, 10, false, vec![])]];
+        let mut dup_s = Search::new(&dup_cfg, 50_000_000, 2, 2);
+        let d0 = dup_s.next_job().expect("seed in flight");
+        assert!(d0.is_seed);
+        assert_eq!((d0.lineage[0].seed, d0.lineage[0].schedule), (10, 1));
+        let d1 = dup_s.next_job().expect("fresh sibling while seed in flight");
+        assert!(!d1.is_seed);
+        assert_ne!((d1.lineage[0].seed, d1.lineage[0].schedule), (10, 1));
+        assert_eq!((d1.lineage[0].seed, d1.lineage[0].schedule), (11, 2));
+
+        // - Guided mode interleaves seeds and new forks once the corpus is
+        //   non-empty (#8283), truncates unexecuted seed suffix (#8268), keeps
+        //   operational worker errors visible (#8272), and forks from the
+        //   seeded frontier without repeating unreachable timestamps.
         let mut cfg = config(ExploreMode::Guided);
         cfg.max_branches = 4;
         cfg.seed_lineages = loaded.lineages;
@@ -17067,15 +17176,9 @@ mod tests {
         assert_eq!(out0.depth, 0);
         assert_eq!(s.corpus[0].report.lineage.len(), 1);
 
-        // Operational worker error on seed 1 stays visible (not silently dropped).
-        let j_seed1 = s.next_job().expect("second seed");
-        assert!(j_seed1.is_seed);
-        let err_out = s.take_error(j_seed1, "coverage read I/O failure".into());
-        assert!(err_out.error.is_some());
-
-        // Next job skips `first_wave` fresh roots and forks the seeded entry at
-        // a valid timestamp <= 60ms (never 75ms!).
-        let j_fork = s.next_job().expect("fork from seeded frontier");
+        // Next job (dispatched=1, corpus non-empty) immediately interleaves a
+        // fresh fork from the seeded entry at <= 60ms (never 75ms!).
+        let j_fork = s.next_job().expect("interleaved fork from seeded frontier");
         assert!(!j_fork.is_seed);
         assert_eq!(j_fork.parent, Some(0));
         assert!(
@@ -17085,11 +17188,79 @@ mod tests {
         );
         s.take(j_fork, result(&[(feature(2), 58_000_000)], 60_000_000));
 
+        // Next job (dispatched=2, even) drains seed 1; operational worker error
+        // stays visible (not silently dropped).
+        let j_seed1 = s.next_job().expect("second seed");
+        assert!(j_seed1.is_seed);
+        let err_out = s.take_error(j_seed1, "coverage read I/O failure".into());
+        assert!(err_out.error.is_some());
+
         let res = s.finish();
         assert_eq!(res.corpus_loaded, 1);
         assert_eq!(res.corpus_dropped, 2);
         assert_eq!(res.outcomes.iter().filter(|o| o.error.is_some()).count(), 1);
         assert_eq!(res.persisted_entries.len(), 2);
+
+        // Minimization keeps only the verified executed prefix when a candidate
+        // reproduces the failure before reaching a later step (#8285).
+        let fail_steps = vec![
+            step(50_000_000, 1, true, vec![BranchFault::Crash { node: 0 }]),
+            step(75_000_000, 2, true, vec![BranchFault::Pause { node: 1 }]),
+        ];
+        let fail_outcome = BranchOutcome {
+            seed: 2,
+            schedule: 1,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 60_000_000,
+            cluster_step: 5,
+            wall_ms: 1,
+            rewind_us: 1,
+            pages_rewritten: 0,
+            failure_reasons: vec!["node n0: assert failed".into()],
+            depth: 1,
+            lineage: fail_steps.clone(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 1,
+            budget_cutoff: false,
+            error: None,
+            max_probes: BTreeMap::new(),
+        };
+        let min_summary = minimize_lineage_with_progress(
+            50_000_000,
+            &fail_outcome,
+            16,
+            None,
+            Instant::now(),
+            0,
+            &mut |_| {},
+            &mut |batch| {
+                let outcomes = batch
+                    .iter()
+                    .map(|cand| {
+                        // Only candidates keeping step 0 without its Crash fault
+                        // fail early after executing just step 0 (before step 1).
+                        if cand.len() == 2 && cand[0].faults.is_empty() {
+                            let mut o = fail_outcome.clone();
+                            apply_executed_lineage(&mut o, cand, Some(1));
+                            o.seed = cand[0].seed;
+                            Some(o)
+                        } else {
+                            Some(result(&[], 100_000_000).outcome)
+                        }
+                    })
+                    .collect();
+                BatchEval {
+                    outcomes,
+                    transport_error: None,
+                }
+            },
+        );
+        assert_eq!(min_summary.outcome.lineage.len(), 1);
+        assert_eq!(min_summary.outcome.depth, 0);
+        assert_eq!(min_summary.outcome.seed, 1);
 
         // Shard distribution & budget reservation (#8278):
         let eight_seeds: Vec<Vec<LineageStep>> = (0..8u64)

@@ -8814,40 +8814,29 @@ impl Cluster {
         if !b.faults.is_empty() || !b.delayed_faults.is_empty() {
             let mut net_events = Vec::new();
             let at_ns = self.cluster_ns;
+            let fault_end = b.fault_window.end;
             let max_crashed = b.nemesis.as_ref().map(|n| n.max_crashed);
             let mut applied_immediate = false;
-            for kind in &b.faults {
-                if matches!(kind, FaultKind::Crash { .. })
-                    && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
-                {
-                    continue;
-                }
-                let mut hooks = ClusterFaultHooks {
-                    nodes: &mut self.nodes,
-                    cluster_ns: self.cluster_ns,
-                    min_skew_ns: self.min_skew_ns,
-                    dirty_log: self.dirty_log,
-                    edge_pause_ppm: self.switch.config().edge_pause_ppm,
-                    edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    deadline,
-                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
-                };
-                let actions = self.switch.apply_immediate_fault_with(
-                    at_ns,
-                    kind,
-                    &mut net_events,
-                    &mut hooks,
-                )?;
-                if matches!(kind, FaultKind::Crash { .. } | FaultKind::Restart { .. }) {
-                    *any_irreversible = true;
-                }
-                for action in actions {
-                    self.apply_fault_action(action, at_ns, &mut net_events)?;
-                }
-                applied_immediate = true;
-            }
-            for &(delay_ns, ref kind) in &b.delayed_faults {
-                if delay_ns == 0 {
+            if fault_end == u64::MAX || at_ns < fault_end {
+                for raw_kind in &b.faults {
+                    let kind = match raw_kind {
+                        FaultKind::ClogNode {
+                            node,
+                            until_ns,
+                            mode,
+                        } if fault_end < u64::MAX => {
+                            let clamped = (*until_ns).min(fault_end);
+                            if clamped <= at_ns {
+                                continue;
+                            }
+                            FaultKind::ClogNode {
+                                node: *node,
+                                until_ns: clamped,
+                                mode: *mode,
+                            }
+                        }
+                        other => other.clone(),
+                    };
                     if matches!(kind, FaultKind::Crash { .. })
                         && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
                     {
@@ -8865,7 +8854,7 @@ impl Cluster {
                     };
                     let actions = self.switch.apply_immediate_fault_with(
                         at_ns,
-                        kind,
+                        &kind,
                         &mut net_events,
                         &mut hooks,
                     )?;
@@ -8876,9 +8865,62 @@ impl Cluster {
                         self.apply_fault_action(action, at_ns, &mut net_events)?;
                     }
                     applied_immediate = true;
-                } else {
-                    self.switch
-                        .schedule_dynamic_fault(at_ns.saturating_add(delay_ns), kind.clone());
+                }
+                for &(delay_ns, ref raw_kind) in &b.delayed_faults {
+                    let fire_ns = at_ns.saturating_add(delay_ns);
+                    if fault_end < u64::MAX && fire_ns >= fault_end {
+                        continue;
+                    }
+                    let kind = match raw_kind {
+                        FaultKind::ClogNode {
+                            node,
+                            until_ns,
+                            mode,
+                        } if fault_end < u64::MAX => {
+                            let clamped = (*until_ns).min(fault_end);
+                            if clamped <= fire_ns {
+                                continue;
+                            }
+                            FaultKind::ClogNode {
+                                node: *node,
+                                until_ns: clamped,
+                                mode: *mode,
+                            }
+                        }
+                        other => other.clone(),
+                    };
+                    if delay_ns == 0 {
+                        if matches!(kind, FaultKind::Crash { .. })
+                            && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                        {
+                            continue;
+                        }
+                        let mut hooks = ClusterFaultHooks {
+                            nodes: &mut self.nodes,
+                            cluster_ns: self.cluster_ns,
+                            min_skew_ns: self.min_skew_ns,
+                            dirty_log: self.dirty_log,
+                            edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                            edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                            deadline,
+                            has_cluster_checkpoints: !self.checkpoints.is_empty(),
+                        };
+                        let actions = self.switch.apply_immediate_fault_with(
+                            at_ns,
+                            &kind,
+                            &mut net_events,
+                            &mut hooks,
+                        )?;
+                        if matches!(kind, FaultKind::Crash { .. } | FaultKind::Restart { .. }) {
+                            *any_irreversible = true;
+                        }
+                        for action in actions {
+                            self.apply_fault_action(action, at_ns, &mut net_events)?;
+                        }
+                        applied_immediate = true;
+                    } else {
+                        self.switch.schedule_dynamic_fault(fire_ns, kind);
+                    }
                 }
             }
             let _ = applied_immediate;

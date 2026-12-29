@@ -201,8 +201,8 @@ fn parse_compose_str_with_profiles(
         network,
         faults: x_cluster.faults,
         nemesis: x_cluster.nemesis,
-        corpus_in: None,
-        corpus_out: None,
+        corpus_in: x_cluster.corpus_in,
+        corpus_out: x_cluster.corpus_out,
         nodes,
     })
 }
@@ -312,6 +312,10 @@ struct ComposeClusterFalsim {
     faults: Vec<FaultSpecFile>,
     #[serde(default)]
     nemesis: Option<NemesisSpecFile>,
+    #[serde(default)]
+    corpus_in: Option<PathBuf>,
+    #[serde(default)]
+    corpus_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
