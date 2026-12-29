@@ -687,6 +687,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "driver".into(),
             ip: Some("10.0.0.10".into()),
@@ -845,7 +846,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         driver_status,
     );
     let replay = recorded
-        .replay(&home, falsim_core::run::CompareMachine::Every)
+        .replay(&home, CompareMachine::Every)
         .expect("whole-machine replay");
     assert!(replay.identical, "explore->replay diverged: {replay:?}");
     assert!(
