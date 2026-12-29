@@ -184,7 +184,15 @@ let
         src = swcountSrc;
         cargoLock.lockFile = ../crates/falsim-swcount/Cargo.lock;
         nativeBuildInputs = [ pkgs.buildPackages.lld ];
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${pkgs.buildPackages.lld}/bin/ld.lld";
+        # cargo-auditable injects GCC-style `-Wl,-u,AUDITABLE_VERSION_INFO`,
+        # which raw ld.lld rejects for this freestanding `-nostdlib` binary.
+        auditable = false;
+        # nixpkgs' cargoBuildHook overrides CARGO_TARGET_*_LINKER in `env`,
+        # so pass the linker via `--config` (which takes precedence over env).
+        cargoBuildFlags = [
+          "--config"
+          ''target.aarch64-unknown-linux-musl.linker="${pkgs.buildPackages.lld}/bin/ld.lld"''
+        ];
         buildFeatures = [ "linux-exec" ];
         doCheck = false;
         meta.mainProgram = "falsim-swcount";
