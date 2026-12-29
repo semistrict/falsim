@@ -198,6 +198,9 @@ function SpecsAndOciStudioPage() {
   const [runNemesis, setRunNemesis] = React.useState(false);
   const [runBuggify, setRunBuggify] = React.useState(false);
   const [runKeyframes, setRunKeyframes] = React.useState(true);
+  const [runForkWorkers, setRunForkWorkers] = React.useState("");
+  const [runForkCacheDir, setRunForkCacheDir] = React.useState("");
+  const [runForkCacheKey, setRunForkCacheKey] = React.useState("");
   const [runBusy, setRunBusy] = React.useState(false);
   const [runResult, setRunResult] = React.useState<Record<string, unknown> | null>(null);
 
@@ -392,6 +395,7 @@ function SpecsAndOciStudioPage() {
     setShowRunRaw(false);
     setStatusMsg(null);
     try {
+      const parsedForkWorkers = Number(runForkWorkers);
       const res = await runSpecOnceFn({
         data: {
           inlineSpecJson: specJson,
@@ -400,13 +404,29 @@ function SpecsAndOciStudioPage() {
           nemesis: runNemesis,
           buggify: runBuggify,
           keyframes: runKeyframes,
+          forkWorkers:
+            runForkWorkers.trim() && Number.isFinite(parsedForkWorkers) && parsedForkWorkers > 0
+              ? Math.trunc(parsedForkWorkers)
+              : null,
+          forkCacheDir: runForkCacheDir.trim() || null,
+          forkCacheKey: runForkCacheKey.trim() || null,
         },
       });
       setRunResult(res);
-      setStatusMsg({
-        kind: "ok",
-        text: `Recorded cluster run ${String(res.id ?? "")} (${String(res.verdict ?? "")})`,
-      });
+      const branches = Array.isArray(res.branches)
+        ? (res.branches as Array<Record<string, unknown>>)
+        : [];
+      if (branches.length > 0) {
+        setStatusMsg({
+          kind: res.verdict === "passed" ? "ok" : "err",
+          text: `Fork run ${String(res.verdict ?? "")} (${String(res.passed_leaves ?? 0)}/${String(res.total_leaves ?? branches.length)} leaves passed, cache_hit=${String(Boolean(res.cache_hit))})`,
+        });
+      } else {
+        setStatusMsg({
+          kind: res.verdict === "passed" ? "ok" : "err",
+          text: `Recorded cluster run ${String(res.id ?? "")} (${String(res.verdict ?? "")})`,
+        });
+      }
     } catch (err) {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -478,6 +498,56 @@ function SpecsAndOciStudioPage() {
   };
 
   const runOutcome = (runResult?.outcome ?? null) as Record<string, unknown> | null;
+  const runForkLeaves = React.useMemo(() => {
+    const rawBranches = runResult?.branches;
+    if (!Array.isArray(rawBranches) || rawBranches.length === 0) {
+      return [] as Array<{
+        label: string;
+        verdict: string;
+        clusterId: string | null;
+        wallMs: number;
+        error: string | null;
+      }>;
+    }
+    const out: Array<{
+      label: string;
+      verdict: string;
+      clusterId: string | null;
+      wallMs: number;
+      error: string | null;
+    }> = [];
+    const walk = (nodes: unknown[]) => {
+      for (const item of nodes) {
+        if (!item || typeof item !== "object") continue;
+        const b = item as Record<string, unknown>;
+        if (Array.isArray(b.children) && b.children.length > 0) {
+          walk(b.children);
+          continue;
+        }
+        const label =
+          typeof b.branch === "string"
+            ? b.branch
+            : b.branch && typeof b.branch === "object" && "title" in b.branch
+              ? String((b.branch as { title: unknown }).title)
+              : JSON.stringify(b.branch ?? b.index ?? "");
+        out.push({
+          label,
+          verdict: String(b.verdict ?? ""),
+          clusterId: typeof b.cluster_id === "string" && b.cluster_id ? b.cluster_id : null,
+          wallMs: Number(b.wall_ms ?? 0),
+          error: typeof b.error === "string" && b.error ? b.error : null,
+        });
+      }
+    };
+    walk(rawBranches);
+    return out;
+  }, [runResult]);
+  const inspectClusterId =
+    typeof runResult?.id === "string" && runResult.id
+      ? runResult.id
+      : (runForkLeaves.find((l) => l.verdict !== "passed" && l.clusterId)?.clusterId ??
+        runForkLeaves.find((l) => l.clusterId)?.clusterId ??
+        null);
 
   return (
     <div className="space-y-5">
@@ -546,7 +616,7 @@ function SpecsAndOciStudioPage() {
         <Card className="border-emerald-500/35">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              Baseline Run Recorded
+              {runForkLeaves.length > 0 ? "Fork Tree Completed" : "Baseline Run Recorded"}
               <Badge variant={runResult.verdict === "passed" ? "pass" : "fail"}>
                 {String(runResult.verdict)}
               </Badge>
@@ -555,18 +625,82 @@ function SpecsAndOciStudioPage() {
               <Button size="xs" variant="ghost" onClick={() => setShowRunRaw((v) => !v)}>
                 {showRunRaw ? "Hide JSON" : "Raw JSON"}
               </Button>
-              {runResult.id ? (
+              {inspectClusterId ? (
                 <Link
                   to="/forensics/$clusterId"
-                  params={{ clusterId: String(runResult.id) }}
+                  params={{ clusterId: inspectClusterId }}
                   className={buttonVariants({ variant: "default", size: "xs" })}
                 >
-                  Inspect Run {shortHash(String(runResult.id), 12)} -&gt;
+                  Inspect Run {shortHash(inspectClusterId, 12)} -&gt;
                 </Link>
               ) : null}
             </div>
           </CardHeader>
           <CardContent className="p-3.5 space-y-2.5">
+            {runForkLeaves.length > 0 ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 font-mono text-[11px]">
+                  <div className="rounded border border-border bg-[#0b0d13] p-2">
+                    <div className="text-[10px] text-muted-foreground">LEAVES</div>
+                    <div className="font-semibold text-foreground">
+                      {String(runResult.passed_leaves ?? 0)} / {String(runResult.total_leaves ?? runForkLeaves.length)} passed
+                    </div>
+                  </div>
+                  <div className="rounded border border-border bg-[#0b0d13] p-2">
+                    <div className="text-[10px] text-muted-foreground">WALL TIME</div>
+                    <div className="font-semibold tabular-nums">
+                      {formatMs(Number(runResult.wall_ms ?? 0))}
+                    </div>
+                  </div>
+                  <div className="rounded border border-border bg-[#0b0d13] p-2">
+                    <div className="text-[10px] text-muted-foreground">CACHE HIT</div>
+                    <div className="font-semibold text-foreground">
+                      {runResult.cache_hit ? "yes" : "no"}
+                    </div>
+                  </div>
+                  <div className="rounded border border-border bg-[#0b0d13] p-2">
+                    <div className="text-[10px] text-muted-foreground">FAILED LEAVES</div>
+                    <div className="font-semibold text-foreground">
+                      {String(runResult.failed_leaves ?? 0)}
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-1 font-mono text-[11px]">
+                  {runForkLeaves.map((leaf, idx) => (
+                    <div
+                      key={`${leaf.clusterId ?? idx}-${leaf.label}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-[#0b0d13] px-2.5 py-1.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Badge variant={leaf.verdict === "passed" ? "pass" : "fail"}>
+                          {leaf.verdict}
+                        </Badge>
+                        <span className="truncate text-foreground" title={leaf.label}>
+                          {leaf.label}
+                        </span>
+                        <span className="text-muted-foreground">
+                          ({formatMs(leaf.wallMs)})
+                        </span>
+                        {leaf.error ? (
+                          <span className="truncate text-red-300" title={leaf.error}>
+                            {leaf.error}
+                          </span>
+                        ) : null}
+                      </div>
+                      {leaf.clusterId ? (
+                        <Link
+                          to="/forensics/$clusterId"
+                          params={{ clusterId: leaf.clusterId }}
+                          className={buttonVariants({ variant: "secondary", size: "xs" })}
+                        >
+                          Inspect {shortHash(leaf.clusterId, 10)} -&gt;
+                        </Link>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5 font-mono text-[11px]">
               <div className="rounded border border-border bg-[#0b0d13] p-2">
                 <div className="text-[10px] text-muted-foreground">CLUSTER ID</div>
@@ -599,6 +733,7 @@ function SpecsAndOciStudioPage() {
                 </div>
               </div>
             </div>
+            )}
             {showRunRaw ? (
               <pre className="max-h-48 overflow-auto rounded bg-[#0b0d13] p-2.5 font-mono text-[11px] text-slate-300">
                 {JSON.stringify(runResult, null, 2)}
@@ -817,6 +952,32 @@ function SpecsAndOciStudioPage() {
                   checked={runKeyframes}
                   onCheckedChange={setRunKeyframes}
                   label="Keyframes"
+                />
+              </div>
+              <div className="w-28">
+                <FieldLabel>Fork Workers</FieldLabel>
+                <Input
+                  type="number"
+                  min={1}
+                  placeholder="auto"
+                  value={runForkWorkers}
+                  onChange={(e) => setRunForkWorkers(e.target.value)}
+                />
+              </div>
+              <div className="w-44">
+                <FieldLabel>Fork Cache Dir</FieldLabel>
+                <Input
+                  placeholder="(optional)"
+                  value={runForkCacheDir}
+                  onChange={(e) => setRunForkCacheDir(e.target.value)}
+                />
+              </div>
+              <div className="w-36">
+                <FieldLabel>Fork Cache Key</FieldLabel>
+                <Input
+                  placeholder="(optional)"
+                  value={runForkCacheKey}
+                  onChange={(e) => setRunForkCacheKey(e.target.value)}
                 />
               </div>
             </CardContent>

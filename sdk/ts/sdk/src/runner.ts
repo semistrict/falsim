@@ -509,7 +509,7 @@ async function executeWorkloadInternal(
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       return {
         value: report,
-        verdictFailed: report.verdict === "failed" || report.properties_failed === true,
+        verdictFailed: report.verdict !== "passed" || report.properties_failed === true,
       };
     } finally {
       await cluster.close();
@@ -546,7 +546,9 @@ async function executeWorkloadInternal(
     const rec = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
     return {
       value,
-      verdictFailed: rec?.verdict === "failed" || rec?.properties_failed === true,
+      verdictFailed:
+        (typeof rec?.verdict === "string" && rec.verdict !== "passed") ||
+        rec?.properties_failed === true,
     };
   }
 
@@ -595,8 +597,8 @@ async function executeWorkloadInternal(
       const rec = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
       const finalResult = cluster.result;
       const verdictFailed =
-        finalResult?.verdict === "failed" ||
-        rec?.verdict === "failed" ||
+        (typeof finalResult?.verdict === "string" && finalResult.verdict !== "passed") ||
+        (typeof rec?.verdict === "string" && rec.verdict !== "passed") ||
         rec?.properties_failed === true;
       return { value: result, verdictFailed };
     }
@@ -617,7 +619,7 @@ async function executeWorkloadInternal(
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return {
       value: report,
-      verdictFailed: report.verdict === "failed",
+      verdictFailed: report.verdict !== "passed",
     };
   } catch (err) {
     if (cluster.isStarted && !cluster.isFinished) {

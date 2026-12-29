@@ -520,12 +520,29 @@ function collectComposeInputPaths(composePath: string): {
           build?: string | { context?: string; dockerfile?: string };
           volumes?: Array<string | { type?: string; source?: string }>;
           env_file?: string | Array<string | { path?: string }>;
+          environment?: string[] | Record<string, string | number | boolean | null | undefined>;
         }
       >;
     } | null;
     const services = doc?.services ?? {};
     for (const svc of Object.values(services)) {
       if (!svc || typeof svc !== "object") continue;
+      // Hash Compose host-environment passthrough entries (bare list entries
+      // without `=` and mapping entries with null/undefined values).
+      if (Array.isArray(svc.environment)) {
+        for (const entry of svc.environment) {
+          if (typeof entry === "string" && !entry.includes("=")) {
+            const key = entry.trim();
+            if (key) envVars[key] = process.env[key] ?? "";
+          }
+        }
+      } else if (svc.environment && typeof svc.environment === "object") {
+        for (const [key, val] of Object.entries(svc.environment)) {
+          if (val === null || val === undefined) {
+            envVars[key] = process.env[key] ?? "";
+          }
+        }
+      }
       if (typeof svc.build === "string") {
         paths.add(path.resolve(baseDir, svc.build));
       } else if (svc.build && typeof svc.build === "object") {
@@ -943,7 +960,7 @@ function buildFalsimTest<TNodeName extends string>(
                     }
                   : {},
               );
-              if (!state.anyTestFailed && fin.verdict === "failed") {
+              if (!state.anyTestFailed && fin.verdict !== "passed") {
                 fileFinishErr = new ClusterError(
                   `falsim/vitest cluster verdict failed: ${JSON.stringify(fin.verdict_reasons ?? fin)}`,
                 );
@@ -954,6 +971,16 @@ function buildFalsimTest<TNodeName extends string>(
                     `falsim/vitest replay mismatch (${verifyReplay}): ${JSON.stringify(rep)}`,
                   );
                 }
+              }
+            } else if (!state.anyTestFailed && state.cluster.isFinished && state.cluster.result) {
+              const res = state.cluster.result;
+              if (
+                (typeof res.verdict === "string" && res.verdict !== "passed") ||
+                (typeof res.failed_leaves === "number" && res.failed_leaves > 0)
+              ) {
+                fileFinishErr = new ClusterError(
+                  `falsim/vitest cluster verdict failed: ${JSON.stringify(res.verdict_reasons ?? res)}`,
+                );
               }
             }
           } finally {
@@ -1078,9 +1105,20 @@ function buildFalsimTest<TNodeName extends string>(
                 taskFailed ? { verdict: "failed", reason: `vitest failure: ${testName}` } : {},
               );
               runId = typeof fin.id === "string" ? fin.id : undefined;
-              if (!taskFailed && fin.verdict === "failed") {
+              if (!taskFailed && fin.verdict !== "passed") {
                 postTestErr = new ClusterError(
                   `falsim/vitest guest/cluster verdict failed for "${testName}": ${JSON.stringify(fin.verdict_reasons ?? fin)}`,
+                );
+              }
+            } else if (!taskFailed && sim.isFinished && sim.result) {
+              const res = sim.result;
+              runId = typeof res.id === "string" ? res.id : undefined;
+              if (
+                (typeof res.verdict === "string" && res.verdict !== "passed") ||
+                (typeof res.failed_leaves === "number" && res.failed_leaves > 0)
+              ) {
+                postTestErr = new ClusterError(
+                  `falsim/vitest guest/cluster verdict failed for "${testName}": ${JSON.stringify(res.verdict_reasons ?? res)}`,
                 );
               }
             }
@@ -1091,6 +1129,39 @@ function buildFalsimTest<TNodeName extends string>(
               postTestErr =
                 finishErr instanceof Error ? finishErr : new ClusterError(String(finishErr));
             }
+          }
+        } else if (!taskFailed) {
+          // Shared-cluster restore isolation: judge the live timeline BEFORE
+          // releasing the lease so the next test's restore() cannot discard
+          // guest assertion failures or non-zero exits (#8607, #8608).
+          try {
+            if (sim.isFinished && sim.result) {
+              const res = sim.result;
+              if (
+                (typeof res.verdict === "string" && res.verdict !== "passed") ||
+                (typeof res.failed_leaves === "number" && res.failed_leaves > 0)
+              ) {
+                postTestErr = new ClusterError(
+                  `falsim/vitest guest/cluster verdict failed for "${testName}": ${JSON.stringify(res.verdict_reasons ?? res)}`,
+                );
+              }
+            } else if (sim.isStarted) {
+              const st = await sim.status();
+              const reasons = Array.isArray(st.failure_reasons)
+                ? (st.failure_reasons as string[])
+                : [];
+              if (reasons.length > 0) {
+                postTestErr = new ClusterError(
+                  `falsim/vitest guest/cluster verdict failed for "${testName}": ${reasons.join("; ")}`,
+                );
+              }
+            }
+          } catch (judgeErr) {
+            postTestErr = judgeErr instanceof Error ? judgeErr : new ClusterError(String(judgeErr));
+          }
+          if (postTestErr && shared && holdsSharedLease) {
+            shared.anyTestFailed = true;
+            shared.recordedFailure ??= postTestErr.message;
           }
         }
 
@@ -1193,7 +1264,29 @@ function buildFalsimTest<TNodeName extends string>(
           await snapshot.restore();
         }
         trial += 1;
-        return await predicate(input as never, ctx);
+        const out = await predicate(input as never, ctx);
+        // Judge guest assertions and node exit statuses at the end of EVERY
+        // trial before the next iteration restores over the recorder (#8607).
+        if (sim.isFinished && sim.result) {
+          const res = sim.result;
+          if (
+            (typeof res.verdict === "string" && res.verdict !== "passed") ||
+            (typeof res.failed_leaves === "number" && res.failed_leaves > 0)
+          ) {
+            throw new ClusterError(
+              `falsim/vitest property "${title}" trial ${trial} failed guest verdict: ${JSON.stringify(res.verdict_reasons ?? res)}`,
+            );
+          }
+        } else if (sim.isStarted) {
+          const st = await sim.status();
+          const reasons = Array.isArray(st.failure_reasons) ? (st.failure_reasons as string[]) : [];
+          if (reasons.length > 0) {
+            throw new ClusterError(
+              `falsim/vitest property "${title}" trial ${trial} failed guest verdict: ${reasons.join("; ")}`,
+            );
+          }
+        }
+        return out;
       });
       await fc.assert(prop, {
         numRuns: options.numRuns ?? 10,

@@ -1086,6 +1086,38 @@ class Cluster:
     ) -> Dict[str, Any]:
         """Runs this cluster while servicing in-guest ``/sim/*`` control calls
         and expanding any guest ``POST /fork`` calls into parallel CoW children."""
+        if not self._started:
+            effective_backend = resolve_backend(getattr(self, "_backend", None))
+            if effective_backend == "hotbed":
+                if (
+                    cache_dir is not None
+                    or cache_key is not None
+                    or branches_override is not None
+                    or max_workers is not None
+                    or max_depth is not None
+                    or timeout_ms is not None
+                ):
+                    raise ClusterError(
+                        "run_fork_tree with fork cache, branch override, depth, timeout, "
+                        "or worker options is not yet supported with backend='hotbed'; "
+                        "use backend='local'"
+                    )
+                return await self.run_spec(
+                    None,
+                    seed=self._seed,
+                    schedule=self._schedule,
+                    epoch=self._epoch,
+                    mem_mib=self._mem_mib,
+                    cores=self._cores,
+                    max_virtual_ms=self._max_virtual_ms,
+                    nemesis_enabled=self._nemesis_enabled,
+                    buggify=self._buggify,
+                    keyframes=keyframes if keyframes is not None else self._keyframes,
+                    wall_timeout_ms=(
+                        wall_timeout_ms if wall_timeout_ms is not None else self._wall_timeout_ms
+                    ),
+                    backend="hotbed",
+                )
         req = cluster_pb2.RunForkTreeRequest()
         if not self._started:
             req.start_params_json = json.dumps(self._build_start_params())

@@ -1753,6 +1753,8 @@ pub struct ClusterStatus {
     pub waiting_barriers: Vec<ParkedBarrier>,
     pub probes: BTreeMap<String, u64>,
     pub nodes: Vec<NodeStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_reasons: Vec<String>,
 }
 
 /// Result of `ClusterSession::advance`.
@@ -2309,7 +2311,46 @@ fn recover_legacy_disk_mounted(
             waiting_barriers,
             probes: self.cluster.probes()?,
             nodes: self.node_statuses(),
+            failure_reasons: self.live_failure_reasons()?,
         })
+    }
+
+    /// Evaluates current guest assertions and exited node statuses using the
+    /// same `judge_cluster_node` authority as [`ClusterSession::finish`] so
+    /// interactive test harnesses (such as `falsim/vitest` restore/property
+    /// loops) can detect guest failures before rewinding or restoring.
+    fn live_failure_reasons(&self) -> Result<Vec<String>> {
+        let has_driver = self
+            .prepared
+            .manifest
+            .nodes
+            .iter()
+            .any(|n| n.role == "driver");
+        let stop_when = parse_stop_when(Some(&self.prepared.manifest.stop_when), has_driver)?;
+        let mut reasons = Vec::new();
+        for (idx, nm) in self.prepared.manifest.nodes.iter().enumerate() {
+            let role = parse_role(Some(&nm.role))?;
+            let status = self.recorder.statuses[idx];
+            let trace = self.node_trace(&nm.name)?;
+            let crashed_by_fault = self.cluster.node_is_crashed(idx);
+            let node_verdict = judge_cluster_node(
+                role,
+                stop_when,
+                self.last_stop,
+                status,
+                crashed_by_fault,
+                &trace,
+            );
+            if let Verdict::Failed {
+                reasons: node_reasons,
+            } = &node_verdict
+            {
+                for r in node_reasons {
+                    reasons.push(format!("node {}: {}", nm.name, format_reason(r)));
+                }
+            }
+        }
+        Ok(reasons)
     }
 
     fn waiting_barriers(&self) -> Vec<ParkedBarrier> {

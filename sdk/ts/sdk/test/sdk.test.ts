@@ -463,5 +463,62 @@ services:
       () => c.runSpec(undefined, { forkCacheKey: "k1" }),
       /not yet supported with backend='hotbed'/,
     );
+    await assert.rejects(
+      () => c.runForkTree({ maxWorkers: 2 }),
+      /not yet supported with backend='hotbed'/,
+    );
+  });
+
+  test("applySpec preserves exploration fields, snake_case fault inputs normalize losslessly, and uint64 signal seqs keep exact precision", () => {
+    const c = new Cluster({
+      name: "wire-check",
+      nemesis: { crash_prob_ppm: 0 } as Record<string, unknown>,
+    });
+    c.applySpec(
+      {
+        name: "spec-roundtrip",
+        sched_fuzz_ppm: 12_500,
+        trigger_probes: ["p1", "p2"],
+        corpus_in: "in.json",
+        corpus_out: "out.json",
+        nodes: [{ name: "n1", command: ["/bin/true"] }],
+      },
+      { baseDir: "/tmp/spec-dir" },
+    );
+    const out = c.toSpec();
+    assert.equal(out.sched_fuzz_ppm, 12_500);
+    assert.deepEqual(out.trigger_probes, ["p1", "p2"]);
+    assert.equal(out.corpus_in, "/tmp/spec-dir/in.json");
+    assert.equal(out.corpus_out, "/tmp/spec-dir/out.json");
+    assert.equal((out.nemesis as Record<string, unknown>).crash_prob_ppm, 0);
+
+    const exploreReq = c.toExploreRequest({
+      diskFaults: { torn_write_on_crash_ppm: 1_000_000 } as Record<string, unknown>,
+    });
+    assert.equal(
+      ((exploreReq.options as Record<string, unknown>).disk_faults as Record<string, unknown>)
+        .torn_write_on_crash_ppm,
+      1_000_000,
+    );
+
+    const s0 = SignalEvent.fromWire({
+      seq: "4611686018427387904",
+      ns: 10,
+      node: "n1",
+      name: "m",
+      payload: "",
+      barrier: false,
+    });
+    const s1 = SignalEvent.fromWire({
+      seq: "4611686018427387905",
+      ns: 20,
+      node: "n1",
+      name: "m",
+      payload: "",
+      barrier: false,
+    });
+    assert.equal(s0.seqBigInt, 4611686018427387904n);
+    assert.equal(s1.seqBigInt, 4611686018427387905n);
+    assert.notEqual(s0.seq, s1.seq);
   });
 });

@@ -835,7 +835,22 @@ export class AsyncGrpcClient {
     timeoutMs: number = this.rpcTimeoutMs,
   ): Promise<T> {
     const res = await this.invoke<{ json?: string }>(method, payload, timeoutMs);
-    return JSON.parse(res.json ?? "{}") as T;
+    const raw = res.json ?? "{}";
+    // Preserve exact 64-bit integer precision for `"seq"` cursors (synthetic
+    // guest marks start at 2^62, exceeding JS `Number.MAX_SAFE_INTEGER`).
+    return JSON.parse(raw, (key, value, context?: { source?: string }) => {
+      if (
+        key === "seq" &&
+        typeof value === "number" &&
+        context &&
+        typeof context.source === "string" &&
+        /^\d+$/.test(context.source) &&
+        !Number.isSafeInteger(value)
+      ) {
+        return context.source;
+      }
+      return value;
+    }) as T;
   }
 
   async openTunnel(

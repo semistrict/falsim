@@ -1091,13 +1091,14 @@ fn first_leaf_matching(
 
 /// Publishes one deterministic aggregate trial result to `FALSIM_RESULT_FILE`
 /// when a forked tree runs under `falsim cluster check -- <script>`, avoiding
-/// concurrent overwrites by individual fork leaves.
-fn publish_fork_tree_result_file(report: &ForkRunReport) {
+/// concurrent overwrites by individual fork leaves and propagating write
+/// failures so missing result files can never masquerade as a pass.
+fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
     let Ok(result_file) = std::env::var("FALSIM_RESULT_FILE") else {
-        return;
+        return Ok(());
     };
     if result_file.is_empty() {
-        return;
+        return Ok(());
     }
     let passed = report.failed_leaves == 0;
     let rep_leaf = if !passed {
@@ -1120,9 +1121,78 @@ fn publish_fork_tree_result_file(report: &ForkRunReport) {
         "tx_frames": tx_frames,
         "dropped_frames": dropped_frames,
     });
-    if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let _ = crate::image::write_atomic(&PathBuf::from(result_file), &bytes);
+    let bytes = serde_json::to_vec(&payload).context("serializing fork trial result file")?;
+    let dest = PathBuf::from(&result_file);
+    crate::image::write_atomic(&dest, &bytes)
+        .with_context(|| format!("writing FALSIM_RESULT_FILE {}", dest.display()))?;
+    Ok(())
+}
+
+/// Shared cross-process read lease held on a cached fork snapshot file while
+/// branch workers are opening it, preventing a concurrent cache refresh from
+/// unregistering its GC root or deleting the file mid-fan-out.
+struct SnapshotReadLease {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_snapshot_read_lease(path: &Path) -> Option<SnapshotReadLease> {
+    use std::os::unix::fs::MetadataExt;
+
+    for _ in 0..4 {
+        let file = std::fs::File::open(path).ok()?;
+        file.lock_shared().ok()?;
+        let Ok(fd_meta) = file.metadata() else {
+            return None;
+        };
+        let Ok(path_meta) = std::fs::metadata(path) else {
+            return None;
+        };
+        if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() {
+            return Some(SnapshotReadLease { _file: file });
+        }
+        // Unlinked/replaced between open and flock; retry against current path.
     }
+    None
+}
+
+#[cfg(not(unix))]
+fn acquire_snapshot_read_lease(path: &Path) -> Option<SnapshotReadLease> {
+    let file = std::fs::File::open(path).ok()?;
+    file.lock_shared().ok()?;
+    Some(SnapshotReadLease { _file: file })
+}
+
+/// Attempts to unregister and remove a superseded cached snapshot file only
+/// when no process holds a shared read lease on it.
+#[cfg(unix)]
+fn try_retire_cached_snapshot(home: &Home, path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    if file.try_lock().is_err() {
+        // Another process still holds a shared read lease; the last reader
+        // will retire it once its fan-out completes.
+        return;
+    }
+    let same_inode = file
+        .metadata()
+        .ok()
+        .zip(std::fs::metadata(path).ok())
+        .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
+    if same_inode {
+        crate::cluster_session::unregister_snapshot_root(home, path);
+        let _ = std::fs::remove_file(path);
+    }
+    drop(file);
+}
+
+#[cfg(not(unix))]
+fn try_retire_cached_snapshot(home: &Home, path: &Path) {
+    crate::cluster_session::unregister_snapshot_root(home, path);
+    let _ = std::fs::remove_file(path);
 }
 
 fn count_leaves(branch: &ForkBranchResult) -> (usize, usize, usize) {
@@ -1213,10 +1283,9 @@ pub fn try_run_fork_tree_from_cache(
         }
     };
     let snap_path = cache_dir.join(&meta.snapshot_file);
-    if !snap_path.exists() {
-        let _ = std::fs::remove_file(&meta_path);
+    let Some(read_lease) = acquire_snapshot_read_lease(&snap_path) else {
         return Ok(None);
-    }
+    };
     let branches = opts
         .branches_override
         .clone()
@@ -1237,6 +1306,7 @@ pub fn try_run_fork_tree_from_cache(
     ) {
         Ok(s) => s,
         Err(_) => {
+            drop(read_lease);
             let _ = std::fs::remove_file(&meta_path);
             return Ok(None);
         }
@@ -1248,7 +1318,7 @@ pub fn try_run_fork_tree_from_cache(
         .unwrap_or(4);
     let tree_budget = opts.max_workers.unwrap_or(host_parallel).max(1);
     let sem = WorkerSemaphore::new(tree_budget);
-    let results = fan_out_fork_children(
+    let results_res = fan_out_fork_children(
         home,
         &snap_path,
         &meta.node,
@@ -1260,7 +1330,18 @@ pub fn try_run_fork_tree_from_cache(
         opts,
         &sem,
         Some(probe),
-    )?;
+    );
+    drop(read_lease);
+    // If another writer superseded this generation while we held the shared
+    // read lease, attempt non-blocking retirement now that our lease is dropped.
+    let superseded = std::fs::read(&meta_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
+        .is_some_and(|cur| cur.snapshot_file != meta.snapshot_file);
+    if superseded {
+        try_retire_cached_snapshot(home, &snap_path);
+    }
+    let results = results_res?;
     let wall_ms = t0.elapsed().as_millis() as u64;
     let mut total = 0;
     let mut passed = 0;
@@ -1287,7 +1368,7 @@ pub fn try_run_fork_tree_from_cache(
         branches: results,
         root_run: None,
     };
-    publish_fork_tree_result_file(&report);
+    publish_fork_tree_result_file(&report)?;
     Ok(Some(report))
 }
 
@@ -1396,6 +1477,11 @@ pub fn run_fork_tree_in_place(
                 };
                 (persisted.0, persisted.1, prefix_reports, session.home().clone())
             };
+            let cached_lease = if owns_temp_dir.is_none() {
+                acquire_snapshot_read_lease(&snap_path)
+            } else {
+                None
+            };
             let branches = opts
                 .branches_override
                 .clone()
@@ -1422,9 +1508,19 @@ pub fn run_fork_tree_in_place(
                 &sem,
                 None,
             );
+            drop(cached_lease);
             if let Some(tmp_dir) = owns_temp_dir {
                 crate::cluster_session::unregister_snapshot_root(&home, &snap_path);
                 let _ = std::fs::remove_dir_all(tmp_dir);
+            } else if let Some((_, _, _, meta_path)) = cache_meta_path(opts) {
+                let my_name = snap_path.file_name().and_then(|s| s.to_str());
+                let superseded = std::fs::read(&meta_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
+                    .is_some_and(|cur| Some(cur.snapshot_file.as_str()) != my_name);
+                if superseded {
+                    try_retire_cached_snapshot(&home, &snap_path);
+                }
             }
             let results = children_res?;
 
@@ -1453,7 +1549,7 @@ pub fn run_fork_tree_in_place(
                 branches: results,
                 root_run: None,
             };
-            publish_fork_tree_result_file(&report);
+            publish_fork_tree_result_file(&report)?;
             Ok(report)
         }
     }
@@ -1635,15 +1731,14 @@ fn persist_fork_snapshot(
             let _ = std::fs::remove_file(&snap_path);
             return Err(err);
         }
-        // Retire any superseded snapshot generation now that `meta_path`
-        // points atomically to the new generation, so old files and GC roots
-        // do not stay pinned indefinitely.
+        // Retire any superseded snapshot generation only when no concurrent
+        // reader holds a shared read lease on it; active readers retire it
+        // themselves once their fan-out completes.
         if let Some(old_file) = prev_snapshot_file
             && old_file != snapshot_file
         {
             let old_path = cache_dir.join(old_file);
-            crate::cluster_session::unregister_snapshot_root(&home, &old_path);
-            let _ = std::fs::remove_file(&old_path);
+            try_retire_cached_snapshot(&home, &old_path);
         }
         return Ok((snap_path, None));
     }

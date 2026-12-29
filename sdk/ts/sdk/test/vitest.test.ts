@@ -230,16 +230,18 @@ describe("falsim/vitest helpers", () => {
     const envComposePath = path.join(composeDir, "compose.yaml");
     fs.writeFileSync(
       envComposePath,
-      "services:\n  app:\n    image: alpine:${APP_TAG:-3.21}\n    env_file:\n      - app.env\n",
+      "services:\n  app:\n    image: alpine:${APP_TAG:-3.21}\n    env_file:\n      - app.env\n    environment:\n      - HOST_MODE\n",
       "utf8",
     );
     fs.writeFileSync(path.join(composeDir, "app.env"), "FOO=1\n", "utf8");
     const composeDef = { compose: envComposePath, name: "compose-cache" };
     const prevTag = process.env.APP_TAG;
     const prevProfiles = process.env.COMPOSE_PROFILES;
+    const prevHostMode = process.env.HOST_MODE;
     try {
       process.env.APP_TAG = "3.20";
       process.env.COMPOSE_PROFILES = "a";
+      process.env.HOST_MODE = "old";
       const k1 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
       process.env.APP_TAG = "3.21";
       const k2 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
@@ -252,11 +254,18 @@ describe("falsim/vitest helpers", () => {
       fs.writeFileSync(path.join(composeDir, "app.env"), "FOO=2\n", "utf8");
       const k4 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
       expect(k3?.key).not.toBe(k4?.key);
+
+      // Bare host environment passthrough (`environment: [HOST_MODE]`) invalidates cache (#8613).
+      process.env.HOST_MODE = "new";
+      const k5 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
+      expect(k4?.key).not.toBe(k5?.key);
     } finally {
       if (prevTag === undefined) delete process.env.APP_TAG;
       else process.env.APP_TAG = prevTag;
       if (prevProfiles === undefined) delete process.env.COMPOSE_PROFILES;
       else process.env.COMPOSE_PROFILES = prevProfiles;
+      if (prevHostMode === undefined) delete process.env.HOST_MODE;
+      else process.env.HOST_MODE = prevHostMode;
       fs.rmSync(composeDir, { recursive: true, force: true });
     }
   });

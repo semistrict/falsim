@@ -728,6 +728,8 @@ export interface ClusterOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  corpusIn?: PathInput;
+  corpusOut?: PathInput;
   keyframes?: boolean;
   echo?: boolean;
   wallTimeout?: Duration;
@@ -936,6 +938,8 @@ export class Cluster<TNodeName extends string = string> {
   private nemesisEnabled?: boolean;
   private buggifyConfig?: boolean;
   private triggerProbes: string[];
+  private corpusIn?: string;
+  private corpusOut?: string;
   private keyframes?: boolean;
   private echo: boolean;
   private wallTimeoutMs?: number;
@@ -1016,6 +1020,8 @@ export class Cluster<TNodeName extends string = string> {
     this.nemesisEnabled = opts.nemesisEnabled;
     this.buggifyConfig = opts.buggify;
     this.triggerProbes = opts.triggerProbes ? opts.triggerProbes.map(String) : [];
+    this.corpusIn = opts.corpusIn !== undefined ? this.hostPath(opts.corpusIn) : undefined;
+    this.corpusOut = opts.corpusOut !== undefined ? this.hostPath(opts.corpusOut) : undefined;
     this.keyframes = opts.keyframes;
     this.echo = Boolean(opts.echo ?? false);
     this.wallTimeoutMs =
@@ -1205,16 +1211,69 @@ export class Cluster<TNodeName extends string = string> {
     const targetNodes = typeof nodesOrCount === "number" ? null : new Set<string>(nodesOrCount);
     const targetCount = typeof nodesOrCount === "number" ? nodesOrCount : targetNodes!.size;
     const seen: Record<string, SignalEvent> = {};
+    if (targetCount <= 0) {
+      return seen;
+    }
+
+    const totalWallMs =
+      opts.wallTimeout !== undefined
+        ? opts.wallTimeout === null
+          ? null
+          : durationToMs(opts.wallTimeout)
+        : (opts.wallTimeoutMs ?? null);
+    const wallDeadline = totalWallMs !== null ? Date.now() + totalWallMs : null;
+
+    // Seed from existing recorded signals when `fromStart` is requested so
+    // count-based waits never loop forever re-matching the first historical signal (#8609).
+    if (opts.fromStart) {
+      const existing = await this.signals({ since: 0 });
+      for (const sig of existing) {
+        if (sig.name !== name || sig.barrier !== barrier) continue;
+        if (targetNodes && !targetNodes.has(sig.node)) continue;
+        if (!(sig.node in seen)) {
+          seen[sig.node] = sig;
+          if (Object.keys(seen).length >= targetCount) {
+            return seen;
+          }
+        }
+      }
+    }
+
+    let knownNodeNames: TNodeName[] | null = targetNodes
+      ? (Array.from(targetNodes) as TNodeName[])
+      : this.nodesList.length > 0
+        ? this.nodesList.map((n) => String(n.name) as TNodeName)
+        : null;
+    if (knownNodeNames === null) {
+      const st = await this.status();
+      if (Array.isArray(st.nodes)) {
+        knownNodeNames = (st.nodes as Array<{ name?: unknown }>)
+          .map((n) => (typeof n?.name === "string" ? (n.name as TNodeName) : null))
+          .filter((n): n is TNodeName => n !== null);
+      }
+    }
+
     while (Object.keys(seen).length < targetCount) {
-      const remaining = targetNodes
-        ? (Array.from(targetNodes).filter((n) => !(n in seen)) as TNodeName[])
-        : undefined;
+      const remaining = knownNodeNames ? knownNodeNames.filter((n) => !(n in seen)) : undefined;
+      if (remaining && remaining.length === 0) {
+        break;
+      }
+      let remainingWallMs: number | null | undefined = opts.wallTimeoutMs;
+      if (wallDeadline !== null) {
+        const left = wallDeadline - Date.now();
+        if (left <= 0) break;
+        remainingWallMs = left;
+      }
       const sig = await this.waitFor.signal(name, {
         ...opts,
+        fromStart: false,
         nodes: remaining,
         barrier,
+        wallTimeout: undefined,
+        wallTimeoutMs: remainingWallMs,
       });
       if (!sig) break;
+      if (sig.node in seen) break;
       seen[sig.node] = sig;
     }
     return seen;
@@ -1616,6 +1675,8 @@ export class Cluster<TNodeName extends string = string> {
     if (this.faults.length > 0) spec.faults = [...this.faults];
     if (this.nemesisConfig !== undefined) spec.nemesis = { ...this.nemesisConfig };
     if (this.triggerProbes.length > 0) spec.trigger_probes = [...this.triggerProbes];
+    if (this.corpusIn !== undefined) spec.corpus_in = this.corpusIn;
+    if (this.corpusOut !== undefined) spec.corpus_out = this.corpusOut;
     return spec;
   }
 
@@ -1813,6 +1874,29 @@ export class Cluster<TNodeName extends string = string> {
       spec.slice_us !== undefined && spec.slice_us !== null
         ? Math.trunc(Number(spec.slice_us))
         : this.sliceUs;
+    let stagedSchedFuzzPpm = this.schedFuzzPpm;
+    if (spec.sched_fuzz_ppm !== undefined && spec.sched_fuzz_ppm !== null) {
+      const parsed = Math.trunc(Number(spec.sched_fuzz_ppm));
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) {
+        throw new ClusterError(`sched_fuzz_ppm (${parsed}) must be in 0..=1_000_000`);
+      }
+      stagedSchedFuzzPpm = parsed;
+    }
+    const stagedTriggerProbes = Array.isArray(spec.trigger_probes)
+      ? spec.trigger_probes.map(String)
+      : [...this.triggerProbes];
+    const stagedCorpusIn =
+      typeof spec.corpus_in === "string" && spec.corpus_in.trim()
+        ? baseDir
+          ? rebaseRelativePath(spec.corpus_in, baseDir)
+          : spec.corpus_in
+        : this.corpusIn;
+    const stagedCorpusOut =
+      typeof spec.corpus_out === "string" && spec.corpus_out.trim()
+        ? baseDir
+          ? rebaseRelativePath(spec.corpus_out, baseDir)
+          : spec.corpus_out
+        : this.corpusOut;
     const stagedPackages = Array.isArray(spec.packages)
       ? spec.packages.map(String)
       : [...this.packages];
@@ -1861,6 +1945,10 @@ export class Cluster<TNodeName extends string = string> {
     this.stopWhen = stagedStopWhen;
     this.maxVirtualMs = stagedMaxVirtualMs;
     this.sliceUs = stagedSliceUs;
+    this.schedFuzzPpm = stagedSchedFuzzPpm;
+    this.triggerProbes = stagedTriggerProbes;
+    this.corpusIn = stagedCorpusIn;
+    this.corpusOut = stagedCorpusOut;
     this.packages = stagedPackages;
     this.faults = stagedFaults;
     this.nemesisConfig = stagedNemesis;
@@ -1960,6 +2048,37 @@ export class Cluster<TNodeName extends string = string> {
   async runForkTree<TBranch = unknown>(
     opts: RunForkTreeOptions = {},
   ): Promise<ForkRunReport<TBranch>> {
+    if (!this.started) {
+      const effectiveBackend = resolveBackend(this.backend);
+      if (effectiveBackend === "hotbed") {
+        if (
+          opts.cacheDir !== undefined ||
+          opts.cacheKey !== undefined ||
+          opts.branchesOverride !== undefined ||
+          opts.maxWorkers !== undefined ||
+          opts.maxDepth !== undefined ||
+          opts.timeoutMs !== undefined
+        ) {
+          throw new ClusterError(
+            "runForkTree with fork cache, branch override, depth, timeout, or worker options is not yet supported with backend='hotbed'; use backend='local'",
+          );
+        }
+        const res = await this.runSpec(undefined, {
+          seed: this.seed,
+          schedule: this.schedule,
+          epoch: this.epoch,
+          memMib: this.memMib,
+          cores: this.cores,
+          maxVirtualMs: this.maxVirtualMs,
+          nemesisEnabled: this.nemesisEnabled,
+          buggify: this.buggifyConfig,
+          keyframes: opts.keyframes ?? this.keyframes,
+          wallTimeoutMs: opts.wallTimeoutMs ?? this.wallTimeoutMs,
+          backend: "hotbed",
+        });
+        return res as unknown as ForkRunReport<TBranch>;
+      }
+    }
     const req: Record<string, unknown> = {};
     if (!this.started) {
       req.start_params_json = JSON.stringify(this.buildStartParams());
@@ -2232,9 +2351,15 @@ export class Cluster<TNodeName extends string = string> {
     };
   }
 
-  async signals(opts: { since?: number } = {}): Promise<SignalEvent[]> {
+  async signals(opts: { since?: number | bigint | string } = {}): Promise<SignalEvent[]> {
+    const sinceWire =
+      typeof opts.since === "bigint"
+        ? opts.since.toString()
+        : typeof opts.since === "string"
+          ? opts.since
+          : String(Math.trunc(opts.since ?? 0));
     const res = await this.grpc.invokeJson<Record<string, unknown>>("Signals", {
-      since: Math.trunc(opts.since ?? 0),
+      since: sinceWire,
     });
     const list = (res.signals as Array<Record<string, unknown>>) ?? [];
     return list.map((d) => SignalEvent.fromWire(d));
@@ -3599,6 +3724,8 @@ export class Cluster<TNodeName extends string = string> {
       if (this.faults.length > 0) params.faults = this.faults;
       if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
       if (this.triggerProbes.length > 0) params.spec_trigger_probes = [...this.triggerProbes];
+      if (this.corpusIn !== undefined) params.spec_corpus_in = this.hostPath(this.corpusIn);
+      if (this.corpusOut !== undefined) params.spec_corpus_out = this.hostPath(this.corpusOut);
     }
     if (timeBudgetMs !== undefined) params.time_budget_ms = Math.trunc(timeBudgetMs);
     if (opts.jobs !== undefined) params.jobs = Math.trunc(opts.jobs);

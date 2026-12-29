@@ -178,15 +178,48 @@ export class Nemesis {
 
 export type NemesisInput = Nemesis | NemesisConfig | Record<string, unknown>;
 
+function pickNum(obj: Record<string, unknown>, camel: string, snake: string): number | undefined {
+  const raw = obj[camel] !== undefined ? obj[camel] : obj[snake];
+  return raw !== undefined && raw !== null ? Number(raw) : undefined;
+}
+
+function pickBool(obj: Record<string, unknown>, camel: string, snake: string): boolean | undefined {
+  const raw = obj[camel] !== undefined ? obj[camel] : obj[snake];
+  return raw !== undefined && raw !== null ? Boolean(raw) : undefined;
+}
+
 export function nemesisToWire(input: NemesisInput): Record<string, unknown> {
   if (input instanceof Nemesis) {
     return input.toWire();
   }
-  // Support raw snake_case wire objects alongside camelCase NemesisConfig.
-  if ("tick_ms" in input || "partition_prob_ppm" in input || "protect_nodes" in input) {
-    return { ...input };
-  }
-  return new Nemesis(input as NemesisConfig).toWire();
+  const obj = input as Record<string, unknown>;
+  const protectRaw = obj.protectNodes !== undefined ? obj.protectNodes : obj.protect_nodes;
+  return new Nemesis({
+    tickMs: pickNum(obj, "tickMs", "tick_ms"),
+    partitionProbPpm: pickNum(obj, "partitionProbPpm", "partition_prob_ppm"),
+    healProbPpm: pickNum(obj, "healProbPpm", "heal_prob_ppm"),
+    crashProbPpm: pickNum(obj, "crashProbPpm", "crash_prob_ppm"),
+    restartProbPpm: pickNum(obj, "restartProbPpm", "restart_prob_ppm"),
+    maxCrashed: pickNum(obj, "maxCrashed", "max_crashed"),
+    clogProbPpm: pickNum(obj, "clogProbPpm", "clog_prob_ppm"),
+    pauseProbPpm: pickNum(obj, "pauseProbPpm", "pause_prob_ppm"),
+    asymmetricPartitionProbPpm: pickNum(
+      obj,
+      "asymmetricPartitionProbPpm",
+      "asymmetric_partition_prob_ppm",
+    ),
+    clockStepProbPpm: pickNum(obj, "clockStepProbPpm", "clock_step_prob_ppm"),
+    maxClockStepMs: pickNum(obj, "maxClockStepMs", "max_clock_step_ms"),
+    clockDriftProbPpm: pickNum(obj, "clockDriftProbPpm", "clock_drift_prob_ppm"),
+    maxClockDriftPpm: pickNum(obj, "maxClockDriftPpm", "max_clock_drift_ppm"),
+    protectNodes: Array.isArray(protectRaw) ? protectRaw.map(String) : undefined,
+    replaceProbPpm: pickNum(obj, "replaceProbPpm", "replace_prob_ppm"),
+    diskStallProbPpm: pickNum(obj, "diskStallProbPpm", "disk_stall_prob_ppm"),
+    maxDiskStallMs: pickNum(obj, "maxDiskStallMs", "max_disk_stall_ms"),
+    diskErrorProbPpm: pickNum(obj, "diskErrorProbPpm", "disk_error_prob_ppm"),
+    maxDiskErrorMs: pickNum(obj, "maxDiskErrorMs", "max_disk_error_ms"),
+    diskErrorIoPpm: pickNum(obj, "diskErrorIoPpm", "disk_error_io_ppm"),
+  }).toWire();
 }
 
 export interface DiskFaultsConfig {
@@ -251,27 +284,19 @@ export function diskFaultsToWire(input: DiskFaultsInput): Record<string, number 
   if (input instanceof DiskFaults) {
     return input.toWire();
   }
-  if (
-    "read_latency_us" in input ||
-    "io_error_ppm" in input ||
-    "arm_after_mount" in input ||
-    "fail_writes_only" in input
-  ) {
-    const out: Record<string, number | boolean> = {
-      seed: Math.trunc(Number(input.seed ?? 0)),
-      read_latency_us: Math.trunc(Number(input.read_latency_us ?? 0)),
-      write_latency_us: Math.trunc(Number(input.write_latency_us ?? 0)),
-      flush_latency_us: Math.trunc(Number(input.flush_latency_us ?? 0)),
-      jitter_us: Math.trunc(Number(input.jitter_us ?? 0)),
-      partial_flush_on_crash_ppm: Math.trunc(Number(input.partial_flush_on_crash_ppm ?? 0)),
-      torn_write_on_crash_ppm: Math.trunc(Number(input.torn_write_on_crash_ppm ?? 0)),
-      io_error_ppm: Math.trunc(Number(input.io_error_ppm ?? 0)),
-    };
-    if (input.arm_after_mount) out.arm_after_mount = true;
-    if (input.fail_writes_only) out.fail_writes_only = true;
-    return out;
-  }
-  return new DiskFaults(input as DiskFaultsConfig).toWire();
+  const obj = input as Record<string, unknown>;
+  return new DiskFaults({
+    seed: pickNum(obj, "seed", "seed"),
+    readLatencyUs: pickNum(obj, "readLatencyUs", "read_latency_us"),
+    writeLatencyUs: pickNum(obj, "writeLatencyUs", "write_latency_us"),
+    flushLatencyUs: pickNum(obj, "flushLatencyUs", "flush_latency_us"),
+    jitterUs: pickNum(obj, "jitterUs", "jitter_us"),
+    partialFlushOnCrashPpm: pickNum(obj, "partialFlushOnCrashPpm", "partial_flush_on_crash_ppm"),
+    tornWriteOnCrashPpm: pickNum(obj, "tornWriteOnCrashPpm", "torn_write_on_crash_ppm"),
+    ioErrorPpm: pickNum(obj, "ioErrorPpm", "io_error_ppm"),
+    armAfterMount: pickBool(obj, "armAfterMount", "arm_after_mount"),
+    failWritesOnly: pickBool(obj, "failWritesOnly", "fail_writes_only"),
+  }).toWire();
 }
 
 export interface BranchConfigInput {
@@ -348,15 +373,54 @@ export function branchToWire(input: BranchInput): Record<string, unknown> {
   if (input instanceof BranchConfig) {
     return input.toWire();
   }
-  if ("buggify_enabled" in input || "fault_window" in input || "jitter_ns" in input) {
-    return { ...input };
+  const obj = input as Record<string, unknown>;
+  const rawDiskFaults =
+    obj.diskFaults !== undefined
+      ? obj.diskFaults
+      : (obj.disk_faults as DiskFaultsInput | undefined);
+  const out = new BranchConfig({
+    seed: pickNum(obj, "seed", "seed"),
+    schedule: pickNum(obj, "schedule", "schedule"),
+    faultWindowFromMs: pickNum(obj, "faultWindowFromMs", "fault_window_from_ms"),
+    faultWindowUntilMs: pickNum(obj, "faultWindowUntilMs", "fault_window_until_ms"),
+    jitterNs: pickNum(obj, "jitterNs", "jitter_ns"),
+    jitterUs: pickNum(obj, "jitterUs", "jitter_us"),
+    jitterMs: pickNum(obj, "jitterMs", "jitter_ms"),
+    buggifyEnabled: pickBool(obj, "buggifyEnabled", "buggify_enabled"),
+    diskFaults: rawDiskFaults as DiskFaultsInput | undefined,
+  }).toWire();
+  if (
+    obj.fault_window !== undefined &&
+    obj.fault_window !== null &&
+    out.fault_window === undefined
+  ) {
+    out.fault_window = obj.fault_window;
   }
-  return new BranchConfig(input as BranchConfigInput).toWire();
+  return out;
+}
+
+/** Parses a uint64 signal sequence without losing precision past `2^53 - 1`. */
+export function parseSignalSeq(raw: unknown): { seq: number | bigint; seqBigInt: bigint } {
+  let bi: bigint;
+  if (typeof raw === "bigint") {
+    bi = raw;
+  } else if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    bi = BigInt(raw);
+  } else if (typeof raw === "number" && Number.isFinite(raw)) {
+    bi = BigInt(Math.trunc(raw));
+  } else {
+    bi = 0n;
+  }
+  const seq: number | bigint = bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : bi;
+  return { seq, seqBigInt: bi };
 }
 
 /** One signal or barrier arrival sent by a guest to `http://falsim`. */
 export class SignalEvent {
-  public readonly seq: number;
+  /** Exact sequence ID (`number` when `<= MAX_SAFE_INTEGER`, `bigint` for synthetic guest marks >= `2^62`). */
+  public readonly seq: number | bigint;
+  /** Exact uint64 sequence ID as a `bigint` for lossless cursor arithmetic. */
+  public readonly seqBigInt: bigint;
   public readonly ns: number;
   public readonly node: string;
   public readonly name: string;
@@ -365,7 +429,7 @@ export class SignalEvent {
   public readonly connId: number | null;
 
   constructor(fields: {
-    seq: number;
+    seq: number | bigint | string;
     ns: number;
     node: string;
     name: string;
@@ -373,7 +437,9 @@ export class SignalEvent {
     barrier: boolean;
     connId?: number | null;
   }) {
-    this.seq = fields.seq;
+    const parsed = parseSignalSeq(fields.seq);
+    this.seq = parsed.seq;
+    this.seqBigInt = parsed.seqBigInt;
     this.ns = fields.ns;
     this.node = fields.node;
     this.name = fields.name;
@@ -392,7 +458,7 @@ export class SignalEvent {
 
   static fromWire(d: Record<string, unknown>): SignalEvent {
     return new SignalEvent({
-      seq: Number(d.seq ?? 0),
+      seq: (d.seq as number | bigint | string | undefined) ?? 0,
       ns: Number(d.ns ?? 0),
       node: String(d.node ?? ""),
       name: String(d.name ?? ""),
