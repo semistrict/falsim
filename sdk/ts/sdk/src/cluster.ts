@@ -59,6 +59,7 @@ import {
   type LinkOptions,
   type LogsResult,
   type NemesisInput,
+  type NodeMountSpec,
   type NodeOptions,
   type PartitionResult,
   type PathInput,
@@ -1450,6 +1451,13 @@ export class Cluster<TNodeName extends string = string> {
     if (diskMount !== undefined) node.disk_mount = diskMount;
     if (opts.nestedKvm) node.nested_kvm = true;
     if (opts.aliases && opts.aliases.length > 0) node.aliases = [...opts.aliases];
+    if (opts.mounts && opts.mounts.length > 0) {
+      node.mounts = opts.mounts.map((m) => ({
+        source: this.hostPath(m.source),
+        target: m.target,
+        read_only: m.readOnly ?? m.read_only ?? true,
+      }));
+    }
     if (opts.extraHosts) {
       node.extra_hosts = Array.isArray(opts.extraHosts)
         ? [...opts.extraHosts]
@@ -1645,6 +1653,13 @@ export class Cluster<TNodeName extends string = string> {
         else existing.push(entry);
       }
       target.files = existing;
+    }
+    if (patch.mounts !== undefined) {
+      target.mounts = patch.mounts.map((m) => ({
+        source: this.hostPath(m.source),
+        target: m.target,
+        read_only: m.readOnly ?? m.read_only ?? true,
+      }));
     }
     return new NodeHandle(this as unknown as Cluster<TName>, name);
   }
@@ -1850,6 +1865,18 @@ export class Cluster<TNodeName extends string = string> {
         }
         if (typeof node.disk_image === "string") {
           node.disk_image = rebaseRelativePath(node.disk_image, baseDir);
+        }
+        if (Array.isArray(node.mounts)) {
+          node.mounts = node.mounts.map((m) => {
+            if (m && typeof m === "object" && !Array.isArray(m)) {
+              const mc = { ...(m as Record<string, unknown>) };
+              if (typeof mc.source === "string") {
+                mc.source = rebaseRelativePath(mc.source, baseDir);
+              }
+              return mc;
+            }
+            return m;
+          });
         }
       }
       stagedNodes.push(node);
@@ -2894,6 +2921,25 @@ export class Cluster<TNodeName extends string = string> {
     }
   }
 
+  /**
+   * Deterministically replaces a node's read-only `virtio-fs` `/files` mount
+   * bundle (recorded as `FaultKind::MountFiles` for bit-for-bit replay).
+   */
+  async mountFiles(node: TNodeName, mounts: readonly NodeMountSpec[]): Promise<ClusterTimeResult> {
+    const resp = await this.grpc.invoke<Record<string, unknown>>("MountFiles", {
+      node,
+      mounts: mounts.map((m) => ({
+        source: this.hostPath(m.source),
+        target: m.target,
+        read_only: m.readOnly ?? m.read_only ?? true,
+      })),
+    });
+    return {
+      cluster_ns: Number(resp.cluster_ns ?? 0),
+      cluster_step: Number(resp.cluster_step ?? 0),
+    };
+  }
+
   async logs(
     node: TNodeName,
     opts: { stream?: string; since?: number; step?: number; cluster?: string } = {},
@@ -3217,6 +3263,20 @@ export class Cluster<TNodeName extends string = string> {
               cores: opts.cores,
               maxVirtualMs: opts.maxVirtualMs,
             });
+      if (
+        Array.isArray(specDict.nodes) &&
+        specDict.nodes.some(
+          (n) =>
+            n &&
+            typeof n === "object" &&
+            Array.isArray((n as Record<string, unknown>).mounts) &&
+            ((n as Record<string, unknown>).mounts as unknown[]).length > 0,
+        )
+      ) {
+        throw new ClusterError(
+          "local host `mounts` are not supported with backend='hotbed'; use backend='local'",
+        );
+      }
       const wireOpts: Record<string, unknown> = {};
       if (opts.seed !== undefined) wireOpts.seed = Math.trunc(opts.seed);
       if (opts.schedule !== undefined) wireOpts.schedule = Math.trunc(opts.schedule);
@@ -3650,6 +3710,21 @@ export class Cluster<TNodeName extends string = string> {
       if (specDict && (specDict.corpus_in !== undefined || specDict.corpus_out !== undefined)) {
         throw new ClusterError(
           "spec corpus_in and corpus_out are not yet supported with backend='hotbed'; use backend='local'",
+        );
+      }
+      if (
+        specDict &&
+        Array.isArray(specDict.nodes) &&
+        specDict.nodes.some(
+          (n) =>
+            n &&
+            typeof n === "object" &&
+            Array.isArray((n as Record<string, unknown>).mounts) &&
+            ((n as Record<string, unknown>).mounts as unknown[]).length > 0,
+        )
+      ) {
+        throw new ClusterError(
+          "local host `mounts` are not supported with backend='hotbed'; use backend='local'",
         );
       }
       const hb = new HotbedBackend(opts.hotbedUrl ?? this.hotbedUrl);

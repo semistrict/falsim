@@ -136,6 +136,7 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
             files: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+        mounts: Vec::new(),
         }],
     };
     let spec_path = home_dir.0.join("cluster.json");
@@ -268,6 +269,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        mounts: Vec::new(),
     };
 
     let spec = ClusterSpecFile {
@@ -483,6 +485,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        mounts: Vec::new(),
     };
 
     let corpus_path = home_dir.0.join("corpus.json");
@@ -720,6 +723,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
             files: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+        mounts: Vec::new(),
         }],
     };
     let spec_path = home_dir.0.join("spec.json");
@@ -967,6 +971,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+        mounts: Vec::new(),
             },
             NodeSpecFile {
                 name: "drv".into(),
@@ -1000,6 +1005,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+        mounts: Vec::new(),
             },
         ],
     };
@@ -1171,6 +1177,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             files: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+        mounts: Vec::new(),
         }],
     };
 

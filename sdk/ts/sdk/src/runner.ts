@@ -195,6 +195,7 @@ const SUPPORTED_SERVICE_OVERRIDE_KEYS = new Set([
   "packages",
   "env",
   "files",
+  "mounts",
   "aliases",
   "extraHosts",
 ]);
@@ -325,6 +326,13 @@ function applyServiceOverrides(
         }
       }
       target.files = existing;
+    }
+    if (patch.mounts !== undefined) {
+      target.mounts = patch.mounts.map((m) => ({
+        source: cluster.hostPath(m.source),
+        target: m.target,
+        read_only: m.readOnly ?? m.read_only ?? true,
+      }));
     }
   }
 }

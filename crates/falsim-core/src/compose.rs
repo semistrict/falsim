@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use falsim_trace::cluster::{
     ClusterSpecFile, DockerBuildSpec, FaultSpecFile, NemesisSpecFile, NetworkSpecFile,
-    NodeFileSpec, NodeSpecFile,
+    NodeFileSpec, NodeMountSpec, NodeSpecFile,
 };
 use serde::Deserialize;
 use serde_yaml_ng::Value;
@@ -93,6 +93,11 @@ pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<Cluster
                     && !disk_img.is_absolute()
                 {
                     node.disk_image = Some(abs_compose_dir.join(disk_img));
+                }
+                for m in &mut node.mounts {
+                    if !m.source.is_absolute() {
+                        m.source = abs_compose_dir.join(&m.source);
+                    }
                 }
             }
         }
@@ -442,6 +447,8 @@ struct ComposeNodeFalsim {
     nested_kvm: Option<bool>,
     #[serde(default)]
     files: Vec<NodeFileSpec>,
+    #[serde(default)]
+    mounts: Vec<NodeMountSpec>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -696,6 +703,18 @@ fn convert_service(
         .or(label_parse(&labels, "falsim.disk_mib")?);
     let disk_image: Option<PathBuf> = x.and_then(|xr| xr.disk_image.clone());
     let mut files: Vec<NodeFileSpec> = x.map(|xr| xr.files.clone()).unwrap_or_default();
+    let mut mounts: Vec<NodeMountSpec> = x
+        .map(|xr| {
+            xr.mounts
+                .iter()
+                .map(|m| NodeMountSpec {
+                    source: join_clean(base_dir, &expand_tilde_path(&m.source.to_string_lossy())),
+                    target: m.target.clone(),
+                    read_only: m.read_only,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     for vol in &svc.volumes {
         apply_volume(
@@ -706,6 +725,7 @@ fn convert_service(
             &mut disk_mount,
             &mut disk_mib,
             &mut files,
+            &mut mounts,
         )?;
     }
 
@@ -819,6 +839,7 @@ fn convert_service(
         disk_mount,
         nested_kvm: x.and_then(|xr| xr.nested_kvm).unwrap_or(false),
         files,
+        mounts,
         aliases,
         extra_hosts,
     })
@@ -1112,6 +1133,7 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+#[allow(clippy::too_many_arguments, reason = "compose volume resolver updates node outputs")]
 fn apply_volume(
     svc_name: &str,
     vol: &ComposeVolume,
@@ -1120,6 +1142,7 @@ fn apply_volume(
     disk_mount: &mut Option<String>,
     disk_mib: &mut Option<u64>,
     files: &mut Vec<NodeFileSpec>,
+    mounts: &mut Vec<NodeMountSpec>,
 ) -> Result<()> {
     let (kind, source, target, read_only) = match vol {
         ComposeVolume::Short(raw) => {
@@ -1198,12 +1221,26 @@ fn apply_volume(
                     resolved.display()
                 )
             })?;
+            if meta.is_dir() {
+                if !read_only {
+                    bail!(
+                        "service {svc_name:?}: writable directory bind mount {}:{} is not supported directly; \
+                         append `:ro` to mount read-only over virtio-fs, or use a named volume / OCI image",
+                        resolved.display(),
+                        target
+                    );
+                }
+                mounts.push(NodeMountSpec {
+                    source: resolved,
+                    target,
+                    read_only: true,
+                });
+                return Ok(());
+            }
             if !meta.is_file() {
                 bail!(
-                    "service {svc_name:?}: directory bind mount {}:{} is not supported directly; \
-                     bind-mount individual config files or pack directories into an OCI image / disk image",
+                    "service {svc_name:?}: bind mount source {} must be a regular file or directory",
                     resolved.display(),
-                    target
                 );
             }
             if meta.len() > MAX_BIND_FILE_BYTES {

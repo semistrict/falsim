@@ -984,11 +984,11 @@ impl Machine {
         }
         let fast_virtio = self.dev.fast_virtio;
         if let Some(vfs) = self.virtio_fs.as_mut() {
-            if let Some(saved) = d.virtio.fs.as_ref() {
-                *vfs = saved.clone();
-            } else {
-                vfs.reset();
-            }
+            crate::virtio_fs::restore_live_from_snapshot(
+                vfs,
+                d.virtio.fs.as_ref(),
+                self.virtio_fs_bundles_dir.as_deref(),
+            )?;
             self.vm
                 .set_irq_line(
                     crate::layout::VIRTIO_FS_IRQ,

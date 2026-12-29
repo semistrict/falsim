@@ -589,6 +589,7 @@ export interface ForkBranchResult<TBranch = unknown> {
 export interface ForkRunReport<TBranch = unknown> {
   verdict: "passed" | "failed" | string;
   cache_hit: boolean;
+  cache_stage?: string | null;
   total_leaves: number;
   passed_leaves: number;
   failed_leaves: number;
@@ -596,6 +597,30 @@ export interface ForkRunReport<TBranch = unknown> {
   root_cluster_id?: string | null;
   reports?: unknown[];
   branches: ForkBranchResult<TBranch>[];
+}
+
+/**
+ * Flattens a (potentially multi-stage nested) `ForkRunReport` or branch list
+ * into its terminal leaf branch results in deterministic order.
+ */
+export function leafBranches<TBranch = unknown>(
+  reportOrBranches: ForkRunReport<TBranch> | readonly ForkBranchResult<TBranch>[],
+): ForkBranchResult<TBranch>[] {
+  const roots = Array.isArray(reportOrBranches)
+    ? reportOrBranches
+    : ((reportOrBranches as ForkRunReport<TBranch>).branches ?? []);
+  const out: ForkBranchResult<TBranch>[] = [];
+  const visit = (list: readonly ForkBranchResult<TBranch>[]) => {
+    for (const b of list) {
+      if (b.children && b.children.length > 0) {
+        visit(b.children as ForkBranchResult<TBranch>[]);
+      } else {
+        out.push(b);
+      }
+    }
+  };
+  visit(roots);
+  return out;
 }
 
 export interface RunForkTreeOptions {
@@ -662,6 +687,13 @@ export type NodeFileEntry =
   | readonly [string, number]
   | { contents: string; mode?: number };
 
+export interface NodeMountSpec {
+  source: PathInput;
+  target: string;
+  readOnly?: boolean;
+  read_only?: boolean;
+}
+
 export interface NodeDiskOptions {
   sizeMib?: number;
   image?: PathInput;
@@ -715,6 +747,7 @@ export interface NodeOptions {
   diskMount?: string;
   nestedKvm?: boolean;
   files?: Record<string, NodeFileEntry>;
+  mounts?: readonly NodeMountSpec[];
   aliases?: readonly string[];
   extraHosts?: Record<string, string> | readonly string[];
 }

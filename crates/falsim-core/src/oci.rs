@@ -699,6 +699,26 @@ pub(crate) fn collect_oci_leftovers(
     Ok(found)
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedOciConfigFile {
+    #[serde(flatten)]
+    config: OciImageConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_mtime_ns: Option<i128>,
+}
+
+fn erofs_stat_stamp(path: &Path) -> Result<(u64, i128)> {
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let mtime_ns = i128::from(meta.mtime())
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i128::from(meta.mtime_nsec()));
+    Ok((meta.len(), mtime_ns))
+}
+
 fn load_cached_oci(
     home: &Home,
     arch: &str,
@@ -711,16 +731,30 @@ fn load_cached_oci(
         return Ok(None);
     }
     let cfg_text = fs::read_to_string(&cfg_path)?;
-    let config: OciImageConfig = match serde_json::from_str(&cfg_text) {
+    let mut cached: CachedOciConfigFile = match serde_json::from_str(&cfg_text) {
         Ok(c) => c,
         Err(_) => return Ok(None),
     };
-    let image_hash = crate::image::hash_file(&erofs)?;
+    let (size, mtime_ns) = erofs_stat_stamp(&erofs)?;
+    let image_hash = if cached.erofs_size == Some(size)
+        && cached.erofs_mtime_ns == Some(mtime_ns)
+        && let Some(ref h) = cached.erofs_hash
+        && !h.is_empty()
+    {
+        h.clone()
+    } else {
+        let computed = crate::image::hash_file(&erofs)?;
+        cached.erofs_hash = Some(computed.clone());
+        cached.erofs_size = Some(size);
+        cached.erofs_mtime_ns = Some(mtime_ns);
+        let _ = write_json_atomic(&cfg_path, &cached);
+        computed
+    };
     Ok(Some(ResolvedOciImage {
         image_path: erofs,
         image_hash,
         digest: digest.to_string(),
-        config,
+        config: cached.config,
     }))
 }
 
@@ -824,7 +858,7 @@ struct OciRawRootfs {
     diff_ids: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct OciRawContainerConfig {
     #[serde(default)]
@@ -1662,6 +1696,30 @@ struct DockerImageMeta {
     id: String,
     os: String,
     arch: String,
+    rootfs_layers: Vec<String>,
+    config: Option<OciRawContainerConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerInspectJson {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    architecture: String,
+    #[serde(default, rename = "RootFS")]
+    root_fs: Option<DockerInspectRootFs>,
+    #[serde(default)]
+    config: Option<OciRawContainerConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerInspectRootFs {
+    #[serde(default)]
+    layers: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1686,19 +1744,64 @@ fn normalize_docker_image_id(raw: &str) -> Result<String> {
     bail!("unexpected Docker image ID format: {trimmed:?}")
 }
 
+/// Computes a stable content-addressed cache key `(digest, key_hex)` for a
+/// local Docker image from `(guest_arch, RootFS.Layers, Config)`.
+///
+/// BuildKit with the containerd image store (e.g. OrbStack / Docker Desktop)
+/// generates a fresh attestation manifest timestamp on every `docker build`,
+/// rotating the top-level `{{.Id}}` even when every layer is `CACHED`. Keying
+/// on layer diff-IDs and runtime config keeps the EROFS cache stable across
+/// identical builds while invalidating immediately on any layer or config edit.
+fn docker_content_cache_key(meta: &DockerImageMeta, guest_arch: &str) -> Option<(String, String)> {
+    if !meta.rootfs_layers.is_empty() {
+        let mut h = Sha256::new();
+        h.update(b"falsim-docker-content-v1\0");
+        h.update(normalize_oci_arch(guest_arch).as_bytes());
+        h.update(b"\0");
+        for layer in &meta.rootfs_layers {
+            h.update(layer.trim().as_bytes());
+            h.update(b"\0");
+        }
+        if let Ok(cfg_bytes) = serde_json::to_vec(&meta.config) {
+            h.update(&cfg_bytes);
+        }
+        let hex = format!("{:x}", h.finalize());
+        return Some((format!("sha256:{hex}"), hex));
+    }
+    let normalized = normalize_docker_image_id(&meta.id).ok()?;
+    let hex = validate_sha256_digest(&normalized).ok()?.to_string();
+    Some((normalized, hex))
+}
+
+fn parse_docker_inspect_json(raw: &str) -> Result<DockerImageMeta> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty `docker image inspect` output");
+    }
+    let parsed: DockerInspectJson = serde_json::from_str(trimmed)
+        .context("parsing `docker image inspect --format {{json .}}` output")?;
+    if parsed.id.trim().is_empty() {
+        bail!("`docker image inspect` JSON missing Id");
+    }
+    Ok(DockerImageMeta {
+        id: parsed.id.trim().to_string(),
+        os: parsed.os.trim().to_string(),
+        arch: parsed.architecture.trim().to_string(),
+        rootfs_layers: parsed
+            .root_fs
+            .map(|r| r.layers)
+            .unwrap_or_default(),
+        config: parsed.config,
+    })
+}
+
 fn inspect_local_docker_image(image_name: &str) -> DockerInspectOutcome {
     let trimmed = image_name.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return DockerInspectOutcome::NotFound(format!("invalid Docker image ref {image_name:?}"));
     }
     let output = match Command::new(docker_command())
-        .args([
-            "image",
-            "inspect",
-            "--format",
-            "{{.Id}}\t{{.Os}}\t{{.Architecture}}",
-            trimmed,
-        ])
+        .args(["image", "inspect", "--format", "{{json .}}", trimmed])
         .output()
     {
         Ok(o) => o,
@@ -1718,19 +1821,10 @@ fn inspect_local_docker_image(image_name: &str) -> DockerInspectOutcome {
         });
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) else {
-        return DockerInspectOutcome::NotFound("empty `docker image inspect` output".into());
-    };
-    let mut parts = line.split('\t');
-    let id = parts.next().unwrap_or("").trim().to_string();
-    let os = parts.next().unwrap_or("").trim().to_string();
-    let arch = parts.next().unwrap_or("").trim().to_string();
-    if id.is_empty() {
-        return DockerInspectOutcome::NotFound(format!(
-            "unexpected `docker image inspect` output: {line:?}"
-        ));
+    match parse_docker_inspect_json(&stdout) {
+        Ok(meta) => DockerInspectOutcome::Found(meta),
+        Err(err) => DockerInspectOutcome::NotFound(format!("{err:#}")),
     }
-    DockerInspectOutcome::Found(DockerImageMeta { id, os, arch })
 }
 
 fn docker_image_matches_platform(meta: &DockerImageMeta, guest_arch: &str) -> bool {
@@ -1845,12 +1939,11 @@ fn resolve_inspected_docker_image(
     meta: &DockerImageMeta,
     guest_arch: &str,
 ) -> Result<ResolvedOciImage> {
-    let normalized_id = normalize_docker_image_id(&meta.id).ok();
-    if let Some(ref digest) = normalized_id {
-        let hex = validate_sha256_digest(digest)?;
-        if let Some(hit) = load_cached_oci(home, guest_arch, digest, hex)? {
-            return Ok(hit);
-        }
+    let cache_key = docker_content_cache_key(meta, guest_arch);
+    if let Some((ref digest, ref hex)) = cache_key
+        && let Some(hit) = load_cached_oci(home, guest_arch, digest, hex)?
+    {
+        return Ok(hit);
     }
 
     let stage = TempStageDir::new(&home.oci_cache().join("staging"), "docker-save")?;
@@ -1882,8 +1975,7 @@ fn resolve_inspected_docker_image(
         );
     }
 
-    if let Some(digest) = normalized_id {
-        let hex = validate_sha256_digest(&digest)?.to_string();
+    if let Some((digest, hex)) = cache_key {
         let unpacked_archive = stage.path.join("oci");
         fs::create_dir_all(&unpacked_archive)?;
         extract_outer_archive_no_symlinks(&archive_path, &unpacked_archive)
@@ -1998,34 +2090,47 @@ fn run_docker_build(
     iid_path: &Path,
     load: bool,
 ) -> Result<()> {
-    let mut cmd = Command::new(docker_command());
-    cmd.arg("build");
-    cmd.args(["--platform", &format!("linux/{guest_arch}")]);
-    cmd.arg("--iidfile").arg(iid_path);
-    if load {
-        cmd.arg("--load");
-    }
-    if let Some(df) = dockerfile {
-        cmd.arg("-f").arg(safe_cli_path_arg(df));
-    }
-    if let Some(stage_target) = target {
-        cmd.arg("--target").arg(stage_target);
-    }
-    if let Some(t) = tag {
-        cmd.arg("-t").arg(t.trim());
-    }
-    for (k, v) in args {
-        cmd.arg("--build-arg").arg(format!("{k}={v}"));
-    }
-    cmd.arg(safe_cli_path_arg(context));
+    let run_once = |disable_provenance: bool| -> Result<std::process::Output> {
+        let mut cmd = Command::new(docker_command());
+        cmd.arg("build");
+        cmd.args(["--platform", &format!("linux/{guest_arch}")]);
+        if disable_provenance {
+            cmd.arg("--provenance=false");
+        }
+        cmd.arg("--iidfile").arg(iid_path);
+        if load {
+            cmd.arg("--load");
+        }
+        if let Some(df) = dockerfile {
+            cmd.arg("-f").arg(safe_cli_path_arg(df));
+        }
+        if let Some(stage_target) = target {
+            cmd.arg("--target").arg(stage_target);
+        }
+        if let Some(t) = tag {
+            cmd.arg("-t").arg(t.trim());
+        }
+        for (k, v) in args {
+            cmd.arg("--build-arg").arg(format!("{k}={v}"));
+        }
+        cmd.arg(safe_cli_path_arg(context));
 
-    let output = cmd.output().with_context(|| {
-        format!(
-            "running `{} build` for {} (is docker installed?)",
-            docker_command().to_string_lossy(),
-            context.display()
-        )
-    })?;
+        cmd.output().with_context(|| {
+            format!(
+                "running `{} build` for {} (is docker installed?)",
+                docker_command().to_string_lossy(),
+                context.display()
+            )
+        })
+    };
+
+    let mut output = run_once(true)?;
+    if !output.status.success() {
+        let stderr_lc = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr_lc.contains("provenance") && stderr_lc.contains("unknown flag") {
+            output = run_once(false)?;
+        }
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2343,8 +2448,17 @@ fn finalize_staged_oci_image(
         crate::image::place(&tmp, &erofs_out)?;
     }
     let cfg_path = cached_config_path(home, guest_arch, key_hex);
-    write_json_atomic(&cfg_path, &config)?;
     let image_hash = crate::image::hash_file(&erofs_out)?;
+    let (erofs_size, erofs_mtime_ns) = erofs_stat_stamp(&erofs_out)?;
+    write_json_atomic(
+        &cfg_path,
+        &CachedOciConfigFile {
+            config: config.clone(),
+            erofs_hash: Some(image_hash.clone()),
+            erofs_size: Some(erofs_size),
+            erofs_mtime_ns: Some(erofs_mtime_ns),
+        },
+    )?;
     Ok(ResolvedOciImage {
         image_path: erofs_out,
         image_hash,
@@ -3567,6 +3681,92 @@ mod tests {
         assert!(validate_docker_tag("my-app:dev").is_ok());
         assert!(validate_docker_tag("oci-archive:./x.tar").is_err());
         assert!(validate_docker_tag("-bad").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn docker_content_cache_key_ignores_volatile_wrapper_id_and_tracks_layers_and_config() {
+        let json_a = r#"{
+            "Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "Os": "linux",
+            "Architecture": "arm64",
+            "RootFS": { "Type": "layers", "Layers": ["sha256:aaaa", "sha256:bbbb"] },
+            "Config": { "Cmd": ["node", "/app/index.js"], "Env": ["NODE_ENV=test"] }
+        }"#;
+        let json_b = r#"{
+            "Id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "Os": "linux",
+            "Architecture": "arm64",
+            "RootFS": { "Type": "layers", "Layers": ["sha256:aaaa", "sha256:bbbb"] },
+            "Config": { "Cmd": ["node", "/app/index.js"], "Env": ["NODE_ENV=test"] }
+        }"#;
+        let json_diff_layer = r#"{
+            "Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "Os": "linux",
+            "Architecture": "arm64",
+            "RootFS": { "Type": "layers", "Layers": ["sha256:aaaa", "sha256:cccc"] },
+            "Config": { "Cmd": ["node", "/app/index.js"], "Env": ["NODE_ENV=test"] }
+        }"#;
+        let json_diff_cfg = r#"{
+            "Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "Os": "linux",
+            "Architecture": "arm64",
+            "RootFS": { "Type": "layers", "Layers": ["sha256:aaaa", "sha256:bbbb"] },
+            "Config": { "Cmd": ["node", "/app/other.js"], "Env": ["NODE_ENV=test"] }
+        }"#;
+
+        let a = parse_docker_inspect_json(json_a).unwrap();
+        let b = parse_docker_inspect_json(json_b).unwrap();
+        let dl = parse_docker_inspect_json(json_diff_layer).unwrap();
+        let dc = parse_docker_inspect_json(json_diff_cfg).unwrap();
+
+        let ka = docker_content_cache_key(&a, "arm64").unwrap();
+        let kb = docker_content_cache_key(&b, "arm64").unwrap();
+        let kdl = docker_content_cache_key(&dl, "arm64").unwrap();
+        let kdc = docker_content_cache_key(&dc, "arm64").unwrap();
+        let k_amd = docker_content_cache_key(&a, "amd64").unwrap();
+
+        assert_eq!(ka, kb, "rotating BuildKit attestation Id must not bust cache");
+        assert_ne!(ka, kdl, "layer diff-ID change must bust cache");
+        assert_ne!(ka, kdc, "runtime Config change must bust cache");
+        assert_ne!(ka, k_amd, "architecture change must bust cache");
+    }
+
+    #[test]
+    fn load_cached_oci_persists_and_revalidates_erofs_hash_by_stat_stamp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-oci-erofs-hash-cache-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone()).unwrap();
+        ensure_oci_dirs(&home).unwrap();
+
+        let key = "0".repeat(64);
+        let erofs = cached_erofs_path(&home, "arm64", &key);
+        let cfg = cached_config_path(&home, "arm64", &key);
+        fs::write(&erofs, b"erofs-v1").unwrap();
+        // Legacy config JSON without erofs_hash metadata.
+        write_json_atomic(&cfg, &OciImageConfig::default()).unwrap();
+
+        let first = load_cached_oci(&home, "arm64", "sha256:test", &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.image_hash, crate::image::hash_file(&erofs).unwrap());
+
+        // Second call hits stat-stamped hash stored in config JSON.
+        let stored: CachedOciConfigFile =
+            serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(stored.erofs_hash.as_deref(), Some(first.image_hash.as_str()));
+
+        // Replacing the EROFS with a different size invalidates the cached hash.
+        fs::write(&erofs, b"erofs-v2-longer").unwrap();
+        let second = load_cached_oci(&home, "arm64", "sha256:test", &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.image_hash, crate::image::hash_file(&erofs).unwrap());
+        assert_ne!(first.image_hash, second.image_hash);
 
         let _ = fs::remove_dir_all(&tmp);
     }

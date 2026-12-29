@@ -147,6 +147,11 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 }],
                 aliases: vec!["primary".to_string()],
                 extra_hosts: vec!["peer.local:10.42.0.11".to_string()],
+                mounts: vec![falsim_trace::cluster::NodeMountSpec {
+                    source: PathBuf::from("/workspace/tests"),
+                    target: "/build/tests".to_string(),
+                    read_only: true,
+                }],
             },
             NodeSpecFile {
                 name: "n2".to_string(),
@@ -180,6 +185,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+                mounts: Vec::new(),
             },
         ],
     }
@@ -324,6 +330,10 @@ services:
         - path: /etc/app.conf
           contents: "mode=deterministic\n"
           mode: 420
+      mounts:
+        - source: /workspace/tests
+          target: /build/tests
+          read_only: true
   n2:
     image: alpine:3.20
     entrypoint: ["/bin/entrypoint"]
@@ -380,6 +390,10 @@ services:
     assert!(n1.nested_kvm);
     assert_eq!(n1.aliases, vec!["primary"]);
     assert_eq!(n1.extra_hosts, vec!["peer.local:10.42.0.11"]);
+    assert_eq!(n1.mounts.len(), 1);
+    assert_eq!(n1.mounts[0].source, PathBuf::from("/workspace/tests"));
+    assert_eq!(n1.mounts[0].target, "/build/tests");
+    assert!(n1.mounts[0].read_only);
 }
 
 #[test]

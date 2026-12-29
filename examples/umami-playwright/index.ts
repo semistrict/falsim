@@ -7,7 +7,7 @@
  *   npx falsim run examples/umami-playwright/index.ts --cache
  */
 
-import { defineWorkload } from "falsim";
+import { defineWorkload, leafBranches } from "falsim";
 import { resolveSnapshotCacheSpec } from "falsim/vitest";
 import compose from "./compose.yaml";
 
@@ -24,12 +24,14 @@ export default defineWorkload({
 
   async run({ sim, args }) {
     const useCache = Boolean(args.flags.cache);
-    const cacheSpec = useCache ? resolveSnapshotCacheSpec({ compose }, [], true, false) : null;
+    const cacheSpec = useCache
+      ? resolveSnapshotCacheSpec({ compose }, [], true, false, { readSetValidated: true })
+      : null;
     const report = await sim.runForkTree<SpecBranch>({
       cacheDir: cacheSpec?.cacheDir,
       cacheKey: cacheSpec?.key,
     });
-    for (const branch of report.branches) {
+    for (const branch of leafBranches(report)) {
       const label = branch.branch?.title ?? JSON.stringify(branch.branch);
       console.log(
         `[${branch.verdict.toUpperCase()}] ${label} (${branch.wall_ms}ms${
@@ -46,7 +48,7 @@ export default defineWorkload({
       );
     }
     console.log(
-      `passed ${report.passed_leaves}/${report.total_leaves} Playwright specs in ${(report.wall_ms / 1000).toFixed(2)}s (cache_hit=${report.cache_hit})`,
+      `passed ${report.passed_leaves}/${report.total_leaves} Playwright specs in ${(report.wall_ms / 1000).toFixed(2)}s (cache_hit=${report.cache_hit}, stage=${report.cache_stage ?? "cold"})`,
     );
   },
 });

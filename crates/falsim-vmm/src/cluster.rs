@@ -1004,6 +1004,11 @@ enum WorkerReq {
     SendHid {
         events: Vec<HidEvent>,
     },
+    MountFiles {
+        bundle_path: PathBuf,
+        bundle_hash: [u8; 32],
+    },
+    ReadVirtioFsState,
     ReadFramebuffer,
     ReadCoverage,
     ReadSyscallCoverage,
@@ -1183,6 +1188,12 @@ enum WorkerResp {
     Released(Result<bool>),
     Rewound(Result<(Option<NodeMeta>, usize)>),
     RamHash(Option<[u8; 32]>),
+    VirtioFsState(
+        Option<(
+            crate::virtio_fs::FuseReadSet,
+            Option<[u8; 32]>,
+        )>,
+    ),
     Unit,
     ResultUnit(Result<()>),
     ResultBool(Result<bool>),
@@ -2126,6 +2137,23 @@ fn worker_loop(
                 };
                 WorkerResp::Meta(res)
             }
+            WorkerReq::MountFiles {
+                bundle_path,
+                bundle_hash,
+            } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.mount_virtio_fs_files(&bundle_path, bundle_hash),
+                    None => Err(anyhow!("worker has no live Machine for MountFiles")),
+                };
+                WorkerResp::ResultUnit(res)
+            }
+            WorkerReq::ReadVirtioFsState => {
+                let st = machine.as_ref().and_then(|m| {
+                    m.virtio_fs_read_set()
+                        .map(|rs| (rs, m.virtio_fs_bundle_hash()))
+                });
+                WorkerResp::VirtioFsState(st)
+            }
             WorkerReq::ReadFramebuffer => {
                 let res = match machine.as_ref() {
                     Some(m) => m.read_framebuffer(),
@@ -2727,6 +2755,7 @@ mod proc_worker {
         Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
         bool,
+        Option<crate::virtio_fs::VirtioFsFilesState>,
     );
 
     impl IpcKeyframe {
@@ -2734,13 +2763,17 @@ mod proc_worker {
             let virtio = kf.virtio_state().clone();
             let root_blk = virtio.root_blk.clone();
             let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
+            let fs_files = virtio.fs.as_ref().and_then(|f| f.files_state());
             let idle = kf.monitor_idle();
-            Self(kf, virtio, root_blk, idle, blk_stalled)
+            Self(kf, virtio, root_blk, idle, blk_stalled, fs_files)
         }
         fn unpack(mut self) -> Keyframe {
             self.1.root_blk = self.2;
             if let Some(blk) = self.1.blk.as_mut() {
                 blk.stalled = self.4;
+            }
+            if let Some(fs) = self.1.fs.as_mut() {
+                let _ = fs.restore_files_state(self.5, None);
             }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
@@ -2755,6 +2788,7 @@ mod proc_worker {
         Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
         bool,
+        Option<crate::virtio_fs::VirtioFsFilesState>,
     );
 
     impl IpcPreparedKeyframe {
@@ -2762,13 +2796,17 @@ mod proc_worker {
             let virtio = pkf.virtio_state().clone();
             let root_blk = virtio.root_blk.clone();
             let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
+            let fs_files = virtio.fs.as_ref().and_then(|f| f.files_state());
             let idle = pkf.monitor_idle();
-            Self(pkf, virtio, root_blk, idle, blk_stalled)
+            Self(pkf, virtio, root_blk, idle, blk_stalled, fs_files)
         }
         fn unpack(mut self) -> PreparedKeyframe {
             self.1.root_blk = self.2;
             if let Some(blk) = self.1.blk.as_mut() {
                 blk.stalled = self.4;
+            }
+            if let Some(fs) = self.1.fs.as_mut() {
+                let _ = fs.restore_files_state(self.5, None);
             }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
@@ -2863,6 +2901,11 @@ mod proc_worker {
         SendHid {
             events: Vec<HidEvent>,
         },
+        MountFiles {
+            bundle_path: PathBuf,
+            bundle_hash: [u8; 32],
+        },
+        ReadVirtioFsState,
         ReadFramebuffer,
         ReadCoverage,
         ReadSyscallCoverage,
@@ -3004,6 +3047,12 @@ mod proc_worker {
         Released(std::result::Result<bool, String>),
         Rewound(std::result::Result<(Option<NodeMeta>, usize), String>),
         RamHash(Option<[u8; 32]>),
+        VirtioFsState(
+            Option<(
+                crate::virtio_fs::FuseReadSet,
+                Option<[u8; 32]>,
+            )>,
+        ),
         Unit,
         ResultUnit(std::result::Result<(), String>),
         ResultBool(std::result::Result<bool, String>),
@@ -3173,6 +3222,7 @@ mod proc_worker {
                                         WorkerResp::Rewound(r.map_err(|e| anyhow!(e)))
                                     }
                                     WireResp::RamHash(h) => WorkerResp::RamHash(h),
+                                    WireResp::VirtioFsState(st) => WorkerResp::VirtioFsState(st),
                                     WireResp::Unit => WorkerResp::Unit,
                                     WireResp::ResultUnit(r) => {
                                         WorkerResp::ResultUnit(r.map_err(|e| anyhow!(e)))
@@ -3308,6 +3358,14 @@ mod proc_worker {
                 }
                 WorkerReq::SendInput { data } => WireReq::SendInput { data },
                 WorkerReq::SendHid { events } => WireReq::SendHid { events },
+                WorkerReq::MountFiles {
+                    bundle_path,
+                    bundle_hash,
+                } => WireReq::MountFiles {
+                    bundle_path,
+                    bundle_hash,
+                },
+                WorkerReq::ReadVirtioFsState => WireReq::ReadVirtioFsState,
                 WorkerReq::ReadFramebuffer => WireReq::ReadFramebuffer,
                 WorkerReq::ReadCoverage => WireReq::ReadCoverage,
                 WorkerReq::ReadSyscallCoverage => WireReq::ReadSyscallCoverage,
@@ -3887,6 +3945,23 @@ mod proc_worker {
                         None => Err(anyhow!("worker has no live Machine for SendHid")),
                     };
                     WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::MountFiles {
+                    bundle_path,
+                    bundle_hash,
+                } => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.mount_virtio_fs_files(&bundle_path, bundle_hash),
+                        None => Err(anyhow!("worker has no live Machine for MountFiles")),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::ReadVirtioFsState => {
+                    let st = if vm_live { machine.as_ref() } else { None }.and_then(|m| {
+                        m.virtio_fs_read_set()
+                            .map(|rs| (rs, m.virtio_fs_bundle_hash()))
+                    });
+                    WireResp::VirtioFsState(st)
                 }
                 WireReq::ReadFramebuffer => {
                     let res = match if vm_live { machine.as_ref() } else { None } {
@@ -5092,6 +5167,71 @@ impl LiveNode {
                     }
                     _ => bail!(
                         "unexpected response to SendHid from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    fn mount_files(&mut self, bundle_hash: [u8; 32]) -> Result<()> {
+        let bundles_dir = self
+            .cfg
+            .config
+            .virtio_fs_bundles_dir
+            .as_deref()
+            .with_context(|| {
+                format!(
+                    "node {} cannot mount virtio-fs files without virtio_fs_bundles_dir",
+                    self.cfg.name
+                )
+            })?;
+        let bundle_path = crate::virtio_fs::bundle_path_in_dir(bundles_dir, &bundle_hash);
+        // Validate bundle eagerly before mutating live or reboot config state.
+        let _ = crate::virtio_fs::load_bundle_file(&bundle_path, Some(bundle_hash))?;
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                if let Some(m) = opt.as_mut() {
+                    m.mount_virtio_fs_files(&bundle_path, bundle_hash)?;
+                }
+            }
+            NodeBackend::Worker(w) => {
+                if self.meta.is_some() {
+                    w.send(WorkerReq::MountFiles {
+                        bundle_path: bundle_path.clone(),
+                        bundle_hash,
+                    })?;
+                    match w.recv()? {
+                        WorkerResp::ResultUnit(res) => res?,
+                        _ => bail!(
+                            "unexpected response to MountFiles from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                }
+            }
+        }
+        self.cfg.config.virtio_fs_files = true;
+        self.cfg.config.virtio_fs_bundle = Some(bundle_path);
+        self.cfg.config.virtio_fs_bundle_hash = Some(bundle_hash);
+        Ok(())
+    }
+
+    fn virtio_fs_state(&mut self) -> Result<Option<(crate::virtio_fs::FuseReadSet, Option<[u8; 32]>)>> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => Ok(opt.as_ref().and_then(|m| {
+                m.virtio_fs_read_set()
+                    .map(|rs| (rs, m.virtio_fs_bundle_hash()))
+            })),
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(None);
+                }
+                w.send(WorkerReq::ReadVirtioFsState)?;
+                match w.recv()? {
+                    WorkerResp::VirtioFsState(st) => Ok(st),
+                    _ => bail!(
+                        "unexpected response to ReadVirtioFsState from node {}",
                         self.cfg.name
                     ),
                 }
@@ -13613,8 +13753,29 @@ impl Cluster {
             FaultAction::VsockResponse(idx, conn_id, resp) => {
                 self.deliver_or_defer_vsock_response(idx, at_ns, conn_id, resp)?;
             }
+            FaultAction::MountFiles(idx, bundle_hash) => {
+                if idx < self.nodes.len() {
+                    self.nodes[idx].mount_files(bundle_hash)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Queries each node's current `virtio-fs` `/files` read set and active
+    /// mounted bundle hash (`None` for nodes without `virtio-fs` `/files`).
+    #[allow(
+        clippy::type_complexity,
+        reason = "per-node optional (FuseReadSet, bundle_hash) pair"
+    )]
+    pub fn virtio_fs_states(
+        &mut self,
+    ) -> Result<Vec<Option<(crate::virtio_fs::FuseReadSet, Option<[u8; 32]>)>>> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for node in &mut self.nodes {
+            out.push(node.virtio_fs_state()?);
+        }
+        Ok(out)
     }
 
     fn deliver_or_defer_vsock_response(
@@ -14001,6 +14162,10 @@ mod tests {
                 sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
+                virtio_fs_files: false,
+                virtio_fs_bundle: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_bundles_dir: None,
             },
             base_seed: 1,
             clock_skew_ns: 0,

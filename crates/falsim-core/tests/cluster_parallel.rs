@@ -94,6 +94,7 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        mounts: Vec::new(),
     }
 }
 
@@ -5430,6 +5431,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
             files: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+        mounts: Vec::new(),
         }],
     };
 

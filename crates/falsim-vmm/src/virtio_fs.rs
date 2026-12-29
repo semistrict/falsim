@@ -7,8 +7,10 @@
 //! coverage counters write straight to guest RAM with zero VM exits.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
@@ -32,9 +34,11 @@ const QUEUE_NUM_MAX: u32 = 64;
 
 /// Maximum readable bytes in a single FUSE request descriptor chain.
 const MAX_FUSE_REQ_BYTES: usize = 64 * 1024;
+/// Maximum payload bytes returned by a single `FUSE_READ` / `FUSE_READDIR`.
+const MAX_FUSE_READ_BYTES: usize = 128 * 1024;
 /// Maximum descriptors processed per queue kick.
 const MAX_KICK_REQS: usize = 256;
-/// Maximum simultaneously open file handles.
+/// Maximum simultaneously open file handles (shared across `/cov` and `/files`).
 const MAX_OPEN_FHS: usize = 1024;
 /// Maximum active non-identity DAX remapping entries.
 const MAX_DAX_MAPPINGS: usize = 64;
@@ -49,30 +53,661 @@ const FUSE_KERNEL_VERSION: u32 = 7;
 const FUSE_KERNEL_MINOR_VERSION: u32 = 41;
 const FUSE_ROOT_ID: u64 = 1;
 const FUSE_COV_ID: u64 = 2;
+/// Fixed inode ID for the read-only `/files` directory under `/`.
+pub const FUSE_FILES_ID: u64 = 3;
 
 const FUSE_LOOKUP: u32 = 1;
 const FUSE_FORGET: u32 = 2;
 const FUSE_GETATTR: u32 = 3;
+const FUSE_SETATTR: u32 = 4;
+const FUSE_READLINK: u32 = 5;
+const FUSE_SYMLINK: u32 = 6;
+const FUSE_MKNOD: u32 = 8;
+const FUSE_MKDIR: u32 = 9;
+const FUSE_UNLINK: u32 = 10;
+const FUSE_RMDIR: u32 = 11;
+const FUSE_RENAME: u32 = 12;
+const FUSE_LINK: u32 = 13;
 const FUSE_OPEN: u32 = 14;
+const FUSE_READ: u32 = 15;
+const FUSE_WRITE: u32 = 16;
 const FUSE_STATFS: u32 = 17;
 const FUSE_RELEASE: u32 = 18;
+const FUSE_SETXATTR: u32 = 21;
+const FUSE_REMOVEXATTR: u32 = 24;
 const FUSE_FLUSH: u32 = 25;
 const FUSE_INIT: u32 = 26;
+const FUSE_OPENDIR: u32 = 27;
+const FUSE_READDIR: u32 = 28;
+const FUSE_RELEASEDIR: u32 = 29;
+const FUSE_CREATE: u32 = 35;
+const FUSE_FALLOCATE: u32 = 43;
+const FUSE_RENAME2: u32 = 45;
+const FUSE_COPY_FILE_RANGE: u32 = 47;
 const FUSE_SETUPMAPPING: u32 = 48;
 const FUSE_REMOVEMAPPING: u32 = 49;
+
+/// `FUSE_INIT_EXT` (`include/uapi/linux/fuse.h`): enables `flags2` in
+/// `fuse_init_in` / `fuse_init_out`.
+const FUSE_INIT_EXT: u32 = 1 << 30;
+/// `FUSE_HAS_INODE_DAX >> 32` (`1ULL << 33`, bit 1 of `flags2`): enables
+/// per-inode DAX (`-o dax=inode` + `FUSE_ATTR_DAX`).
+const FUSE_HAS_INODE_DAX_FLAGS2: u32 = 1 << 1;
+
+/// `FUSE_ATTR_DAX` (`include/uapi/linux/fuse.h`, bit 1; bit 0 is
+/// `FUSE_ATTR_SUBMOUNT`): enables per-inode DAX on `/cov` when mounted with
+/// `-o dax=inode`.
+const FUSE_ATTR_DAX: u32 = 1 << 1;
+
+/// `FOPEN_KEEP_CACHE`: allow Linux page cache retention for immutable files.
+const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+/// `FOPEN_CACHE_DIR`: allow Linux directory entry caching for immutable dirs.
+const FOPEN_CACHE_DIR: u32 = 1 << 3;
 
 const FUSE_IN_HEADER_LEN: usize = 40;
 const FUSE_OUT_HEADER_LEN: usize = 16;
 
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+
+// Linux `O_*` open flags that request write/mutation (identical on x86_64 and arm64).
+const LINUX_O_ACCMODE: u32 = 0o3;
+const LINUX_O_CREAT: u32 = 0o100;
+const LINUX_O_TRUNC: u32 = 0o1000;
+const LINUX_O_APPEND: u32 = 0o2000;
 
 const ENOENT: i32 = 2;
+const EBADF: i32 = 9;
+const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
 const EMFILE: i32 = 24;
 const ENOSPC: i32 = 28;
+const EROFS: i32 = 30;
 const ENOSYS: i32 = 38;
 const EOPNOTSUPP: i32 = 95;
+
+/// Deterministic path-derived FUSE inode number for a normalized relative path
+/// under `/files` (`""` maps to [`FUSE_FILES_ID`]; non-empty paths map to
+/// values `>= 4`). Because inode numbers depend only on the normalized path,
+/// swapping bundles across snapshot restores keeps every cached parent
+/// directory inode stable in the guest Linux dcache/icache.
+pub fn path_inode(rel_path: &str) -> u64 {
+    if rel_path.is_empty() {
+        return FUSE_FILES_ID;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"falsim-vfs-ino-v1\0");
+    h.update(rel_path.as_bytes());
+    let digest = h.finalize();
+    let raw = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
+    if raw < 4 { raw + 4 } else { raw }
+}
+
+/// Entry kind stored in an immutable [`MountedFilesTree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MountedEntryKind {
+    Dir {
+        mode: u32,
+        /// Sorted child name -> child inode number.
+        children: BTreeMap<String, u64>,
+    },
+    File {
+        mode: u32,
+        size: u64,
+        content_hash: [u8; 32],
+        /// Byte offset into [`MountedFilesTree::data`].
+        data_offset: u64,
+    },
+    Symlink {
+        mode: u32,
+        target: Vec<u8>,
+        content_hash: [u8; 32],
+    },
+}
+
+impl MountedEntryKind {
+    fn dt_type(&self) -> u8 {
+        match self {
+            MountedEntryKind::Dir { .. } => DT_DIR,
+            MountedEntryKind::File { .. } => DT_REG,
+            MountedEntryKind::Symlink { .. } => DT_LNK,
+        }
+    }
+}
+
+/// One node in an immutable [`MountedFilesTree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedEntry {
+    pub ino: u64,
+    pub parent_ino: u64,
+    /// Normalized relative path under `/files` (`""` for `/files` itself).
+    pub path: String,
+    pub kind: MountedEntryKind,
+}
+
+/// Immutable, content-addressed read-only POSIX tree served under `/files`.
+#[derive(Clone, Debug)]
+pub struct MountedFilesTree {
+    pub bundle_hash: [u8; 32],
+    pub by_ino: BTreeMap<u64, MountedEntry>,
+    pub by_path: BTreeMap<String, u64>,
+    pub data: Arc<[u8]>,
+}
+
+impl MountedFilesTree {
+    /// Returns an empty read-only `/files` root directory.
+    pub fn empty(bundle_hash: [u8; 32]) -> Self {
+        let mut by_ino = BTreeMap::new();
+        let mut by_path = BTreeMap::new();
+        by_ino.insert(
+            FUSE_FILES_ID,
+            MountedEntry {
+                ino: FUSE_FILES_ID,
+                parent_ino: FUSE_ROOT_ID,
+                path: String::new(),
+                kind: MountedEntryKind::Dir {
+                    mode: 0o555,
+                    children: BTreeMap::new(),
+                },
+            },
+        );
+        by_path.insert(String::new(), FUSE_FILES_ID);
+        Self {
+            bundle_hash,
+            by_ino,
+            by_path,
+            data: Arc::from([] as [u8; 0]),
+        }
+    }
+
+    /// Looks up an entry by normalized relative path (`""` for `/files`).
+    pub fn get_path(&self, rel_path: &str) -> Option<&MountedEntry> {
+        let ino = self.by_path.get(rel_path)?;
+        self.by_ino.get(ino)
+    }
+
+    /// Looks up an entry by FUSE inode number.
+    pub fn get_ino(&self, ino: u64) -> Option<&MountedEntry> {
+        self.by_ino.get(&ino)
+    }
+
+    /// Returns the raw byte slice backing a regular file entry.
+    pub fn file_bytes(&self, entry: &MountedEntry) -> Option<&[u8]> {
+        let MountedEntryKind::File {
+            size, data_offset, ..
+        } = entry.kind
+        else {
+            return None;
+        };
+        let start = usize::try_from(data_offset).ok()?;
+        let len = usize::try_from(size).ok()?;
+        let end = start.checked_add(len)?;
+        self.data.get(start..end)
+    }
+}
+
+/// Exact observation recorded by `VirtioFs` for one normalized path under
+/// `/files`, enabling provably sound snapshot cache validation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObservedPath {
+    /// Guest performed a negative `FUSE_LOOKUP` (`-ENOENT`) at this path.
+    Missing,
+    /// Guest traversed or `stat`-ed this directory without listing its entries.
+    /// Adding or modifying untouched child files does NOT invalidate this.
+    DirLookup { mode: u32 },
+    /// Guest enumerated this directory via `FUSE_READDIR`, observing exact
+    /// child names and file types (`DT_DIR`/`DT_REG`/`DT_LNK`).
+    DirListed {
+        mode: u32,
+        children: BTreeMap<String, u8>,
+    },
+    /// Guest looked up, `stat`-ed, opened, or read this regular file.
+    File {
+        mode: u32,
+        size: u64,
+        content_hash: [u8; 32],
+    },
+    /// Guest looked up, `stat`-ed, or `readlink`-ed this symbolic link.
+    Symlink { mode: u32, target: Vec<u8> },
+}
+
+/// Complete deterministic FUSE read set observed on `/files` from boot up to
+/// a snapshot point.
+///
+/// Soundness invariant: every dentry (positive or negative), inode attribute,
+/// directory listing, and file page cached by the guest Linux kernel under
+/// `/files` crossed `VirtioFs` and is recorded here. If [`Self::matches`]
+/// returns `true` for a new [`MountedFilesTree`], every cached kernel object
+/// remains valid and any untouched path will fault in the new tree's bytes on
+/// first access.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuseReadSet {
+    pub entries: BTreeMap<String, ObservedPath>,
+}
+
+impl FuseReadSet {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Merges an observation for `path`, preserving strictly stronger
+    /// `DirListed` observations over `DirLookup`.
+    pub fn record(&mut self, path: String, obs: ObservedPath) {
+        if matches!(obs, ObservedPath::DirLookup { .. })
+            && matches!(self.entries.get(&path), Some(ObservedPath::DirListed { .. }))
+        {
+            return;
+        }
+        self.entries.insert(path, obs);
+    }
+
+    /// Returns `true` iff every path observed by the guest up to this snapshot
+    /// produces the exact same FUSE result on `tree`.
+    pub fn matches(&self, tree: &MountedFilesTree) -> bool {
+        for (path, obs) in &self.entries {
+            match (obs, tree.get_path(path)) {
+                (ObservedPath::Missing, None) => {}
+                (
+                    ObservedPath::DirLookup { mode },
+                    Some(MountedEntry {
+                        kind: MountedEntryKind::Dir { mode: cur_mode, .. },
+                        ..
+                    }),
+                ) if cur_mode == mode => {}
+                (
+                    ObservedPath::DirListed { mode, children },
+                    Some(MountedEntry {
+                        kind:
+                            MountedEntryKind::Dir {
+                                mode: cur_mode,
+                                children: cur_children,
+                            },
+                        ..
+                    }),
+                ) if cur_mode == mode && cur_children.len() == children.len() => {
+                    for (name, dt) in children {
+                        let Some(&child_ino) = cur_children.get(name) else {
+                            return false;
+                        };
+                        let Some(child_entry) = tree.get_ino(child_ino) else {
+                            return false;
+                        };
+                        if child_entry.kind.dt_type() != *dt {
+                            return false;
+                        }
+                    }
+                }
+                (
+                    ObservedPath::File {
+                        mode,
+                        size,
+                        content_hash,
+                    },
+                    Some(MountedEntry {
+                        kind:
+                            MountedEntryKind::File {
+                                mode: cur_mode,
+                                size: cur_size,
+                                content_hash: cur_hash,
+                                ..
+                            },
+                        ..
+                    }),
+                ) if cur_mode == mode && cur_size == size && cur_hash == content_hash => {}
+                (
+                    ObservedPath::Symlink { mode, target },
+                    Some(MountedEntry {
+                        kind:
+                            MountedEntryKind::Symlink {
+                                mode: cur_mode,
+                                target: cur_target,
+                                ..
+                            },
+                        ..
+                    }),
+                ) if cur_mode == mode && cur_target == target => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Open read-only file or directory handle under `/files`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRoHandle {
+    pub ino: u64,
+    pub is_dir: bool,
+}
+
+/// On-disk magic header for content-addressed `.fbundle` read-only file trees.
+pub const BUNDLE_MAGIC: &[u8; 8] = b"FLSMBND1";
+/// Current `.fbundle` wire format version.
+pub const BUNDLE_VERSION: u32 = 1;
+/// Filename extension for stored `.fbundle` files under `<home>/bundles/`.
+pub const BUNDLE_EXT: &str = "fbundle";
+/// Maximum entries permitted in a single `.fbundle`.
+pub const MAX_BUNDLE_ENTRIES: usize = 250_000;
+
+/// On-disk canonical manifest stored inside a `.fbundle` file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleManifest {
+    pub entries: Vec<BundleEntry>,
+}
+
+/// One entry in a canonical `.fbundle` manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleEntry {
+    pub path: String,
+    pub kind: BundleEntryKind,
+}
+
+/// Entry kind stored in a `.fbundle` manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BundleEntryKind {
+    Dir {
+        mode: u32,
+    },
+    File {
+        mode: u32,
+        size: u64,
+        content_hash: [u8; 32],
+        data_offset: u64,
+    },
+    Symlink {
+        mode: u32,
+        target: Vec<u8>,
+    },
+}
+
+/// Parses a 64-char hex BLAKE3 bundle hash.
+pub fn parse_bundle_hash(hex: &str) -> Result<[u8; 32]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        bail!("invalid bundle hash {hex:?}: expected 64 hex chars");
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = &trimmed[i * 2..i * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16)
+            .with_context(|| format!("invalid hex in bundle hash {hex:?}"))?;
+    }
+    Ok(out)
+}
+
+/// Formats a 32-byte BLAKE3 bundle hash as lowercase hex.
+pub fn format_bundle_hash(hash: &[u8; 32]) -> String {
+    blake3::Hash::from_bytes(*hash).to_hex().to_string()
+}
+
+/// Returns `<bundles_dir>/<hex>.fbundle`.
+pub fn bundle_path_in_dir(bundles_dir: &Path, bundle_hash: &[u8; 32]) -> PathBuf {
+    bundles_dir.join(format!("{}.{BUNDLE_EXT}", format_bundle_hash(bundle_hash)))
+}
+
+fn validate_rel_bundle_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains("//")
+        || rel.contains('\0')
+    {
+        bail!("malformed bundle relative path {rel:?}");
+    }
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!("malformed bundle path component {part:?} in {rel:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Single authoritative decoder/validator for `.fbundle` wire bytes, shared by
+/// all three hypervisor backends, macOS HVF worker subprocesses, snapshot
+/// restore, and `falsim gc`.
+pub fn decode_bundle_bytes(
+    bytes: &[u8],
+    expected_hash: Option<[u8; 32]>,
+) -> Result<Arc<MountedFilesTree>> {
+    let hdr_len = BUNDLE_MAGIC.len() + 4 + 8;
+    if bytes.len() < hdr_len || &bytes[..BUNDLE_MAGIC.len()] != BUNDLE_MAGIC {
+        bail!("not a valid falsim file bundle (bad magic)");
+    }
+    let version = u32::from_le_bytes(
+        bytes[BUNDLE_MAGIC.len()..BUNDLE_MAGIC.len() + 4]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    if version != BUNDLE_VERSION {
+        bail!("unsupported falsim file bundle version {version} (expected {BUNDLE_VERSION})");
+    }
+    let actual_hash = *blake3::hash(bytes).as_bytes();
+    if let Some(exp) = expected_hash
+        && actual_hash != exp
+    {
+        bail!(
+            "falsim file bundle hash mismatch: expected {}, got {}",
+            format_bundle_hash(&exp),
+            format_bundle_hash(&actual_hash)
+        );
+    }
+
+    let manifest_len = usize::try_from(u64::from_le_bytes(
+        bytes[BUNDLE_MAGIC.len() + 4..hdr_len]
+            .try_into()
+            .expect("8 bytes"),
+    ))
+    .context("bundle manifest length overflows usize")?;
+    let manifest_end = hdr_len
+        .checked_add(manifest_len)
+        .filter(|&end| end <= bytes.len())
+        .context("corrupt falsim file bundle: manifest length exceeds file size")?;
+    let mut cur = &bytes[hdr_len..manifest_end];
+    let manifest: BundleManifest =
+        bincode::deserialize_from(&mut cur).context("decoding falsim file bundle manifest")?;
+    if !cur.is_empty() {
+        bail!(
+            "corrupt falsim file bundle manifest: {} unexpected trailing byte(s)",
+            cur.len()
+        );
+    }
+    if manifest.entries.len() > MAX_BUNDLE_ENTRIES {
+        bail!(
+            "falsim file bundle entry count ({}) exceeds limit ({MAX_BUNDLE_ENTRIES})",
+            manifest.entries.len()
+        );
+    }
+
+    let payload = &bytes[manifest_end..];
+    let mut tree = MountedFilesTree::empty(actual_hash);
+    let mut seen_paths = BTreeSet::new();
+    let mut used_payload_end: usize = 0;
+
+    for entry in &manifest.entries {
+        validate_rel_bundle_path(&entry.path)?;
+        if !seen_paths.insert(entry.path.clone()) {
+            bail!("duplicate path {:?} in falsim file bundle", entry.path);
+        }
+
+        let (parent_path, child_name) = match entry.path.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", entry.path.as_str()),
+        };
+        let Some(&parent_ino) = tree.by_path.get(parent_path) else {
+            bail!(
+                "falsim file bundle entry {:?} is missing parent directory {parent_path:?}",
+                entry.path
+            );
+        };
+        if !matches!(
+            tree.by_ino.get(&parent_ino).map(|e| &e.kind),
+            Some(MountedEntryKind::Dir { .. })
+        ) {
+            bail!(
+                "falsim file bundle entry {:?} has non-directory parent {parent_path:?}",
+                entry.path
+            );
+        }
+
+        let mut ino = path_inode(&entry.path);
+        while tree.by_ino.contains_key(&ino) {
+            ino = ino.wrapping_add(1).max(4);
+        }
+
+        let kind = match &entry.kind {
+            BundleEntryKind::Dir { mode } => MountedEntryKind::Dir {
+                mode: mode & 0o777,
+                children: BTreeMap::new(),
+            },
+            BundleEntryKind::File {
+                mode,
+                size,
+                content_hash,
+                data_offset,
+            } => {
+                let start = usize::try_from(*data_offset)
+                    .context("bundle file data_offset overflows usize")?;
+                let len = usize::try_from(*size).context("bundle file size overflows usize")?;
+                let end = start
+                    .checked_add(len)
+                    .filter(|&e| e <= payload.len())
+                    .with_context(|| {
+                        format!("bundle file {:?} data range out of bounds", entry.path)
+                    })?;
+                if *blake3::hash(&payload[start..end]).as_bytes() != *content_hash {
+                    bail!(
+                        "corrupt falsim file bundle: content hash mismatch for {:?}",
+                        entry.path
+                    );
+                }
+                used_payload_end = used_payload_end.max(end);
+                MountedEntryKind::File {
+                    mode: mode & 0o555,
+                    size: *size,
+                    content_hash: *content_hash,
+                    data_offset: *data_offset,
+                }
+            }
+            BundleEntryKind::Symlink { mode, target } => {
+                if target.is_empty() || target.contains(&0) {
+                    bail!("malformed symlink target for {:?} in bundle", entry.path);
+                }
+                let content_hash = *blake3::hash(target).as_bytes();
+                MountedEntryKind::Symlink {
+                    mode: mode & 0o777,
+                    target: target.clone(),
+                    content_hash,
+                }
+            }
+        };
+
+        if let Some(parent) = tree.by_ino.get_mut(&parent_ino)
+            && let MountedEntryKind::Dir { children, .. } = &mut parent.kind
+        {
+            children.insert(child_name.to_string(), ino);
+        }
+        tree.by_path.insert(entry.path.clone(), ino);
+        tree.by_ino.insert(
+            ino,
+            MountedEntry {
+                ino,
+                parent_ino,
+                path: entry.path.clone(),
+                kind,
+            },
+        );
+    }
+
+    if used_payload_end != payload.len() {
+        bail!(
+            "corrupt falsim file bundle: {} unexpected trailing payload byte(s)",
+            payload.len() - used_payload_end
+        );
+    }
+
+    tree.data = Arc::from(payload.to_vec());
+    Ok(Arc::new(tree))
+}
+
+/// Loads and validates a `.fbundle` file from disk.
+pub fn load_bundle_file(
+    path: &Path,
+    expected_hash: Option<[u8; 32]>,
+) -> Result<Arc<MountedFilesTree>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading virtio-fs file bundle {}", path.display()))?;
+    decode_bundle_bytes(&bytes, expected_hash)
+        .with_context(|| format!("validating virtio-fs file bundle {}", path.display()))
+}
+
+/// Platform-neutral helper shared by x86_64 KVM, ARM64 KVM, and macOS HVF to
+/// construct a [`VirtioFs`] device from [`crate::Config`] fields.
+pub fn init_from_config(
+    cov_addr: u64,
+    cov_size: u64,
+    files_enabled: bool,
+    bundle_path: Option<&Path>,
+    bundle_hash: Option<[u8; 32]>,
+    bundles_dir: Option<&Path>,
+) -> Result<VirtioFs> {
+    let tree = match (bundle_path, bundle_hash) {
+        (Some(path), expected) => Some(load_bundle_file(path, expected)?),
+        (None, Some(hash)) => {
+            let dir = bundles_dir.context(
+                "virtio_fs_bundle_hash set without virtio_fs_bundle or virtio_fs_bundles_dir",
+            )?;
+            let path = bundle_path_in_dir(dir, &hash);
+            Some(load_bundle_file(&path, Some(hash))?)
+        }
+        (None, None) => None,
+    };
+    let mut vfs = VirtioFs::new(cov_addr, cov_size);
+    if files_enabled || tree.is_some() {
+        vfs.enable_files(tree);
+    }
+    Ok(vfs)
+}
+
+/// Platform-neutral helper shared by x86_64 KVM, ARM64 KVM, and macOS HVF to
+/// restore a live [`VirtioFs`] from a snapshot, hydrating any deferred
+/// `pending_bundle_hash` from `bundles_dir`.
+pub fn restore_live_from_snapshot(
+    live: &mut VirtioFs,
+    saved: Option<&VirtioFs>,
+    bundles_dir: Option<&Path>,
+) -> Result<()> {
+    let Some(saved) = saved else {
+        live.reset();
+        return Ok(());
+    };
+    let mut next = saved.clone();
+    if let Some(hash) = next.pending_bundle_hash() {
+        let dir = bundles_dir.context(
+            "restoring virtio-fs /files snapshot requires virtio_fs_bundles_dir",
+        )?;
+        let path = bundle_path_in_dir(dir, &hash);
+        let tree = load_bundle_file(&path, Some(hash))?;
+        next.hydrate_mounted_files(tree)?;
+    }
+    *live = next;
+    Ok(())
+}
+
+/// Out-of-band snapshot state for `VirtioFs` `/files` persisted in trailing
+/// `.ckf` / `.rwcsnap` extensions so legacy `VirtioFs` bincode stays untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtioFsFilesState {
+    pub files_enabled: bool,
+    pub bundle_hash: Option<[u8; 32]>,
+    pub open_ro_fhs: BTreeMap<u64, OpenRoHandle>,
+    pub read_set: FuseReadSet,
+}
 
 /// Filesystem tag advertised in `virtio_fs_config.tag`. It keeps the
 /// project's old name, which the init of older recordings mounts.
@@ -116,7 +751,9 @@ pub struct MmioWriteOutcome {
     pub dirty_pages: Vec<usize>,
 }
 
-/// VirtIO-MMIO v2 `virtio-fs` device exposing `/cov` via DAX.
+/// VirtIO-MMIO v2 `virtio-fs` device exposing `/cov` via DAX and an optional
+/// immutable content-addressed read-only `/files` tree with exact FUSE
+/// read-set tracking.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VirtioFs {
     cov_addr: u64,
@@ -133,6 +770,25 @@ pub struct VirtioFs {
     next_fh: u64,
     open_fhs: BTreeSet<u64>,
     dax_mappings: BTreeMap<u64, DaxMapping>,
+    /// Enables the read-only `/files` subtree and per-inode `FUSE_ATTR_DAX` on
+    /// `/cov`. Skipped from legacy bincode so v3..v16 `.ckf` and v3..v17
+    /// `.rwcsnap` files keep their exact wire layout.
+    #[serde(skip)]
+    files_enabled: bool,
+    /// Currently attached immutable read-only tree served under `/files`.
+    #[serde(skip)]
+    mounted_files: Option<Arc<MountedFilesTree>>,
+    /// Deferred bundle hash restored from a snapshot or IPC frame before
+    /// `Machine::apply_state` hydrates `mounted_files` from `<home>/bundles/`.
+    #[serde(skip)]
+    pending_bundle_hash: Option<[u8; 32]>,
+    /// Open read-only file/dir handles under `/files` (disjoint from
+    /// `open_fhs` which tracks `/cov` handles).
+    #[serde(skip)]
+    open_ro_fhs: BTreeMap<u64, OpenRoHandle>,
+    /// Exact deterministic FUSE read set observed on `/files` from boot.
+    #[serde(skip)]
+    read_set: FuseReadSet,
 }
 
 impl VirtioFs {
@@ -154,6 +810,131 @@ impl VirtioFs {
             next_fh: 1,
             open_fhs: BTreeSet::new(),
             dax_mappings: BTreeMap::new(),
+            files_enabled: false,
+            mounted_files: None,
+            pending_bundle_hash: None,
+            open_ro_fhs: BTreeMap::new(),
+            read_set: FuseReadSet::default(),
+        }
+    }
+
+    /// Enables the `/files` subtree (with per-inode `FUSE_ATTR_DAX` on `/cov`)
+    /// and optionally attaches an initial [`MountedFilesTree`].
+    pub fn enable_files(&mut self, tree: Option<Arc<MountedFilesTree>>) {
+        self.files_enabled = true;
+        self.pending_bundle_hash = None;
+        self.mounted_files = tree;
+    }
+
+    /// Attaches or replaces the active read-only [`MountedFilesTree`] served
+    /// under `/files` (preserving `read_set` lineage across snapshot resumes).
+    pub fn attach_files(&mut self, tree: Arc<MountedFilesTree>) {
+        self.files_enabled = true;
+        self.pending_bundle_hash = None;
+        self.mounted_files = Some(tree);
+    }
+
+    /// Returns whether the `/files` subtree is enabled on this device.
+    pub fn files_enabled(&self) -> bool {
+        self.files_enabled
+    }
+
+    /// Returns the active mounted bundle hash (including deferred pending hash
+    /// prior to snapshot hydration), if any.
+    pub fn mounted_bundle_hash(&self) -> Option<[u8; 32]> {
+        self.mounted_files
+            .as_ref()
+            .map(|t| t.bundle_hash)
+            .or(self.pending_bundle_hash)
+    }
+
+    /// Returns the deferred bundle hash awaiting hydration during snapshot
+    /// restore (`Some` only when `mounted_files` is `None`).
+    pub fn pending_bundle_hash(&self) -> Option<[u8; 32]> {
+        if self.mounted_files.is_some() {
+            None
+        } else {
+            self.pending_bundle_hash
+        }
+    }
+
+    /// Hydrates a deferred `pending_bundle_hash` into `mounted_files` during
+    /// `Machine::apply_state`.
+    pub fn hydrate_mounted_files(&mut self, tree: Arc<MountedFilesTree>) -> Result<()> {
+        if let Some(expected) = self.pending_bundle_hash
+            && tree.bundle_hash != expected
+        {
+            bail!("virtio-fs hydrated bundle hash mismatch");
+        }
+        self.pending_bundle_hash = None;
+        self.mounted_files = Some(tree);
+        Ok(())
+    }
+
+    /// Returns the exact deterministic FUSE read set observed on `/files`.
+    pub fn read_set(&self) -> &FuseReadSet {
+        &self.read_set
+    }
+
+    /// Captures out-of-band `/files` state for trailing snapshot extensions.
+    pub fn files_state(&self) -> Option<VirtioFsFilesState> {
+        if !self.files_enabled
+            && self.mounted_files.is_none()
+            && self.pending_bundle_hash.is_none()
+            && self.open_ro_fhs.is_empty()
+            && self.read_set.is_empty()
+        {
+            return None;
+        }
+        Some(VirtioFsFilesState {
+            files_enabled: self.files_enabled,
+            bundle_hash: self.mounted_bundle_hash(),
+            open_ro_fhs: self.open_ro_fhs.clone(),
+            read_set: self.read_set.clone(),
+        })
+    }
+
+    /// Restores out-of-band `/files` state from a trailing snapshot extension.
+    pub fn restore_files_state(
+        &mut self,
+        state: Option<VirtioFsFilesState>,
+        tree: Option<Arc<MountedFilesTree>>,
+    ) -> Result<()> {
+        match state {
+            None => {
+                self.files_enabled = false;
+                self.mounted_files = None;
+                self.pending_bundle_hash = None;
+                self.open_ro_fhs.clear();
+                self.read_set = FuseReadSet::default();
+                Ok(())
+            }
+            Some(st) => {
+                if self.open_fhs.len() + st.open_ro_fhs.len() > MAX_OPEN_FHS {
+                    bail!(
+                        "virtio-fs open handle count ({}) exceeds limit ({MAX_OPEN_FHS})",
+                        self.open_fhs.len() + st.open_ro_fhs.len()
+                    );
+                }
+                for &fh in st.open_ro_fhs.keys() {
+                    if self.open_fhs.contains(&fh) {
+                        bail!("virtio-fs duplicate open handle {fh} across /cov and /files");
+                    }
+                }
+                if let (Some(expected), Some(actual)) = (st.bundle_hash, tree.as_ref())
+                    && actual.bundle_hash != expected
+                {
+                    bail!(
+                        "virtio-fs mounted bundle hash mismatch during restore"
+                    );
+                }
+                self.files_enabled = st.files_enabled;
+                self.pending_bundle_hash = if tree.is_some() { None } else { st.bundle_hash };
+                self.mounted_files = tree;
+                self.open_ro_fhs = st.open_ro_fhs;
+                self.read_set = st.read_set;
+                Ok(())
+            }
         }
     }
 
@@ -203,10 +984,10 @@ impl VirtioFs {
                 self.cov_size
             );
         }
-        if self.open_fhs.len() > MAX_OPEN_FHS {
+        if self.open_fhs.len() + self.open_ro_fhs.len() > MAX_OPEN_FHS {
             bail!(
                 "virtio-fs open_fhs count ({}) exceeds limit ({MAX_OPEN_FHS})",
-                self.open_fhs.len()
+                self.open_fhs.len() + self.open_ro_fhs.len()
             );
         }
         validate_dax_mappings(self.cov_size, &self.dax_mappings, min_align)
@@ -270,6 +1051,7 @@ impl VirtioFs {
         self.shm_sel = 0;
         self.next_fh = 1;
         self.open_fhs.clear();
+        self.open_ro_fhs.clear();
         self.dax_mappings.clear();
     }
 
@@ -278,6 +1060,10 @@ impl VirtioFs {
     pub fn reset(&mut self) {
         self.reset_registers();
         self.irq_asserted = false;
+        self.files_enabled = false;
+        self.mounted_files = None;
+        self.pending_bundle_hash = None;
+        self.read_set = FuseReadSet::default();
     }
 
     /// Reads `size` bytes (1, 2, 4, or 8) from MMIO register `offset`.
@@ -542,10 +1328,30 @@ impl VirtioFs {
                 if major != FUSE_KERNEL_VERSION {
                     return fuse_error(unique, -EINVAL);
                 }
+                let in_flags = le_u32(&body[12..16]);
+                let in_flags2 = if body.len() >= 20 {
+                    le_u32(&body[16..20])
+                } else {
+                    0
+                };
                 let mut out = [0u8; 64];
                 out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
                 out[4..8].copy_from_slice(&minor.min(FUSE_KERNEL_MINOR_VERSION).to_le_bytes());
-                // `max_readahead` = 0, `flags` = 0 (keep POSIX locks local in VFS).
+                if self.files_enabled {
+                    // Enable 128 KiB kernel readahead for cached read-only `/files`.
+                    out[8..12].copy_from_slice(&(MAX_FUSE_READ_BYTES as u32).to_le_bytes());
+                    // Advertise per-inode DAX (`FUSE_HAS_INODE_DAX` via `FUSE_INIT_EXT`)
+                    // so `-o dax=inode` enables DAX on `/cov` while `/files` uses page cache.
+                    if (in_flags & FUSE_INIT_EXT) != 0
+                        && (in_flags2 & FUSE_HAS_INODE_DAX_FLAGS2) != 0
+                    {
+                        out[12..16].copy_from_slice(&FUSE_INIT_EXT.to_le_bytes());
+                        out[32..36].copy_from_slice(&FUSE_HAS_INODE_DAX_FLAGS2.to_le_bytes());
+                    }
+                    // Allow up to 32 pages (128 KiB) per FUSE read request.
+                    out[28..30].copy_from_slice(&32u16.to_le_bytes());
+                }
+                // `flags` = 0 in legacy mode (keep POSIX locks local; standard `FUSE_READDIR`).
                 out[20..24].copy_from_slice(&65536u32.to_le_bytes()); // `max_write`
                 out[24..28].copy_from_slice(&1u32.to_le_bytes()); // `time_gran`
                 fuse_ok(unique, &out)
@@ -554,6 +1360,7 @@ impl VirtioFs {
                 let Some(attr) = self.attr_for(nodeid) else {
                     return fuse_error(unique, -ENOENT);
                 };
+                self.record_entry_lookup_obs(nodeid);
                 // `fuse_attr_out`: attr_valid(8), attr_valid_nsec(4), dummy(4), attr(88).
                 let mut out = [0u8; 16 + 88];
                 out[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -561,53 +1368,274 @@ impl VirtioFs {
                 fuse_ok(unique, &out)
             }
             FUSE_LOOKUP => {
-                if nodeid != FUSE_ROOT_ID {
+                let name_bytes = body.split(|&b| b == 0).next().unwrap_or(&[]);
+                if nodeid == FUSE_ROOT_ID {
+                    let target_ino = if name_bytes == b"cov" {
+                        FUSE_COV_ID
+                    } else if self.files_enabled && name_bytes == b"files" {
+                        FUSE_FILES_ID
+                    } else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    let Some(attr) = self.attr_for(target_ino) else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    if target_ino == FUSE_FILES_ID {
+                        self.record_entry_lookup_obs(FUSE_FILES_ID);
+                    }
+                    return fuse_entry_reply(unique, target_ino, &attr);
+                }
+                if !self.files_enabled {
                     return fuse_error(unique, -ENOENT);
                 }
-                let name = body.split(|&b| b == 0).next().unwrap_or(&[]);
-                if name != b"cov" {
-                    return fuse_error(unique, -ENOENT);
-                }
-                let Some(attr) = self.attr_for(FUSE_COV_ID) else {
+                let Ok(name) = std::str::from_utf8(name_bytes) else {
                     return fuse_error(unique, -ENOENT);
                 };
-                // `fuse_entry_out`: nodeid(8), generation(8), entry_valid(8), attr_valid(8),
-                // entry_valid_nsec(4), attr_valid_nsec(4), attr(88).
-                let mut out = [0u8; 40 + 88];
-                out[0..8].copy_from_slice(&FUSE_COV_ID.to_le_bytes());
-                out[8..16].copy_from_slice(&1u64.to_le_bytes());
-                out[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-                out[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
-                out[40..40 + 88].copy_from_slice(&attr);
-                fuse_ok(unique, &out)
-            }
-            FUSE_OPEN => {
-                if nodeid != FUSE_COV_ID {
+                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                     return fuse_error(unique, -ENOENT);
                 }
-                if self.open_fhs.len() >= MAX_OPEN_FHS {
+                let Some(parent_path) = self.dir_path_for(nodeid) else {
+                    return fuse_error(unique, -ENOENT);
+                };
+                let child_path = if parent_path.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{parent_path}/{name}")
+                };
+                let child_ino = self
+                    .mounted_files
+                    .as_ref()
+                    .and_then(|t| t.get_ino(nodeid))
+                    .and_then(|e| match &e.kind {
+                        MountedEntryKind::Dir { children, .. } => children.get(name).copied(),
+                        _ => None,
+                    });
+                let Some(target_ino) = child_ino else {
+                    // Record negative lookup so adding a file at this probed
+                    // path invalidates cached snapshots soundly.
+                    self.read_set.record(child_path, ObservedPath::Missing);
+                    return fuse_error(unique, -ENOENT);
+                };
+                let Some(attr) = self.attr_for(target_ino) else {
+                    self.read_set.record(child_path, ObservedPath::Missing);
+                    return fuse_error(unique, -ENOENT);
+                };
+                self.record_entry_lookup_obs(target_ino);
+                fuse_entry_reply(unique, target_ino, &attr)
+            }
+            FUSE_READLINK => {
+                if !self.files_enabled || nodeid < FUSE_FILES_ID {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let Some(entry) = self.mounted_files.as_ref().and_then(|t| t.get_ino(nodeid))
+                else {
+                    return fuse_error(unique, -ENOENT);
+                };
+                let MountedEntryKind::Symlink { mode, ref target, .. } = entry.kind else {
+                    return fuse_error(unique, -EINVAL);
+                };
+                let target_clone = target.clone();
+                let path_clone = entry.path.clone();
+                self.read_set.record(
+                    path_clone,
+                    ObservedPath::Symlink {
+                        mode,
+                        target: target_clone.clone(),
+                    },
+                );
+                fuse_ok(unique, &target_clone)
+            }
+            FUSE_OPEN => {
+                if nodeid == FUSE_COV_ID {
+                    if self.open_fhs.len() + self.open_ro_fhs.len() >= MAX_OPEN_FHS {
+                        return fuse_error(unique, -EMFILE);
+                    }
+                    let fh = self.alloc_fh();
+                    self.open_fhs.insert(fh);
+                    let mut out = [0u8; 16];
+                    out[0..8].copy_from_slice(&fh.to_le_bytes());
+                    return fuse_ok(unique, &out);
+                }
+                if !self.files_enabled || nodeid < FUSE_FILES_ID {
+                    return fuse_error(unique, -ENOENT);
+                }
+                if body.len() >= 4 {
+                    let flags = le_u32(&body[0..4]);
+                    if is_write_open_flags(flags) {
+                        return fuse_error(unique, -EROFS);
+                    }
+                }
+                let Some(entry) = self.mounted_files.as_ref().and_then(|t| t.get_ino(nodeid))
+                else {
+                    return fuse_error(unique, -ENOENT);
+                };
+                match entry.kind {
+                    MountedEntryKind::File { .. } => {}
+                    MountedEntryKind::Dir { .. } => return fuse_error(unique, -EISDIR),
+                    MountedEntryKind::Symlink { .. } => return fuse_error(unique, -EINVAL),
+                }
+                if self.open_fhs.len() + self.open_ro_fhs.len() >= MAX_OPEN_FHS {
                     return fuse_error(unique, -EMFILE);
                 }
-                let fh = self.next_fh;
-                self.next_fh = self.next_fh.wrapping_add(1).max(1);
-                self.open_fhs.insert(fh);
+                self.record_entry_lookup_obs(nodeid);
+                let fh = self.alloc_fh();
+                self.open_ro_fhs.insert(
+                    fh,
+                    OpenRoHandle {
+                        ino: nodeid,
+                        is_dir: false,
+                    },
+                );
                 let mut out = [0u8; 16];
                 out[0..8].copy_from_slice(&fh.to_le_bytes());
+                out[8..12].copy_from_slice(&FOPEN_KEEP_CACHE.to_le_bytes());
                 fuse_ok(unique, &out)
+            }
+            FUSE_READ => {
+                if !self.files_enabled || body.len() < 20 {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let fh = le_u64(&body[0..8]);
+                let offset = le_u64(&body[8..16]);
+                let size = (le_u32(&body[16..20]) as usize).min(MAX_FUSE_READ_BYTES);
+                let Some(&handle) = self.open_ro_fhs.get(&fh) else {
+                    return fuse_error(unique, -EBADF);
+                };
+                if handle.is_dir || handle.ino != nodeid {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let Some(tree) = self.mounted_files.as_ref() else {
+                    return fuse_error(unique, -ENOENT);
+                };
+                let Some(entry) = tree.get_ino(nodeid) else {
+                    return fuse_error(unique, -ENOENT);
+                };
+                let Some(bytes) = tree.file_bytes(entry) else {
+                    return fuse_error(unique, -EINVAL);
+                };
+                let start = usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len());
+                let end = start.saturating_add(size).min(bytes.len());
+                let chunk = bytes[start..end].to_vec();
+                self.record_entry_lookup_obs(nodeid);
+                fuse_ok(unique, &chunk)
+            }
+            FUSE_OPENDIR => {
+                if !self.files_enabled {
+                    return fuse_error(unique, -ENOSYS);
+                }
+                if nodeid != FUSE_ROOT_ID && self.dir_path_for(nodeid).is_none() {
+                    if self.attr_for(nodeid).is_some() {
+                        return fuse_error(unique, -ENOTDIR);
+                    }
+                    return fuse_error(unique, -ENOENT);
+                }
+                if self.open_fhs.len() + self.open_ro_fhs.len() >= MAX_OPEN_FHS {
+                    return fuse_error(unique, -EMFILE);
+                }
+                let fh = self.alloc_fh();
+                self.open_ro_fhs.insert(
+                    fh,
+                    OpenRoHandle {
+                        ino: nodeid,
+                        is_dir: true,
+                    },
+                );
+                let mut out = [0u8; 16];
+                out[0..8].copy_from_slice(&fh.to_le_bytes());
+                out[8..12].copy_from_slice(&(FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR).to_le_bytes());
+                fuse_ok(unique, &out)
+            }
+            FUSE_READDIR => {
+                if !self.files_enabled || body.len() < 20 {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let fh = le_u64(&body[0..8]);
+                let offset = le_u64(&body[8..16]);
+                let max_bytes = (le_u32(&body[16..20]) as usize).min(MAX_FUSE_READ_BYTES);
+                let Some(&handle) = self.open_ro_fhs.get(&fh) else {
+                    return fuse_error(unique, -EBADF);
+                };
+                if !handle.is_dir || handle.ino != nodeid {
+                    return fuse_error(unique, -ENOTDIR);
+                }
+                let entries = match self.list_dir_entries(nodeid) {
+                    Some(e) => e,
+                    None => return fuse_error(unique, -ENOENT),
+                };
+                if nodeid >= FUSE_FILES_ID {
+                    self.record_dir_listed_obs(nodeid);
+                }
+                let mut out = Vec::new();
+                for (idx, (ino, dt, name)) in entries.iter().enumerate() {
+                    let next_off = (idx as u64) + 1;
+                    if next_off <= offset {
+                        continue;
+                    }
+                    let rec_len = (24 + name.len() + 7) & !7;
+                    if out.len() + rec_len > max_bytes {
+                        break;
+                    }
+                    out.extend_from_slice(&ino.to_le_bytes());
+                    out.extend_from_slice(&next_off.to_le_bytes());
+                    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&u32::from(*dt).to_le_bytes());
+                    out.extend_from_slice(name.as_bytes());
+                    let pad = rec_len - (24 + name.len());
+                    out.resize(out.len() + pad, 0);
+                }
+                fuse_ok(unique, &out)
+            }
+            FUSE_RELEASEDIR => {
+                if !self.files_enabled {
+                    return fuse_error(unique, -ENOSYS);
+                }
+                if body.len() >= 8 {
+                    let fh = le_u64(&body[0..8]);
+                    self.open_ro_fhs.remove(&fh);
+                }
+                fuse_ok(unique, &[])
             }
             FUSE_FLUSH => fuse_ok(unique, &[]),
             FUSE_RELEASE => {
                 if body.len() >= 8 {
                     let fh = le_u64(&body[0..8]);
                     self.open_fhs.remove(&fh);
+                    self.open_ro_fhs.remove(&fh);
                 }
                 fuse_ok(unique, &[])
+            }
+            FUSE_SETATTR
+            | FUSE_SYMLINK
+            | FUSE_MKNOD
+            | FUSE_MKDIR
+            | FUSE_UNLINK
+            | FUSE_RMDIR
+            | FUSE_RENAME
+            | FUSE_LINK
+            | FUSE_WRITE
+            | FUSE_SETXATTR
+            | FUSE_REMOVEXATTR
+            | FUSE_CREATE
+            | FUSE_FALLOCATE
+            | FUSE_RENAME2
+            | FUSE_COPY_FILE_RANGE
+                if self.files_enabled && (nodeid == FUSE_ROOT_ID || nodeid >= FUSE_FILES_ID) =>
+            {
+                fuse_error(unique, -EROFS)
             }
             FUSE_STATFS => {
                 let mut out = [0u8; 80];
                 let blocks = self.cov_size / 4096;
+                let files = if self.files_enabled {
+                    2u64 + self
+                        .mounted_files
+                        .as_ref()
+                        .map_or(1, |t| t.by_ino.len() as u64)
+                } else {
+                    2u64
+                };
                 out[0..8].copy_from_slice(&blocks.to_le_bytes()); // blocks
-                out[24..32].copy_from_slice(&2u64.to_le_bytes()); // files
+                out[24..32].copy_from_slice(&files.to_le_bytes()); // files
                 out[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
                 out[44..48].copy_from_slice(&255u32.to_le_bytes()); // namelen
                 out[48..52].copy_from_slice(&4096u32.to_le_bytes()); // frsize
@@ -685,6 +1713,133 @@ impl VirtioFs {
         }
     }
 
+    fn alloc_fh(&mut self) -> u64 {
+        loop {
+            let fh = self.next_fh.max(1);
+            self.next_fh = fh.wrapping_add(1).max(1);
+            if !self.open_fhs.contains(&fh) && !self.open_ro_fhs.contains_key(&fh) {
+                return fh;
+            }
+        }
+    }
+
+    fn dir_path_for(&self, nodeid: u64) -> Option<String> {
+        if nodeid == FUSE_FILES_ID {
+            return Some(String::new());
+        }
+        let entry = self.mounted_files.as_ref()?.get_ino(nodeid)?;
+        match entry.kind {
+            MountedEntryKind::Dir { .. } => Some(entry.path.clone()),
+            _ => None,
+        }
+    }
+
+    fn list_dir_entries(&self, nodeid: u64) -> Option<Vec<(u64, u8, String)>> {
+        if nodeid == FUSE_ROOT_ID {
+            let mut out = vec![
+                (FUSE_ROOT_ID, DT_DIR, ".".to_string()),
+                (FUSE_ROOT_ID, DT_DIR, "..".to_string()),
+                (FUSE_COV_ID, DT_REG, "cov".to_string()),
+            ];
+            if self.files_enabled {
+                out.push((FUSE_FILES_ID, DT_DIR, "files".to_string()));
+            }
+            return Some(out);
+        }
+        if nodeid == FUSE_FILES_ID && self.mounted_files.is_none() {
+            return Some(vec![
+                (FUSE_FILES_ID, DT_DIR, ".".to_string()),
+                (FUSE_ROOT_ID, DT_DIR, "..".to_string()),
+            ]);
+        }
+        let tree = self.mounted_files.as_ref()?;
+        let entry = tree.get_ino(nodeid)?;
+        let MountedEntryKind::Dir { ref children, .. } = entry.kind else {
+            return None;
+        };
+        let mut out = Vec::with_capacity(children.len() + 2);
+        out.push((entry.ino, DT_DIR, ".".to_string()));
+        out.push((entry.parent_ino, DT_DIR, "..".to_string()));
+        for (name, &child_ino) in children {
+            if let Some(child) = tree.get_ino(child_ino) {
+                out.push((child_ino, child.kind.dt_type(), name.clone()));
+            }
+        }
+        Some(out)
+    }
+
+    fn record_entry_lookup_obs(&mut self, nodeid: u64) {
+        if !self.files_enabled || nodeid < FUSE_FILES_ID {
+            return;
+        }
+        if nodeid == FUSE_FILES_ID && self.mounted_files.is_none() {
+            self.read_set
+                .record(String::new(), ObservedPath::DirLookup { mode: 0o555 });
+            return;
+        }
+        let Some(entry) = self.mounted_files.as_ref().and_then(|t| t.get_ino(nodeid)) else {
+            return;
+        };
+        let path = entry.path.clone();
+        let obs = match &entry.kind {
+            MountedEntryKind::Dir { mode, .. } => ObservedPath::DirLookup { mode: *mode },
+            MountedEntryKind::File {
+                mode,
+                size,
+                content_hash,
+                ..
+            } => ObservedPath::File {
+                mode: *mode,
+                size: *size,
+                content_hash: *content_hash,
+            },
+            MountedEntryKind::Symlink { mode, target, .. } => ObservedPath::Symlink {
+                mode: *mode,
+                target: target.clone(),
+            },
+        };
+        self.read_set.record(path, obs);
+    }
+
+    fn record_dir_listed_obs(&mut self, nodeid: u64) {
+        if !self.files_enabled || nodeid < FUSE_FILES_ID {
+            return;
+        }
+        if nodeid == FUSE_FILES_ID && self.mounted_files.is_none() {
+            self.read_set.record(
+                String::new(),
+                ObservedPath::DirListed {
+                    mode: 0o555,
+                    children: BTreeMap::new(),
+                },
+            );
+            return;
+        }
+        let Some(tree) = self.mounted_files.as_ref() else {
+            return;
+        };
+        let Some(entry) = tree.get_ino(nodeid) else {
+            return;
+        };
+        let MountedEntryKind::Dir { mode, ref children } = entry.kind else {
+            return;
+        };
+        let mut child_types = BTreeMap::new();
+        for (name, &child_ino) in children {
+            if let Some(child) = tree.get_ino(child_ino) {
+                child_types.insert(name.clone(), child.kind.dt_type());
+            }
+        }
+        let path = entry.path.clone();
+        self.read_set.record(
+            path,
+            ObservedPath::DirListed {
+                mode,
+                children: child_types,
+            },
+        );
+    }
+
     fn attr_for(&self, nodeid: u64) -> Option<[u8; 88]> {
         let mut attr = [0u8; 88];
         attr[0..8].copy_from_slice(&nodeid.to_le_bytes()); // ino
@@ -701,11 +1856,71 @@ impl VirtioFs {
                 attr[60..64].copy_from_slice(&(S_IFREG | 0o666).to_le_bytes()); // mode
                 attr[64..68].copy_from_slice(&1u32.to_le_bytes()); // nlink
                 attr[80..84].copy_from_slice(&4096u32.to_le_bytes()); // blksize
+                if self.files_enabled {
+                    // Per-inode DAX for `/cov` only when mounted `-o dax=inode`.
+                    attr[84..88].copy_from_slice(&FUSE_ATTR_DAX.to_le_bytes());
+                }
+                Some(attr)
+            }
+            FUSE_FILES_ID if self.files_enabled => {
+                let mode = self
+                    .mounted_files
+                    .as_ref()
+                    .and_then(|t| t.get_ino(FUSE_FILES_ID))
+                    .map_or(0o555, |e| match e.kind {
+                        MountedEntryKind::Dir { mode, .. } => mode & 0o777,
+                        _ => 0o555,
+                    });
+                attr[60..64].copy_from_slice(&(S_IFDIR | mode).to_le_bytes());
+                attr[64..68].copy_from_slice(&2u32.to_le_bytes());
+                attr[80..84].copy_from_slice(&4096u32.to_le_bytes());
+                Some(attr)
+            }
+            ino if self.files_enabled && ino >= 4 => {
+                let entry = self.mounted_files.as_ref()?.get_ino(ino)?;
+                match &entry.kind {
+                    MountedEntryKind::Dir { mode, .. } => {
+                        attr[60..64].copy_from_slice(&(S_IFDIR | (mode & 0o777)).to_le_bytes());
+                        attr[64..68].copy_from_slice(&2u32.to_le_bytes());
+                        attr[80..84].copy_from_slice(&4096u32.to_le_bytes());
+                    }
+                    MountedEntryKind::File { mode, size, .. } => {
+                        attr[8..16].copy_from_slice(&size.to_le_bytes());
+                        attr[16..24].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+                        attr[60..64].copy_from_slice(&(S_IFREG | (mode & 0o555)).to_le_bytes());
+                        attr[64..68].copy_from_slice(&1u32.to_le_bytes());
+                        attr[80..84].copy_from_slice(&4096u32.to_le_bytes());
+                    }
+                    MountedEntryKind::Symlink { mode, target, .. } => {
+                        let size = target.len() as u64;
+                        attr[8..16].copy_from_slice(&size.to_le_bytes());
+                        attr[60..64].copy_from_slice(&(S_IFLNK | (mode & 0o777)).to_le_bytes());
+                        attr[64..68].copy_from_slice(&1u32.to_le_bytes());
+                        attr[80..84].copy_from_slice(&4096u32.to_le_bytes());
+                    }
+                }
                 Some(attr)
             }
             _ => None,
         }
     }
+}
+
+fn is_write_open_flags(flags: u32) -> bool {
+    (flags & LINUX_O_ACCMODE) != 0
+        || (flags & (LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_APPEND)) != 0
+}
+
+fn fuse_entry_reply(unique: u64, nodeid: u64, attr: &[u8; 88]) -> Vec<u8> {
+    // `fuse_entry_out`: nodeid(8), generation(8), entry_valid(8), attr_valid(8),
+    // entry_valid_nsec(4), attr_valid_nsec(4), attr(88).
+    let mut out = [0u8; 40 + 88];
+    out[0..8].copy_from_slice(&nodeid.to_le_bytes());
+    out[8..16].copy_from_slice(&1u64.to_le_bytes());
+    out[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    out[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+    out[40..40 + 88].copy_from_slice(attr);
+    fuse_ok(unique, &out)
 }
 
 /// Removes or splits any non-identity mappings overlapping `[start, start + len)`.
@@ -1292,6 +2507,231 @@ mod tests {
         assert!(
             segs.iter()
                 .any(|s| s.moffset == 0x10_8000 && s.len == 0x18000 && !s.dirty_log)
+        );
+    }
+
+    fn build_test_tree(files: &[(&str, &[u8])]) -> Arc<MountedFilesTree> {
+        let mut data = Vec::new();
+        let mut by_ino = BTreeMap::new();
+        let mut by_path = BTreeMap::new();
+        by_ino.insert(
+            FUSE_FILES_ID,
+            MountedEntry {
+                ino: FUSE_FILES_ID,
+                parent_ino: FUSE_ROOT_ID,
+                path: String::new(),
+                kind: MountedEntryKind::Dir {
+                    mode: 0o555,
+                    children: BTreeMap::new(),
+                },
+            },
+        );
+        by_path.insert(String::new(), FUSE_FILES_ID);
+
+        for &(rel, bytes) in files {
+            let parts: Vec<&str> = rel.split('/').collect();
+            let mut parent_path = String::new();
+            for dir in &parts[..parts.len() - 1] {
+                let cur = if parent_path.is_empty() {
+                    (*dir).to_string()
+                } else {
+                    format!("{parent_path}/{dir}")
+                };
+                if !by_path.contains_key(&cur) {
+                    let parent_ino = by_path[&parent_path];
+                    let ino = path_inode(&cur);
+                    by_path.insert(cur.clone(), ino);
+                    if let MountedEntryKind::Dir { children, .. } =
+                        &mut by_ino.get_mut(&parent_ino).unwrap().kind
+                    {
+                        children.insert((*dir).to_string(), ino);
+                    }
+                    by_ino.insert(
+                        ino,
+                        MountedEntry {
+                            ino,
+                            parent_ino,
+                            path: cur.clone(),
+                            kind: MountedEntryKind::Dir {
+                                mode: 0o555,
+                                children: BTreeMap::new(),
+                            },
+                        },
+                    );
+                }
+                parent_path = cur;
+            }
+            let parent_ino = by_path[&parent_path];
+            let name = parts[parts.len() - 1];
+            let ino = path_inode(rel);
+            let data_offset = data.len() as u64;
+            data.extend_from_slice(bytes);
+            let content_hash = *blake3::hash(bytes).as_bytes();
+            by_path.insert(rel.to_string(), ino);
+            if let MountedEntryKind::Dir { children, .. } =
+                &mut by_ino.get_mut(&parent_ino).unwrap().kind
+            {
+                children.insert(name.to_string(), ino);
+            }
+            by_ino.insert(
+                ino,
+                MountedEntry {
+                    ino,
+                    parent_ino,
+                    path: rel.to_string(),
+                    kind: MountedEntryKind::File {
+                        mode: 0o444,
+                        size: bytes.len() as u64,
+                        content_hash,
+                        data_offset,
+                    },
+                },
+            );
+        }
+        let bundle_hash = *blake3::hash(&data).as_bytes();
+        Arc::new(MountedFilesTree {
+            bundle_hash,
+            by_ino,
+            by_path,
+            data: Arc::from(data),
+        })
+    }
+
+    #[test]
+    fn virtio_fs_files_serves_ro_tree_tracks_read_set_and_enforces_erofs() {
+        let mut ram = Mapping::anonymous(16 << 20).unwrap();
+        let tree1 = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/tests/a.spec.ts", b"test('a', 1);\n"),
+        ]);
+        let mut vfs = VirtioFs::new(COV_ADDR, COV_SIZE);
+        vfs.enable_files(Some(Arc::clone(&tree1)));
+
+        let q = TestQueue {
+            desc: RAM_BASE + 0x1_0000,
+            avail: RAM_BASE + 0x2_0000,
+            used: RAM_BASE + 0x3_0000,
+        };
+        setup_queue(&mut vfs, &mut ram, 1, q);
+
+        // /cov sets FUSE_ATTR_DAX when files_enabled is true.
+        let (err, cov_entry, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 0, FUSE_LOOKUP, FUSE_ROOT_ID, b"cov\0");
+        assert_eq!(err, 0);
+        let cov_flags = le_u32(&cov_entry[40 + 84..40 + 88]);
+        assert_eq!(cov_flags & FUSE_ATTR_DAX, FUSE_ATTR_DAX);
+
+        // /files does NOT set FUSE_ATTR_DAX.
+        let (err, files_entry, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 1, FUSE_LOOKUP, FUSE_ROOT_ID, b"files\0");
+        assert_eq!(err, 0);
+        assert_eq!(le_u64(&files_entry[0..8]), FUSE_FILES_ID);
+        assert_eq!(le_u32(&files_entry[40 + 84..40 + 88]) & FUSE_ATTR_DAX, 0);
+
+        // Traverse /files/build -> entrypoint.ts and read it, plus lookup /files/build/tests dir only.
+        let (err, build_entry, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 2, FUSE_LOOKUP, FUSE_FILES_ID, b"build\0");
+        assert_eq!(err, 0);
+        let build_ino = le_u64(&build_entry[0..8]);
+
+        let (err, ep_entry, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 3, FUSE_LOOKUP, build_ino, b"entrypoint.ts\0");
+        assert_eq!(err, 0);
+        let ep_ino = le_u64(&ep_entry[0..8]);
+
+        // Write-flag open must fail with -EROFS.
+        let mut wr_flags = [0u8; 8];
+        wr_flags[0..4].copy_from_slice(&1u32.to_le_bytes()); // O_WRONLY
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 4, FUSE_OPEN, ep_ino, &wr_flags);
+        assert_eq!(err, -EROFS);
+
+        // Read-only open succeeds with FOPEN_KEEP_CACHE and reads exact bytes.
+        let (err, open_out, _) = submit_fuse(&mut vfs, &mut ram, q, 5, FUSE_OPEN, ep_ino, &[0u8; 8]);
+        assert_eq!(err, 0);
+        let fh = le_u64(&open_out[0..8]);
+        assert_eq!(le_u32(&open_out[8..12]) & FOPEN_KEEP_CACHE, FOPEN_KEEP_CACHE);
+
+        let mut read_in = [0u8; 20];
+        read_in[0..8].copy_from_slice(&fh.to_le_bytes());
+        read_in[8..16].copy_from_slice(&0u64.to_le_bytes());
+        read_in[16..20].copy_from_slice(&64u32.to_le_bytes());
+        let (err, bytes, _) = submit_fuse(&mut vfs, &mut ram, q, 6, FUSE_READ, ep_ino, &read_in);
+        assert_eq!(err, 0);
+        assert_eq!(bytes, b"console.log('v1');\n");
+
+        // Negative lookup is recorded in read_set.
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 7, FUSE_LOOKUP, build_ino, b"nope\0");
+        assert_eq!(err, -ENOENT);
+
+        // Lookup tests dir (mount point), without listing or opening a.spec.ts.
+        let (err, tests_entry, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 8, FUSE_LOOKUP, build_ino, b"tests\0");
+        assert_eq!(err, 0);
+        let tests_ino = le_u64(&tests_entry[0..8]);
+
+        // Modifying untouched a.spec.ts & adding b.spec.ts keeps read_set valid!
+        let tree2 = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/tests/a.spec.ts", b"test('a', 2);\n"),
+            ("build/tests/b.spec.ts", b"test('b', 3);\n"),
+        ]);
+        assert!(vfs.read_set().matches(&tree2));
+
+        // Adding the previously-missing negative-looked-up file MUST invalidate!
+        let tree_neg = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/nope", b"surprise"),
+            ("build/tests/a.spec.ts", b"test('a', 1);\n"),
+        ]);
+        assert!(!vfs.read_set().matches(&tree_neg));
+
+        // Snapshot/restore preserves files_state cleanly and swaps to tree2 seamlessly.
+        let saved_state = vfs.files_state().unwrap();
+        let mut restored = VirtioFs::new(COV_ADDR, COV_SIZE);
+        restored
+            .restore_files_state(Some(saved_state), Some(Arc::clone(&tree1)))
+            .unwrap();
+        restored.attach_files(Arc::clone(&tree2));
+        assert_eq!(restored.mounted_bundle_hash(), Some(tree2.bundle_hash));
+
+        // After swapping to tree2, reading b.spec.ts under the SAME tests_ino works!
+        setup_queue(&mut restored, &mut ram, 1, q);
+        let (err, b_entry, _) =
+            submit_fuse(&mut restored, &mut ram, q, 0, FUSE_LOOKUP, tests_ino, b"b.spec.ts\0");
+        assert_eq!(err, 0);
+        let b_ino = le_u64(&b_entry[0..8]);
+        let (err, open_b, _) =
+            submit_fuse(&mut restored, &mut ram, q, 1, FUSE_OPEN, b_ino, &[0u8; 8]);
+        assert_eq!(err, 0);
+        let fh_b = le_u64(&open_b[0..8]);
+        read_in[0..8].copy_from_slice(&fh_b.to_le_bytes());
+        let (err, bytes_b, _) =
+            submit_fuse(&mut restored, &mut ram, q, 2, FUSE_READ, b_ino, &read_in);
+        assert_eq!(err, 0);
+        assert_eq!(bytes_b, b"test('b', 3);\n");
+
+        // OPENDIR + READDIR records DirListed and invalidates when a sibling is added.
+        let (err, od, _) =
+            submit_fuse(&mut restored, &mut ram, q, 3, FUSE_OPENDIR, tests_ino, &[0u8; 8]);
+        assert_eq!(err, 0);
+        let dfh = le_u64(&od[0..8]);
+        let mut rd_in = [0u8; 20];
+        rd_in[0..8].copy_from_slice(&dfh.to_le_bytes());
+        rd_in[8..16].copy_from_slice(&0u64.to_le_bytes());
+        rd_in[16..20].copy_from_slice(&240u32.to_le_bytes());
+        let (err, dir_buf, _) =
+            submit_fuse(&mut restored, &mut ram, q, 4, FUSE_READDIR, tests_ino, &rd_in);
+        assert_eq!(err, 0);
+        assert!(!dir_buf.is_empty());
+        let tree3 = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/tests/a.spec.ts", b"test('a', 2);\n"),
+            ("build/tests/b.spec.ts", b"test('b', 3);\n"),
+            ("build/tests/c.spec.ts", b"test('c', 4);\n"),
+        ]);
+        assert!(
+            !restored.read_set().matches(&tree3),
+            "after READDIR of tests/, adding c.spec.ts must invalidate read_set"
         );
     }
 }

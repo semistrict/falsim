@@ -12,7 +12,7 @@
  */
 
 import { beforeAll, describe, expect, test } from "vite-plus/test";
-import type { ForkRunReport } from "falsim";
+import { leafBranches, type ForkRunReport } from "falsim";
 import { runFalsimForkSuite } from "falsim/vitest";
 import compose from "./compose.yaml";
 
@@ -52,7 +52,7 @@ describe("Umami Playwright (vanilla @playwright/test + sim.fork)", () => {
 
   for (const title of EXPECTED_SPECS) {
     test(title, () => {
-      const branch = report.branches.find((b) => b.branch?.title === title);
+      const branch = leafBranches(report).find((b) => b.branch?.title === title);
       expect(branch, `missing fork branch for ${JSON.stringify(title)}`).toBeDefined();
       const diagnostics = [branch?.error ?? "", ...(branch?.driver_logs ?? [])]
         .filter(Boolean)

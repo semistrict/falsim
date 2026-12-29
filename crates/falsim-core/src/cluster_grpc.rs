@@ -784,6 +784,7 @@ enum WorkerOp {
     SetDiskError(SetDiskErrorRequest),
     SendInput(SendInputRequest),
     SendHid(SendHidRequest),
+    MountFiles(MountFilesRequest),
     Logs(LogsRequest),
     Ps(PsRequest),
     Events(EventsRequest),
@@ -943,6 +944,8 @@ struct NodeStartParams {
     nested_kvm: bool,
     #[serde(default)]
     files: Vec<NodeFileSpec>,
+    #[serde(default)]
+    mounts: Vec<falsim_trace::cluster::NodeMountSpec>,
     #[serde(default)]
     aliases: Vec<String>,
     #[serde(default)]
@@ -1106,6 +1109,15 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         disk_mount: n.disk_mount,
         nested_kvm: n.nested_kvm,
         files: n.files,
+        mounts: n
+            .mounts
+            .into_iter()
+            .map(|m| falsim_trace::cluster::NodeMountSpec {
+                source: resolve_path(m.source, defaults),
+                target: m.target,
+                read_only: m.read_only,
+            })
+            .collect(),
         aliases: n.aliases,
         extra_hosts: n.extra_hosts,
     }
@@ -1448,9 +1460,10 @@ fn handle_worker_op(
             let take_kf = env_bool("FALSIM_KEYFRAMES")
                 .or(req.keyframes)
                 .unwrap_or(true);
-            let fork_opts = crate::guest_control::ForkRunOptions {
+            let mut fork_opts = crate::guest_control::ForkRunOptions {
                 cache_dir,
                 cache_key: req.cache_key,
+                current_bundles: std::collections::BTreeMap::new(),
                 branches_override,
                 max_workers: req.max_workers.map(|w| w as usize),
                 max_depth: req
@@ -1467,6 +1480,16 @@ fn handle_worker_op(
             };
 
             if let Some(params) = req.start_params_json.as_deref() {
+                if fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
+                    let parsed: StartParams = serde_json::from_str(params)
+                        .context("invalid start_params_json for RunForkTree")?;
+                    let (spec, _) = start_params_into_spec(parsed, defaults);
+                    fork_opts.current_bundles = crate::files_bundle::seal_spec_mounts(
+                        &defaults.home,
+                        &spec,
+                        &defaults.workdir,
+                    )?;
+                }
                 if let Some(report) =
                     crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
                 {
@@ -1946,6 +1969,24 @@ fn handle_worker_op(
                 cluster_step: st.cluster_step,
             }))
         }
+        WorkerOp::MountFiles(p) => {
+            let mounts: Vec<crate::files_bundle::HostMountSpec> = p
+                .mounts
+                .into_iter()
+                .map(|m| crate::files_bundle::HostMountSpec {
+                    host_path: resolve_path(PathBuf::from(m.source), defaults),
+                    guest_path: m.target,
+                    read_only: m.read_only,
+                })
+                .collect();
+            let s = require_session(session)?;
+            s.mount_files(&p.node, &mounts)?;
+            let st = s.status()?;
+            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
+                cluster_ns: st.cluster_ns,
+                cluster_step: st.cluster_step,
+            }))
+        }
         WorkerOp::Logs(p) => {
             let since = usize::try_from(p.since).unwrap_or(usize::MAX);
             if p.cluster.is_some() || session.is_none() {
@@ -2286,11 +2327,12 @@ fn handle_worker_op(
                 fast_restart: None,
                 sched_fuzz_ppm: None,
             };
-            let fork_opts = crate::guest_control::ForkRunOptions {
+            let mut fork_opts = crate::guest_control::ForkRunOptions {
                 cache_dir: p
                     .fork_cache_dir
                     .map(|raw| resolve_path(PathBuf::from(raw), defaults)),
                 cache_key: p.fork_cache_key,
+                current_bundles: std::collections::BTreeMap::new(),
                 branches_override: None,
                 max_workers: p.fork_workers.map(|w| w as usize),
                 max_depth: crate::guest_control::DEFAULT_MAX_FORK_DEPTH,
@@ -2299,6 +2341,13 @@ fn handle_worker_op(
                 keyframes: kf_mode,
                 echo: p.echo,
             };
+            if fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
+                fork_opts.current_bundles = crate::files_bundle::seal_spec_mounts(
+                    &defaults.home,
+                    &spec_file,
+                    &spec_dir,
+                )?;
+            }
 
             *last_finished_dir = None;
             let report = if let Some(cached) =
@@ -3076,6 +3125,13 @@ impl ClusterService for ClusterGrpcService {
         self.call_time(WorkerOp::SendHid(req.into_inner())).await
     }
 
+    async fn mount_files(
+        &self,
+        req: Request<MountFilesRequest>,
+    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
+        self.call_time(WorkerOp::MountFiles(req.into_inner())).await
+    }
+
     async fn logs(
         &self,
         req: Request<LogsRequest>,
@@ -3592,7 +3648,8 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::DiskPowerLoss { ns, .. }
         | NetEvent::DiskStall { ns, .. }
         | NetEvent::DiskUnstall { ns, .. }
-        | NetEvent::DiskError { ns, .. } => *ns,
+        | NetEvent::DiskError { ns, .. }
+        | NetEvent::FilesMounted { ns, .. } => *ns,
     }
 }
 
@@ -3616,7 +3673,8 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::DiskPowerLoss { node: n, .. }
         | NetEvent::DiskStall { node: n, .. }
         | NetEvent::DiskUnstall { node: n, .. }
-        | NetEvent::DiskError { node: n, .. } => *n == node,
+        | NetEvent::DiskError { node: n, .. }
+        | NetEvent::FilesMounted { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

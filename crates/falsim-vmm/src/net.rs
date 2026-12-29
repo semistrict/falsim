@@ -184,6 +184,9 @@ pub enum FaultKind {
     /// (`ppm` in `0..=1_000_000`; `adaptive` decays pauses on warm/hot loops
     /// while pausing at full `ppm` on rare/cold edges).
     SetEdgePause { ppm: u32, adaptive: bool },
+    /// Attaches or replaces the immutable content-addressed read-only
+    /// `virtio-fs` `/files` bundle on `node` at this exact cluster step.
+    MountFiles { node: usize, bundle_hash: [u8; 32] },
 }
 
 fn default_branch_fault_window() -> std::ops::Range<u64> {
@@ -515,6 +518,9 @@ pub enum FaultAction {
     EdgePause,
     /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
     VsockResponse(usize, u64, Vec<u8>),
+    /// Attach or replace `node`'s immutable read-only `virtio-fs` `/files`
+    /// bundle identified by `bundle_hash`.
+    MountFiles(usize, [u8; 32]),
 }
 
 impl FaultAction {
@@ -529,9 +535,10 @@ impl FaultAction {
             | FaultAction::SetClockDrift(n, _)
             | FaultAction::SendInput(n, _)
             | FaultAction::HidEvents(n, _) => Some(n),
-            FaultAction::Buggify | FaultAction::EdgePause | FaultAction::VsockResponse(_, _, _) => {
-                None
-            }
+            FaultAction::Buggify
+            | FaultAction::EdgePause
+            | FaultAction::VsockResponse(_, _, _)
+            | FaultAction::MountFiles(_, _) => None,
         }
     }
 }
@@ -2836,6 +2843,16 @@ impl NetSwitch {
                     self.config.edge_pause_ppm = clamped;
                     self.config.edge_pause_adaptive = *adaptive;
                     actions.push(FaultAction::EdgePause);
+                }
+            }
+            FaultKind::MountFiles { node, bundle_hash } => {
+                if *node < self.config.node_count {
+                    events.push(NetEvent::FilesMounted {
+                        ns: at_ns,
+                        node: *node,
+                        bundle_hash: *bundle_hash,
+                    });
+                    actions.push(FaultAction::MountFiles(*node, *bundle_hash));
                 }
             }
             FaultKind::SetDiskFaults { node, faults } => {

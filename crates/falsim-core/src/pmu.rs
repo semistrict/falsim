@@ -842,7 +842,8 @@ fn selftest_spec(guest: &Guest) -> Spec {
             boot: None,
             net: None,
             disk_mount: None,
-        root_blk: false,
+            root_blk: false,
+            virtio_mounts: Vec::new(),
         },
     }
 }

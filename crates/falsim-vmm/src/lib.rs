@@ -922,6 +922,22 @@ pub struct Config {
     /// lazily-paged backing.
     #[serde(default)]
     pub root_blk_hash: Option<String>,
+    /// Enable the read-only `/files` subtree on `virtio-fs` (and per-inode
+    /// `FUSE_ATTR_DAX` on `/cov`). Defaults to `false` so legacy recordings
+    /// replay with their exact original FUSE replies.
+    #[serde(default)]
+    pub virtio_fs_files: bool,
+    /// Optional content-addressed `.fbundle` file attached to `virtio-fs`
+    /// `/files` at boot.
+    #[serde(default)]
+    pub virtio_fs_bundle: Option<PathBuf>,
+    /// Expected BLAKE3 hash of `virtio_fs_bundle` (verified on open).
+    #[serde(default)]
+    pub virtio_fs_bundle_hash: Option<[u8; 32]>,
+    /// Directory storing content-addressed `.fbundle` files (`<home>/bundles`),
+    /// used during `FaultKind::MountFiles` and snapshot restore.
+    #[serde(default)]
+    pub virtio_fs_bundles_dir: Option<PathBuf>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1308,6 +1324,7 @@ pub struct Machine {
     /// (interrupt.rs).
     pub(crate) interrupt: std::sync::Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<virtio_fs::VirtioFs>,
+    pub(crate) virtio_fs_bundles_dir: Option<PathBuf>,
     pub(crate) virtio_vsock: Option<virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<virtio_gpu::VirtioGpu>,
@@ -1705,7 +1722,17 @@ impl Machine {
             .virtio_devices
             .then_some(())
             .and(top.coverage)
-            .map(|(info, _)| virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+            .map(|(info, _)| {
+                virtio_fs::init_from_config(
+                    info.addr,
+                    u64::from(info.size),
+                    config.virtio_fs_files,
+                    config.virtio_fs_bundle.as_deref(),
+                    config.virtio_fs_bundle_hash,
+                    config.virtio_fs_bundles_dir.as_deref(),
+                )
+            })
+            .transpose()?;
         let virtio_vsock = config
             .virtio_devices
             .then(virtio_vsock::VirtioVsock::default);
@@ -1846,6 +1873,7 @@ impl Machine {
             skipped: Vec::new(),
             interrupt: interrupt::Shared::new(immediate_exit),
             virtio_fs,
+            virtio_fs_bundles_dir: config.virtio_fs_bundles_dir.clone(),
             virtio_vsock,
             virtio_net,
             virtio_gpu,
@@ -4180,6 +4208,36 @@ impl Machine {
             self.dev.idle = false;
         }
         Ok(())
+    }
+
+    /// Attaches or replaces the immutable read-only `virtio-fs` `/files` tree
+    /// on this VM from a validated `.fbundle` file.
+    pub fn mount_virtio_fs_files(
+        &mut self,
+        bundle_path: &std::path::Path,
+        bundle_hash: [u8; 32],
+    ) -> Result<()> {
+        let Some(vfs) = self.virtio_fs.as_mut() else {
+            bail!("mount_virtio_fs_files requires a virtio-fs device");
+        };
+        let tree = virtio_fs::load_bundle_file(bundle_path, Some(bundle_hash))?;
+        vfs.attach_files(tree);
+        Ok(())
+    }
+
+    /// Returns the deterministic FUSE read set observed on `/files`, if any.
+    pub fn virtio_fs_read_set(&self) -> Option<virtio_fs::FuseReadSet> {
+        self.virtio_fs
+            .as_ref()
+            .filter(|vfs| vfs.files_enabled())
+            .map(|vfs| vfs.read_set().clone())
+    }
+
+    /// Returns the active mounted `.fbundle` hash on `/files`, if any.
+    pub fn virtio_fs_bundle_hash(&self) -> Option<[u8; 32]> {
+        self.virtio_fs
+            .as_ref()
+            .and_then(|vfs| vfs.mounted_bundle_hash())
     }
 
     /// Maps `image` into the extras slot, for a fork: the VM sees it as the
@@ -6575,6 +6633,10 @@ mod machine_tests {
             sched_fuzz_seed: None,
             root_blk: None,
             root_blk_hash: None,
+            virtio_fs_files: false,
+            virtio_fs_bundle: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_bundles_dir: None,
         }
     }
 

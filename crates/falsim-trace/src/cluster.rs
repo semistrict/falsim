@@ -342,6 +342,11 @@ pub struct NodeSpecFile {
     pub nested_kvm: bool,
     #[serde(default)]
     pub files: Vec<NodeFileSpec>,
+    /// Read-only host file or directory bind mounts exposed through `virtio-fs`
+    /// `/files` with deterministic content-addressed bundles and exact FUSE
+    /// read-set tracking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<NodeMountSpec>,
     /// Extra hostnames added for this node's IP in every node's `/etc/hosts`
     /// (for example Compose `hostname:` and `networks.<net>.aliases`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,6 +365,21 @@ pub struct NodeFileSpec {
     /// Optional POSIX permission bits (`0o7777` mask) preserved inside the guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
+}
+
+/// A read-only host file or directory bind-mounted into a node via `virtio-fs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMountSpec {
+    /// Host file or directory path (relative to spec/Compose dir when not absolute).
+    pub source: PathBuf,
+    /// Absolute guest mount path (e.g. `"/build/tests"` or `"/app/src"`).
+    pub target: String,
+    #[serde(default = "default_mount_read_only")]
+    pub read_only: bool,
+}
+
+fn default_mount_read_only() -> bool {
+    true
 }
 
 /// Resolved cluster manifest persisted in `clusters/<id>/cluster.json`.
@@ -491,6 +511,11 @@ pub struct ClusterNodeManifest {
     /// `"falsim-root"`) rather than `/dev/pmem0`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub root_blk: bool,
+    /// Optional initial BLAKE3 hex hash of the `.fbundle` mounted on this node's
+    /// `virtio-fs` `/files` subtree at boot. Absent when the node has no
+    /// `virtio-fs` mounts so legacy manifests and cluster IDs stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_bundle: Option<String>,
     pub spec: Spec,
 }
 

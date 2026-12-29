@@ -55,6 +55,7 @@ service ClusterService {
   rpc SetDiskError(SetDiskErrorRequest) returns (UntilResponse);
   rpc SendInput(SendInputRequest) returns (ClusterTimeResponse);
   rpc SendHid(SendHidRequest) returns (ClusterTimeResponse);
+  rpc MountFiles(MountFilesRequest) returns (ClusterTimeResponse);
   rpc Logs(LogsRequest) returns (LogsResponse);
   rpc Ps(PsRequest) returns (JsonResponse);
   rpc Events(EventsRequest) returns (JsonResponse);
@@ -337,6 +338,17 @@ message HidEventMsg {
 message SendHidRequest {
   string node = 1;
   repeated HidEventMsg events = 2;
+}
+
+message HostMountMsg {
+  string source = 1;
+  string target = 2;
+  bool read_only = 3;
+}
+
+message MountFilesRequest {
+  string node = 1;
+  repeated HostMountMsg mounts = 2;
 }
 
 message LogsRequest {

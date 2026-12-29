@@ -652,6 +652,23 @@ class GuestSimClient:
         body = {"since_seq": int(since_seq)} if since_seq is not None else {}
         return await self.call("signals", body)
 
+    async def release(
+        self,
+        name: str,
+        *,
+        node: Optional[str] = None,
+        body: Any = None,
+        status: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        req: Dict[str, Any] = {"name": name}
+        if node is not None:
+            req["node"] = node
+        if body is not None:
+            req["body"] = body
+        if status is not None:
+            req["status"] = int(status)
+        return await self.call("release", req)
+
     async def report(self, data: Any) -> Dict[str, Any]:
         return await self.call("report", {"data": data})
 

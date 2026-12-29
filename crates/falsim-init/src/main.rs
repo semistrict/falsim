@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use falsim_init::{
-    IMAGE_ROOT, INSPECT_ARG, InspectRequest, InspectStatus, JOB_PATH, Job, Listed, ListedAll,
-    ListedKind, Listing, MAX_LISTED, MAX_TREE_NAME, Mark, NetConfig, Output,
+    IMAGE_ROOT, INSPECT_ARG, InspectRequest, InspectStatus, JOB_PATH, Job, JobVirtioMount, Listed,
+    ListedAll, ListedKind, Listing, MAX_LISTED, MAX_TREE_NAME, Mark, NetConfig, Output,
     PRE_MOUNT_CMDLINE_FLAG, Placement, Probe, RESIZE_ESCAPE, RESIZE_LEN, RESIZE_TAG, RUNNING_ENV,
     Root, SECTION_MAPS, SECTION_PID, SELFTEST_ARG, Sandbox, TreeEntry, UID_RANGE_COUNT,
     UID_RANGE_FIRST, nar_hash, placement, section_header,
@@ -168,7 +168,6 @@ fn run() -> Result<()> {
     dev_links()?;
     let swcount_active = setup_swcount()?;
     share_tun()?;
-    mount_cov_fs()?;
     // Keep the returned handle alive until `run()` exits so HVC's
     // TTY_DRIVER_RESET_TERMIOS never resets raw mode between guest opens.
     let _virtio_console_anchor = setup_virtio_console()?;
@@ -186,6 +185,7 @@ fn run() -> Result<()> {
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
     )
     .map_err(|e| format!("parsing {JOB_PATH}: {e}"))?;
+    let virtiofs_dax_inode = mount_cov_fs(!job.virtio_mounts.is_empty())?;
 
     set_hostname(&job.hostname)?;
     loopback_up()?;
@@ -295,6 +295,7 @@ fn run() -> Result<()> {
             chmod(&path_str, mode & 0o7777)?;
         }
     }
+    mount_virtio_files(root, &job.virtio_mounts, virtiofs_dax_inode)?;
     date_root(root)?;
     if job.sandbox == Sandbox::UidRange {
         prepare_uid_range(&job)?;
@@ -2767,21 +2768,38 @@ fn has_virtiofs_device() -> bool {
         .any(|e| e.file_name().to_string_lossy().starts_with("virtio"))
 }
 
-fn mount_cov_fs() -> Result<()> {
+/// Mounts the `virtio-fs` device at `/dev/.falsim-fs` (preferring per-inode
+/// `-o dax=inode` so `/cov` uses zero-exit DAX while `/files` uses cached FUSE,
+/// falling back to `-o dax` on older kernels) and bind-mounts `/cov` onto
+/// `/dev/falsim-cov`. Returns `true` when `-o dax=inode` succeeded.
+fn mount_cov_fs(need_dax_inode: bool) -> Result<bool> {
     if !has_virtiofs_device() {
-        return Ok(());
+        return Ok(false);
     }
     let mnt = "/dev/.falsim-fs";
     mkdir(mnt)?;
-    if let Err(e) = mount("falsum", mnt, "virtiofs", 0, "dax") {
-        let _ = fs::remove_dir(mnt);
-        if fs::read_to_string("/proc/filesystems")
-            .is_ok_and(|s| s.contains("virtiofs"))
-        {
-            eprintln!("falsim-init: mount virtiofs dax: {e}");
+    let dax_inode = if need_dax_inode {
+        match mount("falsum", mnt, "virtiofs", 0, "dax=inode") {
+            Ok(()) => true,
+            Err(e) => {
+                let _ = fs::remove_dir(mnt);
+                return Err(format!("mount virtiofs dax=inode: {e}"));
+            }
         }
-        return Ok(());
-    }
+    } else {
+        match mount("falsum", mnt, "virtiofs", 0, "dax") {
+            Ok(()) => false,
+            Err(e) => {
+                let _ = fs::remove_dir(mnt);
+                if fs::read_to_string("/proc/filesystems")
+                    .is_ok_and(|s| s.contains("virtiofs"))
+                {
+                    eprintln!("falsim-init: mount virtiofs dax: {e}");
+                }
+                return Ok(false);
+            }
+        }
+    };
     let src = format!("{mnt}/cov");
     if Path::new(&src).exists() {
         let dst = "/dev/falsim-cov";
@@ -2795,6 +2813,61 @@ fn mount_cov_fs() -> Result<()> {
             chmod(dst, 0o666)?;
         }
         mount(&src, dst, "", libc::MS_BIND, "")?;
+    }
+    Ok(dax_inode)
+}
+
+/// Bind-mounts read-only host files/directories served under
+/// `/dev/.falsim-fs/files` into the job's root. Fails closed if the guest
+/// kernel did not support `-o dax=inode` (which would otherwise map `/files`
+/// reads onto the `/cov` DAX window).
+fn mount_virtio_files(
+    root: &str,
+    mounts: &[JobVirtioMount],
+    dax_inode: bool,
+) -> Result<()> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    if !dax_inode {
+        return Err(
+            "virtio-fs bind mounts require `-o dax=inode` support on /dev/.falsim-fs".to_string(),
+        );
+    }
+    let files_root = "/dev/.falsim-fs/files";
+    if !Path::new(files_root).is_dir() {
+        return Err(format!(
+            "virtio-fs bind mounts requested, but {files_root} is not exposed by the monitor"
+        ));
+    }
+    for m in mounts {
+        let rel = m.source.trim_start_matches('/');
+        if rel.is_empty() {
+            return Err(format!("empty virtio_mount source for target {}", m.target));
+        }
+        let src = format!("{files_root}/{rel}");
+        let dst = within(root, &m.target);
+        if m.is_dir {
+            fs::create_dir_all(&dst)
+                .map_err(|e| format!("creating dir mount point {}: {e}", dst.display()))?;
+        } else {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("creating parent dir for mount point {}: {e}", dst.display())
+                })?;
+            }
+            if fs::symlink_metadata(&dst).is_err() {
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&dst)
+                    .map_err(|e| format!("creating file mount point {}: {e}", dst.display()))?;
+            }
+        }
+        let dst_str = dst.to_string_lossy();
+        mount(&src, &dst_str, "", libc::MS_BIND, "")
+            .map_err(|e| format!("bind-mounting {src} -> {dst_str}: {e}"))?;
     }
     Ok(())
 }
@@ -2931,6 +3004,7 @@ mod tests {
             net: None,
             disk_mount: None,
             root_blk: false,
+            virtio_mounts: Vec::new(),
         };
         assert_eq!(
             resolve(&job, "/").unwrap(),

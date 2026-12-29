@@ -174,7 +174,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     let assets = scan_live_assets(home, true)?;
     let images = unused_images_with_used(home, &assets.used_images)?;
     let source_caches = orphan_source_caches(home)?;
-    let leftovers = leftovers(home, &assets.used_images)?;
+    let leftovers = leftovers(home, &assets.used_images, &assets.used_bundles)?;
     let store_act = match act {
         Act::DryRun => falsim_store::Act::DryRun,
         Act::Remove => falsim_store::Act::Remove,
@@ -244,6 +244,7 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
 
 struct LiveAssets {
     used_images: HashSet<(u64, u64)>,
+    used_bundles: HashSet<[u8; 32]>,
     live_pages: PageSet,
     unreadable_keyframes: usize,
 }
@@ -304,6 +305,7 @@ fn format_scan_issues(issues: Vec<ScanIssue>) -> anyhow::Error {
 /// see every blocker in one run.
 fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut named: HashSet<PathBuf> = HashSet::new();
+    let mut used_bundles: HashSet<[u8; 32]> = HashSet::new();
     let mut live_pages = PageSet::default();
     let mut issues: Vec<ScanIssue> = Vec::new();
 
@@ -331,8 +333,9 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     cdirs.sort();
     for dir in cdirs {
         match scan_cluster_dir_assets(&dir) {
-            Ok((hashes, images)) => {
+            Ok((hashes, images, bundles)) => {
                 named.extend(images);
+                used_bundles.extend(bundles);
                 if collect_pages {
                     live_pages.extend(hashes);
                 }
@@ -380,8 +383,9 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
                 snap_path.display()
             )
         }) {
-            Ok((hashes, images)) => {
+            Ok((hashes, images, bundles)) => {
                 named.extend(images);
+                used_bundles.extend(bundles);
                 if collect_pages {
                     live_pages.extend(hashes);
                 }
@@ -418,8 +422,23 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
             }
         }
     }
+    // Validate every referenced live virtio-fs file bundle fail-closed so GC
+    // catches corrupt or missing bundles before deleting anything.
+    for hash in &used_bundles {
+        let path = crate::files_bundle::bundle_path(home, hash);
+        if path.exists() {
+            crate::files_bundle::validate_bundle_file(&path, Some(*hash)).with_context(|| {
+                format!(
+                    "validating referenced virtio-fs file bundle {} before gc",
+                    path.display()
+                )
+            })?;
+        }
+    }
+
     Ok(LiveAssets {
         used_images,
+        used_bundles,
         live_pages,
         unreadable_keyframes: 0,
     })
@@ -607,7 +626,11 @@ fn parse_spill_temp_pid(name: &str, is_dir: bool) -> Option<u32> {
     pid_str.parse::<u32>().ok()
 }
 
-fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Leftover>> {
+fn leftovers(
+    home: &Home,
+    used_images: &HashSet<(u64, u64)>,
+    used_bundles: &HashSet<[u8; 32]>,
+) -> Result<Vec<Leftover>> {
     let mut found = Vec::new();
 
     // Temporary images and their scratch files.
@@ -664,6 +687,15 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
     // `$FALSIM_HOME/cache/oci/`.
     for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images, alive)? {
         found.push(Leftover { path, bytes });
+    }
+
+    // Unreferenced content-addressed `virtio-fs` `.fbundle` files under
+    // `$FALSIM_HOME/bundles/`.
+    for (path, hash_opt, bytes) in crate::files_bundle::list_stored_bundles(home)? {
+        let keep = hash_opt.is_some_and(|h| used_bundles.contains(&h));
+        if !keep {
+            found.push(Leftover { path, bytes });
+        }
     }
 
     // Stale exported snapshot root markers whose target file was deleted, plus
@@ -1004,9 +1036,10 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
 
 /// Authoritative single-pass cluster live-asset scanner shared by `falsim gc`
 /// and `falsim cluster prune --invalid`.
-pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<crate::cluster::ClusterLiveAssets> {
     let nodes_dir = dir.join(falsim_trace::cluster::CLUSTER_NODES_DIR);
     let mut images = Vec::new();
+    let mut bundles = Vec::new();
     match fs::read_dir(&nodes_dir) {
         Ok(entries) => {
             for entry in entries {
@@ -1030,18 +1063,35 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<
                     )
                 })?,
             );
+            if let Ok(manifest) = crate::cluster::parse_cluster_manifest(&bytes) {
+                bundles.extend(crate::cluster::collect_manifest_bundle_hashes(&manifest)?);
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(e).with_context(|| format!("reading {}", manifest_path.display()));
         }
     }
-    // Also mark any `disk.base_image` referenced directly inside recorded `.ckf`
-    // keyframes so base images stay protected even if manifest JSON omitted them (#1012),
-    // while validating the keyframe sequence's RAM chains against `cluster.json` (#1422).
-    let (hashes, ckf_images) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
+    let net_log_path = dir.join(falsim_trace::cluster::CLUSTER_NETWORK_LOG);
+    match fs::File::open(&net_log_path) {
+        Ok(file) => {
+            let reader = falsim_trace::net_log::NetLogReader::new(file)
+                .with_context(|| format!("reading {}", net_log_path.display()))?;
+            for ev in reader {
+                if let falsim_trace::net_log::NetEvent::FilesMounted { bundle_hash, .. } = ev? {
+                    bundles.push(bundle_hash);
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("opening {}", net_log_path.display())),
+    }
+    // Also mark any `disk.base_image` and `.fbundle` referenced directly inside
+    // recorded `.ckf` keyframes while validating RAM chains against `cluster.json`.
+    let (hashes, ckf_images, ckf_bundles) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
     images.extend(ckf_images);
-    Ok((hashes, images))
+    bundles.extend(ckf_bundles);
+    Ok((hashes, images, bundles))
 }
 
 #[cfg(test)]

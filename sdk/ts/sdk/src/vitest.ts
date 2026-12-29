@@ -27,6 +27,7 @@ import type { NodeHandle } from "./node.js";
 import { configureClusterFromWorkload } from "./runner.js";
 import {
   ClusterError,
+  leafBranches,
   type ForkBranchResult,
   type ForkRunReport,
   type RunForkTreeOptions,
@@ -487,7 +488,10 @@ function hashPathInto(hash: crypto.Hash, targetPath: string, label: string): voi
   }
 }
 
-function collectComposeInputPaths(composePath: string): {
+function collectComposeInputPaths(
+  composePath: string,
+  opts: { skipReadOnlyDirMounts?: boolean } = {},
+): {
   paths: string[];
   envVars: Record<string, string>;
 } {
@@ -518,7 +522,7 @@ function collectComposeInputPaths(composePath: string): {
         string,
         {
           build?: string | { context?: string; dockerfile?: string };
-          volumes?: Array<string | { type?: string; source?: string }>;
+          volumes?: Array<string | { type?: string; source?: string; read_only?: boolean }>;
           env_file?: string | Array<string | { path?: string }>;
           environment?: string[] | Record<string, string | number | boolean | null | undefined>;
         }
@@ -566,12 +570,16 @@ function collectComposeInputPaths(composePath: string): {
       if (Array.isArray(svc.volumes)) {
         for (const vol of svc.volumes) {
           let hostSource: string | null = null;
+          let isReadOnly = false;
           if (typeof vol === "string") {
-            const firstColon = vol.indexOf(":");
-            if (firstColon > 0) {
-              const candidate = vol.slice(0, firstColon);
+            const parts = vol.split(":");
+            if (parts.length >= 2) {
+              const candidate = parts[0];
               if (candidate.startsWith(".") || candidate.startsWith("/")) {
                 hostSource = candidate;
+                if (parts.length >= 3) {
+                  isReadOnly = parts[2].split(",").some((opt) => opt.trim().toLowerCase() === "ro");
+                }
               }
             }
           } else if (
@@ -581,9 +589,23 @@ function collectComposeInputPaths(composePath: string): {
             typeof vol.source === "string"
           ) {
             hostSource = vol.source;
+            isReadOnly = Boolean(vol.read_only);
           }
           if (hostSource !== null) {
-            paths.add(path.resolve(baseDir, hostSource));
+            const resolvedVol = path.resolve(baseDir, hostSource);
+            if (opts.skipReadOnlyDirMounts && isReadOnly) {
+              try {
+                if (fs.statSync(resolvedVol).isDirectory()) {
+                  // Served over virtio-fs `/files` and validated exactly by
+                  // `FuseReadSet` per fork stage; compose.yaml still hashes the
+                  // structural mount declaration.
+                  continue;
+                }
+              } catch {
+                // Missing path: fall through and hash missing marker.
+              }
+            }
+            paths.add(resolvedVol);
           }
         }
       }
@@ -630,6 +652,7 @@ export function resolveSnapshotCacheSpec(
   setupChain: ReadonlyArray<{ name: string; fn: (...args: never[]) => unknown }>,
   cacheOption: boolean | FalsimSnapshotCacheOptions | undefined,
   forceKeyframes: boolean,
+  extraOpts: { readSetValidated?: boolean } = {},
 ): { cacheDir: string; cachePath: string; key: string } | null {
   if (!cacheOption) return null;
   if (process.env.FALSIM_NO_SNAPSHOT_CACHE === "1" || process.env.FALSIM_SNAPSHOT_CACHE === "0") {
@@ -715,7 +738,9 @@ export function resolveSnapshotCacheSpec(
 
   if ("compose" in def && def.compose !== undefined) {
     const absCompose = path.resolve(composeInputPath(def.compose));
-    const composeInputs = collectComposeInputPaths(absCompose);
+    const composeInputs = collectComposeInputPaths(absCompose, {
+      skipReadOnlyDirMounts: Boolean(extraOpts.readSetValidated),
+    });
     for (const inputPath of composeInputs.paths) {
       hashPathInto(hash, inputPath, path.relative(path.dirname(absCompose), inputPath) || ".");
     }
@@ -1420,6 +1445,8 @@ function collectLeafBranches<TBranch>(
   return out;
 }
 
+export { leafBranches };
+
 /**
  * Runs a guest-driven `sim.fork(...)` simulation suite (with opt-in persistent
  * on-disk caching of the pre-fork snapshot via `cache: true` and optional
@@ -1459,6 +1486,7 @@ export async function runFalsimForkSuite<TBranch = unknown, TNodeName extends st
     [],
     merged.cache as boolean | FalsimSnapshotCacheOptions | undefined,
     forceKeyframes,
+    { readSetValidated: true },
   );
 
   const cluster = new Cluster<TNodeName>(clusterOpts);

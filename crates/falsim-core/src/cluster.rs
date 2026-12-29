@@ -68,29 +68,13 @@ const CKF_VERSION_V12: u32 = 12;
 const CKF_VERSION_V13: u32 = 13;
 const CKF_VERSION_V14: u32 = 14;
 const CKF_VERSION_V15: u32 = 15;
-/// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
-/// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
-/// each node's coverage carried from earlier boots in the v3 coverage layout
-/// (edges, exact probe counts, bucket-crossing events). 8: v7 followed by
-/// optional JSON-encoded effective [`falsim_vmm::net::NetSwitchConfig`] so
-/// active branch network settings survive snapshot/keyframe round-trips. 9: v8
-/// followed by [`ClusterVirtioExtensionV9`] carrying 6-device VirtIO-MMIO
-/// snapshots and pending vsock barrier waiters. 10: v8 followed by
-/// [`ClusterVirtioExtension`] adding `virtio-blk`, `virtio-console`, and
-/// `virtio-rng` snapshots. 11: v10 followed by [`ClusterBranchExtension`]
-/// preserving active per-node schedules, per-node reboot base seeds, and
-/// pending delayed branch faults across keyframe and snapshot restores.
-/// 12: v11 with [`Coverage`] carries including presence-only guest syscall
-/// coverage (`syscalls`); v7..v11 decode pre-syscall [`LegacyCoverageV11`]
-/// carries explicitly. 13: v12 followed by [`ClusterNestedStateExtension`]
-/// carrying optional per-node x86_64 `kvm_nested_state` blobs. 14: v13
-/// followed by [`ClusterRootBlkExtension`] carrying optional per-node
-/// read-only root `virtio-blk` snapshots. 15: v14 followed by
-/// [`ClusterIncarnationExtension`] carrying per-node permanent replacement
-/// incarnation counters. 16: v15 followed by [`ClusterDiskFaultExtension`]
-/// carrying disk mount/arming state, transient disk errors, and `virtio-blk`
-/// stall state. Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 16;
+const CKF_VERSION_V16: u32 = 16;
+/// The layout after the header. 3..16: historical layouts through
+/// [`ClusterDiskFaultExtension`]. 17: v16 followed by
+/// [`ClusterVirtioFsFilesExtension`] carrying per-node `virtio-fs` `/files`
+/// bundle hash, open RO handles, and FUSE read sets outside the frozen
+/// `VirtioFs` bincode. Unshipped dev versions 5 and 6 are rejected fail-closed.
+const CKF_VERSION: u32 = 17;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -612,6 +596,111 @@ pub(crate) fn restore_disk_fault_ext(
     Ok(())
 }
 
+/// Out-of-band per-node `virtio-fs` `/files` state persisted in `.ckf` v17 and
+/// saved cluster snapshot v18 so v3..v16 `.ckf` and v3..v17 `.rwcsnap` bincode
+/// streams stay untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterVirtioFsFilesExtension {
+    pub(crate) nodes: Vec<Option<falsim_vmm::virtio_fs::VirtioFsFilesState>>,
+}
+
+pub(crate) fn extract_virtio_fs_files_ext(ckf: &ClusterKeyframe) -> ClusterVirtioFsFilesExtension {
+    ClusterVirtioFsFilesExtension {
+        nodes: ckf
+            .nodes
+            .iter()
+            .map(|n| {
+                n.keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.files_state())
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn restore_virtio_fs_files_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterVirtioFsFilesExtension,
+) -> Result<()> {
+    if ext.nodes.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe virtio-fs-files extension has {} nodes, expected {}",
+            ext.nodes.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, (node, fs_state)) in ckf.nodes.iter_mut().zip(ext.nodes).enumerate() {
+        let Some(state) = fs_state else {
+            continue;
+        };
+        let Some(kf) = node.keyframe.as_mut() else {
+            bail!(
+                "cluster keyframe node {i} carries virtio-fs-files state without a node keyframe"
+            );
+        };
+        let mut virtio = kf.virtio_state().clone();
+        let Some(fs) = virtio.fs.as_mut() else {
+            bail!(
+                "cluster keyframe node {i} carries virtio-fs-files state without a virtio-fs device"
+            );
+        };
+        fs.restore_files_state(Some(state), None)?;
+        kf.set_virtio_state(virtio);
+    }
+    Ok(())
+}
+
+/// Collects every content-addressed `.fbundle` hash referenced by a
+/// [`ClusterKeyframe`] (live `virtio-fs` state plus scheduled/dynamic
+/// `FaultKind::MountFiles` entries).
+pub(crate) fn collect_keyframe_bundle_hashes(ckf: &ClusterKeyframe, out: &mut Vec<[u8; 32]>) {
+    for node in &ckf.nodes {
+        if let Some(hash) = node
+            .keyframe
+            .as_ref()
+            .and_then(|kf| kf.virtio_state().fs.as_ref())
+            .and_then(|fs| fs.mounted_bundle_hash())
+        {
+            out.push(hash);
+        }
+    }
+    if let Some(sc) = &ckf.switch_config {
+        for f in &sc.faults {
+            if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
+                out.push(bundle_hash);
+            }
+        }
+    }
+    for (_, kind) in &ckf.dynamic_faults {
+        if let FaultKind::MountFiles { bundle_hash, .. } = *kind {
+            out.push(bundle_hash);
+        }
+    }
+}
+
+/// Extracts every `.fbundle` hash referenced in a persisted `cluster.json`
+/// manifest (`nodes[].files_bundle` and `network_json.faults`).
+pub(crate) fn collect_manifest_bundle_hashes(manifest: &ClusterManifest) -> Result<Vec<[u8; 32]>> {
+    let mut out = Vec::new();
+    for node in &manifest.nodes {
+        if let Some(hex) = node.files_bundle.as_deref() {
+            let hash = crate::files_bundle::parse_bundle_hash(hex).with_context(|| {
+                format!("node {:?} has malformed files_bundle hash {hex:?}", node.name)
+            })?;
+            out.push(hash);
+        }
+    }
+    if let Ok(sc) = serde_json::from_value::<NetSwitchConfig>(manifest.network_json.clone()) {
+        for f in &sc.faults {
+            if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
+                out.push(bundle_hash);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Enforces bidirectional agreement between switch-level disk fault timers
 /// (`stalled_disks`, `disk_errors`) and per-node device/disk snapshots so a
 /// corrupted or tampered v15 keyframe/snapshot can never restore an orphan
@@ -787,6 +876,91 @@ pub struct PulledImageInfo {
     pub erofs_path: PathBuf,
 }
 
+type OciSourceCacheKey = (Option<falsim_trace::cluster::DockerBuildSpec>, Option<String>);
+
+/// Resolves every distinct `(build, image)` OCI source referenced by
+/// `spec_file.nodes` concurrently across host threads and returns them keyed by
+/// `(build, image)`.
+fn resolve_cluster_oci_sources_parallel(
+    home: &Home,
+    spec_file: &ClusterSpecFile,
+    spec_dir: &Path,
+    arch: &str,
+) -> Result<HashMap<OciSourceCacheKey, crate::oci::ResolvedOciImage>> {
+    let mut unique: Vec<(OciSourceCacheKey, String, String)> = Vec::new();
+    let mut seen: HashSet<OciSourceCacheKey> = HashSet::new();
+    for n in &spec_file.nodes {
+        if n.image.is_none() && n.build.is_none() {
+            continue;
+        }
+        let key = (n.build.clone(), n.image.clone());
+        if seen.insert(key.clone()) {
+            let label = n.image.clone().unwrap_or_else(|| {
+                let ctx = n
+                    .build
+                    .as_ref()
+                    .map(|b| b.context.display().to_string())
+                    .unwrap_or_else(|| ".".to_string());
+                format!("build:{ctx}")
+            });
+            unique.push((key, n.name.clone(), label));
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if unique.len() == 1 {
+        let (key, node_name, label) = unique.pop().expect("len == 1");
+        let resolved = crate::oci::resolve_node_oci_source(
+            home,
+            key.1.as_deref(),
+            key.0.as_ref(),
+            spec_dir,
+            arch,
+        )
+        .with_context(|| format!("resolving OCI image/build {label:?} for node {node_name:?}"))?;
+        let mut map = HashMap::with_capacity(1);
+        map.insert(key, resolved);
+        return Ok(map);
+    }
+
+    let results: Vec<Result<(OciSourceCacheKey, crate::oci::ResolvedOciImage)>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = unique
+                .into_iter()
+                .map(|(key, node_name, label)| {
+                    scope.spawn(move || {
+                        let resolved = crate::oci::resolve_node_oci_source(
+                            home,
+                            key.1.as_deref(),
+                            key.0.as_ref(),
+                            spec_dir,
+                            arch,
+                        )
+                        .with_context(|| {
+                            format!("resolving OCI image/build {label:?} for node {node_name:?}")
+                        })?;
+                        Ok((key, resolved))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => bail!("OCI resolution worker thread panicked"),
+                })
+                .collect()
+        });
+
+    let mut map = HashMap::with_capacity(results.len());
+    for res in results {
+        let (key, resolved) = res?;
+        map.insert(key, resolved);
+    }
+    Ok(map)
+}
+
 /// Pre-pulls and caches every OCI `image` (and builds every `build` Dockerfile)
 /// referenced in `spec_file` into `$FALSIM_HOME/images/oci-*.erofs`.
 pub fn pull_cluster_images(
@@ -795,8 +969,7 @@ pub fn pull_cluster_images(
     spec_dir: &Path,
 ) -> Result<Vec<PulledImageInfo>> {
     let arch = crate::oci::default_guest_arch();
-    let mut cache: HashMap<(Option<falsim_trace::cluster::DockerBuildSpec>, Option<String>), crate::oci::ResolvedOciImage> =
-        HashMap::new();
+    let cache = resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, arch)?;
     let mut out = Vec::new();
     for n in &spec_file.nodes {
         if n.image.is_none() && n.build.is_none() {
@@ -811,26 +984,15 @@ pub fn pull_cluster_images(
                 .unwrap_or_else(|| ".".to_string());
             format!("build:{ctx}")
         });
-        let resolved = if let Some(cached) = cache.get(&cache_key) {
-            cached.clone()
-        } else {
-            let r = crate::oci::resolve_node_oci_source(
-                home,
-                n.image.as_deref(),
-                n.build.as_ref(),
-                spec_dir,
-                arch,
-            )
-            .with_context(|| format!("resolving OCI image {label:?} for node {:?}", n.name))?;
-            cache.insert(cache_key, r.clone());
-            r
-        };
+        let resolved = cache
+            .get(&cache_key)
+            .with_context(|| format!("missing resolved OCI image {label:?} for node {:?}", n.name))?;
         out.push(PulledImageInfo {
             node: n.name.clone(),
             image: label,
-            digest: resolved.digest,
-            image_hash: resolved.image_hash,
-            erofs_path: resolved.image_path,
+            digest: resolved.digest.clone(),
+            image_hash: resolved.image_hash.clone(),
+            erofs_path: resolved.image_path.clone(),
         });
     }
     Ok(out)
@@ -887,6 +1049,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_disk_fault_ext(ckf))?);
+    out.extend_from_slice(&bincode::serialize(&extract_virtio_fs_files_ext(ckf))?);
     Ok(out)
 }
 
@@ -972,6 +1135,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
     );
     match version {
         CKF_VERSION
+        | CKF_VERSION_V16
         | CKF_VERSION_V15
         | CKF_VERSION_V14
         | CKF_VERSION_V13
@@ -988,49 +1152,82 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             };
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
-            let (branch_ext, nested_ext, root_blk_ext, inc_ext, disk_fault_ext) = if version
-                == CKF_VERSION
-            {
-                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                let nested_ext: ClusterNestedStateExtension =
-                    bincode::deserialize_from(&mut rest)?;
-                let root_blk_ext: ClusterRootBlkExtension = bincode::deserialize_from(&mut rest)?;
-                let inc_ext: ClusterIncarnationExtension = bincode::deserialize_from(&mut rest)?;
-                let disk_fault_ext: ClusterDiskFaultExtension = bincode_deserialize_exact(rest)?;
-                (
-                    branch_ext,
-                    Some(nested_ext),
-                    Some(root_blk_ext),
-                    Some(inc_ext),
-                    Some(disk_fault_ext),
-                )
-            } else if version == CKF_VERSION_V15 {
-                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                let nested_ext: ClusterNestedStateExtension =
-                    bincode::deserialize_from(&mut rest)?;
-                let root_blk_ext: ClusterRootBlkExtension = bincode::deserialize_from(&mut rest)?;
-                let inc_ext: ClusterIncarnationExtension = bincode_deserialize_exact(rest)?;
-                (
-                    branch_ext,
-                    Some(nested_ext),
-                    Some(root_blk_ext),
-                    Some(inc_ext),
-                    None,
-                )
-            } else if version == CKF_VERSION_V14 {
-                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                let nested_ext: ClusterNestedStateExtension =
-                    bincode::deserialize_from(&mut rest)?;
-                let root_blk_ext: ClusterRootBlkExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, Some(nested_ext), Some(root_blk_ext), None, None)
-            } else if version == CKF_VERSION_V13 {
-                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                let nested_ext: ClusterNestedStateExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, Some(nested_ext), None, None, None)
-            } else {
-                let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, None, None, None, None)
-            };
+            let (branch_ext, nested_ext, root_blk_ext, inc_ext, disk_fault_ext, fs_files_ext) =
+                if version == CKF_VERSION {
+                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                    let nested_ext: ClusterNestedStateExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_ext: ClusterRootBlkExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let inc_ext: ClusterIncarnationExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let disk_fault_ext: ClusterDiskFaultExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let fs_files_ext: ClusterVirtioFsFilesExtension =
+                        bincode_deserialize_exact(rest)?;
+                    (
+                        branch_ext,
+                        Some(nested_ext),
+                        Some(root_blk_ext),
+                        Some(inc_ext),
+                        Some(disk_fault_ext),
+                        Some(fs_files_ext),
+                    )
+                } else if version == CKF_VERSION_V16 {
+                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                    let nested_ext: ClusterNestedStateExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_ext: ClusterRootBlkExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let inc_ext: ClusterIncarnationExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let disk_fault_ext: ClusterDiskFaultExtension =
+                        bincode_deserialize_exact(rest)?;
+                    (
+                        branch_ext,
+                        Some(nested_ext),
+                        Some(root_blk_ext),
+                        Some(inc_ext),
+                        Some(disk_fault_ext),
+                        None,
+                    )
+                } else if version == CKF_VERSION_V15 {
+                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                    let nested_ext: ClusterNestedStateExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_ext: ClusterRootBlkExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let inc_ext: ClusterIncarnationExtension = bincode_deserialize_exact(rest)?;
+                    (
+                        branch_ext,
+                        Some(nested_ext),
+                        Some(root_blk_ext),
+                        Some(inc_ext),
+                        None,
+                        None,
+                    )
+                } else if version == CKF_VERSION_V14 {
+                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                    let nested_ext: ClusterNestedStateExtension =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_ext: ClusterRootBlkExtension = bincode_deserialize_exact(rest)?;
+                    (
+                        branch_ext,
+                        Some(nested_ext),
+                        Some(root_blk_ext),
+                        None,
+                        None,
+                        None,
+                    )
+                } else if version == CKF_VERSION_V13 {
+                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                    let nested_ext: ClusterNestedStateExtension =
+                        bincode_deserialize_exact(rest)?;
+                    (branch_ext, Some(nested_ext), None, None, None, None)
+                } else {
+                    let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
+                    (branch_ext, None, None, None, None, None)
+                };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
                     serde_json::from_str(&json)
@@ -1051,6 +1248,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             }
             if let Some(disk_fault_ext) = disk_fault_ext {
                 restore_disk_fault_ext(&mut ckf, disk_fault_ext)?;
+            }
+            if let Some(fs_files_ext) = fs_files_ext {
+                restore_virtio_fs_files_ext(&mut ckf, fs_files_ext)?;
             }
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
@@ -1743,15 +1943,21 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
     )
 }
 
+/// Live store page hashes, image paths, and `.fbundle` hashes referenced by a
+/// cluster run or saved snapshot.
+pub(crate) type ClusterLiveAssets = (Vec<[u8; 32]>, Vec<PathBuf>, Vec<[u8; 32]>);
+
 /// Scans a recorded cluster run directory's sorted `.ckf` keyframe sequence,
 /// validating every keyframe (including per-boot RAM chains and page bounds
 /// against the run's `cluster.json` manifest) and returning every referenced
 /// non-zero page hash and `disk.base_image` path (#1422).
-pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<ClusterLiveAssets> {
     let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
     let entries = match fs::read_dir(&kf_dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
         Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
     };
     let mut files = Vec::new();
@@ -1765,7 +1971,7 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
         }
     }
     if files.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     files.sort();
     let mut decoded = Vec::with_capacity(files.len());
@@ -1823,6 +2029,7 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
 
     let mut hashes = Vec::new();
     let mut images = Vec::new();
+    let mut bundles = Vec::new();
     for kf in &decoded {
         match kf {
             DecodedKeyframeFile::Current(c) => {
@@ -1834,13 +2041,14 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
                         )
                     })?;
                 collect_keyframe_live_assets(c, &mut hashes, &mut images)?;
+                collect_keyframe_bundle_hashes(c, &mut bundles);
             }
             DecodedKeyframeFile::LegacyV3(c) => {
                 collect_v3_keyframe_live_assets(c, &mut hashes);
             }
         }
     }
-    Ok((hashes, images))
+    Ok((hashes, images, bundles))
 }
 
 fn validate_manifest_node_root_fields(
@@ -2837,11 +3045,8 @@ pub fn prepare_cluster(
     let mut node_manifests = Vec::with_capacity(spec_file.nodes.len());
     let mut node_configs = Vec::with_capacity(spec_file.nodes.len());
     let mut nix_cache: HashMap<Vec<String>, (PathBuf, String, Vec<String>)> = HashMap::new();
-    let mut oci_cache: HashMap<
-        (Option<falsim_trace::cluster::DockerBuildSpec>, Option<String>),
-        crate::oci::ResolvedOciImage,
-    > = HashMap::new();
     let oci_arch = crate::oci::default_guest_arch();
+    let oci_cache = resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, oci_arch)?;
 
     for (idx, n) in spec_file.nodes.iter().enumerate() {
         let mac = mac_for_node(idx);
@@ -2859,31 +3064,10 @@ pub fn prepare_cluster(
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
         let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
-            let resolved = if let Some(cached) = oci_cache.get(&cache_key) {
-                cached.clone()
-            } else {
-                let r = crate::oci::resolve_node_oci_source(
-                    home,
-                    n.image.as_deref(),
-                    n.build.as_ref(),
-                    spec_dir,
-                    oci_arch,
-                )
-                .with_context(|| {
-                    let src = n
-                        .image
-                        .as_deref()
-                        .unwrap_or_else(|| {
-                            n.build
-                                .as_ref()
-                                .and_then(|b| b.context.to_str())
-                                .unwrap_or(".")
-                        });
-                    format!("resolving OCI image/build {src:?} for node {:?}", n.name)
-                })?;
-                oci_cache.insert(cache_key, r.clone());
-                r
-            };
+            let resolved = oci_cache
+                .get(&cache_key)
+                .cloned()
+                .with_context(|| format!("missing resolved OCI image for node {:?}", n.name))?;
             oci_config = Some(resolved.config);
             (
                 Some(resolved.image_path),
@@ -2995,6 +3179,44 @@ pub fn prepare_cluster(
                 None
             },
             root_blk,
+            virtio_mounts: Vec::new(),
+        };
+
+        let mut job = job;
+        let files_bundle: Option<String> = if !n.mounts.is_empty() {
+            let mut host_mounts = Vec::with_capacity(n.mounts.len());
+            let mut job_mounts = Vec::with_capacity(n.mounts.len());
+            for m in &n.mounts {
+                let host_path = if m.source.is_absolute() {
+                    m.source.clone()
+                } else {
+                    spec_dir.join(&m.source)
+                };
+                let meta = fs::metadata(&host_path).with_context(|| {
+                    format!(
+                        "node {:?} mount source {} does not exist",
+                        n.name,
+                        host_path.display()
+                    )
+                })?;
+                let norm_rel = crate::files_bundle::normalize_guest_mount_path(&m.target)?;
+                job_mounts.push(falsim_init::JobVirtioMount {
+                    source: norm_rel,
+                    target: m.target.clone(),
+                    is_dir: meta.is_dir(),
+                });
+                host_mounts.push(crate::files_bundle::HostMountSpec {
+                    host_path,
+                    guest_path: m.target.clone(),
+                    read_only: m.read_only,
+                });
+            }
+            let (_, hash) = crate::files_bundle::seal_mounts_to_bundle(home, &host_mounts)
+                .with_context(|| format!("sealing virtio-fs mount bundle for node {:?}", n.name))?;
+            job.virtio_mounts = job_mounts;
+            Some(crate::files_bundle::format_bundle_hash(&hash))
+        } else {
+            None
         };
 
         let (resolved_disk_image, disk_image_hash_bytes, disk_image_hash) = match &n.disk_image {
@@ -3092,6 +3314,7 @@ pub fn prepare_cluster(
             fast_restart: opts.fast_restart.unwrap_or_else(fast_restart_enabled)
                 && !has_raw_unmounted_disk,
             root_blk,
+            files_bundle,
             spec,
         });
         let cfg = node_machine_config(
@@ -3243,6 +3466,10 @@ pub(crate) fn compute_cluster_id(
         if n.root_blk {
             hasher.update(b"root_blk=1");
         }
+        if let Some(bundle) = &n.files_bundle {
+            hasher.update(b"files_bundle=");
+            hasher.update(bundle.as_bytes());
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -3331,6 +3558,17 @@ fn node_machine_config(
     cfg.virtio_fast_path = n.virtio_fast_path;
     cfg.fast_restart = n.fast_restart;
     cfg.sched_fuzz_ppm = sched_fuzz_ppm;
+    cfg.virtio_fs_bundles_dir = Some(home.bundles());
+    if let Some(hex) = n.files_bundle.as_deref() {
+        let hash = crate::files_bundle::parse_bundle_hash(hex).with_context(|| {
+            format!("node {:?} has invalid files_bundle hash {hex:?}", n.name)
+        })?;
+        cfg.virtio_fs_files = true;
+        cfg.virtio_fs_bundle = Some(crate::files_bundle::bundle_path(home, &hash));
+        cfg.virtio_fs_bundle_hash = Some(hash);
+    } else if !n.spec.job.virtio_mounts.is_empty() {
+        cfg.virtio_fs_files = true;
+    }
     Ok(cfg)
 }
 
@@ -6157,6 +6395,19 @@ fn fingerprint_net_event(event: &NetEvent) -> u64 {
             h = fnv_u64(h, u64::from(*io_error_ppm));
             h = fnv_u64(h, *until_ns);
         }
+        NetEvent::FilesMounted {
+            ns,
+            node,
+            bundle_hash,
+        } => {
+            h = fnv_u64(h, 23);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            let (chunks, _) = bundle_hash.as_chunks::<8>();
+            for chunk in chunks {
+                h = fnv_u64(h, u64::from_le_bytes(*chunk));
+            }
+        }
     }
     h
 }
@@ -6283,6 +6534,15 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
             ..
         } => (
             format!("disk_error node{node} (ppm={io_error_ppm}, until={until_ns}ns)"),
+            None,
+        ),
+        NetEvent::FilesMounted {
+            node, bundle_hash, ..
+        } => (
+            format!(
+                "files_mounted node{node} ({})",
+                &crate::files_bundle::format_bundle_hash(bundle_hash)[..12]
+            ),
             None,
         ),
     }
@@ -7831,6 +8091,16 @@ pub fn format_net_event(event: &NetEvent, names: &[String]) -> String {
             name(*node),
             io_error_ppm,
             *until_ns as f64 / 1_000_000.0,
+        ),
+        NetEvent::FilesMounted {
+            ns,
+            node,
+            bundle_hash,
+        } => format!(
+            "{:>10.3}ms  FILES    {}  bundle={}",
+            *ns as f64 / 1_000_000.0,
+            name(*node),
+            &crate::files_bundle::format_bundle_hash(bundle_hash)[..16],
         ),
     }
 }

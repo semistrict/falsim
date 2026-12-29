@@ -792,6 +792,43 @@ pub(crate) fn dispatch_guest_control(
             let signals = session.signals(since_seq);
             (200, json!({ "ok": true, "signals": signals }))
         }
+        "release" => {
+            let name = match required_string(&body, "name") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if name.starts_with(GUEST_CONTROL_BARRIER_PREFIX)
+                || name == GUEST_FORK_BARRIER_NAME
+                || name
+                    .strip_prefix(GUEST_FORK_BARRIER_NAME)
+                    .is_some_and(|rest| rest.starts_with(':'))
+            {
+                return (
+                    403,
+                    json!({ "ok": false, "error": "cannot release internal falsim control barrier" }),
+                );
+            }
+            let node = body.get("node").and_then(Value::as_str);
+            let status = body
+                .get("status")
+                .and_then(Value::as_u64)
+                .map_or(200u16, |v| v.min(599) as u16);
+            let (content_type, raw_body) = match body.get("body") {
+                None | Some(Value::Null) => (None, Vec::new()),
+                Some(Value::String(s)) => (
+                    Some("text/plain; charset=utf-8".to_string()),
+                    s.as_bytes().to_vec(),
+                ),
+                Some(v) => (
+                    Some("application/json".to_string()),
+                    serde_json::to_vec(v).unwrap_or_default(),
+                ),
+            };
+            match session.release_barrier(&name, node, status, content_type, raw_body) {
+                Ok(released) => (200, json!({ "ok": true, "released": released })),
+                Err(e) => err_resp(e),
+            }
+        }
         "report" => {
             let payload = body.get("data").cloned().unwrap_or(body);
             session.record_guest_report(payload);
@@ -815,6 +852,10 @@ pub struct ForkRunOptions {
     pub cache_dir: Option<PathBuf>,
     /// Host-computed content-addressed cache key for the root fork point.
     pub cache_key: Option<String>,
+    /// Current per-node sealed `virtio-fs` `/files` bundles, validated against
+    /// each cached stage's recorded [`falsim_vmm::virtio_fs::FuseReadSet`] and
+    /// attached via step-pinned `FaultKind::MountFiles` on cache hit.
+    pub current_bundles: BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
     /// Optional branch filter/override applied when resuming a cached root fork.
     pub branches_override: Option<Vec<Value>>,
     /// Maximum concurrent CoW child clusters (defaults to host CPU parallelism).
@@ -836,6 +877,7 @@ impl Default for ForkRunOptions {
         Self {
             cache_dir: None,
             cache_key: None,
+            current_bundles: BTreeMap::new(),
             branches_override: None,
             max_workers: None,
             max_depth: DEFAULT_MAX_FORK_DEPTH,
@@ -881,6 +923,8 @@ pub struct ForkBranchResult {
 pub struct ForkRunReport {
     pub verdict: String,
     pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_stage: Option<String>,
     pub total_leaves: usize,
     pub passed_leaves: usize,
     pub failed_leaves: usize,
@@ -910,6 +954,9 @@ struct CachedForkMeta {
     /// cannot alias one another.
     #[serde(default)]
     cache_key: String,
+    /// Stage depth along the single-branch cache spine (`0` for root fork).
+    #[serde(default)]
+    stage_depth: usize,
     /// Filename of the immutable generation snapshot inside `cache_dir`.
     snapshot_file: String,
     node: String,
@@ -920,6 +967,14 @@ struct CachedForkMeta {
     max_workers: Option<usize>,
     #[serde(default)]
     reports: Vec<Value>,
+    /// Per-node exact deterministic FUSE read set observed on `/files` from
+    /// boot up to this cached snapshot.
+    #[serde(default)]
+    read_sets: BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
+    /// Per-node active `.fbundle` BLAKE3 hex hashes at the time this snapshot
+    /// was captured.
+    #[serde(default)]
+    bundle_hashes: BTreeMap<String, String>,
 }
 
 fn default_fork_barrier_name() -> String {
@@ -1064,12 +1119,64 @@ fn is_safe_snapshot_filename(name: &str) -> bool {
         && name.ends_with(".rwcsnap")
 }
 
-fn cache_meta_path(opts: &ForkRunOptions) -> Option<(PathBuf, String, String, PathBuf)> {
+fn cache_meta_path_for_depth(
+    opts: &ForkRunOptions,
+    depth: usize,
+) -> Option<(PathBuf, String, String, PathBuf)> {
     let dir = opts.cache_dir.as_ref()?.clone();
     let raw_key = opts.cache_key.as_ref()?.clone();
     let stem = cache_key_stem(&raw_key);
-    let meta = dir.join(format!("{stem}-fork.meta.json"));
+    let meta = if depth == 0 {
+        dir.join(format!("{stem}-fork.meta.json"))
+    } else {
+        dir.join(format!("{stem}-s{depth}-fork.meta.json"))
+    };
     Some((dir, raw_key, stem, meta))
+}
+
+/// Returns `true` iff `meta`'s recorded per-node FUSE read sets match
+/// `current_bundles` on every observed path and every currently mounted node
+/// already has `virtio-fs` `/files` initialized in the cached snapshot.
+fn cached_stage_matches_bundles(
+    meta: &CachedForkMeta,
+    current_bundles: &BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
+) -> bool {
+    for (node, read_set) in &meta.read_sets {
+        match current_bundles.get(node) {
+            Some((tree, _)) => {
+                if !read_set.matches(tree) {
+                    return false;
+                }
+            }
+            None => {
+                if !read_set.is_empty() {
+                    return false;
+                }
+            }
+        }
+    }
+    for node in current_bundles.keys() {
+        if !meta.bundle_hashes.contains_key(node) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the per-node `.fbundle` swaps needed when resuming `meta` against
+/// `current_bundles` (empty when every mounted bundle hash is already identical).
+fn compute_bundle_updates(
+    meta: &CachedForkMeta,
+    current_bundles: &BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
+) -> BTreeMap<String, [u8; 32]> {
+    let mut updates = BTreeMap::new();
+    for (node, (_, cur_hash)) in current_bundles {
+        let cur_hex = crate::files_bundle::format_bundle_hash(cur_hash);
+        if meta.bundle_hashes.get(node).map(String::as_str) != Some(cur_hex.as_str()) {
+            updates.insert(node.clone(), *cur_hash);
+        }
+    }
+    updates
 }
 
 fn first_leaf_matching(
@@ -1253,9 +1360,12 @@ fn collect_driver_tail_logs(session: &ClusterSession, max_lines: usize) -> Vec<S
     out
 }
 
-/// Checks whether a host-cached root fork snapshot exists and, if valid, runs
-/// all child branches directly from that immutable snapshot generation without
-/// booting the root cluster. Returns `Ok(None)` on cache miss or stale cache.
+/// Checks cached multi-stage fork snapshots from deepest stage (`max_depth`)
+/// down to root (`0`), selecting the deepest stage whose recorded per-node
+/// `virtio-fs` FUSE read sets still match `opts.current_bundles`. On hit,
+/// resumes directly from that immutable snapshot generation, attaches any
+/// updated `.fbundle`s via step-pinned `FaultKind::MountFiles`, and skips all
+/// earlier stages and root VM boot. Returns `Ok(None)` when no stage matches.
 pub fn try_run_fork_tree_from_cache(
     home: &Home,
     opts: &ForkRunOptions,
@@ -1265,111 +1375,146 @@ pub fn try_run_fork_tree_from_cache(
     {
         bail!("branches_override must not be empty");
     }
-    let Some((cache_dir, raw_key, _stem, meta_path)) = cache_meta_path(opts) else {
-        return Ok(None);
-    };
-    if !meta_path.exists() {
-        return Ok(None);
-    }
-    let meta_bytes = match std::fs::read(&meta_path) {
-        Ok(b) => b,
-        Err(_) => return Ok(None),
-    };
-    let meta: CachedForkMeta = match serde_json::from_slice::<CachedForkMeta>(&meta_bytes) {
-        Ok(m) if is_safe_snapshot_filename(&m.snapshot_file) && m.cache_key == raw_key => m,
-        _ => {
-            let _ = std::fs::remove_file(&meta_path);
-            return Ok(None);
-        }
-    };
-    let snap_path = cache_dir.join(&meta.snapshot_file);
-    let Some(read_lease) = acquire_snapshot_read_lease(&snap_path) else {
-        return Ok(None);
-    };
-    let branches = opts
-        .branches_override
-        .clone()
-        .unwrap_or_else(|| meta.branches.clone());
-    if branches.is_empty() {
+    if opts.cache_dir.is_none() || opts.cache_key.is_none() {
         return Ok(None);
     }
 
-    // Derive the exact same guest-visible cluster name for branch 0 as a cold
-    // run so warm cache hits are bit-for-bit identical in `sim.status().name`.
-    let first_name = derive_branch_run_name(meta.name.as_deref(), 0, &branches[0]);
-    let probe = match ClusterSession::start_from_snapshot(
-        home.clone(),
-        &snap_path,
-        Some(first_name),
-        opts.keyframes,
-        opts.echo,
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            drop(read_lease);
-            let _ = std::fs::remove_file(&meta_path);
-            return Ok(None);
+    for stage_depth in (0..=opts.max_depth).rev() {
+        let Some((cache_dir, raw_key, _stem, meta_path)) =
+            cache_meta_path_for_depth(opts, stage_depth)
+        else {
+            continue;
+        };
+        if !meta_path.exists() {
+            continue;
         }
-    };
-
-    let t0 = Instant::now();
-    let host_parallel = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
-    let tree_budget = opts.max_workers.unwrap_or(host_parallel).max(1);
-    let sem = WorkerSemaphore::new(tree_budget);
-    let results_res = fan_out_fork_children(
-        home,
-        &snap_path,
-        &meta.node,
-        &meta.barrier_name,
-        &branches,
-        meta.name.as_deref(),
-        1,
-        meta.max_workers,
-        opts,
-        &sem,
-        Some(probe),
-    );
-    drop(read_lease);
-    // If another writer superseded this generation while we held the shared
-    // read lease, attempt non-blocking retirement now that our lease is dropped.
-    let superseded = std::fs::read(&meta_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
-        .is_some_and(|cur| cur.snapshot_file != meta.snapshot_file);
-    if superseded {
-        try_retire_cached_snapshot(home, &snap_path);
-    }
-    let results = results_res?;
-    let wall_ms = t0.elapsed().as_millis() as u64;
-    let mut total = 0;
-    let mut passed = 0;
-    let mut failed = 0;
-    for b in &results {
-        let (t, p, f) = count_leaves(b);
-        total += t;
-        passed += p;
-        failed += f;
-    }
-    let report = ForkRunReport {
-        verdict: if failed == 0 {
-            "passed".into()
+        let meta_bytes = match std::fs::read(&meta_path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let meta: CachedForkMeta = match serde_json::from_slice::<CachedForkMeta>(&meta_bytes) {
+            Ok(m)
+                if is_safe_snapshot_filename(&m.snapshot_file)
+                    && m.cache_key == raw_key
+                    && m.stage_depth == stage_depth =>
+            {
+                m
+            }
+            _ => {
+                let _ = std::fs::remove_file(&meta_path);
+                continue;
+            }
+        };
+        if !cached_stage_matches_bundles(&meta, &opts.current_bundles) {
+            continue;
+        }
+        let snap_path = cache_dir.join(&meta.snapshot_file);
+        let Some(read_lease) = acquire_snapshot_read_lease(&snap_path) else {
+            continue;
+        };
+        let has_deeper_stage = cache_meta_path_for_depth(opts, stage_depth + 1)
+            .is_some_and(|(_, _, _, p)| p.exists());
+        let is_spine_transition = meta.branches.len() == 1 && has_deeper_stage;
+        let branches = if !is_spine_transition {
+            opts.branches_override
+                .clone()
+                .unwrap_or_else(|| meta.branches.clone())
         } else {
-            "failed".into()
-        },
-        cache_hit: true,
-        total_leaves: total,
-        passed_leaves: passed,
-        failed_leaves: failed,
-        wall_ms,
-        root_cluster_id: None,
-        reports: meta.reports,
-        branches: results,
-        root_run: None,
-    };
-    publish_fork_tree_result_file(&report)?;
-    Ok(Some(report))
+            meta.branches.clone()
+        };
+        if branches.is_empty() {
+            drop(read_lease);
+            continue;
+        }
+
+        // Derive the exact same guest-visible cluster name for branch 0 as a cold
+        // run so warm cache hits are bit-for-bit identical in `sim.status().name`.
+        let first_name = derive_branch_run_name(meta.name.as_deref(), 0, &branches[0]);
+        let probe = match ClusterSession::start_from_snapshot(
+            home.clone(),
+            &snap_path,
+            Some(first_name),
+            opts.keyframes,
+            opts.echo,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                drop(read_lease);
+                let _ = std::fs::remove_file(&meta_path);
+                continue;
+            }
+        };
+
+        let bundle_updates = compute_bundle_updates(&meta, &opts.current_bundles);
+        let t0 = Instant::now();
+        let host_parallel = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let tree_budget = opts.max_workers.unwrap_or(host_parallel).max(1);
+        let sem = WorkerSemaphore::new(tree_budget);
+        let child_on_spine = branches.len() == 1;
+        let results_res = fan_out_fork_children(
+            home,
+            &snap_path,
+            &meta.node,
+            &meta.barrier_name,
+            &branches,
+            meta.name.as_deref(),
+            stage_depth + 1,
+            meta.max_workers,
+            opts,
+            &sem,
+            Some(probe),
+            child_on_spine,
+            &bundle_updates,
+        );
+        drop(read_lease);
+        // If another writer superseded this generation while we held the shared
+        // read lease, attempt non-blocking retirement now that our lease is dropped.
+        let superseded = std::fs::read(&meta_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
+            .is_some_and(|cur| cur.snapshot_file != meta.snapshot_file);
+        if superseded {
+            try_retire_cached_snapshot(home, &snap_path);
+        }
+        let results = results_res?;
+        let wall_ms = t0.elapsed().as_millis() as u64;
+        let mut total = 0;
+        let mut passed = 0;
+        let mut failed = 0;
+        for b in &results {
+            let (t, p, f) = count_leaves(b);
+            total += t;
+            passed += p;
+            failed += f;
+        }
+        let stage_label = meta
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("stage-{stage_depth}"));
+        let report = ForkRunReport {
+            verdict: if failed == 0 {
+                "passed".into()
+            } else {
+                "failed".into()
+            },
+            cache_hit: true,
+            cache_stage: Some(stage_label),
+            total_leaves: total,
+            passed_leaves: passed,
+            failed_leaves: failed,
+            wall_ms,
+            root_cluster_id: None,
+            reports: meta.reports,
+            branches: results,
+            root_run: None,
+        };
+        publish_fork_tree_result_file(&report)?;
+        return Ok(Some(report));
+    }
+
+    Ok(None)
 }
 
 /// Runs `session` until completion, automatically servicing all guest
@@ -1438,6 +1583,7 @@ pub fn run_fork_tree_in_place(
                     "failed".into()
                 },
                 cache_hit: false,
+                cache_stage: None,
                 total_leaves: 1,
                 passed_leaves: passed,
                 failed_leaves: 1 - passed,
@@ -1465,6 +1611,7 @@ pub fn run_fork_tree_in_place(
                     &req,
                     &prefix_reports,
                     0,
+                    true,
                     opts,
                 ) {
                     Ok(p) => p,
@@ -1482,10 +1629,13 @@ pub fn run_fork_tree_in_place(
             } else {
                 None
             };
-            let branches = opts
-                .branches_override
-                .clone()
-                .unwrap_or_else(|| req.branches.clone());
+            let branches = if req.branches.len() > 1 {
+                opts.branches_override
+                    .clone()
+                    .unwrap_or_else(|| req.branches.clone())
+            } else {
+                req.branches.clone()
+            };
             // Commit handoff and release root HVF/KVM vCPUs and RAM before fan-out.
             let _ = session_slot.take();
 
@@ -1494,6 +1644,8 @@ pub fn run_fork_tree_in_place(
                 .unwrap_or(4);
             let tree_budget = opts.max_workers.unwrap_or(host_parallel).max(1);
             let sem = WorkerSemaphore::new(tree_budget);
+            let child_on_spine = branches.len() == 1;
+            let no_updates = BTreeMap::new();
 
             let children_res = fan_out_fork_children(
                 &home,
@@ -1507,12 +1659,14 @@ pub fn run_fork_tree_in_place(
                 opts,
                 &sem,
                 None,
+                child_on_spine,
+                &no_updates,
             );
             drop(cached_lease);
             if let Some(tmp_dir) = owns_temp_dir {
                 crate::cluster_session::unregister_snapshot_root(&home, &snap_path);
                 let _ = std::fs::remove_dir_all(tmp_dir);
-            } else if let Some((_, _, _, meta_path)) = cache_meta_path(opts) {
+            } else if let Some((_, _, _, meta_path)) = cache_meta_path_for_depth(opts, 0) {
                 let my_name = snap_path.file_name().and_then(|s| s.to_str());
                 let superseded = std::fs::read(&meta_path)
                     .ok()
@@ -1540,6 +1694,7 @@ pub fn run_fork_tree_in_place(
                     "failed".into()
                 },
                 cache_hit: false,
+                cache_stage: None,
                 total_leaves: total,
                 passed_leaves: passed,
                 failed_leaves: failed,
@@ -1675,6 +1830,10 @@ fn run_until_exit_or_fork(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "persists a cached or ephemeral fork snapshot with FUSE read-set metadata"
+)]
 fn persist_fork_snapshot(
     session: &mut ClusterSession,
     node_name: &str,
@@ -1682,12 +1841,13 @@ fn persist_fork_snapshot(
     req: &GuestForkRequest,
     prefix_reports: &[Value],
     depth: usize,
+    on_cache_spine: bool,
     opts: &ForkRunOptions,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     let home = session.home().clone();
 
-    if depth == 0
-        && let Some((cache_dir, raw_key, stem, meta_path)) = cache_meta_path(opts)
+    if on_cache_spine
+        && let Some((cache_dir, raw_key, stem, meta_path)) = cache_meta_path_for_depth(opts, depth)
     {
         std::fs::create_dir_all(&cache_dir)
             .with_context(|| format!("creating fork cache dir {}", cache_dir.display()))?;
@@ -1697,6 +1857,16 @@ fn persist_fork_snapshot(
             .filter(|m| is_safe_snapshot_filename(&m.snapshot_file))
             .map(|m| m.snapshot_file);
 
+        let vfs_states = session.virtio_fs_states()?;
+        let mut read_sets = BTreeMap::new();
+        let mut bundle_hashes = BTreeMap::new();
+        for (node, (rs, bundle_opt)) in vfs_states {
+            read_sets.insert(node.clone(), rs);
+            if let Some(h) = bundle_opt {
+                bundle_hashes.insert(node, crate::files_bundle::format_bundle_hash(&h));
+            }
+        }
+
         let pid = std::process::id();
         let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = std::time::SystemTime::now()
@@ -1705,14 +1875,19 @@ fn persist_fork_snapshot(
         // Export an unpublished capture directly to an immutable generation
         // filename so user-named snapshots are never displaced and the final
         // path is registered as a GC root before publishing metadata.
-        let snapshot_file = format!("{stem}-g{pid}-{ts}-{seq}.rwcsnap");
+        let snapshot_file = if depth == 0 {
+            format!("{stem}-g{pid}-{ts}-{seq}.rwcsnap")
+        } else {
+            format!("{stem}-s{depth}-g{pid}-{ts}-{seq}.rwcsnap")
+        };
         let snap_path = cache_dir.join(&snapshot_file);
-        let tmp_meta = cache_dir.join(format!("{stem}-fork.meta.json.tmp-{pid}-{seq}"));
+        let tmp_meta = cache_dir.join(format!("{stem}-s{depth}-fork.meta.json.tmp-{pid}-{seq}"));
 
         let save_res = (|| -> Result<()> {
             session.export_current_snapshot(&snap_path)?;
             let meta = CachedForkMeta {
                 cache_key: raw_key,
+                stage_depth: depth,
                 snapshot_file: snapshot_file.clone(),
                 node: node_name.to_string(),
                 barrier_name: barrier_name.to_string(),
@@ -1720,6 +1895,8 @@ fn persist_fork_snapshot(
                 branches: req.branches.clone(),
                 max_workers: req.max_workers,
                 reports: prefix_reports.to_vec(),
+                read_sets,
+                bundle_hashes,
             };
             std::fs::write(&tmp_meta, serde_json::to_vec_pretty(&meta)?)?;
             std::fs::rename(&tmp_meta, &meta_path)?;
@@ -1777,6 +1954,8 @@ fn fan_out_fork_children(
     opts: &ForkRunOptions,
     sem: &Arc<WorkerSemaphore>,
     first_preopened: Option<ClusterSession>,
+    on_cache_spine: bool,
+    bundle_updates: &BTreeMap<String, [u8; 32]>,
 ) -> Result<Vec<ForkBranchResult>> {
     if branches.is_empty() {
         bail!("fork requires at least one branch");
@@ -1825,6 +2004,8 @@ fn fan_out_fork_children(
                 opts,
                 sem,
                 initial_session,
+                on_cache_spine,
+                bundle_updates,
             );
             if let Ok(mut slot) = slots[i].lock() {
                 *slot = Some(res);
@@ -1889,6 +2070,8 @@ fn run_single_fork_branch(
     opts: &ForkRunOptions,
     sem: &Arc<WorkerSemaphore>,
     preopened: Option<ClusterSession>,
+    on_cache_spine: bool,
+    bundle_updates: &BTreeMap<String, [u8; 32]>,
 ) -> ForkBranchResult {
     let t0 = Instant::now();
     // Acquire a global tree-wide execution permit before opening/running a VM.
@@ -1928,6 +2111,33 @@ fn run_single_fork_branch(
     };
     session.set_suppress_result_file(true);
     let prefix_reports_len = session.guest_reports().len();
+
+    // Apply any step-pinned virtio-fs `/files` bundle updates before releasing
+    // the fork barrier so resumed cache hits see updated untouched host files
+    // natively and replay bit-for-bit via `FaultKind::MountFiles`.
+    for (target_node, &bundle_hash) in bundle_updates {
+        if let Err(e) = session.mount_files_bundle(target_node, bundle_hash) {
+            return ForkBranchResult {
+                index,
+                depth,
+                branch,
+                verdict: "failed".into(),
+                exit_code: None,
+                cluster_id: None,
+                cluster_ns: session.cluster_ns(),
+                wall_ms: t0.elapsed().as_millis() as u64,
+                error: Some(format!(
+                    "failed to mount updated virtio-fs bundle on {target_node}: {e:#}"
+                )),
+                reports: Vec::new(),
+                driver_logs: collect_driver_tail_logs(&session, 30),
+                children: Vec::new(),
+                recorded: false,
+                tx_frames: 0,
+                dropped_frames: 0,
+            };
+        }
+    }
 
     let reply_body = match serde_json::to_vec(&json!({
         "ok": true,
@@ -2107,6 +2317,7 @@ fn run_single_fork_branch(
                     &child_req,
                     &reports,
                     depth,
+                    on_cache_spine,
                     opts,
                 );
                 let (child_snap, child_tmp) = match persisted {
@@ -2131,27 +2342,53 @@ fn run_single_fork_branch(
                         };
                     }
                 };
+                let cached_lease = if child_tmp.is_none() {
+                    acquire_snapshot_read_lease(&child_snap)
+                } else {
+                    None
+                };
                 // Drop VM session and release this parent's permit BEFORE
                 // recursing so the global tree worker budget is strictly honored
                 // and cannot deadlock.
                 drop(session);
                 drop(permit);
+                let next_on_spine = on_cache_spine && child_req.branches.len() == 1;
+                let child_branches = if on_cache_spine && child_req.branches.len() > 1 {
+                    opts.branches_override
+                        .clone()
+                        .unwrap_or_else(|| child_req.branches.clone())
+                } else {
+                    child_req.branches.clone()
+                };
+                let no_updates = BTreeMap::new();
                 let nested = fan_out_fork_children(
                     home,
                     &child_snap,
                     &child_node,
                     &child_sig.name,
-                    &child_req.branches,
+                    &child_branches,
                     child_req.name.as_deref(),
                     depth + 1,
                     child_req.max_workers,
                     opts,
                     sem,
                     None,
+                    next_on_spine,
+                    &no_updates,
                 );
+                drop(cached_lease);
                 if let Some(dir) = child_tmp {
                     crate::cluster_session::unregister_snapshot_root(home, &child_snap);
                     let _ = std::fs::remove_dir_all(dir);
+                } else if let Some((_, _, _, meta_path)) = cache_meta_path_for_depth(opts, depth) {
+                    let my_name = child_snap.file_name().and_then(|s| s.to_str());
+                    let superseded = std::fs::read(&meta_path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
+                        .is_some_and(|cur| Some(cur.snapshot_file.as_str()) != my_name);
+                    if superseded {
+                        try_retire_cached_snapshot(home, &child_snap);
+                    }
                 }
                 match nested {
                     Ok(children) => {
@@ -2384,6 +2621,7 @@ mod tests {
         let rep = ForkRunReport {
             verdict: "passed".into(),
             cache_hit: false,
+            cache_stage: None,
             total_leaves: 1,
             passed_leaves: 1,
             failed_leaves: 0,
@@ -2395,5 +2633,86 @@ mod tests {
         };
         let val = serde_json::to_value(&rep).unwrap();
         assert_eq!(val["branches"], json!([]));
+    }
+
+    #[test]
+    fn cached_stage_matches_bundles_and_emits_updates_for_untouched_edits() {
+        use falsim_vmm::virtio_fs::{FuseReadSet, ObservedPath};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-stage-match-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.join("home")).unwrap();
+        let dir = tmp.join("mount");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("setup.ts"), "export const v = 1;\n").unwrap();
+        std::fs::write(dir.join("tests/a.spec.ts"), "test('v1');\n").unwrap();
+
+        let mount = vec![crate::files_bundle::HostMountSpec {
+            host_path: dir.clone(),
+            guest_path: "/build".into(),
+            read_only: true,
+        }];
+        let (tree1, hash1) = crate::files_bundle::seal_mounts_to_bundle(&home, &mount).unwrap();
+        let falsim_vmm::virtio_fs::MountedEntryKind::File {
+            mode,
+            size,
+            content_hash,
+            ..
+        } = &tree1.get_path("build/setup.ts").unwrap().kind
+        else {
+            panic!("expected file entry for build/setup.ts");
+        };
+
+        let mut rs = FuseReadSet::default();
+        rs.record(
+            "build/setup.ts".to_string(),
+            ObservedPath::File {
+                mode: *mode,
+                size: *size,
+                content_hash: *content_hash,
+            },
+        );
+        let mut read_sets = BTreeMap::new();
+        read_sets.insert("browser".to_string(), rs);
+        let mut bundle_hashes = BTreeMap::new();
+        bundle_hashes.insert(
+            "browser".to_string(),
+            crate::files_bundle::format_bundle_hash(&hash1),
+        );
+        let meta = CachedForkMeta {
+            cache_key: "k".into(),
+            stage_depth: 1,
+            snapshot_file: "snap.rwcsnap".into(),
+            node: "browser".into(),
+            barrier_name: GUEST_FORK_BARRIER_NAME.into(),
+            name: Some("umami-logged-in".into()),
+            branches: vec![json!("stage2")],
+            max_workers: None,
+            reports: Vec::new(),
+            read_sets,
+            bundle_hashes,
+        };
+
+        // Case 1: edit untouched `tests/a.spec.ts` -> read set still matches,
+        // and `compute_bundle_updates` emits the new bundle hash for `browser`.
+        std::fs::write(dir.join("tests/a.spec.ts"), "test('v2');\n").unwrap();
+        let (tree2, hash2) = crate::files_bundle::seal_mounts_to_bundle(&home, &mount).unwrap();
+        assert_ne!(hash1, hash2);
+        let mut cur = BTreeMap::new();
+        cur.insert("browser".to_string(), (tree2, hash2));
+        assert!(cached_stage_matches_bundles(&meta, &cur));
+        let updates = compute_bundle_updates(&meta, &cur);
+        assert_eq!(updates.get("browser"), Some(&hash2));
+
+        // Case 2: edit `setup.ts` which WAS read -> stage invalidated.
+        std::fs::write(dir.join("setup.ts"), "export const v = 2;\n").unwrap();
+        let (tree3, hash3) = crate::files_bundle::seal_mounts_to_bundle(&home, &mount).unwrap();
+        cur.insert("browser".to_string(), (tree3, hash3));
+        assert!(!cached_stage_matches_bundles(&meta, &cur));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -389,7 +389,8 @@ fn is_meaningful_net_progress(event: &NetEvent) -> bool {
         | NetEvent::DiskPowerLoss { .. }
         | NetEvent::DiskStall { .. }
         | NetEvent::DiskUnstall { .. }
-        | NetEvent::DiskError { .. } => true,
+        | NetEvent::DiskError { .. }
+        | NetEvent::FilesMounted { .. } => true,
     }
 }
 
@@ -840,34 +841,14 @@ const SAVED_SNAP_VERSION_V13: u32 = 13;
 const SAVED_SNAP_VERSION_V14: u32 = 14;
 const SAVED_SNAP_VERSION_V15: u32 = 15;
 const SAVED_SNAP_VERSION_V16: u32 = 16;
-/// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
-/// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
-/// coverage carried from earlier boots in the v3 coverage layout. 8: v7
-/// followed by per-keyframe optional JSON-encoded `NetSwitchConfig` so active
-/// branch network settings survive snapshot export/reopen. 9: v8 followed by
-/// per-keyframe [`crate::cluster::ClusterVirtioExtensionV9`] carrying 6-device
-/// VirtIO state and pending vsock barrier waiters. 10: v8 followed by
-/// per-keyframe [`crate::cluster::ClusterVirtioExtension`] adding `virtio-blk`,
-/// `virtio-console`, and `virtio-rng`. 11: v10 followed by per-keyframe
-/// [`crate::cluster::ClusterBranchExtension`] preserving active per-node
-/// schedules, reboot base seeds, and pending delayed branch faults. 12: v11
-/// with [`falsim_vmm::coverage::Coverage`] carries including guest syscall
-/// coverage (`syscalls`); v7..v11 decode pre-syscall
-/// [`falsim_vmm::coverage::LegacyCoverageV11`] carries explicitly. 13: v12
-/// followed by per-keyframe [`crate::cluster::ClusterNestedStateExtension`]
-/// carrying optional x86_64 `kvm_nested_state` blobs. 14: v13 followed by
-/// per-keyframe [`crate::cluster::ClusterRootBlkExtension`] carrying optional
-/// read-only root `virtio-blk` snapshots. 15: v14 followed by per-keyframe
-/// [`crate::cluster::ClusterIncarnationExtension`] carrying per-node permanent
-/// replacement incarnation counters. 16: v15 followed by per-keyframe
-/// [`crate::cluster::ClusterDiskFaultExtension`] carrying disk mount/arming
-/// state, transient disk errors, and `virtio-blk` stall state. 17: v16
-/// followed by [`SavedSessionControlExtension`] carrying accumulated guest
-/// reports and any parked `POST http://falsim/fork` requests so saved
-/// snapshots preserve in-flight fork barriers and prefix reports identically
-/// to in-memory snapshots. Unshipped dev versions 5 and 6 are rejected
+const SAVED_SNAP_VERSION_V17: u32 = 17;
+/// 3..17: historical saved snapshot formats through
+/// [`SavedSessionControlExtension`]. 18: v17 followed by per-keyframe
+/// [`crate::cluster::ClusterVirtioFsFilesExtension`] carrying `virtio-fs`
+/// `/files` bundle hash, open RO handles, and FUSE read sets outside the
+/// frozen `VirtioFs` bincode. Unshipped dev versions 5 and 6 are rejected
 /// fail-closed.
-const SAVED_SNAP_VERSION: u32 = 17;
+const SAVED_SNAP_VERSION: u32 = 18;
 
 /// Trailing v17 extension carrying session-level guest reports and parked
 /// fork requests outside the core bincode [`SavedClusterSnapshot`] struct.
@@ -973,6 +954,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         pending_guest_fork: snap.pending_guest_fork.clone(),
     };
     out.extend_from_slice(&bincode::serialize(&control_ext)?);
+    let fs_files_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_virtio_fs_files_ext)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&fs_files_exts)?);
     Ok(out)
 }
 
@@ -1178,6 +1165,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
     );
     let raw = match version {
         SAVED_SNAP_VERSION
+        | SAVED_SNAP_VERSION_V17
         | SAVED_SNAP_VERSION_V16
         | SAVED_SNAP_VERSION_V15
         | SAVED_SNAP_VERSION_V14
@@ -1201,90 +1189,125 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
                 bincode::deserialize_from(&mut rest)?;
-            let (branch_exts, nested_exts, root_blk_exts, inc_exts, disk_fault_exts, control_ext) =
-                if version == SAVED_SNAP_VERSION {
-                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let control_ext: SavedSessionControlExtension =
-                        crate::cluster::bincode_deserialize_exact(rest)?;
-                    (
-                        branch_exts,
-                        Some(nested_exts),
-                        Some(root_blk_exts),
-                        Some(inc_exts),
-                        Some(disk_fault_exts),
-                        Some(control_ext),
-                    )
-                } else if version == SAVED_SNAP_VERSION_V16 {
-                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
-                        crate::cluster::bincode_deserialize_exact(rest)?;
-                    (
-                        branch_exts,
-                        Some(nested_exts),
-                        Some(root_blk_exts),
-                        Some(inc_exts),
-                        Some(disk_fault_exts),
-                        None,
-                    )
-                } else if version == SAVED_SNAP_VERSION_V15 {
-                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
-                        crate::cluster::bincode_deserialize_exact(rest)?;
-                    (
-                        branch_exts,
-                        Some(nested_exts),
-                        Some(root_blk_exts),
-                        Some(inc_exts),
-                        None,
-                        None,
-                    )
-                } else if version == SAVED_SNAP_VERSION_V14 {
-                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                        crate::cluster::bincode_deserialize_exact(rest)?;
-                    (
-                        branch_exts,
-                        Some(nested_exts),
-                        Some(root_blk_exts),
-                        None,
-                        None,
-                        None,
-                    )
-                } else if version == SAVED_SNAP_VERSION_V13 {
-                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                        bincode::deserialize_from(&mut rest)?;
-                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                        crate::cluster::bincode_deserialize_exact(rest)?;
-                    (branch_exts, Some(nested_exts), None, None, None, None)
-                } else {
-                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                        crate::cluster::bincode_deserialize_exact(rest)?;
-                    (branch_exts, None, None, None, None, None)
-                };
+            let (
+                branch_exts,
+                nested_exts,
+                root_blk_exts,
+                inc_exts,
+                disk_fault_exts,
+                control_ext,
+                fs_files_exts,
+            ) = if version == SAVED_SNAP_VERSION {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let control_ext: SavedSessionControlExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let fs_files_exts: Vec<crate::cluster::ClusterVirtioFsFilesExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (
+                    branch_exts,
+                    Some(nested_exts),
+                    Some(root_blk_exts),
+                    Some(inc_exts),
+                    Some(disk_fault_exts),
+                    Some(control_ext),
+                    Some(fs_files_exts),
+                )
+            } else if version == SAVED_SNAP_VERSION_V17 {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let control_ext: SavedSessionControlExtension =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (
+                    branch_exts,
+                    Some(nested_exts),
+                    Some(root_blk_exts),
+                    Some(inc_exts),
+                    Some(disk_fault_exts),
+                    Some(control_ext),
+                    None,
+                )
+            } else if version == SAVED_SNAP_VERSION_V16 {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (
+                    branch_exts,
+                    Some(nested_exts),
+                    Some(root_blk_exts),
+                    Some(inc_exts),
+                    Some(disk_fault_exts),
+                    None,
+                    None,
+                )
+            } else if version == SAVED_SNAP_VERSION_V15 {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (
+                    branch_exts,
+                    Some(nested_exts),
+                    Some(root_blk_exts),
+                    Some(inc_exts),
+                    None,
+                    None,
+                    None,
+                )
+            } else if version == SAVED_SNAP_VERSION_V14 {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (
+                    branch_exts,
+                    Some(nested_exts),
+                    Some(root_blk_exts),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            } else if version == SAVED_SNAP_VERSION_V13 {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (branch_exts, Some(nested_exts), None, None, None, None, None)
+            } else {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (branch_exts, None, None, None, None, None, None)
+            };
             if carries.len() != snap.keyframes.len() {
                 bail!(
                     "cluster snapshot carries coverage for {} keyframes, has {}",
@@ -1349,6 +1372,15 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                     snap.keyframes.len()
                 );
             }
+            if let Some(fs_files_exts) = fs_files_exts.as_ref()
+                && fs_files_exts.len() != snap.keyframes.len()
+            {
+                bail!(
+                    "cluster snapshot carries virtio-fs-files extensions for {} keyframes, has {}",
+                    fs_files_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
             for (idx, ((((kf, c), sc_json), vext), bext)) in snap
                 .keyframes
                 .iter_mut()
@@ -1378,6 +1410,9 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 }
                 if let Some(disk_fault_exts) = disk_fault_exts.as_ref() {
                     crate::cluster::restore_disk_fault_ext(kf, disk_fault_exts[idx].clone())?;
+                }
+                if let Some(fs_files_exts) = fs_files_exts.as_ref() {
+                    crate::cluster::restore_virtio_fs_files_ext(kf, fs_files_exts[idx].clone())?;
                 }
             }
             let (guest_reports_json, pending_guest_fork) = match control_ext {
@@ -1668,14 +1703,26 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
 /// unsupported snapshots.
 pub(crate) fn decode_saved_snapshot_live_assets(
     bytes: &[u8],
-) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+) -> Result<crate::cluster::ClusterLiveAssets> {
     let validated = parse_and_validate_saved_snapshot(bytes)?;
     let mut hashes = Vec::new();
     let mut images = validated.manifest_images;
+    let mut bundles = crate::cluster::collect_manifest_bundle_hashes(&validated.manifest)?;
+    for f in &validated.recorded_faults {
+        if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
+            bundles.push(bundle_hash);
+        }
+    }
+    for ev in &validated.net_events {
+        if let NetEvent::FilesMounted { bundle_hash, .. } = *ev {
+            bundles.push(bundle_hash);
+        }
+    }
     match &validated.keyframes {
         DecodedSavedKeyframes::Current(kfs) => {
             for ckf in kfs {
                 crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
+                crate::cluster::collect_keyframe_bundle_hashes(ckf, &mut bundles);
             }
         }
         DecodedSavedKeyframes::LegacyV3(kfs) => {
@@ -1684,7 +1731,7 @@ pub(crate) fn decode_saved_snapshot_live_assets(
             }
         }
     }
-    Ok((hashes, images))
+    Ok((hashes, images, bundles))
 }
 
 /// Per-node live snapshot returned by `status` / `advance`.
@@ -3044,6 +3091,50 @@ fn recover_legacy_disk_mounted(
             self.cluster.node_boot_count(idx),
             self.cluster.node_incarnation(idx),
         ))
+    }
+
+    /// Seals `mounts` into a content-addressed `.fbundle` and atomically
+    /// attaches it to `node`'s `virtio-fs` `/files` subtree via a step-pinned
+    /// [`FaultKind::MountFiles`] so `replay --machine every` reproduces it
+    /// bit-for-bit.
+    pub fn mount_files(
+        &mut self,
+        node: &str,
+        mounts: &[crate::files_bundle::HostMountSpec],
+    ) -> Result<[u8; 32]> {
+        let (_, hash) = crate::files_bundle::seal_mounts_to_bundle(&self.home, mounts)?;
+        self.mount_files_bundle(node, hash)?;
+        Ok(hash)
+    }
+
+    /// Attaches an already-sealed content-addressed `.fbundle` (`bundle_hash`)
+    /// to `node`'s `virtio-fs` `/files` subtree via a step-pinned
+    /// [`FaultKind::MountFiles`].
+    pub fn mount_files_bundle(&mut self, node: &str, bundle_hash: [u8; 32]) -> Result<()> {
+        let idx = self.node_index(node)?;
+        self.apply_interactive_fault(FaultKind::MountFiles {
+            node: idx,
+            bundle_hash,
+        })
+    }
+
+    /// Queries the exact deterministic `virtio-fs` `/files` read set and active
+    /// mounted bundle hash for every node with `/files` enabled.
+    #[allow(
+        clippy::type_complexity,
+        reason = "node-name map to (FuseReadSet, optional bundle hash)"
+    )]
+    pub fn virtio_fs_states(
+        &mut self,
+    ) -> Result<BTreeMap<String, (falsim_vmm::virtio_fs::FuseReadSet, Option<[u8; 32]>)>> {
+        let states = self.cluster.virtio_fs_states()?;
+        let mut out = BTreeMap::new();
+        for (idx, st) in states.into_iter().enumerate() {
+            if let Some(pair) = st {
+                out.insert(self.node_names[idx].clone(), pair);
+            }
+        }
+        Ok(out)
     }
 
     /// Returns I/O and power-loss durability statistics for `node`'s paravirtual
@@ -4862,6 +4953,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
             virtio_fast_path: false,
             fast_restart: false,
             root_blk: false,
+            files_bundle: None,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),
                 initrd: PathBuf::from("/tmp/fake-initrd"),
@@ -4904,6 +4996,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
                     net: None,
                     disk_mount: None,
                     root_blk: false,
+                    virtio_mounts: Vec::new(),
                 },
             },
         })

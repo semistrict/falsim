@@ -927,11 +927,11 @@ impl Machine {
             self.checkpoints.dirty_log_synced = false;
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
-            if let Some(saved) = d.virtio.fs.as_ref() {
-                *vfs = saved.clone();
-            } else {
-                vfs.reset();
-            }
+            crate::virtio_fs::restore_live_from_snapshot(
+                vfs,
+                d.virtio.fs.as_ref(),
+                self.virtio_fs_bundles_dir.as_deref(),
+            )?;
         }
         if let Some(vsock) = self.virtio_vsock.as_mut() {
             if let Some(snap) = d.virtio.vsock.as_ref() {

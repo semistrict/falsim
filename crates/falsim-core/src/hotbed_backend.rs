@@ -185,6 +185,12 @@ pub fn explore_via_hotbed(
     repro_out: Option<&Path>,
     mut on_progress: impl FnMut(&HotbedProgressEvent),
 ) -> Result<ExploreReport> {
+    if let Some(node) = spec.nodes.iter().find(|n| !n.mounts.is_empty()) {
+        bail!(
+            "Hotbed remote backend does not support local host `mounts` on node {:?}; use `backend=local` or embed files into the image/spec",
+            node.name
+        );
+    }
     let base = base_url.trim_end_matches('/');
     let endpoint = format!("{base}/explore");
     let override_val = overrides.cloned().unwrap_or_default();

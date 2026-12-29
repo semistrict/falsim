@@ -15,6 +15,7 @@ import type {
   ClusterTimeResult,
   DiskFaultsConfig,
   DiskFaultsInput,
+  NodeMountSpec,
   PartitionResult,
   PathInput,
   ProbeEvent,
@@ -86,6 +87,8 @@ export interface NodeFsController {
     guestPath: string,
     opts?: { pid?: number; step?: number },
   ): Promise<Array<Record<string, unknown>>>;
+  /** Deterministically replaces this node's read-only `virtio-fs` `/files` mounts. */
+  mountFiles(mounts: readonly NodeMountSpec[]): Promise<ClusterTimeResult>;
 }
 
 export interface NodeInputController {
@@ -180,6 +183,7 @@ export class NodeHandle<TNodeName extends string = string> {
       readBytes: (guestPath, opts) => this.catBytes(guestPath, opts),
       copyToHost: (guestPath, outPath, opts) => this.catToFile(guestPath, outPath, opts),
       list: (guestPath, opts) => this.files(guestPath, opts),
+      mountFiles: (mounts) => this.mountFiles(mounts),
     };
 
     this.input = {
@@ -407,6 +411,11 @@ export class NodeHandle<TNodeName extends string = string> {
 
   async resume(): Promise<ClusterTimeResult> {
     return this.cluster.resume(this.name);
+  }
+
+  /** Deterministically replaces this node's read-only `virtio-fs` `/files` mounts. */
+  async mountFiles(mounts: readonly NodeMountSpec[]): Promise<ClusterTimeResult> {
+    return this.cluster.mountFiles(this.name, mounts);
   }
 
   async stepClock(

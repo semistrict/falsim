@@ -204,6 +204,10 @@ impl SpecExt for Spec {
             sched_fuzz_seed: None,
             root_blk,
             root_blk_hash,
+            virtio_fs_files: false,
+            virtio_fs_bundle: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_bundles_dir: None,
         })
     }
 }
@@ -3350,6 +3354,7 @@ pub(crate) mod tests {
                 net: None,
                 disk_mount: None,
                 root_blk: false,
+                virtio_mounts: Vec::new(),
             },
         }
     }

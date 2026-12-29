@@ -145,6 +145,7 @@ fn go_cluster_spec(root_dir: &Path) -> ClusterSpecFile {
         files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        mounts: Vec::new(),
     };
 
     ClusterSpecFile {
@@ -387,6 +388,7 @@ fn syscall_busypoll_yields_deterministically() {
             files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        mounts: Vec::new(),
         }],
     };
 

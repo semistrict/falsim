@@ -466,6 +466,23 @@ pub struct Job {
     /// instead of `/dev/pmem0`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub root_blk: bool,
+    /// Read-only host bind mounts exposed via `virtio-fs` (`/dev/.falsim-fs/files`)
+    /// and bind-mounted into the job's root by `falsim-init`. Absent on runs
+    /// with no `virtio-fs` mounts so legacy job JSON stays unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtio_mounts: Vec<JobVirtioMount>,
+}
+
+/// One read-only host bind mount exposed through `virtio-fs`
+/// `/dev/.falsim-fs/files`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobVirtioMount {
+    /// Normalized relative path under `/dev/.falsim-fs/files` (e.g. `"build/tests"`).
+    pub source: String,
+    /// Absolute path inside the job's root (e.g. `"/build/tests"`).
+    pub target: String,
+    /// Whether the mount point is a directory (`true`) or a regular file (`false`).
+    pub is_dir: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1304,6 +1321,7 @@ mod tests {
             net: None,
             disk_mount: None,
             root_blk: false,
+            virtio_mounts: Vec::new(),
         }
     }
 

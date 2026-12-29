@@ -37,6 +37,7 @@ const TAG_NODE_REPLACE: u8 = 19;
 const TAG_DISK_STALL: u8 = 20;
 const TAG_DISK_UNSTALL: u8 = 21;
 const TAG_DISK_ERROR: u8 = 22;
+const TAG_FILES_MOUNTED: u8 = 23;
 
 /// Direction for node-level network clogging (`FaultKind::ClogNode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +187,11 @@ pub enum NetEvent {
         io_error_ppm: u32,
         until_ns: u64,
     },
+    FilesMounted {
+        ns: u64,
+        node: usize,
+        bundle_hash: [u8; 32],
+    },
 }
 
 impl NetEvent {
@@ -213,7 +219,8 @@ impl NetEvent {
             | NetEvent::NodeReplace { ns, .. }
             | NetEvent::DiskStall { ns, .. }
             | NetEvent::DiskUnstall { ns, .. }
-            | NetEvent::DiskError { ns, .. } => ns,
+            | NetEvent::DiskError { ns, .. }
+            | NetEvent::FilesMounted { ns, .. } => ns,
         }
     }
 
@@ -547,6 +554,14 @@ fn encode_event_body(ev: &NetEvent, prev_ns: &mut u64, out: &mut Vec<u8>) {
             put_varint(out, u64::from(*io_error_ppm));
             put_varint(out, *until_ns);
         }
+        NetEvent::FilesMounted {
+            node, bundle_hash, ..
+        } => {
+            out.push(TAG_FILES_MOUNTED);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+            out.extend_from_slice(bundle_hash);
+        }
     }
 }
 
@@ -730,6 +745,17 @@ fn decode_event_body(mut s: &[u8], prev_ns: &mut u64) -> io::Result<NetEvent> {
             io_error_ppm: get_varint(&mut s)? as u32,
             until_ns: get_varint(&mut s)?,
         },
+        TAG_FILES_MOUNTED => {
+            let node = get_varint(&mut s)? as usize;
+            let hash_bytes = get_bytes(&mut s, 32)?;
+            let mut bundle_hash = [0u8; 32];
+            bundle_hash.copy_from_slice(hash_bytes);
+            NetEvent::FilesMounted {
+                ns,
+                node,
+                bundle_hash,
+            }
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

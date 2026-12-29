@@ -814,6 +814,18 @@ export class GuestSimClient {
     return this.call("signals", sinceSeq !== undefined ? { since_seq: Math.trunc(sinceSeq) } : {});
   }
 
+  /** Releases peers parked at `http://falsim/barrier/<name>` from a driver node. */
+  release(
+    name: string,
+    opts: { node?: string; body?: unknown; status?: number } = {},
+  ): Promise<{ ok: true; released: number }> {
+    const req: Record<string, unknown> = { name };
+    if (opts.node !== undefined) req.node = opts.node;
+    if (opts.body !== undefined) req.body = opts.body;
+    if (opts.status !== undefined) req.status = Math.trunc(opts.status);
+    return this.call("release", req);
+  }
+
   /** Attaches a structured JSON report (e.g. Playwright results) to this branch's ForkBranchResult. */
   report(data: unknown): Promise<{ ok: true }> {
     return this.call("report", { data });

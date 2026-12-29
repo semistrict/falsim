@@ -20,7 +20,6 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { chromium } from "@playwright/test";
 import { sim } from "falsim/guest";
-import { loginToUmami } from "./tests/fixtures.ts";
 
 const CDP_PORT = 9222;
 const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
@@ -341,10 +340,35 @@ async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
   });
 }
 
-async function main(): Promise<void> {
-  const [chrome] = await Promise.all([launchLocalChromium(), waitForHttp200(WAIT_URL, 180_000)]);
+async function waitForAppBarrier(timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await sim.signals();
+    const signals = Array.isArray(res.signals)
+      ? (res.signals as Array<{ node?: string; name?: string; barrier?: boolean }>)
+      : [];
+    if (signals.some((s) => s.node === "app" && s.name === "app-start" && s.barrier === true)) {
+      return;
+    }
+    await delay(50);
+  }
+  throw new Error("timed out waiting for app node to reach app-start barrier");
+}
 
-  // Log into Umami ONCE before snapshotting & forking.
+async function main(): Promise<void> {
+  // Stage 0 (`infra-ready`): boot Postgres + launch Chromium while `app` waits
+  // at `app-start` before reading `/build/app/*`. Editing app code resumes here
+  // directly without rebooting Postgres or Chromium.
+  const [chrome] = await Promise.all([launchLocalChromium(), waitForAppBarrier(60_000)]);
+  await sim.fork(["stage1"], { name: "infra-ready" });
+
+  // Stage 1 (`umami-logged-in`): release `app` to read `/build/app/start.sh`
+  // and boot Umami, then log in ONCE via `/build/setup/login.ts` without ever
+  // touching `/build/tests/*`. Editing test specs resumes here directly.
+  await sim.release("app-start", { node: "app" });
+  await waitForHttp200(WAIT_URL, 180_000);
+
+  const { loginToUmami } = await import("./setup/login.ts");
   const browser = await chromium.connectOverCDP(CDP_URL);
   try {
     const context = browser.contexts()[0] ?? (await browser.newContext());
@@ -353,13 +377,14 @@ async function main(): Promise<void> {
   } finally {
     await browser.close();
   }
+  await sim.fork(["stage2"], { name: "umami-logged-in" });
 
-  // Discover all vanilla `@playwright/test` targets while warming page cache.
+  // Stage 2 (`specs`): discover all vanilla `@playwright/test` targets in
+  // `/build/tests` and fan out one isolated CoW cluster per spec in parallel.
   const specs = discoverPlaywrightTests();
   console.log(`[setup] logged in and discovered ${specs.length} Playwright specs`);
 
-  // Whole-cluster CoW fork: each parallel child resumes with its exact spec target.
-  const forked = await sim.fork(specs, { name: "umami-logged-in" });
+  const forked = await sim.fork(specs, { name: "specs" });
   const spec = forked.branch;
 
   const { exitCode, report, stderr } = await runSinglePlaywrightSpec(spec);

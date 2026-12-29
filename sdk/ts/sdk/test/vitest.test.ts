@@ -11,6 +11,7 @@ import {
 } from "../dist/playwright.js";
 import {
   createFalsimTest,
+  leafBranches,
   registerFalsimMatchers,
   resolveFastCheck,
   resolveSnapshotCacheSpec,
@@ -268,6 +269,59 @@ describe("falsim/vitest helpers", () => {
       else process.env.HOST_MODE = prevHostMode;
       fs.rmSync(composeDir, { recursive: true, force: true });
     }
+  });
+
+  test("resolveSnapshotCacheSpec readSetValidated skips :ro directory bind mount contents and leafBranches flattens nested forks", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-rodir-cache-"));
+    tempDirs.push(dir);
+    const testsDir = path.join(dir, "tests");
+    fs.mkdirSync(testsDir, { recursive: true });
+    const specFile = path.join(testsDir, "a.spec.ts");
+    fs.writeFileSync(specFile, "export const v = 1;\n");
+    const composePath = path.join(dir, "compose.yaml");
+    fs.writeFileSync(
+      composePath,
+      "services:\n  driver:\n    image: node:22-alpine\n    volumes:\n      - ./tests:/build/tests:ro\n",
+    );
+    const cacheDir = path.join(dir, "cache");
+    const def = { compose: composePath } as never;
+
+    const strict1 = resolveSnapshotCacheSpec(def, [], { dir: cacheDir }, false);
+    const readSet1 = resolveSnapshotCacheSpec(def, [], { dir: cacheDir }, false, {
+      readSetValidated: true,
+    });
+    fs.writeFileSync(specFile, "export const v = 2;\n");
+    const strict2 = resolveSnapshotCacheSpec(def, [], { dir: cacheDir }, false);
+    const readSet2 = resolveSnapshotCacheSpec(def, [], { dir: cacheDir }, false, {
+      readSetValidated: true,
+    });
+    expect(strict1?.key).not.toBe(strict2?.key);
+    expect(readSet1?.key).toBe(readSet2?.key);
+
+    const leaves = leafBranches({
+      verdict: "passed",
+      cache_hit: true,
+      cache_stage: "umami-logged-in",
+      total_leaves: 2,
+      passed_leaves: 2,
+      failed_leaves: 0,
+      wall_ms: 10,
+      branches: [
+        {
+          index: 0,
+          depth: 1,
+          branch: "stage2",
+          verdict: "passed",
+          cluster_ns: 1,
+          wall_ms: 5,
+          children: [
+            { index: 0, depth: 2, branch: "t1", verdict: "passed", cluster_ns: 2, wall_ms: 2 },
+            { index: 1, depth: 2, branch: "t2", verdict: "passed", cluster_ns: 3, wall_ms: 3 },
+          ],
+        },
+      ],
+    });
+    expect(leaves.map((l) => l.branch)).toEqual(["t1", "t2"]);
   });
 
   test("createFalsimTest rejects isolation=restore combined with verifyReplay", () => {

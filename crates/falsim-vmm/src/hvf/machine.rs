@@ -92,6 +92,7 @@ pub struct Machine {
     pub(crate) checkpoints: checkpoint::Checkpoints,
     pub(crate) interrupt: Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
+    pub(crate) virtio_fs_bundles_dir: Option<std::path::PathBuf>,
     pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<crate::virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
@@ -224,7 +225,17 @@ impl Machine {
         let virtio_fs = (config.virtio_devices && vm.gic_enabled())
             .then_some(())
             .and(top.coverage)
-            .map(|(info, _)| crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+            .map(|(info, _)| {
+                crate::virtio_fs::init_from_config(
+                    info.addr,
+                    u64::from(info.size),
+                    config.virtio_fs_files,
+                    config.virtio_fs_bundle.as_deref(),
+                    config.virtio_fs_bundle_hash,
+                    config.virtio_fs_bundles_dir.as_deref(),
+                )
+            })
+            .transpose()?;
         let virtio_vsock = (config.virtio_devices && vm.gic_enabled())
             .then(crate::virtio_vsock::VirtioVsock::default);
         let virtio_net = (config.virtio_devices && vm.gic_enabled())
@@ -361,6 +372,7 @@ impl Machine {
             checkpoints: checkpoint::Checkpoints::default(),
             interrupt,
             virtio_fs,
+            virtio_fs_bundles_dir: config.virtio_fs_bundles_dir.clone(),
             virtio_vsock,
             virtio_net,
             virtio_gpu,
@@ -2151,6 +2163,36 @@ impl Machine {
     }
 
     /// Maps `image` into the extras slot and refreshes the HVF stage-2 mapping.
+    /// Attaches or replaces the immutable read-only `virtio-fs` `/files` tree
+    /// on this VM from a validated `.fbundle` file.
+    pub fn mount_virtio_fs_files(
+        &mut self,
+        bundle_path: &std::path::Path,
+        bundle_hash: [u8; 32],
+    ) -> Result<()> {
+        let Some(vfs) = self.virtio_fs.as_mut() else {
+            bail!("mount_virtio_fs_files requires a virtio-fs device");
+        };
+        let tree = crate::virtio_fs::load_bundle_file(bundle_path, Some(bundle_hash))?;
+        vfs.attach_files(tree);
+        Ok(())
+    }
+
+    /// Returns the deterministic FUSE read set observed on `/files`, if any.
+    pub fn virtio_fs_read_set(&self) -> Option<crate::virtio_fs::FuseReadSet> {
+        self.virtio_fs
+            .as_ref()
+            .filter(|vfs| vfs.files_enabled())
+            .map(|vfs| vfs.read_set().clone())
+    }
+
+    /// Returns the active mounted `.fbundle` hash on `/files`, if any.
+    pub fn virtio_fs_bundle_hash(&self) -> Option<[u8; 32]> {
+        self.virtio_fs
+            .as_ref()
+            .and_then(|vfs| vfs.mounted_bundle_hash())
+    }
+
     pub fn attach_extras(&mut self, image: &std::path::Path) -> Result<()> {
         let slot = self.extras.as_ref().context(
             "this run was recorded without the extras slot; record it again to use --with",
@@ -2562,6 +2604,10 @@ mod tests {
             sched_fuzz_seed: None,
             root_blk: None,
             root_blk_hash: None,
+            virtio_fs_files: false,
+            virtio_fs_bundle: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_bundles_dir: None,
         }
     }
 

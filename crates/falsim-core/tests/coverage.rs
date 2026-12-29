@@ -142,6 +142,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
             files: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+            mounts: Vec::new(),
         }],
     }
 }

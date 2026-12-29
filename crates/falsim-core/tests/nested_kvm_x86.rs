@@ -187,6 +187,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+                mounts: Vec::new(),
             },
             NodeSpecFile {
                 name: "peer".into(),
@@ -220,6 +221,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+                mounts: Vec::new(),
             },
         ],
     }
@@ -696,6 +698,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
             }],
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
+            mounts: Vec::new(),
         }],
     };
 

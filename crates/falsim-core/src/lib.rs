@@ -18,6 +18,7 @@ pub mod debug;
 pub mod debuginfod_cache;
 pub mod explore;
 pub mod export;
+pub mod files_bundle;
 pub mod forward;
 pub mod frame_strip;
 pub mod gc;

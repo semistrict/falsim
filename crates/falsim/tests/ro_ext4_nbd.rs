@@ -312,6 +312,7 @@ fn make_node(root: String, root_hash: Option<String>, disk_mib: Option<u64>, cmd
         files: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
+        mounts: Vec::new(),
     }
 }
 

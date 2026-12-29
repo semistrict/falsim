@@ -204,6 +204,13 @@ impl Home {
         self.root.join("cache").join("warm-roots")
     }
 
+    /// Content-addressed immutable read-only file bundles (`.fbundle`) served
+    /// over `virtio-fs` `/files` and referenced by cluster manifests,
+    /// `FaultKind::MountFiles`, keyframes, and snapshots (swept by `falsim gc`).
+    pub fn bundles(&self) -> PathBuf {
+        self.root.join("bundles")
+    }
+
     fn lock_file(&self) -> Result<LockFile> {
         let path = self.root.join(LOCK);
         falsim_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))

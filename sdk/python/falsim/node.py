@@ -239,6 +239,18 @@ class NodeHandle:
         """Injects raw Linux evdev ``(type, code, value)`` HID events."""
         return await self._cluster.send_hid(self.name, events)
 
+    async def mount_files(
+        self,
+        mounts: Sequence[
+            Union[
+                Tuple[Union[str, os.PathLike[str]], str],
+                Dict[str, Any],
+            ]
+        ],
+    ) -> Dict[str, Any]:
+        """Replaces this node's read-only ``virtio-fs`` ``/files`` mount bundle."""
+        return await self._cluster.mount_files(self.name, mounts)
+
     async def mouse_move(
         self, x: int, y: int, *, width: int = 1280, height: int = 720
     ) -> Dict[str, Any]:

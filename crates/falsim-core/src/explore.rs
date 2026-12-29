@@ -15576,6 +15576,7 @@ mod tests {
                 files: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
+                mounts: Vec::new(),
             }],
         };
         let src = serde_json::to_string(&spec).expect("encode spec");
@@ -17265,6 +17266,10 @@ mod tests {
                 sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
+                virtio_fs_files: false,
+                virtio_fs_bundle: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_bundles_dir: None,
             };
             ClusterConfig {
                 nodes: vec![ClusterNodeConfig {
@@ -17517,6 +17522,10 @@ mod tests {
                 sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
+                virtio_fs_files: false,
+                virtio_fs_bundle: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_bundles_dir: None,
             },
             clock_skew_ns: 0,
             clock_drift_ppm: drift_ppm,
@@ -18124,6 +18133,10 @@ mod tests {
                     sched_fuzz_seed: None,
                     root_blk: None,
                     root_blk_hash: None,
+                    virtio_fs_files: false,
+                    virtio_fs_bundle: None,
+                    virtio_fs_bundle_hash: None,
+                    virtio_fs_bundles_dir: None,
                 },
             }],
             network: NetSwitchConfig::default(),
@@ -20226,6 +20239,10 @@ mod tests {
                 fast_restart: false,
                 root_blk: None,
                 root_blk_hash: None,
+                virtio_fs_files: false,
+                virtio_fs_bundle: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_bundles_dir: None,
                 sched_fuzz_ppm: 0,
                 sched_fuzz_seed: None,
             },

@@ -175,6 +175,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def MountFiles(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.MountFilesRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def Logs(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.LogsRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.LogsResponse]') -> None:
         pass
 
@@ -534,6 +538,12 @@ class ClusterServiceBase(abc.ABC):
                 self.SendHid,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.SendHidRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/MountFiles': grpclib.const.Handler(
+                self.MountFiles,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.MountFilesRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
             ),
             '/falsim.cluster.v1.ClusterService/Logs': grpclib.const.Handler(
@@ -960,6 +970,12 @@ class ClusterServiceStub:
             channel,
             '/falsim.cluster.v1.ClusterService/SendHid',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.SendHidRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
+        )
+        self.MountFiles = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/MountFiles',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.MountFilesRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
         )
         self.Logs = grpclib.client.UnaryUnaryMethod(

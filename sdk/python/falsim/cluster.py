@@ -674,6 +674,14 @@ class Cluster:
         files: Optional[
             Dict[str, Union[str, Tuple[str, int], Dict[str, Any]]]
         ] = None,
+        mounts: Optional[
+            Sequence[
+                Union[
+                    Tuple[Union[str, os.PathLike[str]], str],
+                    Dict[str, Any],
+                ]
+            ]
+        ] = None,
         aliases: Optional[Sequence[str]] = None,
         extra_hosts: Optional[Union[Dict[str, str], Sequence[str]]] = None,
     ) -> NodeHandle:
@@ -780,6 +788,27 @@ class Cluster:
             node["nested_kvm"] = True
         if aliases:
             node["aliases"] = list(aliases)
+        if mounts:
+            mount_list: List[Dict[str, Any]] = []
+            for m in mounts:
+                if isinstance(m, tuple):
+                    src, dst = m
+                    mount_list.append(
+                        {
+                            "source": self._host_path(src),
+                            "target": str(dst),
+                            "read_only": True,
+                        }
+                    )
+                else:
+                    mount_list.append(
+                        {
+                            "source": self._host_path(m["source"]),
+                            "target": str(m["target"]),
+                            "read_only": bool(m.get("read_only", True)),
+                        }
+                    )
+            node["mounts"] = mount_list
         if extra_hosts:
             if isinstance(extra_hosts, dict):
                 node["extra_hosts"] = [f"{h}:{ip}" for h, ip in extra_hosts.items()]
@@ -1849,6 +1878,47 @@ class Cluster:
             "cluster_step": int(resp.cluster_step),
         }
 
+    async def mount_files(
+        self,
+        node: str,
+        mounts: Sequence[
+            Union[
+                Tuple[Union[str, os.PathLike[str]], str],
+                Dict[str, Any],
+            ]
+        ],
+    ) -> Dict[str, Any]:
+        """Deterministically replaces a node's read-only ``virtio-fs`` ``/files``
+        mount bundle (recorded as ``FaultKind::MountFiles`` for replay)."""
+        msgs = []
+        for m in mounts:
+            if isinstance(m, tuple):
+                src, dst = m
+                msgs.append(
+                    cluster_pb2.HostMountMsg(
+                        source=self._host_path(src),
+                        target=str(dst),
+                        read_only=True,
+                    )
+                )
+            else:
+                msgs.append(
+                    cluster_pb2.HostMountMsg(
+                        source=self._host_path(m["source"]),
+                        target=str(m["target"]),
+                        read_only=bool(m.get("read_only", True)),
+                    )
+                )
+        resp = await self._grpc.invoke(
+            lambda s: s.MountFiles(
+                cluster_pb2.MountFilesRequest(node=node, mounts=msgs)
+            )
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+        }
+
     async def mouse_move(
         self, node: str, x: int, y: int, *, width: int = 1280, height: int = 720
     ) -> Dict[str, Any]:
@@ -2309,6 +2379,12 @@ class Cluster:
                 spec_dict = self.to_spec(
                     mem_mib=mem_mib, cores=cores, max_virtual_ms=max_virtual_ms
                 )
+            for node_entry in spec_dict.get("nodes", []):
+                if isinstance(node_entry, dict) and node_entry.get("mounts"):
+                    raise ClusterError(
+                        "local host `mounts` are not supported with backend='hotbed'; "
+                        "use backend='local'"
+                    )
             opts: Dict[str, Any] = {}
             if seed is not None:
                 opts["seed"] = int(seed)
@@ -2452,6 +2528,19 @@ class Cluster:
                     node["disk_image"] = _rebase_relative_path(
                         node["disk_image"], base_dir
                     )
+                if isinstance(node.get("mounts"), list):
+                    rebased_mounts: List[Dict[str, Any]] = []
+                    for m in node["mounts"]:
+                        if isinstance(m, dict):
+                            mc = dict(m)
+                            if isinstance(mc.get("source"), str):
+                                mc["source"] = _rebase_relative_path(
+                                    mc["source"], base_dir
+                                )
+                            rebased_mounts.append(mc)
+                        else:
+                            rebased_mounts.append(m)
+                    node["mounts"] = rebased_mounts
             staged_nodes.append(node)
 
         staged_name = (
@@ -3099,6 +3188,13 @@ class Cluster:
                     "spec corpus_in and corpus_out are not yet supported with backend='hotbed'; "
                     "use backend='local'"
                 )
+            if isinstance(spec_dict, dict):
+                for node_entry in spec_dict.get("nodes", []):
+                    if isinstance(node_entry, dict) and node_entry.get("mounts"):
+                        raise ClusterError(
+                            "local host `mounts` are not supported with backend='hotbed'; "
+                            "use backend='local'"
+                        )
             return await hb.explore(
                 req_payload["spec"],
                 req_payload["options"],
