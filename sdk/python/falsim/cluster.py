@@ -1300,6 +1300,20 @@ class Cluster:
             "boot_count": int(resp.boot_count),
         }
 
+    async def replace_node(self, node: str) -> Dict[str, Any]:
+        """Permanently replaces ``node``: kills it if running, wipes its
+        persistent virtual disk to a fresh empty disk of the same capacity,
+        increments its incarnation counter, and boots a fresh replacement VM."""
+        resp = await self._grpc.invoke(
+            lambda s: s.ReplaceNode(cluster_pb2.NodeRequest(node=node))
+        )
+        return {
+            "cluster_ns": int(resp.cluster_ns),
+            "cluster_step": int(resp.cluster_step),
+            "boot_count": int(resp.boot_count),
+            "incarnation": int(resp.incarnation),
+        }
+
     async def disk_stats(self, node: str) -> Optional[Dict[str, Any]]:
         """Returns I/O and power-loss cache statistics for ``node``'s paravirtual
         disk (``/dev/rwd0``), or ``None`` if no disk was attached."""

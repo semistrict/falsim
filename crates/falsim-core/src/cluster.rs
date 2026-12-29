@@ -66,6 +66,7 @@ const CKF_VERSION_V10: u32 = 10;
 const CKF_VERSION_V11: u32 = 11;
 const CKF_VERSION_V12: u32 = 12;
 const CKF_VERSION_V13: u32 = 13;
+const CKF_VERSION_V14: u32 = 14;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
@@ -83,9 +84,11 @@ const CKF_VERSION_V13: u32 = 13;
 /// carries explicitly. 13: v12 followed by [`ClusterNestedStateExtension`]
 /// carrying optional per-node x86_64 `kvm_nested_state` blobs. 14: v13
 /// followed by [`ClusterRootBlkExtension`] carrying optional per-node
-/// read-only root `virtio-blk` snapshots. Unshipped dev versions 5 and 6 are
-/// rejected fail-closed.
-const CKF_VERSION: u32 = 14;
+/// read-only root `virtio-blk` snapshots. 15: v14 followed by
+/// [`ClusterIncarnationExtension`] carrying per-node permanent replacement
+/// incarnation counters. Unshipped dev versions 5 and 6 are rejected
+/// fail-closed.
+const CKF_VERSION: u32 = 15;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -433,6 +436,43 @@ pub(crate) fn restore_root_blk_ext(
     Ok(())
 }
 
+/// Out-of-band per-node permanent replacement incarnation counters appended in
+/// `.ckf` v15 and saved cluster snapshot v15 so v3..v14 files keep their exact
+/// bincode layout.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterIncarnationExtension {
+    pub(crate) node_incarnations: Vec<u32>,
+}
+
+pub(crate) fn extract_incarnation_ext(ckf: &ClusterKeyframe) -> ClusterIncarnationExtension {
+    ClusterIncarnationExtension {
+        node_incarnations: ckf.nodes.iter().map(|n| n.incarnation).collect(),
+    }
+}
+
+pub(crate) fn restore_incarnation_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterIncarnationExtension,
+) -> Result<()> {
+    if ext.node_incarnations.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe incarnation extension has {} nodes, expected {}",
+            ext.node_incarnations.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, (node, inc)) in ckf
+        .nodes
+        .iter_mut()
+        .zip(ext.node_incarnations)
+        .enumerate()
+    {
+        node.incarnation = inc;
+        ckf.switch.control.set_node_incarnation(i, inc);
+    }
+    Ok(())
+}
+
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `FALSIM_CLUSTER_PARALLEL=0` to run the exact same
 /// deterministic lookahead schedule sequentially on one thread).
@@ -634,6 +674,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&bincode::serialize(&extract_branch_ext(ckf)?)?);
     out.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(ckf))?);
+    out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(ckf))?);
     Ok(out)
 }
 
@@ -718,7 +759,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION | CKF_VERSION_V13 | CKF_VERSION_V12 | CKF_VERSION_V11 => {
+        CKF_VERSION | CKF_VERSION_V14 | CKF_VERSION_V13 | CKF_VERSION_V12 | CKF_VERSION_V11 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = if version >= CKF_VERSION_V12 {
@@ -730,19 +771,26 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             };
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
-            let (branch_ext, nested_ext, root_blk_ext) = if version == CKF_VERSION {
+            let (branch_ext, nested_ext, root_blk_ext, inc_ext) = if version == CKF_VERSION {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension = bincode::deserialize_from(&mut rest)?;
+                let inc_ext: ClusterIncarnationExtension = bincode_deserialize_exact(rest)?;
+                (branch_ext, Some(nested_ext), Some(root_blk_ext), Some(inc_ext))
+            } else if version == CKF_VERSION_V14 {
                 let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
                 let nested_ext: ClusterNestedStateExtension =
                     bincode::deserialize_from(&mut rest)?;
                 let root_blk_ext: ClusterRootBlkExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, Some(nested_ext), Some(root_blk_ext))
+                (branch_ext, Some(nested_ext), Some(root_blk_ext), None)
             } else if version == CKF_VERSION_V13 {
                 let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
                 let nested_ext: ClusterNestedStateExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, Some(nested_ext), None)
+                (branch_ext, Some(nested_ext), None, None)
             } else {
                 let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, None, None)
+                (branch_ext, None, None, None)
             };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
@@ -758,6 +806,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             }
             if let Some(root_blk_ext) = root_blk_ext {
                 restore_root_blk_ext(&mut ckf, root_blk_ext)?;
+            }
+            if let Some(inc_ext) = inc_ext {
+                restore_incarnation_ext(&mut ckf, inc_ext)?;
             }
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
@@ -1130,6 +1181,7 @@ pub(crate) fn convert_v3_keyframe(
             boot_cluster_ns: ln.boot_cluster_ns,
             local_base_ns: ln.local_base_ns,
             boot_count: ln.boot_count,
+            incarnation: 0,
             step_base: ln.step_base,
             exited: ln.exited,
             paused: ln.paused,
@@ -1545,6 +1597,20 @@ pub(crate) fn validate_manifest_and_collect_images(
     let mut images = Vec::new();
     for node in &manifest.nodes {
         parse_role(Some(&node.role))?;
+        if node.root_blk != node.spec.job.root_blk {
+            bail!(
+                "cluster node {:?} manifest root_blk ({}) disagrees with spec.job.root_blk ({})",
+                node.name,
+                node.root_blk,
+                node.spec.job.root_blk
+            );
+        }
+        if node.root_blk && node.spec.image.is_none() {
+            bail!(
+                "cluster node {:?} manifest enables root_blk without spec.image",
+                node.name
+            );
+        }
         if let Some(img) = &node.spec.image {
             images.push(img.clone());
         }
@@ -1709,6 +1775,7 @@ impl PreparedClusterTemplate {
                 heal_prob_ppm: n.heal_prob_ppm,
                 crash_prob_ppm: n.crash_prob_ppm,
                 restart_prob_ppm: n.restart_prob_ppm,
+                replace_prob_ppm: n.replace_prob_ppm,
                 max_crashed: n.max_crashed,
                 eligible_nodes,
                 clog_prob_ppm: n.clog_prob_ppm,
@@ -1941,6 +2008,14 @@ fn resolve_root_image(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+
+    if falsim_vmm::ro_block::is_cladefs_snap_uri(root) {
+        bail!(
+            "root {} uses a cladefs-snap:// URI, which requires Hotbed L0 resolution \
+             (pass --backend hotbed or run via `hotbed falsim`)",
+            root.display()
+        );
+    }
 
     if falsim_vmm::ro_block::is_nbd_unix_uri(root) {
         let raw = root
@@ -2295,6 +2370,16 @@ pub fn prepare_cluster(
                     .with_context(|| format!("restart fault references unknown node {name:?}"))?;
                 FaultKind::Restart { node: i }
             }
+            "replace_node" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("replace_node fault requires `node = \"...\"`")?;
+                let &i = name_to_idx.get(name).with_context(|| {
+                    format!("replace_node fault references unknown node {name:?}")
+                })?;
+                FaultKind::ReplaceNode { node: i }
+            }
             other => bail!("unknown fault kind {other:?}"),
         };
         faults.push(ScheduledFault {
@@ -2330,6 +2415,7 @@ pub fn prepare_cluster(
                 heal_prob_ppm: n.heal_prob_ppm,
                 crash_prob_ppm: n.crash_prob_ppm,
                 restart_prob_ppm: n.restart_prob_ppm,
+                replace_prob_ppm: n.replace_prob_ppm,
                 max_crashed: n.max_crashed,
                 eligible_nodes,
                 clog_prob_ppm: n.clog_prob_ppm,
@@ -2473,7 +2559,7 @@ pub fn prepare_cluster(
             let (img, hash, bins) = resolve_nix_packages(home, &merged_pkgs, &mut nix_cache)?;
             (Some(img), Some(hash), Root::Store, bins, false)
         } else if let Some(p) = &n.root {
-            let resolved = if falsim_vmm::ro_block::is_nbd_unix_uri(p) || p.is_absolute() {
+            let resolved = if falsim_vmm::ro_block::is_root_uri(p) || p.is_absolute() {
                 p.clone()
             } else {
                 spec_dir.join(p)
@@ -3107,10 +3193,13 @@ impl ClusterObserver for ClusterRecorder {
     }
 
     fn net_event(&mut self, event: &NetEvent) {
-        if let NetEvent::NodeRestart { node, .. } = event
-            && let Some(marks) = self.init_marks.get_mut(*node)
-        {
-            *marks = falsim_trace::InitMarks::default();
+        if let NetEvent::NodeRestart { node, .. } | NetEvent::NodeReplace { node, .. } = event {
+            if let Some(marks) = self.init_marks.get_mut(*node) {
+                *marks = falsim_trace::InitMarks::default();
+            }
+            if let Some(st) = self.statuses.get_mut(*node) {
+                *st = None;
+            }
         }
         if let Err(e) = self.net_log.record(event) {
             self.error.get_or_insert(e.into());
@@ -3918,6 +4007,7 @@ impl ClusterRun {
                 steps: no.steps,
                 local_ns: no.local_ns,
                 boot_count: no.boot_count,
+                incarnation: no.incarnation,
                 status,
                 verdict: node_verdict,
             });
@@ -3947,6 +4037,7 @@ impl ClusterRun {
             partitions: outcome.net_stats.partitions,
             crashes: outcome.net_stats.crashes,
             restarts: outcome.net_stats.restarts,
+            replacements: outcome.replacements,
         });
         manifest.verdict = verdict;
         manifest.trace_hash = Some(hasher.finalize().to_hex().to_string());
@@ -5647,6 +5738,18 @@ fn fingerprint_net_event(event: &NetEvent) -> u64 {
             h = fnv_u64(h, *partial_flushed);
             h = fnv_u64(h, *torn_sectors);
         }
+        NetEvent::NodeReplace {
+            ns,
+            node,
+            boot_count,
+            incarnation,
+        } => {
+            h = fnv_u64(h, 19);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            h = fnv_u64(h, u64::from(*boot_count));
+            h = fnv_u64(h, u64::from(*incarnation));
+        }
     }
     h
 }
@@ -5706,6 +5809,15 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
         NetEvent::NodeRestart {
             node, boot_count, ..
         } => (format!("restart node{node} (boot {boot_count})"), None),
+        NetEvent::NodeReplace {
+            node,
+            boot_count,
+            incarnation,
+            ..
+        } => (
+            format!("replace node{node} (boot {boot_count}, inc {incarnation})"),
+            None,
+        ),
         NetEvent::LinkUpdated {
             from,
             to,
@@ -6058,6 +6170,21 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 if let Some(marks) = self.init_marks.get_mut(*node) {
                     *marks = falsim_trace::InitMarks::default();
                 }
+                if let Some(st) = self.statuses.get_mut(*node) {
+                    *st = None;
+                }
+                self.lifecycle_resets
+                    .push((*ns, *node, LifecycleResetKind::Restart));
+            }
+            NetEvent::NodeReplace { ns, node, .. } => {
+                if let Some(marks) = self.init_marks.get_mut(*node) {
+                    *marks = falsim_trace::InitMarks::default();
+                }
+                if let Some(st) = self.statuses.get_mut(*node) {
+                    *st = None;
+                }
+                self.lifecycle_resets
+                    .push((*ns, *node, LifecycleResetKind::Crash));
                 self.lifecycle_resets
                     .push((*ns, *node, LifecycleResetKind::Restart));
             }
@@ -6960,6 +7087,18 @@ pub fn format_net_event(event: &NetEvent, names: &[String]) -> String {
             name(*node),
             boot_count
         ),
+        NetEvent::NodeReplace {
+            ns,
+            node,
+            boot_count,
+            incarnation,
+        } => format!(
+            "{:>10.3}ms  REPLACE  {} (boot #{}, inc #{})",
+            *ns as f64 / 1_000_000.0,
+            name(*node),
+            boot_count,
+            incarnation
+        ),
         NetEvent::LinkUpdated {
             ns,
             from,
@@ -7365,6 +7504,7 @@ mod keyframe_file_tests {
                 boot_cluster_ns: 0,
                 local_base_ns: 0,
                 boot_count: 2,
+                incarnation: 0,
                 step_base: 3,
                 exited: false,
                 paused: false,
@@ -7955,6 +8095,80 @@ mod keyframe_file_tests {
         let bad_barrier_bytes = encode_keyframe(&bad_barrier).expect("encode bad barrier");
         assert!(decode_keyframe(&bad_barrier_bytes).is_err());
         assert!(decode_keyframe_live_assets(&bad_barrier_bytes).is_err());
+
+        // v15 round-trips per-node incarnation counters, legacy v14 decodes cleanly
+        // with incarnation 0, and malformed v15 incarnation extensions fail closed
+        // identically in both decode_keyframe and GC.
+        let mut v15_kf = v14_kf.clone();
+        v15_kf.nodes[0].incarnation = 3;
+        v15_kf.switch.control.set_node_incarnation(0, 3);
+        let v15_bytes = encode_keyframe(&v15_kf).expect("encode v15");
+        let back_v15 = decode_keyframe(&v15_bytes).expect("decode v15");
+        assert_eq!(back_v15.nodes[0].incarnation, 3);
+        assert_eq!(back_v15.switch.control.node_incarnations().get(&0), Some(&3));
+        decode_keyframe_live_assets(&v15_bytes).expect("gc accepts valid v15");
+
+        let mut v14_legacy = CKF_MAGIC.to_vec();
+        v14_legacy.extend_from_slice(&CKF_VERSION_V14.to_le_bytes());
+        v14_legacy.extend_from_slice(&bincode::serialize(&v14_kf).expect("v14 body"));
+        v14_legacy.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v14 carries"),
+        );
+        v14_legacy.extend_from_slice(&bincode::serialize(&None::<String>).expect("v14 sc"));
+        v14_legacy.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v14_kf)).expect("v14 virtio"),
+        );
+        v14_legacy.extend_from_slice(
+            &bincode::serialize(&extract_branch_ext(&v14_kf).expect("v14 branch"))
+                .expect("v14 branch enc"),
+        );
+        v14_legacy.extend_from_slice(
+            &bincode::serialize(&extract_nested_state_ext(&v14_kf)).expect("v14 nested"),
+        );
+        v14_legacy.extend_from_slice(
+            &bincode::serialize(&extract_root_blk_ext(&v14_kf)).expect("v14 root_blk"),
+        );
+        let back_v14_legacy = decode_keyframe(&v14_legacy).expect("decode legacy v14");
+        assert_eq!(back_v14_legacy.nodes[0].incarnation, 0);
+        decode_keyframe_live_assets(&v14_legacy).expect("gc accepts valid legacy v14");
+
+        // Restore-vs-GC rejection parity on truncated, trailing-garbage, and
+        // count-mismatched ClusterIncarnationExtension.
+        let trunc_v15 = &v15_bytes[..v15_bytes.len() - 1];
+        assert!(decode_keyframe(trunc_v15).is_err());
+        assert!(decode_keyframe_live_assets(trunc_v15).is_err());
+
+        let mut trail_v15 = v15_bytes.clone();
+        trail_v15.push(0x42);
+        assert!(decode_keyframe(&trail_v15).is_err());
+        assert!(decode_keyframe_live_assets(&trail_v15).is_err());
+
+        let mut mismatch_v15 = CKF_MAGIC.to_vec();
+        mismatch_v15.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        mismatch_v15.extend_from_slice(&bincode::serialize(&v14_kf).expect("v15 body"));
+        mismatch_v15.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v15 carries"),
+        );
+        mismatch_v15.extend_from_slice(&bincode::serialize(&None::<String>).expect("v15 sc"));
+        mismatch_v15.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v14_kf)).expect("v15 virtio"),
+        );
+        mismatch_v15.extend_from_slice(
+            &bincode::serialize(&extract_branch_ext(&v14_kf).expect("v15 branch"))
+                .expect("v15 branch enc"),
+        );
+        mismatch_v15.extend_from_slice(
+            &bincode::serialize(&extract_nested_state_ext(&v14_kf)).expect("v15 nested"),
+        );
+        mismatch_v15.extend_from_slice(
+            &bincode::serialize(&extract_root_blk_ext(&v14_kf)).expect("v15 root_blk"),
+        );
+        let bad_inc_ext = ClusterIncarnationExtension {
+            node_incarnations: vec![1, 2],
+        };
+        mismatch_v15.extend_from_slice(&bincode::serialize(&bad_inc_ext).expect("bad inc"));
+        assert!(decode_keyframe(&mismatch_v15).is_err());
+        assert!(decode_keyframe_live_assets(&mismatch_v15).is_err());
 
         // Mismatched node_count in switch_config fails both restore and GC.
         let mut bad = kf.clone();
@@ -8896,6 +9110,7 @@ mod keyframe_file_tests {
                 boot_cluster_ns: 0,
                 local_base_ns: 0,
                 boot_count,
+                incarnation: 0,
                 step_base: 0,
                 exited: false,
                 paused: false,
@@ -9353,5 +9568,112 @@ mod keyframe_file_tests {
         let v6 = parse_extra_host_entry("n1", "v6.local:::1").unwrap_err();
         assert!(v6.to_string().contains("IPv6"));
         assert!(parse_extra_host_entry("n1", "bad name:10.0.0.1").is_err());
+    }
+
+    #[test]
+    fn cluster_id_preserves_legacy_replace_zero_and_distinguishes_heterogeneous_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-mixed-id-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let kernel = dir.join("Image");
+        let initrd = dir.join("initrd");
+        fs::write(&kernel, b"fake-kernel").unwrap();
+        fs::write(&initrd, b"fake-initrd").unwrap();
+        let guest = Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        };
+
+        // Two distinct dummy .erofs images representing build N and build N+1.
+        let img_v1 = dir.join("v1.erofs");
+        let img_v2 = dir.join("v2.erofs");
+        let mut b1 = vec![0u8; 4096];
+        b1[1024..1028].copy_from_slice(&0xe0f5_e1e2u32.to_le_bytes());
+        b1[2048] = 1;
+        let mut b2 = vec![0u8; 4096];
+        b2[1024..1028].copy_from_slice(&0xe0f5_e1e2u32.to_le_bytes());
+        b2[2048] = 2;
+        fs::write(&img_v1, &b1).unwrap();
+        fs::write(&img_v2, &b2).unwrap();
+
+        let make_spec = |r1: &Path, r2: &Path, replace_ppm: u32| -> ClusterSpecFile {
+            let mut v = serde_json::json!({
+                "name": "mixed-ver",
+                "mem_mib": 128,
+                "cores": 1,
+                "stop_when": "all",
+                "max_virtual_ms": 5000,
+                "nemesis": {
+                    "tick_ms": 100,
+                    "partition_prob_ppm": 50000,
+                    "heal_prob_ppm": 100000,
+                    "crash_prob_ppm": 25000,
+                    "restart_prob_ppm": 100000,
+                    "replace_prob_ppm": replace_ppm,
+                    "max_crashed": 1
+                },
+                "nodes": [
+                    { "name": "host-a", "root": r1.display().to_string(), "command": ["/bin/true"] },
+                    { "name": "host-b", "root": r2.display().to_string(), "command": ["/bin/true"] }
+                ]
+            });
+            if replace_ppm == 0 {
+                v["nemesis"].as_object_mut().unwrap().remove("replace_prob_ppm");
+            }
+            serde_json::from_value(v).expect("parse mixed spec")
+        };
+
+        let opts = ClusterRunOptions {
+            epoch: Some(1_700_000_000),
+            nemesis_enabled: true,
+            ..ClusterRunOptions::default()
+        };
+        let s_same = make_spec(&img_v1, &img_v1, 0);
+        let s_mixed = make_spec(&img_v1, &img_v2, 0);
+        let s_swapped = make_spec(&img_v2, &img_v1, 0);
+        let s_replace = make_spec(&img_v1, &img_v1, 50_000);
+
+        let p_same = prepare_cluster(&home, &guest, &s_same, &dir, "{}", &opts).unwrap();
+        let p_mixed = prepare_cluster(&home, &guest, &s_mixed, &dir, "{}", &opts).unwrap();
+        let p_swapped = prepare_cluster(&home, &guest, &s_swapped, &dir, "{}", &opts).unwrap();
+        let p_replace = prepare_cluster(&home, &guest, &s_replace, &dir, "{}", &opts).unwrap();
+
+        let net_same_str = p_same.manifest.network_json.to_string();
+        let net_rep_str = p_replace.manifest.network_json.to_string();
+        assert!(
+            !net_same_str.contains("replace_prob_ppm"),
+            "replace_prob_ppm == 0 must be omitted from network_json to preserve legacy cluster IDs: {net_same_str}"
+        );
+        assert!(net_rep_str.contains("\"replace_prob_ppm\":50000"));
+        assert_ne!(p_same.manifest.id, p_replace.manifest.id, "replace_prob_ppm > 0 must change cluster ID");
+        assert_ne!(p_same.manifest.id, p_mixed.manifest.id, "mixed per-node roots must change cluster ID");
+        assert_ne!(p_mixed.manifest.id, p_swapped.manifest.id, "swapping per-node roots must change cluster ID");
+
+        // cladefs-snap:// must not have spec_dir prepended and must fail locally with actionable guidance.
+        let snap_err = resolve_root_image(&home, Path::new("cladefs-snap://fsnap-123"), None)
+            .unwrap_err();
+        assert!(
+            snap_err.to_string().contains("cladefs-snap://")
+                && snap_err.to_string().contains("hotbed"),
+            "unexpected cladefs-snap local error: {snap_err}"
+        );
+
+        // validate_manifest_and_collect_images must reject mismatched root_blk or root_blk without spec.image.
+        let mut bad_mismatch = p_mixed.manifest.clone();
+        bad_mismatch.nodes[0].root_blk = !bad_mismatch.nodes[0].spec.job.root_blk;
+        assert!(validate_manifest_and_collect_images(&bad_mismatch).is_err());
+
+        let mut bad_no_img = p_mixed.manifest.clone();
+        bad_no_img.nodes[0].root_blk = true;
+        bad_no_img.nodes[0].spec.job.root_blk = true;
+        bad_no_img.nodes[0].spec.image = None;
+        assert!(validate_manifest_and_collect_images(&bad_no_img).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

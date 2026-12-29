@@ -36,6 +36,7 @@ class Nemesis:
     heal_prob_ppm: int = 250_000
     crash_prob_ppm: int = 100_000
     restart_prob_ppm: int = 300_000
+    replace_prob_ppm: int = 0
     max_crashed: int = 1
     clog_prob_ppm: int = 0
     pause_prob_ppm: int = 0
@@ -58,6 +59,8 @@ class Nemesis:
             "pause_prob_ppm": self.pause_prob_ppm,
             "protect_nodes": list(self.protect_nodes),
         }
+        if self.replace_prob_ppm:
+            d["replace_prob_ppm"] = int(self.replace_prob_ppm)
         if self.asymmetric_partition_prob_ppm:
             d["asymmetric_partition_prob_ppm"] = int(self.asymmetric_partition_prob_ppm)
         if self.clock_step_prob_ppm:

@@ -137,6 +137,11 @@ pub struct ControlPlaneState {
     /// payload so legacy `.ckf` and saved cluster snapshots decode cleanly.
     #[serde(skip)]
     pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
+    /// Out-of-band permanent node replacement incarnation counters (`node_idx ->
+    /// incarnation`, omitted when 0), skipped from the v3..v14 bincode payload
+    /// so legacy `.ckf` and saved cluster snapshots decode cleanly.
+    #[serde(skip)]
+    pub(crate) node_incarnations: BTreeMap<usize, u32>,
 }
 
 impl ControlPlaneState {
@@ -149,6 +154,26 @@ impl ControlPlaneState {
     /// versioned cluster envelope.
     pub fn set_vsock_barriers(&mut self, barriers: BTreeMap<(usize, u64), String>) {
         self.vsock_barriers = barriers;
+    }
+
+    /// Non-zero permanent replacement incarnations keyed by node index.
+    pub fn node_incarnations(&self) -> &BTreeMap<usize, u32> {
+        &self.node_incarnations
+    }
+
+    /// Replaces the out-of-band node incarnation map after decoding a versioned
+    /// cluster envelope.
+    pub fn set_node_incarnations(&mut self, incarnations: BTreeMap<usize, u32>) {
+        self.node_incarnations = incarnations;
+    }
+
+    /// Updates a single node's permanent replacement incarnation counter.
+    pub fn set_node_incarnation(&mut self, node: usize, incarnation: u32) {
+        if incarnation == 0 {
+            self.node_incarnations.remove(&node);
+        } else {
+            self.node_incarnations.insert(node, incarnation);
+        }
     }
 }
 
@@ -241,6 +266,18 @@ impl ControlPlane {
 
     pub(crate) fn buggify_enabled(&self) -> bool {
         self.state.buggify_enabled
+    }
+
+    pub(crate) fn set_node_incarnation(&mut self, node: usize, incarnation: u32) {
+        self.state.set_node_incarnation(node, incarnation);
+    }
+
+    pub(crate) fn node_incarnation(&self, node: usize) -> u32 {
+        self.state
+            .node_incarnations
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(crate) fn legacy_buggify_sites(&self) -> &BTreeMap<String, bool> {
@@ -966,7 +1003,7 @@ impl ControlPlane {
             if i > 0 {
                 peers.push(',');
             }
-            peers.push_str(&format_node_meta_obj(n));
+            peers.push_str(&format_node_meta_obj(n, self.node_incarnation(i)));
         }
         peers.push(']');
         let mut out = format!(
@@ -976,6 +1013,10 @@ impl ControlPlane {
             ctrl_ip_str,
             self.state.buggify_enabled,
         );
+        let src_incarnation = self.node_incarnation(src_node);
+        if src_incarnation > 0 {
+            out.push_str(&format!(r#","incarnation":{src_incarnation}"#));
+        }
         if let Some(m) = node {
             if let Some(z) = &m.zone {
                 out.push_str(&format!(r#","zone":"{}""#, json_escape(z)));
@@ -992,12 +1033,15 @@ impl ControlPlane {
     }
 }
 
-fn format_node_meta_obj(n: &ControlNodeMeta) -> String {
+fn format_node_meta_obj(n: &ControlNodeMeta, incarnation: u32) -> String {
     let mut s = format!(
         r#"{{"name":"{}","ip":"{}""#,
         json_escape(&n.name),
         json_escape(&n.ip)
     );
+    if incarnation > 0 {
+        s.push_str(&format!(r#","incarnation":{incarnation}"#));
+    }
     if let Some(z) = &n.zone {
         s.push_str(&format!(r#","zone":"{}""#, json_escape(z)));
     }

@@ -135,6 +135,11 @@ pub const HDR_EDGE_PAUSES: usize = 104;
 /// on cold edges `count <= 4`, decaying on warm/hot loops and skipping
 /// saturated edges `count == 255`).
 pub const HDR_EDGE_PAUSE_MODE: usize = 112;
+/// Permanent node replacement incarnation counter, `u32` (`0` on initial boot
+/// and ordinary crash-restarts; incremented by 1 on each `FaultKind::ReplaceNode`).
+/// Only written by the monitor when non-zero so legacy recordings keep
+/// identical zero bytes at this offset.
+pub const HDR_NODE_INCARNATION: usize = 116;
 /// Number of zero-exit semantic state slots in the coverage region header.
 /// Guests tag distributed protocol phases (for example Draining, Fencing,
 /// Leader, Recovering) via `falsim_sdk::state_tag(slot, value)` with a plain
@@ -1464,6 +1469,18 @@ pub fn edge_pause_mode(region: &[u8]) -> u32 {
         return 0;
     }
     u32_at(region, HDR_EDGE_PAUSE_MODE)
+}
+
+/// Reads `HDR_NODE_INCARNATION` from an initialized coverage `region` (`0` on
+/// initial boot and ordinary crash-restarts; bumped on `FaultKind::ReplaceNode`).
+pub fn node_incarnation(region: &[u8]) -> u32 {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return 0;
+    }
+    u32_at(region, HDR_NODE_INCARNATION)
 }
 
 /// Returns `true` when guest code reads counter bytes for control-flow

@@ -78,6 +78,7 @@ pub enum BranchFault {
     UnclogAll,
     Crash { node: usize },
     Restart { node: usize },
+    ReplaceNode { node: usize },
     StepClock { node: usize, delta_ns: u64 },
     SetClockDrift { node: usize, drift_ppm: i32 },
     SetEdgePause { ppm: u32, adaptive: bool },
@@ -103,6 +104,7 @@ impl BranchFault {
             BranchFault::UnclogAll => FaultKind::UnclogAll,
             BranchFault::Crash { node } => FaultKind::Crash { node: *node },
             BranchFault::Restart { node } => FaultKind::Restart { node: *node },
+            BranchFault::ReplaceNode { node } => FaultKind::ReplaceNode { node: *node },
             BranchFault::StepClock { node, delta_ns } => FaultKind::StepClock {
                 node: *node,
                 delta_ns: *delta_ns,
@@ -140,6 +142,7 @@ impl BranchFault {
             FaultKind::UnclogAll => Some(BranchFault::UnclogAll),
             FaultKind::Crash { node } => Some(BranchFault::Crash { node: *node }),
             FaultKind::Restart { node } => Some(BranchFault::Restart { node: *node }),
+            FaultKind::ReplaceNode { node } => Some(BranchFault::ReplaceNode { node: *node }),
             FaultKind::StepClock { node, delta_ns } => Some(BranchFault::StepClock {
                 node: *node,
                 delta_ns: *delta_ns,
@@ -4797,6 +4800,7 @@ enum MutOp {
     Pause,
     Clog,
     Crash,
+    ReplaceNode,
     ClockStep,
     ClockDrift,
     FlipBuggify,
@@ -5777,6 +5781,9 @@ impl<'a> Search<'a> {
             if nem.crash_prob_ppm > 0 && nem.max_crashed > 0 {
                 ops.push(MutOp::Crash);
             }
+            if nem.replace_prob_ppm > 0 && nem.max_crashed > 0 {
+                ops.push(MutOp::ReplaceNode);
+            }
             if nem.clock_step_prob_ppm > 0 {
                 ops.push(MutOp::ClockStep);
             }
@@ -6062,6 +6069,10 @@ impl<'a> Search<'a> {
                 MutOp::Crash if !eligible.is_empty() => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
                     step.faults.push(BranchFault::Crash { node: victim });
+                }
+                MutOp::ReplaceNode if !eligible.is_empty() => {
+                    let victim = self.pick_fault_victim(eligible, focus_node);
+                    step.faults.push(BranchFault::ReplaceNode { node: victim });
                 }
                 MutOp::ClockStep if !eligible.is_empty() => {
                     let victim = self.pick_fault_victim(eligible, focus_node);
@@ -8223,6 +8234,7 @@ fn prepare_verified_reproducer_template(
     // exact BLAKE3 hash below (#1570).
     for (node_spec, expected) in spec_to_prepare.nodes.iter_mut().zip(&repro.node_inputs) {
         if let Some(raw_root) = &node_spec.root
+            && !falsim_vmm::ro_block::is_root_uri(raw_root)
             && node_spec.packages.is_empty()
             && spec_to_prepare.packages.is_empty()
         {
@@ -12140,6 +12152,7 @@ mod tests {
                     BranchFault::StepClock { .. } => panic!("clock_step_prob_ppm is 0"),
                     BranchFault::SetClockDrift { .. } => panic!("clock_drift_prob_ppm is 0"),
                     BranchFault::SetEdgePause { .. } => panic!("edge_pause_adaptive is false"),
+                    BranchFault::ReplaceNode { .. } => panic!("replace_prob_ppm is 0"),
                 }
             }
             // Credit `MutOp::Isolate` with wins to verify MOpt adaptation.
@@ -17607,5 +17620,164 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replace_node_mutation_gating_and_lineage_minimization() {
+        // BranchFault::ReplaceNode roundtrips cleanly through FaultKind.
+        let bf = BranchFault::ReplaceNode { node: 2 };
+        assert_eq!(BranchFault::from_fault_kind(&bf.to_fault_kind()), Some(bf.clone()));
+
+        // Search emits MutOp::ReplaceNode when replace_prob_ppm > 0 && max_crashed > 0,
+        // and only targets eligible_nodes.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 400;
+        cfg.template.buggify_enabled = false;
+        cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 50_000_000,
+            replace_prob_ppm: 50_000,
+            max_crashed: 1,
+            eligible_nodes: vec![0, 1],
+            ..NemesisConfig::default()
+        });
+        let mut s = Search::new(&cfg, 50, 1, 3);
+        let first = s.next_job().expect("root");
+        s.take(first, result(&[(feature(1), 100)], 1_000));
+        let mut saw_replace = false;
+        for _ in 0..200 {
+            let job = s.next_job().expect("fork");
+            let step = job.lineage.last().expect("step");
+            for f in step
+                .faults
+                .iter()
+                .chain(step.delayed_faults.iter().map(|(_, f)| f))
+            {
+                if let BranchFault::ReplaceNode { node } = f {
+                    assert!(
+                        [0, 1].contains(node),
+                        "ReplaceNode targeted protected node {node}"
+                    );
+                    saw_replace = true;
+                }
+            }
+            s.take(job, result(&[(feature(1), 100)], 1_000));
+        }
+        assert!(saw_replace, "expected ReplaceNode mutation when replace_prob_ppm > 0");
+
+        // max_crashed == 0 must disable ReplaceNode mutations.
+        cfg.template.nemesis.as_mut().unwrap().max_crashed = 0;
+        let mut s0 = Search::new(&cfg, 50, 1, 3);
+        let r0 = s0.next_job().expect("root");
+        s0.take(r0, result(&[(feature(1), 100)], 1_000));
+        for _ in 0..80 {
+            let job = s0.next_job().expect("fork");
+            let step = job.lineage.last().expect("step");
+            for f in step
+                .faults
+                .iter()
+                .chain(step.delayed_faults.iter().map(|(_, f)| f))
+            {
+                assert!(
+                    !matches!(f, BranchFault::ReplaceNode { .. }),
+                    "ReplaceNode must be gated off when max_crashed == 0"
+                );
+            }
+            s0.take(job, result(&[(feature(1), 100)], 1_000));
+        }
+
+        // Lineage minimization retains a required ReplaceNode while stripping noise.
+        let required = BranchFault::ReplaceNode { node: 1 };
+        let reason = "node n0: lost committed key after replacement".to_string();
+        let original = vec![
+            LineageStep {
+                from_ns: 50_000_000,
+                seed: 1,
+                schedule: 1,
+                buggify: false,
+                nemesis: false,
+                force_buggify: Vec::new(),
+                faults: vec![BranchFault::Pause { node: 0 }, required.clone()],
+                delayed_faults: vec![(10_000_000, BranchFault::Heal)],
+            },
+        ];
+        let mk = |lin: &[LineageStep], failed: bool| BranchOutcome {
+            seed: lin.last().map_or(0, |s| s.seed),
+            schedule: lin.last().map_or(0, |s| s.schedule),
+            passed: !failed,
+            stop: ClusterStop::Completed,
+            cluster_ns: 200_000_000,
+            cluster_step: 50,
+            wall_ms: 2,
+            rewind_us: 10,
+            pages_rewritten: 0,
+            failure_reasons: if failed { vec![reason.clone()] } else { Vec::new() },
+            depth: lin.len().saturating_sub(1),
+            lineage: lin.to_vec(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 0,
+            budget_cutoff: false,
+            error: None,
+            max_probes: BTreeMap::new(),
+        };
+        let fail = mk(&original, true);
+        let summary = minimize_lineage_with(50_000_000, &fail, 32, None, &mut |batch| BatchEval {
+            outcomes: batch
+                .iter()
+                .map(|lin| {
+                    let has_replace = lin.iter().any(|s| s.faults.contains(&required));
+                    Some(mk(lin, has_replace))
+                })
+                .collect(),
+            transport_error: None,
+        });
+        assert_eq!(summary.outcome.lineage.len(), 1);
+        assert_eq!(summary.outcome.lineage[0].faults, vec![required]);
+        assert!(summary.outcome.lineage[0].delayed_faults.is_empty());
+    }
+
+    #[test]
+    fn mixed_version_per_node_sancov_and_probe_attribution_never_collides() {
+        let mut virgin = Virgin::default();
+
+        // Two heterogeneous nodes running different builds that happen to share
+        // an edge index, a probe name, and even a colliding module hash.
+        let p_edge_v1 = Point::Edge { module: 0xdead_beef, index: 7 };
+        let p_edge_v2_same_mod = Point::Edge { module: 0xdead_beef, index: 7 };
+        let p_edge_v2_diff_mod = Point::Edge { module: 0xcafe_babe, index: 7 };
+        let p_probe = Point::Probe(0x1234_5678);
+
+        let f_n0_edge = Feature { node: 0, point: p_edge_v1, bucket: 1 };
+        let f_n1_edge_same = Feature { node: 1, point: p_edge_v2_same_mod, bucket: 1 };
+        let f_n1_edge_diff = Feature { node: 1, point: p_edge_v2_diff_mod, bucket: 1 };
+        let f_n0_probe = Feature { node: 0, point: p_probe, bucket: 1 };
+        let f_n1_probe = Feature { node: 1, point: p_probe, bucket: 1 };
+
+        // Each node's features register independently without masking the other node.
+        assert!(!virgin.add(&[f_n0_edge]).features.is_empty());
+        assert!(virgin.add(&[f_n0_edge]).features.is_empty());
+        assert!(
+            !virgin.add(&[f_n1_edge_same]).features.is_empty(),
+            "same (module, index) on node 1 must not collide with node 0"
+        );
+        assert!(!virgin.add(&[f_n1_edge_diff]).features.is_empty());
+        assert!(!virgin.add(&[f_n0_probe]).features.is_empty());
+        assert!(
+            !virgin.add(&[f_n1_probe]).features.is_empty(),
+            "same probe hash on node 1 must not collide with node 0"
+        );
+        assert_eq!(virgin.features(), 5);
+        assert_eq!(virgin.points(), 5);
+
+        // ExploreCoverageDigest point hashing distinguishes (node, point) across nodes and modules.
+        let h_n0_edge = hash_point_u64(0, p_edge_v1);
+        let h_n1_edge_same = hash_point_u64(1, p_edge_v2_same_mod);
+        let h_n1_edge_diff = hash_point_u64(1, p_edge_v2_diff_mod);
+        let h_n0_probe = hash_point_u64(0, p_probe);
+        let h_n1_probe = hash_point_u64(1, p_probe);
+        assert_ne!(h_n0_edge, h_n1_edge_same);
+        assert_ne!(h_n1_edge_same, h_n1_edge_diff);
+        assert_ne!(h_n0_probe, h_n1_probe);
     }
 }

@@ -2443,6 +2443,31 @@ impl VirtualDisk {
         Ok(true)
     }
 
+    /// Replaces the disk's contents with a fresh all-zero disk of the exact
+    /// same capacity (`ReplaceNode` / permanent pod replacement semantics),
+    /// clearing any base image fallthrough, committed blocks, and dirty
+    /// volatile sectors.
+    ///
+    /// Allocates a new backing file generation sharing `self.owner_id` BEFORE
+    /// mutating live state so any existing [`DiskCheckpoint`] keeps its pinned
+    /// backing generation intact and rewinding back past the replacement
+    /// restores the pre-replacement disk cleanly.
+    pub fn wipe(&mut self) -> Result<()> {
+        let new_backing = BackingFile::create(self.owner_id, self.spill_dir.as_deref())?;
+        self.backing = new_backing;
+        self.base = None;
+        self.log_len = 0;
+        self.free_bitmap = FreeSlotBitmap::default();
+        self.committed = BlockMap::default();
+        self.dirty = Arc::new(BTreeMap::new());
+        self.dirty_sector_count = 0;
+        self.stats = DiskStats {
+            capacity_bytes: self.capacity_bytes,
+            ..DiskStats::default()
+        };
+        Ok(())
+    }
+
     /// Captures a fast, zero-byte-copy in-memory checkpoint sharing all
     /// unmodified 4 MiB block-table leaves, CoW free-slot bitmap leaves, and
     /// the backing-file generation via [`Arc`], pinning the current backing
@@ -5191,6 +5216,84 @@ mod tests {
         assert!(fresh.read_sectors(0, &mut blk_buf).unwrap());
         assert_eq!(blk_buf, [0x77u8; BLOCK_SIZE]);
         fresh.assert_invariants();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wipe_clears_committed_dirty_and_base_and_rewinds_to_pre_wipe_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-disk-wipe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.img");
+        let mut base_bytes = vec![0u8; BLOCK_SIZE * 4];
+        base_bytes[..BLOCK_SIZE].fill(0xAA);
+        base_bytes[BLOCK_SIZE..BLOCK_SIZE * 2].fill(0xBB);
+        fs::write(&base_path, &base_bytes).unwrap();
+
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: (BLOCK_SIZE * 64) as u64,
+            base_image: Some(base_path),
+            expected_base_hash: None,
+            spill_dir: Some(dir.clone()),
+        })
+        .expect("open disk with base image");
+
+        // Write committed block 2 and dirty block 3 on top of base blocks 0..2.
+        assert!(disk.write_sectors(2 * SECTORS_PER_BLOCK, &[0xCCu8; BLOCK_SIZE], false).unwrap());
+        disk.flush().unwrap();
+        assert!(disk.write_sectors(3 * SECTORS_PER_BLOCK, &[0xDDu8; BLOCK_SIZE], false).unwrap());
+
+        let faults = DiskFaultConfig {
+            io_error_ppm: 1234,
+            read_latency_us: 5000,
+            write_latency_us: 7000,
+            ..DiskFaultConfig::default()
+        };
+        disk.set_faults(faults);
+        let cp_before = disk.checkpoint();
+        let cap_before = disk.capacity_bytes();
+
+        // Wipe simulates permanent pod replacement: fresh empty disk of same capacity.
+        disk.wipe().expect("wipe disk");
+        assert_eq!(disk.capacity_bytes(), cap_before);
+        assert_eq!(disk.faults(), faults);
+        assert_eq!(disk.stats().committed_blocks, 0);
+        assert_eq!(disk.stats().dirty_sectors, 0);
+        disk.assert_invariants();
+
+        // Every former base, committed, and dirty block must read back as zero.
+        let mut buf = [0xFFu8; BLOCK_SIZE];
+        for blk in 0..4u64 {
+            assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
+            assert_eq!(buf, [0u8; BLOCK_SIZE], "block {blk} must be zero after wipe");
+        }
+
+        // New post-wipe writes work and can be checkpointed independently.
+        assert!(disk.write_sectors(0, &[0xEEu8; BLOCK_SIZE], true).unwrap());
+        let cp_after = disk.checkpoint();
+
+        // Rewinding past the wipe restores base, committed, and dirty blocks intact.
+        disk.rewind(&cp_before);
+        disk.assert_invariants();
+        for (blk, expected) in [(0u64, 0xAAu8), (1, 0xBB), (2, 0xCC), (3, 0xDD)] {
+            assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
+            assert_eq!(buf, [expected; BLOCK_SIZE], "block {blk} mismatch after pre-wipe rewind");
+        }
+
+        // Rewinding forward to the post-wipe checkpoint restores post-wipe state.
+        disk.rewind(&cp_after);
+        disk.assert_invariants();
+        assert!(disk.read_sectors(0, &mut buf).unwrap());
+        assert_eq!(buf, [0xEEu8; BLOCK_SIZE]);
+        for blk in 1..4u64 {
+            assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
+            assert_eq!(buf, [0u8; BLOCK_SIZE]);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

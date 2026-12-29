@@ -113,7 +113,8 @@ pub struct LinkSpecFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultSpecFile {
     pub at_ms: u64,
-    /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`, `"restart"`.
+    /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`,
+    /// `"restart"`, `"replace_node"`.
     pub kind: String,
     #[serde(default)]
     pub groups: Vec<Vec<String>>,
@@ -144,6 +145,11 @@ pub struct NemesisSpecFile {
     pub crash_prob_ppm: u32,
     #[serde(default = "default_restart_prob_ppm")]
     pub restart_prob_ppm: u32,
+    /// Probability (ppm) on a tick to permanently replace an eligible node
+    /// (kills it if running, wipes its persistent disk, increments its
+    /// incarnation, and boots a fresh replacement).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub replace_prob_ppm: u32,
     #[serde(default = "default_max_crashed")]
     pub max_crashed: usize,
     #[serde(default)]
@@ -463,6 +469,8 @@ pub struct ClusterRunOutcome {
     pub partitions: u64,
     pub crashes: u64,
     pub restarts: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub replacements: u64,
 }
 
 /// Per-node final outcome inside [`ClusterRunOutcome`].
@@ -473,6 +481,8 @@ pub struct ClusterNodeResult {
     pub steps: u64,
     pub local_ns: u64,
     pub boot_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub incarnation: u32,
     pub status: Option<i32>,
     pub verdict: Verdict,
 }

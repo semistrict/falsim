@@ -24,6 +24,10 @@ use crate::disk::SECTOR_SIZE;
 /// URI prefix identifying a read-only NBD server listening on a Unix socket.
 pub const NBD_UNIX_SCHEME: &str = "nbd+unix://";
 
+/// URI prefix identifying an immutable CladeFS snapshot rootfs resolved by
+/// Hotbed's L0 Falsim executor into a read-only NBD Unix socket.
+pub const CLADEFS_SNAP_SCHEME: &str = "cladefs-snap://";
+
 /// Superblock filesystem kind detected from the first 2 KiB of a root image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootFsKind {
@@ -86,6 +90,18 @@ pub trait ReadOnlyBlock: Send + Sync + std::fmt::Debug {
 pub fn is_nbd_unix_uri(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|s| s.starts_with(NBD_UNIX_SCHEME))
+}
+
+/// Returns `true` if `path` is a `cladefs-snap://` URI.
+pub fn is_cladefs_snap_uri(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| s.starts_with(CLADEFS_SNAP_SCHEME))
+}
+
+/// Returns `true` if `path` is a rootfs URI (`nbd+unix://` or `cladefs-snap://`)
+/// that must never have a local working directory prepended to it.
+pub fn is_root_uri(path: &Path) -> bool {
+    is_nbd_unix_uri(path) || is_cladefs_snap_uri(path)
 }
 
 /// Parses an `nbd+unix:///abs/path/to/sock[?export=<name>]` URI.

@@ -67,6 +67,18 @@ pub struct BootCountResponse {
     pub boot_count: u32,
 }
 #[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReplaceNodeResponse {
+    #[prost(uint64, tag = "1")]
+    pub cluster_ns: u64,
+    #[prost(uint64, tag = "2")]
+    pub cluster_step: u64,
+    #[prost(uint32, tag = "3")]
+    pub boot_count: u32,
+    #[prost(uint32, tag = "4")]
+    pub incarnation: u32,
+}
+#[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StartRequest {
     /// JSON-encoded cluster start parameters (name, nodes, network, links,
@@ -1064,6 +1076,13 @@ pub mod cluster_service_server {
             request: tonic::Request<super::NodeRequest>,
         ) -> std::result::Result<
             tonic::Response<super::BootCountResponse>,
+            tonic::Status,
+        >;
+        async fn replace_node(
+            &self,
+            request: tonic::Request<super::NodeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReplaceNodeResponse>,
             tonic::Status,
         >;
         async fn pause(
@@ -2543,6 +2562,51 @@ pub mod cluster_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = RestartSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/falsim.cluster.v1.ClusterService/ReplaceNode" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReplaceNodeSvc<T: ClusterService>(pub Arc<T>);
+                    impl<
+                        T: ClusterService,
+                    > tonic::server::UnaryService<super::NodeRequest>
+                    for ReplaceNodeSvc<T> {
+                        type Response = super::ReplaceNodeResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::NodeRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterService>::replace_node(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReplaceNodeSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

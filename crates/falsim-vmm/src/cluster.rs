@@ -149,6 +149,8 @@ pub struct ClusterNodeOutcome {
     pub steps: u64,
     pub local_ns: u64,
     pub boot_count: u32,
+    #[serde(default)]
+    pub incarnation: u32,
     pub crashed: bool,
     pub stop: Option<String>,
 }
@@ -161,6 +163,7 @@ pub struct ClusterOutcome {
     pub cluster_step: u64,
     pub nodes: Vec<ClusterNodeOutcome>,
     pub net_stats: NetStats,
+    pub replacements: u64,
 }
 
 /// Snapshot of cluster quiescence passed to [`ClusterObserver::on_quiescent`]
@@ -289,6 +292,11 @@ pub struct ClusterNodeKeyframe {
     /// `encode_keyframe`).
     #[serde(skip)]
     pub coverage_carry: Option<Box<Coverage>>,
+    /// Permanent node replacement incarnation counter (`0` until replaced via
+    /// `FaultKind::ReplaceNode`). Persisted out-of-band in `.ckf` / `rwcsnap`
+    /// v15 (`ClusterIncarnationExtension`) to keep v3..v14 bincode untouched.
+    #[serde(skip)]
+    pub incarnation: u32,
 }
 
 /// Whole-cluster snapshot at a deterministic cluster point, sharing the same
@@ -1056,6 +1064,7 @@ enum WorkerReq {
         buggify: BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        incarnation: u32,
         coverage_carry: Option<Box<Coverage>>,
         deadline: Option<Instant>,
         vm_gen: u64,
@@ -1076,11 +1085,20 @@ enum WorkerReq {
         buggify: BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        incarnation: u32,
         coverage_carry: Option<Box<Coverage>>,
         clear_disk: bool,
         vm_gen: u64,
     },
     Crash,
+    /// Stops the live VM for `FaultKind::ReplaceNode` without triggering
+    /// volatile-cache `on_power_loss_detail` (since `WipeDisk` immediately
+    /// discards the dead disk).
+    StopForReplace,
+    /// Replaces the worker's persistent `VirtualDisk` contents with a fresh
+    /// empty disk of the same capacity while preserving any prior disk
+    /// checkpoints for rewind.
+    WipeDisk,
     /// Drops the live/parked VM without triggering `disk.on_power_loss()` (used
     /// during Phase 3 of snapshot restore when transitioning to a crashed target).
     DropMachine,
@@ -1269,15 +1287,18 @@ fn is_template_boot_timeout(err: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<crate::checkpoint::TemplateBootTimedOut>())
 }
 
-/// Applies BUGGIFY settings, edge-pause controls, and carried coverage probe
-/// sites onto a candidate fast-restarted `Machine` BEFORE the candidate VM is
-/// published as live, keeping fast crash-restart strictly stage-then-commit.
+/// Applies BUGGIFY settings, edge-pause controls, replacement incarnation, and
+/// carried coverage probe sites onto a candidate fast-restarted `Machine`
+/// BEFORE the candidate VM is published as live, keeping fast crash-restart
+/// strictly stage-then-commit.
+#[allow(clippy::too_many_arguments, reason = "post-restart coverage region staging")]
 fn apply_post_restart_coverage_state(
     m: &mut Machine,
     coverage_enabled: bool,
     buggify: &BuggifyConfig,
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
+    incarnation: u32,
     coverage_carry: Option<&Coverage>,
 ) -> Result<Option<Box<Coverage>>> {
     if coverage_enabled {
@@ -1292,6 +1313,12 @@ fn apply_post_restart_coverage_state(
             m.write_coverage_region(
                 crate::coverage::HDR_EDGE_PAUSE_MODE,
                 &mode.to_le_bytes(),
+            )?;
+        }
+        if incarnation > 0 {
+            m.write_coverage_region(
+                crate::coverage::HDR_NODE_INCARNATION,
+                &incarnation.to_le_bytes(),
             )?;
         }
     }
@@ -1500,6 +1527,7 @@ impl RestartTemplate {
         buggify: &BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        incarnation: u32,
         coverage_carry: Option<&Coverage>,
         deadline: Option<Instant>,
         new_vm_gen: u64,
@@ -1590,6 +1618,7 @@ impl RestartTemplate {
                 buggify,
                 edge_pause_ppm,
                 edge_pause_adaptive,
+                incarnation,
                 coverage_carry,
             )
         })();
@@ -1697,6 +1726,7 @@ fn worker_loop(
                 buggify,
                 edge_pause_ppm,
                 edge_pause_adaptive,
+                incarnation,
                 coverage_carry,
                 deadline,
                 vm_gen,
@@ -1713,6 +1743,7 @@ fn worker_loop(
                             &buggify,
                             edge_pause_ppm,
                             edge_pause_adaptive,
+                            incarnation,
                             coverage_carry.as_deref(),
                             deadline,
                             vm_gen,
@@ -2460,6 +2491,37 @@ fn worker_loop(
                 })();
                 WorkerResp::Crashed(res)
             }
+            WorkerReq::StopForReplace => {
+                if let Ok(mut g) = shared_intr.lock() {
+                    g.set_interrupter(None);
+                }
+                let steps = match machine.take() {
+                    Some(m) => {
+                        let s = m.step();
+                        restart_template.reclaim_or_park(
+                            current_vm_gen,
+                            Box::new(m),
+                            &mut parked_machines,
+                            &mut parked_restart_gens,
+                        );
+                        s
+                    }
+                    None => 0,
+                };
+                WorkerResp::Crashed(Ok((steps, None)))
+            }
+            WorkerReq::WipeDisk => {
+                let res = (|| -> Result<()> {
+                    if let Some(d) = &disk {
+                        let mut g = d
+                            .lock()
+                            .map_err(|_| anyhow!("virtual disk lock poisoned during wipe"))?;
+                        g.wipe()?;
+                    }
+                    Ok(())
+                })();
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::DropMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
                     g.set_interrupter(None);
@@ -2702,11 +2764,14 @@ mod proc_worker {
             buggify: BuggifyConfig,
             edge_pause_ppm: u32,
             edge_pause_adaptive: bool,
+            incarnation: u32,
             coverage_carry: Option<Box<Coverage>>,
             clear_disk: bool,
             vm_gen: u64,
         },
         Crash,
+        StopForReplace,
+        WipeDisk,
         DropMachine,
         Interrupt {
             slice_id: u64,
@@ -3127,6 +3192,7 @@ mod proc_worker {
                     buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    incarnation,
                     coverage_carry,
                     clear_disk,
                     vm_gen,
@@ -3139,11 +3205,14 @@ mod proc_worker {
                     buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    incarnation,
                     coverage_carry,
                     clear_disk,
                     vm_gen,
                 },
                 WorkerReq::Crash => WireReq::Crash,
+                WorkerReq::StopForReplace => WireReq::StopForReplace,
+                WorkerReq::WipeDisk => WireReq::WipeDisk,
                 WorkerReq::DropMachine => WireReq::DropMachine,
             };
             let mut stdin = self
@@ -4059,6 +4128,7 @@ mod proc_worker {
                     buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    incarnation,
                     coverage_carry,
                     clear_disk,
                     vm_gen,
@@ -4084,6 +4154,7 @@ mod proc_worker {
                                 &buggify,
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
+                                incarnation,
                                 coverage_carry.as_deref(),
                             )?;
                             let meta = NodeMeta::from_machine(m);
@@ -4149,6 +4220,45 @@ mod proc_worker {
                         Ok((steps, power_loss))
                     })();
                     WireResp::Crashed(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::StopForReplace => {
+                    if let Ok(mut g) = shared_intr.lock() {
+                        g.set_interrupter(None);
+                    }
+                    let steps = if vm_live {
+                        vm_live = false;
+                        match machine.as_mut() {
+                            Some(m) => {
+                                let s = m.step();
+                                let has_ext = m.live_checkpoint_count().0
+                                    > usize::from(restart_cp.is_some());
+                                if restart_cp.is_some() {
+                                    if !has_ext {
+                                        m.detach_disk_keep_virtio_blk();
+                                    }
+                                } else if !has_ext {
+                                    drop(machine.take());
+                                }
+                                s
+                            }
+                            None => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    WireResp::Crashed(Ok((steps, None)))
+                }
+                WireReq::WipeDisk => {
+                    let res = (|| -> Result<()> {
+                        if let Some(d) = &disk {
+                            let mut g = d
+                                .lock()
+                                .map_err(|_| anyhow!("virtual disk lock poisoned during wipe"))?;
+                            g.wipe()?;
+                        }
+                        Ok(())
+                    })();
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::DropMachine => {
                     if let Ok(mut g) = shared_intr.lock() {
@@ -4320,6 +4430,7 @@ struct NodeCheckpointState {
     local_base_ns: u64,
     clock_drift_ppm: i32,
     boot_count: u32,
+    incarnation: u32,
     step_base: u64,
     exited: bool,
     paused: bool,
@@ -4336,6 +4447,7 @@ struct NodeCheckpointState {
 struct ClusterCheckpoint {
     switch_config: NetSwitchConfig,
     switch: NetSwitchState,
+    switch_replacements: u64,
     dynamic_faults: Vec<(u64, FaultKind)>,
     switch_coverage: Option<crate::net::NetSwitchCoverage>,
     cluster_ns: u64,
@@ -4410,6 +4522,9 @@ struct LiveNode {
     clock_drift_ppm: i32,
     /// Number of times this node has booted (1 = initial boot).
     boot_count: u32,
+    /// Permanent replacement incarnation counter (`0` until replaced via
+    /// `FaultKind::ReplaceNode`).
+    incarnation: u32,
     /// Cumulative fast pre-mount checkpoint restarts executed on this node.
     fast_restarts: u64,
     /// Cumulative cold-boot restarts executed on this node.
@@ -4788,6 +4903,74 @@ impl LiveNode {
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
         Ok(power_loss)
+    }
+
+    fn stop_for_replace(&mut self) -> Result<()> {
+        let next_carry = self.coverage()?.map(Box::new);
+        let steps = match &mut self.backend {
+            NodeBackend::Local(opt) => match opt.take() {
+                Some(m) => {
+                    let s = m.step();
+                    self.restart_template.reclaim_or_park(
+                        self.vm_gen,
+                        m,
+                        &mut self.parked_machines,
+                        &mut self.parked_restart_gens,
+                    );
+                    s
+                }
+                None => 0,
+            },
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::StopForReplace)?;
+                match w.recv()? {
+                    WorkerResp::Crashed(res) => res?.0,
+                    _ => bail!(
+                        "unexpected response to StopForReplace from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        };
+        self.coverage_carry = next_carry;
+        self.carry_gen = self.carry_gen.wrapping_add(1);
+        self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
+        self.meta = None;
+        self.paused = false;
+        self.pending_rx.clear();
+        self.pending_vsock_responses.clear();
+        Ok(())
+    }
+
+    fn wipe_disk(&mut self) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(_) => {
+                if let Some(d) = &self.disk {
+                    let mut g = d
+                        .lock()
+                        .map_err(|_| anyhow!("virtual disk lock poisoned on {}", self.cfg.name))?;
+                    g.wipe()?;
+                }
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::WipeDisk)?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(res) => res,
+                    _ => bail!("unexpected response to WipeDisk from node {}", self.cfg.name),
+                }
+            }
+        }
+    }
+
+    fn set_node_incarnation(&mut self, incarnation: u32) -> Result<()> {
+        if incarnation == 0 {
+            return Ok(());
+        }
+        self.write_coverage_region(
+            crate::coverage::HDR_NODE_INCARNATION,
+            &incarnation.to_le_bytes(),
+        )
     }
 
     /// The node's coverage region's bytes, None when it has no live VM or
@@ -5764,6 +5947,7 @@ impl LiveNode {
         boot_cluster_ns: u64,
         initial_local: u64,
         next_boot_count: u32,
+        next_incarnation: u32,
         buggify: &BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
@@ -5784,6 +5968,10 @@ impl LiveNode {
             if edge_pause_ppm > 0 || edge_pause_adaptive {
                 self.set_edge_pause(edge_pause_ppm, edge_pause_adaptive)?;
             }
+            if next_incarnation > 0 {
+                self.set_node_incarnation(next_incarnation)?;
+            }
+            self.incarnation = next_incarnation;
             self.cold_restarts += 1;
             return Ok(());
         }
@@ -5849,6 +6037,7 @@ impl LiveNode {
                     buggify: *buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    incarnation: next_incarnation,
                     coverage_carry: self.coverage_carry.clone(),
                     clear_disk,
                     vm_gen: new_vm_gen,
@@ -5900,6 +6089,7 @@ impl LiveNode {
                                 buggify,
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
+                                next_incarnation,
                                 self.coverage_carry.as_deref(),
                                 deadline,
                                 new_vm_gen,
@@ -5940,6 +6130,7 @@ impl LiveNode {
                             buggify,
                             edge_pause_ppm,
                             edge_pause_adaptive,
+                            next_incarnation,
                             self.coverage_carry.as_deref(),
                             deadline,
                             new_vm_gen,
@@ -5982,6 +6173,7 @@ impl LiveNode {
                         buggify: *buggify,
                         edge_pause_ppm,
                         edge_pause_adaptive,
+                        incarnation: next_incarnation,
                         coverage_carry: self.coverage_carry.clone(),
                         deadline,
                         vm_gen: new_vm_gen,
@@ -6053,6 +6245,7 @@ impl LiveNode {
                                 buggify: *buggify,
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
+                                incarnation: next_incarnation,
                                 coverage_carry: self.coverage_carry.clone(),
                                 clear_disk: disk_cap.is_none(),
                                 vm_gen: new_vm_gen,
@@ -6216,6 +6409,7 @@ impl LiveNode {
                                     buggify: *buggify,
                                     edge_pause_ppm,
                                     edge_pause_adaptive,
+                                    incarnation: next_incarnation,
                                     coverage_carry: self.coverage_carry.clone(),
                                     clear_disk,
                                     vm_gen: new_vm_gen,
@@ -6265,6 +6459,7 @@ impl LiveNode {
                     booted_schedule,
                     updated_carry,
                 );
+                self.incarnation = next_incarnation;
                 self.fast_restarts += 1;
                 Ok(())
             }
@@ -6280,6 +6475,10 @@ impl LiveNode {
                 if edge_pause_ppm > 0 || edge_pause_adaptive {
                     self.set_edge_pause(edge_pause_ppm, edge_pause_adaptive)?;
                 }
+                if next_incarnation > 0 {
+                    self.set_node_incarnation(next_incarnation)?;
+                }
+                self.incarnation = next_incarnation;
                 self.cold_restarts += 1;
                 Ok(())
             }
@@ -6702,6 +6901,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             crate::Preemption::FixedV1 => self.dirty_log,
             crate::Preemption::AtExits => DirtyLog::Off,
         };
+        let next_incarnation = node.incarnation;
         node.restart_fast_or_boot(
             cfg,
             seed_bytes,
@@ -6709,6 +6909,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             boot_ns,
             initial_local,
             next_boot,
+            next_incarnation,
             &buggify,
             self.edge_pause_ppm,
             self.edge_pause_adaptive,
@@ -6716,6 +6917,70 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             self.has_cluster_checkpoints,
         )?;
         Ok(node.boot_count)
+    }
+
+    fn on_replace_node(
+        &mut self,
+        at_ns: u64,
+        idx: usize,
+        buggify: BuggifyConfig,
+    ) -> Result<(u32, u32)> {
+        #[cfg(target_os = "macos")]
+        {
+            let target_is_local = self
+                .nodes
+                .get(idx)
+                .is_some_and(|n| matches!(n.backend, NodeBackend::Local(_)));
+            if target_is_local {
+                for (i, n) in self.nodes.iter_mut().enumerate() {
+                    if i != idx {
+                        n.restart_template.drop_parked();
+                    }
+                }
+            }
+        }
+        let Some(node) = self.nodes.get_mut(idx) else {
+            bail!("replace_node target node index {idx} out of range");
+        };
+        if node.meta.is_some() {
+            node.stop_for_replace()?;
+        }
+        node.wipe_disk()?;
+
+        let boot_ns = at_ns.max(self.cluster_ns);
+        let next_boot = node.boot_count + 1;
+        let next_incarnation = node.incarnation + 1;
+        let has_disk = node.disk_stats()?.is_some();
+        let mut cfg = if has_disk {
+            node.cfg.config.clone()
+        } else {
+            let mut stripped = strip_disk_config(&node.cfg.config);
+            stripped.disk_attached = false;
+            stripped
+        };
+        let seed_bytes = reboot_seed(node.cfg.base_seed, next_boot);
+        cfg.seed = seed_bytes;
+        cfg.epoch = cfg.epoch.saturating_add(boot_ns / 1_000_000_000);
+        let initial_local = (node.cfg.clock_skew_ns - self.min_skew_ns).max(0) as u64;
+        let restart_dirty_log = match cfg.preemption {
+            crate::Preemption::FixedV1 => self.dirty_log,
+            crate::Preemption::AtExits => DirtyLog::Off,
+        };
+        node.restart_fast_or_boot(
+            cfg,
+            seed_bytes,
+            restart_dirty_log,
+            boot_ns,
+            initial_local,
+            next_boot,
+            next_incarnation,
+            &buggify,
+            self.edge_pause_ppm,
+            self.edge_pause_adaptive,
+            self.deadline,
+            self.has_cluster_checkpoints,
+        )?;
+        Ok((node.boot_count, node.incarnation))
     }
 
     fn on_set_disk_faults(&mut self, idx: usize, faults: DiskFaultConfig) -> Result<()> {
@@ -6874,6 +7139,7 @@ impl Cluster {
                     local_base_ns: initial_local,
                     clock_drift_ppm: node_cfg.clock_drift_ppm,
                     boot_count: 1,
+                    incarnation: 0,
                     fast_restarts: 0,
                     cold_restarts: 0,
                     step_base: 0,
@@ -6938,6 +7204,7 @@ impl Cluster {
                     local_base_ns: initial_local,
                     clock_drift_ppm: node_cfg.clock_drift_ppm,
                     boot_count: 1,
+                    incarnation: 0,
                     fast_restarts: 0,
                     cold_restarts: 0,
                     step_base: 0,
@@ -7111,6 +7378,7 @@ impl Cluster {
                     local_base_ns: last_nk.local_base_ns,
                     clock_drift_ppm: last_nk.clock_drift_ppm.unwrap_or(node_cfg.clock_drift_ppm),
                     boot_count: last_nk.boot_count,
+                    incarnation: last_nk.incarnation,
                     fast_restarts: 0,
                     cold_restarts: 0,
                     step_base: last_nk.step_base,
@@ -7141,6 +7409,11 @@ impl Cluster {
                 .clone()
                 .unwrap_or_else(|| config.network.clone());
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+            for (idx, last_nk) in last.nodes.iter().enumerate() {
+                if last_nk.incarnation > 0 {
+                    switch.set_node_incarnation(idx, last_nk.incarnation);
+                }
+            }
             switch.set_dynamic_faults(last.dynamic_faults.clone());
             return Ok(Cluster {
                 config,
@@ -7274,6 +7547,7 @@ impl Cluster {
                 local_base_ns: last_nk.local_base_ns,
                 clock_drift_ppm: last_nk.clock_drift_ppm.unwrap_or(node_cfg.clock_drift_ppm),
                 boot_count: last_nk.boot_count,
+                incarnation: last_nk.incarnation,
                 fast_restarts: 0,
                 cold_restarts: 0,
                 step_base: last_nk.step_base,
@@ -7300,6 +7574,11 @@ impl Cluster {
             .clone()
             .unwrap_or_else(|| config.network.clone());
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        for (idx, last_nk) in last.nodes.iter().enumerate() {
+            if last_nk.incarnation > 0 {
+                switch.set_node_incarnation(idx, last_nk.incarnation);
+            }
+        }
         switch.set_dynamic_faults(last.dynamic_faults.clone());
         Ok(Cluster {
             config,
@@ -7621,6 +7900,7 @@ impl Cluster {
                 local_base_ns: node.local_base_ns,
                 clock_drift_ppm: node.clock_drift_ppm,
                 boot_count: node.boot_count,
+                incarnation: node.incarnation,
                 step_base: node.step_base,
                 exited: node.exited,
                 paused: node.paused,
@@ -7641,6 +7921,7 @@ impl Cluster {
             ClusterCheckpoint {
                 switch_config: self.switch.config().clone(),
                 switch: self.switch.snapshot(),
+                switch_replacements: self.switch.replacements(),
                 dynamic_faults: self.switch.dynamic_faults().to_vec(),
                 switch_coverage: self.switch.coverage().cloned(),
                 cluster_ns: self.cluster_ns,
@@ -8091,6 +8372,7 @@ impl Cluster {
         let cp_cluster_step = cp.cluster_step;
         let cp_switch_config = cp.switch_config.clone();
         let cp_switch = cp.switch.clone();
+        let cp_switch_replacements = cp.switch_replacements;
         let cp_dynamic_faults = cp.dynamic_faults.clone();
         let cp_switch_coverage = cp.switch_coverage.clone();
         let node_count = self.nodes.len();
@@ -8558,6 +8840,7 @@ impl Cluster {
             node.local_base_ns = ncp.local_base_ns;
             node.clock_drift_ppm = ncp.clock_drift_ppm;
             node.boot_count = ncp.boot_count;
+            node.incarnation = ncp.incarnation;
             #[cfg(not(target_os = "macos"))]
             {
                 node.vm_gen = ncp.vm_gen;
@@ -8580,6 +8863,7 @@ impl Cluster {
         }
 
         self.switch = NetSwitch::restore(cp_switch_config, cp_switch);
+        self.switch.set_replacements(cp_switch_replacements);
         self.switch.set_dynamic_faults(cp_dynamic_faults);
         self.switch.set_coverage(cp_switch_coverage);
         self.cluster_ns = cp_cluster_ns;
@@ -8607,7 +8891,7 @@ impl Cluster {
     fn branch_immediate_restart_nodes(branch: &BranchConfig, node_count: usize) -> Vec<usize> {
         let mut nodes = Vec::new();
         for kind in &branch.faults {
-            if let FaultKind::Restart { node } = *kind
+            if let FaultKind::Restart { node } | FaultKind::ReplaceNode { node } = *kind
                 && node < node_count
             {
                 nodes.push(node);
@@ -8615,7 +8899,7 @@ impl Cluster {
         }
         for &(delay_ns, ref kind) in &branch.delayed_faults {
             if delay_ns == 0
-                && let FaultKind::Restart { node } = *kind
+                && let FaultKind::Restart { node } | FaultKind::ReplaceNode { node } = *kind
                 && node < node_count
             {
                 nodes.push(node);
@@ -8817,9 +9101,17 @@ impl Cluster {
             let max_crashed = b.nemesis.as_ref().map(|n| n.max_crashed);
             let mut applied_immediate = false;
             for kind in &b.faults {
-                if matches!(kind, FaultKind::Crash { .. })
-                    && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
-                {
+                let exceeds_cap = match kind {
+                    FaultKind::Crash { .. } => {
+                        max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                    }
+                    FaultKind::ReplaceNode { node } => {
+                        !self.switch.is_crashed(*node)
+                            && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                    }
+                    _ => false,
+                };
+                if exceeds_cap {
                     continue;
                 }
                 let mut hooks = ClusterFaultHooks {
@@ -8838,7 +9130,12 @@ impl Cluster {
                     &mut net_events,
                     &mut hooks,
                 )?;
-                if matches!(kind, FaultKind::Crash { .. } | FaultKind::Restart { .. }) {
+                if matches!(
+                    kind,
+                    FaultKind::Crash { .. }
+                        | FaultKind::Restart { .. }
+                        | FaultKind::ReplaceNode { .. }
+                ) {
                     *any_irreversible = true;
                 }
                 for action in actions {
@@ -8848,9 +9145,18 @@ impl Cluster {
             }
             for &(delay_ns, ref kind) in &b.delayed_faults {
                 if delay_ns == 0 {
-                    if matches!(kind, FaultKind::Crash { .. })
-                        && max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
-                    {
+                    let exceeds_cap = match kind {
+                        FaultKind::Crash { .. } => {
+                            max_crashed.is_some_and(|cap| self.switch.crashed_count() >= cap)
+                        }
+                        FaultKind::ReplaceNode { node } => {
+                            !self.switch.is_crashed(*node)
+                                && max_crashed
+                                    .is_some_and(|cap| self.switch.crashed_count() >= cap)
+                        }
+                        _ => false,
+                    };
+                    if exceeds_cap {
                         continue;
                     }
                     let mut hooks = ClusterFaultHooks {
@@ -8869,7 +9175,12 @@ impl Cluster {
                         &mut net_events,
                         &mut hooks,
                     )?;
-                    if matches!(kind, FaultKind::Crash { .. } | FaultKind::Restart { .. }) {
+                    if matches!(
+                        kind,
+                        FaultKind::Crash { .. }
+                            | FaultKind::Restart { .. }
+                            | FaultKind::ReplaceNode { .. }
+                    ) {
                         *any_irreversible = true;
                     }
                     for action in actions {
@@ -9990,6 +10301,7 @@ impl Cluster {
             node.local_base_ns = last_nk.local_base_ns;
             node.clock_drift_ppm = last_nk.clock_drift_ppm.unwrap_or(node.cfg.clock_drift_ppm);
             node.boot_count = last_nk.boot_count;
+            node.incarnation = last_nk.incarnation;
             node.step_base = last_nk.step_base;
             node.exited = last_nk.exited;
             node.paused = last_nk.paused;
@@ -10021,6 +10333,11 @@ impl Cluster {
             .clone()
             .unwrap_or_else(|| self.config.network.clone());
         self.switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        for (idx, last_nk) in last.nodes.iter().enumerate() {
+            if last_nk.incarnation > 0 {
+                self.switch.set_node_incarnation(idx, last_nk.incarnation);
+            }
+        }
         self.switch.set_dynamic_faults(last.dynamic_faults.clone());
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
@@ -10292,6 +10609,7 @@ impl Cluster {
                 pending_rx: node.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: node.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: node.coverage_carry.clone(),
+                incarnation: node.incarnation,
             });
         }
         Ok(ClusterKeyframe {
@@ -10325,6 +10643,12 @@ impl Cluster {
 
     pub fn node_boot_count(&self, node: usize) -> u32 {
         self.nodes.get(node).map_or(0, |n| n.boot_count)
+    }
+
+    /// Returns the permanent replacement incarnation counter of `node` (`0`
+    /// until replaced via `FaultKind::ReplaceNode`).
+    pub fn node_incarnation(&self, node: usize) -> u32 {
+        self.nodes.get(node).map_or(0, |n| n.incarnation)
     }
 
     /// Returns `(fast_restarts, cold_restarts)` executed on `node` over the
@@ -12554,6 +12878,7 @@ impl Cluster {
                 steps: n.total_steps(),
                 local_ns: n.local_now(),
                 boot_count: n.boot_count,
+                incarnation: n.incarnation,
                 crashed: self.switch.is_crashed(i),
                 stop: n.last_stop.map(|s| format!("{s:?}")),
             })
@@ -12564,6 +12889,7 @@ impl Cluster {
             cluster_step: self.cluster_step,
             nodes,
             net_stats: self.switch.stats(),
+            replacements: self.switch.replacements(),
         }
     }
 }
@@ -12788,6 +13114,7 @@ mod tests {
             local_base_ns: 0,
             clock_drift_ppm: 0,
             boot_count: 1,
+            incarnation: 0,
             fast_restarts: 0,
             cold_restarts: 0,
             step_base: 42,
@@ -13224,6 +13551,7 @@ mod tests {
             local_base_ns: 0,
             clock_drift_ppm: 0,
             boot_count: 1,
+            incarnation: 0,
             fast_restarts: 0,
             cold_restarts: 0,
             step_base: 0,

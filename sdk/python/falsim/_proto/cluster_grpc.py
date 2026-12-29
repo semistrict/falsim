@@ -123,6 +123,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def ReplaceNode(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReplaceNodeResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def Pause(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
         pass
 
@@ -437,6 +441,12 @@ class ClusterServiceBase(abc.ABC):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.BootCountResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/ReplaceNode': grpclib.const.Handler(
+                self.ReplaceNode,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReplaceNodeResponse,
             ),
             '/falsim.cluster.v1.ClusterService/Pause': grpclib.const.Handler(
                 self.Pause,
@@ -833,6 +843,12 @@ class ClusterServiceStub:
             '/falsim.cluster.v1.ClusterService/Restart',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.BootCountResponse,
+        )
+        self.ReplaceNode = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/ReplaceNode',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReplaceNodeResponse,
         )
         self.Pause = grpclib.client.UnaryUnaryMethod(
             channel,
