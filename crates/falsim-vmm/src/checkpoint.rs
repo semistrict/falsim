@@ -508,7 +508,7 @@ impl KeptPages {
     fn with_capacity(pages: usize) -> KeptPages {
         #[cfg(target_os = "linux")]
         let bytes: Vec<u8> = {
-            let mut bytes = Vec::with_capacity(pages * PAGE_SIZE);
+            let mut bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
             if pages >= 512 && bytes.capacity() >= (2 << 20) {
                 // SAFETY: advising MADV_HUGEPAGE on our own freshly allocated
                 // backing buffer changes no contents; the kernel ignores
