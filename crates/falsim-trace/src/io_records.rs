@@ -69,6 +69,10 @@ mod kind {
     pub(super) const WAKE: u8 = 5;
     /// The guest's alone: a buffered context switch kept with the switches.
     pub(super) const SWITCH: u8 = 6;
+    /// The guest's alone: a buffered standard trace event (OPEN, CLOSE, FORK,
+    /// EXIT, SIGNAL, UNLINK, RENAME, READ_OPEN) emitted as a stamped event
+    /// record without taking a `PORT_EMIT` exit.
+    pub(super) const EVENT: u8 = 7;
 }
 
 /// A scheduling event drained from the guest's lockless I/O buffer in
@@ -276,6 +280,21 @@ impl Encoder {
         lost: u32,
         sched: &mut Vec<SchedEvent>,
     ) -> Vec<Vec<u8>> {
+        let mut events = Vec::new();
+        self.encode_with_sched_and_events(step, buffered, lost, sched, &mut events)
+    }
+
+    /// Same as [`Encoder::encode_with_sched`], also extracting buffered trace
+    /// events (`FALSIM_IO_EVENT`) as standard stamped event records into
+    /// `events` in chronological order.
+    pub fn encode_with_sched_and_events(
+        &mut self,
+        step: u64,
+        buffered: &[u8],
+        lost: u32,
+        sched: &mut Vec<SchedEvent>,
+        events: &mut Vec<Vec<u8>>,
+    ) -> Vec<Vec<u8>> {
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         let mut entry = Vec::new();
         let mut lost = lost;
@@ -298,6 +317,13 @@ impl Encoder {
             if guest.kind == kind::SWITCH {
                 match guest.buffered_switch(step) {
                     Some(sw) => sched.push(SchedEvent::Switch(sw)),
+                    None => lost = lost.saturating_add(1),
+                }
+                continue;
+            }
+            if guest.kind == kind::EVENT {
+                match guest.buffered_event() {
+                    Some(ev) => events.push(ev),
                     None => lost = lost.saturating_add(1),
                 }
                 continue;
@@ -354,6 +380,38 @@ struct GuestRecord<'a> {
 }
 
 impl<'a> GuestRecord<'a> {
+    /// A buffered standard trace event (`FALSIM_IO_EVENT`) drained without a
+    /// `PORT_EMIT` exit: `dev` is `pid`, `tid` is `tid`, `ino` is virtual time
+    /// `ns`, and `data` holds `u16 kind`, `u16 flags`, `u32 aux`, followed by
+    /// the event payload. Reconstructs the exact stamped trace record wire
+    /// layout produced by [`crate::event::stamped`].
+    fn buffered_event(&self) -> Option<Vec<u8>> {
+        const EVENT_HDR: usize = 8;
+        if self.data.len() < EVENT_HDR {
+            return None;
+        }
+        let ev_kind = u16::from_le_bytes([self.data[0], self.data[1]]);
+        if ev_kind == 0 || ev_kind == KIND || ev_kind == crate::switches::KIND {
+            return None;
+        }
+        let payload = &self.data[EVENT_HDR..];
+        let guest_len = HEADER_LEN.checked_add(payload.len())?;
+        if guest_len > RECORD_MAX {
+            return None;
+        }
+        let stamped_len = guest_len + crate::event::CLOCK_LEN;
+        let mut out = Vec::with_capacity(stamped_len);
+        out.extend_from_slice(&(stamped_len as u32).to_le_bytes());
+        out.extend_from_slice(&ev_kind.to_le_bytes());
+        out.extend_from_slice(&self.data[2..4]); // flags
+        out.extend_from_slice(&self.dev.to_le_bytes()); // pid
+        out.extend_from_slice(&self.tid.to_le_bytes()); // tid
+        out.extend_from_slice(&self.data[4..8]); // aux
+        out.extend_from_slice(&self.ino.to_le_bytes()); // ns
+        out.extend_from_slice(payload);
+        Some(out)
+    }
+
     /// A buffered switch record (`FALSIM_IO_SWITCH`) drained at `step`:
     /// `tid` is `next->pid`, `dev` is `next->tgid`, `ino` is virtual time `ns`,
     /// and `data` holds `u16 flags`, `s32 blocked syscall`, and `comm` bytes.
@@ -1127,5 +1185,64 @@ mod tests {
             }
             other => panic!("expected Switch second, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn buffered_events_reconstruct_standard_stamped_records_and_reject_malformed() {
+        let mut raw = Vec::new();
+        let path = b"/data/wal.log";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&7u16.to_le_bytes()); // FALSIM_EV_OPEN
+        payload.extend_from_slice(&0u16.to_le_bytes()); // flags
+        payload.extend_from_slice(&0x42u32.to_le_bytes()); // aux (open flags)
+        payload.extend_from_slice(path);
+        raw.extend_from_slice(&guest(kind::EVENT, 11, 9_500, &payload));
+
+        // Second event: FALSIM_EV_RENAME ("old\0new").
+        let mut rename = Vec::new();
+        rename.extend_from_slice(&9u16.to_le_bytes()); // FALSIM_EV_RENAME
+        rename.extend_from_slice(&0u16.to_le_bytes());
+        rename.extend_from_slice(&0u32.to_le_bytes());
+        rename.extend_from_slice(b"/tmp/a\0/tmp/b");
+        raw.extend_from_slice(&guest(kind::EVENT, 12, 9_900, &rename));
+
+        // Malformed buffered event: truncated header (< 8 bytes) -> counted as lost.
+        raw.extend_from_slice(&guest(kind::EVENT, 13, 10_000, &[7, 0, 0]));
+        // Malformed buffered event: reserved IO kind (13) -> counted as lost.
+        raw.extend_from_slice(&guest(kind::EVENT, 14, 10_100, &[13, 0, 0, 0, 0, 0, 0, 0]));
+
+        let mut enc = Encoder::new();
+        let mut sched = Vec::new();
+        let mut events = Vec::new();
+        let io_recs = enc.encode_with_sched_and_events(55, &raw, 0, &mut sched, &mut events);
+        assert!(sched.is_empty());
+        assert_eq!(events.len(), 2);
+
+        let ev0 = crate::event::Event::decode(55, &events[0]).unwrap();
+        assert_eq!(ev0.step, 55);
+        assert_eq!(ev0.ns, 9_500);
+        assert_eq!(ev0.pid, DEV);
+        assert_eq!(ev0.tid, 11);
+        assert_eq!(
+            ev0.kind,
+            crate::event::EventKind::Open {
+                path: "/data/wal.log".to_string(),
+                flags: 0x42,
+            }
+        );
+
+        let ev1 = crate::event::Event::decode(55, &events[1]).unwrap();
+        assert_eq!(ev1.ns, 9_900);
+        assert_eq!(ev1.tid, 12);
+        assert_eq!(
+            ev1.kind,
+            crate::event::EventKind::Rename {
+                from: "/tmp/a".to_string(),
+                to: "/tmp/b".to_string(),
+            }
+        );
+
+        let log = decode(&io_recs.into_iter().map(|r| (55, r)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(log.lost(), 2);
     }
 }

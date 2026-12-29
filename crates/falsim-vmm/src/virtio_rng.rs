@@ -148,6 +148,11 @@ impl VirtioRng {
         self.interrupt_status != 0
     }
 
+    /// Takes and clears `interrupt_status` for fast shared-page VirtIO IRQ delivery.
+    pub fn take_interrupt_status(&mut self) -> u32 {
+        std::mem::replace(&mut self.interrupt_status, 0)
+    }
+
     /// Resets volatile transport state while preserving the deterministic PRNG
     /// state so a driver reset cannot replay earlier entropy bytes.
     pub fn reset(&mut self) {

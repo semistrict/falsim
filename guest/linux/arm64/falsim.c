@@ -67,6 +67,7 @@ static inline void __iomem *falsim_io_base(void)
 #define FALSIM_MMIO_IRQ_ACK	0x30
 #define FALSIM_MMIO_SERIAL	0x38
 #define FALSIM_MMIO_IRQ_POLL	0x50
+#define FALSIM_MMIO_VIRTIO_NOTIFY 0x58
 
 bool falsim_has_gic __ro_after_init;
 static bool falsim_gic_irq_ready;
@@ -199,6 +200,24 @@ bool falsim_arch_is_compat_syscall(void)
 	return is_compat_task();
 }
 
+int falsim_arch_virtio_slot(phys_addr_t base)
+{
+	const phys_addr_t start = 0x09010000ULL;
+	const phys_addr_t span = (phys_addr_t)FALSIM_VIRTIO_MAX_SLOTS << 16;
+
+	if (base < start || base >= start + span || (base & 0xffffULL))
+		return -1;
+	return (int)((base - start) >> 16);
+}
+
+void falsim_arch_virtio_notify(u32 val, bool sync)
+{
+	writeq_relaxed(val, falsim_io_base() + FALSIM_MMIO_VIRTIO_NOTIFY);
+	isb();
+	if (!sync)
+		falsim_sync_irq();
+}
+
 u64 falsim_clock_now(void)
 {
 	return falsim_common_clock_read();
@@ -231,12 +250,16 @@ static struct clocksource falsim_clocksource = {
 static int falsim_set_next_event(unsigned long delta,
 				 struct clock_event_device *evt)
 {
+	if (falsim_common_set_timer(delta))
+		return 0;
 	falsim_hvc_timer(delta);
 	return 0;
 }
 
 static int falsim_timer_shutdown(struct clock_event_device *evt)
 {
+	if (falsim_common_set_timer(0))
+		return 0;
 	falsim_hvc_timer(0);
 	return 0;
 }

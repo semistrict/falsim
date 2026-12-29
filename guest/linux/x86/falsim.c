@@ -39,6 +39,7 @@
 #define FALSIM_SIGNATURE "FalsumFalsum"
 
 /* Ports the monitor traps. Each access is one exit, and one step. */
+#define FALSIM_PORT_VIRTIO_NOTIFY 0x5d8 /* outl: fast VirtIO queue notify */
 #define FALSIM_PORT_EMIT	0x5e0	/* outl: physical address of a record */
 #define FALSIM_PORT_CLOCK	0x5e4	/* inl: refresh falsim_shared.now */
 #define FALSIM_PORT_TIMER	0x5ec	/* outl: arm the timer, ns from now */
@@ -80,6 +81,21 @@ bool falsim_arch_is_compat_syscall(void)
 	return in_ia32_syscall();
 }
 
+int falsim_arch_virtio_slot(phys_addr_t base)
+{
+	const phys_addr_t start = 0xd0000000ULL;
+	const phys_addr_t span = (phys_addr_t)FALSIM_VIRTIO_MAX_SLOTS << 12;
+
+	if (base < start || base >= start + span || (base & 0xfffULL))
+		return -1;
+	return (int)((base - start) >> 12);
+}
+
+void falsim_arch_virtio_notify(u32 val, bool sync)
+{
+	outl(val, FALSIM_PORT_VIRTIO_NOTIFY);
+}
+
 static u32 __init falsim_detect(void)
 {
 	if (boot_cpu_data.cpuid_level < 0 ||
@@ -112,12 +128,16 @@ static struct clocksource falsim_clocksource = {
 static int falsim_set_next_event(unsigned long delta,
 				 struct clock_event_device *evt)
 {
+	if (falsim_common_set_timer(delta))
+		return 0;
 	outl(delta, FALSIM_PORT_TIMER);
 	return 0;
 }
 
 static int falsim_timer_shutdown(struct clock_event_device *evt)
 {
+	if (falsim_common_set_timer(0))
+		return 0;
 	outl(0, FALSIM_PORT_TIMER);
 	return 0;
 }

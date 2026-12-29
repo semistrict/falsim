@@ -3368,3 +3368,129 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         "post-restart checkpoint rewind must restore RAM bit-for-bit"
     );
 }
+
+/// End-to-end verification of Wave 2 exit-reduction paths
+/// (`TRACE_FLAG_FAST_VIRTIO`, `TRACE_FLAG_SHARED_TIMER`,
+/// `TRACE_FLAG_BUFFER_EVENTS`):
+/// 1. Confirms buffered file and process events (`Open`, `Close`, `Rename`,
+///    `Unlink`, `Fork`, `Exit`) are reconstructed intact in recorded traces.
+/// 2. Verifies multi-run bit-for-bit determinism and `CompareMachine::Every`
+///    replay equivalence under fast VirtIO, shared timer, and buffered events.
+#[test]
+fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const GUEST_SCRIPT: &str = include_str!("guest/wave2_exit_killers.sh");
+
+    let mut n0 = node_spec("n0", "10.0.0.1", "driver", "true", 0, 0);
+    n0.disk_mib = Some(16);
+    n0.command = vec!["/bin/sh".into(), "/tmp/wave2_exit_killers.sh".into()];
+    n0.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/wave2_exit_killers.sh".into(),
+        contents: GUEST_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let spec = ClusterSpecFile {
+        name: "wave2-exit-killers".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0],
+    };
+    let spec_src = serde_json::to_string(&spec).unwrap();
+    let opts = ClusterRunOptions {
+        seed: 19,
+        schedule: 2,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+
+    let tmp_a = TempHome::new("wave2-e2e-a");
+    let tmp_b = TempHome::new("wave2-e2e-b");
+    let prep_a =
+        prepare_cluster(&tmp_a.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts)
+            .unwrap();
+    let prep_b =
+        prepare_cluster(&tmp_b.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts)
+            .unwrap();
+    let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None).unwrap();
+    let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None).unwrap();
+    assert!(
+        run_a.manifest.verdict.passed(),
+        "wave2 run_a failed: {:?}",
+        run_a.manifest.verdict
+    );
+    assert_runs_bit_for_bit_equal(&run_a, &run_b);
+
+    // Confirm buffered events were reconstructed into standard trace records.
+    let n0_run = run_a.node_run("n0").expect("open n0 run");
+    let raw_records = n0_run.records().expect("read n0 trace");
+    let mut saw_open = false;
+    let mut saw_close = false;
+    let mut saw_rename = false;
+    let mut saw_unlink = false;
+    let mut saw_fork = false;
+    let mut saw_exit = false;
+    let mut saw_output = false;
+    for (step, raw) in raw_records {
+        let Ok(ev) = falsim_trace::Event::decode(*step, raw) else {
+            continue;
+        };
+        match ev.kind {
+            falsim_trace::EventKind::Open { path, .. } if path.contains("/data/w2_") => {
+                saw_open = true;
+            }
+            falsim_trace::EventKind::Close { path } if path.contains("/data/w2_") => {
+                saw_close = true;
+            }
+            falsim_trace::EventKind::Rename { from, to }
+                if from.contains("/data/w2_") && to.contains("/data/w2_") =>
+            {
+                saw_rename = true;
+            }
+            falsim_trace::EventKind::Unlink { path } if path.contains("/data/w2_") => {
+                saw_unlink = true;
+            }
+            falsim_trace::EventKind::Fork { .. } => saw_fork = true,
+            falsim_trace::EventKind::Exit { .. } => saw_exit = true,
+            falsim_trace::EventKind::Output { bytes, .. }
+                if String::from_utf8_lossy(&bytes).contains("WAVE2_FILES_OK count=8") =>
+            {
+                saw_output = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_open, "missing buffered Open event for /data/w2_*");
+    assert!(saw_close, "missing buffered Close event for /data/w2_*");
+    assert!(saw_rename, "missing buffered Rename event for /data/w2_*");
+    assert!(saw_unlink, "missing buffered Unlink event for /data/w2_*");
+    assert!(saw_fork, "missing buffered Fork event");
+    assert!(saw_exit, "missing buffered Exit event");
+    assert!(saw_output, "missing WAVE2_FILES_OK count=8 output");
+
+    let rep = run_a
+        .replay(&tmp_a.home, CompareMachine::Every)
+        .expect("replay wave2 run");
+    assert!(rep.identical, "wave2 replay diverged: {rep:?}");
+}

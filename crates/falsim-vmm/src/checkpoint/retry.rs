@@ -159,6 +159,7 @@ impl Machine {
                 schedule: self.dev.schedule.clone(),
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
+                virtio_irq_pending: self.dev.virtio_irq_pending,
                 stop: self.dev.stop,
                 keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
                 saved_counters,
@@ -203,6 +204,7 @@ impl Machine {
         self.dev.io = saved.io.clone();
         self.dev.switches = saved.switches.clone();
         self.dev.net_rx_pending = saved.net_rx_pending;
+        self.dev.virtio_irq_pending = saved.virtio_irq_pending;
         self.dev.inspect = resume.inspect;
         self.dev.input_sent = resume.input_sent;
         self.dev.typed.clone_from(&resume.typed);

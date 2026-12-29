@@ -906,6 +906,8 @@ impl Machine {
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
         self.dev.net_rx_pending = false;
+        self.dev.virtio_irq_pending = false;
+        self.dev.refresh_negotiated_flags()?;
         self.dev.monitor_dirty_pages.clear();
         self.dev.record_buffer.clear();
         self.dev.event_buffer.clear();
@@ -952,6 +954,7 @@ impl Machine {
                 shadow.slots_changed()?;
             }
         }
+        let fast_virtio = self.dev.fast_virtio;
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
                 *vfs = saved.clone();
@@ -959,7 +962,10 @@ impl Machine {
                 vfs.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_FS_IRQ, vfs.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_FS_IRQ,
+                    !fast_virtio && vfs.irq_pending(),
+                )
                 .context("restoring virtio-fs IRQ line")?;
         }
         if let Some(vsock) = self.virtio_vsock.as_mut() {
@@ -969,7 +975,10 @@ impl Machine {
                 vsock.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_VSOCK_IRQ, vsock.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_VSOCK_IRQ,
+                    !fast_virtio && vsock.irq_pending(),
+                )
                 .context("restoring virtio-vsock IRQ line")?;
         }
         if let Some(net) = self.virtio_net.as_mut() {
@@ -979,7 +988,10 @@ impl Machine {
                 net.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_NET_IRQ, net.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_NET_IRQ,
+                    !fast_virtio && net.irq_pending(),
+                )
                 .context("restoring virtio-net IRQ line")?;
         }
         if let Some(gpu) = self.virtio_gpu.as_mut() {
@@ -989,7 +1001,10 @@ impl Machine {
                 gpu.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_GPU_IRQ, gpu.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_GPU_IRQ,
+                    !fast_virtio && gpu.irq_pending(),
+                )
                 .context("restoring virtio-gpu IRQ line")?;
         }
         if let Some(ptr) = self.virtio_input_ptr.as_mut() {
@@ -999,7 +1014,10 @@ impl Machine {
                 ptr.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_INPUT_PTR_IRQ, ptr.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_INPUT_PTR_IRQ,
+                    !fast_virtio && ptr.irq_pending(),
+                )
                 .context("restoring virtio-input pointer IRQ line")?;
         }
         if let Some(kbd) = self.virtio_input_kbd.as_mut() {
@@ -1009,7 +1027,10 @@ impl Machine {
                 kbd.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_INPUT_KBD_IRQ, kbd.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_INPUT_KBD_IRQ,
+                    !fast_virtio && kbd.irq_pending(),
+                )
                 .context("restoring virtio-input keyboard IRQ line")?;
         }
         if let Some(snap) = d.virtio.blk.as_ref() {
@@ -1029,7 +1050,10 @@ impl Machine {
             blk.restore(snap);
             self.dev.virtio_blk_enabled = true;
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, blk.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_BLK_IRQ,
+                    !fast_virtio && blk.irq_pending(),
+                )
                 .context("restoring virtio-blk IRQ line")?;
         } else {
             let had_blk = self.virtio_blk.take().is_some();
@@ -1047,7 +1071,10 @@ impl Machine {
                 con.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_CONSOLE_IRQ, con.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_CONSOLE_IRQ,
+                    !fast_virtio && con.irq_pending(),
+                )
                 .context("restoring virtio-console IRQ line")?;
             self.dev.virtio_console_pending = con.irq_pending();
         } else {
@@ -1060,7 +1087,10 @@ impl Machine {
                 rng.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_RNG_IRQ, rng.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_RNG_IRQ,
+                    !fast_virtio && rng.irq_pending(),
+                )
                 .context("restoring virtio-rng IRQ line")?;
         }
         self.work_base = d.branches;

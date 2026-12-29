@@ -852,13 +852,9 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.idle = d.idle;
-        self.dev.deferred_irq = match self.dev.shared {
-            Some(shared) => {
-                self.dev.guest_trace_flags(shared)? & crate::pv::TRACE_FLAG_DEFERRED_IRQ != 0
-            }
-            None => false,
-        };
+        self.dev.refresh_negotiated_flags()?;
         self.dev.net_rx_pending = false;
+        self.dev.virtio_irq_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
         let prev_dax = self
@@ -985,12 +981,13 @@ impl Machine {
         if self.vm.gic_enabled() {
             let defer_all = self.dev.deferred_irq && self.guest_irqs_masked()?;
             let mut one_asserted = self.dev.deferred_irq && self.irq_pending;
+            let fast_virtio = self.dev.fast_virtio;
             let mut sync_spi = |vm: &crate::hvf::HvfVm,
                                 asserted: &mut u16,
                                 intid: u32,
                                 pending: bool|
              -> Result<()> {
-                let assert = if !pending || defer_all {
+                let assert = if fast_virtio || !pending || defer_all {
                     false
                 } else if self.dev.deferred_irq {
                     if one_asserted {

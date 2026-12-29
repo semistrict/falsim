@@ -32,6 +32,17 @@ const struct cpumask *falsim_fold_cpus(const struct cpumask *mask);
 unsigned int falsim_user_cpus(void);
 void falsim_yield(void);
 void falsim_switch(struct task_struct *next, struct task_struct *prev);
+bool falsim_virtio_fast_enabled(void);
+int falsim_virtio_mmio_slot(phys_addr_t base);
+void falsim_virtio_register_irq(u32 slot,
+				void (*handler)(void *opaque, u32 status),
+				void *opaque);
+void falsim_virtio_unregister_irq(u32 slot);
+void falsim_virtio_clear_isr(u32 slot);
+void falsim_virtio_notify_sync_begin(void);
+void falsim_virtio_notify_sync_end(void);
+bool falsim_virtio_sync_active(void);
+void falsim_virtio_notify(u32 slot, u32 qidx, bool sync);
 #endif
 
 #endif /* __ASM_ARM64_FALSIM_H */
