@@ -3,18 +3,11 @@
 Runs unmodified official FoundationDB 8.0.1 binaries (`fdbserver`, `fdbcli`, and
 `libfdb_c.so`) inside multi-VM Falsim clusters on Apple Silicon HVF or Linux KVM.
 
-## 1. Build the Guest Root Image
+## 1. Run the Scenarios
 
-Build the EROFS image once (requires Docker / OrbStack):
-
-```bash
-examples/cluster/foundationdb/build_image.sh
-```
-
-This writes `target/<arch>-erofs/fdb.erofs` (auto-detected by `foundationdb_sim.py`,
-or override with `FALSIM_FDB_EROFS=/path/to/fdb.erofs`).
-
-## 2. Run the Scenarios
+The cluster topology lives in [`compose.yaml`](compose.yaml), and
+[`Dockerfile`](Dockerfile) automatically fetches and caches the multi-arch
+FoundationDB 8.0.1 binaries on first run (requires Docker or OrbStack):
 
 ```bash
 # Default: reproduce FDB commit eb5639a90e (PR #13912 / #14050) stale-peer leak

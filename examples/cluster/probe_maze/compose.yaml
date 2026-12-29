@@ -1,0 +1,53 @@
+name: probe-maze
+
+x-falsim:
+  mem_mib: 192
+  stop_when: driver
+  max_virtual_ms: 20000
+  network:
+    subnet: 10.0.0.0/24
+    latency_us: 500
+    jitter_us: 100
+
+x-replica: &replica
+  image: python:3.13-alpine
+  command:
+    - python3
+    - -u
+    - /build/server.py
+  volumes:
+    - ./server.py:/build/server.py:ro
+  x-falsim:
+    role: service
+
+services:
+  s1:
+    <<: *replica
+    networks:
+      default:
+        ipv4_address: 10.0.0.1
+
+  s2:
+    <<: *replica
+    networks:
+      default:
+        ipv4_address: 10.0.0.2
+
+  client:
+    image: python:3.13-alpine
+    command:
+      - python3
+      - -u
+      - /build/client.py
+      - "${MAZE_DEPTH:-12}"
+    volumes:
+      - ./client.py:/build/client.py:ro
+      - ../../../sdk/python/falsim/__init__.py:/build/falsim____init__.py:ro
+      - ../../../sdk/python/falsim/cov.py:/build/falsim__cov.py:ro
+      - ../../../sdk/python/falsim/guest.py:/build/falsim__guest.py:ro
+      - ../../../sdk/python/falsim/types.py:/build/falsim__types.py:ro
+    networks:
+      default:
+        ipv4_address: 10.0.0.10
+    x-falsim:
+      role: driver

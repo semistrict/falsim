@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Demonstrates all six FoundationDB-inspired Falsim simulation primitives
-(zero FDB binary dependency - requires only `nixpkgs#python3` or `FALSIM_PYTHON_EROFS`):
+using `examples/cluster/fdb_sim_primitives/compose.yaml` (`python:3.13-alpine`):
 
   1. Network clogging (`clog_link` / `unclog_link`) - queues frames without drops
      and bursts them on unclog.
@@ -18,72 +18,27 @@ Run with:
 """
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
 SDK_DIR = Path(__file__).resolve().parents[2] / "sdk" / "python"
-GUEST_DIR = Path(__file__).with_name("fdb_sim_primitives")
 sys.path.insert(0, str(SDK_DIR))
 
-from falsim import Cluster, Nemesis
+from falsim import Cluster
 
-
-def guest_files() -> dict[str, str]:
-    files = {"/build/guest.py": (GUEST_DIR / "guest.py").read_text(encoding="utf-8")}
-    for py in sorted((SDK_DIR / "falsim").glob("*.py")):
-        files[f"/build/falsim__{py.name}"] = py.read_text(encoding="utf-8")
-    return files
+COMPOSE_PATH = Path(__file__).with_name("fdb_sim_primitives") / "compose.yaml"
 
 
 async def main() -> None:
-    py_erofs = os.environ.get("FALSIM_PYTHON_EROFS")
-    node_kwargs = {"root": py_erofs} if py_erofs else {"packages": ["nixpkgs#python3"]}
-
     async with Cluster(
-        "fdb-sim-primitives",
-        latency_ms=1,
-        mem_mib=192,
-        stop_when="all",
-        max_virtual_ms=60_000,
-        slice_us=250,
         seed=777,
         schedule=1,
         buggify=True,
-        nemesis=Nemesis(
-            tick_ms=200,
-            partition_prob_ppm=0,
-            heal_prob_ppm=0,
-            crash_prob_ppm=0,
-            restart_prob_ppm=0,
-            max_crashed=0,
-            protect_nodes=["n1"],
-        ),
         nemesis_enabled=True,
     ) as c:
-        files = guest_files()
-        n1 = c.add_node(
-            "n1",
-            ["python3", "-u", "/build/guest.py"],
-            ip="10.0.0.1",
-            role="driver",
-            zone="az-a",
-            rack="r1",
-            dc="us-east",
-            files=files,
-            **node_kwargs,
-        )
-        n2 = c.add_node(
-            "n2",
-            ["python3", "-u", "/build/guest.py"],
-            ip="10.0.0.2",
-            role="driver",
-            zone="az-b",
-            rack="r2",
-            dc="us-east",
-            files=files,
-            **node_kwargs,
-        )
+        nodes = await c.load_compose(COMPOSE_PATH)
+        n1 = nodes["n1"]
+        n2 = nodes["n2"]
 
         assert await c.nodes_in(zone="az-a") == ["n1"]
         assert await c.nodes_in(zone="az-b") == ["n2"]
@@ -113,7 +68,6 @@ async def main() -> None:
         print("[2] set_buggify(False) OK", flush=True)
 
         assert (await c.probes()).get("boot-ok") == 2
-        # Each node's coverage region, read in place with no exit.
         n1_cov = await n1.coverage()
         assert n1_cov["probes"]["boot-ok"] == 1, n1_cov
         assert len(n1_cov["buggify_sites"]) == 24, n1_cov

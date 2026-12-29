@@ -2307,6 +2307,8 @@ class Cluster:
     async def load_compose(
         self,
         path: Union[str, os.PathLike[str]],
+        *,
+        name: Optional[str] = None,
     ) -> Dict[str, NodeHandle]:
         """Loads a `docker-compose.yml` / `compose.yaml` topology into this
         unstarted cluster using the server's authoritative Compose parser.
@@ -2317,10 +2319,102 @@ class Cluster:
             raise ClusterError("cannot load_compose() after cluster has started")
         host_path = self._host_path(path)
         conv = await self.from_compose(path)
-        return self._apply_spec(
+        handles = self._apply_spec(
             conv.get("spec"),
             base_dir=os.path.dirname(host_path),
         )
+        if name is not None and name.strip():
+            self.name = name
+        return handles
+
+    def configure_node(
+        self,
+        name: str,
+        *,
+        command: Optional[Union[str, Sequence[str]]] = None,
+        env: Optional[Union[Sequence[str], Dict[str, str]]] = None,
+        display: Optional[bool] = None,
+        display_width: Optional[int] = None,
+        display_height: Optional[int] = None,
+        disk_mib: Optional[int] = None,
+        mem_mib: Optional[int] = None,
+    ) -> NodeHandle:
+        """Applies pre-start overrides to an already-registered or Compose-loaded node."""
+        if self._started:
+            raise ClusterError("cannot configure_node() after cluster has started")
+        target = next((n for n in self._nodes if n.get("name") == name), None)
+        if target is None:
+            raise ClusterError(f"unknown node {name!r}")
+
+        staged = dict(target)
+        if command is not None:
+            staged["command"] = (
+                shlex.split(command) if isinstance(command, str) else list(command)
+            )
+        if env is not None:
+            merged: List[str] = list(staged.get("env") or [])
+            updates = (
+                [f"{k}={v}" for k, v in env.items()]
+                if isinstance(env, dict)
+                else list(env)
+            )
+            for entry in updates:
+                key = entry.split("=", 1)[0]
+                merged = [e for e in merged if e.split("=", 1)[0] != key]
+                merged.append(entry)
+            staged["env"] = merged
+        if display is not None:
+            staged["display"] = bool(display)
+            if not display:
+                staged.pop("display_width", None)
+                staged.pop("display_height", None)
+        if display_width is not None:
+            staged["display_width"] = int(display_width)
+        if display_height is not None:
+            staged["display_height"] = int(display_height)
+        if disk_mib is not None:
+            staged["disk_mib"] = int(disk_mib)
+        if mem_mib is not None:
+            staged["mem_mib"] = int(mem_mib)
+
+        target.clear()
+        target.update(staged)
+        return NodeHandle(self, name)
+
+    def set_network(
+        self,
+        *,
+        subnet: Optional[str] = None,
+        latency_ms: Optional[int] = None,
+        latency_us: Optional[int] = None,
+        jitter_ms: Optional[int] = None,
+        jitter_us: Optional[int] = None,
+        drop_ppm: Optional[int] = None,
+        duplicate_ppm: Optional[int] = None,
+    ) -> None:
+        """Applies pre-start overrides to cluster-wide virtual network settings."""
+        if self._started:
+            raise ClusterError("cannot set_network() after cluster has started")
+        staged = dict(self._network)
+        if subnet is not None:
+            staged["subnet"] = subnet
+        if latency_us is not None:
+            staged.pop("latency_ms", None)
+            staged["latency_us"] = int(latency_us)
+        elif latency_ms is not None:
+            staged.pop("latency_us", None)
+            staged["latency_ms"] = int(latency_ms)
+        if jitter_us is not None:
+            staged.pop("jitter_ms", None)
+            staged["jitter_us"] = int(jitter_us)
+        elif jitter_ms is not None:
+            staged.pop("jitter_us", None)
+            staged["jitter_ms"] = int(jitter_ms)
+        if drop_ppm is not None:
+            staged["drop_ppm"] = int(drop_ppm)
+        if duplicate_ppm is not None:
+            staged["duplicate_ppm"] = int(duplicate_ppm)
+        self._network = staged
 
     async def ls(self) -> List[Dict[str, Any]]:
         resp = await self._grpc.invoke(

@@ -26,17 +26,12 @@ exact hypervisor fault, and releases the barrier. Because Jepsen's control JVM
 itself runs inside a Falsim, **every Jepsen counterexample replays bit-for-bit**
 via `falsim cluster replay`.
 
-## 1. Build the Guest Images
+## 1. Run the Scenarios
 
-```bash
-examples/cluster/jepsen_nats/build_images.sh
-```
-
-This creates `target/<arch>-erofs/nats-2.12.1.erofs` and
-`target/<arch>-erofs/jepsen-nats.erofs` (or override with `FALSIM_NATS_EROFS`
-and `FALSIM_JEPSEN_NATS_EROFS`).
-
-## 2. Run the Scenarios
+The 4-VM topology lives in [`compose.yaml`](compose.yaml), pulling
+`nats:2.12.1-alpine` and building the multi-stage Jepsen uberjar image via
+[`Dockerfile.jepsen`](Dockerfile.jepsen) automatically on first run (works on
+both Linux KVM and macOS Apple Silicon HVF):
 
 ```bash
 # Default A/B proof on persistent crash-consistent ext4 (/dev/rwd0 -> /data):

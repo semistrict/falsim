@@ -2,6 +2,9 @@
 """General network-protocol inspection on a read-only Falsim cluster fork
 using **zero-port direct Python async streams** over gRPC ``Tunnel``.
 
+Loads the guest service from `examples/cluster/inspect_tcp_ssh/compose.yaml`
+(`python:3.13-alpine`, works on both Linux KVM and macOS HVF with zero Nix).
+
 Demonstrates inspecting arbitrary TCP protocols (interactive TCP / SSH-style
 line protocols, HTTP, PostgreSQL, Redis, NATS, Chrome CDP, etc.) inside a
 read-only in-memory fork of a recorded cluster at any virtual timestamp -
@@ -38,29 +41,14 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 
 from falsim import Cluster
 
-GUEST_SERVICES_PATH = Path(__file__).resolve().parent / "inspect_tcp_ssh" / "services.py"
+COMPOSE_PATH = Path(__file__).resolve().parent / "inspect_tcp_ssh" / "compose.yaml"
 
 
 async def main() -> None:
-    python_erofs = REPO_ROOT / "target" / "arm64-erofs" / "python3.erofs"
-    node_kwargs = (
-        {"root": str(python_erofs)}
-        if python_erofs.is_file()
-        else {"packages": ["nixpkgs#python3"]}
-    )
-
     # 1. Record a cluster with HTTP (:8080) + interactive TCP/SSH-like (:2222).
-    async with Cluster(
-        "forward-protocol-demo", max_virtual_ms=30_000, keyframes=True
-    ) as c:
-        svc = c.add_node(
-            "svc",
-            ["python3", "-u", "/build/services.py"],
-            ip="10.0.0.1",
-            role="driver",
-            files={"/build/services.py": GUEST_SERVICES_PATH.read_text()},
-            **node_kwargs,
-        )
+    async with Cluster(keyframes=True) as c:
+        nodes = await c.load_compose(COMPOSE_PATH)
+        svc = nodes["svc"]
         await c.start()
         sig = await c.wait_signal("ready", node="svc", timeout_ms=15_000)
         assert sig is not None

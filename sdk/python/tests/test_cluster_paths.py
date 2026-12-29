@@ -492,10 +492,40 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             self.assertEqual(c.name, "compose-demo")
             self.assertEqual(len(c._nodes), 2)
 
-            # Refuses load_compose after start().
+            # Pre-start node & network overrides.
+            c.configure_node(
+                "app",
+                command=["python3", "-u", "/build/alt.py"],
+                env={"FOO": "1", "BAR": "2"},
+                display=True,
+                display_width=800,
+                display_height=600,
+            )
+            c.configure_node("app", env={"FOO": "updated"})
+            self.assertEqual(c._nodes[1]["command"], ["python3", "-u", "/build/alt.py"])
+            self.assertEqual(c._nodes[1]["env"], ["BAR=2", "FOO=updated"])
+            self.assertTrue(c._nodes[1]["display"])
+            self.assertEqual(c._nodes[1]["display_width"], 800)
+            c.configure_node("app", display=False)
+            self.assertFalse(c._nodes[1]["display"])
+            self.assertNotIn("display_width", c._nodes[1])
+
+            c.set_network(latency_ms=42, jitter_us=250)
+            self.assertEqual(c._network["latency_ms"], 42)
+            self.assertNotIn("latency_us", c._network)
+            self.assertEqual(c._network["jitter_us"], 250)
+
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                c.configure_node("missing", mem_mib=128)
+
+            # Refuses load_compose / configure_node / set_network after start().
             c._started = True
             with self.assertRaises(self.cluster_mod.ClusterError):
                 asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                c.configure_node("app", mem_mib=256)
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                c.set_network(latency_ms=10)
 
     def test_hotbed_backend_rejects_corpus_options_and_spec_defaults(self) -> None:
         import tempfile

@@ -45,4 +45,4 @@ accounts {
 }
 EOF
 
-exec /usr/local/bin/nats-server -c /tmp/nats.conf "$@"
+exec nats-server -c /tmp/nats.conf "$@"
