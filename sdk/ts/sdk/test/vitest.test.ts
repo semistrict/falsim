@@ -13,6 +13,7 @@ import {
   createFalsimTest,
   registerFalsimMatchers,
   resolveFastCheck,
+  resolveSnapshotCacheSpec,
   resolveVerifyReplayMode,
   resolveVitestBaseTest,
 } from "../dist/vitest.js";
@@ -167,6 +168,52 @@ describe("falsim/vitest helpers", () => {
       assert: async () => {},
     };
     expect(resolveFastCheck(stub)).toBe(stub);
+  });
+
+  test("resolveSnapshotCacheSpec is opt-in, deterministic, and invalidates on input edits", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-cache-"));
+    tempDirs.push(dir);
+    const composePath = path.join(dir, "compose.yaml");
+    const appFile = path.join(dir, "app.ts");
+    fs.writeFileSync(appFile, "console.log('v1');\n");
+    fs.writeFileSync(
+      composePath,
+      "services:\n  app:\n    image: node:22-alpine\n    volumes:\n      - ./app.ts:/build/app.ts:ro\n",
+    );
+
+    const def = { compose: composePath } as never;
+    const setupChain = [{ name: "ready", fn: () => {} }];
+
+    // Opt-in by default: disabled when `cache` is omitted or false.
+    expect(resolveSnapshotCacheSpec(def, setupChain, undefined, false)).toBeNull();
+    expect(resolveSnapshotCacheSpec(def, setupChain, false, false)).toBeNull();
+
+    const cacheDir = path.join(dir, "cache");
+    const spec1 = resolveSnapshotCacheSpec(def, setupChain, { dir: cacheDir }, false);
+    const spec2 = resolveSnapshotCacheSpec(def, setupChain, { dir: cacheDir }, false);
+    expect(spec1).not.toBeNull();
+    expect(spec1?.cacheDir).toBe(cacheDir);
+    expect(spec1?.key).toBe(spec2?.key);
+    expect(spec1?.cachePath.endsWith(".rwcsnap")).toBe(true);
+
+    // Modifying a bind-mounted guest file invalidates the cache key.
+    fs.writeFileSync(appFile, "console.log('v2');\n");
+    const spec3 = resolveSnapshotCacheSpec(def, setupChain, { dir: cacheDir }, false);
+    expect(spec3?.key).not.toBe(spec1?.key);
+
+    // Adding an explicit salt invalidates the cache key.
+    const spec4 = resolveSnapshotCacheSpec(def, setupChain, { dir: cacheDir, key: "v2" }, false);
+    expect(spec4?.key).not.toBe(spec3?.key);
+
+    // FALSIM_NO_SNAPSHOT_CACHE=1 disables caching even when opted in.
+    const prev = process.env.FALSIM_NO_SNAPSHOT_CACHE;
+    try {
+      process.env.FALSIM_NO_SNAPSHOT_CACHE = "1";
+      expect(resolveSnapshotCacheSpec(def, setupChain, { dir: cacheDir }, false)).toBeNull();
+    } finally {
+      if (prev === undefined) delete process.env.FALSIM_NO_SNAPSHOT_CACHE;
+      else process.env.FALSIM_NO_SNAPSHOT_CACHE = prev;
+    }
   });
 
   test("registerFalsimMatchers wires toReplayIdentically and toExitWith", async () => {

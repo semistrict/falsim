@@ -13,6 +13,8 @@ import compose from "./compose.yaml";
 
 const test = createFalsimTest({
   compose,
+  // Opt-in persistent snapshot cache: repeat `vp test run` skips 3-node JVM boot.
+  cache: true,
   async ready({ nodes }) {
     await nodes.client.waitSignal("cluster_3_nodes_joined", { timeout: "240s" });
     await nodes.client.waitBarrier("cluster_ready", { timeout: "60s" });
@@ -20,7 +22,10 @@ const test = createFalsimTest({
 });
 
 describe("Cassandra 6.0 Accord", () => {
-  test("converges across a minority partition and lossy quorum link", async ({ sim, nodes }) => {
+  test.concurrent("converges across a minority partition and lossy quorum link", async ({
+    sim,
+    nodes,
+  }) => {
     await nodes.client.release("cluster_ready");
     await nodes.client.waitSignal("storm_in_flight", { timeout: "60s" });
 
@@ -46,7 +51,10 @@ describe("Cassandra 6.0 Accord", () => {
     await nodes.client.waitSignal("accord_all_ok", { timeout: "30s" });
   }, 180_000);
 
-  test("survives an asymmetric partition and hard crash of node3", async ({ sim, nodes }) => {
+  test.concurrent("survives an asymmetric partition and hard crash of node3", async ({
+    sim,
+    nodes,
+  }) => {
     await nodes.client.release("cluster_ready");
     await nodes.client.waitSignal("storm_in_flight", { timeout: "60s" });
     await sim.network.partition(["node1"], ["node2"], { symmetric: false });

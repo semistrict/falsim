@@ -12,15 +12,22 @@
  * - Optional custom Vitest matchers (`registerFalsimMatchers`)
  */
 
+import crypto from "node:crypto";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import YAML from "yaml";
+
 import { Cluster, type ExploreOptions, type SnapshotHandle } from "./cluster.js";
+import { parseComposeFileMetadata } from "./composeCodegen.js";
+import { findFalsimBin } from "./grpcClient.js";
 import type { NodeHandle } from "./node.js";
 import { configureClusterFromWorkload } from "./runner.js";
 import { ClusterError } from "./types.js";
 import {
+  composeInputPath,
   isDefinedWorkload,
   workloadToClusterOptions,
   type AnyWorkloadDefinition,
@@ -36,6 +43,20 @@ export type FalsimIsolationMode = "auto" | "restore" | "fork";
 
 /** Replay verification mode executed automatically after tests. */
 export type ReplayVerifyMode = "every" | "none" | false;
+
+/**
+ * Opt-in persistent on-disk cache options for file-scoped `ready()` snapshots.
+ * When enabled, the warm baseline snapshot is saved to `<dir>/<slug>-<hash>.rwcsnap`
+ * and reopened directly via `Cluster.fromSnapshot(...)` on subsequent test runs.
+ */
+export interface FalsimSnapshotCacheOptions {
+  /** Directory storing cached `.rwcsnap` files (default: `<cwd>/.falsim-cache/snapshots`). */
+  dir?: string;
+  /** Optional user salt appended to the cache key for manual invalidation. */
+  key?: string;
+  /** Optional extra file or directory paths hashed into the cache key. */
+  inputs?: readonly string[];
+}
 
 /** Setup context passed to `ready(...)` and `.snapshot(name, setup)` hooks. */
 export interface FalsimSetupContext<TNodeName extends string = string> {
@@ -137,6 +158,13 @@ export interface FalsimTestOptions<TNodeName extends string = string> extends Wo
    * Also honors `process.env.FALSIM_VERIFY_REPLAY`.
    */
   verifyReplay?: ReplayVerifyMode;
+  /**
+   * Opt-in persistent on-disk cache for the file-scoped `ready()` baseline
+   * snapshot (default: `false`). Set `cache: true` or `{ dir, key, inputs }`
+   * to persist the warm snapshot across `vp test run` / `vitest` invocations.
+   * Set `FALSIM_NO_SNAPSHOT_CACHE=1` to bypass the cache without editing tests.
+   */
+  cache?: boolean | FalsimSnapshotCacheOptions;
   /** Dump tail logs of every node and cluster diagnostics when a test fails (default: `true`). */
   dumpLogsOnFailure?: boolean;
   /** Number of tail log lines collected per node on failure (default: `30`). */
@@ -416,6 +444,203 @@ function buildHandles<TNodeName extends string>(
   return { nodes, primaryNode };
 }
 
+const CACHE_IGNORE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "target",
+  ".falsim-cache",
+  "dist",
+  "__pycache__",
+]);
+
+function hashPathInto(hash: crypto.Hash, targetPath: string, label: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(targetPath);
+  } catch {
+    hash.update(`missing:${label}\0`);
+    return;
+  }
+  if (st.isFile()) {
+    hash.update(`file:${label}\0`);
+    hash.update(fs.readFileSync(targetPath));
+    hash.update("\0");
+    return;
+  }
+  if (st.isDirectory()) {
+    hash.update(`dir:${label}\0`);
+    const entries = fs
+      .readdirSync(targetPath, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (CACHE_IGNORE_DIRS.has(entry.name)) continue;
+      hashPathInto(hash, path.join(targetPath, entry.name), `${label}/${entry.name}`);
+    }
+  }
+}
+
+function collectComposeInputPaths(composePath: string): string[] {
+  const absCompose = path.resolve(composePath);
+  const baseDir = path.dirname(absCompose);
+  const paths = new Set<string>([absCompose]);
+  try {
+    const doc = YAML.parse(fs.readFileSync(absCompose, "utf8")) as {
+      services?: Record<
+        string,
+        {
+          build?: string | { context?: string; dockerfile?: string };
+          volumes?: Array<string | { type?: string; source?: string }>;
+        }
+      >;
+    } | null;
+    const services = doc?.services ?? {};
+    for (const svc of Object.values(services)) {
+      if (!svc || typeof svc !== "object") continue;
+      if (typeof svc.build === "string") {
+        paths.add(path.resolve(baseDir, svc.build));
+      } else if (svc.build && typeof svc.build === "object") {
+        const ctxDir = path.resolve(baseDir, svc.build.context ?? ".");
+        paths.add(ctxDir);
+        if (typeof svc.build.dockerfile === "string") {
+          paths.add(path.resolve(ctxDir, svc.build.dockerfile));
+        }
+      }
+      if (Array.isArray(svc.volumes)) {
+        for (const vol of svc.volumes) {
+          let hostSource: string | null = null;
+          if (typeof vol === "string") {
+            const firstColon = vol.indexOf(":");
+            if (firstColon > 0) {
+              const candidate = vol.slice(0, firstColon);
+              if (candidate.startsWith(".") || candidate.startsWith("/")) {
+                hostSource = candidate;
+              }
+            }
+          } else if (
+            vol &&
+            typeof vol === "object" &&
+            vol.type === "bind" &&
+            typeof vol.source === "string"
+          ) {
+            hostSource = vol.source;
+          }
+          if (hostSource !== null) {
+            paths.add(path.resolve(baseDir, hostSource));
+          }
+        }
+      }
+    }
+  } catch {
+    // Compose content itself is still hashed via absCompose.
+  }
+  return Array.from(paths).sort();
+}
+
+function inferNodeNamesFromDef<TNodeName extends string>(def: AnyWorkloadDefinition): TNodeName[] {
+  if ("compose" in def && def.compose !== undefined) {
+    const absCompose = path.resolve(composeInputPath(def.compose));
+    return parseComposeFileMetadata(absCompose).services.map((s) => s.name as TNodeName);
+  }
+  if ("nodes" in def && def.nodes !== undefined) {
+    return Object.keys(def.nodes) as TNodeName[];
+  }
+  if ("node" in def && def.node !== undefined) {
+    return [(def.node.name ?? "main") as TNodeName];
+  }
+  return ["main" as TNodeName];
+}
+
+/**
+ * Computes a deterministic content-addressed `.rwcsnap` cache key and path
+ * for a file-scoped `ready()` snapshot when `cache` is opted in.
+ */
+export function resolveSnapshotCacheSpec(
+  def: AnyWorkloadDefinition,
+  setupChain: ReadonlyArray<{ name: string; fn: (...args: never[]) => unknown }>,
+  cacheOption: boolean | FalsimSnapshotCacheOptions | undefined,
+  forceKeyframes: boolean,
+): { cacheDir: string; cachePath: string; key: string } | null {
+  if (!cacheOption) return null;
+  if (process.env.FALSIM_NO_SNAPSHOT_CACHE === "1" || process.env.FALSIM_SNAPSHOT_CACHE === "0") {
+    return null;
+  }
+
+  const opts: FalsimSnapshotCacheOptions = cacheOption === true ? {} : cacheOption;
+  const cacheDir = path.resolve(opts.dir ?? path.join(process.cwd(), ".falsim-cache", "snapshots"));
+  const hash = crypto.createHash("sha256");
+  hash.update("falsim-vitest-snapshot-cache-v1\0");
+  hash.update(`${process.platform}:${process.arch}\0`);
+
+  const clusterOpts = workloadToClusterOptions(def);
+  if (forceKeyframes && clusterOpts.keyframes === undefined) {
+    clusterOpts.keyframes = true;
+  }
+  const bin = findFalsimBin(clusterOpts.falsimBin);
+  hash.update(`bin:${bin}\0`);
+  try {
+    const st = fs.statSync(bin);
+    hash.update(`binStat:${st.size}:${Math.trunc(st.mtimeMs)}\0`);
+  } catch {
+    // Non-absolute PATH binary.
+  }
+
+  hash.update(
+    JSON.stringify({
+      name: clusterOpts.name ?? "",
+      seed: clusterOpts.seed ?? 0,
+      epoch: clusterOpts.epoch ?? 0,
+      sliceUs: clusterOpts.sliceUs ?? null,
+      buggify: clusterOpts.buggify ?? false,
+      keyframes: clusterOpts.keyframes ?? false,
+      cpu: clusterOpts.cpu ?? "",
+      clock: clusterOpts.clock ?? "",
+      maxVirtualMs: clusterOpts.maxVirtualMs ?? null,
+    }),
+  );
+  hash.update("\0");
+
+  if ("compose" in def && def.compose !== undefined) {
+    const absCompose = path.resolve(composeInputPath(def.compose));
+    for (const inputPath of collectComposeInputPaths(absCompose)) {
+      hashPathInto(hash, inputPath, path.relative(path.dirname(absCompose), inputPath) || ".");
+    }
+    if (def.services) {
+      hash.update(`serviceOverrides:${JSON.stringify(def.services)}\0`);
+    }
+    if (def.links) {
+      hash.update(`links:${JSON.stringify(def.links)}\0`);
+    }
+  } else {
+    hash.update(`def:${JSON.stringify(def)}\0`);
+  }
+
+  for (const step of setupChain) {
+    hash.update(`setup:${step.name}:${step.fn.toString()}\0`);
+  }
+
+  if (opts.key !== undefined) {
+    hash.update(`userKey:${opts.key}\0`);
+  }
+  if (opts.inputs) {
+    for (const extra of opts.inputs) {
+      const absExtra = path.resolve(extra);
+      hashPathInto(hash, absExtra, extra);
+    }
+  }
+
+  const key = hash.digest("hex").slice(0, 24);
+  const rawSlug =
+    (clusterOpts.name ??
+      (setupChain.length > 0 ? setupChain[setupChain.length - 1].name : "ready")) ||
+    "ready";
+  const slug = rawSlug.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 40) || "ready";
+  return {
+    cacheDir,
+    cachePath: path.join(cacheDir, `${slug}-${key}.rwcsnap`),
+    key,
+  };
+}
+
 function extractWorkloadDef<TNodeName extends string>(
   config: FalsimTestOptions<TNodeName> & Record<string, unknown>,
 ): AnyWorkloadDefinition {
@@ -425,6 +650,7 @@ function extractWorkloadDef<TNodeName extends string>(
   delete def.snapshotOnStart;
   delete def.isolation;
   delete def.verifyReplay;
+  delete def.cache;
   delete def.dumpLogsOnFailure;
   delete def.tailLogLines;
   delete def.baseTest;
@@ -485,7 +711,7 @@ function buildFalsimTest<TNodeName extends string>(
       sim: Cluster<TNodeName>;
       nodes: Record<TNodeName, NodeHandle<TNodeName>>;
       node: NodeHandle<TNodeName>;
-      snapshot: SnapshotHandle | null;
+      getSnapshot: () => Promise<SnapshotHandle | null>;
     };
   }
 
@@ -497,40 +723,104 @@ function buildFalsimTest<TNodeName extends string>(
           await use(null);
           return;
         }
-        const booted = await bootConfiguredCluster<TNodeName>(
-          def,
-          verifyReplay === "every" || config.keyframes === true,
-        );
+        const forceKeyframes = verifyReplay === "every" || config.keyframes === true;
+        const snapLabel =
+          setupChain.length > 0
+            ? setupChain[setupChain.length - 1].name
+            : (config.snapshotName ?? "ready");
+        const cacheSpec = resolveSnapshotCacheSpec(def, setupChain, config.cache, forceKeyframes);
+
+        let cluster: Cluster<TNodeName> | null = null;
+        let nodes: Record<TNodeName, NodeHandle<TNodeName>> | null = null;
+        let primaryNode: NodeHandle<TNodeName> | null = null;
         let snap: SnapshotHandle | null = null;
-        try {
-          for (const step of setupChain) {
-            await step.fn({
-              sim: booted.cluster,
-              cluster: booted.cluster,
-              nodes: booted.nodes,
-              node: booted.primaryNode,
-            });
+
+        if (cacheSpec && fs.existsSync(cacheSpec.cachePath)) {
+          const clusterOpts = workloadToClusterOptions(def);
+          if (forceKeyframes && clusterOpts.keyframes === undefined) {
+            clusterOpts.keyframes = true;
           }
-          const snapLabel =
-            setupChain.length > 0
-              ? setupChain[setupChain.length - 1].name
-              : (config.snapshotName ?? "ready");
-          snap = await booted.cluster.snapshot(snapLabel);
-        } catch (err) {
-          if (dumpLogsOnFailure) {
-            const diag = await collectFailureDiagnostics(booted.cluster, booted.nodes, {
-              tailLines: tailLogLines,
+          try {
+            const restored = await Cluster.fromSnapshot<TNodeName>(cacheSpec.cachePath, {
+              name: clusterOpts.name,
+              keyframes: clusterOpts.keyframes,
+              echo: clusterOpts.echo,
+              clock: clusterOpts.clock,
+              cpu: clusterOpts.cpu,
+              falsimBin: clusterOpts.falsimBin,
+              target: clusterOpts.target,
+              socketPath: clusterOpts.socketPath,
             });
-            if (diag) console.error(`[falsim/vitest] ready() failed:\n${diag}`);
+            try {
+              const names = inferNodeNamesFromDef<TNodeName>(def);
+              const handles = buildHandles(restored, names);
+              const cachedSnap = await restored.snapshot(snapLabel);
+              cachedSnap.seedForkCachePath(cacheSpec.cachePath);
+              cluster = restored;
+              nodes = handles.nodes;
+              primaryNode = handles.primaryNode;
+              snap = cachedSnap;
+            } catch (err) {
+              await restored.close().catch(() => {});
+              throw err;
+            }
+          } catch {
+            // Stale or incompatible snapshot cache: discard and fall back to cold boot.
+            try {
+              fs.rmSync(cacheSpec.cachePath, { force: true });
+            } catch {
+              // Ignore unlink errors.
+            }
           }
-          await booted.cluster.close().catch(() => {});
-          throw err;
+        }
+
+        if (!cluster || !nodes || !primaryNode || !snap) {
+          const booted = await bootConfiguredCluster<TNodeName>(def, forceKeyframes);
+          try {
+            for (const step of setupChain) {
+              await step.fn({
+                sim: booted.cluster,
+                cluster: booted.cluster,
+                nodes: booted.nodes,
+                node: booted.primaryNode,
+              });
+            }
+            snap = await booted.cluster.snapshot(snapLabel);
+            if (cacheSpec) {
+              fs.mkdirSync(cacheSpec.cacheDir, { recursive: true });
+              const tmpPath = `${cacheSpec.cachePath}.tmp-${process.pid}-${Date.now()}`;
+              try {
+                await snap.save(tmpPath);
+                fs.renameSync(tmpPath, cacheSpec.cachePath);
+                snap.seedForkCachePath(cacheSpec.cachePath);
+              } catch (saveErr) {
+                try {
+                  fs.rmSync(tmpPath, { force: true });
+                } catch {
+                  // Ignore temp cleanup errors.
+                }
+                throw saveErr;
+              }
+            }
+          } catch (err) {
+            if (dumpLogsOnFailure) {
+              const diag = await collectFailureDiagnostics(booted.cluster, booted.nodes, {
+                tailLines: tailLogLines,
+              });
+              if (diag) console.error(`[falsim/vitest] ready() failed:\n${diag}`);
+            }
+            await booted.cluster.close().catch(() => {});
+            throw err;
+          }
+          cluster = booted.cluster;
+          nodes = booted.nodes;
+          primaryNode = booted.primaryNode;
         }
 
         const state: SharedClusterState<TNodeName> = {
-          cluster: booted.cluster,
-          nodes: booted.nodes,
-          primaryNode: booted.primaryNode,
+          cluster,
+          nodes,
+          primaryNode,
           snapshot: snap,
           snapshotUsedOnce: false,
           leased: false,
@@ -574,12 +864,12 @@ function buildFalsimTest<TNodeName extends string>(
       let sim: Cluster<TNodeName>;
       let nodes: Record<TNodeName, NodeHandle<TNodeName>>;
       let primaryNode: NodeHandle<TNodeName>;
-      let snapshot: SnapshotHandle | null = null;
+      let getSnapshot: () => Promise<SnapshotHandle | null> = async () => null;
       let ownsCluster = false;
       let holdsSharedLease = false;
 
       if (shared && shared.snapshot) {
-        snapshot = shared.snapshot;
+        const baseSnapshot = shared.snapshot;
         const shouldFork =
           isolation === "fork" ||
           (isolation === "auto" && (shared.leased || Boolean(verifyReplay) || shared.broken));
@@ -593,7 +883,7 @@ function buildFalsimTest<TNodeName extends string>(
 
         if (shouldFork) {
           const safeSlug = testName.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 40) || "branch";
-          const forked = await shared.snapshot.fork<TNodeName>({
+          const forked = await baseSnapshot.fork<TNodeName>({
             name: `${shared.cluster.name ?? "falsim"}-${safeSlug}`,
           });
           try {
@@ -602,9 +892,16 @@ function buildFalsimTest<TNodeName extends string>(
             sim = forked;
             nodes = handles.nodes;
             primaryNode = handles.primaryNode;
-            // Bind the test's `snapshot` handle to the forked cluster so in-test
-            // `snapshot.restore()` and `test.prop(...)` roll back `sim`, not `shared.cluster`.
-            snapshot = await forked.snapshot(shared.snapshot.name);
+            // Lazily bind a local snapshot on `forked` only if the test actually
+            // destructures `{ snapshot }` or uses `test.prop(...)`, avoiding extra
+            // snapshot overhead on ordinary parallel `test.concurrent(...)` forks.
+            let forkedSnap: SnapshotHandle | null = null;
+            getSnapshot = async () => {
+              if (!forkedSnap) {
+                forkedSnap = await forked.snapshot(baseSnapshot.name);
+              }
+              return forkedSnap;
+            };
             ownsCluster = true;
           } catch (err) {
             await forked.close().catch(() => {});
@@ -614,12 +911,13 @@ function buildFalsimTest<TNodeName extends string>(
           shared.leased = true;
           holdsSharedLease = true;
           if (shared.snapshotUsedOnce) {
-            await shared.snapshot.restore();
+            await baseSnapshot.restore();
           }
           shared.snapshotUsedOnce = true;
           sim = shared.cluster;
           nodes = shared.nodes;
           primaryNode = shared.primaryNode;
+          getSnapshot = async () => baseSnapshot;
         }
       } else {
         const booted = await bootConfiguredCluster<TNodeName>(
@@ -655,7 +953,7 @@ function buildFalsimTest<TNodeName extends string>(
 
       let replayErr: Error | null = null;
       try {
-        await use({ sim, nodes, node: primaryNode, snapshot });
+        await use({ sim, nodes, node: primaryNode, getSnapshot });
       } finally {
         const taskFailed = failed || task?.result?.state === "fail";
         let runId: string | undefined;
@@ -725,7 +1023,7 @@ function buildFalsimTest<TNodeName extends string>(
       await use(_falsimRun.node);
     },
     snapshot: async ({ _falsimRun }, use) => {
-      await use(_falsimRun.snapshot);
+      await use(await _falsimRun.getSnapshot());
     },
   });
 

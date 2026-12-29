@@ -3,7 +3,7 @@ name: umami-nextjs-playwright-3vm
 x-falsim:
   stop_when: driver
   max_virtual_ms: 300000
-  slice_us: 250
+  slice_us: 2000
   network:
     latency_ms: 1
     jitter_us: 100
@@ -46,16 +46,21 @@ services:
   browser:
     build: ./browser
     command:
-      - python3
-      - -u
-      - /build/runner.py
+      - node
+      - /build/node_modules/falsim/sdk/guest/cdpBridge.js
     environment:
-      UMAMI_URL: http://app:3000
+      WAIT_URL: http://app:3000/api/heartbeat
       HOME: /tmp
       XDG_CACHE_HOME: /tmp/cache
       XDG_CONFIG_HOME: /tmp/config
     volumes:
-      - ./runner.py:/build/runner.py:ro
+      - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+      - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+      - ../../npm/falsim/sdk/guest/cdpBridge.js:/build/node_modules/falsim/sdk/guest/cdpBridge.js:ro
     mem_limit: 1536m
     x-falsim:
       role: driver

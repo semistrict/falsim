@@ -348,9 +348,10 @@ and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
   `runs`, `hid`, and `HotbedBackend`.
 - **`falsim/vitest`**, **`falsim/vite`**, and **`falsim/playwright`**:
   first-principles Vitest test fixtures with file-scoped `ready()` warmup and
-  VM snapshotting, automatic in-place `restore()` for sequential tests and CoW
-  `fork()` for `test.concurrent(...)`, hierarchical `.snapshot(name, setup)`
-  derivation, snapshot-backed `fast-check` property testing (`test.prop(...)`),
+  VM snapshotting, opt-in persistent on-disk snapshot caching (`cache: true`),
+  automatic in-place `restore()` for sequential tests and CoW `fork()` for
+  `test.concurrent(...)`, hierarchical `.snapshot(name, setup)` derivation,
+  snapshot-backed `fast-check` property testing (`test.prop(...)`),
   coverage-guided exploration (`test.explore(...)`), direct `.yaml` Compose
   imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port CDP browser
   connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).

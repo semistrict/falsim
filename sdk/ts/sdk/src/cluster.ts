@@ -259,6 +259,17 @@ export class SnapshotHandle<TNodeName extends string = string> {
     });
   }
 
+  /**
+   * Registers an externally managed `.rwcsnap` path on disk (for example a
+   * persistent snapshot cache) so subsequent `fork()` calls reuse it directly
+   * without re-saving a temporary copy. `cleanupForkCache()` will not delete it.
+   */
+  seedForkCachePath(snapPath: PathInput): void {
+    this.savedPath = toPathString(snapPath);
+    this.savedTempDir = null;
+    this.savingPromise = null;
+  }
+
   /** Deletes any temporary `.rwcsnap` file created by `fork()`. */
   cleanupForkCache(): void {
     const dir = this.savedTempDir;

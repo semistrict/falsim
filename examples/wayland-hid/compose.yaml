@@ -51,7 +51,7 @@ services:
       role: service
 
   desktop:
-    build: ../umami-playwright/browser
+    build: ../scroll-jank/browser
     command:
       - /bin/sh
       - /build/desktop_start.sh
