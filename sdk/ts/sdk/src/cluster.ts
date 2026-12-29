@@ -99,10 +99,12 @@ function resolveFreshSeed(value: number | "random" | undefined): number | undefi
     const n = crypto.randomBytes(6).readUIntBE(0, 6);
     return n > 0 ? n : 1;
   }
-  if (!Number.isFinite(value) || value < 0) {
-    throw new RangeError(`freshSeed must be a non-negative integer or "random", got ${value}`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(
+      `freshSeed must be a non-negative safe integer or "random", got ${String(value)}`,
+    );
   }
-  return Math.trunc(value);
+  return value;
 }
 
 function envFlagTruthy(name: string): boolean {

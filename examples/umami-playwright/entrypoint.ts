@@ -1,16 +1,16 @@
 /**
  * In-VM driver entrypoint for `examples/umami-playwright`:
  *
- * 1. Waits for `http://app:3000/api/heartbeat` and launches local Chromium on
- *    `127.0.0.1:9222` (fast `headless_shell` when `display: false`, or Wayland
- *    compositor when `display: true`).
- * 2. Logs into Umami ONCE (`admin` / `umami`) and discovers every Playwright
- *    spec title in `./tests`.
- * 3. Calls `sim.fork(titles, { name: "umami-logged-in" })`: Falsim snapshots
- *    the entire 3-VM cluster (Postgres + Next.js + logged-in Chromium) and
- *    fans out one isolated CoW cluster per Playwright test in parallel.
- * 4. Runs `playwright test --grep <exactTitle> --reporter=json` inside each
- *    fork, reports the structured result via `sim.report(...)`, and exits.
+ * 1. Stage 0 (`infra-ready`): launches local Chromium on `127.0.0.1:9222`
+ *    while Postgres boots and `app` parks at `app-start` before reading app code.
+ * 2. Stage 1 (`umami-logged-in`): releases `app`, waits for Umami, and logs in
+ *    ONCE (`admin` / `umami`) without reading `/build/tests/*`.
+ * 3. Stage 2 (`specs`): discovers `*.spec.ts` files via `fs.readdirSync("/build/tests")`
+ *    (never opening spec contents pre-fork) and calls `sim.fork(specs)` to fan
+ *    out one isolated CoW cluster per spec file in parallel.
+ * 4. Runs `playwright test <specFile> --reporter=json` inside each fork,
+ *    verifies every test case executed and passed fail-closed, reports the
+ *    structured result via `sim.report(...)`, and exits.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -176,13 +176,23 @@ function normalizeSpecFile(rawFile: string): string {
     : rawFile;
 }
 
+interface PlaywrightJsonTestResult {
+  status?: string;
+}
+
+interface PlaywrightJsonTest {
+  expectedStatus?: string;
+  status?: string;
+  results?: PlaywrightJsonTestResult[];
+}
+
 interface PlaywrightJsonSpecEntry {
   title?: string;
   file?: string;
   line?: number;
   column?: number;
   ok?: boolean;
-  tests?: Array<{ results?: unknown[] }>;
+  tests?: PlaywrightJsonTest[];
 }
 
 interface PlaywrightJsonReport {
@@ -202,8 +212,22 @@ interface PlaywrightJsonReport {
 function collectExecutedSpecs(
   suites: PlaywrightJsonReport["suites"],
   parentFile?: string,
-): Array<{ title: string; file: string; line: number; column: number; ok: boolean }> {
-  const out: Array<{ title: string; file: string; line: number; column: number; ok: boolean }> = [];
+): Array<{
+  title: string;
+  file: string;
+  line: number;
+  column: number;
+  ok: boolean;
+  tests: PlaywrightJsonTest[];
+}> {
+  const out: Array<{
+    title: string;
+    file: string;
+    line: number;
+    column: number;
+    ok: boolean;
+    tests: PlaywrightJsonTest[];
+  }> = [];
   if (!suites) return out;
   for (const s of suites) {
     const suiteFile = s.file || parentFile;
@@ -217,6 +241,7 @@ function collectExecutedSpecs(
           line: sp.line,
           column: col,
           ok: sp.ok === true,
+          tests: Array.isArray(sp.tests) ? sp.tests : [],
         });
       }
     }
@@ -226,6 +251,14 @@ function collectExecutedSpecs(
 }
 
 function verifySpecFileReport(report: unknown, expected: DiscoveredSpecFile): string | null {
+  try {
+    const src = fs.readFileSync(path.join("/build", expected.file), "utf8");
+    if (/\b(?:test|describe)\.only\s*\(/.test(src)) {
+      return `Spec file ${expected.file} contains .only(), which omits sibling tests`;
+    }
+  } catch (err) {
+    return `Failed to read spec file ${expected.file} for verification: ${String(err)}`;
+  }
   if (!report || typeof report !== "object") {
     return "Playwright produced empty or non-JSON reporter output";
   }
@@ -244,13 +277,34 @@ function verifySpecFileReport(report: unknown, expected: DiscoveredSpecFile): st
     return `Playwright executed unexpected test counts for ${expected.file}: ${JSON.stringify(stats)}`;
   }
   const executed = collectExecutedSpecs(parsed.suites);
-  if (executed.length !== expectedCount) {
-    return `Playwright report contained ${executed.length} specs vs stats.expected=${expectedCount} (${expected.file})`;
+  if (executed.length === 0) {
+    return `Playwright report contained zero executed specs for ${expected.file}`;
   }
+  let verifiedTestCases = 0;
   for (const actual of executed) {
     if (!actual.ok || actual.file !== expected.file) {
       return `Playwright executed ${actual.file}:${actual.line}:${actual.column} (${actual.title}, ok=${String(actual.ok)}) instead of passing ${expected.file}`;
     }
+    if (actual.tests.length === 0) {
+      return `Playwright spec ${actual.file}:${actual.line} (${actual.title}) had zero test entries`;
+    }
+    for (const t of actual.tests) {
+      if (t.expectedStatus !== "passed" || t.status !== "expected") {
+        return `Playwright test ${actual.file}:${actual.line} (${actual.title}) did not pass cleanly (expectedStatus=${String(t.expectedStatus)}, status=${String(t.status)})`;
+      }
+      const results = Array.isArray(t.results) ? t.results : [];
+      if (results.length === 0) {
+        return `Playwright test ${actual.file}:${actual.line} (${actual.title}) had zero execution results`;
+      }
+      const lastResult = results[results.length - 1];
+      if (lastResult?.status !== "passed") {
+        return `Playwright test ${actual.file}:${actual.line} (${actual.title}) finished with result status=${String(lastResult?.status)}`;
+      }
+      verifiedTestCases += 1;
+    }
+  }
+  if (verifiedTestCases !== expectedCount) {
+    return `Playwright report contained ${verifiedTestCases} verified test cases vs stats.expected=${expectedCount} (${expected.file})`;
   }
   return null;
 }

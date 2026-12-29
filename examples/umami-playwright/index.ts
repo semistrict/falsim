@@ -11,9 +11,9 @@ import { defineWorkload, leafBranches } from "falsim";
 import { resolveSnapshotCacheSpec } from "falsim/vitest";
 import compose from "./compose.yaml";
 
-interface SpecBranch {
-  title: string;
-  target: string;
+interface SpecFileBranch {
+  name: string;
+  file: string;
 }
 
 export default defineWorkload({
@@ -27,14 +27,18 @@ export default defineWorkload({
     const cacheSpec = useCache
       ? resolveSnapshotCacheSpec({ compose }, [], true, false, { readSetValidated: true })
       : null;
-    const report = await sim.runForkTree<SpecBranch>({
+    const report = await sim.runForkTree<SpecFileBranch>({
       cacheDir: cacheSpec?.cacheDir,
       cacheKey: cacheSpec?.key,
+      noCache: Boolean(args.flags["no-cache"]),
+      noLeafCache: Boolean(args.flags["no-leaf-cache"]),
+      explainCache: Boolean(args.flags["explain-cache"]),
     });
     for (const branch of leafBranches(report)) {
-      const label = branch.branch?.title ?? JSON.stringify(branch.branch);
+      const label = branch.branch?.file ?? branch.branch?.name ?? JSON.stringify(branch.branch);
+      const cachedTag = branch.cache_hit ? ", cached" : "";
       console.log(
-        `[${branch.verdict.toUpperCase()}] ${label} (${branch.wall_ms}ms${
+        `[${branch.verdict.toUpperCase()}] ${label} (${branch.wall_ms}ms${cachedTag}${
           branch.cluster_id ? `, cluster=${branch.cluster_id}` : ""
         })`,
       );
@@ -48,7 +52,7 @@ export default defineWorkload({
       );
     }
     console.log(
-      `passed ${report.passed_leaves}/${report.total_leaves} Playwright specs in ${(report.wall_ms / 1000).toFixed(2)}s (cache_hit=${report.cache_hit}, stage=${report.cache_stage ?? "cold"})`,
+      `passed ${report.passed_leaves}/${report.total_leaves} Playwright specs in ${(report.wall_ms / 1000).toFixed(2)}s (cache_hit=${report.cache_hit}, stage=${report.cache_stage ?? "cold"}, cached=${report.cached_leaves ?? 0}, executed=${report.executed_leaves ?? 0})`,
     );
   },
 });

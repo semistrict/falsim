@@ -400,7 +400,18 @@ function SpecsAndOciStudioPage() {
     setStatusMsg(null);
     try {
       const parsedForkWorkers = Number(runForkWorkers);
-      const parsedFreshSeed = Number(runFreshSeed);
+      const trimmedFreshSeed = runFreshSeed.trim();
+      let validatedFreshSeed: number | null = null;
+      if (trimmedFreshSeed) {
+        if (!/^\d+$/.test(trimmedFreshSeed)) {
+          throw new Error(`Invalid Fresh Seed "${trimmedFreshSeed}": expected a non-negative integer`);
+        }
+        const parsedFreshSeed = Number(trimmedFreshSeed);
+        if (!Number.isSafeInteger(parsedFreshSeed)) {
+          throw new Error(`Invalid Fresh Seed "${trimmedFreshSeed}": exceeds safe integer range`);
+        }
+        validatedFreshSeed = parsedFreshSeed;
+      }
       const res = await runSpecOnceFn({
         data: {
           inlineSpecJson: specJson,
@@ -417,10 +428,7 @@ function SpecsAndOciStudioPage() {
           forkCacheKey: runForkCacheKey.trim() || null,
           noCache: runNoCache,
           noLeafCache: runNoLeafCache,
-          freshSeed:
-            runFreshSeed.trim() && Number.isFinite(parsedFreshSeed) && parsedFreshSeed >= 0
-              ? Math.trunc(parsedFreshSeed)
-              : null,
+          freshSeed: validatedFreshSeed,
         },
       });
       setRunResult(res);

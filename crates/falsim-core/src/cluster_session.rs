@@ -1962,6 +1962,7 @@ pub struct ClusterSession {
     last_stop: ClusterStop,
     finished: bool,
     suppress_result_file: bool,
+    guest_control_state_reads: u64,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -2045,6 +2046,7 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            guest_control_state_reads: 0,
         })
     }
 
@@ -2239,6 +2241,7 @@ fn recover_legacy_disk_mounted(
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            guest_control_state_reads: 0,
         })
     }
 
@@ -2247,6 +2250,18 @@ fn recover_legacy_disk_mounted(
     /// fork orchestrator publishes a single deterministic aggregate verdict.
     pub(crate) fn set_suppress_result_file(&mut self, suppress: bool) {
         self.suppress_result_file = suppress;
+    }
+
+    /// Records that a guest invoked a `/sim/*` control RPC that can observe
+    /// `cluster_step` or cluster event/log streams (e.g. `status`, `partition`,
+    /// `events`), so leaf-level pruning knows whether bundle-swap `FilesMounted`
+    /// step offsets could affect the leaf's behavior.
+    pub(crate) fn note_guest_control_state_read(&mut self) {
+        self.guest_control_state_reads = self.guest_control_state_reads.saturating_add(1);
+    }
+
+    pub(crate) fn guest_control_state_reads(&self) -> u64 {
+        self.guest_control_state_reads
     }
 
     pub fn id(&self) -> &str {
