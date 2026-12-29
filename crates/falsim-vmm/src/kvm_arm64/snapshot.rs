@@ -83,6 +83,11 @@ impl Keyframe {
         self.devices.virtio = virtio;
     }
 
+    /// Guest physical address of `falsim_shared` if setup completed before capture.
+    pub fn shared_gpa(&self) -> Option<u64> {
+        self.devices.shared
+    }
+
     /// Returns a zeroed keyframe whose architecture-specific CPU state is valid
     /// for `state_differences` in unit tests.
     #[doc(hidden)]
@@ -1188,12 +1193,15 @@ impl Machine {
         self.dev.shared = d.shared;
         self.dev.net_rx_ring = None;
         self.dev.net_rx_slots = 0;
+        let mut trace_flags = 0u32;
         if let Some(shared) = self.dev.shared {
             if let Some(vs) = validated_shared {
                 self.dev.net_rx_ring = vs.net_rx_ring;
                 self.dev.net_rx_slots = vs.net_rx_slots;
+                trace_flags = vs.trace_flags;
             } else {
                 crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
+                trace_flags = self.dev.guest_trace_flags(shared)?;
                 if self.config.net.is_some() {
                     let mut ring_b = [0u8; 8];
                     let mut slots_b = [0u8; 4];
@@ -1214,13 +1222,9 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.idle = d.idle;
-        self.dev.deferred_irq = match self.dev.shared {
-            Some(shared) => {
-                self.dev.guest_trace_flags(shared)? & crate::pv::TRACE_FLAG_DEFERRED_IRQ != 0
-            }
-            None => false,
-        };
+        self.dev.apply_negotiated_flags(trace_flags);
         self.dev.net_rx_pending = false;
+        self.dev.virtio_irq_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
         self.dev.monitor_dirty_pages.clear();
@@ -1357,13 +1361,14 @@ impl Machine {
         if self.gic.is_some() {
             let defer_all = self.dev.deferred_irq && self.guest_irqs_masked()?;
             let mut one_asserted = self.dev.deferred_irq && self.irq_pending;
+            let fast_virtio = self.dev.fast_virtio;
             let mut sync_spi = |vm: &kvm_ioctls::VmFd,
                                 asserted: &mut u16,
                                 intid: u32,
                                 pending: bool,
                                 apply: bool|
              -> Result<()> {
-                let assert = if !pending || defer_all {
+                let assert = if fast_virtio || !pending || defer_all {
                     false
                 } else if self.dev.deferred_irq {
                     if one_asserted {

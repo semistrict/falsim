@@ -133,6 +133,11 @@ impl Keyframe {
         self.devices.virtio = virtio;
     }
 
+    /// Guest physical address of `falsim_shared` if setup completed before capture.
+    pub fn shared_gpa(&self) -> Option<u64> {
+        self.devices.shared
+    }
+
     /// Returns a zeroed keyframe whose architecture-specific CPU state blobs
     /// have valid sizes for `state_differences` in unit tests.
     #[doc(hidden)]
@@ -830,7 +835,8 @@ impl Machine {
         unsafe { v.set_xsave(&unpod::<kvm_xsave>(&c.xsave)?)? };
         v.set_xcrs(&unpod::<kvm_xcrs>(&c.xcrs)?)?;
         v.set_debug_regs(&unpod::<kvm_debugregs>(&c.debugregs)?)?;
-        v.set_lapic(&unpod::<kvm_lapic_state>(&c.lapic)?)?;
+        let lapic = unpod::<kvm_lapic_state>(&c.lapic)?;
+        v.set_lapic(&lapic)?;
         let listed = cached_msr_index_list(&self.kvm)?;
         let entries: Vec<kvm_msr_entry> = msrs_to_restore_sorted(&c.msrs, listed)
             .into_iter()
@@ -866,7 +872,8 @@ impl Machine {
             v.set_nested_state(&buf)
                 .context("restoring KVM nested state")?;
         }
-        v.set_vcpu_events(&unpod::<kvm_vcpu_events>(&c.events)?)?;
+        let events = unpod::<kvm_vcpu_events>(&c.events)?;
+        v.set_vcpu_events(&events)?;
 
         for chip in irqchips {
             self.vm.set_irqchip(&unpod::<kvm_irqchip>(chip)?)?;
@@ -883,12 +890,22 @@ impl Machine {
         // kernel named then, which must be one this monitor speaks.
         self.dev.net_rx_ring = None;
         self.dev.net_rx_slots = 0;
+        let mut trace_flags = 0u32;
+        let mut shared_pending = 0u32;
         if let Some(shared) = self.dev.shared {
             if let Some(vs) = validated_shared {
                 self.dev.net_rx_ring = vs.net_rx_ring;
                 self.dev.net_rx_slots = vs.net_rx_slots;
+                trace_flags = vs.trace_flags;
+                shared_pending = vs.pending;
             } else {
                 crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
+                trace_flags = self.dev.guest_trace_flags(shared)?;
+                let mut pending_b = [0u8; 4];
+                self.dev
+                    .ram
+                    .read(shared + crate::pv::SHARED_PENDING, &mut pending_b)?;
+                shared_pending = u32::from_le_bytes(pending_b);
                 if self.config.net.is_some() {
                     let mut ring_b = [0u8; 8];
                     let mut slots_b = [0u8; 4];
@@ -910,6 +927,10 @@ impl Machine {
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
         self.dev.net_rx_pending = false;
+        self.dev.apply_negotiated_flags(trace_flags);
+        self.dev.virtio_irq_pending = self.dev.fast_virtio
+            && (shared_pending & crate::pv::PENDING_VIRTIO_FAST != 0)
+            && !lapic_callback_in_flight(&lapic, &events);
         self.dev.monitor_dirty_pages.clear();
         self.dev.record_buffer.clear();
         self.dev.event_buffer.clear();
@@ -957,6 +978,7 @@ impl Machine {
             }
             self.checkpoints.dirty_log_synced = false;
         }
+        let fast_virtio = self.dev.fast_virtio;
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
                 *vfs = saved.clone();
@@ -964,7 +986,10 @@ impl Machine {
                 vfs.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_FS_IRQ, vfs.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_FS_IRQ,
+                    !fast_virtio && vfs.irq_pending(),
+                )
                 .context("restoring virtio-fs IRQ line")?;
         }
         if let Some(vsock) = self.virtio_vsock.as_mut() {
@@ -974,7 +999,10 @@ impl Machine {
                 vsock.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_VSOCK_IRQ, vsock.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_VSOCK_IRQ,
+                    !fast_virtio && vsock.irq_pending(),
+                )
                 .context("restoring virtio-vsock IRQ line")?;
         }
         if let Some(net) = self.virtio_net.as_mut() {
@@ -984,7 +1012,10 @@ impl Machine {
                 net.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_NET_IRQ, net.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_NET_IRQ,
+                    !fast_virtio && net.irq_pending(),
+                )
                 .context("restoring virtio-net IRQ line")?;
         }
         if let Some(gpu) = self.virtio_gpu.as_mut() {
@@ -994,7 +1025,10 @@ impl Machine {
                 gpu.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_GPU_IRQ, gpu.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_GPU_IRQ,
+                    !fast_virtio && gpu.irq_pending(),
+                )
                 .context("restoring virtio-gpu IRQ line")?;
         }
         if let Some(ptr) = self.virtio_input_ptr.as_mut() {
@@ -1004,7 +1038,10 @@ impl Machine {
                 ptr.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_INPUT_PTR_IRQ, ptr.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_INPUT_PTR_IRQ,
+                    !fast_virtio && ptr.irq_pending(),
+                )
                 .context("restoring virtio-input pointer IRQ line")?;
         }
         if let Some(kbd) = self.virtio_input_kbd.as_mut() {
@@ -1014,7 +1051,10 @@ impl Machine {
                 kbd.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_INPUT_KBD_IRQ, kbd.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_INPUT_KBD_IRQ,
+                    !fast_virtio && kbd.irq_pending(),
+                )
                 .context("restoring virtio-input keyboard IRQ line")?;
         }
         if let Some(snap) = d.virtio.blk.as_ref() {
@@ -1034,7 +1074,10 @@ impl Machine {
             blk.restore(snap);
             self.dev.virtio_blk_enabled = true;
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, blk.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_BLK_IRQ,
+                    !fast_virtio && blk.irq_pending(),
+                )
                 .context("restoring virtio-blk IRQ line")?;
         } else {
             let had_blk = self.virtio_blk.take().is_some();
@@ -1051,7 +1094,10 @@ impl Machine {
             };
             blk.restore(snap);
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_ROOT_BLK_IRQ, blk.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_ROOT_BLK_IRQ,
+                    !fast_virtio && blk.irq_pending(),
+                )
                 .context("restoring virtio-root-blk IRQ line")?;
         } else if let Some(blk) = self.virtio_root_blk.as_mut() {
             blk.reset();
@@ -1066,7 +1112,10 @@ impl Machine {
                 con.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_CONSOLE_IRQ, con.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_CONSOLE_IRQ,
+                    !fast_virtio && con.irq_pending(),
+                )
                 .context("restoring virtio-console IRQ line")?;
             self.dev.virtio_console_pending = con.irq_pending();
         } else {
@@ -1079,7 +1128,10 @@ impl Machine {
                 rng.reset();
             }
             self.vm
-                .set_irq_line(crate::layout::VIRTIO_RNG_IRQ, rng.irq_pending())
+                .set_irq_line(
+                    crate::layout::VIRTIO_RNG_IRQ,
+                    !fast_virtio && rng.irq_pending(),
+                )
                 .context("restoring virtio-rng IRQ line")?;
         }
         self.work_base = d.branches;
@@ -1228,6 +1280,30 @@ fn msrs_to_restore(recorded: &[(u32, u64)], listed: &[u32]) -> Vec<(u32, u64)> {
             listed.contains(index) || !(*data == 0 || crate::state::host_only_msr(*index))
         })
         .collect()
+}
+
+/// Returns true if `CALLBACK_VECTOR` is already queued in the LAPIC IRR,
+/// currently in service in the LAPIC ISR, or injected in `kvm_vcpu_events`.
+/// Used on x86_64 snapshot restore to distinguish an unaccepted MSI (which
+/// needs `virtio_irq_pending = true` retry) from an already-queued callback
+/// (which must not be signaled twice).
+fn lapic_callback_in_flight(lapic: &kvm_lapic_state, events: &kvm_vcpu_events) -> bool {
+    let vec = crate::layout::CALLBACK_VECTOR;
+    if events.interrupt.injected != 0 && events.interrupt.nr == vec as u8 {
+        return true;
+    }
+    let reg_idx = (vec / 32) as usize;
+    let mask = 1u32 << (vec % 32);
+    let read_reg = |base: usize| -> u32 {
+        let off = base + reg_idx * 0x10;
+        u32::from_le_bytes([
+            lapic.regs[off] as u8,
+            lapic.regs[off + 1] as u8,
+            lapic.regs[off + 2] as u8,
+            lapic.regs[off + 3] as u8,
+        ])
+    };
+    (read_reg(0x100) & mask) != 0 || (read_reg(0x200) & mask) != 0
 }
 
 #[cfg(test)]
@@ -1439,5 +1515,37 @@ pub(crate) mod tests {
 
         let delta = put_pages(&mut Batches::default(), &ram, &[1, 3], Some(256)).unwrap();
         assert_eq!(delta, vec![(1, ZERO_PAGE), (3, [4; 32])]);
+    }
+
+    #[test]
+    fn lapic_callback_in_flight_checks_irr_isr_and_injected_events() {
+        let vec = crate::layout::CALLBACK_VECTOR;
+        let reg_idx = (vec / 32) as usize;
+        let bit = 1u32 << (vec % 32);
+        let blank_lapic = kvm_lapic_state::default();
+        let blank_events = kvm_vcpu_events::default();
+        assert!(!lapic_callback_in_flight(&blank_lapic, &blank_events));
+
+        let mut irr_lapic = kvm_lapic_state::default();
+        let irr_off = 0x200 + reg_idx * 0x10;
+        for (i, b) in bit.to_le_bytes().into_iter().enumerate() {
+            irr_lapic.regs[irr_off + i] = b as _;
+        }
+        assert!(lapic_callback_in_flight(&irr_lapic, &blank_events));
+
+        let mut isr_lapic = kvm_lapic_state::default();
+        let isr_off = 0x100 + reg_idx * 0x10;
+        for (i, b) in bit.to_le_bytes().into_iter().enumerate() {
+            isr_lapic.regs[isr_off + i] = b as _;
+        }
+        assert!(lapic_callback_in_flight(&isr_lapic, &blank_events));
+
+        let mut injected = kvm_vcpu_events::default();
+        injected.interrupt.injected = 1;
+        injected.interrupt.nr = vec as u8;
+        assert!(lapic_callback_in_flight(&blank_lapic, &injected));
+
+        injected.interrupt.nr = (vec as u8).wrapping_sub(1);
+        assert!(!lapic_callback_in_flight(&blank_lapic, &injected));
     }
 }

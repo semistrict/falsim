@@ -275,6 +275,11 @@ impl VirtioBlk {
         self.interrupt_status != 0
     }
 
+    /// Takes and clears `interrupt_status` for fast shared-page VirtIO IRQ delivery.
+    pub fn take_interrupt_status(&mut self) -> u32 {
+        std::mem::replace(&mut self.interrupt_status, 0)
+    }
+
     /// Resets volatile device state while preserving configured capacity.
     pub fn reset(&mut self) {
         self.status = 0;
@@ -386,6 +391,7 @@ impl VirtioBlk {
             REG_QUEUE_NOTIFY => {
                 if value == 0 {
                     self.process_requests(
+                        false,
                         backend,
                         ram_base,
                         ram,
@@ -412,6 +418,72 @@ impl VirtioBlk {
             REG_QUEUE_DEVICE_LOW => set_low(&mut self.queues, self.queue_sel, |q| &mut q.device_addr, value),
             REG_QUEUE_DEVICE_HIGH => set_high(&mut self.queues, self.queue_sel, |q| &mut q.device_addr, value),
             _ => {}
+        }
+        outcome.irq_level = self.irq_pending();
+        Ok(outcome)
+    }
+
+    /// Processes a fast-path queue notification (`PORT_VIRTIO_NOTIFY`),
+    /// optionally suppressing `INT_VRING` when the guest will poll and complete
+    /// the used ring synchronously right after the notify returns.
+    pub fn notify_queue(
+        &mut self,
+        queue_idx: u32,
+        suppress_vring_irq: bool,
+        disk: Option<&Arc<Mutex<VirtualDisk>>>,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> Result<BlkWriteOutcome> {
+        self.notify_queue_inner(
+            queue_idx,
+            suppress_vring_irq,
+            BlkBackend::Writable(disk),
+            ram_base,
+            ram,
+        )
+    }
+
+    /// Processes a fast-path queue notification (`PORT_VIRTIO_NOTIFY`) for a
+    /// read-only root block device.
+    pub fn notify_queue_ro(
+        &mut self,
+        queue_idx: u32,
+        suppress_vring_irq: bool,
+        ro: &dyn crate::ro_block::ReadOnlyBlock,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> Result<BlkWriteOutcome> {
+        self.notify_queue_inner(
+            queue_idx,
+            suppress_vring_irq,
+            BlkBackend::ReadOnly(ro),
+            ram_base,
+            ram,
+        )
+    }
+
+    fn notify_queue_inner(
+        &mut self,
+        queue_idx: u32,
+        suppress_vring_irq: bool,
+        backend: BlkBackend<'_>,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> Result<BlkWriteOutcome> {
+        let mut outcome = BlkWriteOutcome {
+            irq_level: self.irq_pending(),
+            dirty_pages: Vec::new(),
+            delay_ns: 0,
+        };
+        if queue_idx == 0 {
+            self.process_requests(
+                suppress_vring_irq,
+                backend,
+                ram_base,
+                ram,
+                &mut outcome.dirty_pages,
+                &mut outcome.delay_ns,
+            )?;
         }
         outcome.irq_level = self.irq_pending();
         Ok(outcome)
@@ -464,6 +536,7 @@ impl VirtioBlk {
 
     fn process_requests(
         &mut self,
+        suppress_vring_irq: bool,
         backend: BlkBackend<'_>,
         ram_base: u64,
         ram: &mut Mapping,
@@ -584,6 +657,7 @@ impl VirtioBlk {
                     if self.queues[0].next_used != old_used {
                         let _ = self.finish_blk_notifications(
                             use_event_idx,
+                            suppress_vring_irq,
                             old_used,
                             ram_base,
                             ram,
@@ -606,12 +680,20 @@ impl VirtioBlk {
             )?;
         }
 
-        self.finish_blk_notifications(use_event_idx, old_used, ram_base, ram, dirty_pages)
+        self.finish_blk_notifications(
+            use_event_idx,
+            suppress_vring_irq,
+            old_used,
+            ram_base,
+            ram,
+            dirty_pages,
+        )
     }
 
     fn finish_blk_notifications(
         &mut self,
         use_event_idx: bool,
+        suppress_vring_irq: bool,
         old_used: u16,
         ram_base: u64,
         ram: &mut Mapping,
@@ -626,10 +708,14 @@ impl VirtioBlk {
                 ram,
                 dirty_pages,
             )?;
-            let used_event = read_used_event(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
-            vring_need_event(used_event, self.queues[0].next_used, old_used)
+            if suppress_vring_irq {
+                false
+            } else {
+                let used_event = read_used_event(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+                vring_need_event(used_event, self.queues[0].next_used, old_used)
+            }
         } else {
-            true
+            !suppress_vring_irq
         };
         if should_irq {
             self.interrupt_status |= INT_VRING;
@@ -1628,6 +1714,64 @@ mod tests {
 
         let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_queue_sync_suppresses_vring_irq_while_completing_used_ring() {
+        let mut blk = VirtioBlk::with_fast_path(64 * 1024, true);
+        let mut ram = Mapping::anonymous(128 * 1024).unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES, OFFERED_FAST_FEATURES_LOW, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES_SEL, 1, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(
+            REG_STATUS,
+            STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            None,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        blk.write_mmio(REG_QUEUE_SEL, 0, None, 0, &mut ram).unwrap();
+        blk.write_mmio(REG_QUEUE_NUM, 8, None, 0, &mut ram).unwrap();
+        blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_READY, 1, None, 0, &mut ram).unwrap();
+
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_GET_ID.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x5000, 21, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+
+        let sync_out = blk.notify_queue(0, true, None, 0, &mut ram).unwrap();
+        assert!(!sync_out.irq_level);
+        assert!(!blk.irq_pending());
+        assert_eq!(blk.take_interrupt_status(), 0);
+        assert_eq!(
+            u16::from_le_bytes([ram.as_slice()[0x3002], ram.as_slice()[0x3003]]),
+            1
+        );
+        assert_eq!(&ram.as_slice()[0x5000..0x500a], b"falsum-vda");
+        assert_eq!(ram.as_slice()[0x5014], VIRTIO_BLK_S_OK);
+
+        // Non-sync notify still raises INT_VRING and take_interrupt_status drains it.
+        ram.as_mut_slice()[0x2000 + 4 + 8 * 2..0x2000 + 4 + 8 * 2 + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        push_avail(&mut ram, 0x2000, 1, 0);
+        let async_out = blk.notify_queue(0, false, None, 0, &mut ram).unwrap();
+        assert!(async_out.irq_level);
+        assert_eq!(blk.take_interrupt_status(), INT_VRING);
+        assert!(!blk.irq_pending());
     }
 
     #[test]

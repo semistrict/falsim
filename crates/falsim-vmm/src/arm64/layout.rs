@@ -144,6 +144,7 @@ pub const MMIO_SERIAL: u16 = 0x38;
 pub const MMIO_NET_TX: u16 = 0x40;
 pub const MMIO_BLK_REQ: u16 = 0x48;
 pub const MMIO_IRQ_POLL: u16 = 0x50;
+pub const MMIO_VIRTIO_NOTIFY: u16 = 0x58;
 
 /// Maps an ARM64 Falsim MMIO register offset to the shared `pv::PORT_*` /
 /// `pv::HVC_IRQ_*` constant.
@@ -161,6 +162,7 @@ pub const fn mmio_offset_to_port(offset: u16) -> Option<u16> {
         MMIO_NET_TX => Some(pv::PORT_NET_TX),
         MMIO_BLK_REQ => Some(pv::PORT_BLK_REQ),
         MMIO_IRQ_POLL => Some(pv::HVC_IRQ_POLL),
+        MMIO_VIRTIO_NOTIFY => Some(pv::PORT_VIRTIO_NOTIFY),
         _ => None,
     }
 }

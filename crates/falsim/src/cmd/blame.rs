@@ -1821,6 +1821,7 @@ mod tests {
             execs: vec![(start, argv)],
             start,
             end: None,
+            end_event: None,
             status: None,
             comm: None,
             threads: Vec::new(),

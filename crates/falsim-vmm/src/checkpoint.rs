@@ -200,6 +200,9 @@ impl PageBitmap {
 pub(crate) struct ValidatedSharedPage {
     pub(crate) net_rx_ring: Option<u64>,
     pub(crate) net_rx_slots: u32,
+    pub(crate) trace_flags: u32,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) pending: u32,
 }
 
 /// O(dirty-pages) undo log returned by [`Machine::apply_staged_restore_in_place`]
@@ -220,6 +223,7 @@ pub(crate) struct InPlaceRollback {
     old_schedule: falsim_trace::schedule::Schedule,
     old_idle: bool,
     old_net_rx_pending: bool,
+    old_virtio_irq_pending: bool,
     old_stop: Option<Stop>,
     old_tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     old_tx_pending: Option<Vec<u8>>,
@@ -247,6 +251,7 @@ pub(crate) struct LocalMachineBackupState {
     schedule: falsim_trace::schedule::Schedule,
     idle: bool,
     net_rx_pending: bool,
+    virtio_irq_pending: bool,
     stop: Option<Stop>,
     tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     tx_pending: Option<Vec<u8>>,
@@ -582,6 +587,7 @@ struct Checkpoint {
     schedule: falsim_trace::schedule::Schedule,
     idle: bool,
     net_rx_pending: bool,
+    virtio_irq_pending: bool,
     stop: Option<Stop>,
     /// Pages dirty relative to the keyframe parent active when this checkpoint
     /// was captured, restored on rewind so rolling back a session's keyframe
@@ -1313,6 +1319,7 @@ impl Machine {
                 schedule: self.dev.schedule.clone(),
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
+                virtio_irq_pending: self.dev.virtio_irq_pending,
                 stop: self.dev.stop,
                 keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
                 saved_counters,
@@ -1577,9 +1584,20 @@ impl Machine {
             } else {
                 (None, 0)
             };
+            let mut trace_flags_b = [0u8; 4];
+            read_planned(shared + crate::pv::SHARED_TRACE_FLAGS, &mut trace_flags_b)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let pending = {
+                let mut pending_b = [0u8; 4];
+                read_planned(shared + crate::pv::SHARED_PENDING, &mut pending_b)?;
+                u32::from_le_bytes(pending_b)
+            };
             Some(ValidatedSharedPage {
                 net_rx_ring,
                 net_rx_slots,
+                trace_flags: u32::from_le_bytes(trace_flags_b),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                pending,
             })
         } else {
             None
@@ -1595,6 +1613,7 @@ impl Machine {
         let old_tx_pending = self.dev.tx_pending.clone();
         let old_idle = self.dev.idle;
         let old_net_rx_pending = self.dev.net_rx_pending;
+        let old_virtio_irq_pending = self.dev.virtio_irq_pending;
         let old_monitor_dirty = self.dev.monitor_dirty_pages.clone();
         let old_record_buffer = self.dev.record_buffer.clone();
         let old_event_buffer = self.dev.event_buffer.clone();
@@ -1668,6 +1687,7 @@ impl Machine {
             schedule,
             idle,
             net_rx_pending,
+            virtio_irq_pending,
             stop,
             target_keyframe_dirty,
             target_saved_counters,
@@ -1680,6 +1700,7 @@ impl Machine {
             checkpoint.schedule.clone(),
             checkpoint.idle,
             checkpoint.net_rx_pending,
+            checkpoint.virtio_irq_pending,
             checkpoint.stop,
             checkpoint.keyframe_dirty_pages.clone(),
             checkpoint.saved_counters.clone(),
@@ -1700,6 +1721,7 @@ impl Machine {
             self.dev.tx_pending = old_tx_pending;
             self.dev.idle = old_idle;
             self.dev.net_rx_pending = old_net_rx_pending;
+            self.dev.virtio_irq_pending = old_virtio_irq_pending;
             self.dev.exclude_cov_counter_pages(&mut drained_dax);
             for &p in &drained_dax {
                 self.dev.ram.mark_page(p);
@@ -1847,6 +1869,7 @@ impl Machine {
         self.dev.schedule = schedule;
         self.dev.idle = idle;
         self.dev.net_rx_pending = net_rx_pending;
+        self.dev.virtio_irq_pending = virtio_irq_pending;
         self.dev.stop = stop;
         self.dev.tx_pending = None;
         self.dev.tx_queue.clear();
@@ -2104,6 +2127,7 @@ impl Machine {
         let old_schedule = self.dev.schedule.clone();
         let old_idle = self.dev.idle;
         let old_net_rx_pending = self.dev.net_rx_pending;
+        let old_virtio_irq_pending = self.dev.virtio_irq_pending;
         let old_stop = self.dev.stop;
         let old_tx_queue = self.dev.tx_queue.clone();
         let old_tx_pending = self.dev.tx_pending.clone();
@@ -2193,6 +2217,7 @@ impl Machine {
             old_schedule,
             old_idle,
             old_net_rx_pending,
+            old_virtio_irq_pending,
             old_stop,
             old_tx_queue,
             old_tx_pending,
@@ -2260,6 +2285,7 @@ impl Machine {
         self.dev.schedule = rb.old_schedule;
         self.dev.idle = rb.old_idle;
         self.dev.net_rx_pending = rb.old_net_rx_pending;
+        self.dev.virtio_irq_pending = rb.old_virtio_irq_pending;
         self.dev.stop = rb.old_stop;
         self.dev.tx_queue = rb.old_tx_queue;
         self.dev.tx_pending = rb.old_tx_pending;
@@ -2291,6 +2317,7 @@ impl Machine {
             schedule: self.dev.schedule.clone(),
             idle: self.dev.idle,
             net_rx_pending: self.dev.net_rx_pending,
+            virtio_irq_pending: self.dev.virtio_irq_pending,
             stop: self.dev.stop,
             tx_queue: self.dev.tx_queue.clone(),
             tx_pending: self.dev.tx_pending.clone(),
@@ -2320,6 +2347,7 @@ impl Machine {
         self.dev.schedule = state.schedule;
         self.dev.idle = state.idle;
         self.dev.net_rx_pending = state.net_rx_pending;
+        self.dev.virtio_irq_pending = state.virtio_irq_pending;
         self.dev.stop = state.stop;
         self.dev.tx_queue = state.tx_queue;
         self.dev.tx_pending = state.tx_pending;

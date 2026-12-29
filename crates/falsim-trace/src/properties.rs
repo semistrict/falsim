@@ -195,8 +195,9 @@ pub fn no_orphans(trace: &Trace) -> Option<Finding> {
     let job = Job::of(trace)?;
     let (main, rest) = job.processes.split_first()?;
     let main_end = main.end?;
+    let main_end_order = main.end_order()?;
     rest.iter()
-        .filter(|p| p.end.is_none_or(|end| end > main_end))
+        .filter(|p| p.end_order().is_none_or(|end| end > main_end_order))
         .map(|p| Finding {
             step: p.start,
             why: format!(
@@ -1017,5 +1018,31 @@ mod tests {
             "process 40 (sh) opened /root/.cache/x for writing, outside /build, /tmp/test-1"
         );
         assert_eq!(writes_within(&trace, &["/".to_string()]), None);
+    }
+
+    #[test]
+    fn no_orphans_respects_exit_order_within_a_shared_drain_step() {
+        let make = |tail: Vec<Event>| {
+            let mut events = vec![
+                mark(10, "falsim-start"),
+                fork(11, 1, JOB),
+                exec(12, JOB, "/bin/sh"),
+                fork(100, JOB, 50),
+            ];
+            events.extend(tail);
+            events.push(mark(200, "falsim-exit 0"));
+            Trace {
+                events,
+                ..Default::default()
+            }
+        };
+        // Child exits BEFORE main at the same drain step 150 -> clean.
+        let clean = make(vec![exit(150, 50, 0), exit(150, JOB, 0)]);
+        assert_eq!(no_orphans(&clean), None);
+
+        // Main exits BEFORE child is killed at the same drain step 150 -> orphan.
+        let orphan = make(vec![exit(150, JOB, 0), exit(150, 50, 0)]);
+        let found = no_orphans(&orphan).expect("child exiting after main on same step is orphan");
+        assert_eq!(found.step, 100);
     }
 }

@@ -3996,3 +3996,235 @@ fn node_stdout_text(run: &ClusterRun, node_name: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+
+/// End-to-end verification of Wave 2 exit-reduction paths
+/// (`TRACE_FLAG_FAST_VIRTIO`, `TRACE_FLAG_SHARED_TIMER`,
+/// `TRACE_FLAG_BUFFER_EVENTS`):
+/// 1. Confirms buffered file and process events (`Open`, `Close`, `Rename`,
+///    `Unlink`, `Fork`, `Exit`) are reconstructed intact in recorded traces.
+/// 2. Verifies multi-run bit-for-bit determinism and `CompareMachine::Every`
+///    replay equivalence under fast VirtIO, shared timer, and buffered events.
+#[test]
+fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const GUEST_SCRIPT: &str = include_str!("guest/wave2_exit_killers.sh");
+
+    let mut n0 = node_spec("n0", "10.0.0.1", "driver", "true", 0, 0);
+    n0.disk_mib = Some(16);
+    n0.command = vec!["/bin/sh".into(), "/tmp/wave2_exit_killers.sh".into()];
+    n0.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/wave2_exit_killers.sh".into(),
+        contents: GUEST_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let spec = ClusterSpecFile {
+        name: "wave2-exit-killers".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0],
+    };
+    let spec_src = serde_json::to_string(&spec).unwrap();
+    let opts = ClusterRunOptions {
+        seed: 19,
+        schedule: 2,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+
+    let tmp_a = TempHome::new("wave2-e2e-a");
+    let tmp_b = TempHome::new("wave2-e2e-b");
+    let prep_a =
+        prepare_cluster(&tmp_a.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts)
+            .unwrap();
+    let prep_b =
+        prepare_cluster(&tmp_b.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts)
+            .unwrap();
+    let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None).unwrap();
+    let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None).unwrap();
+    assert!(
+        run_a.manifest.verdict.passed(),
+        "wave2 run_a failed: {:?}",
+        run_a.manifest.verdict
+    );
+    assert_runs_bit_for_bit_equal(&run_a, &run_b);
+
+    // Confirm buffered events were reconstructed into standard trace records,
+    // actually batched onto shared drain steps (impossible on legacy PORT_EMIT),
+    // and EXEC remained an immediate direct exit.
+    let n0_run = run_a.node_run("n0").expect("open n0 run");
+    let raw_records = n0_run.records().expect("read n0 trace");
+    let mut saw_open = false;
+    let mut saw_close = false;
+    let mut saw_rename = false;
+    let mut saw_unlink = false;
+    let mut saw_fork = false;
+    let mut saw_exit = false;
+    let mut saw_exec = false;
+    let mut saw_output = false;
+    let mut events_by_step: std::collections::BTreeMap<u64, Vec<falsim_trace::Event>> =
+        std::collections::BTreeMap::new();
+    for (step, raw) in raw_records {
+        let Ok(ev) = falsim_trace::Event::decode(*step, raw) else {
+            continue;
+        };
+        match &ev.kind {
+            falsim_trace::EventKind::Open { path, .. } if path.contains("/data/w2_") => {
+                saw_open = true;
+            }
+            falsim_trace::EventKind::Close { path } if path.contains("/data/w2_") => {
+                saw_close = true;
+            }
+            falsim_trace::EventKind::Rename { from, to }
+                if from.contains("/data/w2_") && to.contains("/data/w2_") =>
+            {
+                saw_rename = true;
+            }
+            falsim_trace::EventKind::Unlink { path } if path.contains("/data/w2_") => {
+                saw_unlink = true;
+            }
+            falsim_trace::EventKind::Fork { .. } => saw_fork = true,
+            falsim_trace::EventKind::Exit { .. } => saw_exit = true,
+            falsim_trace::EventKind::Exec { .. } => saw_exec = true,
+            falsim_trace::EventKind::Output { bytes, .. }
+                if String::from_utf8_lossy(bytes).contains("WAVE2_FILES_OK count=8") =>
+            {
+                saw_output = true;
+            }
+            _ => {}
+        }
+        events_by_step.entry(*step).or_default().push(ev);
+    }
+    assert!(saw_open, "missing buffered Open event for /data/w2_*");
+    assert!(saw_close, "missing buffered Close event for /data/w2_*");
+    assert!(saw_rename, "missing buffered Rename event for /data/w2_*");
+    assert!(saw_unlink, "missing buffered Unlink event for /data/w2_*");
+    assert!(saw_fork, "missing buffered Fork event");
+    assert!(saw_exit, "missing buffered Exit event");
+    assert!(saw_exec, "missing immediate Exec event");
+    assert!(saw_output, "missing WAVE2_FILES_OK count=8 output");
+
+    // Multiple buffered events sharing one drain step proves BUFFER_EVENTS ran.
+    let shared_drain_step = events_by_step.values().any(|evs| {
+        evs.iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    falsim_trace::EventKind::Open { .. }
+                        | falsim_trace::EventKind::Close { .. }
+                        | falsim_trace::EventKind::Rename { .. }
+                        | falsim_trace::EventKind::Unlink { .. }
+                        | falsim_trace::EventKind::Fork { .. }
+                        | falsim_trace::EventKind::Exit { .. }
+                )
+            })
+            .count()
+            >= 2
+    });
+    assert!(
+        shared_drain_step,
+        "expected >=2 buffered events sharing a drain step (proving TRACE_FLAG_BUFFER_EVENTS active)"
+    );
+    // EXEC must stay unbuffered: never followed by another event on the same step.
+    for (step, evs) in &events_by_step {
+        if let Some(pos) = evs
+            .iter()
+            .position(|e| matches!(e.kind, falsim_trace::EventKind::Exec { .. }))
+        {
+            assert_eq!(
+                pos,
+                evs.len() - 1,
+                "Exec at step {step} must be the direct (last) event on its step"
+            );
+        }
+    }
+
+    // Verify all Wave 2 trace_flags were actually negotiated in falsim_shared
+    // by inspecting n0's cluster keyframe chain under `run_a.dir/keyframes/*.ckf`.
+    let kf_dir = run_a.dir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+    let mut ckf_files: Vec<PathBuf> = fs::read_dir(&kf_dir)
+        .expect("read cluster keyframes dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e == falsim_trace::cluster::CLUSTER_KEYFRAME_EXT)
+        })
+        .collect();
+    ckf_files.sort();
+    assert!(!ckf_files.is_empty(), "expected at least one cluster .ckf");
+    let mut chain = Vec::new();
+    for path in &ckf_files {
+        let bytes = fs::read(path).expect("read .ckf");
+        let ckf = falsim_core::cluster::decode_keyframe(&bytes).expect("decode .ckf");
+        if let Some(kf) = ckf.nodes.into_iter().next().and_then(|n| n.keyframe) {
+            chain.push(kf);
+        }
+    }
+    let shared_gpa = chain
+        .last()
+        .and_then(falsim_vmm::snapshot::Keyframe::shared_gpa)
+        .expect("post-setup keyframe has shared_gpa");
+    let ram_pages = (n0_run.manifest.spec.mem_mib as usize) * 256;
+    let mem = falsim_core::keyframes::Memory::of(&chain, ram_pages).expect("reconstruct memory");
+    let page_idx = ((shared_gpa - falsim_vmm::layout::RAM_BASE)
+        / (falsim_vmm::layout::PAGE_SIZE as u64)) as u32;
+    let page_off = ((shared_gpa - falsim_vmm::layout::RAM_BASE)
+        % (falsim_vmm::layout::PAGE_SIZE as u64)) as usize;
+    let mut page_bytes = vec![0u8; falsim_vmm::layout::PAGE_SIZE];
+    let hash = mem.hash_of(page_idx);
+    if hash != falsim_vmm::snapshot::ZERO_PAGE {
+        let store = falsim_store::Store::open(&tmp_a.home.store()).expect("open page store");
+        store.get(&hash, &mut page_bytes).expect("read shared page");
+    }
+    let flags_at = page_off + (falsim_vmm::pv::SHARED_TRACE_FLAGS as usize);
+    let negotiated = u32::from_le_bytes(page_bytes[flags_at..flags_at + 4].try_into().unwrap());
+    let expected_flags = falsim_vmm::pv::TRACE_FLAG_BUFFER_SWITCH
+        | falsim_vmm::pv::TRACE_FLAG_FAST_VIRTIO
+        | falsim_vmm::pv::TRACE_FLAG_SHARED_TIMER
+        | falsim_vmm::pv::TRACE_FLAG_BUFFER_EVENTS;
+    assert_eq!(
+        negotiated & expected_flags,
+        expected_flags,
+        "expected all Wave 2 flags negotiated in falsim_shared.trace_flags, got {negotiated:#x}"
+    );
+
+    // Critical-path graph must still resolve init's start/exit marks cleanly
+    // even when buffered events share a step with direct marks.
+    let trace = n0_run.trace().expect("decode n0 trace");
+    let end_ns = trace
+        .switches
+        .last()
+        .map(|s| s.ns)
+        .into_iter()
+        .chain(trace.events.last().map(|e| e.ns))
+        .max()
+        .unwrap_or(0);
+    falsim_trace::critical::Graph::new(trace, end_ns)
+        .expect("build critical-path graph on Wave 2 trace");
+
+    let rep = run_a
+        .replay(&tmp_a.home, CompareMachine::Every)
+        .expect("replay wave2 run");
+    assert!(rep.identical, "wave2 replay diverged: {rep:?}");
+}

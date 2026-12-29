@@ -162,6 +162,11 @@ impl VirtioFs {
         self.interrupt_status != 0
     }
 
+    /// Takes and clears `interrupt_status` for fast shared-page VirtIO IRQ delivery.
+    pub fn take_interrupt_status(&mut self) -> u32 {
+        std::mem::replace(&mut self.interrupt_status, 0)
+    }
+
     /// Returns the guest physical base address of the DAX coverage window.
     pub fn cov_addr(&self) -> u64 {
         self.cov_addr
