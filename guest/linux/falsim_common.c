@@ -118,6 +118,7 @@ void __init falsim_common_init_shared(void)
 				  | FALSIM_TRACE_CAP_FAST_VIRTIO
 				  | FALSIM_TRACE_CAP_SHARED_TIMER
 				  | FALSIM_TRACE_CAP_BUFFER_EVENTS
+				  | FALSIM_TRACE_CAP_SCHED_FUZZ
 #ifdef CONFIG_ARM64
 				  | FALSIM_TRACE_CAP_DEFERRED_IRQ
 				  | FALSIM_TRACE_CAP_SWCOUNT
@@ -566,6 +567,89 @@ static void falsim_virtio_dispatch_fast(void)
 }
 
 /*
+ * Deterministic scheduler and wakeup-order perturbation PRNG.
+ *
+ * State lives directly in falsim_shared so the monitor seeds it at PORT_SETUP
+ * and updates it on branch fork/reseed with zero extra VM exits, while
+ * checkpoints and keyframes automatically preserve and restore the exact PRNG
+ * state across rewind and whole-machine replay.
+ */
+static inline bool falsim_sched_fuzz_active(void)
+{
+	if (unlikely(!falsim_running))
+		return false;
+	if (likely(!READ_ONCE(falsim_shared.sched_fuzz_ppm)))
+		return false;
+	if (unlikely(!current->mm || (current->flags & PF_KTHREAD)))
+		return false;
+	if (unlikely(in_interrupt()))
+		return false;
+	return true;
+}
+
+static u64 falsim_sched_fuzz_next(void)
+{
+	unsigned long irqflags;
+	u64 z;
+
+	local_irq_save(irqflags);
+	z = READ_ONCE(falsim_shared.sched_fuzz_seed) + 0x9e3779b97f4a7c15ULL;
+	WRITE_ONCE(falsim_shared.sched_fuzz_seed, z);
+	local_irq_restore(irqflags);
+
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+	return z ^ (z >> 31);
+}
+
+bool falsim_sched_fuzz_hit(void)
+{
+	u32 ppm;
+
+	if (!falsim_sched_fuzz_active())
+		return false;
+	ppm = READ_ONCE(falsim_shared.sched_fuzz_ppm);
+	if (ppm >= 1000000U)
+		return true;
+	return (falsim_sched_fuzz_next() % 1000000ULL) < ppm;
+}
+
+u32 falsim_sched_fuzz_u32(u32 bound)
+{
+	if (bound <= 1)
+		return 0;
+	return (u32)(falsim_sched_fuzz_next() % bound);
+}
+
+void falsim_sched_fuzz_record_event(void)
+{
+	unsigned long irqflags;
+
+	local_irq_save(irqflags);
+	WRITE_ONCE(falsim_shared.sched_fuzz_events,
+		   READ_ONCE(falsim_shared.sched_fuzz_events) + 1);
+	local_irq_restore(irqflags);
+}
+
+static void falsim_sched_fuzz_reseed(const u8 *buf, size_t len)
+{
+	unsigned long irqflags;
+	u64 lo, hi;
+
+	if (!(READ_ONCE(falsim_shared.trace_flags) & FALSIM_TRACE_FLAG_SCHED_FUZZ))
+		return;
+	if (len < sizeof(u64) * 2)
+		return;
+	memcpy(&lo, buf, sizeof(lo));
+	memcpy(&hi, buf + sizeof(lo), sizeof(hi));
+	local_irq_save(irqflags);
+	WRITE_ONCE(falsim_shared.sched_fuzz_seed,
+		   READ_ONCE(falsim_shared.sched_fuzz_seed) ^
+		   lo ^ (hi * 0x9e3779b97f4a7c15ULL) ^ 0xbf58476d1ce4e5b9ULL);
+	local_irq_restore(irqflags);
+}
+
+/*
  * A yield costs one exit, as a system call and a context switch cost time
  * on real hardware. Without one, a thread that yields in a loop until
  * another thread acts makes no exit at all: the scheduler's clock stands
@@ -718,6 +802,8 @@ void falsim_common_dispatch_pending(u32 pending)
 		falsim_rng_reseed(falsim_shared.reseed,
 				  sizeof(falsim_shared.reseed));
 		falsim_sysgenid_bump();
+		falsim_sched_fuzz_reseed(falsim_shared.reseed,
+					 sizeof(falsim_shared.reseed));
 	}
 
 	if (pending & FALSIM_PENDING_INSPECT) {

@@ -105,6 +105,7 @@ fn three_node_tcp_spec(faults: Vec<FaultSpecFile>, latency_us: u64) -> ClusterSp
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -498,6 +499,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -859,6 +861,7 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(20_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1009,6 +1012,7 @@ fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1170,6 +1174,7 @@ fn local_full_restore_failure_preserves_vm_and_checkpoints() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1253,6 +1258,7 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1344,6 +1350,7 @@ fn restored_two_node_cluster_rewinds_modified_nonzero_origin_pages_cleanly() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1460,6 +1467,7 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1596,6 +1604,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(30_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: NetworkSpecFile {
                 subnet: Some("10.0.0.0/24".into()),
@@ -1777,6 +1786,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(400_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1875,6 +1885,7 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(30_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2067,6 +2078,7 @@ fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(30_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2156,6 +2168,7 @@ fn recorded_branch_in_place_replays_and_seeks_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2335,6 +2348,7 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2544,6 +2558,7 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2727,6 +2742,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(3_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: NetworkSpecFile::default(),
             faults: Vec::new(),
@@ -2816,6 +2832,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2933,6 +2950,7 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(15_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3072,6 +3090,7 @@ fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds()
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3288,6 +3307,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3448,6 +3468,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(8_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3901,6 +3922,7 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -4071,6 +4093,7 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -4306,6 +4329,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(8_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: NetworkSpecFile {
                 subnet: Some("10.0.0.0/24".into()),
@@ -4483,6 +4507,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(8_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -4639,6 +4664,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -4873,6 +4899,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -5045,6 +5072,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -5158,6 +5186,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(1_500),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -5270,4 +5299,409 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
     let _ = cl.run(&mut obs_b2, None, None).expect("run branch 2");
     assert_eq!(cl.node_incarnation(0), 1);
     assert_eq!(cl.node_incarnation(1), 0);
+}
+
+
+/// Real multi-threaded concurrency-bug regression test for guest kernel
+/// deterministic schedule/wakeup-order perturbation (`sched_fuzz_ppm`):
+/// - At `sched_fuzz_ppm == 0`, all four subtle 1-vCPU races (`futex-postwake`,
+///   `futex-order`, `epoll-order`, `uffd-race`) stay hidden and pass 100%
+///   deterministically, with `TRACE_FLAG_SCHED_FUZZ` unset in `falsim_shared`.
+/// - With `sched_fuzz_ppm > 0`, direct `ClusterRun::record` catches every race
+///   and replays bit-for-bit identically under `CompareMachine::Every`.
+#[cfg(target_os = "linux")]
+#[test]
+fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("sched-fuzz-race");
+    let root_dir = tmp.dir.join("root");
+    fs::create_dir_all(&root_dir).expect("create guest root");
+
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = repo.join("crates/falsim-core/tests/guest/sched_fuzz_race.c");
+    let bin = root_dir.join("sched_fuzz_race");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let output = std::process::Command::new(&cc)
+        .args(["-static", "-O2", "-pthread", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .unwrap_or_else(|e| panic!("running {cc} to compile sched_fuzz_race.c: {e}"));
+    assert!(
+        output.status.success(),
+        "{cc} failed compiling sched_fuzz_race.c:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let make_spec = |name: &str, mode: &str, sched_fuzz_ppm: u32| ClusterSpecFile {
+        name: name.into(),
+        mem_mib: Some(128),
+        cores: Some(2),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(15_000),
+        slice_us: None,
+        sched_fuzz_ppm,
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![NodeSpecFile {
+            name: "driver".into(),
+            ip: Some("10.0.0.10".into()),
+            root: Some(root_dir.clone()),
+            root_hash: None,
+            image: None,
+            build: None,
+            packages: Vec::new(),
+            entrypoint: None,
+            cwd: None,
+            command: vec!["/sched_fuzz_race".into(), mode.into()],
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(2),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some("driver".into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_image: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
+        }],
+    };
+
+    let collect_driver_output = |run: &ClusterRun| -> String {
+        let mut out = String::new();
+        let node_run = run.node_run("driver").expect("open driver node run");
+        node_run
+            .output_lines(None, &mut |line| {
+                out.push_str(&line.text);
+                out.push('\n');
+            })
+            .expect("read driver output");
+        out
+    };
+
+    // For every mode, compare identical (mode, seed, schedule) inputs at
+    // sched_fuzz_ppm=0 (must pass cleanly with exit 0) vs sched_fuzz_ppm=500000
+    // (must fail specifically with exit 1 and `RACE_CAUGHT: <mode>`, never an
+    // unrelated setup/syscall exit 2, and replay bit-for-bit under
+    // CompareMachine::Every).
+    for (idx, mode) in ["futex-postwake", "futex-order", "epoll-order", "uffd-race"]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 42 + idx as u64;
+        let schedule = 1;
+
+        // 1. Baseline (sched_fuzz_ppm == 0) with exact same (mode, seed, schedule).
+        let base_home =
+            Home::at(tmp.dir.join(format!("home-base-{mode}"))).expect("create baseline home");
+        let base_spec = make_spec(&format!("sched-fuzz-base-{mode}"), mode, 0);
+        let base_opts = ClusterRunOptions {
+            seed,
+            schedule,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            echo: false,
+            wall_timeout: Some(std::time::Duration::from_secs(60)),
+            ..ClusterRunOptions::default()
+        };
+        let base_prep = prepare_cluster(
+            &base_home,
+            &guest,
+            &base_spec,
+            &tmp.dir,
+            &format!("sched-fuzz-base-{mode}.json"),
+            &base_opts,
+        )
+        .expect("prepare baseline run");
+        let base_run = ClusterRun::record(
+            &base_home,
+            &base_prep,
+            Keyframes::Take,
+            false,
+            base_opts.wall_timeout,
+        )
+        .unwrap_or_else(|e| panic!("record baseline {mode} failed: {e:#}"));
+        let base_status = base_run
+            .manifest
+            .outcome
+            .as_ref()
+            .and_then(|o| o.nodes.first())
+            .and_then(|n| n.status);
+        assert!(
+            base_run.manifest.verdict.passed() && base_status == Some(0),
+            "baseline sched_fuzz_ppm=0 for {mode} must pass with exit 0, got verdict={:?} status={:?} output={}",
+            base_run.manifest.verdict,
+            base_status,
+            collect_driver_output(&base_run)
+        );
+        if idx == 0 {
+            let base_rep = base_run
+                .replay(&base_home, CompareMachine::Every)
+                .expect("replay baseline");
+            assert!(base_rep.identical, "baseline replay diverged: {base_rep:?}");
+        }
+
+        // 2. Perturbed (sched_fuzz_ppm == 500_000) with exact same (mode, seed, schedule).
+        let mode_home = Home::at(tmp.dir.join(format!("home-{mode}"))).expect("create mode home");
+        let spec = make_spec(&format!("sched-fuzz-{mode}"), mode, 500_000);
+        let opts = ClusterRunOptions {
+            seed,
+            schedule,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            echo: false,
+            wall_timeout: Some(std::time::Duration::from_secs(60)),
+            ..ClusterRunOptions::default()
+        };
+        let prep = prepare_cluster(
+            &mode_home,
+            &guest,
+            &spec,
+            &tmp.dir,
+            &format!("sched-fuzz-{mode}.json"),
+            &opts,
+        )
+        .expect("prepare perturbed run");
+        let run = ClusterRun::record(
+            &mode_home,
+            &prep,
+            Keyframes::Take,
+            false,
+            opts.wall_timeout,
+        )
+        .unwrap_or_else(|e| panic!("record perturbed {mode} failed: {e:#}"));
+        // POSIX wait status encodes normal exit code `c` as `c << 8`.
+        let driver_status = run
+            .manifest
+            .outcome
+            .as_ref()
+            .and_then(|o| o.nodes.first())
+            .and_then(|n| n.status);
+        let driver_out = collect_driver_output(&run);
+        let expected_marker = format!("RACE_CAUGHT: {mode}");
+        assert!(
+            !run.manifest.verdict.passed()
+                && driver_status == Some(1 << 8)
+                && driver_out.contains(&expected_marker),
+            "expected sched_fuzz_ppm=500000 to catch {mode} with exit 1 (wait status 256) and {expected_marker:?}, \
+             got verdict={:?} status={:?} output={driver_out:?}",
+            run.manifest.verdict,
+            driver_status,
+        );
+        let rep = run
+            .replay(&mode_home, CompareMachine::Every)
+            .unwrap_or_else(|e| panic!("replay perturbed {mode} failed: {e:#}"));
+        assert!(
+            rep.identical,
+            "perturbed {mode} replay diverged under CompareMachine::Every: {rep:?}"
+        );
+        assert!(
+            rep.keyframes_compared >= 1,
+            "expected >= 1 keyframe compared in perturbed {mode} replay"
+        );
+    }
+
+    // 3. Pre-setup branch seed preservation across rewind-without-branch AND
+    //    step-0 persisted keyframe restore (no stale branch seed leak and no
+    //    lost step-0 branch seed on reopen).
+    let pre_spec = make_spec("sched-fuzz-presetup", "futex-postwake", 500_000);
+    let pre_opts = ClusterRunOptions {
+        seed: 101,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        echo: false,
+        wall_timeout: Some(std::time::Duration::from_secs(60)),
+        ..ClusterRunOptions::default()
+    };
+    let pre_home = Home::at(tmp.dir.join("home-presetup")).expect("create presetup home");
+    let pre_prep = prepare_cluster(
+        &pre_home,
+        &guest,
+        &pre_spec,
+        &tmp.dir,
+        "sched-fuzz-presetup.json",
+        &pre_opts,
+    )
+    .expect("prepare presetup cluster");
+    let pre_cfg = falsim_core::cluster::config_from_manifest(&pre_home, &pre_prep.manifest)
+        .expect("config_from_manifest");
+
+    // 3a. Checkpoint at step 0 (pre-PORT_SETUP) -> rewind with branch B ->
+    //     rewind same checkpoint WITHOUT branch -> must match a fresh
+    //     unbranched boot bit-for-bit.
+    let mut ref_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot ref cluster");
+    let mut ref_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let ref_outcome = ref_cluster
+        .run(&mut ref_obs, None, None)
+        .expect("run ref cluster");
+    let ref_events = ref_cluster
+        .total_sched_fuzz_events()
+        .expect("ref sched_fuzz_events");
+    let ref_ram = ref_cluster.ram_hashes().expect("ref ram hashes");
+
+    let mut rw_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot rw cluster");
+    let cp0 = rw_cluster.checkpoint().expect("step-0 checkpoint");
+    let branch_b = falsim_vmm::net::BranchConfig {
+        seed: 9999,
+        schedule: 77,
+        ..falsim_vmm::net::BranchConfig::default()
+    };
+    rw_cluster
+        .rewind_with_branch(cp0, &branch_b)
+        .expect("rewind with branch B before PORT_SETUP");
+    rw_cluster
+        .rewind(cp0)
+        .expect("rewind without branch before PORT_SETUP");
+    let mut rw_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let rw_outcome = rw_cluster
+        .run(&mut rw_obs, None, None)
+        .expect("run rewound cluster");
+    let rw_events = rw_cluster
+        .total_sched_fuzz_events()
+        .expect("rw sched_fuzz_events");
+    let rw_ram = rw_cluster.ram_hashes().expect("rw ram hashes");
+    assert_eq!(
+        (rw_outcome.cluster_ns, rw_outcome.cluster_step, rw_outcome.nodes[0].steps),
+        (ref_outcome.cluster_ns, ref_outcome.cluster_step, ref_outcome.nodes[0].steps),
+        "pre-setup rewind without branch must discard earlier branch B's seed"
+    );
+    assert_eq!(rw_events, ref_events, "pre-setup rewind sched_fuzz_events mismatch");
+    assert_eq!(rw_ram, ref_ram, "pre-setup rewind RAM hashes diverged");
+
+    // 3b. Step-0 branch_in_place -> save keyframe immediately (before
+    //     PORT_SETUP) -> both Cluster::restore_in_place (bit-for-bit RAM and
+    //     trace match) and fresh Cluster::restore preserve the staged branch
+    //     seed.
+    let mut br_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot br cluster");
+    br_cluster
+        .branch_in_place(&branch_b)
+        .expect("step-0 branch_in_place");
+    let mut mem_pages = InMemPages::default();
+    let kf0 = br_cluster
+        .keyframe(&mut mem_pages, None, &[None])
+        .expect("step-0 keyframe after branch_in_place");
+    let mut br_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let br_outcome = br_cluster
+        .run(&mut br_obs, None, None)
+        .expect("run uninterrupted branched cluster");
+    let br_events = br_cluster
+        .total_sched_fuzz_events()
+        .expect("br sched_fuzz_events");
+
+    // In-place restore onto a booted cluster (which already holds another
+    // stale pre-setup seed) must overwrite it with kf0's branch seed, and
+    // fresh Cluster::restore of kf0 must produce the exact same execution,
+    // trace records, and final RAM hashes bit-for-bit.
+    let mut rip_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot rip cluster");
+    let other_branch = falsim_vmm::net::BranchConfig {
+        seed: 12345,
+        schedule: 88,
+        ..falsim_vmm::net::BranchConfig::default()
+    };
+    rip_cluster
+        .branch_in_place(&other_branch)
+        .expect("stage competing pre-setup branch");
+    rip_cluster
+        .restore_in_place(std::slice::from_ref(&kf0), &mem_pages, &[])
+        .expect("restore_in_place step-0 branched keyframe");
+    let mut rip_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let rip_outcome = rip_cluster
+        .run(&mut rip_obs, None, None)
+        .expect("run restore_in_place branched cluster");
+    let rip_events = rip_cluster
+        .total_sched_fuzz_events()
+        .expect("rip sched_fuzz_events");
+    let rip_ram = rip_cluster.ram_hashes().expect("rip ram hashes");
+    assert_eq!(
+        (
+            rip_outcome.cluster_ns,
+            rip_outcome.cluster_step,
+            rip_outcome.nodes[0].steps,
+        ),
+        (
+            br_outcome.cluster_ns,
+            br_outcome.cluster_step,
+            br_outcome.nodes[0].steps,
+        ),
+        "restore_in_place of step-0 branched keyframe must preserve staged branch seed"
+    );
+    assert_eq!(rip_events, br_events, "restore_in_place sched_fuzz_events mismatch");
+
+    // Fresh Cluster::restore must reconstruct kf0's staged branch seed and
+    // match restore_in_place bit-for-bit on outcomes, records, and RAM.
+    let mut restored_cluster =
+        Cluster::restore(pre_cfg, std::slice::from_ref(&kf0), &mem_pages, &[], DirtyLog::On)
+            .expect("restore step-0 branched keyframe");
+    let mut restored_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let restored_outcome = restored_cluster
+        .run(&mut restored_obs, None, None)
+        .expect("run restored branched cluster");
+    let restored_events = restored_cluster
+        .total_sched_fuzz_events()
+        .expect("restored sched_fuzz_events");
+    let restored_ram = restored_cluster.ram_hashes().expect("restored ram hashes");
+    assert_eq!(
+        (
+            restored_outcome.cluster_ns,
+            restored_outcome.cluster_step,
+            restored_outcome.nodes[0].steps,
+        ),
+        (
+            br_outcome.cluster_ns,
+            br_outcome.cluster_step,
+            br_outcome.nodes[0].steps,
+        ),
+        "restoring step-0 branched keyframe must preserve staged branch seed"
+    );
+    assert_eq!(
+        restored_events, br_events,
+        "restored step-0 branched sched_fuzz_events mismatch"
+    );
+    assert_eq!(
+        restored_obs.records, rip_obs.records,
+        "fresh Cluster::restore and restore_in_place trace records diverged"
+    );
+    assert_eq!(
+        restored_ram, rip_ram,
+        "fresh Cluster::restore and restore_in_place RAM hashes diverged"
+    );
 }

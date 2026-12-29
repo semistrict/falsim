@@ -419,6 +419,13 @@ pub(crate) struct ClusterExploreArgs {
     /// mutations across child forks).
     #[arg(long = "edge-pause-mode", default_value = "uniform")]
     pub(crate) edge_pause_mode: EdgePauseMode,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`, `0` falls back to the spec's
+    /// `sched_fuzz_ppm`). Perturbs `futex_wake`, `epoll_wait`, and
+    /// `userfaultfd` ordering in guest RAM without dedicated fuzz or yield
+    /// VM exits.
+    #[arg(long = "sched-fuzz-ppm", default_value_t = 0)]
+    pub(crate) sched_fuzz_ppm: u32,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
@@ -1348,6 +1355,7 @@ fn build_options(
         wall_timeout: common.timeout.map(Duration::from_secs),
         parent: None,
         fast_restart: None,
+        sched_fuzz_ppm: None,
     })
 }
 
@@ -1471,6 +1479,10 @@ fn cmd_explore(
         options.insert(
             "edge_pause_mode".into(),
             serde_json::json!(args.edge_pause_mode.as_str()),
+        );
+        options.insert(
+            "sched_fuzz_ppm".into(),
+            serde_json::json!(args.sched_fuzz_ppm),
         );
         options.insert(
             "record_failure".into(),
@@ -1646,6 +1658,7 @@ fn cmd_explore(
         strict_properties: args.strict_properties,
         edge_pause_ppm: args.edge_pause_ppm,
         edge_pause_mode: args.edge_pause_mode,
+        sched_fuzz_ppm: args.sched_fuzz_ppm,
         record_failure: args.record_failure,
         record_max_groups: args.record_max_groups,
         minimize: args.minimize,
@@ -1967,6 +1980,9 @@ fn print_explore_summary(
         }
         if report.edge_pauses > 0 {
             println!("  edge pauses: {}", report.edge_pauses);
+        }
+        if report.sched_fuzz_events > 0 {
+            println!("  sched fuzz events: {}", report.sched_fuzz_events);
         }
         if report.cross_node_pairs > 0
             || report.switch_features > 0

@@ -158,6 +158,8 @@ impl Machine {
                 io: self.dev.io.clone(),
                 switches: self.dev.switches.clone(),
                 schedule: self.dev.schedule.clone(),
+                sched_fuzz_seed: self.dev.sched_fuzz_seed,
+                sched_fuzz_ppm: self.dev.sched_fuzz_ppm,
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
                 virtio_irq_pending: self.dev.virtio_irq_pending,
@@ -204,6 +206,8 @@ impl Machine {
         self.apply_state(&saved.cpu, &saved.irqchips, &saved.devices)?;
         self.dev.io = saved.io.clone();
         self.dev.switches = saved.switches.clone();
+        self.dev.sched_fuzz_seed = saved.sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = saved.sched_fuzz_ppm;
         self.dev.net_rx_pending = saved.net_rx_pending;
         self.dev.virtio_irq_pending = saved.virtio_irq_pending;
         self.dev.inspect = resume.inspect;

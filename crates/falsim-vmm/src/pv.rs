@@ -363,6 +363,12 @@ pub const TRACE_FLAG_BUFFER_EVENTS: u32 = 1 << 4;
 /// (`falsim-swcount`) for guest user-space processes.
 pub const TRACE_FLAG_SWCOUNT: u32 = 1 << 5;
 
+/// Monitor-activated flag: enable deterministic guest kernel scheduler and
+/// wakeup-order perturbation (`futex_wake`, `epoll_wait`, `userfaultfd`)
+/// driven from `SHARED_SCHED_FUZZ_SEED` and `SHARED_SCHED_FUZZ_PPM` with zero
+/// extra VM exits.
+pub const TRACE_FLAG_SCHED_FUZZ: u32 = 1 << 6;
+
 /// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
 /// understands `SHARED_CLOCK_STRIDE` and `TRACE_FLAG_BUFFER_SWITCH` (#3019).
 pub const TRACE_CAP_BUFFER_SWITCH: u32 = 1 << 16;
@@ -383,6 +389,9 @@ pub const TRACE_CAP_BUFFER_EVENTS: u32 = 1 << 20;
 /// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
 /// exposes `/dev/falsim-swcount` and `SHARED_SWCOUNT_BUF`.
 pub const TRACE_CAP_SWCOUNT: u32 = 1 << 21;
+
+/// Guest-advertised capability bit for [`TRACE_FLAG_SCHED_FUZZ`].
+pub const TRACE_CAP_SCHED_FUZZ: u32 = 1 << 22;
 
 /// Bit set in `falsim_shared.pending` when one or more VirtIO GIC SPIs were
 /// deferred because the guest had `DAIF.I == 1`. Cleared by the monitor on
@@ -429,6 +438,43 @@ pub const CLUSTER_EXITS_CLOCK_STRIDE: u32 = 64;
 /// before `PORT_SETUP` (0 on kernels without swcount support).
 pub const SHARED_SWCOUNT_BUF: u64 = SHARED_VIRTIO_ISR + (VIRTIO_MAX_SLOTS as u64) * 4;
 
+/// Deterministic guest kernel scheduler and wakeup-order perturbation fields
+/// in `falsim_shared`, right after `SHARED_SWCOUNT_BUF`.
+pub const SHARED_SCHED_FUZZ_SEED: u64 = SHARED_SWCOUNT_BUF + 8;
+pub const SHARED_SCHED_FUZZ_PPM: u64 = SHARED_SCHED_FUZZ_SEED + 8;
+pub const SHARED_SCHED_FUZZ_EVENTS: u64 = SHARED_SCHED_FUZZ_PPM + 8;
+
+/// Derives a deterministic non-zero 64-bit PRNG seed for guest kernel
+/// scheduler perturbation from a VM's `(seed, schedule_seed)` pair.
+pub fn derive_sched_fuzz_seed(seed: u64, schedule_seed: u64) -> u64 {
+    let mut z = seed
+        ^ schedule_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ 0xd1b5_4a32_d192_ed03;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let out = z ^ (z >> 31);
+    if out == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        out
+    }
+}
+
+/// Derives a deterministic non-zero 64-bit PRNG seed for guest kernel
+/// scheduler perturbation from a 32-byte VM boot/reseed entropy seed and
+/// `schedule_seed`.
+pub fn derive_sched_fuzz_seed_from_bytes(seed: &[u8; 32], schedule_seed: u64) -> u64 {
+    let w0 = u64::from_le_bytes(seed[0..8].try_into().expect("8 bytes"));
+    let w1 = u64::from_le_bytes(seed[8..16].try_into().expect("8 bytes"));
+    let w2 = u64::from_le_bytes(seed[16..24].try_into().expect("8 bytes"));
+    let w3 = u64::from_le_bytes(seed[24..32].try_into().expect("8 bytes"));
+    let folded = w0
+        ^ w1.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ w2.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ w3.wrapping_mul(0x94d0_49bb_1331_11eb);
+    derive_sched_fuzz_seed(folded, schedule_seed)
+}
+
 /// Field offsets inside the 4 KiB `falsim_swcount_page`.
 pub const SWCOUNT_RETIRED: u64 = 0;
 pub const SWCOUNT_TARGET: u64 = 8;
@@ -447,7 +493,10 @@ const _: () = assert!(SHARED_TIMER_PENDING_DIRTY == 3680);
 const _: () = assert!(SHARED_VIRTIO_ISR_MASK == 3684);
 const _: () = assert!(SHARED_VIRTIO_ISR == 3688 && SHARED_VIRTIO_ISR.is_multiple_of(8));
 const _: () = assert!(SHARED_SWCOUNT_BUF == 3752 && SHARED_SWCOUNT_BUF.is_multiple_of(8));
-const _: () = assert!(SHARED_SWCOUNT_BUF + 8 <= crate::layout::PAGE_SIZE as u64);
+const _: () = assert!(SHARED_SCHED_FUZZ_SEED == 3760 && SHARED_SCHED_FUZZ_SEED.is_multiple_of(8));
+const _: () = assert!(SHARED_SCHED_FUZZ_PPM == 3768);
+const _: () = assert!(SHARED_SCHED_FUZZ_EVENTS == 3776 && SHARED_SCHED_FUZZ_EVENTS.is_multiple_of(8));
+const _: () = assert!(SHARED_SCHED_FUZZ_EVENTS + 8 <= crate::layout::PAGE_SIZE as u64);
 
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.

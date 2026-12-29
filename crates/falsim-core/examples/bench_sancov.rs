@@ -343,6 +343,7 @@ fn main() -> Result<()> {
             strict_properties: false,
             edge_pause_ppm: 0,
             edge_pause_mode: EdgePauseMode::Uniform,
+            sched_fuzz_ppm: 0,
             record_failure: false,
             record_max_groups: None,
             minimize: false,

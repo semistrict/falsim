@@ -123,6 +123,7 @@ pub(crate) struct StagedInPlaceRestore {
     devices: DeviceState,
     trace: Vec<(u64, Vec<u8>)>,
     pub(crate) schedule: Option<falsim_trace::schedule::Schedule>,
+    pub(crate) pre_setup_sched_fuzz: Option<(u64, u32)>,
     rewritten: usize,
 }
 
@@ -223,6 +224,8 @@ pub(crate) struct InPlaceRollback {
     old_io: Option<falsim_trace::io_records::Encoder>,
     old_switches: Option<falsim_trace::switches::Encoder>,
     old_schedule: falsim_trace::schedule::Schedule,
+    old_sched_fuzz_seed: u64,
+    old_sched_fuzz_ppm: u32,
     old_idle: bool,
     old_net_rx_pending: bool,
     old_virtio_irq_pending: bool,
@@ -251,6 +254,8 @@ pub(crate) struct LocalMachineBackupState {
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     schedule: falsim_trace::schedule::Schedule,
+    sched_fuzz_seed: u64,
+    sched_fuzz_ppm: u32,
     idle: bool,
     net_rx_pending: bool,
     virtio_irq_pending: bool,
@@ -587,6 +592,8 @@ struct Checkpoint {
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     schedule: falsim_trace::schedule::Schedule,
+    sched_fuzz_seed: u64,
+    sched_fuzz_ppm: u32,
     idle: bool,
     net_rx_pending: bool,
     virtio_irq_pending: bool,
@@ -865,6 +872,18 @@ impl Machine {
         self.dev.schedule = schedule;
     }
 
+    /// Updates guest kernel scheduler perturbation seed and rate directly in
+    /// `falsim_shared` without dedicated fuzz or yield VM exits.
+    pub fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        self.dev.set_sched_fuzz(seed, ppm)
+    }
+
+    /// Returns cumulative guest scheduler perturbation events recorded in
+    /// `falsim_shared.sched_fuzz_events` (0 when inactive).
+    pub fn sched_fuzz_events(&self) -> Result<u64> {
+        self.dev.sched_fuzz_events()
+    }
+
     /// Detaches the host `VirtualDisk` backing handle while preserving the
     /// guest-visible `virtio-blk` device state so a parked pre-mount template
     /// never retains a stale disk handle across restores or crashes.
@@ -1035,6 +1054,17 @@ impl Machine {
         }
         if let Some(shared) = self.dev.shared {
             self.dev.ram_write(shared + crate::pv::SHARED_RESEED, seed)?;
+            if self.dev.sched_fuzz {
+                let fuzz_seed = crate::pv::derive_sched_fuzz_seed_from_bytes(
+                    seed,
+                    self.dev.schedule.seed,
+                );
+                self.dev.sched_fuzz_seed = fuzz_seed;
+                self.dev.ram_write(
+                    shared + crate::pv::SHARED_SCHED_FUZZ_SEED,
+                    &fuzz_seed.to_le_bytes(),
+                )?;
+            }
             let _ = self.inject(crate::pv::PENDING_RESEED)?;
         }
         Ok(())
@@ -1326,6 +1356,8 @@ impl Machine {
                 io: self.dev.io.clone(),
                 switches: self.dev.switches.clone(),
                 schedule: self.dev.schedule.clone(),
+                sched_fuzz_seed: self.dev.sched_fuzz_seed,
+                sched_fuzz_ppm: self.dev.sched_fuzz_ppm,
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
                 virtio_irq_pending: self.dev.virtio_irq_pending,
@@ -1706,6 +1738,8 @@ impl Machine {
             io,
             switches,
             schedule,
+            sched_fuzz_seed,
+            sched_fuzz_ppm,
             idle,
             net_rx_pending,
             virtio_irq_pending,
@@ -1719,6 +1753,8 @@ impl Machine {
             checkpoint.io.clone(),
             checkpoint.switches.clone(),
             checkpoint.schedule.clone(),
+            checkpoint.sched_fuzz_seed,
+            checkpoint.sched_fuzz_ppm,
             checkpoint.idle,
             checkpoint.net_rx_pending,
             checkpoint.virtio_irq_pending,
@@ -1894,6 +1930,8 @@ impl Machine {
         self.dev.io = io;
         self.dev.switches = switches;
         self.dev.schedule = schedule;
+        self.dev.sched_fuzz_seed = sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = sched_fuzz_ppm;
         self.dev.idle = idle;
         self.dev.net_rx_pending = net_rx_pending;
         self.dev.virtio_irq_pending = virtio_irq_pending;
@@ -2101,6 +2139,7 @@ impl Machine {
             devices: last.devices.clone(),
             trace: trace.to_vec(),
             schedule: None,
+            pre_setup_sched_fuzz: None,
             rewritten,
         })
     }
@@ -2172,12 +2211,19 @@ impl Machine {
         &mut self,
         staged: StagedInPlaceRestore,
     ) -> Result<(usize, InPlaceRollback)> {
+        if let Some((_, ppm)) = staged.pre_setup_sched_fuzz
+            && ppm > 1_000_000
+        {
+            bail!("sched_fuzz_ppm ({ppm}) must be in 0..=1_000_000");
+        }
         self.validate_state(&staged.cpu, &staged.irqchips, &staged.devices)?;
         self.complete_pending_exit()?;
         let (old_cpu, old_irqchips, old_devices) = self.state()?;
         let old_io = self.dev.io.clone();
         let old_switches = self.dev.switches.clone();
         let old_schedule = self.dev.schedule.clone();
+        let old_sched_fuzz_seed = self.dev.sched_fuzz_seed;
+        let old_sched_fuzz_ppm = self.dev.sched_fuzz_ppm;
         let old_idle = self.dev.idle;
         let old_net_rx_pending = self.dev.net_rx_pending;
         let old_virtio_irq_pending = self.dev.virtio_irq_pending;
@@ -2268,6 +2314,8 @@ impl Machine {
             old_io,
             old_switches,
             old_schedule,
+            old_sched_fuzz_seed,
+            old_sched_fuzz_ppm,
             old_idle,
             old_net_rx_pending,
             old_virtio_irq_pending,
@@ -2295,6 +2343,9 @@ impl Machine {
         }
         if let Some(schedule) = staged.schedule {
             self.dev.schedule = schedule;
+        }
+        if let Some((seed, ppm)) = staged.pre_setup_sched_fuzz {
+            self.dev.set_sched_fuzz_pre_setup_infallible(seed, ppm);
         }
         if !staged_has_counter_pages {
             self.reset_coverage_counters(prev_counters_used, None);
@@ -2336,6 +2387,8 @@ impl Machine {
         self.dev.io = rb.old_io;
         self.dev.switches = rb.old_switches;
         self.dev.schedule = rb.old_schedule;
+        self.dev.sched_fuzz_seed = rb.old_sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = rb.old_sched_fuzz_ppm;
         self.dev.idle = rb.old_idle;
         self.dev.net_rx_pending = rb.old_net_rx_pending;
         self.dev.virtio_irq_pending = rb.old_virtio_irq_pending;
@@ -2368,6 +2421,8 @@ impl Machine {
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
             schedule: self.dev.schedule.clone(),
+            sched_fuzz_seed: self.dev.sched_fuzz_seed,
+            sched_fuzz_ppm: self.dev.sched_fuzz_ppm,
             idle: self.dev.idle,
             net_rx_pending: self.dev.net_rx_pending,
             virtio_irq_pending: self.dev.virtio_irq_pending,
@@ -2398,6 +2453,8 @@ impl Machine {
         self.dev.io = state.io;
         self.dev.switches = state.switches;
         self.dev.schedule = state.schedule;
+        self.dev.sched_fuzz_seed = state.sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = state.sched_fuzz_ppm;
         self.dev.idle = state.idle;
         self.dev.net_rx_pending = state.net_rx_pending;
         self.dev.virtio_irq_pending = state.virtio_irq_pending;

@@ -882,6 +882,8 @@ struct StartParams {
     max_virtual_ms: Option<u64>,
     slice_us: Option<u64>,
     #[serde(default)]
+    sched_fuzz_ppm: u32,
+    #[serde(default)]
     packages: Vec<String>,
     stop_when: Option<String>,
     keyframes: Option<bool>,
@@ -973,6 +975,8 @@ struct ExploreParams {
     stop_when: Option<String>,
     max_virtual_ms: Option<u64>,
     slice_us: Option<u64>,
+    #[serde(default)]
+    sched_fuzz_ppm: u32,
     #[serde(default)]
     packages: Vec<String>,
     #[serde(default)]
@@ -1134,6 +1138,7 @@ fn handle_worker_op(
                 stop_when: p.stop_when,
                 max_virtual_ms: p.max_virtual_ms,
                 slice_us: p.slice_us,
+                sched_fuzz_ppm: p.sched_fuzz_ppm,
                 packages: p.packages,
                 network,
                 faults: p.faults,
@@ -1185,6 +1190,7 @@ fn handle_worker_op(
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
                 parent: None,
                 fast_restart: None,
+                sched_fuzz_ppm: None,
             };
 
             if session.is_some() {
@@ -1989,6 +1995,7 @@ fn handle_worker_op(
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
                 parent: None,
                 fast_restart: None,
+                sched_fuzz_ppm: None,
             };
             let prepared = prepare_cluster(
                 &defaults.home,
@@ -2259,6 +2266,7 @@ fn handle_worker_op(
                     stop_when: params.stop_when,
                     max_virtual_ms: params.max_virtual_ms,
                     slice_us: params.slice_us,
+                    sched_fuzz_ppm: params.sched_fuzz_ppm,
                     packages: params.packages,
                     network,
                     faults: params.faults,
@@ -2324,6 +2332,7 @@ fn handle_worker_op(
                 strict_properties: params.strict_properties,
                 edge_pause_ppm: params.edge_pause_ppm,
                 edge_pause_mode,
+                sched_fuzz_ppm: params.sched_fuzz_ppm,
                 record_failure: params.record_failure,
                 record_max_groups: params.record_max_groups,
                 minimize: params.minimize,
