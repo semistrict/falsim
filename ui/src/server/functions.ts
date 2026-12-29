@@ -191,6 +191,9 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
       forkWorkers?: number | null;
       forkCacheDir?: string | null;
       forkCacheKey?: string | null;
+      noCache?: boolean;
+      noLeafCache?: boolean;
+      freshSeed?: number | null;
     }) => d,
   )
   .handler(async ({ data }) => {
@@ -247,6 +250,15 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
     }
     if (data.forkCacheKey && data.forkCacheKey.trim()) {
       req.fork_cache_key = data.forkCacheKey.trim();
+    }
+    if (data.noCache) {
+      req.no_cache = true;
+    }
+    if (data.noLeafCache) {
+      req.no_leaf_cache = true;
+    }
+    if (data.freshSeed !== undefined && data.freshSeed !== null && Number.isFinite(data.freshSeed)) {
+      req.fresh_seed = Math.max(0, Math.trunc(data.freshSeed));
     }
 
     const bridge = getGrpcBridge();

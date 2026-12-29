@@ -1,11 +1,13 @@
 /**
- * Runs the vanilla `@playwright/test` suite (`./tests/umami.spec.ts`) inside
+ * Runs the vanilla `@playwright/test` suite (`./tests/*.spec.ts`) inside
  * the 3-VM PostgreSQL + Umami (Next.js + Prisma) + Chromium cluster using
- * Falsim's whole-cluster `sim.fork(...)` primitive + opt-in disk snapshot cache.
+ * Falsim's whole-cluster `sim.fork(...)` primitive + read-set-validated
+ * multi-stage and leaf-level snapshot caching.
  *
- * The `browser` driver logs into Umami ONCE and calls `sim.fork(titles)`:
- * Falsim snapshots the warm 3-VM cluster and fans out one isolated CoW cluster
- * per Playwright test in parallel across host CPU cores (zero CDP tunneling).
+ * The `browser` driver boots Postgres + Chromium (Stage 0), logs into Umami
+ * once (Stage 1), discovers spec files via `readdirSync` without reading their
+ * contents (Stage 2), and fans out one isolated CoW cluster per spec file in
+ * parallel across host CPU cores (zero CDP tunneling).
  *
  * Run with:
  *   pnpm exec vp test run examples/umami-playwright
@@ -17,25 +19,25 @@ import { runFalsimForkSuite } from "falsim/vitest";
 import compose from "./compose.yaml";
 
 const EXPECTED_SPECS = [
-  "creates a website via UI and persists it in Postgres",
-  "tracks pageviews via /api/send and renders website stats",
-  "updates and deletes a website cleanly",
-  "starts completely isolated from sibling Playwright tests",
-  "recovers cleanly after a live Postgres network partition",
+  { name: "websites", file: "tests/websites.spec.ts" },
+  { name: "analytics", file: "tests/analytics.spec.ts" },
+  { name: "crud", file: "tests/crud.spec.ts" },
+  { name: "isolation", file: "tests/isolation.spec.ts" },
+  { name: "partition", file: "tests/partition.spec.ts" },
 ] as const;
 
-interface SpecBranch {
-  title: string;
-  target: string;
+interface SpecFileBranch {
+  name: string;
+  file: string;
 }
 
 describe("Umami Playwright (vanilla @playwright/test + sim.fork)", () => {
-  let report: ForkRunReport<SpecBranch>;
+  let report: ForkRunReport<SpecFileBranch>;
 
   beforeAll(async () => {
-    report = await runFalsimForkSuite<SpecBranch>({
+    report = await runFalsimForkSuite<SpecFileBranch>({
       compose,
-      // Opt-in disk cache of the warm logged-in pre-fork snapshot.
+      // Opt-in disk cache of staged pre-fork snapshots + leaf-level read-set pruning.
       cache: true,
       // Run Chromium headless for fast test runs (skip software Wayland compositor).
       services: {
@@ -50,10 +52,10 @@ describe("Umami Playwright (vanilla @playwright/test + sim.fork)", () => {
     expect(report.total_leaves).toBe(EXPECTED_SPECS.length);
   });
 
-  for (const title of EXPECTED_SPECS) {
-    test(title, () => {
-      const branch = leafBranches(report).find((b) => b.branch?.title === title);
-      expect(branch, `missing fork branch for ${JSON.stringify(title)}`).toBeDefined();
+  for (const spec of EXPECTED_SPECS) {
+    test(`${spec.name} (${spec.file})`, () => {
+      const branch = leafBranches(report).find((b) => b.branch?.file === spec.file);
+      expect(branch, `missing fork branch for ${spec.file}`).toBeDefined();
       const diagnostics = [branch?.error ?? "", ...(branch?.driver_logs ?? [])]
         .filter(Boolean)
         .join("\n");

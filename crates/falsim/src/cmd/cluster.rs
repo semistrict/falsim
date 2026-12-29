@@ -210,6 +210,18 @@ pub(crate) struct ClusterRunArgs {
     /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
     #[arg(long, value_name = "N")]
     pub(crate) fork_workers: Option<usize>,
+    /// Bypass reading and writing both stage snapshots and cached leaf results.
+    #[arg(long)]
+    pub(crate) no_cache: bool,
+    /// Reuse cached stage snapshots while forcing every leaf branch to run fresh.
+    #[arg(long)]
+    pub(crate) no_leaf_cache: bool,
+    /// Run with a fresh deterministic seed isolated from baseline fork caches (`<u64>` or `random`).
+    #[arg(long, value_name = "SEED", value_parser = parse_fresh_seed)]
+    pub(crate) fresh_seed: Option<u64>,
+    /// Print exact `(node, path, op)` cache hit/miss explanations to stderr.
+    #[arg(long)]
+    pub(crate) explain_cache: bool,
     /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
     /// every node in the cluster (repeatable).
     #[arg(long = "ebpf", value_name = "PATH")]
@@ -2421,7 +2433,13 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         Keyframes::Take
     };
     let echo = !args.quiet && !args.json;
-    let opts = build_options(home, &guest, &args.common, keyframes, echo)?;
+    let mut opts = build_options(home, &guest, &args.common, keyframes, echo)?;
+    if let Some(seed) = args.fresh_seed {
+        opts.seed = seed;
+    }
+    let no_cache = args.no_cache || cli_env_truthy("FALSIM_NO_SNAPSHOT_CACHE");
+    let no_leaf_cache = args.no_leaf_cache || cli_env_truthy("FALSIM_NO_LEAF_CACHE");
+    let explain_cache = args.explain_cache || cli_env_truthy("FALSIM_EXPLAIN_CACHE");
     let mut fork_opts = falsim_core::guest_control::ForkRunOptions {
         cache_dir: args.fork_cache_dir.clone(),
         cache_key: args.fork_cache_key.clone(),
@@ -2433,17 +2451,21 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         wall_timeout: opts.wall_timeout,
         keyframes,
         echo,
+        no_cache,
+        no_leaf_cache,
+        fresh_seed: args.fresh_seed,
+        prior_cache_misses: Vec::new(),
     };
-    if fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
+    if !fork_opts.no_cache && fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
         fork_opts.current_bundles =
             falsim_core::files_bundle::seal_spec_mounts(home, &spec_file, &spec_dir)?;
     }
 
-    let report = if let Some(cached) =
-        falsim_core::guest_control::try_run_fork_tree_from_cache(home, &fork_opts)?
-    {
+    let probe = falsim_core::guest_control::probe_fork_tree_cache(home, &fork_opts)?;
+    let report = if let Some(cached) = probe.hit {
         cached
     } else {
+        fork_opts.prior_cache_misses = probe.misses;
         let session = falsim_core::cluster_session::ClusterSession::start(
             home.clone(),
             &guest,
@@ -2468,24 +2490,35 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    if explain_cache {
+        eprintln!(
+            "{}",
+            falsim_core::guest_control::format_cache_explanation(&report)
+        );
+    }
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "fork run {} ({}/{} passed, cache_hit={}, {:.2}s)",
+            "fork run {} ({}/{} passed, cache_hit={}, cached={}, executed={}, {:.2}s)",
             report.verdict,
             report.passed_leaves,
             report.total_leaves,
             report.cache_hit,
+            report.cached_leaves,
+            report.executed_leaves,
             report.wall_ms as f64 / 1000.0,
         );
         for b in &report.branches {
+            let tag = if b.cache_hit { " [cached]" } else { "" };
             println!(
-                "  [{}] {} -> {} ({:.2}s){}",
+                "  [{}] {} -> {} ({:.2}s){}{}",
                 b.index,
                 b.branch,
                 b.verdict,
                 b.wall_ms as f64 / 1000.0,
+                tag,
                 b.error
                     .as_deref()
                     .map(|e| format!(": {e}"))
@@ -3214,6 +3247,36 @@ fn print_cluster_summary(home: &Home, run: &ClusterRun) {
     if let Some(ui_url) = ui::active_url(home) {
         println!("  ui:      {ui_url}/forensics/{}", m.id);
     }
+}
+
+fn cli_env_truthy(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn parse_fresh_seed(raw: &str) -> std::result::Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("random") {
+        let mut seed_input = Vec::with_capacity(24);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        seed_input.extend_from_slice(&nanos.to_le_bytes());
+        seed_input.extend_from_slice(&std::process::id().to_le_bytes());
+        let hash = blake3::hash(&seed_input);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&hash.as_bytes()[..8]);
+        // Keep the value within IEEE-754 safe integer range so JSON/TS tools round-trip cleanly.
+        let val = u64::from_le_bytes(bytes) & ((1u64 << 53) - 1);
+        return Ok(val.max(1));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --fresh-seed value {raw:?}: expected u64 or 'random'"))
 }
 
 /// Resolves either a single-node `Run` (when `node` is `None`) or one node's

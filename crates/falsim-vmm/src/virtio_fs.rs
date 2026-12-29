@@ -291,6 +291,18 @@ pub struct FuseReadSet {
     pub entries: BTreeMap<String, ObservedPath>,
 }
 
+/// Exact explanation of why a recorded [`FuseReadSet`] failed to match a new
+/// [`MountedFilesTree`], pinpointing the first diverging `(path, op, detail)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuseReadSetMismatch {
+    /// Normalized path inside `/files` (`""` for `/files` root, or e.g. `"build/tests/a.spec.ts"`).
+    pub path: String,
+    /// FUSE observation class (`"missing"`, `"dir_lookup"`, `"dir_listed"`, `"file"`, `"symlink"`).
+    pub op: String,
+    /// Human-readable description of what changed.
+    pub detail: String,
+}
+
 impl FuseReadSet {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -315,19 +327,52 @@ impl FuseReadSet {
         }
     }
 
-    /// Returns `true` iff every path observed by the guest up to this snapshot
-    /// produces the exact same FUSE result on `tree`.
-    pub fn matches(&self, tree: &MountedFilesTree) -> bool {
+    /// Returns the first deterministic `(path, op, detail)` divergence between
+    /// this recorded read set and `tree`, or `None` if every observed FUSE
+    /// result is identical.
+    pub fn first_mismatch(&self, tree: &MountedFilesTree) -> Option<FuseReadSetMismatch> {
         for (path, obs) in &self.entries {
             match (obs, tree.get_path(path)) {
                 (ObservedPath::Missing, None) => {}
+                (ObservedPath::Missing, Some(_)) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "missing".into(),
+                        detail: "previously missing path now exists".into(),
+                    });
+                }
                 (
                     ObservedPath::DirLookup { mode },
                     Some(MountedEntry {
                         kind: MountedEntryKind::Dir { mode: cur_mode, .. },
                         ..
                     }),
-                ) if cur_mode == mode => {}
+                ) => {
+                    if cur_mode != mode {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "dir_lookup".into(),
+                            detail: format!(
+                                "directory mode changed ({:#o} -> {:#o})",
+                                mode, cur_mode
+                            ),
+                        });
+                    }
+                }
+                (ObservedPath::DirLookup { .. }, None) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "dir_lookup".into(),
+                        detail: "directory was removed".into(),
+                    });
+                }
+                (ObservedPath::DirLookup { .. }, Some(_)) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "dir_lookup".into(),
+                        detail: "entry is no longer a directory".into(),
+                    });
+                }
                 (
                     ObservedPath::DirListed { mode, children },
                     Some(MountedEntry {
@@ -338,18 +383,80 @@ impl FuseReadSet {
                             },
                         ..
                     }),
-                ) if cur_mode == mode && cur_children.len() == children.len() => {
+                ) => {
+                    if cur_mode != mode {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "dir_listed".into(),
+                            detail: format!(
+                                "directory mode changed ({:#o} -> {:#o})",
+                                mode, cur_mode
+                            ),
+                        });
+                    }
+                    let mut added: Vec<&str> = cur_children
+                        .keys()
+                        .filter(|k| !children.contains_key(k.as_str()))
+                        .map(String::as_str)
+                        .collect();
+                    added.sort();
+                    let mut removed: Vec<&str> = children
+                        .keys()
+                        .filter(|k| !cur_children.contains_key(k.as_str()))
+                        .map(String::as_str)
+                        .collect();
+                    removed.sort();
+                    if !added.is_empty() || !removed.is_empty() {
+                        let mut parts = Vec::new();
+                        if !added.is_empty() {
+                            parts.push(format!("added: {}", added.join(", ")));
+                        }
+                        if !removed.is_empty() {
+                            parts.push(format!("removed: {}", removed.join(", ")));
+                        }
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "dir_listed".into(),
+                            detail: format!("directory entries changed ({})", parts.join("; ")),
+                        });
+                    }
                     for (name, dt) in children {
                         let Some(&child_ino) = cur_children.get(name) else {
-                            return false;
+                            return Some(FuseReadSetMismatch {
+                                path: path.clone(),
+                                op: "dir_listed".into(),
+                                detail: format!("directory entry {name:?} removed"),
+                            });
                         };
                         let Some(child_entry) = tree.get_ino(child_ino) else {
-                            return false;
+                            return Some(FuseReadSetMismatch {
+                                path: path.clone(),
+                                op: "dir_listed".into(),
+                                detail: format!("directory entry {name:?} inode missing"),
+                            });
                         };
                         if child_entry.kind.dt_type() != *dt {
-                            return false;
+                            return Some(FuseReadSetMismatch {
+                                path: path.clone(),
+                                op: "dir_listed".into(),
+                                detail: format!("directory entry {name:?} file type changed"),
+                            });
                         }
                     }
+                }
+                (ObservedPath::DirListed { .. }, None) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "dir_listed".into(),
+                        detail: "listed directory was removed".into(),
+                    });
+                }
+                (ObservedPath::DirListed { .. }, Some(_)) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "dir_listed".into(),
+                        detail: "listed entry is no longer a directory".into(),
+                    });
                 }
                 (
                     ObservedPath::File {
@@ -367,7 +474,46 @@ impl FuseReadSet {
                             },
                         ..
                     }),
-                ) if cur_mode == mode && cur_size == size && cur_hash == content_hash => {}
+                ) => {
+                    if cur_hash != content_hash {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "file".into(),
+                            detail: format!(
+                                "file content changed (size {} -> {} bytes)",
+                                size, cur_size
+                            ),
+                        });
+                    }
+                    if cur_size != size {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "file".into(),
+                            detail: format!("file size changed ({} -> {} bytes)", size, cur_size),
+                        });
+                    }
+                    if cur_mode != mode {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "file".into(),
+                            detail: format!("file mode changed ({:#o} -> {:#o})", mode, cur_mode),
+                        });
+                    }
+                }
+                (ObservedPath::File { .. }, None) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "file".into(),
+                        detail: "file was removed".into(),
+                    });
+                }
+                (ObservedPath::File { .. }, Some(_)) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "file".into(),
+                        detail: "entry is no longer a regular file".into(),
+                    });
+                }
                 (
                     ObservedPath::Symlink { mode, target },
                     Some(MountedEntry {
@@ -379,11 +525,48 @@ impl FuseReadSet {
                             },
                         ..
                     }),
-                ) if cur_mode == mode && cur_target == target => {}
-                _ => return false,
+                ) => {
+                    if cur_target != target {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "symlink".into(),
+                            detail: "symlink target changed".into(),
+                        });
+                    }
+                    if cur_mode != mode {
+                        return Some(FuseReadSetMismatch {
+                            path: path.clone(),
+                            op: "symlink".into(),
+                            detail: format!(
+                                "symlink mode changed ({:#o} -> {:#o})",
+                                mode, cur_mode
+                            ),
+                        });
+                    }
+                }
+                (ObservedPath::Symlink { .. }, None) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "symlink".into(),
+                        detail: "symlink was removed".into(),
+                    });
+                }
+                (ObservedPath::Symlink { .. }, Some(_)) => {
+                    return Some(FuseReadSetMismatch {
+                        path: path.clone(),
+                        op: "symlink".into(),
+                        detail: "entry is no longer a symlink".into(),
+                    });
+                }
             }
         }
-        true
+        None
+    }
+
+    /// Returns `true` iff every path observed by the guest up to this snapshot
+    /// produces the exact same FUSE result on `tree`.
+    pub fn matches(&self, tree: &MountedFilesTree) -> bool {
+        self.first_mismatch(tree).is_none()
     }
 }
 
@@ -2954,5 +3137,72 @@ mod tests {
         let non_ascii_64 = "é".repeat(32);
         assert_eq!(non_ascii_64.len(), 64);
         assert!(parse_bundle_hash(&non_ascii_64).is_err());
+    }
+
+    #[test]
+    fn fuse_read_set_first_mismatch_reports_exact_path_and_op() {
+        let tree1 = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/tests/a.spec.ts", b"test('a', 1);\n"),
+        ]);
+        let tree_edited = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/tests/a.spec.ts", b"test('a', 2);\n"),
+        ]);
+        let tree_added = build_test_tree(&[
+            ("build/entrypoint.ts", b"console.log('v1');\n"),
+            ("build/tests/a.spec.ts", b"test('a', 1);\n"),
+            ("build/tests/b.spec.ts", b"test('b', 1);\n"),
+        ]);
+
+        // File content mismatch
+        let mut rs_file = FuseReadSet::default();
+        let MountedEntryKind::File {
+            mode,
+            size,
+            content_hash,
+            ..
+        } = tree1.get_path("build/tests/a.spec.ts").unwrap().kind
+        else {
+            panic!("expected file");
+        };
+        rs_file.record(
+            "build/tests/a.spec.ts".into(),
+            ObservedPath::File {
+                mode,
+                size,
+                content_hash,
+            },
+        );
+        assert!(rs_file.first_mismatch(&tree1).is_none());
+        let m = rs_file.first_mismatch(&tree_edited).expect("file edited");
+        assert_eq!(m.path, "build/tests/a.spec.ts");
+        assert_eq!(m.op, "file");
+        assert!(m.detail.contains("content"));
+
+        // DirListed mismatch (added file)
+        let mut rs_dir = FuseReadSet::default();
+        let mut children = BTreeMap::new();
+        children.insert("a.spec.ts".to_string(), DT_REG);
+        rs_dir.record(
+            "build/tests".into(),
+            ObservedPath::DirListed {
+                mode: 0o555,
+                children,
+            },
+        );
+        assert!(rs_dir.first_mismatch(&tree1).is_none());
+        let m2 = rs_dir.first_mismatch(&tree_added).expect("dir entry added");
+        assert_eq!(m2.path, "build/tests");
+        assert_eq!(m2.op, "dir_listed");
+        assert!(m2.detail.contains("b.spec.ts"));
+
+        // Missing -> created mismatch
+        let mut rs_missing = FuseReadSet::default();
+        rs_missing.record("build/tests/b.spec.ts".into(), ObservedPath::Missing);
+        assert!(rs_missing.first_mismatch(&tree1).is_none());
+        let m3 = rs_missing.first_mismatch(&tree_added).expect("missing file created");
+        assert_eq!(m3.path, "build/tests/b.spec.ts");
+        assert_eq!(m3.op, "missing");
     }
 }

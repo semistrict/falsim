@@ -1531,6 +1531,10 @@ export async function runFalsimForkSuite<TBranch = unknown, TNodeName extends st
     "wallTimeoutMs",
     "keyframes",
     "echo",
+    "noCache",
+    "noLeafCache",
+    "freshSeed",
+    "explainCache",
   ]) {
     delete def[k];
   }
@@ -1560,6 +1564,10 @@ export async function runFalsimForkSuite<TBranch = unknown, TNodeName extends st
       wallTimeoutMs: merged.wallTimeoutMs as number | undefined,
       keyframes: merged.keyframes as boolean | undefined,
       echo: merged.echo as boolean | undefined,
+      noCache: merged.noCache as boolean | undefined,
+      noLeafCache: merged.noLeafCache as boolean | undefined,
+      freshSeed: merged.freshSeed as number | "random" | undefined,
+      explainCache: merged.explainCache as boolean | undefined,
     });
 
     if (verifyMode === "every" || verifyMode === "none") {

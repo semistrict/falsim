@@ -1190,11 +1190,22 @@ fn start_session_from_params(
     params_json: &str,
     defaults: &ServeDefaults,
 ) -> Result<ClusterSession> {
+    start_session_from_params_with_seed(params_json, defaults, None)
+}
+
+fn start_session_from_params_with_seed(
+    params_json: &str,
+    defaults: &ServeDefaults,
+    seed_override: Option<u64>,
+) -> Result<ClusterSession> {
     let parsed: StartParams =
         serde_json::from_str(params_json).context("invalid params_json for Start")?;
     let (spec, p) = start_params_into_spec(parsed, defaults);
 
-    let seed = env_u64("FALSIM_SEED").or(p.seed).unwrap_or(0);
+    let seed = seed_override
+        .or_else(|| env_u64("FALSIM_SEED"))
+        .or(p.seed)
+        .unwrap_or(0);
     let schedule = env_u64("FALSIM_SCHEDULE").or(p.schedule).unwrap_or(0);
     let nemesis_enabled = env_bool("FALSIM_NEMESIS")
         .or(p.nemesis_enabled)
@@ -1470,6 +1481,9 @@ fn handle_worker_op(
             let take_kf = env_bool("FALSIM_KEYFRAMES")
                 .or(req.keyframes)
                 .unwrap_or(true);
+            let no_cache = req.no_cache || env_bool("FALSIM_NO_SNAPSHOT_CACHE").unwrap_or(false);
+            let no_leaf_cache =
+                req.no_leaf_cache || env_bool("FALSIM_NO_LEAF_CACHE").unwrap_or(false);
             let mut fork_opts = crate::guest_control::ForkRunOptions {
                 cache_dir,
                 cache_key: req.cache_key,
@@ -1487,10 +1501,17 @@ fn handle_worker_op(
                     Keyframes::Skip
                 },
                 echo: req.echo.unwrap_or(false),
+                no_cache,
+                no_leaf_cache,
+                fresh_seed: req.fresh_seed,
+                prior_cache_misses: Vec::new(),
             };
 
             if let Some(params) = req.start_params_json.as_deref() {
-                if fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
+                if !fork_opts.no_cache
+                    && fork_opts.cache_dir.is_some()
+                    && fork_opts.cache_key.is_some()
+                {
                     let parsed: StartParams = serde_json::from_str(params)
                         .context("invalid start_params_json for RunForkTree")?;
                     let (spec, _) = start_params_into_spec(parsed, defaults);
@@ -1500,13 +1521,15 @@ fn handle_worker_op(
                         &defaults.workdir,
                     )?;
                 }
-                if let Some(report) =
-                    crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
-                {
+                let probe =
+                    crate::guest_control::probe_fork_tree_cache(&defaults.home, &fork_opts)?;
+                if let Some(report) = probe.hit {
                     *last_finished_dir = None;
                     return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
                 }
-                let fresh = start_session_from_params(params, defaults)?;
+                fork_opts.prior_cache_misses = probe.misses;
+                let fresh =
+                    start_session_from_params_with_seed(params, defaults, req.fresh_seed)?;
                 *last_finished_dir = None;
                 let report = crate::guest_control::run_fork_tree(fresh, &fork_opts)?;
                 *last_finished_dir = report
@@ -1515,6 +1538,12 @@ fn handle_worker_op(
                     .filter(|r| r.dir.exists())
                     .map(|r| r.dir.clone());
                 return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
+            }
+
+            if req.fresh_seed.is_some() {
+                bail!(
+                    "fresh_seed requires starting a fresh cluster via start_params_json; it cannot change the seed of an already-started session"
+                );
             }
 
             // Active-session mode: keep `*session` alive through validation,
@@ -2310,7 +2339,11 @@ fn handle_worker_op(
                 Keyframes::Skip
             };
             let opts = ClusterRunOptions {
-                seed: env_u64("FALSIM_SEED").or(p.seed).unwrap_or(0),
+                seed: p
+                    .fresh_seed
+                    .or_else(|| env_u64("FALSIM_SEED"))
+                    .or(p.seed)
+                    .unwrap_or(0),
                 schedule: env_u64("FALSIM_SCHEDULE").or(p.schedule).unwrap_or(0),
                 fault_window_from_ns: env_u64("FALSIM_FAULT_FROM_MS")
                     .map_or(0, |m| m.saturating_mul(1_000_000)),
@@ -2337,6 +2370,9 @@ fn handle_worker_op(
                 fast_restart: None,
                 sched_fuzz_ppm: None,
             };
+            let no_cache = p.no_cache || env_bool("FALSIM_NO_SNAPSHOT_CACHE").unwrap_or(false);
+            let no_leaf_cache =
+                p.no_leaf_cache || env_bool("FALSIM_NO_LEAF_CACHE").unwrap_or(false);
             let mut fork_opts = crate::guest_control::ForkRunOptions {
                 cache_dir: p
                     .fork_cache_dir
@@ -2350,8 +2386,15 @@ fn handle_worker_op(
                 wall_timeout: opts.wall_timeout,
                 keyframes: kf_mode,
                 echo: p.echo,
+                no_cache,
+                no_leaf_cache,
+                fresh_seed: p.fresh_seed,
+                prior_cache_misses: Vec::new(),
             };
-            if fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
+            if !fork_opts.no_cache
+                && fork_opts.cache_dir.is_some()
+                && fork_opts.cache_key.is_some()
+            {
                 fork_opts.current_bundles = crate::files_bundle::seal_spec_mounts(
                     &defaults.home,
                     &spec_file,
@@ -2360,11 +2403,11 @@ fn handle_worker_op(
             }
 
             *last_finished_dir = None;
-            let report = if let Some(cached) =
-                crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
-            {
+            let probe = crate::guest_control::probe_fork_tree_cache(&defaults.home, &fork_opts)?;
+            let report = if let Some(cached) = probe.hit {
                 cached
             } else {
+                fork_opts.prior_cache_misses = probe.misses;
                 let sess = ClusterSession::start(
                     defaults.home.clone(),
                     &defaults.guest,

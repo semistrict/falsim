@@ -221,6 +221,12 @@ pub struct RunForkTreeRequest {
     pub keyframes: ::core::option::Option<bool>,
     #[prost(bool, optional, tag = "10")]
     pub echo: ::core::option::Option<bool>,
+    #[prost(bool, tag = "11")]
+    pub no_cache: bool,
+    #[prost(bool, tag = "12")]
+    pub no_leaf_cache: bool,
+    #[prost(uint64, optional, tag = "13")]
+    pub fresh_seed: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -621,6 +627,12 @@ pub struct RunSpecRequest {
     pub fork_cache_key: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(uint32, optional, tag = "15")]
     pub fork_workers: ::core::option::Option<u32>,
+    #[prost(bool, tag = "16")]
+    pub no_cache: bool,
+    #[prost(bool, tag = "17")]
+    pub no_leaf_cache: bool,
+    #[prost(uint64, optional, tag = "18")]
+    pub fresh_seed: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

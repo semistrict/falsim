@@ -13,7 +13,7 @@
  *    fork, reports the structured result via `sim.report(...)`, and exits.
  */
 
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -143,70 +143,31 @@ async function launchLocalChromium(): Promise<ChildProcess> {
   return proc;
 }
 
-interface PlaywrightJsonSpec {
-  title?: string;
-  file?: string;
-  line?: number;
-  column?: number;
-}
-
-interface PlaywrightJsonSuite {
-  title?: string;
-  file?: string;
-  specs?: PlaywrightJsonSpec[];
-  suites?: PlaywrightJsonSuite[];
-}
-
-export interface DiscoveredSpec {
-  title: string;
+export interface DiscoveredSpecFile {
+  name: string;
   file: string;
-  line: number;
-  column: number;
-  target: string;
 }
 
-function collectDiscoveredSpecs(
-  suites: readonly PlaywrightJsonSuite[] | undefined,
-  parentFile?: string,
-): DiscoveredSpec[] {
-  const out: DiscoveredSpec[] = [];
-  if (!suites) return out;
-  for (const s of suites) {
-    const suiteFile = s.file || parentFile;
-    for (const sp of s.specs ?? []) {
-      const rawFile = sp.file || suiteFile;
-      if (sp.title && rawFile && typeof sp.line === "number") {
-        const col = typeof sp.column === "number" ? sp.column : 1;
-        const file =
-          !rawFile.startsWith("tests/") && fs.existsSync(path.join("/build/tests", rawFile))
-            ? `tests/${rawFile}`
-            : rawFile;
-        out.push({
-          title: sp.title,
-          file,
-          line: sp.line,
-          column: col,
-          target: `${file}:${sp.line}:${col}`,
-        });
-      }
-    }
-    out.push(...collectDiscoveredSpecs(s.suites, suiteFile));
+/**
+ * Discovers spec files strictly via `readdirSync("/build/tests")` without
+ * reading any `.spec.ts` file contents before the `specs` fork point.
+ *
+ * That keeps Stage 2's FUSE read set limited to the directory listing so
+ * editing a single spec file reuses Stage 2 directly and prunes every
+ * untouched spec leaf via leaf-level read-set validation.
+ */
+function discoverPlaywrightSpecFiles(): DiscoveredSpecFile[] {
+  const entries = fs
+    .readdirSync("/build/tests")
+    .filter((f) => f.endsWith(".spec.ts"))
+    .sort();
+  if (entries.length === 0) {
+    throw new Error("Playwright discovered zero *.spec.ts files in /build/tests");
   }
-  return out;
-}
-
-function discoverPlaywrightTests(): DiscoveredSpec[] {
-  const raw = execFileSync(process.execPath, [PW_CLI, "test", "--list", "--reporter=json"], {
-    cwd: "/build",
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  const parsed = JSON.parse(raw) as { suites?: PlaywrightJsonSuite[] };
-  const specs = collectDiscoveredSpecs(parsed.suites);
-  if (specs.length === 0) {
-    throw new Error("Playwright discovered zero tests in /build/tests");
-  }
-  return specs;
+  return entries.map((entry) => ({
+    name: entry.replace(/\.spec\.ts$/, ""),
+    file: `tests/${entry}`,
+  }));
 }
 
 function normalizeSpecFile(rawFile: string): string {
@@ -264,7 +225,7 @@ function collectExecutedSpecs(
   return out;
 }
 
-function verifySingleSpecReport(report: unknown, expected: DiscoveredSpec): string | null {
+function verifySpecFileReport(report: unknown, expected: DiscoveredSpecFile): string | null {
   if (!report || typeof report !== "object") {
     return "Playwright produced empty or non-JSON reporter output";
   }
@@ -273,40 +234,34 @@ function verifySingleSpecReport(report: unknown, expected: DiscoveredSpec): stri
   if (!stats || typeof stats !== "object") {
     return "Playwright JSON report is missing stats";
   }
+  const expectedCount = stats.expected ?? 0;
   if (
-    stats.expected !== 1 ||
+    expectedCount < 1 ||
     (stats.unexpected ?? 0) !== 0 ||
     (stats.skipped ?? 0) !== 0 ||
     (stats.flaky ?? 0) !== 0
   ) {
-    return `Playwright executed unexpected test counts: ${JSON.stringify(stats)}`;
+    return `Playwright executed unexpected test counts for ${expected.file}: ${JSON.stringify(stats)}`;
   }
   const executed = collectExecutedSpecs(parsed.suites);
-  if (executed.length !== 1) {
-    return `Playwright report contained ${executed.length} specs instead of 1 (${expected.target})`;
+  if (executed.length !== expectedCount) {
+    return `Playwright report contained ${executed.length} specs vs stats.expected=${expectedCount} (${expected.file})`;
   }
-  const actual = executed[0];
-  if (
-    !actual.ok ||
-    actual.title !== expected.title ||
-    actual.file !== expected.file ||
-    actual.line !== expected.line ||
-    actual.column !== expected.column
-  ) {
-    return `Playwright executed ${actual.file}:${actual.line}:${actual.column} (${actual.title}, ok=${String(actual.ok)}) instead of ${expected.target} (${expected.title})`;
+  for (const actual of executed) {
+    if (!actual.ok || actual.file !== expected.file) {
+      return `Playwright executed ${actual.file}:${actual.line}:${actual.column} (${actual.title}, ok=${String(actual.ok)}) instead of passing ${expected.file}`;
+    }
   }
   return null;
 }
 
-async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
+async function runPlaywrightSpecFile(spec: DiscoveredSpecFile): Promise<{
   exitCode: number;
   report: unknown;
   stderr: string;
 }> {
   return new Promise((resolve) => {
-    // Select the exact test by `<file>:<line>:<column>` so duplicate titles
-    // or prefix/suffix overlaps can never execute multiple tests in one fork.
-    const child = spawn(process.execPath, [PW_CLI, "test", spec.target, "--reporter=json"], {
+    const child = spawn(process.execPath, [PW_CLI, "test", spec.file, "--reporter=json"], {
       cwd: "/build",
       env: { ...process.env, CDP_URL },
       stdio: ["ignore", "pipe", "pipe"],
@@ -327,9 +282,9 @@ async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
           report = { rawStdout: stdout };
         }
       }
-      // Fail closed unless the JSON report proves the single intended spec ran and passed.
+      // Fail closed unless the JSON report proves every spec in this file ran and passed.
       if (exitCode === 0) {
-        const verifyErr = verifySingleSpecReport(report, spec);
+        const verifyErr = verifySpecFileReport(report, spec);
         if (verifyErr) {
           exitCode = 1;
           stderr = stderr ? `${stderr}\n${verifyErr}` : verifyErr;
@@ -379,18 +334,19 @@ async function main(): Promise<void> {
   }
   await sim.fork(["stage2"], { name: "umami-logged-in", stage: true });
 
-  // Stage 2 (`specs`): discover all vanilla `@playwright/test` targets in
-  // `/build/tests` and fan out one isolated CoW cluster per spec in parallel.
-  const specs = discoverPlaywrightTests();
-  console.log(`[setup] logged in and discovered ${specs.length} Playwright specs`);
+  // Stage 2 (`specs`): discover vanilla `@playwright/test` spec files via
+  // `readdirSync("/build/tests")` without reading any spec contents pre-fork,
+  // then fan out one isolated CoW cluster per spec file in parallel.
+  const specs = discoverPlaywrightSpecFiles();
+  console.log(`[setup] logged in and discovered ${specs.length} Playwright spec files`);
 
   const forked = await sim.fork(specs, { name: "specs" });
   const spec = forked.branch;
 
-  const { exitCode, report, stderr } = await runSinglePlaywrightSpec(spec);
+  const { exitCode, report, stderr } = await runPlaywrightSpecFile(spec);
   await sim.report({
-    title: spec.title,
-    target: spec.target,
+    name: spec.name,
+    file: spec.file,
     index: forked.index,
     total: forked.total,
     ok: exitCode === 0,
@@ -400,10 +356,10 @@ async function main(): Promise<void> {
 
   if (exitCode !== 0) {
     console.error(
-      `[FAIL] ${spec.title} (${spec.target})\n${stderr || JSON.stringify(report, null, 2)}`,
+      `[FAIL] ${spec.name} (${spec.file})\n${stderr || JSON.stringify(report, null, 2)}`,
     );
   } else {
-    console.log(`[PASS] ${spec.title} (${spec.target})`);
+    console.log(`[PASS] ${spec.name} (${spec.file})`);
   }
 
   chrome.kill("SIGKILL");

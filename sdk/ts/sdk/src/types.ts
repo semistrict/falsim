@@ -575,6 +575,15 @@ export interface RewindResult extends CheckpointResult {
   pages_rewritten: number;
 }
 
+/** Structured explanation of why a cached fork stage or leaf could not be reused. */
+export interface CacheMissReason {
+  scope: string;
+  node?: string | null;
+  path?: string | null;
+  op: string;
+  detail: string;
+}
+
 export interface ForkBranchResult<TBranch = unknown> {
   index: number;
   depth: number;
@@ -584,6 +593,8 @@ export interface ForkBranchResult<TBranch = unknown> {
   cluster_id?: string | null;
   cluster_ns: number;
   wall_ms: number;
+  cache_hit?: boolean;
+  cache_miss?: CacheMissReason | null;
   error?: string | null;
   reports?: unknown[];
   driver_logs?: string[];
@@ -597,10 +608,38 @@ export interface ForkRunReport<TBranch = unknown> {
   total_leaves: number;
   passed_leaves: number;
   failed_leaves: number;
+  cached_leaves?: number;
+  executed_leaves?: number;
+  cache_misses?: CacheMissReason[];
   wall_ms: number;
   root_cluster_id?: string | null;
   reports?: unknown[];
   branches: ForkBranchResult<TBranch>[];
+}
+
+/**
+ * Formats a concise human-readable summary of stage/leaf cache hits and exact
+ * `(node, path, op)` cache misses from a `ForkRunReport`.
+ */
+export function formatCacheExplanation(report: ForkRunReport): string {
+  const stage = report.cache_stage ?? "none";
+  const cached = report.cached_leaves ?? 0;
+  const executed = report.executed_leaves ?? report.total_leaves - cached;
+  const lines = [
+    `cache: hit=${String(report.cache_hit)} stage=${stage} leaves=${report.total_leaves} (cached=${cached}, executed=${executed})`,
+  ];
+  for (const m of report.cache_misses ?? []) {
+    const loc =
+      m.node && m.path
+        ? ` [${m.node}:${m.path} op=${m.op}]`
+        : m.node
+          ? ` [${m.node} op=${m.op}]`
+          : m.path
+            ? ` [${m.path} op=${m.op}]`
+            : ` [op=${m.op}]`;
+    lines.push(`  miss ${m.scope}:${loc} ${m.detail}`);
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -646,6 +685,14 @@ export interface RunForkTreeOptions {
   keyframes?: boolean;
   /** Whether child clusters echo guest logs to stderr. */
   echo?: boolean;
+  /** Bypass reading and writing both stage snapshots and cached leaf results. */
+  noCache?: boolean;
+  /** Reuse cached stage snapshots while forcing every leaf branch to run fresh. */
+  noLeafCache?: boolean;
+  /** Run with a fresh deterministic seed isolated from baseline fork caches. */
+  freshSeed?: number | "random";
+  /** Print exact `(node, path, op)` cache hit/miss explanations to stderr. */
+  explainCache?: boolean;
 }
 
 export type ForwardSpec<TNodeName extends string = string> =

@@ -231,6 +231,9 @@ message RunForkTreeRequest {
   optional uint64 wall_timeout_ms = 8;
   optional bool keyframes = 9;
   optional bool echo = 10;
+  bool no_cache = 11;
+  bool no_leaf_cache = 12;
+  optional uint64 fresh_seed = 13;
 }
 
 message PartitionRequest {
@@ -463,6 +466,9 @@ message RunSpecRequest {
   optional string fork_cache_dir = 13;
   optional string fork_cache_key = 14;
   optional uint32 fork_workers = 15;
+  bool no_cache = 16;
+  bool no_leaf_cache = 17;
+  optional uint64 fresh_seed = 18;
 }
 
 message RemoveClustersRequest {

@@ -1153,6 +1153,9 @@ class Cluster:
         wall_timeout_ms: Optional[int] = None,
         keyframes: Optional[bool] = None,
         echo: Optional[bool] = None,
+        no_cache: bool = False,
+        no_leaf_cache: bool = False,
+        fresh_seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Runs this cluster while servicing in-guest ``/sim/*`` control calls
         and expanding any guest ``POST /fork`` calls into parallel CoW children."""
@@ -1166,10 +1169,13 @@ class Cluster:
                     or max_workers is not None
                     or max_depth is not None
                     or timeout_ms is not None
+                    or no_cache
+                    or no_leaf_cache
+                    or fresh_seed is not None
                 ):
                     raise ClusterError(
                         "run_fork_tree with fork cache, branch override, depth, timeout, "
-                        "or worker options is not yet supported with backend='hotbed'; "
+                        "fresh_seed, or worker options is not yet supported with backend='hotbed'; "
                         "use backend='local'"
                     )
                 return await self.run_spec(
@@ -1209,6 +1215,12 @@ class Cluster:
             req.keyframes = bool(keyframes)
         if echo is not None:
             req.echo = bool(echo)
+        if no_cache:
+            req.no_cache = True
+        if no_leaf_cache:
+            req.no_leaf_cache = True
+        if fresh_seed is not None:
+            req.fresh_seed = int(fresh_seed)
         resp = await self._grpc.invoke(lambda s: s.RunForkTree(req))
         report = json.loads(resp.json)
         if isinstance(report, dict) and report.get("root_cluster_id") and "id" not in report:
@@ -2395,6 +2407,9 @@ class Cluster:
         fork_cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
         fork_cache_key: Optional[str] = None,
         fork_workers: Optional[int] = None,
+        no_cache: bool = False,
+        no_leaf_cache: bool = False,
+        fresh_seed: Optional[int] = None,
         backend: Optional[str] = None,
         hotbed_url: Optional[str] = None,
         hotbed_override: Optional[Dict[str, Optional[Union[str, Dict[str, Any]]]]] = None,
@@ -2415,10 +2430,13 @@ class Cluster:
                 fork_cache_dir is not None
                 or fork_cache_key is not None
                 or fork_workers is not None
+                or no_cache
+                or no_leaf_cache
+                or fresh_seed is not None
             ):
                 raise ClusterError(
-                    "fork_cache_dir, fork_cache_key, and fork_workers are not yet "
-                    "supported with backend='hotbed'; use backend='local'"
+                    "fork_cache_dir, fork_cache_key, fork_workers, no_cache, no_leaf_cache, "
+                    "and fresh_seed are not yet supported with backend='hotbed'; use backend='local'"
                 )
             if path is not None:
                 with open(path, "r", encoding="utf-8") as fh:
@@ -2507,6 +2525,12 @@ class Cluster:
             req.fork_cache_key = fork_cache_key
         if fork_workers is not None:
             req.fork_workers = int(fork_workers)
+        if no_cache:
+            req.no_cache = True
+        if no_leaf_cache:
+            req.no_leaf_cache = True
+        if fresh_seed is not None:
+            req.fresh_seed = int(fresh_seed)
         resp = await self._grpc.invoke(lambda s: s.RunSpec(req))
         res = json.loads(resp.json)
         self._finished = True

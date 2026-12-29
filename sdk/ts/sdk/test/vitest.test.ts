@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { afterEach, describe, expect, test } from "vite-plus/test";
+import { formatCacheExplanation } from "../dist/index.js";
 import { falsimComposePlugin } from "../dist/vite.js";
 import {
   connectPlaywright,
@@ -390,5 +391,33 @@ describe("falsim/vitest helpers", () => {
     await (
       expect(fakeNode) as unknown as { toExitWith: (code: number) => Promise<void> }
     ).toExitWith(0);
+  });
+
+  test("formatCacheExplanation renders stage, leaf counts, and exact miss locations", () => {
+    const text = formatCacheExplanation({
+      verdict: "passed",
+      cache_hit: true,
+      cache_stage: "specs",
+      total_leaves: 5,
+      passed_leaves: 5,
+      failed_leaves: 0,
+      cached_leaves: 4,
+      executed_leaves: 1,
+      cache_misses: [
+        {
+          scope: "leaf: tests/websites.spec.ts",
+          node: "browser",
+          path: "/build/tests/websites.spec.ts",
+          op: "file",
+          detail: "file content hash changed",
+        },
+      ],
+      wall_ms: 2100,
+      branches: [],
+    });
+    expect(text).toContain("cache: hit=true stage=specs leaves=5 (cached=4, executed=1)");
+    expect(text).toContain(
+      "miss leaf: tests/websites.spec.ts: [browser:/build/tests/websites.spec.ts op=file] file content hash changed",
+    );
   });
 });

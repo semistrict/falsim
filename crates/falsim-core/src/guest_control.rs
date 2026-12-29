@@ -845,6 +845,27 @@ pub(crate) fn dispatch_guest_control(
     }
 }
 
+/// Structured explanation of why a cached fork stage or leaf branch could not
+/// be reused, pinpointing the exact `(node, path, op)` dependency that changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheMissReason {
+    /// Scope that missed (e.g. `"stage-2 (specs)"`, `"leaf: tests/websites.spec.ts"`, `"cache"`).
+    pub scope: String,
+    /// Node whose FUSE read set or mount topology invalidated the cached entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Guest path under `/files` (e.g. `"/build/tests/websites.spec.ts"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// FUSE observation / invalidation category (`"file"`, `"dir_listed"`,
+    /// `"dir_lookup"`, `"missing"`, `"symlink"`, `"mount_added"`,
+    /// `"mount_removed"`, `"bypassed"`, `"fresh_seed"`, `"depth_limit"`,
+    /// `"corrupt"`, `"inputs_changed"`, `"cluster_missing"`, `"cold"`).
+    pub op: String,
+    /// Human-readable description of the invalidation.
+    pub detail: String,
+}
+
 /// Host options controlling whole-cluster `POST http://falsim/fork` execution.
 #[derive(Clone, Debug)]
 pub struct ForkRunOptions {
@@ -870,6 +891,16 @@ pub struct ForkRunOptions {
     pub keyframes: Keyframes,
     /// Whether child clusters echo guest logs to stderr.
     pub echo: bool,
+    /// Bypass reading and writing both stage snapshots and cached leaf results.
+    pub no_cache: bool,
+    /// Reuse cached stage snapshots while forcing every leaf branch to run fresh.
+    pub no_leaf_cache: bool,
+    /// Optional fresh deterministic seed requested by the caller (incorporated
+    /// into the effective cache key and recorded as an explicit cache miss reason).
+    pub fresh_seed: Option<u64>,
+    /// Cache-miss explanations captured during [`probe_fork_tree_cache`] before
+    /// falling back to cold execution.
+    pub prior_cache_misses: Vec<CacheMissReason>,
 }
 
 impl Default for ForkRunOptions {
@@ -885,8 +916,47 @@ impl Default for ForkRunOptions {
             wall_timeout: None,
             keyframes: Keyframes::Take,
             echo: false,
+            no_cache: false,
+            no_leaf_cache: false,
+            fresh_seed: None,
+            prior_cache_misses: Vec::new(),
         }
     }
+}
+
+/// Derives the effective cache key incorporating any explicit `fresh_seed` so
+/// fresh-seed runs never alias the baseline seed's cached stages or leaves.
+pub fn effective_cache_key(base_key: Option<&str>, fresh_seed: Option<u64>) -> Option<String> {
+    let base = base_key?;
+    match fresh_seed {
+        Some(seed) => Some(format!("{base}#fresh-seed={seed}")),
+        None => Some(base.to_string()),
+    }
+}
+
+/// Formats a concise multi-line human-readable summary of stage/leaf cache
+/// hits and exact `(node, path, op)` cache misses for CLI `--explain-cache`.
+pub fn format_cache_explanation(report: &ForkRunReport) -> String {
+    let mut lines = Vec::new();
+    let stage = report.cache_stage.as_deref().unwrap_or("none");
+    lines.push(format!(
+        "cache: hit={} stage={} leaves={} (cached={}, executed={})",
+        report.cache_hit,
+        stage,
+        report.total_leaves,
+        report.cached_leaves,
+        report.executed_leaves
+    ));
+    for m in &report.cache_misses {
+        let loc = match (m.node.as_deref(), m.path.as_deref()) {
+            (Some(n), Some(p)) => format!(" [{n}:{p} op={}]", m.op),
+            (Some(n), None) => format!(" [{n} op={}]", m.op),
+            (None, Some(p)) => format!(" [{p} op={}]", m.op),
+            (None, None) => format!(" [op={}]", m.op),
+        };
+        lines.push(format!("  miss {}:{} {}", m.scope, loc, m.detail));
+    }
+    lines.join("\n")
 }
 
 /// Outcome of one branch (or nested fork subtree) spawned by `POST /fork`.
@@ -902,6 +972,10 @@ pub struct ForkBranchResult {
     pub cluster_id: Option<String>,
     pub cluster_ns: u64,
     pub wall_ms: u64,
+    #[serde(default)]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_miss: Option<CacheMissReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -928,6 +1002,12 @@ pub struct ForkRunReport {
     pub total_leaves: usize,
     pub passed_leaves: usize,
     pub failed_leaves: usize,
+    #[serde(default)]
+    pub cached_leaves: usize,
+    #[serde(default)]
+    pub executed_leaves: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_misses: Vec<CacheMissReason>,
     pub wall_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_cluster_id: Option<String>,
@@ -937,6 +1017,20 @@ pub struct ForkRunReport {
     pub branches: Vec<ForkBranchResult>,
     #[serde(skip)]
     pub root_run: Option<crate::cluster::ClusterRun>,
+}
+
+/// Result of probing the multi-stage & leaf cache before booting a cold cluster.
+#[derive(Debug)]
+pub struct ForkCacheProbe {
+    pub hit: Option<ForkRunReport>,
+    pub misses: Vec<CacheMissReason>,
+}
+
+struct PersistedForkSnapshot {
+    snap_path: PathBuf,
+    temp_dir: Option<PathBuf>,
+    read_lease: Option<SnapshotReadLease>,
+    leaf_ctx: Option<LeafCacheContext>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1146,12 +1240,319 @@ fn is_safe_snapshot_filename(name: &str) -> bool {
         && name.ends_with(".rwcsnap")
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedLeafEntry {
+    cache_key: String,
+    stage_depth: usize,
+    parent_snapshot_file: String,
+    index: usize,
+    total: usize,
+    branch: Value,
+    timeout_ns: Option<u64>,
+    keyframes_take: bool,
+    deterministic_complete: bool,
+    #[serde(default)]
+    tx_frames: u64,
+    #[serde(default)]
+    dropped_frames: u64,
+    #[serde(default)]
+    read_sets: BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
+    #[serde(default)]
+    bundle_hashes: BTreeMap<String, String>,
+    result: ForkBranchResult,
+}
+
+#[derive(Clone, Debug)]
+struct LeafCacheContext {
+    cache_dir: PathBuf,
+    raw_key: String,
+    stem: String,
+    parent_stage_depth: usize,
+    parent_snapshot_file: String,
+}
+
+fn cache_leaf_path(
+    cache_dir: &Path,
+    stem: &str,
+    parent_stage_depth: usize,
+    index: usize,
+    total: usize,
+    branch: &Value,
+) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(b"falsim-leaf-cache-v1\0");
+    h.update(&(index as u64).to_le_bytes());
+    h.update(&(total as u64).to_le_bytes());
+    if let Ok(bytes) = serde_json::to_vec(branch) {
+        h.update(&bytes);
+    }
+    let hex = h.finalize().to_hex();
+    cache_dir.join(format!("{stem}-s{parent_stage_depth}-leaf-{}.json", &hex[..16]))
+}
+
+fn leaf_scope_label(index: usize, branch: &Value) -> String {
+    let label = branch
+        .as_str()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            branch
+                .get("target")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            branch
+                .get("file")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            branch
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            branch
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| format!("#{index}"));
+    format!("leaf: {label}")
+}
+
+fn stage_scope_label(stage_depth: usize, name: Option<&str>) -> String {
+    match name {
+        Some(n) if !n.is_empty() => format!("stage-{stage_depth} ({n})"),
+        _ => format!("stage-{stage_depth}"),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "records a deterministic leaf cache entry with all soundness-validation inputs"
+)]
+fn persist_cached_leaf(
+    ctx: &LeafCacheContext,
+    index: usize,
+    total: usize,
+    branch: &Value,
+    timeout_ns: Option<u64>,
+    keyframes_take: bool,
+    read_sets: BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
+    bundle_hashes: BTreeMap<String, String>,
+    result: &ForkBranchResult,
+) {
+    let path = cache_leaf_path(
+        &ctx.cache_dir,
+        &ctx.stem,
+        ctx.parent_stage_depth,
+        index,
+        total,
+        branch,
+    );
+    let mut stored_result = result.clone();
+    stored_result.cache_hit = false;
+    stored_result.cache_miss = None;
+    let entry = CachedLeafEntry {
+        cache_key: ctx.raw_key.clone(),
+        stage_depth: ctx.parent_stage_depth,
+        parent_snapshot_file: ctx.parent_snapshot_file.clone(),
+        index,
+        total,
+        branch: branch.clone(),
+        timeout_ns,
+        keyframes_take,
+        deterministic_complete: true,
+        tx_frames: result.tx_frames,
+        dropped_frames: result.dropped_frames,
+        read_sets,
+        bundle_hashes,
+        result: stored_result,
+    };
+    let Ok(bytes) = serde_json::to_vec_pretty(&entry) else {
+        return;
+    };
+    let _ = crate::image::write_atomic(&path, &bytes);
+}
+
+fn explain_read_set_mismatch(
+    scope: &str,
+    read_sets: &BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
+    bundle_hashes: &BTreeMap<String, String>,
+    current_bundles: &BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
+) -> Option<CacheMissReason> {
+    for (node, read_set) in read_sets {
+        match current_bundles.get(node) {
+            Some((tree, _)) => {
+                if let Some(m) = read_set.first_mismatch(tree) {
+                    let guest_path = if m.path.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("/{}", m.path)
+                    };
+                    return Some(CacheMissReason {
+                        scope: scope.to_string(),
+                        node: Some(node.clone()),
+                        path: Some(guest_path),
+                        op: m.op,
+                        detail: m.detail,
+                    });
+                }
+            }
+            None => {
+                if !read_set.is_empty() {
+                    return Some(CacheMissReason {
+                        scope: scope.to_string(),
+                        node: Some(node.clone()),
+                        path: None,
+                        op: "mount_removed".into(),
+                        detail: "node previously had mounted files that were removed".into(),
+                    });
+                }
+            }
+        }
+    }
+    for node in current_bundles.keys() {
+        if !bundle_hashes.contains_key(node) {
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: None,
+                op: "mount_added".into(),
+                detail: "node added mounted files after cached snapshot was captured".into(),
+            });
+        }
+    }
+    None
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "soundness validation of a cached leaf entry against all deterministic inputs"
+)]
+fn try_load_cached_leaf(
+    home: &Home,
+    ctx: &LeafCacheContext,
+    index: usize,
+    total: usize,
+    branch: &Value,
+    opts: &ForkRunOptions,
+) -> std::result::Result<ForkBranchResult, CacheMissReason> {
+    let scope = leaf_scope_label(index, branch);
+    if opts.no_leaf_cache {
+        return Err(CacheMissReason {
+            scope,
+            node: None,
+            path: None,
+            op: "bypassed".into(),
+            detail: "leaf cache bypassed via no_leaf_cache".into(),
+        });
+    }
+    let path = cache_leaf_path(
+        &ctx.cache_dir,
+        &ctx.stem,
+        ctx.parent_stage_depth,
+        index,
+        total,
+        branch,
+    );
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(CacheMissReason {
+                scope,
+                node: None,
+                path: None,
+                op: "cold".into(),
+                detail: "no cached result for this leaf".into(),
+            });
+        }
+    };
+    let entry: CachedLeafEntry = match serde_json::from_slice(&bytes) {
+        Ok(e) => e,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(CacheMissReason {
+                scope,
+                node: None,
+                path: None,
+                op: "corrupt".into(),
+                detail: "cached leaf metadata was unreadable".into(),
+            });
+        }
+    };
+    let keyframes_take = matches!(opts.keyframes, Keyframes::Take);
+    if !entry.deterministic_complete
+        || !entry.result.children.is_empty()
+        || entry.cache_key != ctx.raw_key
+        || entry.stage_depth != ctx.parent_stage_depth
+        || entry.parent_snapshot_file != ctx.parent_snapshot_file
+        || entry.index != index
+        || entry.total != total
+        || entry.branch != *branch
+        || entry.timeout_ns != opts.timeout_ns
+        || entry.keyframes_take != keyframes_take
+    {
+        return Err(CacheMissReason {
+            scope,
+            node: None,
+            path: None,
+            op: "inputs_changed".into(),
+            detail: "leaf parent snapshot, branch payload, or execution options changed".into(),
+        });
+    }
+    if keyframes_take {
+        match entry.result.cluster_id.as_deref() {
+            Some(cid) if home.clusters().join(cid).is_dir() => {}
+            Some(cid) => {
+                return Err(CacheMissReason {
+                    scope,
+                    node: None,
+                    path: None,
+                    op: "cluster_missing".into(),
+                    detail: format!("recorded cluster {cid} is no longer present in store"),
+                });
+            }
+            None => {
+                return Err(CacheMissReason {
+                    scope,
+                    node: None,
+                    path: None,
+                    op: "cluster_missing".into(),
+                    detail: "cached leaf had no recorded cluster id".into(),
+                });
+            }
+        }
+    }
+    if let Some(miss) = explain_read_set_mismatch(
+        &scope,
+        &entry.read_sets,
+        &entry.bundle_hashes,
+        &opts.current_bundles,
+    ) {
+        return Err(miss);
+    }
+    let mut hit = entry.result;
+    hit.cache_hit = true;
+    hit.cache_miss = None;
+    hit.wall_ms = 0;
+    hit.tx_frames = entry.tx_frames;
+    hit.dropped_frames = entry.dropped_frames;
+    hit.recorded = hit
+        .cluster_id
+        .as_deref()
+        .is_some_and(|cid| home.clusters().join(cid).is_dir());
+    Ok(hit)
+}
+
 fn cache_meta_path_for_depth(
     opts: &ForkRunOptions,
     depth: usize,
 ) -> Option<(PathBuf, String, String, PathBuf)> {
     let dir = opts.cache_dir.as_ref()?.clone();
-    let raw_key = opts.cache_key.as_ref()?.clone();
+    let raw_key = effective_cache_key(opts.cache_key.as_deref(), opts.fresh_seed)?;
     let stem = cache_key_stem(&raw_key);
     let meta = if depth == 0 {
         dir.join(format!("{stem}-fork.meta.json"))
@@ -1164,30 +1565,13 @@ fn cache_meta_path_for_depth(
 /// Returns `true` iff `meta`'s recorded per-node FUSE read sets match
 /// `current_bundles` on every observed path and every currently mounted node
 /// already has `virtio-fs` `/files` initialized in the cached snapshot.
+#[cfg(test)]
 fn cached_stage_matches_bundles(
     meta: &CachedForkMeta,
     current_bundles: &BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
 ) -> bool {
-    for (node, read_set) in &meta.read_sets {
-        match current_bundles.get(node) {
-            Some((tree, _)) => {
-                if !read_set.matches(tree) {
-                    return false;
-                }
-            }
-            None => {
-                if !read_set.is_empty() {
-                    return false;
-                }
-            }
-        }
-    }
-    for node in current_bundles.keys() {
-        if !meta.bundle_hashes.contains_key(node) {
-            return false;
-        }
-    }
-    true
+    explain_read_set_mismatch("stage", &meta.read_sets, &meta.bundle_hashes, current_bundles)
+        .is_none()
 }
 
 /// Computes the per-node `.fbundle` swaps needed when resuming `meta` against
@@ -1329,22 +1713,37 @@ fn try_retire_cached_snapshot(home: &Home, path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-fn count_leaves(branch: &ForkBranchResult) -> (usize, usize, usize) {
+fn count_leaves(branch: &ForkBranchResult) -> (usize, usize, usize, usize, usize) {
     if branch.children.is_empty() {
         let passed = usize::from(branch.verdict == "passed");
         let failed = 1 - passed;
-        return (1, passed, failed);
+        let cached = usize::from(branch.cache_hit);
+        let executed = 1 - cached;
+        return (1, passed, failed, cached, executed);
     }
     let mut total = 0;
     let mut passed = 0;
     let mut failed = 0;
+    let mut cached = 0;
+    let mut executed = 0;
     for child in &branch.children {
-        let (t, p, f) = count_leaves(child);
+        let (t, p, f, c, e) = count_leaves(child);
         total += t;
         passed += p;
         failed += f;
+        cached += c;
+        executed += e;
     }
-    (total, passed, failed)
+    (total, passed, failed, cached, executed)
+}
+
+fn collect_branch_cache_misses(branches: &[ForkBranchResult], out: &mut Vec<CacheMissReason>) {
+    for b in branches {
+        if let Some(ref miss) = b.cache_miss {
+            out.push(miss.clone());
+        }
+        collect_branch_cache_misses(&b.children, out);
+    }
 }
 
 /// Computes `(verdict_override, extra_failure_reason)` for `ClusterSession::finish`.
@@ -1387,30 +1786,42 @@ fn collect_driver_tail_logs(session: &ClusterSession, max_lines: usize) -> Vec<S
     out
 }
 
-/// Checks cached multi-stage fork snapshots from deepest stage (`max_depth`)
-/// down to root (`0`), selecting the deepest stage whose recorded per-node
-/// `virtio-fs` FUSE read sets still match `opts.current_bundles`. On hit,
-/// resumes directly from that immutable snapshot generation, attaches any
-/// updated `.fbundle`s via step-pinned `FaultKind::MountFiles`, and skips all
-/// earlier stages and root VM boot. Returns `Ok(None)` when no stage matches.
-pub fn try_run_fork_tree_from_cache(
-    home: &Home,
-    opts: &ForkRunOptions,
-) -> Result<Option<ForkRunReport>> {
+/// Probes cached multi-stage fork snapshots (and leaf-level read-set caches)
+/// from deepest eligible stage down to root (`0`), returning either a cache-hit
+/// [`ForkRunReport`] (with zero VMs booted when every leaf is pruned) or the
+/// exact structured [`CacheMissReason`]s explaining why each stage missed.
+pub fn probe_fork_tree_cache(home: &Home, opts: &ForkRunOptions) -> Result<ForkCacheProbe> {
     if let Some(over) = &opts.branches_override
         && over.is_empty()
     {
         bail!("branches_override must not be empty");
     }
+    let mut stage_misses = Vec::new();
+    if opts.no_cache {
+        stage_misses.push(CacheMissReason {
+            scope: "cache".into(),
+            node: None,
+            path: None,
+            op: "bypassed".into(),
+            detail: "stage and leaf cache reads bypassed via no_cache".into(),
+        });
+        return Ok(ForkCacheProbe {
+            hit: None,
+            misses: stage_misses,
+        });
+    }
     if opts.cache_dir.is_none() || opts.cache_key.is_none() {
-        return Ok(None);
+        return Ok(ForkCacheProbe {
+            hit: None,
+            misses: stage_misses,
+        });
     }
 
     // Match cold execution's depth limit: root fork (stage_depth=0) is always
     // allowed, and nested stages require `stage_depth < opts.max_depth`.
     let max_cached_stage_depth = opts.max_depth.saturating_sub(1);
     for stage_depth in (0..=max_cached_stage_depth).rev() {
-        let Some((cache_dir, raw_key, _stem, meta_path)) =
+        let Some((cache_dir, raw_key, stem, meta_path)) =
             cache_meta_path_for_depth(opts, stage_depth)
         else {
             continue;
@@ -1432,14 +1843,35 @@ pub fn try_run_fork_tree_from_cache(
             }
             _ => {
                 let _ = std::fs::remove_file(&meta_path);
+                stage_misses.push(CacheMissReason {
+                    scope: stage_scope_label(stage_depth, None),
+                    node: None,
+                    path: None,
+                    op: "corrupt".into(),
+                    detail: "cached stage metadata was corrupt or mismatched".into(),
+                });
                 continue;
             }
         };
-        if !cached_stage_matches_bundles(&meta, &opts.current_bundles) {
+        let scope = stage_scope_label(stage_depth, meta.name.as_deref());
+        if let Some(miss) = explain_read_set_mismatch(
+            &scope,
+            &meta.read_sets,
+            &meta.bundle_hashes,
+            &opts.current_bundles,
+        ) {
+            stage_misses.push(miss);
             continue;
         }
         let snap_path = cache_dir.join(&meta.snapshot_file);
         let Some(read_lease) = acquire_snapshot_read_lease(&snap_path) else {
+            stage_misses.push(CacheMissReason {
+                scope,
+                node: None,
+                path: None,
+                op: "corrupt".into(),
+                detail: "cached stage snapshot file was missing or retired".into(),
+            });
             continue;
         };
         let is_stage = is_stage_fork(meta.stage, &meta.branches);
@@ -1456,9 +1888,106 @@ pub fn try_run_fork_tree_from_cache(
             continue;
         }
 
-        // Derive the exact same guest-visible cluster name for branch 0 as a cold
-        // run so warm cache hits are bit-for-bit identical in `sim.status().name`.
-        let first_name = derive_branch_run_name(meta.name.as_deref(), 0, &branches[0]);
+        let t0 = Instant::now();
+        let stage_label = meta
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("stage-{stage_depth}"));
+
+        // Leaf-level read-set test pruning: when resuming a non-stage fan-out
+        // point whose pre-fork snapshot is an exact cache hit, evaluate every
+        // branch's cumulative cross-VM `FuseReadSet` before booting any VM.
+        let leaf_ctx = LeafCacheContext {
+            cache_dir: cache_dir.clone(),
+            raw_key: raw_key.clone(),
+            stem: stem.clone(),
+            parent_stage_depth: stage_depth,
+            parent_snapshot_file: meta.snapshot_file.clone(),
+        };
+        let mut cached_slots: Vec<Option<ForkBranchResult>> = vec![None; branches.len()];
+        let mut miss_plan: Vec<(usize, Option<CacheMissReason>)> = Vec::new();
+        if !is_stage {
+            if opts.no_leaf_cache {
+                stage_misses.push(CacheMissReason {
+                    scope: "leaves".into(),
+                    node: None,
+                    path: None,
+                    op: "bypassed".into(),
+                    detail: "leaf cache bypassed via no_leaf_cache".into(),
+                });
+                for i in 0..branches.len() {
+                    miss_plan.push((i, None));
+                }
+            } else {
+                for (i, b) in branches.iter().enumerate() {
+                    match try_load_cached_leaf(home, &leaf_ctx, i, branches.len(), b, opts) {
+                        Ok(hit) => cached_slots[i] = Some(hit),
+                        Err(miss) => miss_plan.push((i, Some(miss))),
+                    }
+                }
+            }
+        } else {
+            for i in 0..branches.len() {
+                miss_plan.push((i, None));
+            }
+        }
+
+        // Fast path: 100% of leaves pruned via sound read-set cache hits (zero VMs booted).
+        if !is_stage && miss_plan.is_empty() {
+            drop(read_lease);
+            let results: Vec<ForkBranchResult> = cached_slots
+                .into_iter()
+                .map(|s| s.expect("all leaves matched cache"))
+                .collect();
+            let mut total = 0;
+            let mut passed = 0;
+            let mut failed = 0;
+            let mut cached = 0;
+            let mut executed = 0;
+            for b in &results {
+                let (t, p, f, c, e) = count_leaves(b);
+                total += t;
+                passed += p;
+                failed += f;
+                cached += c;
+                executed += e;
+            }
+            let report = ForkRunReport {
+                verdict: if failed == 0 {
+                    "passed".into()
+                } else {
+                    "failed".into()
+                },
+                cache_hit: true,
+                cache_stage: Some(stage_label),
+                total_leaves: total,
+                passed_leaves: passed,
+                failed_leaves: failed,
+                cached_leaves: cached,
+                executed_leaves: executed,
+                cache_misses: stage_misses,
+                wall_ms: t0.elapsed().as_millis() as u64,
+                root_cluster_id: None,
+                reports: meta.reports,
+                branches: results,
+                root_run: None,
+            };
+            publish_fork_tree_result_file(&report)?;
+            return Ok(ForkCacheProbe {
+                hit: Some(report),
+                misses: Vec::new(),
+            });
+        }
+
+        // Derive the exact same guest-visible cluster name for the first
+        // executed branch as a cold run so warm cache hits stay bit-for-bit
+        // identical in `sim.status().name`.
+        let first_exec_idx = miss_plan[0].0;
+        let first_name = derive_branch_run_name(
+            meta.name.as_deref(),
+            first_exec_idx,
+            &branches[first_exec_idx],
+        );
         let probe = match ClusterSession::start_from_snapshot(
             home.clone(),
             &snap_path,
@@ -1470,12 +1999,18 @@ pub fn try_run_fork_tree_from_cache(
             Err(_) => {
                 drop(read_lease);
                 remove_meta_if_same_generation(&meta_path, &meta.snapshot_file);
+                stage_misses.push(CacheMissReason {
+                    scope,
+                    node: None,
+                    path: None,
+                    op: "corrupt".into(),
+                    detail: "cached stage snapshot failed to open".into(),
+                });
                 continue;
             }
         };
 
         let bundle_updates = compute_bundle_updates(&meta, &opts.current_bundles);
-        let t0 = Instant::now();
         let host_parallel = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4);
@@ -1489,12 +2024,13 @@ pub fn try_run_fork_tree_from_cache(
         } else {
             opts.clone()
         };
-        let results_res = fan_out_fork_children(
+        let executed_res = fan_out_fork_children_indices(
             home,
             &snap_path,
             &meta.node,
             &meta.barrier_name,
             &branches,
+            &miss_plan,
             meta.name.as_deref(),
             stage_depth + 1,
             meta.max_workers,
@@ -1503,6 +2039,7 @@ pub fn try_run_fork_tree_from_cache(
             Some(probe),
             child_on_spine,
             &bundle_updates,
+            if !is_stage { Some(&leaf_ctx) } else { None },
         );
         drop(read_lease);
         // If another writer superseded this generation while we held the shared
@@ -1514,21 +2051,54 @@ pub fn try_run_fork_tree_from_cache(
         if superseded {
             try_retire_cached_snapshot(home, &snap_path);
         }
-        let results = results_res?;
+        let executed_branches = executed_res?;
+        for res in executed_branches {
+            let idx = res.index;
+            if idx < cached_slots.len() {
+                cached_slots[idx] = Some(res);
+            }
+        }
+        let results: Vec<ForkBranchResult> = cached_slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                slot.unwrap_or_else(|| ForkBranchResult {
+                    index: i,
+                    depth: stage_depth + 1,
+                    branch: branches[i].clone(),
+                    verdict: "failed".into(),
+                    exit_code: None,
+                    cluster_id: None,
+                    cluster_ns: 0,
+                    wall_ms: 0,
+                    cache_hit: false,
+                    cache_miss: None,
+                    error: Some("missing fork branch result".into()),
+                    reports: Vec::new(),
+                    driver_logs: Vec::new(),
+                    children: Vec::new(),
+                    recorded: false,
+                    tx_frames: 0,
+                    dropped_frames: 0,
+                })
+            })
+            .collect();
         let wall_ms = t0.elapsed().as_millis() as u64;
         let mut total = 0;
         let mut passed = 0;
         let mut failed = 0;
+        let mut cached = 0;
+        let mut executed = 0;
         for b in &results {
-            let (t, p, f) = count_leaves(b);
+            let (t, p, f, c, e) = count_leaves(b);
             total += t;
             passed += p;
             failed += f;
+            cached += c;
+            executed += e;
         }
-        let stage_label = meta
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("stage-{stage_depth}"));
+        let mut all_misses = stage_misses;
+        collect_branch_cache_misses(&results, &mut all_misses);
         let report = ForkRunReport {
             verdict: if failed == 0 {
                 "passed".into()
@@ -1540,6 +2110,9 @@ pub fn try_run_fork_tree_from_cache(
             total_leaves: total,
             passed_leaves: passed,
             failed_leaves: failed,
+            cached_leaves: cached,
+            executed_leaves: executed,
+            cache_misses: all_misses,
             wall_ms,
             root_cluster_id: None,
             reports: meta.reports,
@@ -1547,10 +2120,43 @@ pub fn try_run_fork_tree_from_cache(
             root_run: None,
         };
         publish_fork_tree_result_file(&report)?;
-        return Ok(Some(report));
+        return Ok(ForkCacheProbe {
+            hit: Some(report),
+            misses: Vec::new(),
+        });
     }
 
-    Ok(None)
+    if let Some(seed) = opts.fresh_seed {
+        stage_misses.push(CacheMissReason {
+            scope: "cache".into(),
+            node: None,
+            path: None,
+            op: "fresh_seed".into(),
+            detail: format!("fresh seed {seed} requested"),
+        });
+    } else if stage_misses.is_empty() {
+        stage_misses.push(CacheMissReason {
+            scope: "cache".into(),
+            node: None,
+            path: None,
+            op: "cold".into(),
+            detail: "no cached fork stage found for cache key".into(),
+        });
+    }
+
+    Ok(ForkCacheProbe {
+        hit: None,
+        misses: stage_misses,
+    })
+}
+
+/// Convenience wrapper around [`probe_fork_tree_cache`] returning `Some(report)`
+/// on a stage or leaf cache hit and `None` when a cold boot is required.
+pub fn try_run_fork_tree_from_cache(
+    home: &Home,
+    opts: &ForkRunOptions,
+) -> Result<Option<ForkRunReport>> {
+    Ok(probe_fork_tree_cache(home, opts)?.hit)
 }
 
 /// Runs `session` until completion, automatically servicing all guest
@@ -1623,6 +2229,9 @@ pub fn run_fork_tree_in_place(
                 total_leaves: 1,
                 passed_leaves: passed,
                 failed_leaves: 1 - passed,
+                cached_leaves: 0,
+                executed_leaves: 1,
+                cache_misses: opts.prior_cache_misses.clone(),
                 wall_ms: t0.elapsed().as_millis() as u64,
                 root_cluster_id: Some(root_id),
                 reports,
@@ -1635,7 +2244,7 @@ pub fn run_fork_tree_in_place(
             node_name,
             req,
         } => {
-            let (snap_path, owns_temp_dir, cached_lease, prefix_reports, home) = {
+            let (snap_path, owns_temp_dir, cached_lease, leaf_ctx, prefix_reports, home) = {
                 let session = session_slot
                     .as_mut()
                     .context("active cluster session missing at fork point")?;
@@ -1659,9 +2268,10 @@ pub fn run_fork_tree_in_place(
                     }
                 };
                 (
-                    persisted.0,
-                    persisted.1,
-                    persisted.2,
+                    persisted.snap_path,
+                    persisted.temp_dir,
+                    persisted.read_lease,
+                    persisted.leaf_ctx,
                     prefix_reports,
                     session.home().clone(),
                 )
@@ -1707,6 +2317,7 @@ pub fn run_fork_tree_in_place(
                 None,
                 child_on_spine,
                 &no_updates,
+                if !is_stage { leaf_ctx.as_ref() } else { None },
             );
             drop(cached_lease);
             if let Some(tmp_dir) = owns_temp_dir {
@@ -1727,12 +2338,18 @@ pub fn run_fork_tree_in_place(
             let mut total = 0;
             let mut passed = 0;
             let mut failed = 0;
+            let mut cached = 0;
+            let mut executed = 0;
             for b in &results {
-                let (t, p, f) = count_leaves(b);
+                let (t, p, f, c, e) = count_leaves(b);
                 total += t;
                 passed += p;
                 failed += f;
+                cached += c;
+                executed += e;
             }
+            let mut all_misses = opts.prior_cache_misses.clone();
+            collect_branch_cache_misses(&results, &mut all_misses);
             let report = ForkRunReport {
                 verdict: if failed == 0 {
                     "passed".into()
@@ -1744,6 +2361,9 @@ pub fn run_fork_tree_in_place(
                 total_leaves: total,
                 passed_leaves: passed,
                 failed_leaves: failed,
+                cached_leaves: cached,
+                executed_leaves: executed,
+                cache_misses: all_misses,
                 wall_ms: t0.elapsed().as_millis() as u64,
                 root_cluster_id: None,
                 reports: prefix_reports,
@@ -1902,10 +2522,11 @@ fn persist_fork_snapshot(
     depth: usize,
     on_cache_spine: bool,
     opts: &ForkRunOptions,
-) -> Result<(PathBuf, Option<PathBuf>, Option<SnapshotReadLease>)> {
+) -> Result<PersistedForkSnapshot> {
     let home = session.home().clone();
 
     if on_cache_spine
+        && !opts.no_cache
         && let Some((cache_dir, raw_key, stem, meta_path)) = cache_meta_path_for_depth(opts, depth)
     {
         std::fs::create_dir_all(&cache_dir)
@@ -1952,7 +2573,7 @@ fn persist_fork_snapshot(
                 )
             })?;
             let meta = CachedForkMeta {
-                cache_key: raw_key,
+                cache_key: raw_key.clone(),
                 stage_depth: depth,
                 stage: req.stage,
                 snapshot_file: snapshot_file.clone(),
@@ -1987,7 +2608,19 @@ fn persist_fork_snapshot(
             let old_path = cache_dir.join(old_file);
             try_retire_cached_snapshot(&home, &old_path);
         }
-        return Ok((snap_path, None, Some(read_lease)));
+        let leaf_ctx = LeafCacheContext {
+            cache_dir,
+            raw_key,
+            stem,
+            parent_stage_depth: depth,
+            parent_snapshot_file: snapshot_file,
+        };
+        return Ok(PersistedForkSnapshot {
+            snap_path,
+            temp_dir: None,
+            read_lease: Some(read_lease),
+            leaf_ctx: Some(leaf_ctx),
+        });
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -2005,7 +2638,12 @@ fn persist_fork_snapshot(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
-    Ok((snap_path, Some(tmp_dir), None))
+    Ok(PersistedForkSnapshot {
+        snap_path,
+        temp_dir: Some(tmp_dir),
+        read_lease: None,
+        leaf_ctx: None,
+    })
 }
 
 #[allow(
@@ -2026,9 +2664,52 @@ fn fan_out_fork_children(
     first_preopened: Option<ClusterSession>,
     on_cache_spine: bool,
     bundle_updates: &BTreeMap<String, [u8; 32]>,
+    leaf_cache_ctx: Option<&LeafCacheContext>,
 ) -> Result<Vec<ForkBranchResult>> {
-    if branches.is_empty() {
-        bail!("fork requires at least one branch");
+    let plan: Vec<(usize, Option<CacheMissReason>)> =
+        (0..branches.len()).map(|i| (i, None)).collect();
+    fan_out_fork_children_indices(
+        home,
+        snap_path,
+        node_name,
+        barrier_name,
+        branches,
+        &plan,
+        fork_name,
+        depth,
+        guest_max_workers,
+        opts,
+        sem,
+        first_preopened,
+        on_cache_spine,
+        bundle_updates,
+        leaf_cache_ctx,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal parallel CoW fork fan-out coordinator for selected branch indices"
+)]
+fn fan_out_fork_children_indices(
+    home: &Home,
+    snap_path: &Path,
+    node_name: &str,
+    barrier_name: &str,
+    branches: &[Value],
+    plan: &[(usize, Option<CacheMissReason>)],
+    fork_name: Option<&str>,
+    depth: usize,
+    guest_max_workers: Option<usize>,
+    opts: &ForkRunOptions,
+    sem: &Arc<WorkerSemaphore>,
+    first_preopened: Option<ClusterSession>,
+    on_cache_spine: bool,
+    bundle_updates: &BTreeMap<String, [u8; 32]>,
+    leaf_cache_ctx: Option<&LeafCacheContext>,
+) -> Result<Vec<ForkBranchResult>> {
+    if plan.is_empty() {
+        return Ok(Vec::new());
     }
     let host_parallel = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -2037,13 +2718,14 @@ fn fan_out_fork_children(
     if let Some(gw) = guest_max_workers {
         workers = workers.min(gw.max(1));
     }
-    workers = workers.clamp(1, branches.len());
+    workers = workers.clamp(1, plan.len());
 
-    let total = branches.len();
-    let next_idx = AtomicUsize::new(0);
+    let total_branches = branches.len();
+    let run_count = plan.len();
+    let next_pos = AtomicUsize::new(0);
     let preopened = Mutex::new(first_preopened);
     let slots: Vec<Mutex<Option<ForkBranchResult>>> =
-        (0..total).map(|_| Mutex::new(None)).collect();
+        (0..run_count).map(|_| Mutex::new(None)).collect();
 
     // Always execute branches on the current thread and only spawn additional
     // helper threads up to the global tree-wide thread budget so deep nested
@@ -2051,23 +2733,24 @@ fn fan_out_fork_children(
     let extra = sem.reserve_extra_threads(workers.saturating_sub(1));
     let worker_loop = || {
         loop {
-            let i = next_idx.fetch_add(1, Ordering::Relaxed);
-            if i >= total {
+            let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+            if pos >= run_count {
                 break;
             }
-            let branch_val = branches[i].clone();
-            let initial_session = if i == 0 {
+            let (orig_idx, ref cache_miss) = plan[pos];
+            let branch_val = branches[orig_idx].clone();
+            let initial_session = if pos == 0 {
                 preopened.lock().ok().and_then(|mut g| g.take())
             } else {
                 None
             };
-            let res = run_single_fork_branch(
+            let mut res = run_single_fork_branch(
                 home,
                 snap_path,
                 node_name,
                 barrier_name,
-                i,
-                total,
+                orig_idx,
+                total_branches,
                 branch_val,
                 fork_name,
                 depth,
@@ -2076,8 +2759,10 @@ fn fan_out_fork_children(
                 initial_session,
                 on_cache_spine,
                 bundle_updates,
+                leaf_cache_ctx,
             );
-            if let Ok(mut slot) = slots[i].lock() {
+            res.cache_miss = cache_miss.clone();
+            if let Ok(mut slot) = slots[pos].lock() {
                 *slot = Some(res);
             }
         }
@@ -2095,21 +2780,24 @@ fn fan_out_fork_children(
     }
     drop(extra);
 
-    let mut ordered = Vec::with_capacity(total);
-    for (i, slot) in slots.into_iter().enumerate() {
+    let mut ordered = Vec::with_capacity(run_count);
+    for (pos, slot) in slots.into_iter().enumerate() {
+        let (orig_idx, ref cache_miss) = plan[pos];
         let item = slot
             .into_inner()
             .ok()
             .flatten()
             .unwrap_or_else(|| ForkBranchResult {
-                index: i,
+                index: orig_idx,
                 depth,
-                branch: branches[i].clone(),
+                branch: branches[orig_idx].clone(),
                 verdict: "failed".into(),
                 exit_code: None,
                 cluster_id: None,
                 cluster_ns: 0,
                 wall_ms: 0,
+                cache_hit: false,
+                cache_miss: cache_miss.clone(),
                 error: Some("fork worker panicked".into()),
                 reports: Vec::new(),
                 driver_logs: Vec::new(),
@@ -2142,6 +2830,7 @@ fn run_single_fork_branch(
     preopened: Option<ClusterSession>,
     on_cache_spine: bool,
     bundle_updates: &BTreeMap<String, [u8; 32]>,
+    leaf_cache_ctx: Option<&LeafCacheContext>,
 ) -> ForkBranchResult {
     let t0 = Instant::now();
     // Acquire a global tree-wide execution permit before opening/running a VM.
@@ -2168,6 +2857,8 @@ fn run_single_fork_branch(
                     cluster_id: None,
                     cluster_ns: 0,
                     wall_ms: t0.elapsed().as_millis() as u64,
+                    cache_hit: false,
+                    cache_miss: None,
                     error: Some(format!("failed to fork snapshot: {e:#}")),
                     reports: Vec::new(),
                     driver_logs: Vec::new(),
@@ -2196,6 +2887,8 @@ fn run_single_fork_branch(
                 cluster_id: None,
                 cluster_ns: session.cluster_ns(),
                 wall_ms: t0.elapsed().as_millis() as u64,
+                cache_hit: false,
+                cache_miss: None,
                 error: Some(format!(
                     "failed to mount updated virtio-fs bundle on {target_node}: {e:#}"
                 )),
@@ -2227,6 +2920,8 @@ fn run_single_fork_branch(
                 cluster_id: None,
                 cluster_ns: 0,
                 wall_ms: t0.elapsed().as_millis() as u64,
+                cache_hit: false,
+                cache_miss: None,
                 error: Some(format!("failed to encode fork response: {e}")),
                 reports: Vec::new(),
                 driver_logs: Vec::new(),
@@ -2254,6 +2949,8 @@ fn run_single_fork_branch(
             cluster_id: None,
             cluster_ns: session.cluster_ns(),
             wall_ms: t0.elapsed().as_millis() as u64,
+            cache_hit: false,
+            cache_miss: None,
             error: Some(format!("failed to release fork barrier: {e:#}")),
             reports: Vec::new(),
             driver_logs: collect_driver_tail_logs(&session, 30),
@@ -2276,16 +2973,26 @@ fn run_single_fork_branch(
                 deadlock_msg,
             }) => {
                 let cluster_ns = session.cluster_ns();
+                let last_stop = session.last_stop();
+                let stop_when = session.stop_when().to_string();
                 let exit_code = session
                     .driver_exit_statuses()
                     .into_iter()
                     .find_map(|(_, c)| c);
                 let (verdict_override, extra_reason) = finish_override_from_exit(
                     exited,
-                    session.last_stop(),
-                    session.stop_when(),
+                    last_stop,
+                    &stop_when,
                     deadlock_msg,
                 );
+                // Capture final cumulative per-node FUSE read sets before
+                // consuming `session` so leaf-level pruning has the exact
+                // cross-VM file dependency set for this leaf.
+                let final_vfs = if leaf_cache_ctx.is_some() && !opts.no_cache {
+                    session.virtio_fs_states().ok()
+                } else {
+                    None
+                };
                 let all_reports = session.guest_reports();
                 let reports = all_reports
                     .get(prefix_reports_len..)
@@ -2293,6 +3000,10 @@ fn run_single_fork_branch(
                     .to_vec();
                 let driver_logs = collect_driver_tail_logs(&session, 40);
                 let finish_res = session.finish(verdict_override, extra_reason.clone());
+                let deterministic_complete = finish_res.is_ok()
+                    && (exited
+                        || last_stop != ClusterStop::TimedOut
+                            && last_stop != ClusterStop::Paused);
                 let (cluster_id, final_verdict, err, recorded, tx_frames, dropped_frames) =
                     match finish_res {
                         Ok(run) => {
@@ -2336,15 +3047,17 @@ fn run_single_fork_branch(
                             0,
                         ),
                     };
-                return ForkBranchResult {
+                let result = ForkBranchResult {
                     index,
                     depth,
-                    branch,
+                    branch: branch.clone(),
                     verdict: final_verdict,
                     exit_code,
                     cluster_id,
                     cluster_ns,
                     wall_ms: t0.elapsed().as_millis() as u64,
+                    cache_hit: false,
+                    cache_miss: None,
                     error: err,
                     reports,
                     driver_logs,
@@ -2353,6 +3066,30 @@ fn run_single_fork_branch(
                     tx_frames,
                     dropped_frames,
                 };
+                if deterministic_complete
+                    && let (Some(ctx), Some(vfs_states)) = (leaf_cache_ctx, final_vfs)
+                {
+                    let mut read_sets = BTreeMap::new();
+                    let mut bundle_hashes = BTreeMap::new();
+                    for (node, (rs, bundle_opt)) in vfs_states {
+                        read_sets.insert(node.clone(), rs);
+                        if let Some(h) = bundle_opt {
+                            bundle_hashes.insert(node, crate::files_bundle::format_bundle_hash(&h));
+                        }
+                    }
+                    persist_cached_leaf(
+                        ctx,
+                        index,
+                        total,
+                        &branch,
+                        opts.timeout_ns,
+                        matches!(opts.keyframes, Keyframes::Take),
+                        read_sets,
+                        bundle_hashes,
+                        &result,
+                    );
+                }
+                return result;
             }
             Ok(ExitOrFork::Fork {
                 sig: child_sig,
@@ -2390,7 +3127,12 @@ fn run_single_fork_branch(
                     on_cache_spine,
                     opts,
                 );
-                let (child_snap, child_tmp, cached_lease) = match persisted {
+                let PersistedForkSnapshot {
+                    snap_path: child_snap,
+                    temp_dir: child_tmp,
+                    read_lease: cached_lease,
+                    leaf_ctx: child_leaf_ctx,
+                } = match persisted {
                     Ok(p) => p,
                     Err(e) => {
                         return ForkBranchResult {
@@ -2402,6 +3144,8 @@ fn run_single_fork_branch(
                             cluster_id: None,
                             cluster_ns,
                             wall_ms: t0.elapsed().as_millis() as u64,
+                            cache_hit: false,
+                            cache_miss: None,
                             error: Some(format!("nested fork snapshot failed: {e:#}")),
                             reports,
                             driver_logs: collect_driver_tail_logs(&session, 40),
@@ -2450,6 +3194,11 @@ fn run_single_fork_branch(
                     None,
                     next_on_spine,
                     &no_updates,
+                    if !is_stage {
+                        child_leaf_ctx.as_ref()
+                    } else {
+                        None
+                    },
                 );
                 drop(cached_lease);
                 if let Some(dir) = child_tmp {
@@ -2481,6 +3230,8 @@ fn run_single_fork_branch(
                             cluster_id: None,
                             cluster_ns,
                             wall_ms: t0.elapsed().as_millis() as u64,
+                            cache_hit: false,
+                            cache_miss: None,
                             error: None,
                             reports,
                             driver_logs: Vec::new(),
@@ -2500,6 +3251,8 @@ fn run_single_fork_branch(
                             cluster_id: None,
                             cluster_ns,
                             wall_ms: t0.elapsed().as_millis() as u64,
+                            cache_hit: false,
+                            cache_miss: None,
                             error: Some(format!("nested fork fan-out failed: {e:#}")),
                             reports,
                             driver_logs: Vec::new(),
@@ -2528,6 +3281,8 @@ fn run_single_fork_branch(
                     cluster_id: None,
                     cluster_ns,
                     wall_ms: t0.elapsed().as_millis() as u64,
+                    cache_hit: false,
+                    cache_miss: None,
                     error: Some(format!("fork branch execution error: {e:#}")),
                     reports,
                     driver_logs,
@@ -2640,6 +3395,8 @@ mod tests {
             cluster_id: Some("c1".into()),
             cluster_ns: 100,
             wall_ms: 10,
+            cache_hit: false,
+            cache_miss: None,
             error: None,
             reports: Vec::new(),
             driver_logs: Vec::new(),
@@ -2657,6 +3414,8 @@ mod tests {
             cluster_id: None,
             cluster_ns: 50,
             wall_ms: 20,
+            cache_hit: false,
+            cache_miss: None,
             error: None,
             reports: Vec::new(),
             driver_logs: Vec::new(),
@@ -2665,7 +3424,7 @@ mod tests {
             tx_frames: 0,
             dropped_frames: 0,
         };
-        assert_eq!(count_leaves(&parent), (3, 2, 1));
+        assert_eq!(count_leaves(&parent), (3, 2, 1, 0, 3));
     }
 
     #[test]
@@ -2700,6 +3459,9 @@ mod tests {
             total_leaves: 1,
             passed_leaves: 1,
             failed_leaves: 0,
+            cached_leaves: 0,
+            executed_leaves: 1,
+            cache_misses: Vec::new(),
             wall_ms: 10,
             root_cluster_id: Some("c1".into()),
             reports: Vec::new(),
@@ -2809,6 +3571,208 @@ mod tests {
             try_run_fork_tree_from_cache(&home, &opts).unwrap().is_none(),
             "max_depth=1 must not launch children from a stage_depth=1 cached snapshot"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn leaf_pruning_fast_path_single_edit_miss_and_controls() {
+        use falsim_vmm::virtio_fs::{FuseReadSet, MountedEntryKind, ObservedPath};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-leaf-pruning-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.join("home")).unwrap();
+        let mount_dir = tmp.join("mount");
+        std::fs::create_dir_all(mount_dir.join("tests")).unwrap();
+        std::fs::write(mount_dir.join("entrypoint.ts"), "export const ep = 1;\n").unwrap();
+        std::fs::write(mount_dir.join("tests/a.spec.ts"), "test('a v1');\n").unwrap();
+        std::fs::write(mount_dir.join("tests/b.spec.ts"), "test('b v1');\n").unwrap();
+
+        let mount = vec![crate::files_bundle::HostMountSpec {
+            host_path: mount_dir.clone(),
+            guest_path: "/build".into(),
+            read_only: true,
+        }];
+        let (tree1, hash1) = crate::files_bundle::seal_mounts_to_bundle(&home, &mount).unwrap();
+
+        let obs_file = |tree: &falsim_vmm::virtio_fs::MountedFilesTree, p: &str| {
+            let MountedEntryKind::File {
+                mode,
+                size,
+                content_hash,
+                ..
+            } = tree.get_path(p).unwrap().kind
+            else {
+                panic!("expected file at {p}");
+            };
+            ObservedPath::File {
+                mode,
+                size,
+                content_hash,
+            }
+        };
+
+        // Stage 2 (`specs`) read only entrypoint.ts and listed /build/tests.
+        let mut stage_rs = FuseReadSet::default();
+        stage_rs.record("build/entrypoint.ts".into(), obs_file(&tree1, "build/entrypoint.ts"));
+        let mut stage_read_sets = BTreeMap::new();
+        stage_read_sets.insert("browser".to_string(), stage_rs.clone());
+        let mut bundle_hashes = BTreeMap::new();
+        bundle_hashes.insert(
+            "browser".to_string(),
+            crate::files_bundle::format_bundle_hash(&hash1),
+        );
+
+        let cache_dir = tmp.join("fork-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let snap_file = "specs-s2-g1-1-1.rwcsnap";
+        // Touch a placeholder snapshot file (zero-VM all-leaf-hit fast path never opens it as a cluster).
+        std::fs::write(cache_dir.join(snap_file), b"placeholder").unwrap();
+
+        // Create fake recorded cluster dirs for both leaves so `keyframes=Take` verifies presence.
+        std::fs::create_dir_all(home.clusters().join("leaf-a-cid")).unwrap();
+        std::fs::create_dir_all(home.clusters().join("leaf-b-cid")).unwrap();
+
+        let mut cur_bundles = BTreeMap::new();
+        cur_bundles.insert("browser".to_string(), (Arc::clone(&tree1), hash1));
+        let opts = ForkRunOptions {
+            cache_dir: Some(cache_dir.clone()),
+            cache_key: Some("umami-key".into()),
+            current_bundles: cur_bundles.clone(),
+            keyframes: Keyframes::Take,
+            ..ForkRunOptions::default()
+        };
+        let (_, raw_key, stem, meta_path) = cache_meta_path_for_depth(&opts, 2).unwrap();
+        let branches = vec![json!("a.spec.ts"), json!("b.spec.ts")];
+        let meta = CachedForkMeta {
+            cache_key: raw_key.clone(),
+            stage_depth: 2,
+            stage: false,
+            snapshot_file: snap_file.into(),
+            node: "browser".into(),
+            barrier_name: GUEST_FORK_BARRIER_NAME.into(),
+            name: Some("specs".into()),
+            branches: branches.clone(),
+            max_workers: None,
+            reports: vec![json!({ "phase": "specs" })],
+            read_sets: stage_read_sets,
+            bundle_hashes: bundle_hashes.clone(),
+        };
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let leaf_ctx = LeafCacheContext {
+            cache_dir: cache_dir.clone(),
+            raw_key: raw_key.clone(),
+            stem: stem.clone(),
+            parent_stage_depth: 2,
+            parent_snapshot_file: snap_file.into(),
+        };
+        for (i, (spec, cid)) in [("a.spec.ts", "leaf-a-cid"), ("b.spec.ts", "leaf-b-cid")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut lrs = stage_rs.clone();
+            let rel = format!("build/tests/{spec}");
+            lrs.record(rel.clone(), obs_file(&tree1, &rel));
+            let mut lrs_map = BTreeMap::new();
+            lrs_map.insert("browser".to_string(), lrs);
+            let res = ForkBranchResult {
+                index: i,
+                depth: 3,
+                branch: json!(spec),
+                verdict: "passed".into(),
+                exit_code: Some(0),
+                cluster_id: Some(cid.into()),
+                cluster_ns: 500,
+                wall_ms: 42,
+                cache_hit: false,
+                cache_miss: None,
+                error: None,
+                reports: vec![json!({ "spec": spec, "passed": true })],
+                driver_logs: Vec::new(),
+                children: Vec::new(),
+                recorded: true,
+                tx_frames: 10,
+                dropped_frames: 0,
+            };
+            persist_cached_leaf(
+                &leaf_ctx,
+                i,
+                2,
+                &json!(spec),
+                None,
+                true,
+                lrs_map,
+                bundle_hashes.clone(),
+                &res,
+            );
+        }
+
+        // 1. Warm no-change: 100% of leaves pruned via zero-VM fast path!
+        let probe = probe_fork_tree_cache(&home, &opts).unwrap();
+        let report = probe.hit.expect("warm no-change must hit zero-VM leaf fast path");
+        assert!(report.cache_hit);
+        assert_eq!(report.cache_stage.as_deref(), Some("specs"));
+        assert_eq!(report.total_leaves, 2);
+        assert_eq!(report.passed_leaves, 2);
+        assert_eq!(report.cached_leaves, 2);
+        assert_eq!(report.executed_leaves, 0);
+        assert!(report.cache_misses.is_empty());
+        assert!(report.branches.iter().all(|b| b.cache_hit && b.recorded));
+
+        // 2. Edit ONLY `tests/a.spec.ts`: leaf A misses with exact `(browser, /build/tests/a.spec.ts, file)`,
+        //    while leaf B still hits cleanly!
+        std::fs::write(mount_dir.join("tests/a.spec.ts"), "test('a v2');\n").unwrap();
+        let (tree2, hash2) = crate::files_bundle::seal_mounts_to_bundle(&home, &mount).unwrap();
+        let mut opts_edit = opts.clone();
+        opts_edit.current_bundles.insert("browser".to_string(), (tree2, hash2));
+        let leaf_a = try_load_cached_leaf(&home, &leaf_ctx, 0, 2, &json!("a.spec.ts"), &opts_edit);
+        let miss_a = leaf_a.unwrap_err();
+        assert_eq!(miss_a.node.as_deref(), Some("browser"));
+        assert_eq!(miss_a.path.as_deref(), Some("/build/tests/a.spec.ts"));
+        assert_eq!(miss_a.op, "file");
+        let leaf_b = try_load_cached_leaf(&home, &leaf_ctx, 1, 2, &json!("b.spec.ts"), &opts_edit)
+            .expect("untouched leaf B must still hit");
+        assert!(leaf_b.cache_hit);
+        assert_eq!(leaf_b.cluster_id.as_deref(), Some("leaf-b-cid"));
+
+        // 3. `no_cache: true` bypasses stage and leaf cache with explicit reason.
+        let mut opts_no_cache = opts.clone();
+        opts_no_cache.no_cache = true;
+        let probe_bypass = probe_fork_tree_cache(&home, &opts_no_cache).unwrap();
+        assert!(probe_bypass.hit.is_none());
+        assert_eq!(probe_bypass.misses[0].op, "bypassed");
+
+        // 4. `no_leaf_cache: true` rejects cached leaf with `bypassed`.
+        let mut opts_no_leaf = opts.clone();
+        opts_no_leaf.no_leaf_cache = true;
+        let miss_leaf_bypass =
+            try_load_cached_leaf(&home, &leaf_ctx, 0, 2, &json!("a.spec.ts"), &opts_no_leaf)
+                .unwrap_err();
+        assert_eq!(miss_leaf_bypass.op, "bypassed");
+
+        // 5. `fresh_seed: Some(99)` isolates cache key & reports `fresh_seed`.
+        let mut opts_seed = opts.clone();
+        opts_seed.fresh_seed = Some(99);
+        let probe_seed = probe_fork_tree_cache(&home, &opts_seed).unwrap();
+        assert!(probe_seed.hit.is_none());
+        assert_eq!(probe_seed.misses[0].op, "fresh_seed");
+
+        // 6. Missing recorded cluster dir invalidates cached leaf when `keyframes=Take`.
+        std::fs::remove_dir_all(home.clusters().join("leaf-b-cid")).unwrap();
+        let miss_missing_cluster =
+            try_load_cached_leaf(&home, &leaf_ctx, 1, 2, &json!("b.spec.ts"), &opts).unwrap_err();
+        assert_eq!(miss_missing_cluster.op, "cluster_missing");
+
+        // 7. `format_cache_explanation` includes stage, counts, and structured miss location.
+        let mut rep_with_miss = report;
+        rep_with_miss.cache_misses.push(miss_a);
+        let explained = format_cache_explanation(&rep_with_miss);
+        assert!(explained.contains("stage=specs"));
+        assert!(explained.contains("[browser:/build/tests/a.spec.ts op=file]"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

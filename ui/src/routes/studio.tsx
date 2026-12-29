@@ -202,6 +202,9 @@ function SpecsAndOciStudioPage() {
   const [runForkWorkers, setRunForkWorkers] = React.useState("");
   const [runForkCacheDir, setRunForkCacheDir] = React.useState("");
   const [runForkCacheKey, setRunForkCacheKey] = React.useState("");
+  const [runNoCache, setRunNoCache] = React.useState(false);
+  const [runNoLeafCache, setRunNoLeafCache] = React.useState(false);
+  const [runFreshSeed, setRunFreshSeed] = React.useState("");
   const [runBusy, setRunBusy] = React.useState(false);
   const [runResult, setRunResult] = React.useState<Record<string, unknown> | null>(null);
 
@@ -397,6 +400,7 @@ function SpecsAndOciStudioPage() {
     setStatusMsg(null);
     try {
       const parsedForkWorkers = Number(runForkWorkers);
+      const parsedFreshSeed = Number(runFreshSeed);
       const res = await runSpecOnceFn({
         data: {
           inlineSpecJson: specJson,
@@ -411,6 +415,12 @@ function SpecsAndOciStudioPage() {
               : null,
           forkCacheDir: runForkCacheDir.trim() || null,
           forkCacheKey: runForkCacheKey.trim() || null,
+          noCache: runNoCache,
+          noLeafCache: runNoLeafCache,
+          freshSeed:
+            runFreshSeed.trim() && Number.isFinite(parsedFreshSeed) && parsedFreshSeed >= 0
+              ? Math.trunc(parsedFreshSeed)
+              : null,
         },
       });
       setRunResult(res);
@@ -418,9 +428,10 @@ function SpecsAndOciStudioPage() {
         ? (res.branches as Array<Record<string, unknown>>)
         : [];
       if (branches.length > 0) {
+        const misses = Array.isArray(res.cache_misses) ? res.cache_misses.length : 0;
         setStatusMsg({
           kind: res.verdict === "passed" ? "ok" : "err",
-          text: `Fork run ${String(res.verdict ?? "")} (${String(res.passed_leaves ?? 0)}/${String(res.total_leaves ?? branches.length)} leaves passed, cache_hit=${String(Boolean(res.cache_hit))})`,
+          text: `Fork run ${String(res.verdict ?? "")} (${String(res.passed_leaves ?? 0)}/${String(res.total_leaves ?? branches.length)} leaves passed, cached=${String(res.cached_leaves ?? 0)}, executed=${String(res.executed_leaves ?? 0)}, cache_misses=${String(misses)})`,
         });
       } else {
         setStatusMsg({
@@ -981,6 +992,30 @@ function SpecsAndOciStudioPage() {
                   onChange={(e) => setRunForkCacheKey(e.target.value)}
                 />
               </div>
+              <div className="w-32">
+                <FieldLabel>Fresh Seed</FieldLabel>
+                <Input
+                  placeholder="(optional)"
+                  value={runFreshSeed}
+                  onChange={(e) => setRunFreshSeed(e.target.value)}
+                />
+              </div>
+              <label className="flex items-center gap-1.5 pb-1.5 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={runNoCache}
+                  onChange={(e) => setRunNoCache(e.target.checked)}
+                />
+                No Cache
+              </label>
+              <label className="flex items-center gap-1.5 pb-1.5 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={runNoLeafCache}
+                  onChange={(e) => setRunNoLeafCache(e.target.checked)}
+                />
+                No Leaf Cache
+              </label>
             </CardContent>
           </Card>
 

@@ -4,6 +4,7 @@
  * + `TunnelConnection`, `LocalTcpProxy`, and standalone `runs` & `inspect` helpers.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -50,6 +51,7 @@ import {
   SignalEvent,
   branchToWire,
   diskFaultsToWire,
+  formatCacheExplanation,
   nemesisToWire,
   type BootCountResult,
   type BoundForward,
@@ -90,6 +92,23 @@ import {
   type ToggleNemesisResult,
   type UntilResult,
 } from "./types.js";
+
+function resolveFreshSeed(value: number | "random" | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (value === "random") {
+    const n = crypto.randomBytes(6).readUIntBE(0, 6);
+    return n > 0 ? n : 1;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError(`freshSeed must be a non-negative integer or "random", got ${value}`);
+  }
+  return Math.trunc(value);
+}
+
+function envFlagTruthy(name: string): boolean {
+  const raw = process.env[name]?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
 
 function normalizeForwardSpec(item: ForwardSpec): {
   node: string;
@@ -2138,10 +2157,13 @@ export class Cluster<TNodeName extends string = string> {
           opts.branchesOverride !== undefined ||
           opts.maxWorkers !== undefined ||
           opts.maxDepth !== undefined ||
-          opts.timeoutMs !== undefined
+          opts.timeoutMs !== undefined ||
+          opts.noCache ||
+          opts.noLeafCache ||
+          opts.freshSeed !== undefined
         ) {
           throw new ClusterError(
-            "runForkTree with fork cache, branch override, depth, timeout, or worker options is not yet supported with backend='hotbed'; use backend='local'",
+            "runForkTree with fork cache, branch override, depth, timeout, freshSeed, or worker options is not yet supported with backend='hotbed'; use backend='local'",
           );
         }
         const res = await this.runSpec(undefined, {
@@ -2191,10 +2213,23 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.echo !== undefined) {
       req.echo = Boolean(opts.echo);
     }
+    if (opts.noCache) {
+      req.no_cache = true;
+    }
+    if (opts.noLeafCache) {
+      req.no_leaf_cache = true;
+    }
+    const freshSeed = resolveFreshSeed(opts.freshSeed);
+    if (freshSeed !== undefined) {
+      req.fresh_seed = freshSeed;
+    }
     const report = (await this.grpc.invokeJson(
       "RunForkTree",
       req,
     )) as unknown as ForkRunReport<TBranch>;
+    if (opts.explainCache || envFlagTruthy("FALSIM_EXPLAIN_CACHE")) {
+      process.stderr.write(`${formatCacheExplanation(report)}\n`);
+    }
     this.started = false;
     this.finished = true;
     const resultRecord: Record<string, unknown> = {
@@ -3295,6 +3330,10 @@ export class Cluster<TNodeName extends string = string> {
       forkCacheDir?: PathInput;
       forkCacheKey?: string;
       forkWorkers?: number;
+      noCache?: boolean;
+      noLeafCache?: boolean;
+      freshSeed?: number | "random";
+      explainCache?: boolean;
       backend?: string;
       hotbedUrl?: string;
       hotbedOverride?: HotbedOverride;
@@ -3313,10 +3352,13 @@ export class Cluster<TNodeName extends string = string> {
       if (
         opts.forkCacheDir !== undefined ||
         opts.forkCacheKey !== undefined ||
-        opts.forkWorkers !== undefined
+        opts.forkWorkers !== undefined ||
+        opts.noCache ||
+        opts.noLeafCache ||
+        opts.freshSeed !== undefined
       ) {
         throw new ClusterError(
-          "forkCacheDir, forkCacheKey, and forkWorkers are not yet supported with backend='hotbed'; use backend='local'",
+          "forkCacheDir, forkCacheKey, forkWorkers, noCache, noLeafCache, and freshSeed are not yet supported with backend='hotbed'; use backend='local'",
         );
       }
       const specDict: ClusterSpecFile =
@@ -3397,7 +3439,17 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.forkCacheDir !== undefined) req.fork_cache_dir = this.hostPath(opts.forkCacheDir);
     if (opts.forkCacheKey !== undefined) req.fork_cache_key = opts.forkCacheKey;
     if (opts.forkWorkers !== undefined) req.fork_workers = Math.trunc(opts.forkWorkers);
+    if (opts.noCache) req.no_cache = true;
+    if (opts.noLeafCache) req.no_leaf_cache = true;
+    const freshSeed = resolveFreshSeed(opts.freshSeed);
+    if (freshSeed !== undefined) req.fresh_seed = freshSeed;
     const res = await this.grpc.invokeJson<ClusterRunResult>("RunSpec", req);
+    if (
+      (opts.explainCache || envFlagTruthy("FALSIM_EXPLAIN_CACHE")) &&
+      typeof (res as unknown as ForkRunReport).total_leaves === "number"
+    ) {
+      process.stderr.write(`${formatCacheExplanation(res as unknown as ForkRunReport)}\n`);
+    }
     this.finished = true;
     this.result = res;
     return res;
