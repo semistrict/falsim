@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 
+import { counter, defineEbpf, fentry, fexit, probe, probeMax, stateSet } from "../dist/ebpf.js";
 import { Cluster, defineWorkload, executeWorkload, findFalsimBin } from "../dist/index.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -241,6 +242,74 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
       } finally {
         fs.rmSync(cacheDir, { recursive: true, force: true });
       }
+    },
+  );
+
+  test(
+    "attaches declarative ebpf.program hooks via defineWorkload and replays identically",
+    { skip: !liveEnv || process.env.FALSIM_RUN_TS_E2E !== "1" },
+    async () => {
+      assert.ok(liveEnv);
+      if (liveEnv.kernel && !process.env.FALSIM_KERNEL) {
+        process.env.FALSIM_KERNEL = liveEnv.kernel;
+      }
+      if (liveEnv.initrd && !process.env.FALSIM_INITRD) {
+        process.env.FALSIM_INITRD = liveEnv.initrd;
+      }
+
+      const wl = defineWorkload({
+        name: "ts-ebpf-e2e",
+        falsimBin: liveEnv.bin,
+        maxVirtual: "20s",
+        memMib: 256,
+        seed: 42,
+        keyframes: true,
+        command: [
+          "/bin/sh",
+          "-c",
+          "/falsim/tools/bin/sync; /falsim/tools/bin/sync; /falsim/tools/bin/sync",
+        ],
+        ebpf: [
+          defineEbpf(
+            {
+              name: "ts-fentry-ebpf",
+              counters: { syncCount: counter() },
+            },
+            ({ counters }) => [
+              fentry("ksys_sync").do(
+                counters.syncCount.inc(),
+                probe("ts_ebpf_fentry_sync"),
+                probeMax("ts_ebpf_fentry_sync_max", counters.syncCount),
+              ),
+            ],
+          ),
+          defineEbpf({
+            name: "ts-fexit-ebpf",
+            hooks: [fexit("ksys_sync").do(probe("ts_ebpf_fexit_sync"), stateSet(25, 99))],
+          }),
+        ],
+
+        async run({ sim, node }) {
+          const exitRes = await node.waitExit({ timeout: "15s" });
+          assert.equal(exitRes.exit_code, 0);
+
+          const probes = await sim.probes();
+          assert.equal(probes.ts_ebpf_fentry_sync, 3);
+          assert.equal(probes.ts_ebpf_fexit_sync, 3);
+
+          const cov = await node.coverage();
+          const maxProbes = cov.max_probes as Record<string, number> | undefined;
+          assert.equal(maxProbes?.ts_ebpf_fentry_sync_max, 3);
+
+          const run = await sim.finish({ verdict: "passed" });
+          assert.equal(run.verdict, "passed");
+
+          const replay = await sim.replay({ machine: "every" });
+          assert.equal(replay.identical, true);
+        },
+      });
+
+      await executeWorkload(wl, "run");
     },
   );
 });

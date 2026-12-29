@@ -129,16 +129,21 @@ non-atomic read-modify-write on shared `NAMES_USED`/`EVENTS_USED` counters that
 a kernel hook on a fault or allocation can interrupt; disjoint semantic state
 slots remain safe alongside Python.
 
-To avoid per-branch BPF load and JIT overhead during `falsim cluster explore`,
-compile the `.bpf.o` ahead of time (`clang -O2 -g -target bpf`) and load and
-attach it once during node startup before emitting `setup_complete` (before
-the exploration root snapshot is taken). Because BPF JIT pages, maps, and
-ftrace/kprobe trampolines live in normal guest RAM, every branch rewind
-restores the active programs verbatim with zero reload cost and stays
-bit-for-bit deterministic under `CompareMachine::Every` replay.
+For most workloads, you do not need C eBPF source, `clang`, `libbpf`, or a
+guest loader: declare hooks directly with the typed `falsim/ebpf` DSL
+(`defineEbpf`, `fentry`, `fexit`, `rawTp`, `counter`, `eq`, `gt`, `and`) on
+`defineWorkload`, `Cluster`, `ClusterSpecFile`, or Compose `x-falsim.ebpf`.
+Falsim compiles the probes in pure Rust on the host and attaches them inside
+`falsim-init` before the guest process starts, so every exploration snapshot
+rewind restores the active JIT-compiled trampolines with zero reload cost and
+stays bit-for-bit deterministic under `CompareMachine::Every` replay. Raw
+precompiled `.bpf.o` objects remain supported as an escape hatch via
+`ebpf.object(...)` / `ebpf.objectFile(...)` (or manual loading against
+`sdk/c/falsim-bpf.h`).
 
-For a complete runnable example that attaches `fentry` hooks to detect an
-`O_DIRECT` page-cache violation under `falsim cluster explore`, see
+For a complete runnable example that declares `fentry` and `fexit` hooks inline
+with `defineWorkload` to detect an `O_DIRECT` page-cache violation under
+`falsim explore`, see
 [`examples/ebpf-direct-io`](../examples/ebpf-direct-io/README.md).
 
 ### Edge coverage

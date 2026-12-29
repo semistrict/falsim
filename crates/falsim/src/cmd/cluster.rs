@@ -210,6 +210,10 @@ pub(crate) struct ClusterRunArgs {
     /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
     #[arg(long, value_name = "N")]
     pub(crate) fork_workers: Option<usize>,
+    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
+    /// every node in the cluster (repeatable).
+    #[arg(long = "ebpf", value_name = "PATH")]
+    pub(crate) ebpf: Vec<PathBuf>,
     #[command(flatten)]
     pub(crate) common: ClusterCommonArgs,
 }
@@ -437,6 +441,10 @@ pub(crate) struct ClusterExploreArgs {
     /// timestamp (repeatable).
     #[arg(long = "trigger-probe", value_name = "NAME")]
     pub(crate) trigger_probes: Vec<String>,
+    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
+    /// every node in the cluster (repeatable).
+    #[arg(long = "ebpf", value_name = "PATH")]
+    pub(crate) ebpf: Vec<PathBuf>,
     /// Evaluate all branches instead of stopping at the first failure.
     #[arg(long)]
     pub(crate) all: bool,
@@ -1405,13 +1413,39 @@ fn build_options(
     })
 }
 
+fn load_cli_ebpf_file(path: &std::path::Path) -> Result<falsim_trace::ebpf::EbpfSpec> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading --ebpf file {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string);
+    if bytes.starts_with(b"\x7fELF") {
+        return Ok(falsim_trace::ebpf::EbpfSpec::Object { name, bytes });
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("--ebpf file {} is neither ELF64 nor UTF-8 JSON", path.display()))?;
+    if let Ok(spec) = serde_json::from_str::<falsim_trace::ebpf::EbpfSpec>(&text) {
+        return Ok(spec);
+    }
+    let mut prog: falsim_trace::ebpf::EbpfProgram = serde_json::from_str(&text)
+        .with_context(|| format!("parsing --ebpf JSON {}", path.display()))?;
+    if prog.name.is_none() {
+        prog.name = name;
+    }
+    Ok(falsim_trace::ebpf::EbpfSpec::Program(prog))
+}
+
 fn cmd_explore(
     home: &Home,
     args: ClusterExploreArgs,
     progress: crate::progress::Format,
 ) -> Result<ExitCode> {
     let backend = ExecutionBackend::resolve(args.backend.as_deref())?;
-    let spec_file = parse_spec_file(&args.spec)?;
+    let mut spec_file = parse_spec_file(&args.spec)?;
+    for path in &args.ebpf {
+        spec_file.ebpf.push(load_cli_ebpf_file(path)?);
+    }
 
     let mut known_probes: Vec<String> = match args.known_probes_file.as_deref() {
         Some(path) => load_known_probes_file(path)?,
@@ -2371,7 +2405,10 @@ fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
-    let spec_file = parse_spec_file(&args.spec)?;
+    let mut spec_file = parse_spec_file(&args.spec)?;
+    for path in &args.ebpf {
+        spec_file.ebpf.push(load_cli_ebpf_file(path)?);
+    }
     let spec_dir = args
         .spec
         .parent()

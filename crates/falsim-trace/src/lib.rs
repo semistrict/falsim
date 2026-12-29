@@ -23,6 +23,7 @@ pub mod cluster;
 pub mod compare;
 pub mod contents;
 pub mod critical;
+pub mod ebpf;
 pub mod ending;
 mod event;
 pub mod export;

@@ -842,8 +842,10 @@ fn selftest_spec(guest: &Guest) -> Spec {
             boot: None,
             net: None,
             disk_mount: None,
-        root_blk: false,
+            root_blk: false,
+            ebpf: Vec::new(),
         },
+        ebpf_objects: Vec::new(),
     }
 }
 

@@ -48,6 +48,10 @@
       "types": "./sdk/host/index.d.ts",
       "import": "./sdk/host/index.js"
     },
+    "./ebpf": {
+      "types": "./sdk/host/ebpf.d.ts",
+      "import": "./sdk/host/ebpf.js"
+    },
     "./guest": {
       "types": "./sdk/guest/index.d.ts",
       "import": "./sdk/guest/index.js"

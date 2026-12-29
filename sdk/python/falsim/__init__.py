@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from . import guest
+from . import ebpf, guest
 
 if TYPE_CHECKING:
     from .cluster import Cluster, ClusterInspection, LocalTcpProxy
@@ -110,6 +110,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "BranchConfig",
     "Cluster",
+    "ebpf",
     "ClusterError",
     "ClusterInspection",
     "DeadlockError",

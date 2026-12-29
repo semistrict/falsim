@@ -1,0 +1,380 @@
+//! Declarative eBPF tracing & invariant detection IR and wire types.
+//!
+//! Users attach [`EbpfSpec`] entries to a [`ClusterSpecFile`](crate::cluster::ClusterSpecFile)
+//! or [`NodeSpecFile`](crate::cluster::NodeSpecFile) as either:
+//! - [`EbpfSpec::Program`]: a typed declarative IR compiled in pure Rust on the host, or
+//! - [`EbpfSpec::Object`]: raw precompiled ELF64 `.bpf.o` bytes (base64-encoded in JSON/YAML/TOML).
+//!
+//! Host compilation produces deterministic [`CompiledEbpfObject`] entries persisted on
+//! [`Spec`](crate::manifest::Spec) so recorded runs stay self-contained and replay identically.
+
+use serde::{Deserialize, Serialize};
+
+/// Declarative or precompiled eBPF program specification attached to a cluster or node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EbpfSpec {
+    /// Declarative structured IR compiled directly to Linux BPF ELF64 in pure Rust.
+    Program(EbpfProgram),
+    /// Raw precompiled BPF ELF64 object (`.bpf.o`) escape hatch.
+    Object {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(with = "base64_bytes")]
+        bytes: Vec<u8>,
+    },
+}
+
+/// Declarative eBPF tracing & invariant detector program IR.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EbpfProgram {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Process basenames (`comm`, <= 15 bytes) automatically tracked across
+    /// `raw_tp/sched_process_exec` so all threads of a tracked process match
+    /// `proc == "<name>"` even when worker threads rename their `comm`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_procs: Vec<String>,
+    /// Kernel hooks compiled into ELF64 sections and attached by `falsim-init`.
+    #[serde(default)]
+    pub hooks: Vec<EbpfHook>,
+}
+
+/// One kernel attach point and its declarative handler body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EbpfHook {
+    pub attach: EbpfAttach,
+    /// Optional entry predicate evaluated before running `ops`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<EbpfCond>,
+    /// Statements executed when `filter` is absent or evaluates to true.
+    #[serde(default)]
+    pub ops: Vec<EbpfStmt>,
+}
+
+/// Kernel hook attachment target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EbpfAttach {
+    /// Function entry trampoline (`fentry/<func>`).
+    Fentry { func: String },
+    /// Function exit trampoline (`fexit/<func>`), enabling `retval()`.
+    Fexit { func: String },
+    /// Raw kernel tracepoint (`raw_tp/<name>`).
+    RawTp { name: String },
+}
+
+/// Arithmetic or bitwise binary operator over 64-bit values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EbpfBinOp {
+    Add,
+    Sub,
+    Mul,
+    BitAnd,
+    BitOr,
+    Shl,
+    Shr,
+}
+
+/// Signed 64-bit comparison operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EbpfCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Scalar 64-bit expression evaluated inside a BPF hook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EbpfExpr {
+    /// Signed 64-bit integer constant.
+    Int { value: i64 },
+    /// Function return value in an `fexit` hook (resolved dynamically from
+    /// `/sys/kernel/btf/vmlinux` `BTF_KIND_FUNC_PROTO` by `falsim-init`).
+    Retval,
+    /// Hook context argument slot `ctx[index]` (`0..=5`).
+    Arg { index: u8 },
+    /// Named 64-bit `.data` counter/gauge (`@name`).
+    Counter { name: String },
+    /// Current process TGID (`bpf_get_current_pid_tgid() >> 32`).
+    Pid,
+    /// Current kernel thread ID (`bpf_get_current_pid_tgid() & 0xffff_ffff`).
+    Tid,
+    /// Binary arithmetic or bitwise expression.
+    Bin {
+        op: EbpfBinOp,
+        lhs: Box<EbpfExpr>,
+        rhs: Box<EbpfExpr>,
+    },
+}
+
+/// Boolean predicate evaluated inside a BPF hook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EbpfCond {
+    True,
+    False,
+    /// Matches tracked process TGID (via `sched_process_exec`) or current `comm`.
+    ProcEq { name: String },
+    /// Negation of [`EbpfCond::ProcEq`].
+    ProcNe { name: String },
+    /// Matches current thread `comm` directly (`bpf_get_current_comm`).
+    CommEq { name: String },
+    /// Negation of [`EbpfCond::CommEq`].
+    CommNe { name: String },
+    /// Signed 64-bit comparison between two scalar expressions.
+    Cmp {
+        op: EbpfCmpOp,
+        lhs: EbpfExpr,
+        rhs: EbpfExpr,
+    },
+    /// Short-circuit logical conjunction.
+    And { conds: Vec<EbpfCond> },
+    /// Short-circuit logical disjunction.
+    Or { conds: Vec<EbpfCond> },
+    /// Logical negation.
+    Not { cond: Box<EbpfCond> },
+}
+
+fn default_delta_one() -> i64 {
+    1
+}
+
+/// Statement executed inside a BPF hook body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EbpfStmt {
+    /// Record a named probe hit (`bpf_falsim_probe`).
+    Probe { name: String },
+    /// Record a continuous maximum value (`bpf_falsim_probe_max`).
+    ProbeMax { name: String, value: EbpfExpr },
+    /// Set semantic state slot `0..32` (`bpf_falsim_state_set`).
+    StateSet { slot: u32, value: EbpfExpr },
+    /// Clear semantic state slot `0..32` (`bpf_falsim_state_clear`).
+    StateClear { slot: u32 },
+    /// Report a kernel-detected invariant violation (`bpf_falsim_fail` or
+    /// `bpf_snprintf` + `bpf_falsim_fail_buf` when `args` is non-empty).
+    Fail {
+        id: String,
+        #[serde(default)]
+        msg: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<EbpfExpr>,
+    },
+    /// Trigger a synchronous deterministic schedule point (`bpf_falsim_point`).
+    Point,
+    /// Atomically add `delta` (default 1) to named `.data` counter `@counter`.
+    Inc {
+        counter: String,
+        #[serde(default = "default_delta_one")]
+        delta: i64,
+    },
+    /// Atomically subtract `delta` (default 1) from named `.data` counter `@counter`.
+    Dec {
+        counter: String,
+        #[serde(default = "default_delta_one")]
+        delta: i64,
+    },
+    /// Decrement `@counter` by 1 if greater than 0 (saturates at 0).
+    DecSaturating { counter: String },
+    /// Assign `value` to named `.data` counter `@counter`.
+    Set { counter: String, value: EbpfExpr },
+    /// Conditional branch.
+    When {
+        cond: EbpfCond,
+        then_ops: Vec<EbpfStmt>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        else_ops: Vec<EbpfStmt>,
+    },
+    /// Early return `0` from the current hook.
+    Return,
+}
+
+/// Deterministic compiled ELF64 object persisted in [`Spec`](crate::manifest::Spec)
+/// so recorded runs and replays carry exact initramfs eBPF payloads without
+/// requiring the original source spec.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledEbpfObject {
+    pub name: String,
+    pub path: String,
+    #[serde(with = "base64_bytes")]
+    pub elf: Vec<u8>,
+}
+
+/// Strict RFC 4648 standard base64 serde helper with zero external dependencies.
+pub mod base64_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i + 3 <= input.len() {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = input.len() - i;
+        if rem == 1 {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        } else if rem == 2 {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        out
+    }
+
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    pub fn decode(s: &str) -> Result<Vec<u8>, String> {
+        let raw: Vec<u8> = s
+            .bytes()
+            .filter(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+            .collect();
+        if !raw.len().is_multiple_of(4) {
+            return Err(format!("invalid base64 length {}", raw.len()));
+        }
+        let mut out = Vec::with_capacity((raw.len() / 4) * 3);
+        let chunks = raw.as_chunks::<4>().0;
+        let total_chunks = chunks.len();
+        for (idx, c) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == total_chunks;
+            let a = val(c[0]).ok_or_else(|| format!("invalid base64 byte {:?}", c[0] as char))?;
+            let b = val(c[1]).ok_or_else(|| format!("invalid base64 byte {:?}", c[1] as char))?;
+            if c[2] == b'=' {
+                if !is_last || c[3] != b'=' {
+                    return Err("invalid base64 padding".into());
+                }
+                if (b & 0x0f) != 0 {
+                    return Err("non-zero base64 trailing bits".into());
+                }
+                out.push((a << 2) | (b >> 4));
+            } else if c[3] == b'=' {
+                if !is_last {
+                    return Err("invalid base64 padding".into());
+                }
+                let d = val(c[2]).ok_or_else(|| format!("invalid base64 byte {:?}", c[2] as char))?;
+                if (d & 0x03) != 0 {
+                    return Err("non-zero base64 trailing bits".into());
+                }
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (d >> 2));
+            } else {
+                let d = val(c[2]).ok_or_else(|| format!("invalid base64 byte {:?}", c[2] as char))?;
+                let e = val(c[3]).ok_or_else(|| format!("invalid base64 byte {:?}", c[3] as char))?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (d >> 2));
+                out.push((d << 6) | e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = <String as serde::Deserialize>::deserialize(deserializer)?;
+        decode(&s).map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trip_and_rejects_malformed() {
+        for input in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"\x7fELF\x02\x01\x01\x00",
+        ] {
+            let enc = base64_bytes::encode(input);
+            let dec = base64_bytes::decode(&enc).expect("valid base64");
+            assert_eq!(dec, input);
+        }
+        assert!(base64_bytes::decode("abc").is_err());
+        assert!(base64_bytes::decode("ab=c").is_err());
+        assert!(base64_bytes::decode("!!!=").is_err());
+        assert!(base64_bytes::decode("AB==").is_err());
+    }
+
+    #[test]
+    fn ebpf_spec_json_round_trip() {
+        let specs = vec![
+            EbpfSpec::Program(EbpfProgram {
+                name: Some("det".into()),
+                track_procs: vec!["cladefsd".into()],
+                hooks: vec![EbpfHook {
+                    attach: EbpfAttach::Fexit {
+                        func: "ext4_buffered_write_iter".into(),
+                    },
+                    filter: Some(EbpfCond::And {
+                        conds: vec![
+                            EbpfCond::ProcEq {
+                                name: "cladefsd".into(),
+                            },
+                            EbpfCond::Cmp {
+                                op: EbpfCmpOp::Gt,
+                                lhs: EbpfExpr::Retval,
+                                rhs: EbpfExpr::Int { value: 0 },
+                            },
+                        ],
+                    }),
+                    ops: vec![
+                        EbpfStmt::Probe {
+                            name: "ebpf_write".into(),
+                        },
+                        EbpfStmt::ProbeMax {
+                            name: "ebpf_write_bytes".into(),
+                            value: EbpfExpr::Retval,
+                        },
+                    ],
+                }],
+            }),
+            EbpfSpec::Object {
+                name: Some("raw".into()),
+                bytes: b"\x7fELF\x02\x01\x01\x00".to_vec(),
+            },
+        ];
+        let json = serde_json::to_string(&specs).expect("serialize");
+        let parsed: Vec<EbpfSpec> = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, specs);
+    }
+}

@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+
+import {
+  and,
+  counter,
+  defineEbpf,
+  ebpfObject,
+  ebpfObjectFile,
+  eq,
+  fail,
+  fentry,
+  fexit,
+  gt,
+  gte,
+  pid,
+  point,
+  probe,
+  probeMax,
+  proc,
+  rawTp,
+  retval,
+  stateClear,
+  stateSet,
+  when,
+} from "../dist/ebpf.js";
+import { Cluster, defineNode, defineWorkload, normalizeEbpfSpecs } from "../dist/index.js";
+import { configureClusterFromWorkload, resolveWorkloadDefinition } from "../dist/runner.js";
+import { workloadToClusterOptions } from "../dist/workload.js";
+
+describe("Drizzle-style eBPF DSL & defineWorkload integration", () => {
+  test("defineEbpf schema + fluent .where().do() builds wire-exact Rust IR", () => {
+    const prog = defineEbpf(
+      {
+        name: "kvm-detectors",
+        trackProc: "cladefsd",
+        counters: {
+          mmuInval: counter("mmu_inval"),
+        },
+        slots: {
+          inval: 24,
+        },
+      },
+      ({ counters, slots }) => [
+        fentry("kvm_mmu_invalidate_start").do(
+          counters.mmuInval.inc(),
+          slots.inval.set(counters.mmuInval),
+        ),
+
+        fexit("kvm_mmu_invalidate_end").do(
+          counters.mmuInval.decSaturating(),
+          when(eq(counters.mmuInval, 0))
+            .do(slots.inval.clear())
+            .else(slots.inval.set(counters.mmuInval)),
+        ),
+
+        fexit("ext4_buffered_write_iter")
+          .where(and(eq(proc, "cladefsd"), gt(retval, 0), undefined))
+          .do(
+            probe("ebpf_buffered_write"),
+            probeMax("ebpf_buffered_write_bytes", retval),
+            when(gte(retval, 512)).do(
+              fail("ebpf_buffered_write", "pid=%lld write=%lld", pid, retval),
+            ),
+          ),
+
+        rawTp("sched_switch").do(point()),
+      ],
+    );
+
+    assert.equal(prog.kind, "program");
+    assert.equal(prog.name, "kvm-detectors");
+    assert.deepEqual(prog.track_procs, ["cladefsd"]);
+    assert.equal(prog.hooks.length, 4);
+    assert.deepEqual(prog.hooks[0], {
+      attach: { kind: "fentry", func: "kvm_mmu_invalidate_start" },
+      ops: [
+        { kind: "inc", counter: "mmu_inval", delta: 1 },
+        { kind: "state_set", slot: 24, value: { kind: "counter", name: "mmu_inval" } },
+      ],
+    });
+    assert.deepEqual(prog.hooks[1], {
+      attach: { kind: "fexit", func: "kvm_mmu_invalidate_end" },
+      ops: [
+        { kind: "dec_saturating", counter: "mmu_inval" },
+        {
+          kind: "when",
+          cond: {
+            kind: "cmp",
+            op: "eq",
+            lhs: { kind: "counter", name: "mmu_inval" },
+            rhs: { kind: "int", value: 0 },
+          },
+          then_ops: [{ kind: "state_clear", slot: 24 }],
+          else_ops: [
+            { kind: "state_set", slot: 24, value: { kind: "counter", name: "mmu_inval" } },
+          ],
+        },
+      ],
+    });
+    assert.deepEqual(prog.hooks[2].filter, {
+      kind: "and",
+      conds: [
+        { kind: "proc_eq", name: "cladefsd" },
+        {
+          kind: "cmp",
+          op: "gt",
+          lhs: { kind: "retval" },
+          rhs: { kind: "int", value: 0 },
+        },
+      ],
+    });
+    assert.deepEqual(prog.hooks[3].attach, { kind: "raw_tp", name: "sched_switch" });
+  });
+
+  test("standalone counters, chained .where(), and bare hooks normalize cleanly", () => {
+    const hits = counter("sync_hits");
+    const hook = fentry("ksys_sync")
+      .where(eq(proc, "srv"))
+      .where(gt(hits, 0))
+      .do(hits.inc(), probe("ebpf_sync"), stateSet(1, hits), stateClear(2));
+
+    assert.deepEqual(hook.filter, {
+      kind: "and",
+      conds: [
+        { kind: "proc_eq", name: "srv" },
+        {
+          kind: "cmp",
+          op: "gt",
+          lhs: { kind: "counter", name: "sync_hits" },
+          rhs: { kind: "int", value: 0 },
+        },
+      ],
+    });
+
+    const normalized = normalizeEbpfSpecs([hook]);
+    assert.deepEqual(normalized, [{ kind: "program", hooks: [hook] }]);
+  });
+
+  test("ebpfObject and ebpfObjectFile encode raw ELF64 bytes as base64", () => {
+    const raw = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
+    const fromBytes = ebpfObject(raw, { name: "custom.bpf.o" });
+    assert.equal(fromBytes.kind, "object");
+    assert.equal(fromBytes.name, "custom.bpf.o");
+    assert.equal(Buffer.from(fromBytes.bytes, "base64").compare(Buffer.from(raw)), 0);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-ebpf-ts-"));
+    try {
+      const objPath = path.join(tmpDir, "probe.bpf.o");
+      fs.writeFileSync(objPath, raw);
+      const fromFile = ebpfObjectFile(objPath);
+      assert.equal(fromFile.kind, "object");
+      assert.equal(fromFile.name, "probe.bpf.o");
+      assert.equal(fromFile.bytes, fromBytes.bytes);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("defineWorkload, Cluster.toSpec, applySpec, and Hotbed toExploreRequest preserve ebpf", async () => {
+    const clusterProg = defineEbpf({
+      name: "cluster-sync",
+      hooks: [fentry("ksys_sync").do(probe("ebpf_cluster_sync"))],
+    });
+    const nodeProg = defineEbpf({
+      name: "node-det",
+      trackProc: "srv",
+      hooks: [fentry("do_sys_openat2").do(probe("ebpf_node_open"))],
+    });
+
+    const wl = defineWorkload({
+      name: "ebpf-workload",
+      ebpf: clusterProg,
+      nodes: {
+        srv: defineNode({
+          command: ["/bin/srv"],
+          ebpf: nodeProg,
+        }),
+        drv: defineNode({
+          role: "driver",
+          command: ["/bin/drv"],
+        }),
+      },
+    });
+
+    const def = await resolveWorkloadDefinition(wl, { raw: [], positionals: [], flags: {} });
+    const cluster = new Cluster(workloadToClusterOptions(def));
+    try {
+      await configureClusterFromWorkload(cluster, def);
+      const spec = cluster.toSpec();
+      assert.deepEqual(spec.ebpf, [clusterProg]);
+      const nodes = spec.nodes as Array<Record<string, unknown>>;
+      assert.deepEqual(nodes[0].ebpf, [nodeProg]);
+      assert.equal(nodes[1].ebpf, undefined);
+
+      // Hotbed explore request carries full self-contained eBPF specs.
+      const exploreReq = cluster.toExploreRequest({ branches: 8 });
+      const hotbedSpec = exploreReq.spec as Record<string, unknown>;
+      assert.deepEqual(hotbedSpec.ebpf, [clusterProg]);
+      assert.deepEqual((hotbedSpec.nodes as Array<Record<string, unknown>>)[0].ebpf, [nodeProg]);
+
+      // applySpec round-trips ebpf cleanly.
+      const reloaded = new Cluster({ name: "reloaded", dedicated: true });
+      try {
+        reloaded.applySpec(spec);
+        assert.deepEqual(reloaded.toSpec().ebpf, [clusterProg]);
+      } finally {
+        await reloaded.close();
+      }
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  test("shorthand single-node defineWorkload accepts bare hooks directly", async () => {
+    const syncHook = fentry("ksys_sync").do(probe("ebpf_single_sync"));
+    const wl = defineWorkload({
+      name: "single-ebpf",
+      command: ["/bin/sh", "-c", "sync"],
+      ebpf: syncHook,
+    });
+    const def = await resolveWorkloadDefinition(wl, { raw: [], positionals: [], flags: {} });
+    const cluster = new Cluster(workloadToClusterOptions(def));
+    try {
+      await configureClusterFromWorkload(cluster, def);
+      const spec = cluster.toSpec();
+      assert.deepEqual(spec.ebpf, normalizeEbpfSpecs(syncHook));
+      const nodes = spec.nodes as Array<Record<string, unknown>>;
+      assert.equal(nodes[0].ebpf, undefined);
+    } finally {
+      await cluster.close();
+    }
+  });
+});

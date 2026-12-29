@@ -121,7 +121,9 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
             net: None,
             disk_mount: None,
             root_blk: false,
+            ebpf: Vec::new(),
         },
+        ebpf_objects: Vec::new(),
     }
 }
 
