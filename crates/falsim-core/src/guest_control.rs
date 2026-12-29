@@ -1184,7 +1184,7 @@ fn try_retire_cached_snapshot(home: &Home, path: &Path) {
         .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
     if same_inode {
         crate::cluster_session::unregister_snapshot_root(home, path);
-        let _ = std::fs::remove_file(path);
+        crate::session_db::remove_snapshot_artifacts(path);
     }
     drop(file);
 }
@@ -1192,7 +1192,7 @@ fn try_retire_cached_snapshot(home: &Home, path: &Path) {
 #[cfg(not(unix))]
 fn try_retire_cached_snapshot(home: &Home, path: &Path) {
     crate::cluster_session::unregister_snapshot_root(home, path);
-    let _ = std::fs::remove_file(path);
+    crate::session_db::remove_snapshot_artifacts(path);
 }
 
 fn count_leaves(branch: &ForkBranchResult) -> (usize, usize, usize) {
@@ -1728,7 +1728,7 @@ fn persist_fork_snapshot(
         if let Err(err) = save_res {
             let _ = std::fs::remove_file(&tmp_meta);
             crate::cluster_session::unregister_snapshot_root(&home, &snap_path);
-            let _ = std::fs::remove_file(&snap_path);
+            crate::session_db::remove_snapshot_artifacts(&snap_path);
             return Err(err);
         }
         // Retire any superseded snapshot generation only when no concurrent

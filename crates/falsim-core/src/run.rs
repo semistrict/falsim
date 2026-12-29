@@ -1052,6 +1052,10 @@ struct Base {
 pub struct Run {
     pub dir: PathBuf,
     pub manifest: Manifest,
+    /// When opened as a single-node view of a SQLite-backed cluster recording,
+    /// holds `(cluster_db_path, node_idx)` so trace records stream directly
+    /// from `falsim.sqlite` without per-node files on disk.
+    cluster_node: Option<(PathBuf, usize)>,
     /// The trace file's records and the trace decoded from them, read the
     /// first time either is asked for. A Run is opened on a finished run,
     /// or made when its execution has finished writing the file, so this
@@ -1080,9 +1084,27 @@ impl Run {
         Ok(Run {
             dir: dir.to_path_buf(),
             manifest,
+            cluster_node: None,
             records: OnceLock::new(),
             trace: OnceLock::new(),
         })
+    }
+
+    /// Creates a [`Run`] view backed directly by a node's rows inside a
+    /// cluster recording's `falsim.sqlite` database.
+    pub(crate) fn from_cluster_node(
+        cluster_dir: PathBuf,
+        node_idx: usize,
+        manifest: Manifest,
+    ) -> Run {
+        let db_path = crate::session_db::cluster_db_path(&cluster_dir);
+        Run {
+            dir: cluster_dir,
+            manifest,
+            cluster_node: Some((db_path, node_idx)),
+            records: OnceLock::new(),
+            trace: OnceLock::new(),
+        }
     }
 
     /// The run's last step: where the machine stopped, for a finished run,
@@ -1144,12 +1166,19 @@ impl Run {
             self.check_step_by(step, outcome.step)?;
         }
 
-        let path = self.dir.join(TRACE);
-        let mut read = || -> std::io::Result<Reached> {
-            let file = BufReader::new(fs::File::open(&path)?);
-            falsim_trace::lines::read(Records::new(file)?, until.unwrap_or(u64::MAX), emit)
+        let reached = if let Some((db_path, node_idx)) = &self.cluster_node {
+            let mut db = crate::session_db::SessionDb::open_readonly(db_path)?;
+            let rows = db.load_node_trace_until(*node_idx, until.unwrap_or(u64::MAX))?;
+            falsim_trace::lines::read(rows.into_iter().map(Ok), until.unwrap_or(u64::MAX), emit)
+                .with_context(|| format!("reading node {node_idx} trace from {}", db_path.display()))?
+        } else {
+            let path = self.dir.join(TRACE);
+            let mut read = || -> std::io::Result<Reached> {
+                let file = BufReader::new(fs::File::open(&path)?);
+                falsim_trace::lines::read(Records::new(file)?, until.unwrap_or(u64::MAX), emit)
+            };
+            read().with_context(|| format!("reading {}", path.display()))?
         };
-        let reached = read().with_context(|| format!("reading {}", path.display()))?;
 
         // An unfinished run ends at its last event, which only the end
         // of its records gives. An event past the step proves the run
@@ -1190,9 +1219,13 @@ impl Run {
         if let Some(records) = self.records.get() {
             return Ok(records);
         }
-        let path = self.dir.join(TRACE);
-        let records =
-            falsim_trace::records(&path).with_context(|| format!("reading {}", path.display()))?;
+        let records = if let Some((db_path, node_idx)) = &self.cluster_node {
+            let mut db = crate::session_db::SessionDb::open_readonly(db_path)?;
+            db.load_node_trace(*node_idx)?
+        } else {
+            let path = self.dir.join(TRACE);
+            falsim_trace::records(&path).with_context(|| format!("reading {}", path.display()))?
+        };
         Ok(self.records.get_or_init(|| records))
     }
 
@@ -1643,6 +1676,7 @@ impl Run {
         Ok(Run {
             dir,
             manifest,
+            cluster_node: None,
             records: OnceLock::new(),
             trace: OnceLock::new(),
         })
@@ -3144,6 +3178,7 @@ pub(crate) mod tests {
             Run {
                 dir: PathBuf::new(),
                 manifest: m,
+                cluster_node: None,
                 records: OnceLock::new(),
                 trace: OnceLock::new(),
             }

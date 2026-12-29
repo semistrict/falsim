@@ -1,0 +1,5 @@
+DROP TABLE IF EXISTS blobs;
+DROP TABLE IF EXISTS node_traces;
+DROP TABLE IF EXISTS net_events;
+DROP TABLE IF EXISTS snapshots;
+DROP TABLE IF EXISTS session;

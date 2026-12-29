@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -16,31 +16,30 @@ use anyhow::{Context, Result, bail};
 use falsim_init::{Job, JobFile, NetConfig, Output, Root, Sandbox};
 use falsim_store::Store;
 use falsim_trace::cluster::{
-    CLUSTER_KEYFRAME_EXT, CLUSTER_KEYFRAMES_DIR, CLUSTER_MANIFEST, CLUSTER_MANIFEST_VERSION,
-    CLUSTER_NETWORK_LOG, CLUSTER_NODES_DIR, ClusterManifest, ClusterNodeManifest,
-    ClusterNodeResult, ClusterParent, ClusterRunOutcome, ClusterSpecFile, ClusterVerdict,
+    CLUSTER_MANIFEST_VERSION, ClusterManifest, ClusterNodeManifest, ClusterNodeResult,
+    ClusterParent, ClusterRunOutcome, ClusterSpecFile, ClusterVerdict,
 };
 use falsim_trace::ending::ExitStatus;
-use falsim_trace::manifest::{MANIFEST, MANIFEST_VERSION, Manifest, RunId, RunOutcome, Source, Spec};
+use falsim_trace::manifest::{MANIFEST_VERSION, Manifest, RunId, RunOutcome, Source, Spec};
 use falsim_trace::schedule::StallMax;
 use falsim_trace::stop::Stop as TraceStop;
 use falsim_trace::verdict::{FailedAssertion, Reason, Verdict};
-use falsim_trace::{Event, EventKind, Trace, TraceWriter};
+use falsim_trace::{Event, EventKind, Trace};
 use falsim_vmm::coverage::{Coverage, LegacyCoverageV11};
 use falsim_vmm::cluster::{
     Cluster, ClusterConfig, ClusterKeyframe, ClusterNodeConfig, ClusterObserver, ClusterStop,
     DEFAULT_SLICE_NS, NodeRole, StopWhen,
 };
 use falsim_vmm::net::{
-    DEFAULT_LATENCY_NS, FaultKind, LinkOverride, NemesisConfig, NetEvent, NetLogReader,
-    NetLogWriter, NetSwitchConfig, ScheduledFault, mac_for_node,
+    DEFAULT_LATENCY_NS, FaultKind, LinkOverride, NemesisConfig, NetEvent, NetSwitchConfig,
+    ScheduledFault, mac_for_node,
 };
 use falsim_vmm::{
     ClockSource, CpuModel, DirtyLog, FramebufferConfig, Machine, NetDeviceConfig, Preemption,
 };
 
 use crate::home::{Guest, Home};
-use crate::keyframes::{ReadPages, StorePages};
+use crate::keyframes::StorePages;
 use crate::run::{
     BASE_CMDLINE, CompareMachine, DEFAULT_CORES, DEFAULT_QUANTUM, Keyframes, Run, SpecExt,
     default_epoch,
@@ -931,6 +930,7 @@ pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
 
 /// Decodes a [`ClusterKeyframe`] from `.ckf` bytes, migrating any legacy v3
 /// inline disk blocks into `store` when present.
+#[cfg(test)]
 pub(crate) fn decode_keyframe_with_store(
     bytes: &[u8],
     store: &mut Store,
@@ -1491,6 +1491,7 @@ pub(crate) fn validate_manifest_disk_image_pair<'a>(
 /// `disk_image`) named by a cluster manifest JSON blob (recorded `cluster.json`
 /// or embedded inside an exported snapshot). Fails closed if `nodes` is missing
 /// or the JSON is malformed.
+#[cfg(test)]
 pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
     peek_cluster_manifest_version(bytes)?;
     #[derive(serde::Deserialize)]
@@ -1731,6 +1732,7 @@ pub(crate) fn validate_cluster_keyframe_virtio(
 
 /// Validates per-boot RAM keyframe chains and page bounds for legacy v3
 /// cluster keyframes against `manifest` (#1422).
+#[cfg(test)]
 pub(crate) fn validate_v3_cluster_keyframe_ram(
     kfs: &[LegacyClusterKeyframeV3],
     manifest: &ClusterManifest,
@@ -1743,104 +1745,92 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
     )
 }
 
-/// Scans a recorded cluster run directory's sorted `.ckf` keyframe sequence,
-/// validating every keyframe (including per-boot RAM chains and page bounds
-/// against the run's `cluster.json` manifest) and returning every referenced
-/// non-zero page hash and `disk.base_image` path (#1422).
+/// Scans a recorded cluster run directory's `falsim.sqlite` database,
+/// validating the manifest, every recorded `keyframe` row (including per-boot
+/// RAM chains, VirtIO topology, and page bounds against the manifest), and
+/// verifying every referenced non-zero page hash exists in the cluster's local
+/// `chunks/` store. Returns all external host image paths referenced by the
+/// cluster so `falsim gc` keeps them protected.
 pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
-    let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
-    let entries = match fs::read_dir(&kf_dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|e| e == CLUSTER_KEYFRAME_EXT)
-        {
-            files.push(path);
-        }
-    }
-    if files.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    files.sort();
-    let mut decoded = Vec::with_capacity(files.len());
-    for path in &files {
-        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let kf = parse_keyframe_file(&bytes).with_context(|| {
+    let db_path = crate::session_db::cluster_db_path(dir);
+    let mut db = crate::session_db::SessionDb::open_readonly(&db_path).with_context(|| {
+        format!(
+            "opening cluster database {} (repair or remove the cluster before running gc)",
+            db_path.display()
+        )
+    })?;
+    let manifest = db.read_cluster_manifest().with_context(|| {
+        format!(
+            "decoding cluster manifest in {} (repair or remove the cluster before running gc)",
+            db_path.display()
+        )
+    })?;
+    let mut images = validate_manifest_and_collect_images(&manifest)
+        .with_context(|| format!("validating cluster manifest in {}", db_path.display()))?;
+
+    let rows = db.load_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
+    let mut decoded = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let kf = parse_keyframe_file(&row.payload).with_context(|| {
             format!(
-                "decoding recorded cluster keyframe {} (repair or remove the cluster before running gc)",
-                path.display()
+                "decoding recorded cluster keyframe snap_id={} in {} (repair or remove the cluster before running gc)",
+                row.snap_id,
+                db_path.display()
             )
         })?;
         decoded.push(kf);
     }
-    let manifest_path = dir.join(CLUSTER_MANIFEST);
-    let manifest_bytes = fs::read(&manifest_path).with_context(|| {
-        format!(
-            "reading {} to validate recorded cluster keyframes (repair or remove the cluster before running gc)",
-            manifest_path.display()
+    if !decoded.is_empty() {
+        validate_node_ram_chains(
+            &decoded,
+            &manifest,
+            |kf| match kf {
+                DecodedKeyframeFile::Current(c) => c.nodes.len(),
+                DecodedKeyframeFile::LegacyV3(c) => c.nodes.len(),
+            },
+            |kf, idx| match kf {
+                DecodedKeyframeFile::Current(c) => {
+                    (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
+                }
+                DecodedKeyframeFile::LegacyV3(c) => {
+                    (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
+                }
+            },
         )
-    })?;
-    let manifest: ClusterManifest = parse_cluster_manifest(&manifest_bytes).with_context(|| {
-        format!(
-            "decoding {} to validate recorded cluster keyframes (repair or remove the cluster before running gc)",
-            manifest_path.display()
-        )
-    })?;
-    let _ = validate_manifest_and_collect_images(&manifest).with_context(|| {
-        format!(
-            "validating {} for recorded cluster keyframes",
-            manifest_path.display()
-        )
-    })?;
-    validate_node_ram_chains(
-        &decoded,
-        &manifest,
-        |kf| match kf {
-            DecodedKeyframeFile::Current(c) => c.nodes.len(),
-            DecodedKeyframeFile::LegacyV3(c) => c.nodes.len(),
-        },
-        |kf, idx| match kf {
-            DecodedKeyframeFile::Current(c) => {
-                (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
-            }
-            DecodedKeyframeFile::LegacyV3(c) => {
-                (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
-            }
-        },
-    )
-    .with_context(|| {
-        format!(
-            "validating recorded cluster keyframes under {} (repair or remove the cluster before running gc)",
-            kf_dir.display()
-        )
-    })?;
+        .with_context(|| {
+            format!(
+                "validating recorded cluster keyframes in {} (repair or remove the cluster before running gc)",
+                db_path.display()
+            )
+        })?;
+    }
 
-    let mut hashes = Vec::new();
-    let mut images = Vec::new();
+    let mut local_hashes = Vec::new();
     for kf in &decoded {
         match kf {
             DecodedKeyframeFile::Current(c) => {
                 validate_cluster_keyframe_virtio(std::slice::from_ref(c), &manifest)
                     .with_context(|| {
                         format!(
-                            "validating recorded cluster VirtIO topology under {} (repair or remove the cluster before running gc)",
-                            kf_dir.display()
+                            "validating recorded cluster VirtIO topology in {} (repair or remove the cluster before running gc)",
+                            db_path.display()
                         )
                     })?;
-                collect_keyframe_live_assets(c, &mut hashes, &mut images)?;
+                collect_keyframe_live_assets(c, &mut local_hashes, &mut images)?;
             }
             DecodedKeyframeFile::LegacyV3(c) => {
-                collect_v3_keyframe_live_assets(c, &mut hashes);
+                collect_v3_keyframe_live_assets(c, &mut local_hashes);
             }
         }
     }
-    Ok((hashes, images))
+    local_hashes.extend(db.blob_chunk_hashes()?);
+    crate::session_db::verify_pages_present_in_chunks_dir(
+        &local_hashes,
+        &crate::session_db::cluster_chunks_dir(dir),
+    )?;
+    // Cluster RAM/disk pages live in the cluster's own local `chunks/` store,
+    // never in global `home.store()`, so return an empty global page hash list.
+    Ok((Vec::new(), images))
 }
 
 fn validate_manifest_node_root_fields(
@@ -3467,39 +3457,29 @@ fn flush_echo_buf(buf: &mut String, mut emit: impl FnMut(&str)) {
 /// Recorder that writes per-node `trace.bin` files and binary `network.bin`.
 struct ClusterRecorder {
     node_names: Vec<String>,
-    traces: Vec<TraceWriter<File>>,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events: Vec<NetEvent>,
     statuses: Vec<Option<i32>>,
     init_marks: Vec<falsim_trace::InitMarks>,
-    net_log: NetLogWriter<File>,
     echo: bool,
     echo_bufs: Vec<[String; 2]>,
-    error: Option<anyhow::Error>,
 }
 
 impl ClusterRecorder {
-    fn create(dir: &Path, node_names: Vec<String>, echo: bool) -> Result<ClusterRecorder> {
-        let mut traces = Vec::with_capacity(node_names.len());
-        for name in &node_names {
-            let ndir = dir.join(CLUSTER_NODES_DIR).join(name);
-            fs::create_dir_all(&ndir)?;
-            let f = File::create(ndir.join(falsim_trace::manifest::TRACE))?;
-            traces.push(TraceWriter::new(f));
-        }
-        let net_file = File::create(dir.join(CLUSTER_NETWORK_LOG))?;
+    fn create(node_names: Vec<String>, echo: bool) -> ClusterRecorder {
         let n = node_names.len();
-        Ok(ClusterRecorder {
+        ClusterRecorder {
             statuses: vec![None; n],
             init_marks: vec![falsim_trace::InitMarks::default(); n],
             node_names,
-            traces,
-            net_log: NetLogWriter::new(net_file),
+            node_records: vec![Vec::new(); n],
+            net_events: Vec::new(),
             echo,
             echo_bufs: vec![[String::new(), String::new()]; n],
-            error: None,
-        })
+        }
     }
 
-    fn flush(mut self) -> Result<Vec<Option<i32>>> {
+    fn flush(mut self) -> FlushedClusterRecording {
         if self.echo {
             for (idx, bufs) in self.echo_bufs.iter_mut().enumerate() {
                 let name = &self.node_names[idx];
@@ -3507,22 +3487,23 @@ impl ClusterRecorder {
                 flush_echo_buf(&mut bufs[1], |line| eprintln!("[{name}] {line}"));
             }
         }
-        if let Some(err) = self.error {
-            return Err(err);
+        FlushedClusterRecording {
+            statuses: self.statuses,
+            node_records: self.node_records,
+            net_events: self.net_events,
         }
-        for t in self.traces {
-            t.finish()?;
-        }
-        self.net_log.finish()?;
-        Ok(self.statuses)
     }
+}
+
+struct FlushedClusterRecording {
+    statuses: Vec<Option<i32>>,
+    node_records: Vec<Vec<(u64, Vec<u8>)>>,
+    net_events: Vec<NetEvent>,
 }
 
 impl ClusterObserver for ClusterRecorder {
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        if let Err(e) = self.traces[node].record(step, record) {
-            self.error.get_or_insert(e.into());
-        }
+        self.node_records[node].push((step, record.to_vec()));
         let Ok(event) = Event::decode(step, record) else {
             return;
         };
@@ -3561,9 +3542,7 @@ impl ClusterObserver for ClusterRecorder {
                 *st = None;
             }
         }
-        if let Err(e) = self.net_log.record(event) {
-            self.error.get_or_insert(e.into());
-        }
+        self.net_events.push(event.clone());
     }
 }
 
@@ -3575,12 +3554,11 @@ pub struct ClusterRun {
 }
 
 impl ClusterRun {
-    /// Opens a cluster run directory.
+    /// Opens a cluster run directory backed by `falsim.sqlite`.
     pub fn open(dir: &Path) -> Result<ClusterRun> {
-        let bytes = fs::read(dir.join(CLUSTER_MANIFEST))
-            .with_context(|| format!("reading {}", dir.join(CLUSTER_MANIFEST).display()))?;
-        let manifest: ClusterManifest = parse_cluster_manifest(&bytes)
-            .with_context(|| format!("parsing {}", dir.join(CLUSTER_MANIFEST).display()))?;
+        let db_path = crate::session_db::cluster_db_path(dir);
+        let mut db = crate::session_db::SessionDb::open_readonly(&db_path)?;
+        let manifest = db.read_cluster_manifest()?;
         Ok(ClusterRun {
             dir: dir.to_path_buf(),
             manifest,
@@ -3597,6 +3575,9 @@ impl ClusterRun {
         };
         for entry in entries {
             let entry = entry?;
+            if entry.file_name() == ".staging" {
+                continue;
+            }
             if entry.file_type()?.is_dir()
                 && let Ok(run) = ClusterRun::open(&entry.path())
             {
@@ -3610,7 +3591,7 @@ impl ClusterRun {
     /// Finds a cluster run by id, prefix, name, `@N`, or directory path.
     pub fn find(home: &Home, query: &str) -> Result<ClusterRun> {
         let as_path = Path::new(query);
-        if as_path.join(CLUSTER_MANIFEST).is_file() {
+        if crate::session_db::has_cluster_db(as_path) {
             return ClusterRun::open(as_path);
         }
         let all = ClusterRun::list(home)?;
@@ -3645,30 +3626,67 @@ impl ClusterRun {
         bail!("no cluster run matching {query:?}")
     }
 
-    /// Opens one node's standard [`Run`] view inside this cluster directory
-    /// (so `falsim log`, `events`, `ps`, `threads` read it directly!).
+    /// Opens one node's standard [`Run`] view backed directly by this cluster's
+    /// `falsim.sqlite` database (so `falsim log`, `events`, `ps`, `threads`
+    /// read it directly without per-node files on disk).
     pub fn node_run(&self, node_name: &str) -> Result<Run> {
-        let ndir = self.dir.join(CLUSTER_NODES_DIR).join(node_name);
-        if !ndir.is_dir() {
+        let Some((idx, nm)) = self
+            .manifest
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.name == node_name)
+        else {
             let names: Vec<&str> = self.manifest.nodes.iter().map(|n| n.name.as_str()).collect();
             bail!(
                 "cluster {} has no node {node_name:?} (nodes: {})",
                 self.manifest.id,
                 names.join(", ")
             );
-        }
-        Run::open(&ndir)
+        };
+        let node_outcome = self
+            .manifest
+            .outcome
+            .as_ref()
+            .and_then(|o| o.nodes.get(idx).map(|nr| (o.wall_ms, nr)));
+        let node_manifest = Manifest {
+            version: MANIFEST_VERSION,
+            id: nm.spec.id(),
+            name: format!("{}/{}", self.manifest.name, nm.name),
+            created: self.manifest.created,
+            source: Source::Image {
+                root: nm
+                    .spec
+                    .image
+                    .as_ref()
+                    .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
+            },
+            spec: nm.spec.clone(),
+            parent: None,
+            shared_keyframes: None,
+            outcome: node_outcome.map(|(wall_ms, nr)| RunOutcome {
+                stop: TraceStop::PoweredOff,
+                step: nr.steps,
+                virtual_ns: nr.local_ns,
+                status: nr.status,
+                wall_ms,
+            }),
+            verdict: node_outcome
+                .map(|(_, nr)| nr.verdict.clone())
+                .unwrap_or(Verdict::Unfinished),
+            trace_hash: None,
+            first_difference: None,
+            recorded_by: self.manifest.recorded_by.clone(),
+        };
+        Ok(Run::from_cluster_node(self.dir.clone(), idx, node_manifest))
     }
 
-    /// Reads all recorded [`NetEvent`]s from binary `network.bin`.
+    /// Reads all recorded [`NetEvent`]s from `falsim.sqlite`.
     pub fn net_events(&self) -> Result<Vec<NetEvent>> {
-        let file = File::open(self.dir.join(CLUSTER_NETWORK_LOG))?;
-        let reader = NetLogReader::new(BufReader::new(file))?;
-        let mut events = Vec::new();
-        for item in reader {
-            events.push(item?);
-        }
-        Ok(events)
+        let mut db = crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(
+            &self.dir,
+        ))?;
+        db.load_net_events()
     }
 
     /// Restores a cluster at the latest recorded keyframe at or before `from_ns`
@@ -3690,23 +3708,26 @@ impl ClusterRun {
             cfg.network.nemesis = None;
         }
         if from_ns > 0
-            && let Ok(keyframes) = load_cluster_keyframes(home, &self.dir, &self.manifest)
+            && let Ok(keyframes) = load_cluster_keyframes(&self.dir, &self.manifest)
             && let Some(idx) = keyframes.iter().rposition(|ckf| ckf.cluster_ns <= from_ns)
-            && let Ok(store) = Store::open(&home.store())
+            && let Ok(mut db) = crate::session_db::SessionDb::open_readonly(
+                &crate::session_db::cluster_db_path(&self.dir),
+            )
         {
-            let pages = ReadPages(&store);
+            let chunks_dir = crate::session_db::cluster_chunks_dir(&self.dir);
+            let local_store = if chunks_dir.is_dir() {
+                Store::open(&chunks_dir).ok()
+            } else {
+                None
+            };
+            let pages = crate::session_db::LayeredPages {
+                local: local_store.as_ref(),
+                ancestor: None,
+            };
             let mut node_traces = Vec::with_capacity(self.manifest.nodes.len());
             let mut traces_ok = true;
-            for n in &self.manifest.nodes {
-                let tp = self
-                    .dir
-                    .join(CLUSTER_NODES_DIR)
-                    .join(&n.name)
-                    .join(falsim_trace::manifest::TRACE);
-                match File::open(&tp)
-                    .and_then(|f| falsim_trace::Records::new(BufReader::new(f)))
-                    .and_then(|r| r.collect::<std::io::Result<Vec<_>>>())
-                {
+            for i in 0..self.manifest.nodes.len() {
+                match db.load_node_trace(i) {
                     Ok(recs) => node_traces.push(recs),
                     Err(_) => {
                         traces_ok = false;
@@ -4215,10 +4236,18 @@ impl ClusterRun {
         wall_timeout: Option<Duration>,
     ) -> Result<ClusterRun> {
         let _in_use = home.in_use()?;
-        let _cluster_lock =
-            crate::cluster_session::lock_cluster_exclusive(home, prepared.id.as_str())?;
-        let dir = home.clusters().join(prepared.id.as_str());
-        fs::create_dir_all(&dir)?;
+        let final_dir = home.clusters().join(prepared.id.as_str());
+        let stage_dir =
+            crate::cluster_session::alloc_cluster_stage_dir(home, prepared.id.as_str())?;
+        struct StageCleanup(Option<PathBuf>);
+        impl Drop for StageCleanup {
+            fn drop(&mut self) {
+                if let Some(d) = self.0.take() {
+                    let _ = fs::remove_dir_all(&d);
+                }
+            }
+        }
+        let mut stage_guard = StageCleanup(Some(stage_dir.clone()));
 
         let dirty_log = match keyframes {
             Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
@@ -4234,13 +4263,14 @@ impl ClusterRun {
             .iter()
             .map(|n| n.name.clone())
             .collect();
-        let mut recorder = ClusterRecorder::create(&dir, node_names.clone(), echo)?;
+        let mut recorder = ClusterRecorder::create(node_names.clone(), echo);
 
         let mut store = if keyframes == Keyframes::Take {
-            Some(Store::open(&home.store())?)
+            Some(Store::open(&crate::session_db::cluster_chunks_dir(&stage_dir))?)
         } else {
             None
         };
+        let mut recorded_keyframes: Vec<ClusterKeyframe> = Vec::new();
         let mut last_ckf_step: Option<u64> = None;
         let mut node_kf_parents: Vec<Option<u64>> = vec![None; node_names.len()];
         let mut node_kf_boots: Vec<u32> = vec![1; node_names.len()];
@@ -4254,15 +4284,13 @@ impl ClusterRun {
             };
             let out = cluster.run(&mut recorder, slice_target, deadline)?;
             if out.stop != ClusterStop::Paused {
-                // Capture a final keyframe when keyframes are enabled and the
-                // cluster advanced past the previous keyframe's step.
                 if let Some(st) = store.as_mut()
                     && last_ckf_step != Some(cluster.cluster_step())
                 {
                     let mut pages = StorePages(st);
                     let parents = compute_node_parents(&cluster, &node_kf_parents, &node_kf_boots);
                     let ckf = cluster.keyframe(&mut pages, last_ckf_step, &parents)?;
-                    save_cluster_keyframe(&dir, &ckf)?;
+                    recorded_keyframes.push(ckf);
                 }
                 break out;
             }
@@ -4271,7 +4299,6 @@ impl ClusterRun {
                     let mut pages = StorePages(st);
                     let parents = compute_node_parents(&cluster, &node_kf_parents, &node_kf_boots);
                     let ckf = cluster.keyframe(&mut pages, last_ckf_step, &parents)?;
-                    save_cluster_keyframe(&dir, &ckf)?;
                     last_ckf_step = Some(ckf.cluster_step);
                     for (i, nk) in ckf.nodes.iter().enumerate() {
                         if let Some(kf) = &nk.keyframe {
@@ -4281,6 +4308,7 @@ impl ClusterRun {
                             node_kf_parents[i] = None;
                         }
                     }
+                    recorded_keyframes.push(ckf);
                 }
                 next_kf_ns = cluster.cluster_ns().saturating_add(CLUSTER_KEYFRAME_INTERVAL_NS);
             }
@@ -4289,32 +4317,23 @@ impl ClusterRun {
             st.sync()?;
         }
 
-        let statuses = recorder.flush()?;
+        let FlushedClusterRecording {
+            statuses,
+            node_records,
+            net_events,
+        } = recorder.flush();
         let wall_ms = started.elapsed().as_millis() as u64;
-
-        // Write standard per-node manifests and compute verdicts + combined trace hash.
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&fs::read(dir.join(CLUSTER_NETWORK_LOG))?);
 
         let mut node_results = Vec::with_capacity(node_names.len());
         let mut failure_reasons = Vec::new();
         let stop_when = parse_stop_when(Some(&prepared.manifest.stop_when), false)?;
 
         for (idx, nm) in prepared.manifest.nodes.iter().enumerate() {
-            let ndir = dir.join(CLUSTER_NODES_DIR).join(&nm.name);
-            let trace_bytes = fs::read(ndir.join(falsim_trace::manifest::TRACE))?;
-            hasher.update(&trace_bytes);
-            let node_trace_hash = blake3::hash(&trace_bytes).to_hex().to_string();
-            let records = falsim_trace::Records::new(std::io::Cursor::new(&trace_bytes))?
-                .collect::<std::io::Result<Vec<_>>>()?;
-            let trace = Trace::decode(&records)?;
-
+            let trace = Trace::decode(&node_records[idx])?;
             let no = &outcome.nodes[idx];
             let status = statuses[idx];
             let role = parse_role(Some(&nm.role))?;
 
-            // A service node still running when the driver finished cleanly is not a failure;
-            // only check assertions and fatal signals on it.
             let node_verdict = judge_cluster_node(
                 role,
                 stop_when,
@@ -4328,38 +4347,6 @@ impl ClusterRun {
                     failure_reasons.push(format!("node {}: {}", nm.name, format_reason(r)));
                 }
             }
-
-            let node_manifest = Manifest {
-                version: MANIFEST_VERSION,
-                id: nm.spec.id(),
-                name: format!("{}/{}", prepared.manifest.name, nm.name),
-                created: prepared.manifest.created,
-                source: Source::Image {
-                    root: nm
-                        .spec
-                        .image
-                        .as_ref()
-                        .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
-                },
-                spec: nm.spec.clone(),
-                parent: None,
-                shared_keyframes: None,
-                outcome: Some(RunOutcome {
-                    stop: TraceStop::PoweredOff,
-                    step: no.steps,
-                    virtual_ns: no.local_ns,
-                    status,
-                    wall_ms,
-                }),
-                verdict: node_verdict.clone(),
-                trace_hash: Some(node_trace_hash),
-                first_difference: None,
-                recorded_by: crate::VERSION.to_string(),
-            };
-            crate::image::write_atomic(
-                &ndir.join(MANIFEST),
-                &serde_json::to_vec_pretty(&node_manifest)?,
-            )?;
 
             node_results.push(ClusterNodeResult {
                 name: nm.name.clone(),
@@ -4383,6 +4370,27 @@ impl ClusterRun {
             }
         };
 
+        let mut db = crate::session_db::SessionDb::create(
+            &crate::session_db::cluster_db_path(&stage_dir),
+            "cluster",
+        )?;
+        db.write_net_events(&net_events)?;
+        db.write_node_traces(&node_records)?;
+        let mut prev_snap_id = None;
+        for ckf in &recorded_keyframes {
+            let encoded = encode_keyframe(ckf)?;
+            let sid = db.insert_snapshot(
+                prev_snap_id,
+                crate::session_db::SNAPSHOT_KIND_KEYFRAME,
+                None,
+                ckf.cluster_ns,
+                ckf.cluster_step,
+                &encoded,
+            )?;
+            prev_snap_id = Some(sid);
+        }
+        let trace_hash = db.compute_trace_hash(node_names.len())?;
+
         let mut manifest = prepared.manifest.clone();
         manifest.outcome = Some(ClusterRunOutcome {
             stop: format!("{:?}", outcome.stop),
@@ -4400,16 +4408,29 @@ impl ClusterRun {
             replacements: outcome.replacements,
         });
         manifest.verdict = verdict;
-        manifest.trace_hash = Some(hasher.finalize().to_hex().to_string());
+        manifest.trace_hash = Some(trace_hash);
         manifest.probes = cluster.probes()?;
         manifest.buggify_sites = cluster.buggify_sites()?;
 
-        crate::image::write_atomic(
-            &dir.join(CLUSTER_MANIFEST),
-            &serde_json::to_vec_pretty(&manifest)?,
-        )?;
+        db.write_cluster_manifest(&manifest)?;
+        db.seal_single_file()?;
+        drop(db);
 
-        Ok(ClusterRun { dir, manifest })
+        let stage_dir = stage_guard.0.take().expect("stage dir present");
+        if let Err(e) = crate::cluster_session::publish_staged_cluster_dir(
+            home,
+            prepared.id.as_str(),
+            &stage_dir,
+            &final_dir,
+        ) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+
+        Ok(ClusterRun {
+            dir: final_dir,
+            manifest,
+        })
     }
 
     /// Replays this cluster run from boot and verifies every node's trace
@@ -4419,23 +4440,19 @@ impl ClusterRun {
         let cfg = config_from_manifest(home, &self.manifest)?;
         let node_count = self.manifest.nodes.len();
 
+        let mut db = crate::session_db::SessionDb::open_readonly(
+            &crate::session_db::cluster_db_path(&self.dir),
+        )?;
         let mut expected_traces: Vec<Vec<(u64, Vec<u8>)>> = Vec::with_capacity(node_count);
-        for n in &self.manifest.nodes {
-            let trace_path = self
-                .dir
-                .join(CLUSTER_NODES_DIR)
-                .join(&n.name)
-                .join(falsim_trace::manifest::TRACE);
-            let records = falsim_trace::Records::new(BufReader::new(File::open(&trace_path)?))?
-                .collect::<std::io::Result<Vec<_>>>()?;
-            expected_traces.push(records);
+        for i in 0..node_count {
+            expected_traces.push(db.load_node_trace(i)?);
         }
-        let expected_net = self.net_events()?;
+        let expected_net = db.load_net_events()?;
 
         let recorded_keyframes = if compare == CompareMachine::Never {
             Vec::new()
         } else {
-            load_cluster_keyframes(home, &self.dir, &self.manifest)?
+            load_cluster_keyframes(&self.dir, &self.manifest)?
         };
         let dirty_log = if compare == CompareMachine::Never || recorded_keyframes.is_empty() {
             DirtyLog::Off
@@ -4652,7 +4669,7 @@ impl ClusterRun {
     /// parent, but a replay compares nothing after its first difference.
     fn describe_differing_pages(
         &self,
-        home: &Home,
+        _home: &Home,
         cluster: &mut Cluster,
         (recorded, recorded_mem): (&ClusterKeyframe, &[crate::keyframes::Memory]),
         (replayed, replayed_mem): (&ClusterKeyframe, &[crate::keyframes::Memory]),
@@ -4670,7 +4687,12 @@ impl ClusterRun {
         let wanted = differing.iter().flatten().map(|(_, _, replayed)| *replayed);
         let mut captured = crate::state::CollectPages::wanting(wanted);
         cluster.keyframe(&mut captured, None, &vec![None; self.manifest.nodes.len()])?;
-        let store = Store::open(&home.store()).ok();
+        let chunks_dir = crate::session_db::cluster_chunks_dir(&self.dir);
+        let store = if chunks_dir.is_dir() {
+            Store::open(&chunks_dir).ok()
+        } else {
+            None
+        };
         let mut out = String::new();
         for (node, pages) in self.manifest.nodes.iter().zip(&differing) {
             for (page, recorded, replayed) in pages {
@@ -4699,7 +4721,7 @@ impl ClusterRun {
         let cfg = config_from_manifest(home, &self.manifest)?;
 
         // Try restoring from the latest cluster keyframe where node_idx <= target_step.
-        let keyframes = load_cluster_keyframes(home, &self.dir, &self.manifest)?;
+        let keyframes = load_cluster_keyframes(&self.dir, &self.manifest)?;
         let best_idx = keyframes.iter().rposition(|ckf| {
             let nk = &ckf.nodes[node_idx];
             let steps = nk.step_base + nk.keyframe.as_ref().map_or(0, |k| k.step);
@@ -4707,19 +4729,22 @@ impl ClusterRun {
         });
 
         let mut cluster = if let Some(idx) = best_idx {
-            let store = Store::open(&home.store())?;
-            let pages = ReadPages(&store);
+            let mut db = crate::session_db::SessionDb::open_readonly(
+                &crate::session_db::cluster_db_path(&self.dir),
+            )?;
+            let chunks_dir = crate::session_db::cluster_chunks_dir(&self.dir);
+            let local_store = if chunks_dir.is_dir() {
+                Some(Store::open(&chunks_dir)?)
+            } else {
+                None
+            };
+            let pages = crate::session_db::LayeredPages {
+                local: local_store.as_ref(),
+                ancestor: None,
+            };
             let mut node_traces = Vec::with_capacity(self.manifest.nodes.len());
-            for n in &self.manifest.nodes {
-                let tp = self
-                    .dir
-                    .join(CLUSTER_NODES_DIR)
-                    .join(&n.name)
-                    .join(falsim_trace::manifest::TRACE);
-                node_traces.push(
-                    falsim_trace::Records::new(BufReader::new(File::open(&tp)?))?
-                        .collect::<std::io::Result<Vec<_>>>()?,
-                );
+            for i in 0..self.manifest.nodes.len() {
+                node_traces.push(db.load_node_trace(i)?);
             }
             Cluster::restore(cfg, &keyframes[..=idx], &pages, &node_traces, DirtyLog::On)?
         } else {
@@ -5664,48 +5689,15 @@ pub(crate) fn compute_node_parents(
         .collect()
 }
 
-pub(crate) fn save_cluster_keyframe(dir: &Path, ckf: &ClusterKeyframe) -> Result<()> {
-    let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
-    fs::create_dir_all(&kf_dir)?;
-    let path = kf_dir.join(format!(
-        "{:016}.{CLUSTER_KEYFRAME_EXT}",
-        ckf.cluster_step
-    ));
-    crate::image::write_atomic(&path, &encode_keyframe(ckf)?)
-}
-
 fn load_cluster_keyframes(
-    home: &Home,
     dir: &Path,
     manifest: &ClusterManifest,
 ) -> Result<Vec<ClusterKeyframe>> {
-    let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
-    let entries = match fs::read_dir(&kf_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == CLUSTER_KEYFRAME_EXT))
-        .collect();
-    files.sort();
-    let mut out = Vec::with_capacity(files.len());
-    let mut lazy_store: Option<Store> = None;
-    for path in files {
-        let raw = fs::read(&path)?;
-        match decode_keyframe(&raw) {
-            Ok(ckf) => out.push(ckf),
-            Err(_) => {
-                // Retry with an open Store in case this is a legacy v3 keyframe
-                // carrying inline disk blocks that need content-addressed migration.
-                let store = match &mut lazy_store {
-                    Some(s) => s,
-                    None => lazy_store.insert(Store::open(&home.store())?),
-                };
-                out.push(decode_keyframe_with_store(&raw, store)?);
-            }
-        }
+    let mut db = crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(dir))?;
+    let rows = db.load_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(decode_keyframe(&row.payload)?);
     }
     validate_cluster_keyframe_ram(&out, manifest)?;
     Ok(out)
@@ -9397,7 +9389,11 @@ mod keyframe_file_tests {
         fs::create_dir_all(&no_manifest).unwrap();
         fs::create_dir_all(&corrupt_manifest).unwrap();
         fs::create_dir_all(&staging).unwrap();
-        fs::write(corrupt_manifest.join(CLUSTER_MANIFEST), b"{corrupt").unwrap();
+        fs::write(
+            crate::session_db::cluster_db_path(&corrupt_manifest),
+            b"{corrupt",
+        )
+        .unwrap();
 
         assert_eq!(
             ClusterRun::find_unreadable(&home, "deadbeef").as_deref(),
@@ -9449,7 +9445,13 @@ mod keyframe_file_tests {
             m.name = name.to_string();
             m.created = created;
             m.verdict = verdict;
-            fs::write(cdir.join(CLUSTER_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&cdir),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&m).unwrap();
+            db.seal_single_file().unwrap();
             cdir
         };
 
@@ -9475,60 +9477,84 @@ mod keyframe_file_tests {
             ClusterVerdict::Passed,
         );
 
-        // Missing manifest (invalid).
+        // Missing falsim.sqlite (invalid).
         let no_manifest = home.clusters().join("2000000000000001");
         fs::create_dir_all(&no_manifest).unwrap();
-        fs::write(no_manifest.join("network.bin"), b"partial").unwrap();
+        fs::write(no_manifest.join("partial.bin"), b"partial").unwrap();
 
-        // Legacy v2 .ckf (invalid).
-        let legacy_v2 = write_valid(
-            "2000000000000002",
-            "legacy",
-            now - 20 * 86_400,
-            ClusterVerdict::Passed,
-        );
-        fs::create_dir_all(legacy_v2.join(CLUSTER_KEYFRAMES_DIR)).unwrap();
+        // Legacy v2 keyframe payload (invalid).
+        let legacy_v2 = home.clusters().join("2000000000000002");
+        fs::create_dir_all(&legacy_v2).unwrap();
+        let mut legacy_m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+        legacy_m.id = RunId::parse("2000000000000002").unwrap();
+        legacy_m.name = "legacy".into();
+        legacy_m.created = now - 20 * 86_400;
         let mut v2 = b"flckeyf\0".to_vec();
         v2.extend_from_slice(&2u32.to_le_bytes());
         v2.extend_from_slice(&[0u8; 8]);
-        fs::write(
-            legacy_v2
-                .join(CLUSTER_KEYFRAMES_DIR)
-                .join("0000000000000001.ckf"),
-            &v2,
-        )
-        .unwrap();
+        {
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&legacy_v2),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&legacy_m).unwrap();
+            db.insert_snapshot(
+                None,
+                crate::session_db::SNAPSHOT_KIND_KEYFRAME,
+                None,
+                100,
+                1,
+                &v2,
+            )
+            .unwrap();
+            db.seal_single_file().unwrap();
+        }
 
-        // Newer v99 .ckf (must NEVER be deleted by --invalid!).
-        let newer_ckf = write_valid(
-            "3000000000000001",
-            "future",
-            now - 30,
-            ClusterVerdict::Passed,
-        );
-        fs::create_dir_all(newer_ckf.join(CLUSTER_KEYFRAMES_DIR)).unwrap();
+        // Newer v99 keyframe payload (must NEVER be deleted by --invalid!).
+        let newer_ckf = home.clusters().join("3000000000000001");
+        fs::create_dir_all(&newer_ckf).unwrap();
+        let mut newer_m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+        newer_m.id = RunId::parse("3000000000000001").unwrap();
+        newer_m.name = "future".into();
+        newer_m.created = now - 30;
         let mut v99 = b"flckeyf\0".to_vec();
         v99.extend_from_slice(&99u32.to_le_bytes());
         v99.extend_from_slice(&[0u8; 8]);
-        fs::write(
-            newer_ckf
-                .join(CLUSTER_KEYFRAMES_DIR)
-                .join("0000000000000001.ckf"),
-            &v99,
-        )
-        .unwrap();
+        {
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&newer_ckf),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&newer_m).unwrap();
+            db.insert_snapshot(
+                None,
+                crate::session_db::SNAPSHOT_KIND_KEYFRAME,
+                None,
+                100,
+                1,
+                &v99,
+            )
+            .unwrap();
+            db.seal_single_file().unwrap();
+        }
 
-        // Newer v99 cluster.json manifest (must NEVER be deleted by --invalid!).
+        // Newer v99 manifest inside falsim.sqlite (must NEVER be deleted by --invalid!).
         let newer_manifest = home.clusters().join("3000000000000002");
         fs::create_dir_all(&newer_manifest).unwrap();
         let mut future_m = crate::cluster_session::test_cluster_manifest(&["n0"]);
         future_m.id = RunId::parse("3000000000000002").unwrap();
         future_m.version = 99;
-        fs::write(
-            newer_manifest.join(CLUSTER_MANIFEST),
-            serde_json::to_string(&future_m).unwrap(),
-        )
-        .unwrap();
+        {
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&newer_manifest),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&future_m).unwrap();
+            db.seal_single_file().unwrap();
+        }
 
         // Empty filter is rejected.
         assert!(prune_clusters(&home, &ClusterPruneFilter::default(), true).is_err());
@@ -9653,7 +9679,16 @@ mod keyframe_file_tests {
         let future_dir = home.clusters().join("4000000000000001");
         fs::create_dir_all(&future_dir).unwrap();
         let future_json = br#"{"version":4,"verdict":{"state":"timed_out"},"vms":[]}"#;
-        fs::write(future_dir.join(CLUSTER_MANIFEST), future_json).unwrap();
+        {
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&future_dir),
+                "cluster",
+            )
+            .unwrap();
+            db.write_raw_manifest_json(std::str::from_utf8(future_json).unwrap())
+                .unwrap();
+            db.seal_single_file().unwrap();
+        }
 
         let open_err = ClusterRun::open(&future_dir).unwrap_err();
         assert!(
@@ -9743,7 +9778,13 @@ mod keyframe_file_tests {
             let mut m = crate::cluster_session::test_cluster_manifest(&["n0"]);
             m.id = RunId::parse(id).unwrap();
             m.created = now - 10 * 86_400;
-            fs::write(cdir.join(CLUSTER_MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&cdir),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&m).unwrap();
+            db.seal_single_file().unwrap();
             cdir
         };
         let idle_id = "5000000000000002";
@@ -10475,7 +10516,15 @@ mod keyframe_file_tests {
         assert!(extract_cluster_manifest_images(&bad_mismatch_bytes).is_err());
         let skip_kf_dir = dir.join("gc-skip-kf-mismatch");
         fs::create_dir_all(&skip_kf_dir).unwrap();
-        fs::write(skip_kf_dir.join(CLUSTER_MANIFEST), &bad_mismatch_bytes).unwrap();
+        {
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&skip_kf_dir),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&bad_mismatch).unwrap();
+            db.seal_single_file().unwrap();
+        }
         assert!(
             crate::gc::scan_cluster_dir_assets(&skip_kf_dir).is_err(),
             "GC must reject mismatched root_blk even without keyframes"
@@ -10491,7 +10540,15 @@ mod keyframe_file_tests {
         assert!(extract_cluster_manifest_images(&bad_no_img_bytes).is_err());
         let skip_kf_no_img_dir = dir.join("gc-skip-kf-no-img");
         fs::create_dir_all(&skip_kf_no_img_dir).unwrap();
-        fs::write(skip_kf_no_img_dir.join(CLUSTER_MANIFEST), &bad_no_img_bytes).unwrap();
+        {
+            let mut db = crate::session_db::SessionDb::create(
+                &crate::session_db::cluster_db_path(&skip_kf_no_img_dir),
+                "cluster",
+            )
+            .unwrap();
+            db.write_cluster_manifest(&bad_no_img).unwrap();
+            db.seal_single_file().unwrap();
+        }
         assert!(
             crate::gc::scan_cluster_dir_assets(&skip_kf_no_img_dir).is_err(),
             "GC must reject root_blk without spec.image even without keyframes"
