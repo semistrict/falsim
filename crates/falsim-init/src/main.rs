@@ -30,6 +30,10 @@ const IMAGE_DEVICE: &str = "/dev/pmem0";
 /// compatibility symlink/fallback for older kernels and scripts.
 const VIRTIO_DISK_DEVICE: &str = "/dev/vda";
 const DISK_DEVICE: &str = "/dev/rwd0";
+/// `virtio-blk` serial strings used to distinguish the writable data disk from
+/// the read-only block-backed root filesystem regardless of probe order.
+const DATA_BLK_SERIAL: &str = "falsum-vda";
+const ROOT_BLK_SERIAL: &str = "falsim-root";
 /// Static `mke2fs` bundled in the initramfs to format blank virtual disks as ext4.
 const MKE2FS_BIN: &str = "/falsim/tools/mke2fs";
 /// Universal zero-dependency Antithesis `libvoidstar.so` shim bundled in the
@@ -159,8 +163,14 @@ fn run() -> Result<()> {
     // Keep the returned handle alive until `run()` exits so HVC's
     // TTY_DRIVER_RESET_TERMIOS never resets raw mode between guest opens.
     let _virtio_console_anchor = setup_virtio_console()?;
-    if Path::new(VIRTIO_DISK_DEVICE).exists() && !Path::new(DISK_DEVICE).exists() {
-        let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+    if !Path::new(DISK_DEVICE).exists() {
+        if let Some(data_dev) = find_virtio_blk_by_serial(DATA_BLK_SERIAL) {
+            let _ = symlink(&data_dev, DISK_DEVICE);
+        } else if Path::new(VIRTIO_DISK_DEVICE).exists()
+            && virtio_blk_serial("vda").as_deref() != Some(ROOT_BLK_SERIAL)
+        {
+            let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+        }
     }
 
     let job: Job = serde_json::from_slice(
@@ -175,25 +185,33 @@ fn run() -> Result<()> {
         write_hosts(Path::new("/"), &net.hosts)?;
     }
 
-    if job.root != Root::Initramfs {
-        wait_for(IMAGE_DEVICE)?;
+    let image_device = if job.root != Root::Initramfs {
+        let dev = if job.root_blk {
+            wait_for_virtio_blk_by_serial(ROOT_BLK_SERIAL)?
+        } else {
+            wait_for(IMAGE_DEVICE)?;
+            IMAGE_DEVICE.to_string()
+        };
         for i in 1..=job.layers {
             wait_for(&layer_device(i))?;
         }
-    }
+        dev
+    } else {
+        IMAGE_DEVICE.to_string()
+    };
     // The job's root. Only the job is chrooted into an image, never init:
     // init shares its root with the kernel's threads, and the kernel starts
     // inspections from this root.
     let root = match job.root {
         Root::Store => {
-            store_root(&job)?;
+            store_root(&job, &image_device)?;
             if libvoidstar_disabled(&job.env) {
                 let _ = fs::remove_file("/usr/lib/libvoidstar.so");
             }
             "/"
         }
         Root::Image => {
-            image_root(&job)?;
+            image_root(&job, &image_device)?;
             if let Some(net) = &job.net {
                 write_hosts(Path::new(IMAGE_ROOT), &net.hosts)?;
             }
@@ -209,24 +227,33 @@ fn run() -> Result<()> {
 
     let (uid, gid) = job.host_ids();
     let pre_mount_disk_dev = if pre_mount_checkpoint_enabled() {
-        let resolved = if job.disk_mount.is_some() {
-            let disk_dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
-            if disk_dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
-                let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+        let resolved: Option<String> = if job.disk_mount.is_some() {
+            let disk_dev = if job.root_blk {
+                wait_for_data_disk()?
+            } else {
+                wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?.to_string()
+            };
+            if disk_dev != DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+                let _ = symlink(&disk_dev, DISK_DEVICE);
             }
             Some(disk_dev)
         } else {
             None
         };
-        // Raw unmounted disks (`disk_mount == None` with `/dev/vda` present)
-        // may carry partition tables probed by the kernel at boot; skip
-        // `Mark::PreMount` so they fall back cleanly to cold boot instead of
-        // inheriting an empty scratch-disk partition map.
+        // Raw unmounted disks (`disk_mount == None` with a writable data block
+        // device present) may carry partition tables probed by the kernel at
+        // boot; skip `Mark::PreMount` so they fall back cleanly to cold boot
+        // instead of inheriting an empty scratch-disk partition map.
         let raw_disk_present = resolved.is_none()
-            && (Path::new(VIRTIO_DISK_DEVICE).exists() || Path::new(DISK_DEVICE).exists());
+            && if job.root_blk {
+                find_virtio_blk_by_serial(DATA_BLK_SERIAL).is_some()
+                    || Path::new(DISK_DEVICE).exists()
+            } else {
+                Path::new(VIRTIO_DISK_DEVICE).exists() || Path::new(DISK_DEVICE).exists()
+            };
         if !raw_disk_present {
             mark(&Mark::PreMount);
-            if let Some(disk_dev) = resolved {
+            if let Some(disk_dev) = resolved.as_deref() {
                 flush_block_cache(disk_dev)?;
             }
             drain_hwrng_prefetch()?;
@@ -236,7 +263,14 @@ fn run() -> Result<()> {
         None
     };
     if let Some(mount_point) = &job.disk_mount {
-        mount_disk(root, mount_point, uid, gid, pre_mount_disk_dev)?;
+        mount_disk(
+            root,
+            mount_point,
+            uid,
+            gid,
+            job.root_blk,
+            pre_mount_disk_dev.as_deref(),
+        )?;
     }
     for f in &job.files {
         let path = within(root, &f.path);
@@ -389,12 +423,40 @@ fn layer_device(i: u32) -> String {
     format!("/dev/pmem{i}")
 }
 
+/// Detects the read-only filesystem type on `device` from its superblock magic:
+/// EROFS (`0xE0F5E1E2` at offset 1024) or ext4 (`0xEF53` at offset 1024 + 56).
+/// Ext4 is mounted with `noload` so the kernel never replays a journal or
+/// modifies the immutable backing device.
+fn detect_lower_fs(device: &str) -> Result<(&'static str, &'static str)> {
+    use std::io::Read;
+    let mut header = [0u8; 2048];
+    let mut dev = File::open(device).map_err(|e| format!("opening {device}: {e}"))?;
+    let mut total = 0usize;
+    while total < header.len() {
+        let n = dev
+            .read(&mut header[total..])
+            .map_err(|e| format!("reading superblock of {device}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    if total >= 1028 && header[1024..1028] == [0xE2, 0xE1, 0xF5, 0xE0] {
+        return Ok(("erofs", ""));
+    }
+    if total >= 1024 + 58 && header[1024 + 56..1024 + 58] == [0x53, 0xEF] {
+        return Ok(("ext4", "noload"));
+    }
+    Ok(("erofs", ""))
+}
+
 /// Mounts the input image read-only at `image_at`, and each store layer
 /// read-only next to it. Gives the `lowerdir` of an overlay over them:
 /// the image on top, then the layers in their order.
-fn mount_lower(job: &Job, image_at: &str) -> Result<String> {
+fn mount_lower(job: &Job, image_device: &str, image_at: &str) -> Result<String> {
     mkdir(image_at)?;
-    mount(IMAGE_DEVICE, image_at, "erofs", libc::MS_RDONLY, "")?;
+    let (fstype, opts) = detect_lower_fs(image_device)?;
+    mount(image_device, image_at, fstype, libc::MS_RDONLY, opts)?;
     let mut lower = image_at.to_string();
     for i in 1..=job.layers {
         let at = format!("{image_at}-layer-{i}");
@@ -409,8 +471,8 @@ fn mount_lower(job: &Job, image_at: &str) -> Result<String> {
 /// Nix mode: the store image and its layers read-only under a writable
 /// overlay at /nix/store, and /build owned by the builder, as in the build
 /// sandbox.
-fn store_root(job: &Job) -> Result<()> {
-    let lower = mount_lower(job, "/nix/.ro-store")?;
+fn store_root(job: &Job, image_device: &str) -> Result<()> {
+    let lower = mount_lower(job, image_device, "/nix/.ro-store")?;
     mkdir("/nix/.rw-store")?;
     mount("tmpfs", "/nix/.rw-store", "tmpfs", 0, "mode=0755")?;
     mkdir("/nix/.rw-store/upper")?;
@@ -453,18 +515,24 @@ fn mount_disk(
     mount_point: &str,
     uid: u32,
     gid: u32,
+    has_root_blk: bool,
     pre_resolved_dev: Option<&str>,
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
+    let owned_dev;
     let disk_dev = match pre_resolved_dev {
         Some(dev) => dev,
         None => {
-            let dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
-            if dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
-                let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+            owned_dev = if has_root_blk {
+                wait_for_data_disk()?
+            } else {
+                wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?.to_string()
+            };
+            if owned_dev != DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+                let _ = symlink(&owned_dev, DISK_DEVICE);
             }
-            dev
+            owned_dev.as_str()
         }
     };
     let mut magic = [0u8; 2];
@@ -525,8 +593,8 @@ fn mount_disk(
 /// Image mode: the image is a root filesystem; overlay it and its layers
 /// writable at IMAGE_ROOT, with /dev, /proc and /sys bound into it, for
 /// the job to be chrooted into.
-fn image_root(job: &Job) -> Result<()> {
-    let lower = mount_lower(job, IMAGE_LOWER)?;
+fn image_root(job: &Job, image_device: &str) -> Result<()> {
+    let lower = mount_lower(job, image_device, IMAGE_LOWER)?;
     mkdir("/rw")?;
     mount("tmpfs", "/rw", "tmpfs", 0, "mode=0755")?;
     mkdir("/rw/upper")?;
@@ -2128,6 +2196,75 @@ fn resolve(job: &Job, root: &str) -> Result<PathBuf> {
     Err(format!("{name}: not found on PATH {path}"))
 }
 
+fn virtio_blk_serial(dev_name: &str) -> Option<String> {
+    let raw = fs::read(format!("/sys/block/{dev_name}/serial")).ok()?;
+    let trimmed = raw
+        .split(|&b| b == 0 || b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[]);
+    std::str::from_utf8(trimmed)
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn find_virtio_blk_by_serial(target: &str) -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir("/sys/block")
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("vd"))
+        .collect();
+    names.sort();
+    for name in names {
+        if virtio_blk_serial(&name).as_deref() == Some(target) {
+            let dev = format!("/dev/{name}");
+            if Path::new(&dev).exists() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_virtio_blk_by_serial(target: &str) -> Result<String> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if let Some(dev) = find_virtio_blk_by_serial(target) {
+            return Ok(dev);
+        }
+        if waited >= DEVICE_WAIT {
+            return Err(format!(
+                "virtio-blk device with serial {target:?} did not appear within {DEVICE_WAIT:?}\n{}",
+                device_report()
+            ));
+        }
+        std::thread::sleep(DEVICE_POLL);
+        waited += DEVICE_POLL;
+    }
+}
+
+fn wait_for_data_disk() -> Result<String> {
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if let Some(dev) = find_virtio_blk_by_serial(DATA_BLK_SERIAL) {
+            return Ok(dev);
+        }
+        if Path::new(DISK_DEVICE).exists() {
+            return Ok(DISK_DEVICE.to_string());
+        }
+        if waited >= DEVICE_WAIT {
+            return Err(format!(
+                "writable data disk (serial {DATA_BLK_SERIAL:?} or {DISK_DEVICE}) did not appear within {DEVICE_WAIT:?}\n{}",
+                device_report()
+            ));
+        }
+        std::thread::sleep(DEVICE_POLL);
+        waited += DEVICE_POLL;
+    }
+}
+
 fn wait_for(path: &str) -> Result<()> {
     let _ = wait_for_any(&[path])?;
     Ok(())
@@ -2663,6 +2800,7 @@ mod tests {
             boot: None,
             net: None,
             disk_mount: None,
+            root_blk: false,
         };
         assert_eq!(
             resolve(&job, "/").unwrap(),

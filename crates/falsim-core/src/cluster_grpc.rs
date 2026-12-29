@@ -40,7 +40,9 @@ use crate::cluster_session::{
     ClusterSession, LogStream, files_result_from_inspection,
 };
 use crate::explore::{
-    ExploreSpecOptions, MinimizedReproducer, default_explore_jobs, explore_cluster_spec,
+    ExploreSpecOptions, ExploreShard, ExploreCoverageDigest, MinimizedReproducer,
+    default_explore_jobs, explore_cluster_spec, load_explore_report, merge_explore_reports,
+    write_explore_report_atomic,
     minimize_reproducer_artifact, replay_minimized_reproducer_with_record,
 };
 use crate::forward::{ChannelMsg, ForwardSpec, IncomingChannel, run_forward_loop};
@@ -795,6 +797,7 @@ enum WorkerOp {
     FromCompose(FromComposeRequest),
     ReplayReproducer(ReplayReproducerRequest),
     MinimizeReproducer(MinimizeReproducerRequest),
+    MergeReports(MergeReportsRequest),
     ListClusters,
     ShowCluster(OptionalClusterRequest),
     RemoveClusters(RemoveClustersRequest),
@@ -902,6 +905,7 @@ struct NodeStartParams {
     rack: Option<String>,
     dc: Option<String>,
     root: Option<PathBuf>,
+    root_hash: Option<String>,
     image: Option<String>,
     build: Option<DockerBuildSpec>,
     #[serde(default)]
@@ -1033,6 +1037,12 @@ struct ExploreParams {
     wall_timeout_ms: Option<u64>,
     #[serde(default)]
     sites_from: Vec<PathBuf>,
+    #[serde(default)]
+    known_probes: Vec<String>,
+    shard_index: Option<usize>,
+    shard_count: Option<usize>,
+    report_out: Option<PathBuf>,
+    coverage_out: Option<PathBuf>,
 }
 
 fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
@@ -1047,7 +1057,14 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         zone: n.zone,
         rack: n.rack,
         dc: n.dc,
-        root: n.root.map(|p| resolve_path(p, defaults)),
+        root: n.root.map(|p| {
+            if falsim_vmm::ro_block::is_nbd_unix_uri(&p) {
+                p
+            } else {
+                resolve_path(p, defaults)
+            }
+        }),
+        root_hash: n.root_hash,
         image: n.image.map(|img| resolve_oci_image_ref(img, defaults)),
         build: n
             .build
@@ -2254,6 +2271,11 @@ fn handle_worker_op(
                 None => crate::explore::EdgePauseMode::Uniform,
             };
             let time_budget = params.time_budget_ms.map(Duration::from_millis);
+            let shard = match (params.shard_index, params.shard_count) {
+                (Some(index), Some(count)) => Some(ExploreShard::new(index, count)?),
+                (None, None) => None,
+                _ => bail!("shard_index and shard_count must both be set when sharding"),
+            };
             let opts = ExploreSpecOptions {
                 mode: params.mode,
                 warm_ms: params.warm_ms,
@@ -2298,6 +2320,10 @@ fn handle_worker_op(
                     .into_iter()
                     .map(|p| resolve_path(p, defaults))
                     .collect(),
+                known_probes: params.known_probes,
+                shard,
+                report_out: params.report_out.map(|p| resolve_path(p, defaults)),
+                coverage_out: params.coverage_out.map(|p| resolve_path(p, defaults)),
             };
             let report = explore_cluster_spec(
                 &defaults.home,
@@ -2347,6 +2373,40 @@ fn handle_worker_op(
                 p.record,
             )?;
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
+        }
+        WorkerOp::MergeReports(p) => {
+            if p.report_paths.is_empty() {
+                bail!("MergeReports requires at least one report path");
+            }
+            let reports: Vec<_> = p
+                .report_paths
+                .into_iter()
+                .map(|raw| load_explore_report(&resolve_path(PathBuf::from(raw), defaults)))
+                .collect::<Result<_>>()?;
+            let digests: Vec<ExploreCoverageDigest> = p
+                .coverage_paths
+                .into_iter()
+                .map(|raw| ExploreCoverageDigest::load(&resolve_path(PathBuf::from(raw), defaults)))
+                .collect::<Result<_>>()?;
+            let repro_paths: Vec<PathBuf> = p
+                .repro_paths
+                .into_iter()
+                .map(|raw| resolve_path(PathBuf::from(raw), defaults))
+                .collect();
+            let report_html = p.report_html.map(|raw| resolve_path(PathBuf::from(raw), defaults));
+            let repro_out = p.repro_out.map(|raw| resolve_path(PathBuf::from(raw), defaults));
+            let merged = merge_explore_reports(
+                &reports,
+                &digests,
+                report_html.as_deref(),
+                repro_out.as_deref(),
+                &repro_paths,
+            )?;
+            if let Some(out) = p.out_path {
+                let out_path = resolve_path(PathBuf::from(out), defaults);
+                write_explore_report_atomic(&out_path, &merged)?;
+            }
+            Ok(WorkerResp::Json(serde_json::to_string(&merged)?))
         }
         WorkerOp::Finish(p) => {
             let verdict_override = match p.verdict.as_deref() {
@@ -2879,6 +2939,14 @@ impl ClusterService for ClusterGrpcService {
         req: Request<MinimizeReproducerRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::MinimizeReproducer(req.into_inner()))
+            .await
+    }
+
+    async fn merge_reports(
+        &self,
+        req: Request<MergeReportsRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::MergeReports(req.into_inner()))
             .await
     }
 

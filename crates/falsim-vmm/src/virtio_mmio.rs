@@ -802,6 +802,7 @@ impl From<VirtioDevicesSnapshotV1> for VirtioDevicesSnapshot {
             blk: None,
             console: None,
             rng: None,
+            root_blk: None,
         }
     }
 }
@@ -821,6 +822,11 @@ pub struct VirtioDevicesSnapshot {
     pub blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
     pub console: Option<crate::virtio_console::VirtioConsoleSnapshot>,
     pub rng: Option<crate::virtio_rng::VirtioRngSnapshot>,
+    /// Out-of-band read-only root `virtio-blk` state, skipped from the v1/v2/v3
+    /// bincode body so existing keyframe and `.ckf` formats remain byte-for-byte
+    /// decodable, and carried in v5 `.kf` / v14 `.ckf` trailers when present.
+    #[serde(skip)]
+    pub root_blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
 }
 
 impl VirtioDevicesSnapshot {
@@ -835,11 +841,15 @@ impl VirtioDevicesSnapshot {
             && self.blk.is_none()
             && self.console.is_none()
             && self.rng.is_none()
+            && self.root_blk.is_none()
     }
 
-    /// Returns true if any v2 VirtIO devices (`blk`, `console`, `rng`) are present.
+    /// Returns true if any v2 VirtIO devices (`blk`, `root_blk`, `console`, `rng`) are present.
     pub fn has_v2_devices(&self) -> bool {
-        self.blk.is_some() || self.console.is_some() || self.rng.is_some()
+        self.blk.is_some()
+            || self.root_blk.is_some()
+            || self.console.is_some()
+            || self.rng.is_some()
     }
 
     /// Projects this snapshot down to the 6-device v1 wire layout.
@@ -869,6 +879,9 @@ impl VirtioDevicesSnapshot {
         if let Some(blk) = self.blk.as_ref() {
             blk.validate()?;
         }
+        if let Some(root_blk) = self.root_blk.as_ref() {
+            root_blk.validate()?;
+        }
         if let Some(console) = self.console.as_ref() {
             console.validate()?;
         }
@@ -887,6 +900,9 @@ impl VirtioDevicesSnapshot {
         }
         if let Some(blk) = self.blk.as_ref() {
             blk.validate_features(fast_path)?;
+        }
+        if let Some(root_blk) = self.root_blk.as_ref() {
+            root_blk.validate_features_for(fast_path, true)?;
         }
         Ok(())
     }
@@ -909,6 +925,7 @@ impl VirtioDevicesSnapshot {
         push(&mut fields, "virtio-input-ptr", &self.input_ptr);
         push(&mut fields, "virtio-input-kbd", &self.input_kbd);
         push(&mut fields, "virtio-blk", &self.blk);
+        push(&mut fields, "virtio-root-blk", &self.root_blk);
         push(&mut fields, "virtio-console", &self.console);
         push(&mut fields, "virtio-rng", &self.rng);
         fields

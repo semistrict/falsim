@@ -193,10 +193,19 @@ pub struct NodeSpecFile {
     pub name: String,
     #[serde(default)]
     pub ip: Option<String>,
-    /// Root filesystem (directory, `.erofs`, or `.tar`). Omit to run inside
-    /// the guest initramfs (e.g. `/bin/sh` or `/falsim/tools/bin/...`).
+    /// Root filesystem (directory, `.erofs`, `.ext4`, `.img`, `.tar`, block
+    /// device, or read-only NBD Unix socket URI `nbd+unix:///abs/path/to/sock`).
+    /// Omit to run inside the guest initramfs (e.g. `/bin/sh` or
+    /// `/falsim/tools/bin/...`).
     #[serde(default)]
     pub root: Option<PathBuf>,
+    /// Optional immutable content identity (e.g. `"sha256:<hex>"` or
+    /// `"cladefs:<tenant>/<cell>@<version>:<sha256>"`) pinned for `root`.
+    /// When set on a lazily-paged backing such as `nbd+unix://` or a local
+    /// immutable image, Falsim uses this identity for cluster IDs, warm-root
+    /// cache keys, and reproducer verification without scanning every byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_hash: Option<String>,
     /// Nix installables (e.g. `nixpkgs#redis`, `.#my-server`) or `/nix/store/...`
     /// paths whose closure is packed into a cached EROFS image and mounted at
     /// `/nix/store`, with each package's `bin/` prepended to `PATH`.
@@ -419,6 +428,11 @@ pub struct ClusterNodeManifest {
     /// legacy recordings so replayed clusters keep cold-boot restarts.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fast_restart: bool,
+    /// Whether this node's read-only root filesystem is attached via the
+    /// dedicated read-only `virtio-blk` device (`VIRTIO_BLK_F_RO`, serial
+    /// `"falsim-root"`) rather than `/dev/pmem0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub root_blk: bool,
     pub spec: Spec,
 }
 

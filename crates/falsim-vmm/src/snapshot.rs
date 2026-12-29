@@ -579,6 +579,10 @@ impl Machine {
                     .virtio_blk
                     .as_ref()
                     .map(crate::virtio_blk::VirtioBlk::snapshot),
+                root_blk: self
+                    .virtio_root_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
                 console: self
                     .virtio_console
                     .as_ref()
@@ -1040,6 +1044,20 @@ impl Machine {
                     .set_irq_line(crate::layout::VIRTIO_BLK_IRQ, false)
                     .context("clearing virtio-blk IRQ line")?;
             }
+        }
+        if let Some(snap) = d.virtio.root_blk.as_ref() {
+            let Some(blk) = self.virtio_root_blk.as_mut() else {
+                bail!("cannot restore virtio-root-blk snapshot onto a VM without root_blk");
+            };
+            blk.restore(snap);
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_ROOT_BLK_IRQ, blk.irq_pending())
+                .context("restoring virtio-root-blk IRQ line")?;
+        } else if let Some(blk) = self.virtio_root_blk.as_mut() {
+            blk.reset();
+            self.vm
+                .set_irq_line(crate::layout::VIRTIO_ROOT_BLK_IRQ, false)
+                .context("clearing virtio-root-blk IRQ line")?;
         }
         if let Some(con) = self.virtio_console.as_mut() {
             if let Some(snap) = d.virtio.console.as_ref() {

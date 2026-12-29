@@ -33,6 +33,7 @@ const VIRTIO_ID_BLOCK: u32 = 2;
 /// Feature bits (VirtIO 1.2 section 5.2.3).
 const VIRTIO_BLK_F_SIZE_MAX: u32 = 1 << 1;
 const VIRTIO_BLK_F_SEG_MAX: u32 = 1 << 2;
+const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 
@@ -40,12 +41,17 @@ const OFFERED_FEATURES_LOW: u32 =
     VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH;
 const OFFERED_FAST_FEATURES_LOW: u32 =
     OFFERED_FEATURES_LOW | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
+const OFFERED_RO_FEATURES_LOW: u32 =
+    VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_RO | VIRTIO_BLK_F_BLK_SIZE;
+const OFFERED_RO_FAST_FEATURES_LOW: u32 =
+    OFFERED_RO_FEATURES_LOW | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
 
-fn offered_features_for(fast_path: bool) -> u64 {
-    let low = if fast_path {
-        OFFERED_FAST_FEATURES_LOW
-    } else {
-        OFFERED_FEATURES_LOW
+fn offered_features_for_mode(fast_path: bool, read_only: bool) -> u64 {
+    let low = match (fast_path, read_only) {
+        (false, false) => OFFERED_FEATURES_LOW,
+        (true, false) => OFFERED_FAST_FEATURES_LOW,
+        (false, true) => OFFERED_RO_FEATURES_LOW,
+        (true, true) => OFFERED_RO_FAST_FEATURES_LOW,
     };
     VIRTIO_F_VERSION_1 | u64::from(low)
 }
@@ -74,9 +80,18 @@ const BLK_SEG_MAX: u32 = 64;
 /// Maximum total payload length accepted for a single block request (4 MiB).
 const MAX_BLK_IO_BYTES: usize = (BLK_SIZE_MAX as usize) * (BLK_SEG_MAX as usize);
 
-/// The disk's serial number. It keeps the project's old name, which recorded
-/// guests have read.
+/// The writable disk's serial number. It keeps the project's old name, which
+/// recorded guests have read.
 const DEVICE_SERIAL: &[u8; VIRTIO_BLK_ID_BYTES] = b"falsum-vda\0\0\0\0\0\0\0\0\0\0";
+/// The read-only root block device's serial number, exposed at
+/// `/sys/block/vd*/serial` so `falsim-init` never confuses it with `/data`.
+pub const ROOT_DEVICE_SERIAL_STR: &str = "falsim-root";
+const ROOT_DEVICE_SERIAL: &[u8; VIRTIO_BLK_ID_BYTES] = b"falsim-root\0\0\0\0\0\0\0\0\0";
+
+enum BlkBackend<'a> {
+    Writable(Option<&'a Arc<Mutex<VirtualDisk>>>),
+    ReadOnly(&'a dyn crate::ro_block::ReadOnlyBlock),
+}
 
 /// Outcome of a `VirtioBlk` MMIO write.
 #[derive(Debug, Default)]
@@ -125,14 +140,20 @@ impl VirtioBlkSnapshot {
     /// before `STATUS_FEATURES_OK` is set are allowed to carry in-progress
     /// feature writes.
     pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+        self.validate_features_for(fast_path, false)
+    }
+
+    /// Validates accepted `driver_features` for either a writable or read-only
+    /// `virtio-blk` device.
+    pub fn validate_features_for(&self, fast_path: bool, read_only: bool) -> Result<()> {
         if (self.status & STATUS_FEATURES_OK) != 0 {
-            let offered = offered_features_for(fast_path);
+            let offered = offered_features_for_mode(fast_path, read_only);
             if (self.driver_features & VIRTIO_F_VERSION_1) == 0
                 || (self.driver_features & !offered) != 0
             {
                 bail!(
                     "virtio-blk snapshot has invalid accepted driver_features {:#x} \
-                     for fast_path={fast_path} (offered {offered:#x})",
+                     for fast_path={fast_path} read_only={read_only} (offered {offered:#x})",
                     self.driver_features
                 );
             }
@@ -146,6 +167,7 @@ impl VirtioBlkSnapshot {
 pub struct VirtioBlk {
     capacity_sectors: u64,
     fast_path: bool,
+    read_only: bool,
     status: u32,
     device_features_sel: u32,
     driver_features_sel: u32,
@@ -164,6 +186,24 @@ impl VirtioBlk {
         Self {
             capacity_sectors: capacity_bytes / SECTOR_SIZE as u64,
             fast_path,
+            read_only: false,
+            status: 0,
+            device_features_sel: 0,
+            driver_features_sel: 0,
+            driver_features: 0,
+            queue_sel: 0,
+            interrupt_status: 0,
+            queues: [VringState::default()],
+        }
+    }
+
+    /// Constructs a read-only `virtio-blk` device (`VIRTIO_BLK_F_RO`, serial
+    /// `"falsim-root"`) used for block-backed or `nbd+unix://` root filesystems.
+    pub fn new_read_only(capacity_bytes: u64, fast_path: bool) -> Self {
+        Self {
+            capacity_sectors: capacity_bytes / SECTOR_SIZE as u64,
+            fast_path,
+            read_only: true,
             status: 0,
             device_features_sel: 0,
             driver_features_sel: 0,
@@ -175,15 +215,11 @@ impl VirtioBlk {
     }
 
     fn offered_features_low(&self) -> u32 {
-        if self.fast_path {
-            OFFERED_FAST_FEATURES_LOW
-        } else {
-            OFFERED_FEATURES_LOW
-        }
+        offered_features_for_mode(self.fast_path, self.read_only) as u32
     }
 
     fn offered_features(&self) -> u64 {
-        offered_features_for(self.fast_path)
+        offered_features_for_mode(self.fast_path, self.read_only)
     }
 
     fn accepted_features(&self) -> u64 {
@@ -292,6 +328,31 @@ impl VirtioBlk {
         ram_base: u64,
         ram: &mut Mapping,
     ) -> Result<BlkWriteOutcome> {
+        self.write_mmio_inner(offset, value, BlkBackend::Writable(disk), ram_base, ram)
+    }
+
+    /// Handles a write to the VirtIO-MMIO register page for a read-only root
+    /// block device, serving reads synchronously from `backing` with zero
+    /// virtual-time latency and rejecting all write/flush requests.
+    pub fn write_mmio_ro(
+        &mut self,
+        offset: u16,
+        value: u32,
+        backing: &dyn crate::ro_block::ReadOnlyBlock,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> Result<BlkWriteOutcome> {
+        self.write_mmio_inner(offset, value, BlkBackend::ReadOnly(backing), ram_base, ram)
+    }
+
+    fn write_mmio_inner(
+        &mut self,
+        offset: u16,
+        value: u32,
+        backend: BlkBackend<'_>,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> Result<BlkWriteOutcome> {
         let mut outcome = BlkWriteOutcome {
             irq_level: self.irq_pending(),
             dirty_pages: Vec::new(),
@@ -325,7 +386,7 @@ impl VirtioBlk {
             REG_QUEUE_NOTIFY => {
                 if value == 0 {
                     self.process_requests(
-                        disk,
+                        backend,
                         ram_base,
                         ram,
                         &mut outcome.dirty_pages,
@@ -403,7 +464,7 @@ impl VirtioBlk {
 
     fn process_requests(
         &mut self,
-        disk: Option<&Arc<Mutex<VirtualDisk>>>,
+        backend: BlkBackend<'_>,
         ram_base: u64,
         ram: &mut Mapping,
         dirty_pages: &mut Vec<usize>,
@@ -500,7 +561,7 @@ impl VirtioBlk {
                         &readable[VIRTIO_BLK_HDR_LEN..],
                         &req.chain,
                         req.w_cap,
-                        disk,
+                        &backend,
                         ram_base,
                         ram,
                         dirty_pages,
@@ -587,7 +648,7 @@ impl VirtioBlk {
         write_payload: &[u8],
         chain: &[crate::virtio_mmio::Desc],
         w_cap: usize,
-        disk_opt: Option<&Arc<Mutex<VirtualDisk>>>,
+        backend: &BlkBackend<'_>,
         ram_base: u64,
         ram: &mut Mapping,
         dirty_pages: &mut Vec<usize>,
@@ -597,11 +658,65 @@ impl VirtioBlk {
         if req_type == VIRTIO_BLK_T_GET_ID {
             let mut buf = vec![0u8; w_cap];
             let id_len = status_off.min(VIRTIO_BLK_ID_BYTES);
-            buf[..id_len].copy_from_slice(&DEVICE_SERIAL[..id_len]);
+            let serial = if self.read_only {
+                ROOT_DEVICE_SERIAL
+            } else {
+                DEVICE_SERIAL
+            };
+            buf[..id_len].copy_from_slice(&serial[..id_len]);
             buf[status_off] = VIRTIO_BLK_S_OK;
             let wrote = write_chain_exact(chain, &buf, ram_base, ram, dirty_pages)?;
             debug_assert!(wrote);
             return Ok(w_cap as u32);
+        }
+
+        if let BlkBackend::ReadOnly(ro) = backend {
+            return match req_type {
+                VIRTIO_BLK_T_IN => {
+                    let data_len = status_off;
+                    let byte_off = sector.checked_mul(SECTOR_SIZE as u64);
+                    let in_bounds = byte_off.is_some_and(|off| {
+                        off.checked_add(data_len as u64)
+                            .is_some_and(|end| end <= ro.len())
+                    });
+                    if data_len == 0
+                        || data_len > MAX_BLK_IO_BYTES
+                        || !data_len.is_multiple_of(SECTOR_SIZE)
+                        || !in_bounds
+                    {
+                        return Self::write_status_only(
+                            chain,
+                            w_cap,
+                            VIRTIO_BLK_S_IOERR,
+                            ram_base,
+                            ram,
+                            dirty_pages,
+                        );
+                    }
+                    let mut buf = vec![0u8; data_len + 1];
+                    ro.read_exact_at(byte_off.expect("checked"), &mut buf[..data_len])?;
+                    buf[data_len] = VIRTIO_BLK_S_OK;
+                    let wrote = write_chain_exact(chain, &buf, ram_base, ram, dirty_pages)?;
+                    debug_assert!(wrote);
+                    Ok(w_cap as u32)
+                }
+                VIRTIO_BLK_T_OUT => Self::write_status_only(
+                    chain,
+                    w_cap,
+                    VIRTIO_BLK_S_IOERR,
+                    ram_base,
+                    ram,
+                    dirty_pages,
+                ),
+                _ => Self::write_status_only(
+                    chain,
+                    w_cap,
+                    VIRTIO_BLK_S_UNSUPP,
+                    ram_base,
+                    ram,
+                    dirty_pages,
+                ),
+            };
         }
 
         if !matches!(req_type, VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH) {
@@ -615,7 +730,10 @@ impl VirtioBlk {
             );
         }
 
-        let Some(disk_arc) = disk_opt else {
+        let BlkBackend::Writable(disk_opt) = backend else {
+            unreachable!();
+        };
+        let Some(disk_arc) = *disk_opt else {
             return Self::write_status_only(
                 chain,
                 w_cap,
@@ -1510,5 +1628,120 @@ mod tests {
 
         let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_root_blk_reads_with_zero_delay_exposes_root_serial_and_rejects_writes() {
+        #[derive(Debug)]
+        struct MemRo(Vec<u8>);
+        impl crate::ro_block::ReadOnlyBlock for MemRo {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+                let start = usize::try_from(offset)?;
+                let end = start + buf.len();
+                if end > self.0.len() {
+                    anyhow::bail!("read out of bounds");
+                }
+                buf.copy_from_slice(&self.0[start..end]);
+                Ok(())
+            }
+        }
+
+        let mut img = vec![0u8; 64 * 1024];
+        img[1024..1028].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+        let ro = MemRo(img);
+
+        let mut blk = VirtioBlk::new_read_only(64 * 1024, false);
+        assert!(blk.read_only);
+        assert_eq!(blk.offered_features_low() & VIRTIO_BLK_F_RO, VIRTIO_BLK_F_RO);
+        assert_eq!(blk.offered_features_low() & VIRTIO_BLK_F_FLUSH, 0);
+
+        let mut ram = Mapping::anonymous(128 * 1024).unwrap();
+        blk.write_mmio_ro(REG_DRIVER_FEATURES_SEL, 0, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(
+            REG_DRIVER_FEATURES,
+            OFFERED_RO_FEATURES_LOW,
+            &ro,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        blk.write_mmio_ro(REG_DRIVER_FEATURES_SEL, 1, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(
+            REG_DRIVER_FEATURES,
+            VIRTIO_F_VERSION_1_HIGH,
+            &ro,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        blk.write_mmio_ro(REG_STATUS, 0x0f, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(REG_QUEUE_SEL, 0, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(REG_QUEUE_NUM, 8, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(REG_QUEUE_DESC_LOW, 0x1000, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(REG_QUEUE_DRIVER_LOW, 0x2000, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(REG_QUEUE_DEVICE_LOW, 0x3000, &ro, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio_ro(REG_QUEUE_READY, 1, &ro, 0, &mut ram)
+            .unwrap();
+
+        // 1. GET_ID returns ROOT_DEVICE_SERIAL ("falsim-root").
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_GET_ID.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x5000, 21, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+        let outcome = blk
+            .write_mmio_ro(REG_QUEUE_NOTIFY, 0, &ro, 0, &mut ram)
+            .unwrap();
+        assert_eq!(outcome.delay_ns, 0);
+        assert_eq!(&ram.as_slice()[0x5000..0x5000 + ROOT_DEVICE_SERIAL.len()], ROOT_DEVICE_SERIAL);
+        assert_eq!(ram.as_slice()[0x5014], VIRTIO_BLK_S_OK);
+
+        // 2. IN sector 2 reads EROFS magic at offset 1024 with zero delay.
+        hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        hdr[8..16].copy_from_slice(&2u64.to_le_bytes());
+        ram.as_mut_slice()[0x4100..0x4110].copy_from_slice(&hdr);
+        write_desc(&mut ram, 0x1000, 2, 0x4100, 16, VRING_DESC_F_NEXT, 3);
+        write_desc(&mut ram, 0x1000, 3, 0x6000, 512, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE, 4);
+        write_desc(&mut ram, 0x1000, 4, 0x6200, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 2);
+        let outcome = blk
+            .write_mmio_ro(REG_QUEUE_NOTIFY, 0, &ro, 0, &mut ram)
+            .unwrap();
+        assert_eq!(outcome.delay_ns, 0);
+        assert_eq!(
+            u32::from_le_bytes(ram.as_slice()[0x6000..0x6004].try_into().unwrap()),
+            0xE0F5_E1E2
+        );
+        assert_eq!(ram.as_slice()[0x6200], VIRTIO_BLK_S_OK);
+
+        // 3. OUT is rejected with VIRTIO_BLK_S_IOERR.
+        hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        ram.as_mut_slice()[0x4200..0x4210].copy_from_slice(&hdr);
+        write_desc(&mut ram, 0x1000, 5, 0x4200, 16, VRING_DESC_F_NEXT, 6);
+        write_desc(&mut ram, 0x1000, 6, 0x7000, 512, VRING_DESC_F_NEXT, 7);
+        write_desc(&mut ram, 0x1000, 7, 0x7200, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 2, 5);
+        blk.write_mmio_ro(REG_QUEUE_NOTIFY, 0, &ro, 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x7200], VIRTIO_BLK_S_IOERR);
+
+        // 4. Snapshot validates for read-only and rejects as writable (and vice versa).
+        let snap = blk.snapshot();
+        assert!(snap.validate_features_for(false, true).is_ok());
+        assert!(snap.validate_features_for(false, false).is_err());
     }
 }

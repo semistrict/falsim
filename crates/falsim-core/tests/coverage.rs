@@ -110,6 +110,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
             root: Some(root.to_path_buf()),
+            root_hash: None,
             image: None,
             build: None,
             packages: Vec::new(),
