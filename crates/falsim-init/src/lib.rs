@@ -49,7 +49,16 @@ pub enum Mark {
     /// writes init's marks after this one, because the system takes PID 1.
     /// Only PID 1 can name it, and only once.
     Helper { pid: u32 },
+    /// Kernel boot, devices, network, and rootfs are ready, right before
+    /// mounting the persistent block disk and starting the job. Emitted only
+    /// when booted with [`PRE_MOUNT_CMDLINE_FLAG`] for fast crash-restarts.
+    PreMount,
 }
+
+/// Kernel command-line token asking `falsim-init` to emit [`Mark::PreMount`]
+/// right before mounting the persistent block disk and flushing its kernel
+/// page cache (`BLKFLSBUF`) on wakeup.
+pub const PRE_MOUNT_CMDLINE_FLAG: &str = "falsim.pre_mount=1";
 
 /// What every mark starts with, so that no other line a program writes is
 /// taken for one.
@@ -74,6 +83,7 @@ const INSPECT_BEGIN_MARK: &str = "inspect-begin";
 const INSPECT_END_MARK: &str = "inspect-end";
 const PROBE_MARK: &str = "probe";
 const HELPER_MARK: &str = "helper";
+const PRE_MOUNT_MARK: &str = "pre-mount";
 
 impl Mark {
     /// The mark a write to /dev/falsim holds, if it is one of these.
@@ -103,6 +113,7 @@ impl Mark {
             (HELPER_MARK, Some(pid)) => Some(Mark::Helper {
                 pid: pid.parse().ok()?,
             }),
+            (PRE_MOUNT_MARK, None) => Some(Mark::PreMount),
             _ => None,
         }
     }
@@ -120,6 +131,7 @@ impl std::fmt::Display for Mark {
             }
             Mark::Probe(probe) => write!(f, "{MARK_PREFIX}{PROBE_MARK} {}", probe.name()),
             Mark::Helper { pid } => write!(f, "{MARK_PREFIX}{HELPER_MARK} {pid}"),
+            Mark::PreMount => write!(f, "{MARK_PREFIX}{PRE_MOUNT_MARK}"),
         }
     }
 }
@@ -1046,6 +1058,7 @@ mod tests {
             Mark::InspectBegin,
             Mark::InspectEnd(InspectStatus::NotFound),
             Mark::Helper { pid: 34 },
+            Mark::PreMount,
         ]
         .into_iter()
         .chain(Probe::ALL.map(Mark::Probe));
@@ -1065,6 +1078,7 @@ mod tests {
             "falsim-probe loads",
             "falsim-helper",
             "falsim-helper -1",
+            "falsim-pre-mount extra",
             "build",
             "",
         ] {

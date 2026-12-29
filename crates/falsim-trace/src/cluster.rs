@@ -414,6 +414,11 @@ pub struct ClusterNodeManifest {
     /// replayed guests negotiate the exact feature bits they were recorded with.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtio_fast_path: bool,
+    /// Whether `FaultKind::Restart` reuses a per-node post-boot pre-mount
+    /// checkpoint instead of cold-booting Linux from entry point 0. False for
+    /// legacy recordings so replayed clusters keep cold-boot restarts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fast_restart: bool,
     pub spec: Spec,
 }
 

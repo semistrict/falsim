@@ -936,6 +936,7 @@ impl Machine {
             self.checkpoints.since.insert(p as u32);
             self.dev.keyframe_dirty_pages.insert(p);
         }
+        self.checkpoints.dirty_log_synced = false;
         self.dirty_log = DirtyLog::On;
         self.dev.dirty_log_enabled = true;
         Ok(true)
@@ -2421,7 +2422,7 @@ impl Machine {
         Ok(())
     }
 
-    fn inject(&mut self, reasons: u32) -> Result<bool> {
+    pub(crate) fn inject(&mut self, reasons: u32) -> Result<bool> {
         let Some(shared) = self.dev.shared else {
             return Ok(false);
         };
@@ -2528,6 +2529,7 @@ mod tests {
             virtio_devices_v2: false,
             fast_cluster_exits: false,
             virtio_fast_path: false,
+            fast_restart: false,
         }
     }
 

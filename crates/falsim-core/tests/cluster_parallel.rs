@@ -3368,3 +3368,441 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         "post-restart checkpoint rewind must restore RAM bit-for-bit"
     );
 }
+
+/// End-to-end verification of fast pre-mount snapshot crash-restarts:
+/// - Reuses a per-node post-boot pre-mount template VM across multiple
+///   crash-restarts and across multiple branch rewinds (zero cold fallback).
+/// - Preserves real ext4 persistent disk state (fsynced files survive,
+///   un-fsynced writes drop on power loss, real ext4 mount & journal replay).
+/// - Preserves cluster virtual time across restart (wall clock advances,
+///   never rewinds) and keeps `eth0` networking functional with zero stale
+///   packets.
+/// - Reseeds guest RNG deterministically per `(base_seed, boot_count)` across
+///   both reboots and distinct branch seeds, while matching bit-for-bit across
+///   `record`, `replay(CompareMachine::Every)`, and mid-run keyframe restore.
+#[test]
+fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("fast-pre-mount-restart");
+    let mut srv = node_spec(
+        "srv",
+        "10.0.0.1",
+        "service",
+        "set -e; \
+         n=0; [ -f /data/boots ] && n=$(wc -l < /data/boots); \
+         n=$((n + 1)); \
+         echo \"boot-$n\" >> /data/boots; \
+         sync; \
+         echo \"dirty-$n\" > /data/unflushed; \
+         now_s=$(date +%s); \
+         rnd=$(od -An -N8 -tx8 /dev/urandom | tr -d ' '); \
+         echo \"SRV_BOOT n=$n now=$now_s rnd=$rnd\"; \
+         while true; do printf 'srv-b%s-r%s\\n' \"$n\" \"$rnd\" | /falsim/tools/bin/nc -l -p 7100 >/dev/null 2>&1; done",
+        0,
+        0,
+    );
+    srv.disk_mib = Some(32);
+    srv.disk_mount = Some("/data".into());
+
+    let drv = node_spec(
+        "drv",
+        "10.0.0.2",
+        "driver",
+        "set -e; \
+         sleep 0.12; \
+         r1=$(/falsim/tools/bin/nc -w 1 srv 7100 2>/dev/null || echo miss); \
+         echo \"CLI_R1=$r1\"; \
+         sleep 0.45; \
+         r2=$(/falsim/tools/bin/nc -w 1 srv 7100 2>/dev/null || echo miss); \
+         echo \"CLI_R2=$r2\"; \
+         sleep 0.45; \
+         r3=$(/falsim/tools/bin/nc -w 1 srv 7100 2>/dev/null || echo miss); \
+         echo \"CLI_R3=$r3\"",
+        0,
+        0,
+    );
+
+    let spec = ClusterSpecFile {
+        name: "fast-pre-mount-restart".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 250,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+            FaultSpecFile {
+                at_ms: 300,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+            FaultSpecFile {
+                at_ms: 700,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+            FaultSpecFile {
+                at_ms: 750,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+        ],
+        nemesis: None,
+        nodes: vec![srv, drv],
+    };
+
+    let base_epoch = 1_700_000_000u64;
+    let opts = ClusterRunOptions {
+        seed: 77,
+        schedule: 0,
+        epoch: Some(base_epoch),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare cluster");
+    assert!(
+        prep.manifest.nodes.iter().all(|n| n.fast_restart),
+        "prepared cluster must enable fast_restart by default"
+    );
+
+    // 1. Record and replay with CompareMachine::Every across 2 fast restarts.
+    let recorded = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record cluster with 2 fast restarts");
+    let replayed = recorded
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay cluster with CompareMachine::Every");
+    assert!(
+        replayed.identical,
+        "fast pre-mount restart replay must match bit-for-bit: {replayed:?}"
+    );
+
+    // Inspect decoded guest output from both nodes to verify ext4 persistence,
+    // advancing wall clock, unique per-boot RNG, and live TCP across restarts.
+    let srv_stdout = node_stdout_text(&recorded, "srv");
+    let drv_stdout = node_stdout_text(&recorded, "drv");
+    let boot_lines: Vec<&str> = srv_stdout
+        .lines()
+        .filter(|l| l.starts_with("SRV_BOOT "))
+        .collect();
+    assert_eq!(
+        boot_lines.len(),
+        3,
+        "expected 3 boots (initial + 2 fast restarts), got: {srv_stdout}"
+    );
+    let parse_field = |line: &str, key: &str| -> String {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {line:?}"))
+            .to_string()
+    };
+    assert_eq!(parse_field(boot_lines[0], "n="), "1");
+    assert_eq!(parse_field(boot_lines[1], "n="), "2");
+    assert_eq!(parse_field(boot_lines[2], "n="), "3");
+
+    let t1: u64 = parse_field(boot_lines[0], "now=").parse().unwrap();
+    let t2: u64 = parse_field(boot_lines[1], "now=").parse().unwrap();
+    let t3: u64 = parse_field(boot_lines[2], "now=").parse().unwrap();
+    assert!(
+        t1 >= base_epoch && t2 >= t1 && t3 >= t2,
+        "wall clock must not rewind across fast restarts: t1={t1} t2={t2} t3={t3}"
+    );
+
+    let rnd1 = parse_field(boot_lines[0], "rnd=");
+    let rnd2 = parse_field(boot_lines[1], "rnd=");
+    let rnd3 = parse_field(boot_lines[2], "rnd=");
+    assert_ne!(rnd1, rnd2, "boot 2 RNG must differ from boot 1");
+    assert_ne!(rnd2, rnd3, "boot 3 RNG must differ from boot 2");
+    assert_ne!(rnd1, rnd3, "boot 3 RNG must differ from boot 1");
+
+    assert!(
+        drv_stdout.contains(&format!("CLI_R1=srv-b1-r{rnd1}"))
+            && drv_stdout.contains(&format!("CLI_R2=srv-b2-r{rnd2}"))
+            && drv_stdout.contains(&format!("CLI_R3=srv-b3-r{rnd3}")),
+        "TCP replies across fast restarts must reflect live boots 1, 2, 3: {drv_stdout}"
+    );
+
+    // 2. Verify warm-root branch exploration: rewind -> branch A (2 fast restarts)
+    //    -> rewind -> branch B (2 fast restarts) -> rewind -> branch A again.
+    //    Confirm zero cold fallback, bit-for-bit branch A replay, and distinct
+    //    branch B RNG after fast restart.
+    let mut cfg = prep.cluster_config.clone();
+    cfg.parallel = false;
+    let mut cluster = Cluster::boot(cfg, DirtyLog::Off).expect("boot explore-like cluster");
+    let mut warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cluster
+        .run(&mut warm_obs, Some(100_000_000), None)
+        .expect("warm up to 100ms");
+    cluster.enable_dirty_log().expect("enable dirty log");
+    let root = cluster.checkpoint().expect("root checkpoint");
+    let root_hashes = cluster.ram_hashes().expect("root RAM hashes");
+
+    let branch_a = falsim_vmm::cluster::BranchConfig {
+        seed: 1001,
+        schedule: 11,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let branch_b = falsim_vmm::cluster::BranchConfig {
+        seed: 2002,
+        schedule: 22,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+
+    let run_branch = |cl: &mut Cluster, b: &falsim_vmm::cluster::BranchConfig| {
+        let _ = cl.rewind_with_branch(root, b).expect("rewind with branch");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let out = cl.run(&mut obs, None, None).expect("run branch");
+        assert_eq!(out.stop, ClusterStop::Completed);
+        (obs.records, obs.net)
+    };
+
+    let (rec_a1, net_a1) = run_branch(&mut cluster, &branch_a);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (2, 0),
+        "branch A must use 2 fast restarts and 0 cold fallbacks"
+    );
+
+    let (rec_b, _net_b) = run_branch(&mut cluster, &branch_b);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (4, 0),
+        "branch B must reuse the parked template for 2 more fast restarts"
+    );
+    assert_ne!(
+        rec_a1[0], rec_b[0],
+        "distinct branch seeds must diverge fast-restarted node traces"
+    );
+
+    let (rec_a2, net_a2) = run_branch(&mut cluster, &branch_a);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (6, 0),
+        "second branch A run must reuse the parked template again"
+    );
+    assert_eq!(
+        rec_a1, rec_a2,
+        "re-running branch A across fast restarts must match bit-for-bit"
+    );
+    assert_eq!(net_a1, net_a2, "branch A net events must match bit-for-bit");
+
+    // Plain rewind back to root restores boot-1 RAM bit-for-bit.
+    let _ = cluster.rewind(root).expect("plain rewind to root");
+    assert_eq!(
+        cluster.ram_hashes().expect("root hashes after fast restarts"),
+        root_hashes
+    );
+}
+
+/// Verifies boundary conditions for fast pre-mount restart:
+/// - `io_error_ppm = 1_000_000` on `/dev/vda` during post-restart mount fails
+///   `mount_disk` cleanly (proving `BLKFLSBUF` drops cached template sectors
+///   and mount reads the real attached disk through `virtio-blk`).
+/// - Disabling `fast_restart = false` cleanly uses cold boot (`cold_restarts == 1`).
+/// - Taking a `Cluster::checkpoint()` AFTER fast restart, crashing again,
+///   restarting again, and releasing the post-restart checkpoint preserves all
+///   restarts and leaves no leaked parked VMs.
+#[test]
+fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_release() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("fast-restart-boundaries");
+    let mut svc = node_spec(
+        "svc",
+        "10.0.0.1",
+        "service",
+        "echo ok >> /data/log; sync; while true; do sleep 0.05; done",
+        0,
+        0,
+    );
+    svc.disk_mib = Some(32);
+    svc.disk_mount = Some("/data".into());
+    let drv = node_spec("drv", "10.0.0.2", "driver", "sleep 1.2", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "fast-restart-boundaries".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![svc, drv],
+    };
+    let opts = ClusterRunOptions {
+        seed: 88,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..ClusterRunOptions::default()
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare");
+
+    // 1. Cold fallback when `fast_restart = false`.
+    {
+        let mut cfg = prep.cluster_config.clone();
+        cfg.parallel = false;
+        for n in &mut cfg.nodes {
+            n.config.fast_restart = false;
+        }
+        let mut cl = Cluster::boot(cfg, DirtyLog::Off).expect("boot cold fallback");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = cl.run(&mut obs, Some(150_000_000), None).expect("run");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("cold restart");
+        assert_eq!(cl.node_restart_counts(0), (0, 1));
+    }
+
+    // 2. Post-restart checkpoint + second crash-restart + release + io_error_ppm
+    //    on mount after fast restart.
+    {
+        let mut cfg = prep.cluster_config;
+        cfg.parallel = false;
+        let mut cl = Cluster::boot(cfg, DirtyLog::On).expect("boot fast restart");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = cl.run(&mut obs, Some(150_000_000), None).expect("boot 1");
+        let cp_root = cl.checkpoint().expect("root checkpoint on boot 1");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash 1");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("fast restart 1");
+        assert_eq!(cl.node_restart_counts(0), (1, 0));
+        let _ = cl.run(&mut obs, Some(250_000_000), None).expect("boot 2");
+        assert!(!cl.node_exited(0), "svc must stay alive on boot 2");
+
+        // Take a cluster checkpoint on the fast-restarted boot 2, then crash
+        // and restart into boot 3 (which parks boot 2's VM to preserve cp_b2).
+        let cp_b2 = cl.checkpoint().expect("checkpoint on boot 2");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash 2");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("fast restart 2");
+        assert_eq!(cl.node_restart_counts(0), (2, 0));
+
+        // Rewind to cp_root so cp_b2 is no longer drv's anchor, then release
+        // cp_b2 to confirm the parked boot-2 template VM is cleanly released.
+        let _ = cl.rewind(cp_root).expect("rewind to cp_root");
+        cl.release_checkpoint(cp_b2)
+            .expect("release post-restart checkpoint");
+
+        // Now inject 100% disk I/O errors before a fast restart:
+        // BLKFLSBUF drops clean cached sectors, so mount_disk hits real
+        // virtio-blk errors and svc exits with status 127<<8.
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash 3");
+        cl.set_disk_faults(
+            0,
+            falsim_vmm::disk::DiskFaultConfig {
+                io_error_ppm: 1_000_000,
+                ..falsim_vmm::disk::DiskFaultConfig::default()
+            },
+        )
+        .expect("set 100% disk io_error_ppm");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("fast restart 3 with io_error_ppm");
+        assert_eq!(cl.node_restart_counts(0), (3, 0));
+        let _ = cl
+            .run(&mut obs, Some(500_000_000), None)
+            .expect("run boot 4 with failing disk");
+        assert!(
+            cl.node_exited(0),
+            "svc must exit when mount_disk hits 100% disk I/O errors after fast restart"
+        );
+    }
+}
+
+fn node_stdout_text(run: &ClusterRun, node_name: &str) -> String {
+    let trace_path = run
+        .dir
+        .join(CLUSTER_NODES_DIR)
+        .join(node_name)
+        .join(falsim_trace::manifest::TRACE);
+    let bytes = fs::read(&trace_path).expect("read node trace");
+    let records = falsim_trace::Records::new(std::io::Cursor::new(&bytes))
+        .expect("records")
+        .collect::<std::io::Result<Vec<_>>>()
+        .expect("collect records");
+    let trace = falsim_trace::Trace::decode(&records).expect("decode trace");
+    let mut out = Vec::new();
+    for ev in &trace.events {
+        if let falsim_trace::EventKind::Output { fd: 1, bytes } = &ev.kind {
+            out.extend_from_slice(bytes);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

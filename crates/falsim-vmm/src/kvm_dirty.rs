@@ -63,6 +63,35 @@ pub(crate) fn enable_manual_dirty_log_protect(vm: &VmFd) -> ManualDirtyLogCaps {
     }
 }
 
+/// Extracts set bit indices from a 4 KiB-page KVM dirty bitmap word-at-a-time
+/// using `trailing_zeros()`, skipping empty 256 KiB chunks in one check.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn collect_dirty_pages_4k(
+    dirty: &[u64],
+    num_pages: usize,
+    first_page: usize,
+    out: &mut Vec<usize>,
+) {
+    for (wi, &word) in dirty.iter().enumerate() {
+        let mut w = word;
+        if w == 0 {
+            continue;
+        }
+        let base = wi * 64;
+        if base >= num_pages {
+            break;
+        }
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let idx = base + tz;
+            if idx < num_pages {
+                out.push(first_page + idx);
+            }
+            w &= w - 1;
+        }
+    }
+}
+
 /// Clears and write-protects the host pages whose bits are set in `bitmap`
 /// (one bit per host page relative to the start of `slot`). Returns `Ok(true)`
 /// if any page bit was cleared.

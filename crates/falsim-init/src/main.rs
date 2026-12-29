@@ -17,10 +17,10 @@ use std::process::{Command, Stdio};
 
 use falsim_init::{
     IMAGE_ROOT, INSPECT_ARG, InspectRequest, InspectStatus, JOB_PATH, Job, Listed, ListedAll,
-    ListedKind, Listing, MAX_LISTED, MAX_TREE_NAME, Mark, NetConfig, Output, Placement, Probe,
-    RESIZE_ESCAPE, RESIZE_LEN, RESIZE_TAG, RUNNING_ENV, Root, SECTION_MAPS, SECTION_PID,
-    SELFTEST_ARG, Sandbox, TreeEntry, UID_RANGE_COUNT, UID_RANGE_FIRST, nar_hash, placement,
-    section_header,
+    ListedKind, Listing, MAX_LISTED, MAX_TREE_NAME, Mark, NetConfig, Output,
+    PRE_MOUNT_CMDLINE_FLAG, Placement, Probe, RESIZE_ESCAPE, RESIZE_LEN, RESIZE_TAG, RUNNING_ENV,
+    Root, SECTION_MAPS, SECTION_PID, SELFTEST_ARG, Sandbox, TreeEntry, UID_RANGE_COUNT,
+    UID_RANGE_FIRST, nar_hash, placement, section_header,
 };
 
 /// The image the monitor maps as persistent memory.
@@ -208,6 +208,16 @@ fn run() -> Result<()> {
     };
 
     let (uid, gid) = job.host_ids();
+    if pre_mount_checkpoint_enabled() {
+        if job.disk_mount.is_some() {
+            let disk_dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
+            if disk_dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+                let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+            }
+        }
+        mark(&Mark::PreMount);
+        flush_block_cache();
+    }
     if let Some(mount_point) = &job.disk_mount {
         mount_disk(root, mount_point, uid, gid)?;
     }
@@ -2234,12 +2244,38 @@ fn open_terminal(path: &str, job: &Job) -> Result<File> {
     Ok(file)
 }
 
-/// Writes a mark to the timeline. Best effort.
 /// Writes `mark` to /dev/falsim in one write, which the device records as
 /// one mark.
 fn mark(mark: &Mark) {
     if let Ok(mut f) = open_device(MARK_DEVICE) {
         let _ = f.write_all(mark.to_string().as_bytes());
+    }
+}
+
+/// Returns `true` when the monitor booted this VM with
+/// [`PRE_MOUNT_CMDLINE_FLAG`] to capture a reusable pre-mount checkpoint.
+fn pre_mount_checkpoint_enabled() -> bool {
+    fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|tok| tok == PRE_MOUNT_CMDLINE_FLAG))
+        .unwrap_or(false)
+}
+
+/// Drops any clean block-device page-cache sectors read during kernel
+/// partition probing so a post-crash persistent disk attached at wakeup is
+/// read fresh from the hypervisor.
+fn flush_block_cache() {
+    use std::os::fd::AsRawFd;
+
+    let dev_path = if Path::new(VIRTIO_DISK_DEVICE).exists() {
+        VIRTIO_DISK_DEVICE
+    } else if Path::new(DISK_DEVICE).exists() {
+        DISK_DEVICE
+    } else {
+        return;
+    };
+    if let Ok(dev) = File::open(dev_path) {
+        // SAFETY: an ioctl without arguments on an open block device.
+        unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as libc::Ioctl, 0) };
     }
 }
 

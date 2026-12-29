@@ -377,6 +377,17 @@ pub fn cluster_parallel_enabled() -> bool {
     )
 }
 
+/// Whether fast pre-mount checkpoint restarts are enabled for newly prepared
+/// clusters (defaults to `true`; set `FALSIM_FAST_RESTART=0` to force cold
+/// Linux boot on `FaultKind::Restart`). Persisted into the cluster manifest so
+/// replay always matches the recorded setting regardless of environment.
+pub fn fast_restart_enabled() -> bool {
+    !matches!(
+        std::env::var("FALSIM_FAST_RESTART").as_deref(),
+        Ok("0" | "false" | "no" | "off")
+    )
+}
+
 /// Options controlling how a cluster spec is resolved and executed.
 #[derive(Clone, Debug)]
 pub struct ClusterRunOptions {
@@ -2501,6 +2512,7 @@ pub fn prepare_cluster(
             virtio_devices_v2: true,
             fast_cluster_exits: opts.clock == ClockSource::Exits,
             virtio_fast_path: true,
+            fast_restart: fast_restart_enabled(),
             spec,
         });
         let cfg = node_machine_config(
@@ -2645,6 +2657,9 @@ pub(crate) fn compute_cluster_id(
         if n.virtio_fast_path {
             hasher.update(b"virtio_fast_path=1");
         }
+        if n.fast_restart {
+            hasher.update(b"fast_restart=1");
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -2730,6 +2745,7 @@ fn node_machine_config(
     cfg.virtio_devices_v2 = n.virtio_devices_v2;
     cfg.fast_cluster_exits = n.fast_cluster_exits;
     cfg.virtio_fast_path = n.virtio_fast_path;
+    cfg.fast_restart = n.fast_restart;
     Ok(cfg)
 }
 
@@ -7984,28 +8000,34 @@ mod keyframe_file_tests {
         legacy_nodes[0].virtio_devices_v2 = false;
         legacy_nodes[0].fast_cluster_exits = false;
         legacy_nodes[0].virtio_fast_path = false;
+        legacy_nodes[0].fast_restart = false;
         let mut cov_nodes = prepared.manifest.nodes.clone();
         cov_nodes[0].coverage = true;
         cov_nodes[0].virtio_devices = false;
         cov_nodes[0].virtio_devices_v2 = false;
         cov_nodes[0].fast_cluster_exits = false;
         cov_nodes[0].virtio_fast_path = false;
+        cov_nodes[0].fast_restart = false;
         let mut virtio_v1_nodes = prepared.manifest.nodes.clone();
         virtio_v1_nodes[0].coverage = true;
         virtio_v1_nodes[0].virtio_devices = true;
         virtio_v1_nodes[0].virtio_devices_v2 = false;
         virtio_v1_nodes[0].fast_cluster_exits = false;
         virtio_v1_nodes[0].virtio_fast_path = false;
+        virtio_v1_nodes[0].fast_restart = false;
         let mut virtio_nodes = prepared.manifest.nodes.clone();
         virtio_nodes[0].coverage = true;
         virtio_nodes[0].virtio_devices = true;
         virtio_nodes[0].virtio_devices_v2 = true;
         virtio_nodes[0].fast_cluster_exits = false;
         virtio_nodes[0].virtio_fast_path = false;
+        virtio_nodes[0].fast_restart = false;
         let mut fast_exits_nodes = virtio_nodes.clone();
         fast_exits_nodes[0].fast_cluster_exits = true;
         let mut virtio_fast_nodes = fast_exits_nodes.clone();
         virtio_fast_nodes[0].virtio_fast_path = true;
+        let mut fast_restart_nodes = virtio_fast_nodes.clone();
+        fast_restart_nodes[0].fast_restart = true;
 
         let id_legacy = compute_cluster_id(
             &legacy_nodes,
@@ -8049,6 +8071,13 @@ mod keyframe_file_tests {
             prepared.manifest.max_virtual_ns,
             prepared.manifest.slice_ns,
         );
+        let id_fast_restart = compute_cluster_id(
+            &fast_restart_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
         let mut nested_nodes = virtio_fast_nodes.clone();
         nested_nodes[0].nested_kvm = true;
         let id_legacy_nested = compute_cluster_id(
@@ -8080,6 +8109,20 @@ mod keyframe_file_tests {
         assert_ne!(
             id_fast_exits, id_virtio_fast,
             "virtio_fast_path cluster must have distinct ID"
+        );
+        assert_ne!(
+            id_virtio_fast, id_fast_restart,
+            "fast_restart cluster must have distinct ID"
+        );
+        assert_eq!(
+            falsim_vmm::checkpoint::PRE_MOUNT_CMDLINE_FLAG,
+            falsim_init::PRE_MOUNT_CMDLINE_FLAG,
+            "VMM and guest init must agree on pre-mount cmdline flag"
+        );
+        assert_eq!(
+            falsim_init::Mark::PreMount.to_string(),
+            "falsim-pre-mount",
+            "VMM pre-mount mark parser must match falsim-init Display"
         );
         assert_ne!(
             id_virtio_fast, id_legacy_nested,
