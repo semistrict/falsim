@@ -1,59 +1,77 @@
-# Builds and publishes GitHub release archives for Linux (x86_64, aarch64) and
-# macOS Apple Silicon (aarch64, Developer ID signed and notarized when Apple
-# secrets are configured) for a version tag such as v0.2.0 matching VERSION.
+# Builds and publishes GitHub releases:
+# - On push to main: immutable Linux (x86_64, aarch64) prereleases tagged
+#   sha-<short12> with flat binaries, guest kernel/initrd, tarballs,
+#   SHA256SUMS, and manifest.json (never marked latest; skips debug and macOS).
+# - On v* tags: full Linux (x86_64, aarch64), kernel debug symbols, and macOS
+#   Apple Silicon (aarch64, Developer ID signed and notarized when Apple
+#   secrets are configured) releases matching VERSION, plus npm publishing.
 name: release
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Build mode: snapshot (Linux amd64+arm64 sha-<12> prerelease) or release (full Linux+macOS v<VERSION>)"
+        type: choice
+        options:
+          - snapshot
+          - release
+        default: snapshot
       publish:
         description: Publish a GitHub release (off builds and verifies artifacts only)
         type: boolean
         default: false
       tag:
-        description: Release tag name when publish is true (defaults to v<VERSION>)
+        description: Release tag override when publish is true (defaults to sha-<12> for snapshot, v<VERSION> for release)
         type: string
         default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   check-version:
-    name: Check release version
+    name: Plan release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      mode: ${{ steps.meta.outputs.mode }}
       version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
       tag: ${{ steps.meta.outputs.tag }}
       publish: ${{ steps.meta.outputs.publish }}
+      build_debug: ${{ steps.meta.outputs.build_debug }}
+      build_macos: ${{ steps.meta.outputs.build_macos }}
+      publish_npm: ${{ steps.meta.outputs.publish_npm }}
     steps:
       - uses: actions/checkout@v4
 
       - id: meta
-        name: Validate version and tag
+        name: Validate version, mode, and tag
         env:
+          INPUT_MODE: ${{ inputs.mode }}
           INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          version=$(tr -d '\r\n' < VERSION)
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag="$GITHUB_REF_NAME"
-            publish="true"
-            if [[ "${tag#v}" != "$version" ]]; then
-              echo "tag $tag does not match VERSION ($version)" >&2
-              exit 1
-            fi
-          else
-            tag="${INPUT_TAG:-v$version}"
-            publish="${INPUT_PUBLISH:-false}"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          python3 tools/publish_release.py plan \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --ref-type "$GITHUB_REF_TYPE" \
+            --ref-name "$GITHUB_REF_NAME" \
+            --sha "$GITHUB_SHA" \
+            --version-file VERSION \
+            --input-mode "${INPUT_MODE:-}" \
+            --input-publish "${INPUT_PUBLISH:-}" \
+            --input-tag "${INPUT_TAG:-}" \
+            --github-output "$GITHUB_OUTPUT"
 
   linux-x86_64:
     name: Build Linux (x86_64)
@@ -65,8 +83,16 @@ jobs:
 
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          set -euo pipefail
+          pids=()
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift; do
+            sudo rm -rf "$dir" &
+            pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
           df -h /
 
       - uses: cachix/install-nix-action@v31
@@ -78,14 +104,21 @@ jobs:
         with:
           name: falsim
           authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
+          skipPush: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != true }}
 
       - name: Build Linux x86_64 release assets
+        env:
+          BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
         run: |
           set -euo pipefail
           nix build -L .#release -o cli
-          nix build -L .#release-debug -o debug
+          if [[ "$BUILD_DEBUG" == "true" ]]; then
+            nix build -L .#release-debug -o debug
+          fi
 
       - name: Smoke-test Linux x86_64 release archive
+        env:
+          SHORT_COMMIT: ${{ needs.check-version.outputs.short_commit }}
         run: |
           set -euo pipefail
           archive="cli/falsim-x86_64-linux.tar.gz"
@@ -93,9 +126,28 @@ jobs:
           mkdir -p "$smoke/root"
           echo "ok" > "$smoke/root/ok.txt"
           tar -xzf "$archive" -C "$smoke"
-          "$smoke/falsim-x86_64-linux/bin/falsim" --version
-          test -f "$smoke/falsim-x86_64-linux/share/falsim/vmlinux"
-          test -f "$smoke/falsim-x86_64-linux/share/falsim/initrd"
+          launcher_ver=$("$smoke/falsim-x86_64-linux/bin/falsim" --version)
+          direct_ver=$("$smoke/falsim-x86_64-linux/libexec/falsim" --version)
+          echo "$launcher_ver"
+          if [[ "$launcher_ver" != "$direct_ver" ]]; then
+            echo "launcher and static binary versions differ: '$launcher_ver' vs '$direct_ver'" >&2
+            exit 1
+          fi
+          case "$launcher_ver" in
+            *"-dirty"*)
+              echo "unexpected dirty version string: $launcher_ver" >&2
+              exit 1
+              ;;
+            *"$SHORT_COMMIT"*)
+              ;;
+            *)
+              echo "expected commit $SHORT_COMMIT in version string: $launcher_ver" >&2
+              exit 1
+              ;;
+          esac
+          test -s "$smoke/falsim-x86_64-linux/libexec/falsim"
+          test -s "$smoke/falsim-x86_64-linux/share/falsim/vmlinux"
+          test -s "$smoke/falsim-x86_64-linux/share/falsim/initrd"
           "$smoke/falsim-x86_64-linux/libexec/falsim-tools/mkfs.erofs" \
             --quiet --all-root --ignore-mtime -x-1 -zlz4 -T1 \
             -U00000000-0000-0000-0000-000000000000 \
@@ -108,10 +160,15 @@ jobs:
           fi
 
       - name: Stage Linux x86_64 release artifacts
+        env:
+          BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp -L cli/falsim-x86_64-linux.tar.gz debug/falsim-debug-x86_64-linux.tar.gz dist/
+          cp -L cli/falsim-x86_64-linux.tar.gz dist/
+          if [[ "$BUILD_DEBUG" == "true" ]]; then
+            cp -L debug/falsim-debug-x86_64-linux.tar.gz dist/
+          fi
           smoke="$RUNNER_TEMP/smoke-x86_64-linux/falsim-x86_64-linux"
           cp -L "$smoke/libexec/falsim" dist/falsim-linux-amd64
           cp -L "$smoke/share/falsim/vmlinux" dist/vmlinux-linux-amd64
@@ -122,6 +179,7 @@ jobs:
         with:
           name: release-x86_64-linux
           path: dist/*
+          retention-days: 7
           if-no-files-found: error
 
   linux-aarch64:
@@ -134,8 +192,16 @@ jobs:
 
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          set -euo pipefail
+          pids=()
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift; do
+            sudo rm -rf "$dir" &
+            pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
           df -h /
 
       - uses: cachix/install-nix-action@v31
@@ -147,14 +213,21 @@ jobs:
         with:
           name: falsim
           authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
+          skipPush: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != true }}
 
       - name: Build Linux aarch64 release assets
+        env:
+          BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
         run: |
           set -euo pipefail
           nix build -L .#release -o cli
-          nix build -L .#release-debug -o debug
+          if [[ "$BUILD_DEBUG" == "true" ]]; then
+            nix build -L .#release-debug -o debug
+          fi
 
       - name: Smoke-test Linux aarch64 release archive
+        env:
+          SHORT_COMMIT: ${{ needs.check-version.outputs.short_commit }}
         run: |
           set -euo pipefail
           archive="cli/falsim-aarch64-linux.tar.gz"
@@ -162,9 +235,28 @@ jobs:
           mkdir -p "$smoke/root"
           echo "ok" > "$smoke/root/ok.txt"
           tar -xzf "$archive" -C "$smoke"
-          "$smoke/falsim-aarch64-linux/bin/falsim" --version
-          test -f "$smoke/falsim-aarch64-linux/share/falsim/Image"
-          test -f "$smoke/falsim-aarch64-linux/share/falsim/initrd"
+          launcher_ver=$("$smoke/falsim-aarch64-linux/bin/falsim" --version)
+          direct_ver=$("$smoke/falsim-aarch64-linux/libexec/falsim" --version)
+          echo "$launcher_ver"
+          if [[ "$launcher_ver" != "$direct_ver" ]]; then
+            echo "launcher and static binary versions differ: '$launcher_ver' vs '$direct_ver'" >&2
+            exit 1
+          fi
+          case "$launcher_ver" in
+            *"-dirty"*)
+              echo "unexpected dirty version string: $launcher_ver" >&2
+              exit 1
+              ;;
+            *"$SHORT_COMMIT"*)
+              ;;
+            *)
+              echo "expected commit $SHORT_COMMIT in version string: $launcher_ver" >&2
+              exit 1
+              ;;
+          esac
+          test -s "$smoke/falsim-aarch64-linux/libexec/falsim"
+          test -s "$smoke/falsim-aarch64-linux/share/falsim/Image"
+          test -s "$smoke/falsim-aarch64-linux/share/falsim/initrd"
           "$smoke/falsim-aarch64-linux/libexec/falsim-tools/mkfs.erofs" \
             --quiet --all-root --ignore-mtime -x-1 -zlz4 -T1 \
             -U00000000-0000-0000-0000-000000000000 \
@@ -177,10 +269,15 @@ jobs:
           fi
 
       - name: Stage Linux aarch64 release artifacts
+        env:
+          BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp -L cli/falsim-aarch64-linux.tar.gz debug/falsim-debug-aarch64-linux.tar.gz dist/
+          cp -L cli/falsim-aarch64-linux.tar.gz dist/
+          if [[ "$BUILD_DEBUG" == "true" ]]; then
+            cp -L debug/falsim-debug-aarch64-linux.tar.gz dist/
+          fi
           smoke="$RUNNER_TEMP/smoke-aarch64-linux/falsim-aarch64-linux"
           cp -L "$smoke/libexec/falsim" dist/falsim-linux-arm64
           cp -L "$smoke/share/falsim/Image" dist/Image-linux-arm64
@@ -191,11 +288,13 @@ jobs:
         with:
           name: release-aarch64-linux
           path: dist/*
+          retention-days: 7
           if-no-files-found: error
 
   macos-aarch64:
     name: Build macOS (aarch64)
     needs: [check-version, linux-aarch64]
+    if: needs.check-version.outputs.build_macos == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -302,99 +401,91 @@ jobs:
         with:
           name: release-aarch64-darwin
           path: dist/falsim-aarch64-darwin.tar.gz
+          retention-days: 7
           if-no-files-found: error
 
   publish:
     name: Publish GitHub release
     needs: [check-version, linux-x86_64, linux-aarch64, macos-aarch64]
-    if: needs.check-version.outputs.publish == 'true'
+    if: |
+      !cancelled() &&
+      needs.check-version.result == 'success' &&
+      needs.check-version.outputs.publish == 'true' &&
+      needs.linux-x86_64.result == 'success' &&
+      needs.linux-aarch64.result == 'success' &&
+      (needs.check-version.outputs.build_macos != 'true' || needs.macos-aarch64.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           merge-multiple: true
           path: release-assets
 
-      - name: Generate SHA256SUMS and checksums.json
-        working-directory: release-assets
+      - name: Generate SHA256SUMS, manifest, and release notes
+        env:
+          MODE: ${{ needs.check-version.outputs.mode }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          assets=(
-            falsim-aarch64-darwin.tar.gz
-            falsim-aarch64-linux.tar.gz
-            falsim-x86_64-linux.tar.gz
-            falsim-debug-aarch64-linux.tar.gz
-            falsim-debug-x86_64-linux.tar.gz
-            falsim-linux-amd64
-            vmlinux-linux-amd64
-            initrd-linux-amd64
-            falsim-linux-arm64
-            Image-linux-arm64
-            initrd-linux-arm64
-          )
-          sha256sum "${assets[@]}" > SHA256SUMS
-          cat SHA256SUMS
-          darwin_sha=$(sha256sum falsim-aarch64-darwin.tar.gz | awk '{print $1}')
-          linux_arm64_sha=$(sha256sum falsim-aarch64-linux.tar.gz | awk '{print $1}')
-          linux_x64_sha=$(sha256sum falsim-x86_64-linux.tar.gz | awk '{print $1}')
-          cat > checksums.json <<EOF
-          {
-            "falsim-aarch64-darwin.tar.gz": "${darwin_sha}",
-            "falsim-aarch64-linux.tar.gz": "${linux_arm64_sha}",
-            "falsim-x86_64-linux.tar.gz": "${linux_x64_sha}"
-          }
-          EOF
-          cat checksums.json
+          subject=$(git log -1 --format=%s)
+          notes_args=()
+          if [[ "$MODE" == "snapshot" ]]; then
+            notes_args=(--notes-out "$RUNNER_TEMP/release-notes.md")
+          fi
+          python3 tools/publish_release.py prepare \
+            --mode "$MODE" \
+            --assets-dir release-assets \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --repo "$GH_REPO" \
+            --subject "$subject" \
+            "${notes_args[@]}"
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.check-version.outputs.mode }}
           TAG: ${{ needs.check-version.outputs.tag }}
           VERSION: ${{ needs.check-version.outputs.version }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
         run: |
           set -euo pipefail
-          assets=(
-            release-assets/falsim-aarch64-darwin.tar.gz
-            release-assets/falsim-aarch64-linux.tar.gz
-            release-assets/falsim-x86_64-linux.tar.gz
-            release-assets/falsim-debug-aarch64-linux.tar.gz
-            release-assets/falsim-debug-x86_64-linux.tar.gz
-            release-assets/falsim-linux-amd64
-            release-assets/vmlinux-linux-amd64
-            release-assets/initrd-linux-amd64
-            release-assets/falsim-linux-arm64
-            release-assets/Image-linux-arm64
-            release-assets/initrd-linux-arm64
-            release-assets/SHA256SUMS
-            release-assets/checksums.json
-          )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" --clobber "${assets[@]}"
-          else
-            gh release create "$TAG" \
-              --draft \
-              --target "$GITHUB_SHA" \
-              --title "Falsim v${VERSION}" \
-              --generate-notes \
-              "${assets[@]}"
-            gh release edit "$TAG" --draft=false
+          notes_args=()
+          if [[ "$MODE" == "snapshot" ]]; then
+            notes_args=(--notes-file "$RUNNER_TEMP/release-notes.md")
           fi
+          python3 tools/publish_release.py publish \
+            --mode "$MODE" \
+            --repo "$GH_REPO" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --assets-dir release-assets \
+            "${notes_args[@]}"
 
       - uses: actions/upload-artifact@v4
+        if: needs.check-version.outputs.mode == 'release'
         with:
           name: release-checksums
           path: release-assets/checksums.json
+          retention-days: 7
           if-no-files-found: error
 
   publish-npm:
     name: Publish npm package
     needs: [check-version, publish]
-    if: needs.check-version.outputs.publish == 'true'
+    if: needs.check-version.outputs.publish_npm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

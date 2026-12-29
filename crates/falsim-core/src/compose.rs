@@ -197,12 +197,14 @@ fn parse_compose_str_with_profiles(
         stop_when: x_cluster.stop_when,
         max_virtual_ms: x_cluster.max_virtual_ms,
         slice_us: x_cluster.slice_us,
+        sched_fuzz_ppm: 0,
         packages: x_cluster.packages,
         network,
         faults: x_cluster.faults,
         nemesis: x_cluster.nemesis,
         corpus_in: x_cluster.corpus_in,
         corpus_out: x_cluster.corpus_out,
+        trigger_probes: Vec::new(),
         nodes,
     })
 }

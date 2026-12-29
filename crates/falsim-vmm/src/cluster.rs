@@ -260,6 +260,23 @@ pub trait ClusterObserver {
     ) -> bool {
         false
     }
+    /// Whether this observer inspects per-node guest syscall coverage after
+    /// each committed cluster round (used by `explore`'s `syscall:<name>`
+    /// trigger watcher without perturbing slice horizons or guest scheduling).
+    fn wants_syscall_round_watch(&self) -> bool {
+        false
+    }
+    /// Called after each committed node slice (including the final slice before
+    /// exit) when [`Self::wants_syscall_round_watch`] is `true`, stamped with
+    /// the exact committed `slice_ns` passed to [`Self::node_slice_time`].
+    fn on_round_syscalls(
+        &mut self,
+        _slice_ns: u64,
+        _node: usize,
+        _vm_gen: u64,
+        _syscall_clear_gen: u64,
+        _raw_syscalls: Option<&[u8]>,
+    ) {}
 }
 
 /// Serializable state of one node inside a [`ClusterKeyframe`].
@@ -328,6 +345,12 @@ pub struct ClusterKeyframe {
     /// keyframe time (persisted out-of-band as JSON in v11). Empty on legacy v3..v10.
     #[serde(skip)]
     pub dynamic_faults: Vec<(u64, FaultKind)>,
+    /// True when this keyframe was captured by or decoded from v15+ (carrying
+    /// `ClusterDiskFaultExtension`); false on legacy v3..v14 keyframes so
+    /// replay comparison ignores v15-only `disk_mounted` state that legacy
+    /// recordings never persisted.
+    #[serde(skip)]
+    pub has_disk_fault_ext: bool,
 }
 
 /// In-memory trace encoders for one cluster node (`None` when crashed).
@@ -853,6 +876,7 @@ fn worker_stage_restore_in_place(
     pages: PageSource,
     trace: &[(u64, Vec<u8>)],
     schedule: Option<falsim_trace::schedule::Schedule>,
+    pre_setup_sched_fuzz: Option<(u64, u32)>,
     idle: bool,
     net_rx_pending: bool,
 ) -> Result<StagedWorkerInPlace> {
@@ -869,6 +893,7 @@ fn worker_stage_restore_in_place(
         PageSource::Inline(mem_pages) => m.stage_restore_in_place(&chain_refs, &mem_pages, trace)?,
     };
     staged.schedule = schedule;
+    staged.pre_setup_sched_fuzz = pre_setup_sched_fuzz;
     Ok((staged, idle, net_rx_pending))
 }
 
@@ -945,6 +970,7 @@ enum WorkerReq {
         pages: PageSource,
         trace: Vec<(u64, Vec<u8>)>,
         schedule: Option<falsim_trace::schedule::Schedule>,
+        pre_setup_sched_fuzz: Option<(u64, u32)>,
         idle: bool,
         net_rx_pending: bool,
     },
@@ -1017,6 +1043,8 @@ enum WorkerReq {
     CommitStagedDisk,
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
+    SetDiskStalled { stalled: bool, drain: bool },
+    SetTransientDiskError(Option<u32>),
     EnableDirtyLog,
     DisableDirtyLog,
     Checkpoint,
@@ -1056,6 +1084,11 @@ enum WorkerReq {
         schedule: falsim_trace::schedule::Schedule,
         disk_faults: Option<DiskFaultConfig>,
     },
+    SetSchedFuzz {
+        seed: u64,
+        ppm: u32,
+    },
+    SchedFuzzEvents,
     RamHash,
     #[cfg(not(target_os = "macos"))]
     TakeMachine,
@@ -1120,12 +1153,16 @@ enum WorkerReq {
 type FramebufferFrame = (crate::FramebufferInfo, Vec<u8>);
 #[cfg(not(target_os = "macos"))]
 type TakenMachine = (Machine, BTreeMap<u64, DiskCheckpoint>, Option<ActiveTemplateMeta>);
-type FastRestartedNode = (NodeMeta, u64, Option<Box<Coverage>>);
-type CheckedOutTemplate = (Box<Machine>, u64, Option<Box<Coverage>>);
+type FastRestartedNode = (NodeMeta, u64, Option<Box<Coverage>>, u64);
+type CheckedOutTemplate = (Box<Machine>, u64, Option<Box<Coverage>>, u64);
 
 enum WorkerResp {
     Meta(Result<NodeMeta>),
     Booted(Result<(NodeMeta, Option<Box<Coverage>>)>),
+    /// Updated node metadata alongside a fallible operation result so callers
+    /// still reconcile partial-commit clock/idle state before propagating `Err`
+    /// and can poison the cluster when `irreversible` is true.
+    MetaResult(Option<NodeMeta>, std::result::Result<(), (bool, anyhow::Error)>),
     RestoredInPlace(Result<(NodeMeta, usize)>),
     Slice(Box<Result<SliceReply>>),
     DeliverRx(Result<(bool, NodeMeta)>),
@@ -1149,6 +1186,7 @@ enum WorkerResp {
     Unit,
     ResultUnit(Result<()>),
     ResultBool(Result<bool>),
+    ResultU64(Result<u64>),
     #[cfg(not(target_os = "macos"))]
     Machine(Option<Box<TakenMachine>>),
     #[cfg(not(target_os = "macos"))]
@@ -1156,7 +1194,7 @@ enum WorkerResp {
     #[cfg(target_os = "macos")]
     PreMountTemplate(Result<TemplateBootWire>),
     #[cfg(target_os = "macos")]
-    FastRestarted(Result<(NodeMeta, Option<Box<Coverage>>)>),
+    FastRestarted(Result<(NodeMeta, Option<Box<Coverage>>, u64)>),
     Crashed(Result<(u64, Option<crate::disk::PowerLossOutcome>)>),
 }
 
@@ -1271,12 +1309,14 @@ impl NodeWorker {
 }
 
 /// Metadata identifying a pre-mount template VM's private checkpoint, captured
-/// local virtual clock, and probed disk geometry (`None` = no disk attached).
+/// local virtual clock, probed disk geometry (`None` = no disk attached), and
+/// configured guest `sched_fuzz_ppm` rate.
 #[derive(Clone, Copy, Debug)]
 struct ActiveTemplateMeta {
     cp: CheckpointId,
     template_now: u64,
     disk_cap: Option<u64>,
+    sched_fuzz_ppm: u32,
 }
 
 #[cfg(target_os = "macos")]
@@ -1375,6 +1415,7 @@ enum RestartTemplate {
         cp: CheckpointId,
         template_now: u64,
         disk_cap: Option<u64>,
+        sched_fuzz_ppm: u32,
         active_vm_gen: Option<u64>,
     },
     Unsupported,
@@ -1386,6 +1427,17 @@ impl RestartTemplate {
             Self::Uninit
         } else {
             Self::Unsupported
+        }
+    }
+
+    fn invalidate_if_sched_fuzz_mismatch(&mut self, sched_fuzz_ppm: u32) {
+        if let Self::Ready {
+            sched_fuzz_ppm: cached_ppm,
+            ..
+        } = self
+            && *cached_ppm != sched_fuzz_ppm
+        {
+            *self = Self::Uninit;
         }
     }
 
@@ -1409,6 +1461,7 @@ impl RestartTemplate {
             cp,
             template_now,
             disk_cap,
+            sched_fuzz_ppm,
             active_vm_gen,
             ..
         } = self
@@ -1419,6 +1472,7 @@ impl RestartTemplate {
                 cp: *cp,
                 template_now: *template_now,
                 disk_cap: *disk_cap,
+                sched_fuzz_ppm: *sched_fuzz_ppm,
             });
         }
         None
@@ -1464,12 +1518,15 @@ impl RestartTemplate {
     }
 
     /// Reclaims a parked template VM once its last external checkpoint is
-    /// released (if the parked template slot is currently empty).
+    /// released (if the parked template slot is currently empty and matches the
+    /// active `sched_fuzz_ppm`).
     fn reclaim_released_parked(&mut self, mut m: Box<Machine>) {
         if let Self::Ready {
             parked: slot @ None,
+            sched_fuzz_ppm,
             ..
         } = self
+            && m.dev.sched_fuzz_ppm == *sched_fuzz_ppm
         {
             m.detach_disk_keep_virtio_blk();
             *slot = Some(m);
@@ -1477,9 +1534,10 @@ impl RestartTemplate {
     }
 
     /// Pre-warms a reusable parked pre-mount template VM if one is not already
-    /// parked for `disk_cap`, without mutating any live VM, disk, or switch
-    /// state. Returns `Ok(true)` when ready (or disabled/unsupported), or
-    /// `Ok(false)` when `deadline` expired before the template finished booting.
+    /// parked for `disk_cap` and `template_cfg.sched_fuzz_ppm`, without
+    /// mutating any live VM, disk, or switch state. Returns `Ok(true)` when
+    /// ready (or disabled/unsupported), or `Ok(false)` when `deadline` expired
+    /// before the template finished booting.
     fn prewarm(
         &mut self,
         template_cfg: &Config,
@@ -1495,9 +1553,10 @@ impl RestartTemplate {
         }
         if let Self::Ready {
             disk_cap: cached_cap,
+            sched_fuzz_ppm: cached_ppm,
             ..
         } = self
-            && *cached_cap != disk_cap
+            && (*cached_cap != disk_cap || *cached_ppm != template_cfg.sched_fuzz_ppm)
         {
             *self = Self::Uninit;
         }
@@ -1515,6 +1574,7 @@ impl RestartTemplate {
                     cp,
                     template_now,
                     disk_cap,
+                    sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                     active_vm_gen: prev_active,
                 };
                 Ok(true)
@@ -1561,12 +1621,14 @@ impl RestartTemplate {
             .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
         if let Self::Ready {
             disk_cap: cached_cap,
+            sched_fuzz_ppm: cached_ppm,
             ..
         } = self
-            && *cached_cap != disk_cap
+            && (*cached_cap != disk_cap || *cached_ppm != template_cfg.sched_fuzz_ppm)
         {
-            // Restored or changed disk presence/geometry invalidates the cached
-            // template so the guest kernel probes the new geometry cleanly.
+            // Restored or changed disk presence/geometry or sched_fuzz_ppm
+            // invalidates the cached template so the guest boots cleanly with
+            // the active configuration.
             *self = Self::Uninit;
         }
         if matches!(self, Self::Uninit) {
@@ -1577,6 +1639,7 @@ impl RestartTemplate {
                         cp,
                         template_now,
                         disk_cap,
+                        sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                         active_vm_gen: None,
                     };
                 }
@@ -1594,6 +1657,7 @@ impl RestartTemplate {
             cp,
             template_now,
             disk_cap: cached_cap,
+            sched_fuzz_ppm: cached_ppm,
             ..
         } = self
         else {
@@ -1606,6 +1670,7 @@ impl RestartTemplate {
                     *cp = new_cp;
                     *template_now = new_now;
                     *cached_cap = disk_cap;
+                    *cached_ppm = template_cfg.sched_fuzz_ppm;
                     new_m
                 }
                 crate::checkpoint::TemplateBootOutcome::Unsupported => {
@@ -1621,7 +1686,7 @@ impl RestartTemplate {
         let target_local = template_now
             .saturating_add(boot_ns)
             .saturating_add(initial_local);
-        let prep_res: Result<Option<Box<Coverage>>> = (|| {
+        let prep_res: Result<(Option<Box<Coverage>>, u64)> = (|| {
             let _ = m.rewind_local(cp_id)?;
             if let Some(d) = disk {
                 m.set_disk(d.clone());
@@ -1629,7 +1694,7 @@ impl RestartTemplate {
                 m.detach_disk_keep_virtio_blk();
             }
             m.prepare_fast_restart(target_local, reboot_seed, schedule)?;
-            apply_post_restart_coverage_state(
+            let updated_carry = apply_post_restart_coverage_state(
                 &mut m,
                 template_cfg.coverage,
                 buggify,
@@ -1637,10 +1702,12 @@ impl RestartTemplate {
                 edge_pause_adaptive,
                 incarnation,
                 coverage_carry,
-            )
+            )?;
+            let sched_fuzz_boot_base = m.sched_fuzz_events()?;
+            Ok((updated_carry, sched_fuzz_boot_base))
         })();
-        let updated_carry = match prep_res {
-            Ok(c) => c,
+        let (updated_carry, sched_fuzz_boot_base) = match prep_res {
+            Ok(pair) => pair,
             Err(err) => {
                 if m.check_not_poisoned().is_ok() {
                     m.detach_disk_keep_virtio_blk();
@@ -1652,7 +1719,7 @@ impl RestartTemplate {
         // Caller commits `set_active_vm_gen(new_vm_gen)` AFTER reclaiming the
         // outgoing VM so live replacements recognize and park the previous
         // template instance instead of leaking it into `parked_machines` (#8328).
-        Ok(Some((m, target_local, updated_carry)))
+        Ok(Some((m, target_local, updated_carry, sched_fuzz_boot_base)))
     }
 }
 
@@ -1767,8 +1834,8 @@ fn worker_loop(
                 vm_gen,
             } => {
                 let res = (|| -> Result<Option<FastRestartedNode>> {
-                    let Some((m, restart_local, updated_carry)) = restart_template
-                        .checkout_and_rewind(
+                    let Some((m, restart_local, updated_carry, sched_fuzz_boot_base)) =
+                        restart_template.checkout_and_rewind(
                             &template_config,
                             &disk,
                             boot_ns,
@@ -1800,7 +1867,12 @@ fn worker_loop(
                     restart_template.set_active_vm_gen(vm_gen);
                     machine = Some(*m);
                     current_vm_gen = vm_gen;
-                    Ok(Some((meta, restart_local, updated_carry)))
+                    Ok(Some((
+                        meta,
+                        restart_local,
+                        updated_carry,
+                        sched_fuzz_boot_base,
+                    )))
                 })();
                 WorkerResp::FastRestarted(res)
             }
@@ -1896,6 +1968,7 @@ fn worker_loop(
                 pages,
                 trace,
                 schedule,
+                pre_setup_sched_fuzz,
                 idle,
                 net_rx_pending,
             } => {
@@ -1907,6 +1980,7 @@ fn worker_loop(
                     pages,
                     &trace,
                     schedule,
+                    pre_setup_sched_fuzz,
                     idle,
                     net_rx_pending,
                 );
@@ -2197,6 +2271,37 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::SetDiskStalled { stalled, drain } => match machine.as_mut() {
+                Some(m) => {
+                    let res = m.set_disk_stalled(stalled, drain);
+                    let meta = NodeMeta::from_machine(m);
+                    WorkerResp::MetaResult(Some(meta), res)
+                }
+                None => WorkerResp::MetaResult(
+                    None,
+                    if stalled {
+                        Err((false, anyhow!("node VM is not running")))
+                    } else {
+                        Ok(())
+                    },
+                ),
+            },
+            WorkerReq::SetTransientDiskError(ppm) => {
+                let res = match &disk {
+                    Some(d) => d
+                        .lock()
+                        .map_err(|_| anyhow!("virtual disk lock poisoned"))
+                        .map(|mut g| g.set_transient_io_error_ppm(ppm)),
+                    None => {
+                        if ppm.is_some() {
+                            Err(anyhow!("node does not have a virtual disk attached"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::EnableDirtyLog => {
                 let res = match machine.as_mut() {
                     Some(m) => m.enable_dirty_log_transition(),
@@ -2481,6 +2586,20 @@ fn worker_loop(
                 }
                 WorkerResp::Unit
             }
+            WorkerReq::SetSchedFuzz { seed, ppm } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.set_sched_fuzz(seed, ppm),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
+            WorkerReq::SchedFuzzEvents => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.sched_fuzz_events(),
+                    None => Ok(0),
+                };
+                WorkerResp::ResultU64(res)
+            }
             WorkerReq::RamHash => WorkerResp::RamHash(machine.as_ref().map(Machine::ram_hash)),
             WorkerReq::TakeMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
@@ -2607,17 +2726,22 @@ mod proc_worker {
         crate::virtio_mmio::VirtioDevicesSnapshot,
         Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
+        bool,
     );
 
     impl IpcKeyframe {
         fn pack(kf: Keyframe) -> Self {
             let virtio = kf.virtio_state().clone();
             let root_blk = virtio.root_blk.clone();
+            let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
             let idle = kf.monitor_idle();
-            Self(kf, virtio, root_blk, idle)
+            Self(kf, virtio, root_blk, idle, blk_stalled)
         }
         fn unpack(mut self) -> Keyframe {
             self.1.root_blk = self.2;
+            if let Some(blk) = self.1.blk.as_mut() {
+                blk.stalled = self.4;
+            }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
             self.0
@@ -2630,19 +2754,50 @@ mod proc_worker {
         crate::virtio_mmio::VirtioDevicesSnapshot,
         Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
+        bool,
     );
 
     impl IpcPreparedKeyframe {
         fn pack(pkf: PreparedKeyframe) -> Self {
             let virtio = pkf.virtio_state().clone();
             let root_blk = virtio.root_blk.clone();
+            let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
             let idle = pkf.monitor_idle();
-            Self(pkf, virtio, root_blk, idle)
+            Self(pkf, virtio, root_blk, idle, blk_stalled)
         }
         fn unpack(mut self) -> PreparedKeyframe {
             self.1.root_blk = self.2;
+            if let Some(blk) = self.1.blk.as_mut() {
+                blk.stalled = self.4;
+            }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
+            self.0
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct IpcDiskSnapshot(
+        crate::disk::DiskSnapshot,
+        bool,
+        bool,
+        bool,
+        Option<u32>,
+    );
+
+    impl IpcDiskSnapshot {
+        fn pack(snap: crate::disk::DiskSnapshot) -> Self {
+            let arm = snap.faults.arm_after_mount;
+            let fwo = snap.faults.fail_writes_only;
+            let mounted = snap.disk_mounted;
+            let transient = snap.transient_io_error_ppm;
+            Self(snap, arm, fwo, mounted, transient)
+        }
+        fn unpack(mut self) -> crate::disk::DiskSnapshot {
+            self.0.faults.arm_after_mount = self.1;
+            self.0.faults.fail_writes_only = self.2;
+            self.0.disk_mounted = self.3;
+            self.0.transient_io_error_ppm = self.4;
             self.0
         }
     }
@@ -2674,6 +2829,7 @@ mod proc_worker {
             pages: PageSource,
             trace: Vec<(u64, Vec<u8>)>,
             schedule: Option<falsim_trace::schedule::Schedule>,
+            pre_setup_sched_fuzz: Option<(u64, u32)>,
             idle: bool,
             net_rx_pending: bool,
         },
@@ -2738,13 +2894,15 @@ mod proc_worker {
             spill_dir: Option<PathBuf>,
         },
         StageRestoreDisk {
-            snap: Option<Box<crate::disk::DiskSnapshot>>,
+            snap: Option<Box<IpcDiskSnapshot>>,
             pages: PageSource,
             spill_dir: Option<PathBuf>,
         },
         CommitStagedDisk,
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
+        SetDiskStalled { stalled: bool, drain: bool },
+        SetTransientDiskError(Option<u32>),
         EnableDirtyLog,
         DisableDirtyLog,
         Checkpoint,
@@ -2781,6 +2939,11 @@ mod proc_worker {
             schedule: falsim_trace::schedule::Schedule,
             disk_faults: Option<DiskFaultConfig>,
         },
+        SetSchedFuzz {
+            seed: u64,
+            ppm: u32,
+        },
+        SchedFuzzEvents,
         RamHash,
         InitPreMountTemplate {
             config: Box<Config>,
@@ -2812,10 +2975,17 @@ mod proc_worker {
         Shutdown,
     }
 
+    pub(super) type IpcDiskSnapshotResult =
+        std::result::Result<Option<(IpcDiskSnapshot, Option<MemPages>)>, String>;
+
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireResp {
         Meta(std::result::Result<NodeMeta, String>),
         Booted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
+        MetaResult(
+            Option<NodeMeta>,
+            std::result::Result<(), (bool, String)>,
+        ),
         RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
@@ -2826,7 +2996,7 @@ mod proc_worker {
         NonDestructive(Box<std::result::Result<(IpcKeyframe, MemPages, NodeEncoders), String>>),
         Encoders(Box<NodeEncoders>),
         DiskStats(Option<crate::disk::DiskStats>),
-        DiskSnapshot(Box<std::result::Result<Option<DiskSnapshotPayload>, String>>),
+        DiskSnapshot(Box<IpcDiskSnapshotResult>),
         Framebuffer(Box<std::result::Result<Option<FramebufferFrame>, String>>),
         Coverage(Box<std::result::Result<Option<Vec<u8>>, String>>),
         CoverageWritten(std::result::Result<(), String>),
@@ -2837,8 +3007,9 @@ mod proc_worker {
         Unit,
         ResultUnit(std::result::Result<(), String>),
         ResultBool(std::result::Result<bool, String>),
+        ResultU64(std::result::Result<u64, String>),
         PreMountTemplate(std::result::Result<TemplateBootWire, String>),
-        FastRestarted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
+        FastRestarted(std::result::Result<(NodeMeta, Option<Box<Coverage>>, u64), String>),
         Crashed(std::result::Result<(u64, Option<crate::disk::PowerLossOutcome>), String>),
     }
 
@@ -2938,6 +3109,10 @@ mod proc_worker {
                                     WireResp::Booted(r) => {
                                         WorkerResp::Booted(r.map_err(|e| anyhow!(e)))
                                     }
+                                    WireResp::MetaResult(meta, r) => WorkerResp::MetaResult(
+                                        meta,
+                                        r.map_err(|(irrev, e)| (irrev, anyhow!(e))),
+                                    ),
                                     WireResp::RestoredInPlace(r) => {
                                         WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
                                     }
@@ -2972,7 +3147,12 @@ mod proc_worker {
                                     WireResp::Encoders(e) => WorkerResp::Encoders(e),
                                     WireResp::DiskStats(s) => WorkerResp::DiskStats(s),
                                     WireResp::DiskSnapshot(r) => WorkerResp::DiskSnapshot(
-                                        Box::new((*r).map_err(|e| anyhow!(e))),
+                                        Box::new(
+                                            (*r).map(|opt| {
+                                                opt.map(|(s, pages)| (s.unpack(), pages))
+                                            })
+                                            .map_err(|e| anyhow!(e)),
+                                        ),
                                     ),
                                     WireResp::Framebuffer(r) => WorkerResp::Framebuffer(Box::new(
                                         (*r).map_err(|e| anyhow!(e)),
@@ -2999,6 +3179,9 @@ mod proc_worker {
                                     }
                                     WireResp::ResultBool(r) => {
                                         WorkerResp::ResultBool(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::ResultU64(r) => {
+                                        WorkerResp::ResultU64(r.map_err(|e| anyhow!(e)))
                                     }
                                     WireResp::PreMountTemplate(r) => {
                                         WorkerResp::PreMountTemplate(r.map_err(|e| anyhow!(e)))
@@ -3081,6 +3264,7 @@ mod proc_worker {
                     pages,
                     trace,
                     schedule,
+                    pre_setup_sched_fuzz,
                     idle,
                     net_rx_pending,
                 } => WireReq::StageRestoreInPlace {
@@ -3088,6 +3272,7 @@ mod proc_worker {
                     pages,
                     trace,
                     schedule,
+                    pre_setup_sched_fuzz,
                     idle,
                     net_rx_pending,
                 },
@@ -3149,13 +3334,17 @@ mod proc_worker {
                     pages,
                     spill_dir,
                 } => WireReq::StageRestoreDisk {
-                    snap,
+                    snap: snap.map(|b| Box::new(IpcDiskSnapshot::pack(*b))),
                     pages,
                     spill_dir,
                 },
                 WorkerReq::CommitStagedDisk => WireReq::CommitStagedDisk,
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
+                WorkerReq::SetDiskStalled { stalled, drain } => {
+                    WireReq::SetDiskStalled { stalled, drain }
+                }
+                WorkerReq::SetTransientDiskError(ppm) => WireReq::SetTransientDiskError(ppm),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
@@ -3212,6 +3401,8 @@ mod proc_worker {
                     schedule,
                     disk_faults,
                 },
+                WorkerReq::SetSchedFuzz { seed, ppm } => WireReq::SetSchedFuzz { seed, ppm },
+                WorkerReq::SchedFuzzEvents => WireReq::SchedFuzzEvents,
                 WorkerReq::RamHash => WireReq::RamHash,
                 WorkerReq::InitPreMountTemplate {
                     config,
@@ -3526,6 +3717,7 @@ mod proc_worker {
                     pages,
                     trace,
                     schedule,
+                    pre_setup_sched_fuzz,
                     idle,
                     net_rx_pending,
                 } => {
@@ -3540,6 +3732,7 @@ mod proc_worker {
                             pages,
                             &trace,
                             schedule,
+                            pre_setup_sched_fuzz,
                             idle,
                             net_rx_pending,
                         )
@@ -3802,6 +3995,7 @@ mod proc_worker {
                 }
                 WireReq::DiskSnapshot { store_path } => {
                     let res = worker_snapshot_disk(&disk, store_path.as_deref(), &mut store_cache)
+                        .map(|opt| opt.map(|(s, pages)| (IpcDiskSnapshot::pack(s), pages)))
                         .map_err(|e| format!("{e:#}"));
                     WireResp::DiskSnapshot(Box::new(res))
                 }
@@ -3834,7 +4028,7 @@ mod proc_worker {
                     let res = worker_stage_disk(
                         &disk,
                         &mut store_cache,
-                        snap.map(|b| *b),
+                        snap.map(|b| b.unpack()),
                         pages,
                         spill_dir.as_deref(),
                     )
@@ -3869,6 +4063,41 @@ mod proc_worker {
                             .map_err(|_| "virtual disk lock poisoned".to_string())
                             .map(|mut g| g.set_faults(faults)),
                         None => Err("node does not have a virtual disk attached".to_string()),
+                    };
+                    WireResp::ResultUnit(res)
+                }
+                WireReq::SetDiskStalled { stalled, drain } => {
+                    match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => {
+                            let res = m
+                                .set_disk_stalled(stalled, drain)
+                                .map_err(|(irrev, e)| (irrev, format!("{e:#}")));
+                            let meta = NodeMeta::from_machine(m);
+                            WireResp::MetaResult(Some(meta), res)
+                        }
+                        None => WireResp::MetaResult(
+                            None,
+                            if stalled {
+                                Err((false, "node VM is not running".to_string()))
+                            } else {
+                                Ok(())
+                            },
+                        ),
+                    }
+                }
+                WireReq::SetTransientDiskError(ppm) => {
+                    let res = match &disk {
+                        Some(d) => d
+                            .lock()
+                            .map_err(|_| "virtual disk lock poisoned".to_string())
+                            .map(|mut g| g.set_transient_io_error_ppm(ppm)),
+                        None => {
+                            if ppm.is_some() {
+                                Err("node does not have a virtual disk attached".to_string())
+                            } else {
+                                Ok(())
+                            }
+                        }
                     };
                     WireResp::ResultUnit(res)
                 }
@@ -4133,6 +4362,28 @@ mod proc_worker {
                     }
                     WireResp::Unit
                 }
+                WireReq::SetSchedFuzz { seed, ppm } => {
+                    let res = if vm_live {
+                        match machine.as_mut() {
+                            Some(m) => m.set_sched_fuzz(seed, ppm).map_err(|e| format!("{e:#}")),
+                            None => Ok(()),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    WireResp::ResultUnit(res)
+                }
+                WireReq::SchedFuzzEvents => {
+                    let res = if vm_live {
+                        match machine.as_ref() {
+                            Some(m) => m.sched_fuzz_events().map_err(|e| format!("{e:#}")),
+                            None => Ok(0),
+                        }
+                    } else {
+                        Ok(0)
+                    };
+                    WireResp::ResultU64(res)
+                }
                 WireReq::RamHash => {
                     let h = if vm_live {
                         machine.as_ref().map(Machine::ram_hash)
@@ -4192,11 +4443,11 @@ mod proc_worker {
                     if clear_disk {
                         disk = None;
                     }
-                    let res = (|| -> Result<(NodeMeta, Option<Box<Coverage>>)> {
+                    let res = (|| -> Result<(NodeMeta, Option<Box<Coverage>>, u64)> {
                         let m = machine
                             .as_mut()
                             .context("worker has no pre-mount template VM for FastRestart")?;
-                        let prep: Result<(NodeMeta, Option<Box<Coverage>>)> = (|| {
+                        let prep: Result<(NodeMeta, Option<Box<Coverage>>, u64)> = (|| {
                             let _ = m.rewind_local(cp)?;
                             if let Some(d) = &disk {
                                 m.set_disk(d.clone());
@@ -4213,17 +4464,18 @@ mod proc_worker {
                                 incarnation,
                                 coverage_carry.as_deref(),
                             )?;
+                            let sched_fuzz_boot_base = m.sched_fuzz_events()?;
                             let meta = NodeMeta::from_machine(m);
-                            Ok((meta, updated_carry))
+                            Ok((meta, updated_carry, sched_fuzz_boot_base))
                         })();
                         match prep {
-                            Ok((meta, updated_carry)) => {
+                            Ok((meta, updated_carry, sched_fuzz_boot_base)) => {
                                 if let Ok(mut g) = shared_intr.lock() {
                                     g.set_interrupter(Some(m.interrupter()));
                                 }
                                 vm_live = true;
                                 current_vm_gen = vm_gen;
-                                Ok((meta, updated_carry))
+                                Ok((meta, updated_carry, sched_fuzz_boot_base))
                             }
                             Err(e) => {
                                 if m.check_not_poisoned().is_err() {
@@ -4484,6 +4736,8 @@ struct NodeCheckpointState {
     pending_rx: VecDeque<InFlightFrame>,
     pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
     coverage_carry: Option<Box<Coverage>>,
+    sched_fuzz_carry: u64,
+    sched_fuzz_boot_base: u64,
     base_seed: u64,
     active_schedule: falsim_trace::schedule::Schedule,
 }
@@ -4602,6 +4856,13 @@ struct LiveNode {
     /// coverage table is cleared in place, so samplers reset their sampled slot
     /// bitsets even within the same `vm_gen` (#3025).
     syscall_clear_gen: u64,
+    /// Cumulative guest scheduler/wakeup perturbations from earlier crashed or
+    /// restarted boots of this node (carried across crash/restart so campaign
+    /// totals remain monotonic).
+    sched_fuzz_carry: u64,
+    /// Initial `SHARED_SCHED_FUZZ_EVENTS` value of the current live boot
+    /// (zero for cold boots; template counter for fast pre-mount restarts).
+    sched_fuzz_boot_base: u64,
     /// Active schedule currently applied to this node's live VM (initially
     /// `cfg.config.schedule`, updated on `branch_in_place` / `rewind_with_branch`
     /// and reset to `cfg.config.schedule` on reboot).
@@ -4906,6 +5167,7 @@ impl LiveNode {
 
     fn crash(&mut self) -> Result<Option<crate::disk::PowerLossOutcome>> {
         let next_carry = self.coverage()?.map(Box::new);
+        let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let (steps, power_loss) = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let power_loss = if let Some(d) = &self.disk {
@@ -4941,6 +5203,8 @@ impl LiveNode {
         };
         self.coverage_carry = next_carry;
         self.carry_gen = self.carry_gen.wrapping_add(1);
+        self.sched_fuzz_carry = next_sched_fuzz_carry;
+        self.sched_fuzz_boot_base = 0;
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
         self.paused = false;
@@ -5235,6 +5499,74 @@ impl LiveNode {
         )
     }
 
+    /// Updates the guest kernel's deterministic scheduler perturbation seed
+    /// and rate directly in `falsim_shared` without dedicated fuzz or yield
+    /// VM exits.
+    fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref_mut() {
+                Some(m) => m.set_sched_fuzz(seed, ppm),
+                None => Ok(()),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(());
+                }
+                w.send(WorkerReq::SetSchedFuzz { seed, ppm })?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!(
+                            "updating sched_fuzz on node {}",
+                            self.cfg.name
+                        )
+                    }),
+                    _ => bail!(
+                        "unexpected response to SetSchedFuzz from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Reads the raw guest scheduler perturbation counter from the node's
+    /// current live VM (`0` when crashed or inactive).
+    fn live_sched_fuzz_events(&self) -> Result<u64> {
+        match &self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref() {
+                Some(m) => m.sched_fuzz_events(),
+                None => Ok(0),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(0);
+                }
+                w.send(WorkerReq::SchedFuzzEvents)?;
+                match w.recv()? {
+                    WorkerResp::ResultU64(r) => r.with_context(|| {
+                        format!(
+                            "reading sched_fuzz_events on node {}",
+                            self.cfg.name
+                        )
+                    }),
+                    _ => bail!(
+                        "unexpected response to SchedFuzzEvents from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Returns monotonic cumulative guest scheduler perturbation events across
+    /// all boots of this node (carried crashed/restarted boots plus live boot).
+    fn sched_fuzz_events(&self) -> Result<u64> {
+        let live = self.live_sched_fuzz_events()?;
+        Ok(self
+            .sched_fuzz_carry
+            .saturating_add(live.saturating_sub(self.sched_fuzz_boot_base)))
+    }
+
     fn disk_stats(&self) -> Result<Option<crate::disk::DiskStats>> {
         match &self.backend {
             NodeBackend::Local(_) => Ok(self
@@ -5435,14 +5767,24 @@ impl LiveNode {
     #[allow(clippy::too_many_arguments, reason = "cold boot staging helper")]
     fn boot_fresh(
         &mut self,
-        cfg: Config,
+        mut cfg: Config,
         dirty_log: DirtyLog,
         boot_cluster_ns: u64,
         initial_local: u64,
         next_boot_count: u32,
         post_boot: PostBootState,
     ) -> Result<()> {
+        let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let booted_schedule = cfg.schedule.clone();
+        if cfg.sched_fuzz_ppm > 0 {
+            cfg.sched_fuzz_seed = Some(cluster_node_sched_fuzz_seed(
+                self.cfg.base_seed,
+                next_boot_count,
+                booted_schedule.seed,
+            ));
+        } else {
+            cfg.sched_fuzz_seed = None;
+        }
         let new_vm_gen = self.alloc_vm_gen();
         // On macOS HVF (1 VM/process), a live local VM cannot boot a second
         // cold replacement VM in-process without destroying the live VM before
@@ -5734,10 +6076,13 @@ impl LiveNode {
             next_boot_count,
             booted_schedule,
             updated_carry,
+            next_sched_fuzz_carry,
+            0,
         );
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments, reason = "infallible boot metadata commit")]
     fn commit_boot_metadata_infallible(
         &mut self,
         meta: NodeMeta,
@@ -5746,6 +6091,8 @@ impl LiveNode {
         next_boot_count: u32,
         booted_schedule: falsim_trace::schedule::Schedule,
         updated_carry: Option<Box<Coverage>>,
+        sched_fuzz_carry: u64,
+        sched_fuzz_boot_base: u64,
     ) {
         self.boot_count = next_boot_count;
         self.meta = Some(meta);
@@ -5761,6 +6108,8 @@ impl LiveNode {
         self.last_stop = None;
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
+        self.sched_fuzz_carry = sched_fuzz_carry;
+        self.sched_fuzz_boot_base = sched_fuzz_boot_base;
         if let Some(next_carry) = updated_carry {
             self.coverage_carry = Some(next_carry);
             self.carry_gen = self.carry_gen.wrapping_add(1);
@@ -5815,11 +6164,9 @@ impl LiveNode {
                     if self.restart_unsupported {
                         return Ok(true);
                     }
-                    if self
-                        .restart_worker
-                        .as_ref()
-                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
-                    {
+                    if self.restart_worker.as_ref().is_some_and(|(_, m)| {
+                        m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    }) {
                         return Ok(true);
                     }
                     self.restart_worker = None;
@@ -5832,6 +6179,7 @@ impl LiveNode {
                     } else {
                         None
                     };
+                    let template_sched_fuzz_ppm = template_cfg.sched_fuzz_ppm;
                     let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
                     w.send(WorkerReq::InitPreMountTemplate {
                         config: Box::new(template_cfg),
@@ -5864,6 +6212,7 @@ impl LiveNode {
                                     cp,
                                     template_now: t_now,
                                     disk_cap,
+                                    sched_fuzz_ppm: template_sched_fuzz_ppm,
                                 },
                             ));
                             Ok(true)
@@ -5933,17 +6282,17 @@ impl LiveNode {
                         };
                         (has_cps, disk_cap)
                     };
-                    if self
-                        .restart_worker_meta
-                        .is_some_and(|m| !has_cps && self.meta.is_none() && m.disk_cap == disk_cap)
-                    {
+                    if self.restart_worker_meta.is_some_and(|m| {
+                        !has_cps
+                            && self.meta.is_none()
+                            && m.disk_cap == disk_cap
+                            && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    }) {
                         return Ok(true);
                     }
-                    if self
-                        .restart_worker
-                        .as_ref()
-                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
-                    {
+                    if self.restart_worker.as_ref().is_some_and(|(_, m)| {
+                        m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    }) {
                         return Ok(true);
                     }
                     self.restart_worker = None;
@@ -5956,6 +6305,7 @@ impl LiveNode {
                     } else {
                         None
                     };
+                    let template_sched_fuzz_ppm = template_cfg.sched_fuzz_ppm;
                     let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
                     w.send(WorkerReq::InitPreMountTemplate {
                         config: Box::new(template_cfg),
@@ -5988,6 +6338,7 @@ impl LiveNode {
                                     cp,
                                     template_now: t_now,
                                     disk_cap,
+                                    sched_fuzz_ppm: template_sched_fuzz_ppm,
                                 },
                             ));
                             Ok(true)
@@ -6037,6 +6388,7 @@ impl LiveNode {
     ) -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         let _ = has_cluster_checkpoints;
+        let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let effective_carry = carry_override.or_else(|| self.coverage_carry.clone());
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
@@ -6072,11 +6424,9 @@ impl LiveNode {
                 .disk
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
-            if let Some((rw, tpl_meta)) = self
-                .restart_worker
-                .take()
-                .filter(|(_, m)| m.disk_cap == disk_cap)
-            {
+            if let Some((rw, tpl_meta)) = self.restart_worker.take().filter(|(_, m)| {
+                m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+            }) {
                 let clear_disk = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
                     {
@@ -6124,7 +6474,7 @@ impl LiveNode {
                     clear_disk,
                     vm_gen: new_vm_gen,
                 })?;
-                let (meta, updated_carry) = match rw.recv()? {
+                let (meta, updated_carry, sched_fuzz_boot_base) = match rw.recv()? {
                     WorkerResp::FastRestarted(r) => r.with_context(|| {
                         format!(
                             "fast-restarting cluster node {} (boot {})",
@@ -6140,7 +6490,12 @@ impl LiveNode {
                 self.disk = None;
                 self.restart_worker_meta = Some(tpl_meta);
                 self.vm_gen = new_vm_gen;
-                Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
+                Some((
+                    meta,
+                    restart_local,
+                    updated_carry.or(effective_carry.clone()),
+                    sched_fuzz_boot_base,
+                ))
             } else {
                 None
             }
@@ -6181,7 +6536,7 @@ impl LiveNode {
                                     self.cfg.name, next_boot_count
                                 )
                             })? {
-                            Some((m, restart_local, updated_carry)) => {
+                            Some((m, restart_local, updated_carry, sched_fuzz_boot_base)) => {
                                 let meta = NodeMeta::from_machine(&m);
                                 if let Some(prev) = opt.take() {
                                     self.restart_template.reclaim_or_park(
@@ -6194,7 +6549,12 @@ impl LiveNode {
                                 self.restart_template.set_active_vm_gen(new_vm_gen);
                                 *opt = Some(m);
                                 self.vm_gen = new_vm_gen;
-                                Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
+                                Some((
+                                    meta,
+                                    restart_local,
+                                    updated_carry.or(effective_carry.clone()),
+                                    sched_fuzz_boot_base,
+                                ))
                             }
                             None => None,
                         }
@@ -6222,7 +6582,7 @@ impl LiveNode {
                                 self.cfg.name, next_boot_count
                             )
                         })? {
-                        Some((m, restart_local, updated_carry)) => {
+                        Some((m, restart_local, updated_carry, sched_fuzz_boot_base)) => {
                             let meta = NodeMeta::from_machine(&m);
                             if let Some(prev) = opt.take() {
                                 self.restart_template.reclaim_or_park(
@@ -6235,7 +6595,12 @@ impl LiveNode {
                             self.restart_template.set_active_vm_gen(new_vm_gen);
                             *opt = Some(m);
                             self.vm_gen = new_vm_gen;
-                            Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
+                            Some((
+                                meta,
+                                restart_local,
+                                updated_carry.or(effective_carry.clone()),
+                                sched_fuzz_boot_base,
+                            ))
                         }
                         None => None,
                     }
@@ -6275,7 +6640,7 @@ impl LiveNode {
                     if res.is_some() {
                         self.vm_gen = new_vm_gen;
                     }
-                    res.map(|(m, l, c)| (m, l, c.or(effective_carry.clone())))
+                    res.map(|(m, l, c, b)| (m, l, c.or(effective_carry.clone()), b))
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -6306,13 +6671,15 @@ impl LiveNode {
                         };
                         // Reuse the active template child process directly only
                         // when the node is already crashed (`self.meta.is_none()`),
-                        // has no external checkpoints, and matches disk geometry.
-                        // Live replacements always stage in a separate worker so
-                        // a preparation failure leaves the live VM intact (#8327).
+                        // has no external checkpoints, and matches disk geometry
+                        // and sched_fuzz_ppm. Live replacements always stage in
+                        // a separate worker so a preparation failure leaves the
+                        // live VM intact (#8327).
                         if let Some(tpl_meta) = self.restart_worker_meta
                             && !has_cps
                             && self.meta.is_none()
                             && tpl_meta.disk_cap == disk_cap
+                            && tpl_meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                         {
                             let restart_local = tpl_meta
                                 .template_now
@@ -6348,12 +6715,13 @@ impl LiveNode {
                                 )),
                             };
                             match res {
-                                Ok((meta, updated_carry)) => {
+                                Ok((meta, updated_carry, sched_fuzz_boot_base)) => {
                                     self.vm_gen = new_vm_gen;
                                     Some((
                                         meta,
                                         restart_local,
                                         updated_carry.or(effective_carry.clone()),
+                                        sched_fuzz_boot_base,
                                     ))
                                 }
                                 Err(e) => {
@@ -6365,11 +6733,11 @@ impl LiveNode {
                             }
                         } else {
                             // Only reuse a parked template worker whose probed
-                            // disk presence & capacity match `disk_cap`.
-                            let parked_tpl = self
-                                .restart_worker
-                                .take()
-                                .filter(|(_, meta)| meta.disk_cap == disk_cap);
+                            // disk presence, capacity, and sched_fuzz_ppm match.
+                            let parked_tpl = self.restart_worker.take().filter(|(_, meta)| {
+                                meta.disk_cap == disk_cap
+                                    && meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                            });
                             let tpl = if let Some(p) = parked_tpl {
                                 Some(p)
                             } else {
@@ -6420,6 +6788,7 @@ impl LiveNode {
                                             cp,
                                             template_now: t_now,
                                             disk_cap,
+                                            sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                                         },
                                     )),
                                     WorkerResp::PreMountTemplate(Ok(
@@ -6503,7 +6872,7 @@ impl LiveNode {
                                     clear_disk,
                                     vm_gen: new_vm_gen,
                                 })?;
-                                let (meta, updated_carry) = match rw.recv()? {
+                                let (meta, updated_carry, sched_fuzz_boot_base) = match rw.recv()? {
                                     WorkerResp::FastRestarted(r) => r.with_context(|| {
                                         format!(
                                             "fast-restarting cluster node {} (boot {})",
@@ -6531,7 +6900,12 @@ impl LiveNode {
                                 }
                                 self.restart_worker_meta = Some(tpl_meta);
                                 self.vm_gen = new_vm_gen;
-                                Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
+                                Some((
+                                    meta,
+                                    restart_local,
+                                    updated_carry.or(effective_carry.clone()),
+                                    sched_fuzz_boot_base,
+                                ))
                             } else {
                                 None
                             }
@@ -6542,7 +6916,7 @@ impl LiveNode {
         }
         };
         match fast_outcome {
-            Some((meta, restart_local, updated_carry)) => {
+            Some((meta, restart_local, updated_carry, sched_fuzz_boot_base)) => {
                 self.commit_boot_metadata_infallible(
                     meta,
                     boot_cluster_ns,
@@ -6550,6 +6924,8 @@ impl LiveNode {
                     next_boot_count,
                     booted_schedule,
                     updated_carry,
+                    next_sched_fuzz_carry,
+                    sched_fuzz_boot_base,
                 );
                 self.incarnation = next_incarnation;
                 self.fast_restarts += 1;
@@ -6746,6 +7122,109 @@ impl LiveNode {
         }
     }
 
+    /// Returns whether this node currently has a virtual disk attached,
+    /// matching `Cluster::restore` and `on_restart` (including diskless
+    /// snapshot restores under a `disk_mib` override).
+    fn has_attached_disk(&self) -> bool {
+        match &self.backend {
+            NodeBackend::Local(_) => self.disk.is_some(),
+            NodeBackend::Worker(_) => self.disk_stats().ok().flatten().is_some(),
+        }
+    }
+
+    fn set_disk_stalled(&mut self, stalled: bool) -> std::result::Result<(), (bool, anyhow::Error)> {
+        if stalled && !self.is_alive() {
+            return Err((false, anyhow!("node {} is not running", self.cfg.name)));
+        }
+        // When clearing a stall on an exited node (`self.exited && !stalled`),
+        // clear `blk.stalled` on the still-present VM without draining queued
+        // requests or advancing its clock so later keyframes stay consistent
+        // with `switch.stalled_disks`.
+        let drain = !self.exited;
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                let Some(m) = opt.as_deref_mut() else {
+                    if stalled {
+                        return Err((false, anyhow!("node {} is not running", self.cfg.name)));
+                    }
+                    return Ok(());
+                };
+                let res = m.set_disk_stalled(stalled, drain);
+                let meta = NodeMeta::from_machine(m);
+                let meta_now = meta.now;
+                self.meta = Some(meta);
+                if drain {
+                    let new_cns = self.local_to_cluster_ns(meta_now);
+                    if new_cns > self.cluster_ns {
+                        self.cluster_ns = new_cns;
+                    }
+                }
+                res
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetDiskStalled { stalled, drain })
+                    .map_err(|e| (false, e))?;
+                match w.recv().map_err(|e| (false, e))? {
+                    WorkerResp::MetaResult(meta, res) => {
+                        if let Some(meta) = meta {
+                            let meta_now = meta.now;
+                            self.meta = Some(meta);
+                            if drain {
+                                let new_cns = self.local_to_cluster_ns(meta_now);
+                                if new_cns > self.cluster_ns {
+                                    self.cluster_ns = new_cns;
+                                }
+                            }
+                        }
+                        res.map_err(|(irrev, e)| {
+                            (
+                                irrev,
+                                e.context(format!("set_disk_stalled on node {}", self.cfg.name)),
+                            )
+                        })
+                    }
+                    _ => Err((
+                        false,
+                        anyhow!(
+                            "unexpected response to SetDiskStalled from node {}",
+                            self.cfg.name
+                        ),
+                    )),
+                }
+            }
+        }
+    }
+
+    fn set_transient_disk_error(&mut self, ppm: Option<u32>) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(_) => {
+                let Some(disk) = self.disk.as_ref() else {
+                    if ppm.is_some() {
+                        bail!("node {} does not have a virtual disk attached", self.cfg.name);
+                    }
+                    return Ok(());
+                };
+                let mut g = disk
+                    .lock()
+                    .map_err(|_| anyhow!("virtual disk lock poisoned"))?;
+                g.set_transient_io_error_ppm(ppm);
+                Ok(())
+            }
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetTransientDiskError(ppm))?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!("set_transient_disk_error on node {}", self.cfg.name)
+                    }),
+                    _ => bail!(
+                        "unexpected response to SetTransientDiskError from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
     fn ensure_local_machine_mut(
         &mut self,
         dirty_log: DirtyLog,
@@ -6784,6 +7263,7 @@ impl LiveNode {
                     cp: tpl.cp,
                     template_now: tpl.template_now,
                     disk_cap: tpl.disk_cap,
+                    sched_fuzz_ppm: tpl.sched_fuzz_ppm,
                     active_vm_gen: Some(self.vm_gen),
                 };
             }
@@ -6893,6 +7373,18 @@ fn compute_lookahead_from(
     (earliest_tx, incoming_bound)
 }
 
+/// Deterministic guest scheduler perturbation seed for a cluster node,
+/// derived from `(base_seed, boot_count, schedule_seed)` so pre-setup
+/// checkpoints and persisted keyframes reconstruct the exact staged seed.
+fn cluster_node_sched_fuzz_seed(base_seed: u64, boot_count: u32, schedule_seed: u64) -> u64 {
+    let boot_mix = if boot_count <= 1 {
+        base_seed
+    } else {
+        mix64(base_seed ^ u64::from(boot_count).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    };
+    crate::pv::derive_sched_fuzz_seed(boot_mix, schedule_seed)
+}
+
 /// Deterministic RNG seed for a node reboot, derived from `(base_seed, boot_count)`.
 fn reboot_seed(base_seed: u64, boot_count: u32) -> [u8; 32] {
     let mut state = base_seed
@@ -6936,6 +7428,7 @@ pub struct Cluster {
 
 struct ClusterFaultHooks<'a> {
     nodes: &'a mut [LiveNode],
+    poisoned: &'a mut Option<String>,
     cluster_ns: u64,
     min_skew_ns: i64,
     dirty_log: DirtyLog,
@@ -7137,6 +7630,59 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         };
         node.set_disk_faults(faults)
     }
+
+    fn on_set_disk_stalled(&mut self, at_ns: u64, idx: usize, stalled: bool) -> Result<()> {
+        let Some(node) = self.nodes.get_mut(idx) else {
+            bail!("set_disk_stalled target node index {idx} out of range");
+        };
+        if !stalled && node.is_alive() && !node.paused && !node.is_runnable() {
+            let wake = at_ns.max(self.cluster_ns).max(node.cluster_ns);
+            let mut target_local = node.cluster_to_local_ns(wake);
+            if let Some(deadline_local) = node.timer_deadline()
+                && node.local_deadline_to_cluster_ns(deadline_local) <= wake
+            {
+                target_local = target_local.max(deadline_local);
+            }
+            node.cluster_ns = wake;
+            node.advance_idle_to(target_local)?;
+        }
+        node.set_disk_stalled(stalled).map_err(|(irreversible, e)| {
+            if irreversible && self.poisoned.is_none() {
+                *self.poisoned = Some(format!(
+                    "irreversible partial virtio-blk unstall failure on node {}: {e:#}",
+                    node.cfg.name
+                ));
+            }
+            e
+        })
+    }
+
+    fn on_set_transient_disk_error(&mut self, idx: usize, io_error_ppm: Option<u32>) -> Result<()> {
+        let Some(node) = self.nodes.get_mut(idx) else {
+            bail!("transient disk error target node index {idx} out of range");
+        };
+        node.set_transient_disk_error(io_error_ppm)
+    }
+
+    fn node_has_disk(&self, idx: usize) -> bool {
+        self.nodes
+            .get(idx)
+            .is_some_and(|n| n.is_alive() && n.has_attached_disk())
+    }
+
+    fn node_is_exited(&self, idx: usize) -> bool {
+        self.nodes.get(idx).is_some_and(|n| n.exited)
+    }
+
+    fn validate_disk_target(&self, idx: usize) -> Result<()> {
+        let Some(node) = self.nodes.get(idx) else {
+            bail!("disk fault target node index {idx} out of range");
+        };
+        if !node.has_attached_disk() {
+            bail!("node {} does not have a virtual disk attached", node.cfg.name);
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for Cluster {
@@ -7223,6 +7769,10 @@ impl Cluster {
         if config.nodes.is_empty() {
             bail!("a cluster must have at least one node");
         }
+        let sched_fuzz_ppm = config.network.sched_fuzz_ppm;
+        if sched_fuzz_ppm > 1_000_000 {
+            bail!("sched_fuzz_ppm ({sched_fuzz_ppm}) must be in 0..=1_000_000");
+        }
         let min_skew_ns = config
             .nodes
             .iter()
@@ -7240,8 +7790,17 @@ impl Cluster {
             for (idx, node_cfg) in config.nodes.iter().enumerate() {
                 let worker = NodeWorker::spawn(idx, node_cfg.name.clone())?;
                 let initial_local = (node_cfg.clock_skew_ns - min_skew_ns).max(0) as u64;
+                let mut boot_cfg = node_cfg.config.clone();
+                boot_cfg.sched_fuzz_ppm = sched_fuzz_ppm;
+                boot_cfg.sched_fuzz_seed = (sched_fuzz_ppm > 0).then(|| {
+                    cluster_node_sched_fuzz_seed(
+                        node_cfg.base_seed,
+                        1,
+                        boot_cfg.schedule.seed,
+                    )
+                });
                 worker.send(WorkerReq::Boot {
-                    config: Box::new(node_cfg.config.clone()),
+                    config: Box::new(boot_cfg),
                     dirty_log,
                     initial_local,
                     vm_gen: 1,
@@ -7262,10 +7821,12 @@ impl Cluster {
                         .with_context(|| format!("booting cluster node {}", node_cfg.name))?,
                     _ => bail!("unexpected response to Boot from node {}", node_cfg.name),
                 };
+                let mut live_cfg = node_cfg.clone();
+                live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
-                    cfg: node_cfg.clone(),
+                    cfg: live_cfg,
                     backend: NodeBackend::Worker(worker),
                     vm_gen: 1,
                     next_vm_gen: 2,
@@ -7302,6 +7863,8 @@ impl Cluster {
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
+                    sched_fuzz_carry: 0,
+                    sched_fuzz_boot_base: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -7315,7 +7878,15 @@ impl Cluster {
                     node_cfg.config.disk_dir.as_deref(),
                 )?
                 .map(|d| Arc::new(Mutex::new(d)));
-                let boot_cfg = strip_disk_config(&node_cfg.config);
+                let mut boot_cfg = strip_disk_config(&node_cfg.config);
+                boot_cfg.sched_fuzz_ppm = sched_fuzz_ppm;
+                boot_cfg.sched_fuzz_seed = (sched_fuzz_ppm > 0).then(|| {
+                    cluster_node_sched_fuzz_seed(
+                        node_cfg.base_seed,
+                        1,
+                        boot_cfg.schedule.seed,
+                    )
+                });
                 let mut m = Machine::boot(&boot_cfg, dirty_log)
                     .with_context(|| format!("booting cluster node {}", node_cfg.name))?;
                 if let Some(d) = &disk {
@@ -7327,10 +7898,12 @@ impl Cluster {
                     m.set_initial_now(initial_local)?;
                 }
                 let meta = NodeMeta::from_machine(&m);
+                let mut live_cfg = node_cfg.clone();
+                live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
-                    cfg: node_cfg.clone(),
+                    cfg: live_cfg,
                     backend: NodeBackend::Local(Some(Box::new(m))),
                     vm_gen: 1,
                     next_vm_gen: 2,
@@ -7367,6 +7940,8 @@ impl Cluster {
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
+                    sched_fuzz_carry: 0,
+                    sched_fuzz_boot_base: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -7417,10 +7992,15 @@ impl Cluster {
                 config.nodes.len()
             );
         }
-        NetSwitch::validate_restore_cursors(
-            last.switch_config.as_ref().unwrap_or(&config.network),
-            &last.switch,
-        )?;
+        let target_net_cfg = last.switch_config.as_ref().unwrap_or(&config.network);
+        if target_net_cfg.sched_fuzz_ppm > 1_000_000 {
+            bail!(
+                "cluster keyframe switch_config sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+                target_net_cfg.sched_fuzz_ppm
+            );
+        }
+        let restore_sched_fuzz_ppm = target_net_cfg.sched_fuzz_ppm;
+        NetSwitch::validate_restore_cursors(target_net_cfg, &last.switch)?;
         let min_skew_ns = config
             .nodes
             .iter()
@@ -7455,6 +8035,14 @@ impl Cluster {
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
+                    m_cfg.sched_fuzz_ppm = restore_sched_fuzz_ppm;
+                    m_cfg.sched_fuzz_seed = (restore_sched_fuzz_ppm > 0).then(|| {
+                        cluster_node_sched_fuzz_seed(
+                            eff_base_seed,
+                            last_nk.boot_count,
+                            m_cfg.schedule.seed,
+                        )
+                    });
                     let page_source = build_page_source(&node_chain, pages)?;
                     let trace = node_traces
                         .get(idx)
@@ -7498,6 +8086,7 @@ impl Cluster {
                 };
                 let (vm_gen, next_vm_gen) = if is_live { (1, 2) } else { (0, 1) };
                 let mut live_cfg = node_cfg.clone();
+                live_cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
                 if let Some(&bs) = last.node_base_seeds.get(idx) {
                     live_cfg.base_seed = bs;
                 }
@@ -7546,6 +8135,8 @@ impl Cluster {
                     coverage_carry: last_nk.coverage_carry.clone(),
                     carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                     syscall_clear_gen: 0,
+                    sched_fuzz_carry: 0,
+                    sched_fuzz_boot_base: 0,
                     active_schedule,
                 };
                 if last_nk.disk.is_some() {
@@ -7569,7 +8160,7 @@ impl Cluster {
             }
             switch.set_replacements(total_replacements);
             switch.set_dynamic_faults(last.dynamic_faults.clone());
-            return Ok(Cluster {
+            let cluster = Cluster {
                 config,
                 dirty_log,
                 nodes,
@@ -7581,7 +8172,8 @@ impl Cluster {
                 checkpoints: BTreeMap::new(),
                 next_checkpoint_id: 0,
                 poisoned: None,
-            });
+            };
+            return Ok(cluster);
         }
 
         // Restore each live node's Machine (in parallel across threads on Linux
@@ -7608,6 +8200,14 @@ impl Cluster {
             if last_nk.boot_count > 1 {
                 m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
             }
+            m_cfg.sched_fuzz_ppm = restore_sched_fuzz_ppm;
+            m_cfg.sched_fuzz_seed = (restore_sched_fuzz_ppm > 0).then(|| {
+                cluster_node_sched_fuzz_seed(
+                    eff_base_seed,
+                    last_nk.boot_count,
+                    m_cfg.schedule.seed,
+                )
+            });
             let trace = node_traces
                 .get(idx)
                 .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
@@ -7667,6 +8267,7 @@ impl Cluster {
             };
 
             let mut live_cfg = node_cfg.clone();
+            live_cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
             if let Some(&bs) = last.node_base_seeds.get(idx) {
                 live_cfg.base_seed = bs;
             }
@@ -7716,6 +8317,8 @@ impl Cluster {
                 coverage_carry: last_nk.coverage_carry.clone(),
                 carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                 syscall_clear_gen: 0,
+                sched_fuzz_carry: 0,
+                sched_fuzz_boot_base: 0,
                 active_schedule,
             };
             if last_nk.disk.is_some() {
@@ -7739,7 +8342,7 @@ impl Cluster {
         }
         switch.set_replacements(total_replacements);
         switch.set_dynamic_faults(last.dynamic_faults.clone());
-        Ok(Cluster {
+        let cluster = Cluster {
             config,
             dirty_log,
             nodes,
@@ -7751,7 +8354,8 @@ impl Cluster {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
-        })
+        };
+        Ok(cluster)
     }
 
     /// Transitions a cluster booted with [`DirtyLog::Off`] (huge pages) to
@@ -8070,6 +8674,8 @@ impl Cluster {
                 pending_rx: node.pending_rx.clone(),
                 pending_vsock_responses: node.pending_vsock_responses.clone(),
                 coverage_carry: node.coverage_carry.clone(),
+                sched_fuzz_carry: node.sched_fuzz_carry,
+                sched_fuzz_boot_base: node.sched_fuzz_boot_base,
                 base_seed: node.cfg.base_seed,
                 active_schedule: node.active_schedule.clone(),
             });
@@ -8986,6 +9592,7 @@ impl Cluster {
             return Err(err);
         }
 
+        let cp_sched_fuzz_ppm = cp_switch_config.sched_fuzz_ppm;
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             if let Some((meta, rewritten)) = worker_metas[idx].take() {
                 node.meta = meta;
@@ -9016,7 +9623,12 @@ impl Cluster {
             node.coverage_carry = ncp.coverage_carry.clone();
             node.carry_gen = node.carry_gen.wrapping_add(1);
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
+            node.sched_fuzz_carry = ncp.sched_fuzz_carry;
+            node.sched_fuzz_boot_base = ncp.sched_fuzz_boot_base;
             node.cfg.base_seed = node_base_seeds[idx];
+            node.cfg.config.sched_fuzz_ppm = cp_sched_fuzz_ppm;
+            node.restart_template
+                .invalidate_if_sched_fuzz_mismatch(cp_sched_fuzz_ppm);
             node.active_schedule = node_schedules[idx]
                 .clone()
                 .unwrap_or_else(|| ncp.active_schedule.clone());
@@ -9251,6 +9863,7 @@ impl Cluster {
         }
         self.push_buggify()?;
         self.push_edge_pause_ppm()?;
+        self.push_sched_fuzz_for_branch(b)?;
         self.bump_active_lease_generations()?;
         for &(hash, active) in &b.force_buggify {
             if any_live_vm {
@@ -9279,6 +9892,7 @@ impl Cluster {
                 }
                 let mut hooks = ClusterFaultHooks {
                     nodes: &mut self.nodes,
+                    poisoned: &mut self.poisoned,
                     cluster_ns: self.cluster_ns,
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,
@@ -9324,6 +9938,7 @@ impl Cluster {
                     }
                     let mut hooks = ClusterFaultHooks {
                         nodes: &mut self.nodes,
+                        poisoned: &mut self.poisoned,
                         cluster_ns: self.cluster_ns,
                         min_skew_ns: self.min_skew_ns,
                         dirty_log: self.dirty_log,
@@ -9422,10 +10037,18 @@ impl Cluster {
                 self.nodes.len()
             );
         }
-        NetSwitch::validate_restore_cursors(
-            last.switch_config.as_ref().unwrap_or(&self.config.network),
-            &last.switch,
-        )?;
+        let target_net_cfg = last
+            .switch_config
+            .as_ref()
+            .unwrap_or(&self.config.network);
+        if target_net_cfg.sched_fuzz_ppm > 1_000_000 {
+            bail!(
+                "cluster keyframe switch_config sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+                target_net_cfg.sched_fuzz_ppm
+            );
+        }
+        let restore_sched_fuzz_ppm = target_net_cfg.sched_fuzz_ppm;
+        NetSwitch::validate_restore_cursors(target_net_cfg, &last.switch)?;
 
         let mut stats = RestoreStats::default();
 
@@ -9526,6 +10149,18 @@ impl Cluster {
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
+                    let pre_setup_fuzz_seed = if restore_sched_fuzz_ppm == 0 {
+                        0
+                    } else {
+                        cluster_node_sched_fuzz_seed(
+                            eff_base_seed,
+                            last_nk.boot_count,
+                            m_cfg.schedule.seed,
+                        )
+                    };
+                    m_cfg.sched_fuzz_ppm = restore_sched_fuzz_ppm;
+                    m_cfg.sched_fuzz_seed =
+                        (restore_sched_fuzz_ppm > 0).then_some(pre_setup_fuzz_seed);
                     let trace = node_traces
                         .get(idx)
                         .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
@@ -9592,6 +10227,10 @@ impl Cluster {
                                 pages: page_source,
                                 trace,
                                 schedule: Some(m_cfg.schedule.clone()),
+                                pre_setup_sched_fuzz: Some((
+                                    pre_setup_fuzz_seed,
+                                    restore_sched_fuzz_ppm,
+                                )),
                                 idle: last_nk.idle,
                                 net_rx_pending: last_nk.net_rx_pending,
                             },
@@ -9689,12 +10328,28 @@ impl Cluster {
                     format!("staging in-place restore for cluster node {}", node.cfg.name)
                 }) {
                     Ok(mut staged) => {
-                        staged.schedule = Some(
-                            last.node_schedules
-                                .get(idx)
-                                .cloned()
-                                .unwrap_or_else(|| node.cfg.config.schedule.clone()),
-                        );
+                        let target_sched = last
+                            .node_schedules
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| node.cfg.config.schedule.clone());
+                        let eff_base_seed = last
+                            .node_base_seeds
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(self.config.nodes[idx].base_seed);
+                        let pre_setup_fuzz_seed = if restore_sched_fuzz_ppm == 0 {
+                            0
+                        } else {
+                            cluster_node_sched_fuzz_seed(
+                                eff_base_seed,
+                                last_nk.boot_count,
+                                target_sched.seed,
+                            )
+                        };
+                        staged.schedule = Some(target_sched);
+                        staged.pre_setup_sched_fuzz =
+                            Some((pre_setup_fuzz_seed, restore_sched_fuzz_ppm));
                         local_staged_in_place[idx] = Some((staged, last_nk.idle, last_nk.net_rx_pending));
                     }
                     Err(e) => {
@@ -9996,6 +10651,14 @@ impl Cluster {
                 if last_nk.boot_count > 1 {
                     m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                 }
+                m_cfg.sched_fuzz_ppm = restore_sched_fuzz_ppm;
+                m_cfg.sched_fuzz_seed = (restore_sched_fuzz_ppm > 0).then(|| {
+                    cluster_node_sched_fuzz_seed(
+                        eff_base_seed,
+                        last_nk.boot_count,
+                        m_cfg.schedule.seed,
+                    )
+                });
                 let trace = node_traces
                     .get(idx)
                     .map_or_else(Vec::new, |t| boot_local_trace(t, last_nk.step_base));
@@ -10477,6 +11140,11 @@ impl Cluster {
             node.coverage_carry = last_nk.coverage_carry.clone();
             node.carry_gen = node.carry_gen.wrapping_add(1);
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
+            node.sched_fuzz_carry = 0;
+            node.sched_fuzz_boot_base = 0;
+            node.cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
+            node.restart_template
+                .invalidate_if_sched_fuzz_mismatch(restore_sched_fuzz_ppm);
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -10794,6 +11462,7 @@ impl Cluster {
                 .collect(),
             node_base_seeds: self.nodes.iter().map(|n| n.cfg.base_seed).collect(),
             dynamic_faults: self.switch.dynamic_faults().to_vec(),
+            has_disk_fault_ext: true,
         })
     }
 
@@ -11227,6 +11896,36 @@ impl Cluster {
         Ok(total)
     }
 
+    /// Updates each live node's `SHARED_SCHED_FUZZ_SEED` and
+    /// `SHARED_SCHED_FUZZ_PPM` for the active branch when guest kernel
+    /// scheduler perturbation is enabled (`sched_fuzz_ppm > 0`), leaving
+    /// default runs untouched with zero RAM writes.
+    fn push_sched_fuzz_for_branch(&mut self, _branch: &BranchConfig) -> Result<()> {
+        let ppm = self.switch.config().sched_fuzz_ppm;
+        if ppm == 0 {
+            return Ok(());
+        }
+        for node in &mut self.nodes {
+            let fuzz_seed = cluster_node_sched_fuzz_seed(
+                node.cfg.base_seed,
+                node.boot_count,
+                node.active_schedule.seed,
+            );
+            node.set_sched_fuzz(fuzz_seed, ppm)?;
+        }
+        Ok(())
+    }
+
+    /// Sums monotonic cumulative guest kernel scheduler/wakeup perturbations
+    /// applied across all nodes (including crashed/restarted boots).
+    pub fn total_sched_fuzz_events(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for node in &self.nodes {
+            total = total.saturating_add(node.sched_fuzz_events()?);
+        }
+        Ok(total)
+    }
+
     /// Writes the switch's BUGGIFY settings into every live node's coverage
     /// region, which the guests' BUGGIFY calls read.
     fn push_buggify(&mut self) -> Result<()> {
@@ -11413,6 +12112,7 @@ impl Cluster {
         let at_ns = self.cluster_ns;
         let mut hooks = ClusterFaultHooks {
             nodes: &mut self.nodes,
+            poisoned: &mut self.poisoned,
             cluster_ns: self.cluster_ns,
             min_skew_ns: self.min_skew_ns,
             dirty_log: self.dirty_log,
@@ -11785,22 +12485,26 @@ impl Cluster {
                 return Ok(self.outcome(ClusterStop::TimedOut));
             }
             let pinned_fired = {
-                let mut hooks = ClusterFaultHooks {
-                    nodes: &mut self.nodes,
-                    cluster_ns: self.cluster_ns,
-                    min_skew_ns: self.min_skew_ns,
-                    dirty_log: self.dirty_log,
-                    edge_pause_ppm: self.switch.config().edge_pause_ppm,
-                    edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    deadline,
-                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
+                let fire_res = {
+                    let mut hooks = ClusterFaultHooks {
+                        nodes: &mut self.nodes,
+                        poisoned: &mut self.poisoned,
+                        cluster_ns: self.cluster_ns,
+                        min_skew_ns: self.min_skew_ns,
+                        dirty_log: self.dirty_log,
+                        edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                        edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                        deadline,
+                        has_cluster_checkpoints: !self.checkpoints.is_empty(),
+                    };
+                    self.switch.fire_next_pinned_fault_with(
+                        self.cluster_ns,
+                        self.cluster_step,
+                        &mut net_events,
+                        &mut hooks,
+                    )
                 };
-                match self.switch.fire_next_pinned_fault_with(
-                    self.cluster_ns,
-                    self.cluster_step,
-                    &mut net_events,
-                    &mut hooks,
-                ) {
+                match fire_res {
                     Ok(v) => v,
                     Err(err) if self.poisoned.is_none() && is_template_boot_timeout(&err) => {
                         return Ok(self.outcome(ClusterStop::TimedOut));
@@ -12234,6 +12938,34 @@ impl Cluster {
                 if let SliceOutcome::Stopped(stop) = reply.outcome {
                     self.nodes[idx].exited = true;
                     self.nodes[idx].last_stop = Some(stop);
+                }
+
+                if obs.wants_syscall_round_watch() {
+                    let node = &self.nodes[idx];
+                    match &node.backend {
+                        NodeBackend::Local(Some(m)) => {
+                            m.with_coverage_slices(|_region, syscalls| {
+                                obs.on_round_syscalls(
+                                    slice_cns,
+                                    idx,
+                                    node.vm_gen,
+                                    node.syscall_clear_gen,
+                                    syscalls,
+                                );
+                            })?;
+                        }
+                        NodeBackend::Local(None) => {}
+                        NodeBackend::Worker(_) => {
+                            let syscalls = node.read_syscall_coverage_raw()?;
+                            obs.on_round_syscalls(
+                                slice_cns,
+                                idx,
+                                node.vm_gen,
+                                node.syscall_clear_gen,
+                                syscalls.as_deref(),
+                            );
+                        }
+                    }
                 }
 
                 if let Some(pw) = probe_watch.as_mut()
@@ -12750,6 +13482,7 @@ impl Cluster {
             let fire_res = {
                 let mut hooks = ClusterFaultHooks {
                     nodes: &mut self.nodes,
+                    poisoned: &mut self.poisoned,
                     cluster_ns: self.cluster_ns,
                     min_skew_ns: self.min_skew_ns,
                     dirty_log: self.dirty_log,
@@ -13264,6 +13997,8 @@ mod tests {
                 fast_cluster_exits: false,
                 virtio_fast_path: false,
                 fast_restart: false,
+                sched_fuzz_ppm: 0,
+                sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
             },
@@ -13331,6 +14066,8 @@ mod tests {
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
+            sched_fuzz_carry: 0,
+            sched_fuzz_boot_base: 0,
             active_schedule: falsim_trace::schedule::Schedule::default(),
         };
         Cluster {
@@ -13770,6 +14507,8 @@ mod tests {
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
+            sched_fuzz_carry: 0,
+            sched_fuzz_boot_base: 0,
             active_schedule: falsim_trace::schedule::Schedule::default(),
         }
     }
@@ -15094,5 +15833,308 @@ mod tests {
             .get(&entry_store.1, &mut read_back)
             .expect("get stored page");
         assert_eq!(read_back, pattern_store);
+    }
+
+    #[test]
+    fn sched_fuzz_events_carried_across_crash_and_rewound_with_checkpoint() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let a_live = Arc::new(AtomicU64::new(10));
+        let b_live = Arc::new(AtomicU64::new(0));
+        let a_live_c = Arc::clone(&a_live);
+        let b_live_c = Arc::clone(&b_live);
+
+        let meta = NodeMeta {
+            step: 5,
+            now: 500,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: true,
+        };
+        let make_worker = |name: &str, live: Arc<AtomicU64>| {
+            let meta_w = meta.clone();
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    proc_worker::WireReq::SchedFuzzEvents => {
+                        Some(WorkerResp::ResultU64(Ok(live.load(Ordering::SeqCst))))
+                    }
+                    proc_worker::WireReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    proc_worker::WireReq::ReadSyscallCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
+                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(1)),
+                        None,
+                    )))),
+                    proc_worker::WireReq::CanRewind { .. } => Some(WorkerResp::ResultUnit(Ok(()))),
+                    proc_worker::WireReq::Rewind { .. } => Some(WorkerResp::Rewound(Ok((
+                        Some(meta_w.clone()),
+                        0,
+                    )))),
+                    _ => None,
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    WorkerReq::SchedFuzzEvents => {
+                        Some(WorkerResp::ResultU64(Ok(live.load(Ordering::SeqCst))))
+                    }
+                    WorkerReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    WorkerReq::ReadSyscallCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    WorkerReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
+                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(1)),
+                        None,
+                    )))),
+                    WorkerReq::CanRewind { .. } => Some(WorkerResp::ResultUnit(Ok(()))),
+                    WorkerReq::Rewind { .. } => Some(WorkerResp::Rewound(Ok((
+                        Some(meta_w.clone()),
+                        0,
+                    )))),
+                    _ => None,
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "a", NodeBackend::Worker(make_worker("a", a_live_c)));
+        let mut n1 = dummy_live_node(1, "b", NodeBackend::Worker(make_worker("b", b_live_c)));
+        n0.meta = Some(meta.clone());
+        n1.meta = Some(meta.clone());
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        // Warm root: A=10, B=0 -> root total = 10.
+        let root_events = cluster.total_sched_fuzz_events().unwrap();
+        assert_eq!(root_events, 10);
+        let cp = cluster.checkpoint().unwrap();
+
+        // On branch: A incurs 3 more events (13), crashes (live -> 0), B incurs 4.
+        a_live.store(13, Ordering::SeqCst);
+        cluster.nodes[0].crash().unwrap();
+        a_live.store(0, Ordering::SeqCst);
+        b_live.store(4, Ordering::SeqCst);
+
+        // Monotonic total preserves A's 13 pre-crash events + B's 4 = 17,
+        // so branch delta = 17 - 10 = 7 (not 0!).
+        let total = cluster.total_sched_fuzz_events().unwrap();
+        assert_eq!(total, 17);
+        assert_eq!(total.saturating_sub(root_events), 7);
+
+        // Simulate a fast restart whose pre-mount template starts with 20 events
+        // and then incurs 2 new events on the restarted boot (live = 22).
+        cluster.nodes[0].meta = Some(meta);
+        cluster.nodes[0].sched_fuzz_boot_base = 20;
+        a_live.store(22, Ordering::SeqCst);
+        assert_eq!(cluster.total_sched_fuzz_events().unwrap(), 19);
+
+        // Rewinding to the warm checkpoint restores A's carry=0 and boot_base=0.
+        a_live.store(10, Ordering::SeqCst);
+        b_live.store(0, Ordering::SeqCst);
+        cluster.rewind(cp).unwrap();
+        assert_eq!(cluster.nodes[0].sched_fuzz_carry, 0);
+        assert_eq!(cluster.nodes[0].sched_fuzz_boot_base, 0);
+        assert_eq!(cluster.total_sched_fuzz_events().unwrap(), 10);
+
+        // A rejected restore_in_place with invalid switch_config.sched_fuzz_ppm
+        // (> 1_000_000) fails before mutating live state, leaving checkpoints
+        // intact and the cluster unpoisoned and rewindable.
+        let mut bad_net = cluster.switch.config().clone();
+        bad_net.sched_fuzz_ppm = 1_000_001;
+        let bad_kf = ClusterKeyframe {
+            cluster_step: cluster.cluster_step,
+            cluster_ns: cluster.cluster_ns,
+            parent: None,
+            switch: cluster.switch.snapshot(),
+            nodes: vec![
+                ClusterNodeKeyframe {
+                    keyframe: None,
+                    idle: false,
+                    net_rx_pending: false,
+                    cluster_ns: 500,
+                    boot_cluster_ns: 0,
+                    local_base_ns: 0,
+                    boot_count: 1,
+                    incarnation: 0,
+                    step_base: 0,
+                    exited: false,
+                    paused: false,
+                    clock_drift_ppm: Some(0),
+                    reset_switches_next: false,
+                    reset_io_next: false,
+                    disk: None,
+                    pending_rx: Vec::new(),
+                    pending_vsock_responses: Vec::new(),
+                    coverage_carry: None,
+                },
+                ClusterNodeKeyframe {
+                    keyframe: None,
+                    idle: false,
+                    net_rx_pending: false,
+                    cluster_ns: 500,
+                    boot_cluster_ns: 0,
+                    local_base_ns: 0,
+                    boot_count: 1,
+                    incarnation: 0,
+                    step_base: 0,
+                    exited: false,
+                    paused: false,
+                    clock_drift_ppm: Some(0),
+                    reset_switches_next: false,
+                    reset_io_next: false,
+                    disk: None,
+                    pending_rx: Vec::new(),
+                    pending_vsock_responses: Vec::new(),
+                    coverage_carry: None,
+                },
+            ],
+            switch_config: Some(bad_net),
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
+            has_disk_fault_ext: false,
+        };
+        let pages = MemPages::default();
+        let err = cluster
+            .restore_in_place(&[bad_kf], &pages, &[])
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("0..=1_000_000"),
+            "unexpected restore_in_place error: {err:#}"
+        );
+        assert!(!cluster.is_poisoned());
+        cluster.rewind(cp).unwrap();
+        assert_eq!(cluster.total_sched_fuzz_events().unwrap(), 10);
+    }
+
+    #[test]
+    fn restore_in_place_and_rewind_sync_node_sched_fuzz_ppm_and_invalidate_templates() {
+        let meta = NodeMeta {
+            step: 5,
+            now: 100,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: true,
+        };
+        let make_worker = |name: &'static str| -> NodeWorker {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    proc_worker::WireReq::StageRestoreDisk { .. } => {
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    proc_worker::WireReq::CommitStagedDisk => Some(WorkerResp::Unit),
+                    proc_worker::WireReq::DropMachine => Some(WorkerResp::Unit),
+                    _ => None,
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    WorkerReq::StageRestoreDisk { .. } => Some(WorkerResp::ResultUnit(Ok(()))),
+                    WorkerReq::CommitStagedDisk => Some(WorkerResp::Unit),
+                    WorkerReq::DropMachine => Some(WorkerResp::Unit),
+                    _ => None,
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "a", NodeBackend::Worker(make_worker("a")));
+        let mut n1 = dummy_live_node(1, "b", NodeBackend::Worker(make_worker("b")));
+        n0.meta = Some(meta.clone());
+        n1.meta = Some(meta);
+        n0.cfg.config.sched_fuzz_ppm = 0;
+        n1.cfg.config.sched_fuzz_ppm = 0;
+        n0.restart_template = RestartTemplate::Ready {
+            parked: None,
+            cp: CheckpointId::from_raw_for_test(1),
+            template_now: 10,
+            disk_cap: None,
+            sched_fuzz_ppm: 0,
+            active_vm_gen: None,
+        };
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        let make_crashed_kf = |ppm: u32, sw: NetSwitchState, base_net: &NetSwitchConfig| {
+            let mut net = base_net.clone();
+            net.sched_fuzz_ppm = ppm;
+            let nk = ClusterNodeKeyframe {
+                keyframe: None,
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 500,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count: 1,
+                incarnation: 0,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: Some(0),
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: None,
+                pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
+                coverage_carry: None,
+            };
+            ClusterKeyframe {
+                cluster_step: 1,
+                cluster_ns: 500,
+                parent: None,
+                switch: sw,
+                nodes: vec![nk.clone(), nk],
+                switch_config: Some(net),
+                node_schedules: Vec::new(),
+                node_base_seeds: Vec::new(),
+                dynamic_faults: Vec::new(),
+                has_disk_fault_ext: false,
+            }
+        };
+
+        // Restoring a keyframe with switch_config.sched_fuzz_ppm = 250_000 must
+        // sync LiveNode.cfg.config.sched_fuzz_ppm (used by cold/fast restarts)
+        // and invalidate cached templates built at rate 0.
+        let kf_enabled = make_crashed_kf(250_000, cluster.switch.snapshot(), cluster.switch.config());
+        let pages = MemPages::default();
+        cluster.restore_in_place(&[kf_enabled], &pages, &[]).unwrap();
+        assert_eq!(cluster.switch.config().sched_fuzz_ppm, 250_000);
+        assert_eq!(cluster.nodes[0].cfg.config.sched_fuzz_ppm, 250_000);
+        assert_eq!(cluster.nodes[1].cfg.config.sched_fuzz_ppm, 250_000);
+        assert!(matches!(
+            cluster.nodes[0].restart_template,
+            RestartTemplate::Uninit
+        ));
+
+        // Caching a template at 250_000 and restoring back to 0 must sync both
+        // nodes back to 0 and invalidate the 250_000 template.
+        cluster.nodes[0].restart_template = RestartTemplate::Ready {
+            parked: None,
+            cp: CheckpointId::from_raw_for_test(2),
+            template_now: 20,
+            disk_cap: None,
+            sched_fuzz_ppm: 250_000,
+            active_vm_gen: None,
+        };
+        let kf_disabled = make_crashed_kf(0, cluster.switch.snapshot(), cluster.switch.config());
+        cluster.restore_in_place(&[kf_disabled], &pages, &[]).unwrap();
+        assert_eq!(cluster.switch.config().sched_fuzz_ppm, 0);
+        assert_eq!(cluster.nodes[0].cfg.config.sched_fuzz_ppm, 0);
+        assert_eq!(cluster.nodes[1].cfg.config.sched_fuzz_ppm, 0);
+        assert!(matches!(
+            cluster.nodes[0].restart_template,
+            RestartTemplate::Uninit
+        ));
     }
 }

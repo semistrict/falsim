@@ -74,6 +74,7 @@ pub enum BranchFault {
     Heal,
     Pause { node: usize },
     Resume { node: usize },
+    ClogLink { from: usize, to: usize, until_ns: u64 },
     ClogNode { node: usize, until_ns: u64 },
     UnclogAll,
     Crash { node: usize },
@@ -82,6 +83,13 @@ pub enum BranchFault {
     StepClock { node: usize, delta_ns: u64 },
     SetClockDrift { node: usize, drift_ppm: i32 },
     SetEdgePause { ppm: u32, adaptive: bool },
+    StallDisk { node: usize, until_ns: u64 },
+    UnstallDisk { node: usize },
+    SetDiskError {
+        node: usize,
+        io_error_ppm: u32,
+        until_ns: u64,
+    },
 }
 
 impl BranchFault {
@@ -96,6 +104,11 @@ impl BranchFault {
             BranchFault::Heal => FaultKind::Heal,
             BranchFault::Pause { node } => FaultKind::Pause { node: *node },
             BranchFault::Resume { node } => FaultKind::Resume { node: *node },
+            BranchFault::ClogLink { from, to, until_ns } => FaultKind::ClogLink {
+                from: *from,
+                to: *to,
+                until_ns: *until_ns,
+            },
             BranchFault::ClogNode { node, until_ns } => FaultKind::ClogNode {
                 node: *node,
                 until_ns: *until_ns,
@@ -117,6 +130,20 @@ impl BranchFault {
                 ppm: *ppm,
                 adaptive: *adaptive,
             },
+            BranchFault::StallDisk { node, until_ns } => FaultKind::StallDisk {
+                node: *node,
+                until_ns: *until_ns,
+            },
+            BranchFault::UnstallDisk { node } => FaultKind::UnstallDisk { node: *node },
+            BranchFault::SetDiskError {
+                node,
+                io_error_ppm,
+                until_ns,
+            } => FaultKind::SetDiskError {
+                node: *node,
+                io_error_ppm: *io_error_ppm,
+                until_ns: *until_ns,
+            },
         }
     }
 
@@ -131,6 +158,11 @@ impl BranchFault {
             FaultKind::Heal => Some(BranchFault::Heal),
             FaultKind::Pause { node } => Some(BranchFault::Pause { node: *node }),
             FaultKind::Resume { node } => Some(BranchFault::Resume { node: *node }),
+            FaultKind::ClogLink { from, to, until_ns } => Some(BranchFault::ClogLink {
+                from: *from,
+                to: *to,
+                until_ns: *until_ns,
+            }),
             FaultKind::ClogNode {
                 node,
                 until_ns,
@@ -154,6 +186,20 @@ impl BranchFault {
             FaultKind::SetEdgePause { ppm, adaptive } => Some(BranchFault::SetEdgePause {
                 ppm: *ppm,
                 adaptive: *adaptive,
+            }),
+            FaultKind::StallDisk { node, until_ns } => Some(BranchFault::StallDisk {
+                node: *node,
+                until_ns: *until_ns,
+            }),
+            FaultKind::UnstallDisk { node } => Some(BranchFault::UnstallDisk { node: *node }),
+            FaultKind::SetDiskError {
+                node,
+                io_error_ppm,
+                until_ns,
+            } => Some(BranchFault::SetDiskError {
+                node: *node,
+                io_error_ppm: *io_error_ppm,
+                until_ns: *until_ns,
             }),
             _ => None,
         }
@@ -322,10 +368,17 @@ struct RunCoverage {
     /// Deterministic `libvoidstar.so` edge pauses injected during this branch.
     #[serde(default)]
     edge_pauses: u64,
+    /// Deterministic guest kernel scheduler perturbations applied during this branch.
+    #[serde(default)]
+    sched_fuzz_events: u64,
     /// True when any node wrote a zero-exit semantic state slot in this branch
     /// so workers keep periodic mid-run sampling active for state transitions.
     #[serde(default)]
     saw_state_slots: bool,
+    /// Watched probe / syscall transitions matching `trigger_probes` recorded
+    /// at exact cluster virtual timestamps: `(node, probe_hash, bucket, cluster_ns)`.
+    #[serde(default)]
+    trigger_hits: Vec<(u16, u64, u8, u64)>,
     /// The region stats, summed over nodes.
     stats: RegionStats,
 }
@@ -352,6 +405,118 @@ fn extract_branch_max_probes(
             .or_insert(value);
     }
     out
+}
+
+/// Simple `*` wildcard matcher for `trigger_probes` names and `syscall:` patterns.
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx == parts.len() - 1 {
+            return rest.ends_with(part);
+        } else {
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+    }
+    true
+}
+
+/// Maximum trigger transitions extracted per branch to bound worker IPC.
+const MAX_TRIGGER_HITS_PER_RUN: usize = 256;
+
+/// Filters matched probe and syscall trigger transitions to `[window.0, window.1)`,
+/// deduplicates by `(node, hash, bucket)` keeping the earliest crossing timestamp,
+/// and selects at most `max_hits` deterministically ordered by `(at_ns, node, hash, bucket)`.
+fn select_bounded_trigger_hits(
+    candidates: impl IntoIterator<Item = (u16, u64, u8, u64)>,
+    window: (u64, u64),
+    max_hits: usize,
+) -> Vec<(u16, u64, u8, u64)> {
+    let (min_ns, max_ns) = window;
+    let mut dedup: BTreeMap<(u16, u64, u8), u64> = BTreeMap::new();
+    for (node, hash, bucket, at_ns) in candidates {
+        if at_ns < min_ns || at_ns >= max_ns {
+            continue;
+        }
+        dedup
+            .entry((node, hash, bucket))
+            .and_modify(|prev| *prev = (*prev).min(at_ns))
+            .or_insert(at_ns);
+    }
+    let mut ordered: Vec<(u16, u64, u8, u64)> = dedup
+        .into_iter()
+        .map(|((node, hash, bucket), at_ns)| (node, hash, bucket, at_ns))
+        .collect();
+    ordered.sort_unstable_by_key(|&(node, hash, bucket, at_ns)| (at_ns, node, hash, bucket));
+    ordered.truncate(max_hits);
+    ordered
+}
+
+/// Returns `true` when `node` has a writable virtual data disk attached.
+fn node_has_disk(node: &ClusterNodeConfig) -> bool {
+    node.config.disk_mib.is_some() || node.config.disk_image.is_some()
+}
+
+/// Prepends `at_ns = 0` policy-only `SetDiskFaults` (`arm_after_mount` /
+/// `fail_writes_only`) for every disk-backed node onto `cfg.network.faults`
+/// whenever `has_warm_prefix` is true and at least one policy flag is enabled.
+/// This ensures scripted `SetDiskError` faults firing during the warm prefix
+/// respect `--disk-arm-after-mount` / `--disk-fail-writes-only` (and hashes
+/// those flags into the warm-root cache key) without altering warm-boot I/O
+/// error rates or legacy configs where both flags are `false`.
+fn apply_warm_disk_fault_policy(
+    cfg: &mut ClusterConfig,
+    disk_faults: Option<DiskFaultConfig>,
+    has_warm_prefix: bool,
+) -> bool {
+    let Some(df) = disk_faults else {
+        return false;
+    };
+    if !has_warm_prefix || (!df.arm_after_mount && !df.fail_writes_only) {
+        return false;
+    }
+    let policy = DiskFaultConfig {
+        arm_after_mount: df.arm_after_mount,
+        fail_writes_only: df.fail_writes_only,
+        ..DiskFaultConfig::default()
+    };
+    let mut prefix: Vec<falsim_vmm::net::ScheduledFault> = cfg
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| node_has_disk(n))
+        .map(|(idx, _)| falsim_vmm::net::ScheduledFault {
+            at_ns: 0,
+            at_step: None,
+            kind: FaultKind::SetDiskFaults {
+                node: idx,
+                faults: policy,
+            },
+        })
+        .collect();
+    if prefix.is_empty() {
+        return false;
+    }
+    prefix.extend(std::mem::take(&mut cfg.network.faults));
+    cfg.network.faults = prefix;
+    true
 }
 
 /// Domain separation salt XORed onto [`falsim_vmm::coverage::name_hash`] so
@@ -645,6 +810,15 @@ enum ExploreReq {
         /// traces starting at this cluster virtual timestamp.
         #[serde(default)]
         capture_trace_from_ns: Option<u64>,
+        /// Optional probe/syscall trigger patterns (`"wal_recover"`, `"wal_*"`,
+        /// `"syscall:rename"`) whose exact crossing timestamps are returned in
+        /// `RunCoverage::trigger_hits`.
+        #[serde(default)]
+        trigger_probes: Vec<String>,
+        /// Optional eligible virtual-time window `[start, end)` for filtering
+        /// `trigger_hits` before deterministic bounded truncation.
+        #[serde(default)]
+        trigger_window: Option<(u64, u64)>,
     },
     Shutdown,
 }
@@ -658,6 +832,7 @@ enum ExploreResp {
         root_guidance: Vec<GuidanceBranchObs>,
         root_properties: Vec<(String, PropertyBranchObs)>,
         root_edge_pauses: u64,
+        root_sched_fuzz_events: u64,
     },
     Run(Box<std::result::Result<RunResult, String>>),
     /// Warm-root cache restoration failed (missing, corrupt, mismatched key/digest,
@@ -1276,6 +1451,9 @@ impl Sampler {
         mut self,
         cluster: &Cluster,
         lifecycle_resets: &[(u64, usize, LifecycleResetKind)],
+        trigger_probes: &[String],
+        trigger_window: (u64, u64),
+        watched_syscall_hits: &[(u16, u64, u8, u64)],
     ) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
         // Final zero-alloc scan captures any edges, probes, syscalls, carries,
@@ -1515,6 +1693,24 @@ impl Sampler {
         let mut syscall_arches = Vec::new();
         let mut syscalls_dropped = 0u64;
         let mut stats = RegionStats::default();
+        let mut exact_trigger_hashes: HashSet<u64> = HashSet::new();
+        let mut glob_trigger_patterns: Vec<&str> = Vec::new();
+        for pat in trigger_probes {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() || trimmed.starts_with("syscall:") {
+                continue;
+            }
+            if trimmed.contains('*') {
+                glob_trigger_patterns.push(trimmed);
+            } else {
+                exact_trigger_hashes.insert(falsim_vmm::coverage::name_hash(trimmed.as_bytes()));
+            }
+        }
+        let want_probe_triggers =
+            !exact_trigger_hashes.is_empty() || !glob_trigger_patterns.is_empty();
+        let mut trigger_candidates: Vec<(u16, u64, u8, u64)> =
+            Vec::with_capacity(watched_syscall_hits.len());
+        trigger_candidates.extend_from_slice(watched_syscall_hits);
         for (node, cov) in coverage.iter().enumerate() {
             let Some(cov) = cov else {
                 continue;
@@ -1533,6 +1729,22 @@ impl Sampler {
                     max_values.push((node as u16, site.hash, site.hits, site.calls.min(now)));
                 }
             }
+            if want_probe_triggers {
+                let node16 = node as u16;
+                for ev in &cov.events {
+                    let matched = exact_trigger_hashes.contains(&ev.hash)
+                        || cov
+                            .sites
+                            .get(&ev.hash)
+                            .and_then(|s| s.name.as_deref())
+                            .is_some_and(|name| {
+                                glob_trigger_patterns.iter().any(|p| glob_match(p, name))
+                            });
+                    if matched {
+                        trigger_candidates.push((node16, ev.hash, ev.bucket, ev.time_ns));
+                    }
+                }
+            }
             let mut node_stats = cov.stats;
             if !self.edge_node_enabled(node) {
                 node_stats.sancov_modules = 0;
@@ -1543,6 +1755,11 @@ impl Sampler {
             stats.add(&node_stats);
         }
         let saw_state_slots = self.saw_state_slots;
+        let trigger_hits = select_bounded_trigger_hits(
+            trigger_candidates,
+            trigger_window,
+            MAX_TRIGGER_HITS_PER_RUN,
+        );
         let buggify_sites = self.finish_live_buggify(now, &vm_gens, live);
         let cross_node_pairs = extract_cross_node_pairs(
             &coverage,
@@ -1555,6 +1772,7 @@ impl Sampler {
             .map(|sc| sc.entries().collect())
             .unwrap_or_default();
         let edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
+        let sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
         Ok(RunCoverage {
             features,
             point_first_ns,
@@ -1568,7 +1786,9 @@ impl Sampler {
             guidance: Vec::new(),
             properties: Vec::new(),
             edge_pauses,
+            sched_fuzz_events,
             saw_state_slots,
+            trigger_hits,
             stats,
         })
     }
@@ -1699,6 +1919,14 @@ struct WarmCluster {
     /// Cumulative `libvoidstar.so` edge pauses injected before `self.root`,
     /// subtracted per branch so warm-up pauses are counted once per campaign.
     root_edge_pauses: u64,
+    /// Cumulative guest kernel scheduler perturbations applied before `self.root`
+    /// across all warm-up boots (published to `Search::seed_warm_root`).
+    root_sched_fuzz_events: u64,
+    /// Live `cluster.total_sched_fuzz_events()` value of THIS cluster at
+    /// `self.root`, subtracted per branch so warm-up events on live boots are
+    /// counted once while cache hits (whose restored carry starts at 0) do not
+    /// under-count branch deltas.
+    root_sched_fuzz_baseline: u64,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
@@ -1987,6 +2215,10 @@ impl WarmCluster {
         self.forks.best_fork(raw_steps)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "branch execution takes lineage, sampling, budget, trace, and trigger parameters"
+    )]
     fn run(
         &mut self,
         raw_steps: &[(u64, String)],
@@ -1995,6 +2227,8 @@ impl WarmCluster {
         wall_timeout_ms: Option<u64>,
         budget_deadline_mono_ns: Option<u64>,
         capture_trace_from_ns: Option<u64>,
+        trigger_probes: &[String],
+        trigger_window: Option<(u64, u64)>,
     ) -> Result<RunResult> {
         let started = Instant::now();
         let now_mono = falsim_vmm::monotonic_now_ns();
@@ -2046,12 +2280,22 @@ impl WarmCluster {
             .map(|(at, json)| Ok((*at, serde_json::from_str(json)?)))
             .collect::<Result<_>>()
             .context("decoding explore branch config")?;
+        let eff_trigger_window = trigger_window.unwrap_or((self.root_ns, u64::MAX));
+        let syscall_trigger_patterns: Vec<String> = trigger_probes
+            .iter()
+            .filter_map(|p| p.trim().strip_prefix("syscall:"))
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
         let kept = (steps.len() > 1)
             .then(|| self.best_fork(raw_steps))
             .flatten()
             .filter(|&(i, _)| {
-                capture_trace_from_ns
-                    .is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
+                capture_trace_from_ns.is_none_or(|t| self.forks.entries[i].cluster_ns <= t)
+                    && self.forks.entries[i].observer.has_compatible_syscall_watch(
+                        &syscall_trigger_patterns,
+                        eff_trigger_window,
+                    )
             });
 
         let t_rewind = Instant::now();
@@ -2082,6 +2326,11 @@ impl WarmCluster {
         .is_some();
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         self.cluster.set_record_nemesis_faults(false);
+        observer.configure_syscall_trigger_watch(
+            &syscall_trigger_patterns,
+            eff_trigger_window,
+            &self.cluster,
+        )?;
         let mut trace_enabled = false;
         let mut actual_fork_ns = capture_trace_from_ns.unwrap_or(0);
         let mut baseline_probe_counts: Vec<usize> = Vec::new();
@@ -2276,8 +2525,18 @@ impl WarmCluster {
             None => None,
         };
         let t_finish = falsim_vmm::profile_stats::enabled().then(Instant::now);
-        let mut coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
+        let watched_syscall_hits = observer.syscall_trigger_hits();
+        let mut coverage = sampler.finish(
+            &self.cluster,
+            &observer.lifecycle_resets,
+            trigger_probes,
+            eff_trigger_window,
+            &watched_syscall_hits,
+        )?;
         coverage.edge_pauses = coverage.edge_pauses.saturating_sub(self.root_edge_pauses);
+        coverage.sched_fuzz_events = coverage
+            .sched_fuzz_events
+            .saturating_sub(self.root_sched_fuzz_baseline);
         let branch_max_probes = extract_branch_max_probes(&coverage.max_values, &coverage.names);
         for g in observer.guidance.values() {
             coverage
@@ -2357,6 +2616,8 @@ struct WarmRootMeta {
     properties: BTreeMap<String, PropertyBranchObs>,
     #[serde(default)]
     edge_pauses: u64,
+    #[serde(default)]
+    sched_fuzz_events: u64,
 }
 
 /// On-disk envelope for `meta.json`, verifying that observer metadata was not
@@ -2677,6 +2938,9 @@ fn warm_root_cache_key_with_digests(
     h.update(&falsim_vmm::pv::TRACE_FLAG_FAST_VIRTIO.to_le_bytes());
     h.update(&falsim_vmm::pv::TRACE_FLAG_SHARED_TIMER.to_le_bytes());
     h.update(&falsim_vmm::pv::TRACE_FLAG_BUFFER_EVENTS.to_le_bytes());
+    if base_config.network.sched_fuzz_ppm > 0 {
+        h.update(&falsim_vmm::pv::TRACE_FLAG_SCHED_FUZZ.to_le_bytes());
+    }
     #[cfg(target_arch = "aarch64")]
     h.update(&falsim_vmm::pv::TRACE_FLAG_DEFERRED_IRQ.to_le_bytes());
     if base_config
@@ -2820,6 +3084,7 @@ fn save_warm_root(
             guidance: root_observer.guidance.values().cloned().collect(),
             properties: root_observer.properties.clone(),
             edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
+            sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
         };
         let meta_bytes = WarmRootEnvelope::seal(&meta)?;
         std::fs::write(tmp_dir.join(WARM_ROOT_META_FILE), &meta_bytes)
@@ -3105,6 +3370,11 @@ fn load_warm_root(
         )));
     }
     let root_vm_gens = cluster.node_vm_gens();
+    // Subtract per-branch deltas against THIS restored cluster's live counter
+    // (whose carry starts at 0 for nodes that crashed before the snapshot),
+    // while publishing `meta.sched_fuzz_events` so the campaign total keeps
+    // pre-crash warm-up perturbations identical to a cold boot.
+    let root_sched_fuzz_baseline = cluster.total_sched_fuzz_events().unwrap_or(0);
     let root_observer = InMemoryJudgeObserver::from_warm_root(
         meta.statuses,
         meta.failed_assertions,
@@ -3133,6 +3403,8 @@ fn load_warm_root(
             root_vm_gens,
             root_observer,
             root_edge_pauses: meta.edge_pauses,
+            root_sched_fuzz_events: meta.sched_fuzz_events,
+            root_sched_fuzz_baseline,
             node_meta,
             stop_when,
             forks: ForkCache::default(),
@@ -3222,6 +3494,7 @@ impl WarmCluster {
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
         let root_edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
+        let root_sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
         let boot_ms = boot_started.elapsed().as_millis() as u64;
         if falsim_vmm::profile_stats::enabled() {
             eprintln!(
@@ -3242,6 +3515,8 @@ impl WarmCluster {
                 root_vm_gens,
                 root_observer,
                 root_edge_pauses,
+                root_sched_fuzz_events,
+                root_sched_fuzz_baseline: root_sched_fuzz_events,
                 node_meta,
                 stop_when,
                 forks: ForkCache::default(),
@@ -3388,6 +3663,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             root_edge_pauses: warm.root_edge_pauses,
+            root_sched_fuzz_events: warm.root_sched_fuzz_events,
         },
     )?;
 
@@ -3400,6 +3676,8 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 wall_timeout_ms,
                 budget_deadline_mono_ns,
                 capture_trace_from_ns,
+                trigger_probes,
+                trigger_window,
             } => {
                 let res = warm
                     .run(
@@ -3409,6 +3687,8 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         wall_timeout_ms,
                         budget_deadline_mono_ns,
                         capture_trace_from_ns,
+                        &trigger_probes,
+                        trigger_window,
                     )
                     .map_err(|e| format!("{e:#}"));
                 if falsim_vmm::profile_stats::enabled() {
@@ -3456,6 +3736,7 @@ struct WorkerHandle {
     root_guidance: Vec<GuidanceBranchObs>,
     root_properties: Vec<(String, PropertyBranchObs)>,
     root_edge_pauses: u64,
+    root_sched_fuzz_events: u64,
 }
 
 enum WorkerInitError {
@@ -3533,6 +3814,7 @@ impl WorkerHandle {
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
+            root_sched_fuzz_events: 0,
         };
         let network_json = serde_json::to_string(&base_config.network)
             .context("encoding explore network config")
@@ -3562,6 +3844,7 @@ impl WorkerHandle {
                 root_guidance,
                 root_properties,
                 root_edge_pauses,
+                root_sched_fuzz_events,
                 ..
             }) => {
                 handle.ready = true;
@@ -3570,6 +3853,7 @@ impl WorkerHandle {
                 handle.root_guidance = root_guidance;
                 handle.root_properties = root_properties;
                 handle.root_edge_pauses = root_edge_pauses;
+                handle.root_sched_fuzz_events = root_sched_fuzz_events;
                 Ok(handle)
             }
             Some(ExploreResp::WarmRootError(e)) => Err(WorkerInitError::WarmRootCorrupt(anyhow!(
@@ -3597,7 +3881,16 @@ impl WorkerHandle {
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
-        self.run_with_budget(steps, sample_ns, sancov_seen, wall_timeout_ms, None, None)
+        self.run_with_budget(
+            steps,
+            sample_ns,
+            sancov_seen,
+            wall_timeout_ms,
+            None,
+            None,
+            &[],
+            None,
+        )
     }
 
     fn run_with_trace(
@@ -3615,9 +3908,15 @@ impl WorkerHandle {
             wall_timeout_ms,
             None,
             capture_trace_from_ns,
+            &[],
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "worker RPC wrapper forwards lineage, sampling, budget, trace, and trigger parameters"
+    )]
     fn run_with_budget(
         &mut self,
         steps: &[(u64, BranchConfig)],
@@ -3626,6 +3925,8 @@ impl WorkerHandle {
         wall_timeout_ms: Option<u64>,
         budget_deadline_mono_ns: Option<u64>,
         capture_trace_from_ns: Option<u64>,
+        trigger_probes: &[String],
+        trigger_window: Option<(u64, u64)>,
     ) -> Result<std::result::Result<RunResult, String>> {
         let steps = steps
             .iter()
@@ -3643,6 +3944,8 @@ impl WorkerHandle {
                 wall_timeout_ms,
                 budget_deadline_mono_ns,
                 capture_trace_from_ns,
+                trigger_probes: trigger_probes.to_vec(),
+                trigger_window,
             },
         )?;
         match read_frame::<_, ExploreResp>(&mut self.stdout)? {
@@ -3777,6 +4080,10 @@ pub struct SearchConfig {
     /// Number of loaded corpus entries already dropped during pre-flight
     /// version/schema/bounds validation before worker re-evaluation.
     pub seed_dropped: usize,
+    /// Optional watched probe/syscall names (`"wal_recover"`, `"wal_*"`,
+    /// `"syscall:rename"`) that trigger high-priority targeted fault forks at
+    /// exact crossing timestamps.
+    pub trigger_probes: Vec<String>,
 }
 
 /// Minimum completed branches before the systematic-failure circuit breaker
@@ -3904,9 +4211,15 @@ pub struct SearchResult {
     /// Cumulative deterministic `libvoidstar.so` edge pauses across all branches.
     #[serde(default)]
     pub edge_pauses: u64,
+    /// Cumulative deterministic guest kernel scheduler perturbations across all branches.
+    #[serde(default)]
+    pub sched_fuzz_events: u64,
     /// Distinct BUGGIFY site hashes registered by guests across all branches.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub buggify_sites: usize,
+    /// Branches dispatched directly from probe-triggered fault fork points.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub trigger_forks: usize,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -4127,9 +4440,11 @@ fn rebase_and_validate_branch_fault(
     new_fire_ns: u64,
     fault_end: u64,
     node_count: usize,
+    disk_nodes: &[bool],
     nemesis: Option<&NemesisConfig>,
     edge_pause_adaptive: bool,
 ) -> Option<BranchFault> {
+    let has_disk = |n: usize| disk_nodes.get(n).copied().unwrap_or(true);
     if fault_end < u64::MAX && new_fire_ns >= fault_end {
         return None;
     }
@@ -4238,6 +4553,80 @@ fn rebase_and_validate_branch_fault(
                 until_ns: new_until,
             })
         }
+        BranchFault::ClogLink { from, to, until_ns } => {
+            if nem.clog_prob_ppm == 0 || *from == *to || !eligible(*from) || !eligible(*to) {
+                return None;
+            }
+            let dur = until_ns.checked_sub(orig_fire_ns)?;
+            if dur == 0 {
+                return None;
+            }
+            let new_until = new_fire_ns.checked_add(dur)?;
+            if fault_end < u64::MAX && new_until > fault_end {
+                return None;
+            }
+            Some(BranchFault::ClogLink {
+                from: *from,
+                to: *to,
+                until_ns: new_until,
+            })
+        }
+        BranchFault::StallDisk { node, until_ns } => {
+            if nem.disk_stall_prob_ppm == 0 || !eligible(*node) || !has_disk(*node) {
+                return None;
+            }
+            let dur = until_ns.checked_sub(orig_fire_ns)?;
+            if dur == 0 {
+                return None;
+            }
+            let new_until = new_fire_ns.checked_add(dur)?;
+            if fault_end < u64::MAX && new_until > fault_end {
+                return None;
+            }
+            Some(BranchFault::StallDisk {
+                node: *node,
+                until_ns: new_until,
+            })
+        }
+        BranchFault::UnstallDisk { node } => {
+            if nem.disk_stall_prob_ppm == 0 || !eligible(*node) || !has_disk(*node) {
+                return None;
+            }
+            Some(BranchFault::UnstallDisk { node: *node })
+        }
+        BranchFault::SetDiskError {
+            node,
+            io_error_ppm,
+            until_ns,
+        } => {
+            if nem.disk_error_prob_ppm == 0
+                || !eligible(*node)
+                || !has_disk(*node)
+                || *io_error_ppm > 1_000_000
+            {
+                return None;
+            }
+            if *io_error_ppm == 0 {
+                return Some(BranchFault::SetDiskError {
+                    node: *node,
+                    io_error_ppm: 0,
+                    until_ns: new_fire_ns,
+                });
+            }
+            let dur = until_ns.checked_sub(orig_fire_ns)?;
+            if dur == 0 {
+                return None;
+            }
+            let new_until = new_fire_ns.checked_add(dur)?;
+            if fault_end < u64::MAX && new_until > fault_end {
+                return None;
+            }
+            Some(BranchFault::SetDiskError {
+                node: *node,
+                io_error_ppm: *io_error_ppm,
+                until_ns: new_until,
+            })
+        }
         BranchFault::Crash { node } => {
             if nem.crash_prob_ppm == 0 || nem.max_crashed == 0 || !eligible(*node) {
                 return None;
@@ -4300,11 +4689,32 @@ fn rebase_and_validate_branch_fault(
 /// Returns `None` if the lineage is empty, non-monotonic, overflows checked
 /// timing, violates the current fault/BUGGIFY/quiescence policy, or references
 /// out-of-bounds/ineligible nodes.
+#[cfg(test)]
 fn normalize_seed_lineage(
     lineage: &[LineageStep],
     saved_root_ns: u64,
     current_root_ns: u64,
     current_node_count: usize,
+    template: &BranchConfig,
+    edge_pause_adaptive: bool,
+) -> Option<Vec<LineageStep>> {
+    normalize_seed_lineage_with_disks(
+        lineage,
+        saved_root_ns,
+        current_root_ns,
+        current_node_count,
+        &[],
+        template,
+        edge_pause_adaptive,
+    )
+}
+
+fn normalize_seed_lineage_with_disks(
+    lineage: &[LineageStep],
+    saved_root_ns: u64,
+    current_root_ns: u64,
+    current_node_count: usize,
+    disk_nodes: &[bool],
     template: &BranchConfig,
     edge_pause_adaptive: bool,
 ) -> Option<Vec<LineageStep>> {
@@ -4355,6 +4765,7 @@ fn normalize_seed_lineage(
                 rebased_from,
                 fault_end,
                 current_node_count,
+                disk_nodes,
                 template.nemesis.as_ref(),
                 edge_pause_adaptive,
             )?);
@@ -4370,6 +4781,7 @@ fn normalize_seed_lineage(
                 new_fire,
                 fault_end,
                 current_node_count,
+                disk_nodes,
                 template.nemesis.as_ref(),
                 edge_pause_adaptive,
             )?;
@@ -4441,10 +4853,29 @@ impl PersistedCorpus {
     /// exploration run on missing, corrupt, unsupported-version, or stale
     /// cluster-ID/node-count/fault-policy entries. Valid lineages are
     /// prioritized deepest-first for live re-evaluation on the worker pool.
+    #[cfg(test)]
     fn load_for_explore(
         path: &Path,
         current_root_ns: u64,
         current_node_count: usize,
+        template: &BranchConfig,
+        edge_pause_adaptive: bool,
+    ) -> LoadedSeedCorpus {
+        Self::load_for_explore_with_disks(
+            path,
+            current_root_ns,
+            current_node_count,
+            &[],
+            template,
+            edge_pause_adaptive,
+        )
+    }
+
+    fn load_for_explore_with_disks(
+        path: &Path,
+        current_root_ns: u64,
+        current_node_count: usize,
+        disk_nodes: &[bool],
         template: &BranchConfig,
         edge_pause_adaptive: bool,
     ) -> LoadedSeedCorpus {
@@ -4483,11 +4914,12 @@ impl PersistedCorpus {
         let mut lineages = Vec::new();
         let mut dropped = 0usize;
         for entry in ranked {
-            let Some(norm) = normalize_seed_lineage(
+            let Some(norm) = normalize_seed_lineage_with_disks(
                 &entry.lineage,
                 corpus.root_ns,
                 current_root_ns,
                 current_node_count,
+                disk_nodes,
                 template,
                 edge_pause_adaptive,
             ) else {
@@ -4645,13 +5077,35 @@ struct SecondaryPoint {
 const MAX_SECONDARY_FRONTIER_INSTRUMENTED: usize = 64;
 const MAX_SECONDARY_FRONTIER_BLACKBOX: usize = 256;
 
+/// Unique key for one probe/syscall transition queued in `Search::trigger_frontier`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TriggerKey {
+    node: u16,
+    hash: u64,
+    bucket: u8,
+}
+
+/// High-priority fork point recorded when a watched trigger probe/syscall fires.
+struct TriggerPoint {
+    entry: usize,
+    at_ns: u64,
+    node: u16,
+    /// Next targeted fault shot index to dispatch for this transition.
+    next_shot: usize,
+    picks: u32,
+}
+
 /// Which frontier signal a fork job targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Feature(Feature),
     Max { node: u16, hash: u64, value: u64 },
     Secondary(SecondaryKey),
+    Trigger(TriggerKey),
 }
+
+/// One targeted probe-triggered fault shot: `(offset_ns, immediate_faults, delayed_faults)`.
+type TriggerShot = (u64, Vec<BranchFault>, Vec<(u64, BranchFault)>);
 
 /// One Pareto-optimal `(value, at_ns)` stepping stone for a `probe_max` site.
 struct MaxPoint {
@@ -4809,6 +5263,8 @@ enum MutOp {
     ReplaceNode,
     ClockStep,
     ClockDrift,
+    StallDisk,
+    DiskError,
     FlipBuggify,
     EdgePause,
 }
@@ -4848,6 +5304,9 @@ struct Search<'a> {
     cfg: &'a SearchConfig,
     root_ns: u64,
     node_count: usize,
+    /// Per-node mask indicating whether each node has a writable virtual data
+    /// disk attached (`empty` = all nodes treated as disk-backed in tests).
+    disk_nodes: Vec<bool>,
     rng: u64,
     salt: u64,
     started: Instant,
@@ -4867,6 +5326,11 @@ struct Search<'a> {
     /// Capped secondary frontier of concurrent cross-node probe pairs and
     /// black-box `NetSwitch` signatures (`<= MAX_SECONDARY_FRONTIER`).
     secondary_frontier: BTreeMap<SecondaryKey, SecondaryPoint>,
+    /// High-priority probe/syscall transition fork points populated when
+    /// `cfg.trigger_probes` matches an event in a completed branch.
+    trigger_frontier: BTreeMap<TriggerKey, TriggerPoint>,
+    /// Number of branches dispatched directly from `trigger_frontier`.
+    trigger_forks: usize,
     /// Total runs that observed each secondary key (tracks uniqueness & rarity).
     secondary_runs: HashMap<SecondaryKey, u64>,
     /// Organic discovery counts per `(node, point)` (excluding runs whose
@@ -4903,6 +5367,7 @@ struct Search<'a> {
     guidance: BTreeMap<String, (u64, GuidanceSummary)>,
     properties: BTreeMap<String, PropertySummary>,
     edge_pauses: u64,
+    sched_fuzz_events: u64,
     saw_state_slots: bool,
     buggify_site_hashes: BTreeSet<u64>,
     syscall_arches: BTreeMap<u16, u32>,
@@ -4923,16 +5388,28 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
+    #[cfg(test)]
     fn new(
         cfg: &'a SearchConfig,
         root_ns: u64,
         first_wave: usize,
         node_count: usize,
     ) -> Search<'a> {
+        Self::new_with_disks(cfg, root_ns, first_wave, node_count, Vec::new())
+    }
+
+    fn new_with_disks(
+        cfg: &'a SearchConfig,
+        root_ns: u64,
+        first_wave: usize,
+        node_count: usize,
+        disk_nodes: Vec<bool>,
+    ) -> Search<'a> {
         Search {
             cfg,
             root_ns,
             node_count,
+            disk_nodes,
             rng: cfg.base_seed ^ 0x5257_4755_4944_4544,
             salt: 0,
             started: Instant::now(),
@@ -4945,6 +5422,8 @@ impl<'a> Search<'a> {
             earliest: BTreeMap::new(),
             max_frontier: BTreeMap::new(),
             secondary_frontier: BTreeMap::new(),
+            trigger_frontier: BTreeMap::new(),
+            trigger_forks: 0,
             secondary_runs: HashMap::new(),
             organic_point_runs: FxHashMap::default(),
             inherited_point_runs: FxHashMap::default(),
@@ -4963,6 +5442,7 @@ impl<'a> Search<'a> {
             guidance: BTreeMap::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
+            sched_fuzz_events: 0,
             saw_state_slots: false,
             buggify_site_hashes: BTreeSet::new(),
             syscall_arches: BTreeMap::new(),
@@ -5079,6 +5559,10 @@ impl<'a> Search<'a> {
                 .map_or(0, |p| p.picks),
             Target::Secondary(key) => self
                 .secondary_frontier
+                .get(&key)
+                .map_or(0, |p| p.picks),
+            Target::Trigger(key) => self
+                .trigger_frontier
                 .get(&key)
                 .map_or(0, |p| p.picks),
         };
@@ -5205,6 +5689,11 @@ impl<'a> Search<'a> {
                             pt.picks += 1;
                         }
                     }
+                    Target::Trigger(key) => {
+                        if let Some(pt) = self.trigger_frontier.get_mut(&key) {
+                            pt.picks += 1;
+                        }
+                    }
                 }
                 let (parent, at_ns, focus_node, target) =
                     (b.parent, b.at_ns, b.focus_node, b.target);
@@ -5215,6 +5704,18 @@ impl<'a> Search<'a> {
                 return Some(job);
             }
             *burst = None;
+        }
+        // High-priority probe-triggered fault/fork queue: whenever a watched
+        // probe/syscall transition has pending targeted fault shots, preempt
+        // normal exploration and inject them directly at/just after `at_ns`.
+        if self.cfg.mode == ExploreMode::Guided
+            && self.dispatched >= self.first_wave
+            && !self.corpus.is_empty()
+            && let Some(job) = self.next_trigger_job(wid)
+        {
+            self.dispatched += 1;
+            *burst = None;
+            return Some(job);
         }
         self.dispatched += 1;
         // Adaptive exploration-exploitation: while climbing a productive
@@ -5763,6 +6264,18 @@ impl<'a> Search<'a> {
         (Target::Feature(chosen), entry, at, chosen.node)
     }
 
+    fn node_has_disk(&self, node: usize) -> bool {
+        self.disk_nodes.get(node).copied().unwrap_or(true)
+    }
+
+    fn disk_eligible_nodes(&self, eligible: &[usize]) -> Vec<usize> {
+        eligible
+            .iter()
+            .copied()
+            .filter(|&n| self.node_has_disk(n))
+            .collect()
+    }
+
     /// Eligible mutation operators permitted by this search's fault model.
     fn enabled_ops(&self, nemesis_on: bool, buggify_on: bool) -> Vec<MutOp> {
         let mut ops = vec![MutOp::Reseed];
@@ -5770,6 +6283,7 @@ impl<'a> Search<'a> {
             && let Some(nem) = &self.cfg.template.nemesis
             && !nem.eligible_nodes.is_empty()
         {
+            let has_disk_eligible = !self.disk_eligible_nodes(&nem.eligible_nodes).is_empty();
             if (nem.partition_prob_ppm > 0 || nem.asymmetric_partition_prob_ppm > 0)
                 && nem.eligible_nodes.len() >= 2
             {
@@ -5795,6 +6309,12 @@ impl<'a> Search<'a> {
             }
             if nem.clock_drift_prob_ppm > 0 {
                 ops.push(MutOp::ClockDrift);
+            }
+            if nem.disk_stall_prob_ppm > 0 && has_disk_eligible {
+                ops.push(MutOp::StallDisk);
+            }
+            if nem.disk_error_prob_ppm > 0 && has_disk_eligible {
+                ops.push(MutOp::DiskError);
             }
         }
         if buggify_on {
@@ -6029,6 +6549,7 @@ impl<'a> Search<'a> {
                     }
                 }
                 MutOp::Heal => {
+                    let disk_eligible = self.disk_eligible_nodes(eligible);
                     step.faults.push(BranchFault::Heal);
                     if nem.clog_prob_ppm > 0 {
                         step.faults.push(BranchFault::UnclogAll);
@@ -6036,6 +6557,20 @@ impl<'a> Search<'a> {
                     if nem.pause_prob_ppm > 0 {
                         for &n in eligible {
                             step.faults.push(BranchFault::Resume { node: n });
+                        }
+                    }
+                    if nem.disk_stall_prob_ppm > 0 {
+                        for &n in &disk_eligible {
+                            step.faults.push(BranchFault::UnstallDisk { node: n });
+                        }
+                    }
+                    if nem.disk_error_prob_ppm > 0 {
+                        for &n in &disk_eligible {
+                            step.faults.push(BranchFault::SetDiskError {
+                                node: n,
+                                io_error_ppm: 0,
+                                until_ns: step_at,
+                            });
                         }
                     }
                 }
@@ -6107,6 +6642,50 @@ impl<'a> Search<'a> {
                         drift_ppm,
                     });
                 }
+                MutOp::StallDisk => {
+                    let disk_eligible = self.disk_eligible_nodes(eligible);
+                    if !disk_eligible.is_empty() {
+                        let victim = self.pick_fault_victim(&disk_eligible, focus_node);
+                        let max_dur = if nem.max_disk_stall_ns == 0 {
+                            falsim_vmm::net::DEFAULT_NEMESIS_MAX_DISK_STALL_NS
+                        } else {
+                            nem.max_disk_stall_ns
+                        };
+                        let dur = 1 + (self.next_u64() % max_dur);
+                        let until_ns = step_at.saturating_add(dur).min(fault_end);
+                        if until_ns > step_at {
+                            step.faults.push(BranchFault::StallDisk {
+                                node: victim,
+                                until_ns,
+                            });
+                        }
+                    }
+                }
+                MutOp::DiskError => {
+                    let disk_eligible = self.disk_eligible_nodes(eligible);
+                    if !disk_eligible.is_empty() {
+                        let victim = self.pick_fault_victim(&disk_eligible, focus_node);
+                        let max_dur = if nem.max_disk_error_ns == 0 {
+                            falsim_vmm::net::DEFAULT_NEMESIS_MAX_DISK_ERROR_NS
+                        } else {
+                            nem.max_disk_error_ns
+                        };
+                        let dur = 1 + (self.next_u64() % max_dur);
+                        let until_ns = step_at.saturating_add(dur).min(fault_end);
+                        let io_error_ppm = if nem.disk_error_io_ppm == 0 {
+                            falsim_vmm::net::DEFAULT_NEMESIS_DISK_ERROR_IO_PPM
+                        } else {
+                            nem.disk_error_io_ppm.min(1_000_000)
+                        };
+                        if until_ns > step_at {
+                            step.faults.push(BranchFault::SetDiskError {
+                                node: victim,
+                                io_error_ppm,
+                                until_ns,
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -6134,6 +6713,211 @@ impl<'a> Search<'a> {
             op: Some(op),
             is_seed: false,
         }
+    }
+
+    /// Builds the ordered list of targeted immediate fault shots `(offset_ns,
+    /// faults, delayed_faults)` for a watched probe/syscall transition at
+    /// `(focus_node, at_ns)`, strictly honoring `self.cfg.template.nemesis` and
+    /// `self.cfg.template.fault_window`.
+    fn build_trigger_shots(&self, focus_node: u16, at_ns: u64) -> Vec<TriggerShot> {
+        let fault_end = self.cfg.template.fault_window.end;
+        let mut shots: Vec<TriggerShot> = Vec::new();
+        if let Some(nem) = &self.cfg.template.nemesis
+            && !nem.eligible_nodes.is_empty()
+        {
+            let eligible = &nem.eligible_nodes;
+            let focus = focus_node as usize;
+            let victim = if eligible.contains(&focus) {
+                focus
+            } else {
+                eligible[0]
+            };
+            let peers: Vec<usize> = eligible.iter().copied().filter(|&n| n != victim).collect();
+            let tick = nem.tick_ns.max(1);
+
+            if nem.crash_prob_ppm > 0 && nem.max_crashed > 0 {
+                let delay = tick.saturating_mul(2).min(200_000_000);
+                for offset in [1u64, 0u64] {
+                    let step_at = at_ns.saturating_add(offset);
+                    let mut delayed = Vec::new();
+                    if nem.restart_prob_ppm > 0 && step_at.saturating_add(delay) < fault_end {
+                        delayed.push((delay, BranchFault::Restart { node: victim }));
+                    }
+                    shots.push((offset, vec![BranchFault::Crash { node: victim }], delayed));
+                }
+            }
+            if (nem.asymmetric_partition_prob_ppm > 0 || nem.partition_prob_ppm > 0)
+                && !peers.is_empty()
+            {
+                let delay = tick.saturating_mul(4).min(400_000_000);
+                let out_blocked: Vec<(usize, usize)> = peers.iter().map(|&p| (victim, p)).collect();
+                let mut delayed0 = Vec::new();
+                if nem.heal_prob_ppm > 0 && at_ns.saturating_add(delay) < fault_end {
+                    delayed0.push((delay, BranchFault::Heal));
+                }
+                shots.push((
+                    0,
+                    vec![BranchFault::AsymmetricPartition {
+                        blocked: out_blocked,
+                    }],
+                    delayed0,
+                ));
+                let in_blocked: Vec<(usize, usize)> = peers.iter().map(|&p| (p, victim)).collect();
+                let mut delayed1 = Vec::new();
+                if nem.heal_prob_ppm > 0
+                    && at_ns.saturating_add(1).saturating_add(delay) < fault_end
+                {
+                    delayed1.push((delay, BranchFault::Heal));
+                }
+                shots.push((
+                    1,
+                    vec![BranchFault::AsymmetricPartition {
+                        blocked: in_blocked,
+                    }],
+                    delayed1,
+                ));
+            }
+            if nem.clog_prob_ppm > 0 && !peers.is_empty() {
+                let dur = tick.saturating_mul(2).min(250_000_000);
+                let until_ns = at_ns.saturating_add(dur).min(fault_end);
+                if until_ns > at_ns {
+                    shots.push((
+                        0,
+                        vec![BranchFault::ClogLink {
+                            from: victim,
+                            to: peers[0],
+                            until_ns,
+                        }],
+                        Vec::new(),
+                    ));
+                }
+            }
+            let disk_eligible = self.disk_eligible_nodes(eligible);
+            let disk_victim = if disk_eligible.contains(&focus) {
+                Some(focus)
+            } else {
+                disk_eligible.first().copied()
+            };
+            if nem.disk_stall_prob_ppm > 0
+                && let Some(dv) = disk_victim
+            {
+                let max_dur = if nem.max_disk_stall_ns == 0 {
+                    falsim_vmm::net::DEFAULT_NEMESIS_MAX_DISK_STALL_NS
+                } else {
+                    nem.max_disk_stall_ns
+                };
+                let dur = (max_dur / 2).max(1);
+                let until_ns = at_ns.saturating_add(dur).min(fault_end);
+                if until_ns > at_ns {
+                    shots.push((
+                        0,
+                        vec![BranchFault::StallDisk {
+                            node: dv,
+                            until_ns,
+                        }],
+                        Vec::new(),
+                    ));
+                }
+            }
+            if nem.disk_error_prob_ppm > 0
+                && let Some(dv) = disk_victim
+            {
+                let max_dur = if nem.max_disk_error_ns == 0 {
+                    falsim_vmm::net::DEFAULT_NEMESIS_MAX_DISK_ERROR_NS
+                } else {
+                    nem.max_disk_error_ns
+                };
+                let dur = (max_dur / 2).max(1);
+                let until_ns = at_ns.saturating_add(dur).min(fault_end);
+                let io_error_ppm = if nem.disk_error_io_ppm == 0 {
+                    falsim_vmm::net::DEFAULT_NEMESIS_DISK_ERROR_IO_PPM
+                } else {
+                    nem.disk_error_io_ppm.min(1_000_000)
+                };
+                if until_ns > at_ns {
+                    shots.push((
+                        0,
+                        vec![BranchFault::SetDiskError {
+                            node: dv,
+                            io_error_ppm,
+                            until_ns,
+                        }],
+                        Vec::new(),
+                    ));
+                }
+            }
+            if nem.pause_prob_ppm > 0 {
+                let delay = tick.saturating_mul(2).min(200_000_000);
+                let mut delayed = Vec::new();
+                if at_ns.saturating_add(1).saturating_add(delay) < fault_end {
+                    delayed.push((delay, BranchFault::Resume { node: victim }));
+                }
+                shots.push((1, vec![BranchFault::Pause { node: victim }], delayed));
+            }
+        }
+        if shots.is_empty() {
+            // Without an active nemesis fault profile, still fork right at and
+            // immediately after the watched probe with a fresh schedule/seed.
+            shots.push((1, Vec::new(), Vec::new()));
+            shots.push((0, Vec::new(), Vec::new()));
+        }
+        shots
+    }
+
+    /// Dispatches the next pending targeted fault fork from `trigger_frontier`,
+    /// returning `None` once all currently discovered trigger transitions have
+    /// completed their targeted fault sweep.
+    fn next_trigger_job(&mut self, wid: usize) -> Option<Job> {
+        let mut chosen: Option<(TriggerKey, usize, u64, u16, usize)> = None;
+        for (&key, pt) in &self.trigger_frontier {
+            let total_shots = self.build_trigger_shots(pt.node, pt.at_ns).len();
+            if pt.next_shot < total_shots {
+                let rank = (pt.next_shot, pt.at_ns, key);
+                if chosen.is_none_or(|(ck, _, cat, _, cs)| rank < (cs, cat, ck)) {
+                    chosen = Some((key, pt.entry, pt.at_ns, pt.node, pt.next_shot));
+                }
+            }
+        }
+        let (key, parent, at_ns, focus_node, shot_idx) = chosen?;
+        let shots = self.build_trigger_shots(focus_node, at_ns);
+        let (offset, faults, delayed_faults) = shots.into_iter().nth(shot_idx)?;
+        if let Some(pt) = self.trigger_frontier.get_mut(&key) {
+            pt.next_shot += 1;
+            pt.picks += 1;
+        }
+        self.trigger_forks += 1;
+        self.corpus[parent].report.picks += 1;
+
+        let mut lineage = self.corpus[parent].report.lineage.clone();
+        let fault_end = self.cfg.template.fault_window.end;
+        let target_at = if fault_end < u64::MAX {
+            at_ns
+                .saturating_add(offset)
+                .min(fault_end.saturating_sub(1))
+        } else {
+            at_ns.saturating_add(offset)
+        };
+        // Truncate any suffix steps occurring at or after `target_at` so a
+        // trigger observed in a parent's prefix injects at the exact hit time
+        // instead of sliding forward to the parent's final step (#8343).
+        while lineage.last().is_some_and(|s| s.from_ns >= target_at) {
+            lineage.pop();
+        }
+        let step_at = target_at.max(self.root_ns);
+        self.note_worker_cache(wid, parent, step_at);
+        let mut step = self.fresh_step(step_at);
+        step.buggify = self.cfg.template.buggify_enabled;
+        step.nemesis = self.cfg.template.nemesis.is_some();
+        step.faults = faults;
+        step.delayed_faults = delayed_faults;
+        lineage.push(step);
+        Some(Job {
+            lineage,
+            parent: Some(parent),
+            target: Some(Target::Trigger(key)),
+            op: None,
+            is_seed: false,
+        })
     }
 
     /// The branch a step runs under.
@@ -6224,10 +7008,14 @@ impl<'a> Search<'a> {
         root_guidance: &[GuidanceBranchObs],
         root_properties: &[(String, PropertyBranchObs)],
         root_edge_pauses: u64,
+        root_sched_fuzz_events: u64,
     ) {
         self.merge_guidance(root_guidance);
         self.merge_properties(root_properties, false);
         self.edge_pauses = self.edge_pauses.saturating_add(root_edge_pauses);
+        self.sched_fuzz_events = self
+            .sched_fuzz_events
+            .saturating_add(root_sched_fuzz_events);
     }
 
     /// Takes a finished run in: its features into the virgin map, and the
@@ -6274,6 +7062,9 @@ impl<'a> Search<'a> {
         self.merge_guidance(&coverage.guidance);
         self.merge_properties(&coverage.properties, true);
         self.edge_pauses = self.edge_pauses.saturating_add(coverage.edge_pauses);
+        self.sched_fuzz_events = self
+            .sched_fuzz_events
+            .saturating_add(coverage.sched_fuzz_events);
         for site in &coverage.buggify_sites {
             self.buggify_site_hashes.insert(site.hash);
         }
@@ -6591,7 +7382,7 @@ impl<'a> Search<'a> {
             {
                 *self.secondary_wins.entry(key).or_insert(0.0) += 1.0;
             }
-            Some(Target::Secondary(_)) | None => {}
+            Some(Target::Secondary(_)) | Some(Target::Trigger(_)) | None => {}
         }
         if let Some(op) = job.op {
             *self.op_attempts.entry(op).or_insert(0.0) += 1.0;
@@ -6619,8 +7410,33 @@ impl<'a> Search<'a> {
                     .unwrap_or(1)
                     <= 8
         });
+        let fault_end = self.cfg.template.fault_window.end;
+        let mut trigger_updates: Vec<(TriggerKey, u64)> = Vec::new();
+        for &(node, hash, bucket, at_ns) in &coverage.trigger_hits {
+            if at_ns < self.root_ns || at_ns >= fault_end {
+                continue;
+            }
+            let key = TriggerKey { node, hash, bucket };
+            let admit = match self.trigger_frontier.get(&key) {
+                None => true,
+                Some(existing) => {
+                    existing.next_shot == 0
+                        && at_ns < existing.at_ns.saturating_sub(existing.at_ns / 20)
+                }
+            };
+            if admit {
+                trigger_updates.push((key, at_ns));
+            }
+        }
+        if !trigger_updates.is_empty() {
+            self.novel_point_epoch += 1;
+        }
         if !executed_lineage.is_empty()
-            && (!novelty.is_empty() || rare_earlier || !max_updates.is_empty() || secondary_admits)
+            && (!novelty.is_empty()
+                || rare_earlier
+                || !max_updates.is_empty()
+                || secondary_admits
+                || !trigger_updates.is_empty())
         {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
@@ -6734,6 +7550,21 @@ impl<'a> Search<'a> {
                         picks: 0,
                     },
                 );
+            }
+            for (key, at_ns) in trigger_updates {
+                self.trigger_frontier
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.entry = id;
+                        existing.at_ns = at_ns;
+                    })
+                    .or_insert(TriggerPoint {
+                        entry: id,
+                        at_ns,
+                        node: key.node,
+                        next_shot: 0,
+                        picks: 0,
+                    });
             }
             self.corpus.push(Entry {
                 report: CorpusEntry {
@@ -6961,7 +7792,9 @@ impl<'a> Search<'a> {
             guidance,
             properties,
             edge_pauses: self.edge_pauses,
+            sched_fuzz_events: self.sched_fuzz_events,
             buggify_sites: self.buggify_site_hashes.len(),
+            trigger_forks: self.trigger_forks,
             cross_node_pairs,
             state_features,
             cross_node_state_pairs,
@@ -6992,6 +7825,7 @@ impl Drop for EphemeralWarmDir {
 pub struct ExplorePool {
     workers: Vec<WorkerHandle>,
     node_count: usize,
+    disk_nodes: Vec<bool>,
     warm_cache_hit: bool,
     /// Keeps an ephemeral sibling-sharing temp directory (and its `.inputs`
     /// sealed copies) alive until all workers exit (#3022).
@@ -7339,6 +8173,7 @@ impl ExplorePool {
         Ok(Self {
             workers,
             node_count: base_config.nodes.len(),
+            disk_nodes: base_config.nodes.iter().map(node_has_disk).collect(),
             warm_cache_hit,
             _ephemeral_dir: ephemeral_dir,
         })
@@ -7451,12 +8286,24 @@ impl ExplorePool {
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         let first_wave = self.workers.len();
-        let mut search_state = Search::new(cfg, self.root_ns(), first_wave, self.node_count);
+        let root_ns = self.root_ns();
+        let trigger_window = Some((
+            root_ns.max(cfg.template.fault_window.start),
+            cfg.template.fault_window.end,
+        ));
+        let mut search_state = Search::new_with_disks(
+            cfg,
+            root_ns,
+            first_wave,
+            self.node_count,
+            self.disk_nodes.clone(),
+        );
         if let Some(w0) = self.workers.first() {
             search_state.seed_warm_root(
                 &w0.root_guidance,
                 &w0.root_properties,
                 w0.root_edge_pauses,
+                w0.root_sched_fuzz_events,
             );
         }
         let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
@@ -7505,6 +8352,8 @@ impl ExplorePool {
                             wall_timeout_ms,
                             budget_deadline_mono_ns,
                             None,
+                            &cfg.trigger_probes,
+                            trigger_window,
                         );
                         // A trial interrupted because the overall `time_budget`
                         // elapsed (not the per-branch `wall_timeout`) should
@@ -7996,6 +8845,8 @@ pub struct MinimizedReproducer {
     pub edge_pause_ppm: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_pause_adaptive: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub sched_fuzz_ppm: u32,
     pub root_ns: u64,
     pub seed: u64,
     /// Exact resolved guest boot epoch (seconds since Unix epoch) used to
@@ -8149,6 +9000,17 @@ fn apply_quiesce_faults(
         }
         push(&mut cfg.network.faults, FaultKind::Resume { node: idx });
         push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        if node_has_disk(node) {
+            push(&mut cfg.network.faults, FaultKind::UnstallDisk { node: idx });
+            push(
+                &mut cfg.network.faults,
+                FaultKind::SetDiskError {
+                    node: idx,
+                    io_error_ppm: 0,
+                    until_ns: quiesce_at_ns,
+                },
+            );
+        }
         push(
             &mut cfg.network.faults,
             FaultKind::SetClockDrift {
@@ -8230,6 +9092,7 @@ fn prepare_verified_reproducer_template(
         echo: false,
         wall_timeout: effective_timeout,
         fast_restart: Some(repro.fast_restart),
+        sched_fuzz_ppm: Some(repro.sched_fuzz_ppm),
         ..ClusterRunOptions::default()
     };
     let spec_dir = Path::new(&repro.spec_dir);
@@ -8308,6 +9171,8 @@ fn prepare_verified_reproducer_template(
         template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
     base_cfg.network.edge_pause_ppm = repro.edge_pause_ppm;
     base_cfg.network.edge_pause_adaptive = repro.edge_pause_adaptive;
+    let has_warm_prefix = repro.warm_until_signal.is_some() || repro.warm_ms > 0;
+    apply_warm_disk_fault_policy(&mut base_cfg, repro.branch_template.disk_faults, has_warm_prefix);
     let (boot_until_ns, quiesce_at_ns) = if repro.warm_until_signal.is_some() {
         let q = apply_quiesce_faults(&mut base_cfg, 0, repro.quiesce_ms)?;
         (q.unwrap_or(0), q)
@@ -8388,7 +9253,7 @@ pub fn replay_minimized_reproducer(
         })
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
-    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
+    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None, &[], None)?;
     apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     Ok(run.outcome)
 }
@@ -8435,7 +9300,7 @@ pub fn replay_minimized_reproducer_with_record(
         })
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
-    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
+    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None, &[], None)?;
     apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     let outcome = run.outcome;
     drop(warm);
@@ -10133,6 +10998,10 @@ pub struct ExploreSpecOptions {
     pub edge_pause_ppm: u32,
     /// Uniform vs adaptive rare-edge decay + MOpt-guided per-fork pausing.
     pub edge_pause_mode: EdgePauseMode,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`; `0` falls back to
+    /// `spec.sched_fuzz_ppm`).
+    pub sched_fuzz_ppm: u32,
     pub record_failure: bool,
     /// Maximum number of distinct failure groups to record with full keyframes
     /// (`None` defaults to `1` when `record_failure` is true; `Some(0)` records
@@ -10183,6 +11052,10 @@ pub struct ExploreSpecOptions {
     /// JSON file (`--corpus-out`) for future runs. Overrides
     /// `ClusterSpecFile::corpus_out`.
     pub corpus_out: Option<PathBuf>,
+    /// Optional watched probe/syscall names (`"wal_recover"`, `"wal_*"`,
+    /// `"syscall:rename"`) that trigger high-priority targeted fault forks at
+    /// exact crossing timestamps.
+    pub trigger_probes: Vec<String>,
 }
 
 /// Hard upper bound on distinct failure signatures recorded to disk when
@@ -10316,9 +11189,19 @@ pub struct ExploreReport {
     /// all explored branches.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub edge_pauses: u64,
+    /// Cumulative deterministic guest kernel scheduler perturbations applied
+    /// across all explored branches.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sched_fuzz_events: u64,
     /// Distinct BUGGIFY site hashes registered by guests across all branches.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub buggify_sites: usize,
+    /// Watched trigger probe/syscall patterns configured for this campaign.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_probes: Vec<String>,
+    /// Branches dispatched directly from probe-triggered fault fork points.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub trigger_forks: usize,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -10540,6 +11423,12 @@ fn record_failing_lineage(
         schedule: fail.schedule,
         depth: fail.depth,
     });
+    let has_warm_prefix = warm_until_signal.is_some() || root_until_ns > 0;
+    let applied_warm_disk_policy = apply_warm_disk_fault_policy(
+        &mut base_prep.cluster_config,
+        branch_template.disk_faults,
+        has_warm_prefix,
+    );
     let quiesce_at_ns = if warm_until_signal.is_some() {
         apply_quiesce_faults(&mut base_prep.cluster_config, 0, quiesce_ms)?
     } else {
@@ -10549,7 +11438,11 @@ fn record_failing_lineage(
         base_prep.cluster_config.network.edge_pause_ppm = edge_pause_ppm;
         base_prep.cluster_config.network.edge_pause_adaptive = edge_pause_adaptive;
     }
-    if quiesce_at_ns.is_some() || edge_pause_ppm > 0 || edge_pause_adaptive {
+    if applied_warm_disk_policy
+        || quiesce_at_ns.is_some()
+        || edge_pause_ppm > 0
+        || edge_pause_adaptive
+    {
         base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
     }
     let mut session = crate::cluster_session::ClusterSession::start_prepared(
@@ -10639,6 +11532,23 @@ pub fn explore_cluster_spec(
             opts.edge_pause_ppm
         );
     }
+    if opts.sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+            opts.sched_fuzz_ppm
+        );
+    }
+    if spec.sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "spec.sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+            spec.sched_fuzz_ppm
+        );
+    }
+    let effective_sched_fuzz_ppm = if opts.sched_fuzz_ppm > 0 {
+        opts.sched_fuzz_ppm
+    } else {
+        spec.sched_fuzz_ppm
+    };
     if opts.mode == ExploreMode::Flat && opts.corpus_in.is_some() {
         bail!("--corpus-in requires --mode guided (flat mode only sweeps fresh root branches)");
     }
@@ -10659,6 +11569,7 @@ pub fn explore_cluster_spec(
         keyframes: Keyframes::Skip,
         echo: false,
         wall_timeout: opts.wall_timeout,
+        sched_fuzz_ppm: Some(effective_sched_fuzz_ppm),
         ..ClusterRunOptions::default()
     };
     let template =
@@ -10667,6 +11578,8 @@ pub fn explore_cluster_spec(
         template.materialize_config(opts.seed, 0, 0..u64::MAX, false, false, false);
     base_cfg.network.edge_pause_ppm = opts.edge_pause_ppm;
     base_cfg.network.edge_pause_adaptive = opts.edge_pause_mode.is_adaptive();
+    let has_warm_prefix = opts.warm_until_signal.is_some() || opts.warm_ms > 0;
+    apply_warm_disk_fault_policy(&mut base_cfg, opts.disk_faults, has_warm_prefix);
     let (boot_until_ns, quiesce_at_ns) = if opts.warm_until_signal.is_some() {
         let q = apply_quiesce_faults(&mut base_cfg, 0, opts.quiesce_ms)?;
         (q.unwrap_or(0), q)
@@ -10794,11 +11707,13 @@ pub fn explore_cluster_spec(
         .corpus_out
         .clone()
         .or_else(|| spec.corpus_out.as_deref().map(resolve_spec_path));
+    let disk_nodes: Vec<bool> = base_cfg.nodes.iter().map(node_has_disk).collect();
     let loaded_corpus = match effective_corpus_in.as_deref() {
-        Some(path) => PersistedCorpus::load_for_explore(
+        Some(path) => PersistedCorpus::load_for_explore_with_disks(
             path,
             actual_root_ns,
             base_cfg.nodes.len(),
+            &disk_nodes,
             &branch_template,
             opts.edge_pause_mode.is_adaptive(),
         ),
@@ -10817,6 +11732,13 @@ pub fn explore_cluster_spec(
         _ => loaded_corpus.dropped,
     };
 
+    let mut trigger_probes: Vec<String> = Vec::new();
+    for p in spec.trigger_probes.iter().chain(opts.trigger_probes.iter()) {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !trigger_probes.iter().any(|existing| existing == trimmed) {
+            trigger_probes.push(trimmed.to_string());
+        }
+    }
     let cfg = SearchConfig {
         mode: opts.mode,
         max_branches: effective_max_branches.max(1),
@@ -10832,6 +11754,7 @@ pub fn explore_cluster_spec(
         base_edge_pause_ppm: opts.edge_pause_ppm,
         seed_lineages: shard_seeds,
         seed_dropped: shard_preflight_dropped,
+        trigger_probes: trigger_probes.clone(),
     };
     let started = Instant::now();
     let found = pool.search(&cfg, on_outcome)?;
@@ -10900,6 +11823,7 @@ pub fn explore_cluster_spec(
                     quiesce_ms: opts.quiesce_ms,
                     edge_pause_ppm: opts.edge_pause_ppm,
                     edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
+                    sched_fuzz_ppm: effective_sched_fuzz_ppm,
                     root_ns: pool.root_ns(),
                     seed: opts.seed,
                     epoch: template.base_manifest().epoch,
@@ -10968,6 +11892,7 @@ pub fn explore_cluster_spec(
                 quiesce_ms: opts.quiesce_ms,
                 edge_pause_ppm: opts.edge_pause_ppm,
                 edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
+                sched_fuzz_ppm: effective_sched_fuzz_ppm,
                 root_ns: actual_root_ns,
                 seed: opts.seed,
                 epoch: template.base_manifest().epoch,
@@ -11146,7 +12071,10 @@ pub fn explore_cluster_spec(
         properties_failed,
         verdict,
         edge_pauses: found.edge_pauses,
+        sched_fuzz_events: found.sched_fuzz_events,
         buggify_sites: found.buggify_sites,
+        trigger_probes,
+        trigger_forks: found.trigger_forks,
         cross_node_pairs: found.cross_node_pairs,
         state_features: found.state_features,
         cross_node_state_pairs: found.cross_node_state_pairs,
@@ -11333,6 +12261,7 @@ pub fn merge_explore_reports(
     let mut rewind_weighted = 0.0f64;
     let mut branch_weighted = 0.0f64;
     let mut edge_pauses = 0u64;
+    let mut sched_fuzz_events = 0u64;
     let mut syscalls_dropped = 0u64;
     let mut probes_set: BTreeSet<String> = BTreeSet::new();
     let mut all_known_probes: BTreeSet<String> = BTreeSet::new();
@@ -11378,6 +12307,7 @@ pub fn merge_explore_reports(
         rewind_weighted += r.avg_rewind_ms * (r.total_branches as f64);
         branch_weighted += r.avg_branch_ms * (r.total_branches as f64);
         edge_pauses = edge_pauses.saturating_add(r.edge_pauses);
+        sched_fuzz_events = sched_fuzz_events.saturating_add(r.sched_fuzz_events);
         syscalls_dropped = syscalls_dropped.max(r.syscalls_dropped);
 
         for p in &r.probes {
@@ -11653,7 +12583,15 @@ pub fn merge_explore_reports(
         properties_failed,
         verdict,
         edge_pauses,
+        sched_fuzz_events,
         buggify_sites,
+        trigger_probes: reports
+            .iter()
+            .flat_map(|r| r.trigger_probes.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        trigger_forks: reports.iter().map(|r| r.trigger_forks).sum(),
         cross_node_pairs,
         state_features,
         cross_node_state_pairs,
@@ -11776,6 +12714,7 @@ mod tests {
                 root_guidance: Vec::new(),
                 root_properties: Vec::new(),
                 root_edge_pauses: 0,
+                root_sched_fuzz_events: 0,
             },
         )
         .expect("writing a frame");
@@ -11910,6 +12849,8 @@ mod tests {
                     wall_timeout_ms: Some(5_000),
                     budget_deadline_mono_ns: deadline,
                     capture_trace_from_ns: Some(500),
+                    trigger_probes: Vec::new(),
+                    trigger_window: None,
                 },
             )
             .expect("writing req frame");
@@ -11979,6 +12920,7 @@ mod tests {
             base_edge_pause_ppm: 0,
             seed_lineages: Vec::new(),
             seed_dropped: 0,
+            trigger_probes: Vec::new(),
         }
     }
 
@@ -12152,9 +13094,15 @@ mod tests {
                     BranchFault::Crash { .. } | BranchFault::Restart { .. } => {
                         panic!("crash_prob_ppm is 0")
                     }
-                    BranchFault::ClogNode { .. } | BranchFault::UnclogAll => {
+                    BranchFault::ClogNode { .. }
+                    | BranchFault::ClogLink { .. }
+                    | BranchFault::UnclogAll => {
                         panic!("clog_prob_ppm is 0")
                     }
+                    BranchFault::StallDisk { .. } | BranchFault::UnstallDisk { .. } => {
+                        panic!("disk_stall_prob_ppm is 0")
+                    }
+                    BranchFault::SetDiskError { .. } => panic!("disk_error_prob_ppm is 0"),
                     BranchFault::StepClock { .. } => panic!("clock_step_prob_ppm is 0"),
                     BranchFault::SetClockDrift { .. } => panic!("clock_drift_prob_ppm is 0"),
                     BranchFault::SetEdgePause { .. } => panic!("edge_pause_adaptive is false"),
@@ -12701,6 +13649,7 @@ mod tests {
                 base_edge_pause_ppm: 0,
                 seed_lineages: Vec::new(),
                 seed_dropped: 0,
+                trigger_probes: Vec::new(),
             };
             let mut s = Search::new(&cfg, ROOT_NS, WORKERS, 1);
             let mut bursts: Vec<Option<Burst>> = (0..WORKERS).map(|_| None).collect();
@@ -13153,6 +14102,7 @@ mod tests {
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
+            root_sched_fuzz_events: 0,
         };
         assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
         drop(handle_eof);
@@ -13184,6 +14134,7 @@ mod tests {
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
+            root_sched_fuzz_events: 0,
         };
         let t0 = Instant::now();
         drop(handle_hung);
@@ -13294,6 +14245,7 @@ mod tests {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(10_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: falsim_trace::cluster::NetworkSpecFile {
                 subnet: Some("10.0.0.0/24".into()),
@@ -13309,6 +14261,7 @@ mod tests {
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            trigger_probes: Vec::new(),
             nodes: vec![falsim_trace::cluster::NodeSpecFile {
                 name: "n1".into(),
                 ip: Some("10.0.0.1".into()),
@@ -13388,7 +14341,7 @@ mod tests {
             };
             let raw = vec![(warm.root_ns, serde_json::to_string(&b).unwrap())];
             let res = warm
-                .run(&raw, None, false, Some(30_000), None, None)
+                .run(&raw, None, false, Some(30_000), None, None, &[], None)
                 .expect("branch run");
             assert!(
                 !res.outcome.passed,
@@ -13753,7 +14706,7 @@ mod tests {
             match target {
                 Target::Feature(_) => primary_picks += 1,
                 Target::Secondary(_) => secondary_picks += 1,
-                Target::Max { .. } => {}
+                Target::Max { .. } | Target::Trigger(_) => {}
             }
         }
         assert!(
@@ -14540,12 +15493,14 @@ mod tests {
             stop_when: Some("all".into()),
             max_virtual_ms: Some(500),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: Default::default(),
             faults: Vec::new(),
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            trigger_probes: Vec::new(),
             nodes: Vec::new(),
         };
         let branch_template = BranchConfig {
@@ -14563,6 +15518,7 @@ mod tests {
             quiesce_ms: 0,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
             root_ns: 50_000_000,
             seed: 7,
             epoch: 1_700_000_000,
@@ -15023,6 +15979,8 @@ mod tests {
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
                 fast_restart: true,
+                sched_fuzz_ppm: 0,
+                sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
             };
@@ -15080,6 +16038,7 @@ mod tests {
             guidance: Vec::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
+            sched_fuzz_events: 0,
         };
         let reset_entry = |meta: &WarmRootMeta, kf: Option<&[u8]>| {
             std::fs::write(
@@ -15239,7 +16198,7 @@ mod tests {
 
     #[test]
     fn apply_quiesce_faults_validates_window_and_restores_cluster_state() {
-        let make_node = |name: &str, role: NodeRole, drift_ppm: i32| ClusterNodeConfig {
+        let make_node = |name: &str, role: NodeRole, drift_ppm: i32, disk_mib: Option<u64>| ClusterNodeConfig {
             name: name.into(),
             role,
             config: falsim_vmm::Config {
@@ -15259,11 +16218,11 @@ mod tests {
                 extras: falsim_vmm::Extras::Absent,
                 net: None,
                 fb: None,
-                disk_mib: None,
+                disk_mib,
                 disk_image: None,
                 disk_image_hash: None,
                 disk_dir: None,
-                disk_attached: false,
+                disk_attached: disk_mib.is_some(),
                 nested_kvm: false,
                 x86_nested_phys_bits: None,
                 coverage: false,
@@ -15272,6 +16231,8 @@ mod tests {
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
                 fast_restart: true,
+                sched_fuzz_ppm: 0,
+                sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
             },
@@ -15281,9 +16242,9 @@ mod tests {
         };
         let mut base = ClusterConfig {
             nodes: vec![
-                make_node("n0", NodeRole::Service, 150),
-                make_node("n1", NodeRole::Service, -200),
-                make_node("driver", NodeRole::Driver, 0),
+                make_node("n0", NodeRole::Service, 150, Some(16)),
+                make_node("n1", NodeRole::Service, -200, None),
+                make_node("driver", NodeRole::Driver, 0, None),
             ],
             network: NetSwitchConfig::default(),
             stop_when: StopWhen::All,
@@ -15332,6 +16293,12 @@ mod tests {
                 &FaultKind::UnclogAll,
                 &FaultKind::Resume { node: 0 },
                 &FaultKind::Restart { node: 0 },
+                &FaultKind::UnstallDisk { node: 0 },
+                &FaultKind::SetDiskError {
+                    node: 0,
+                    io_error_ppm: 0,
+                    until_ns: 3_500_000_000,
+                },
                 &FaultKind::SetClockDrift {
                     node: 0,
                     drift_ppm: 150,
@@ -15871,6 +16838,8 @@ mod tests {
                     fast_cluster_exits: true,
                     virtio_fast_path: true,
                     fast_restart: true,
+                    sched_fuzz_ppm: 0,
+                    sched_fuzz_seed: None,
                     root_blk: None,
                     root_blk_hash: None,
                 },
@@ -16158,6 +17127,7 @@ mod tests {
             spec: ClusterSpecFile {
                 name: "legacy".into(),
                 slice_us: None,
+                sched_fuzz_ppm: 0,
                 max_virtual_ms: None,
                 mem_mib: None,
                 cores: None,
@@ -16168,6 +17138,7 @@ mod tests {
                 nemesis: None,
                 corpus_in: None,
                 corpus_out: None,
+                trigger_probes: Vec::new(),
                 nodes: Vec::new(),
             },
             spec_dir: "/tmp".into(),
@@ -16177,6 +17148,7 @@ mod tests {
             quiesce_ms: 0,
             edge_pause_ppm: 50_000,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
             root_ns: 10_000_000,
             seed: 1,
             epoch: 1_700_000_000,
@@ -16609,6 +17581,7 @@ mod tests {
                     "passed".into()
                 },
                 edge_pauses: 3,
+                sched_fuzz_events: 0,
                 buggify_sites: 1,
                 cross_node_pairs: 1,
                 state_features: 1,
@@ -16617,6 +17590,8 @@ mod tests {
                 syscall_features: 1,
                 syscalls_dropped: 0,
                 unreached_probes: unreached.iter().map(|s| (*s).to_string()).collect(),
+                trigger_probes: Vec::new(),
+                trigger_forks: 0,
                 sancov: RegionStats::default(),
                 avg_rewind_ms: 2.0,
                 avg_branch_ms: 10.0,
@@ -17629,6 +18604,35 @@ mod tests {
     }
 
     #[test]
+    fn warm_root_sched_fuzz_accounting_matches_between_cold_and_cache_hit() {
+        // Cold warm-root: node A records 10 fuzz events and crashes before the
+        // root (carry=10, live=0 -> published=10, baseline=10). On a branch,
+        // node B adds 4 events (live cluster total=14 -> delta 14-10=4 -> total 14).
+        // Persistent cache hit: restored cluster carry is 0 (live baseline=0),
+        // while `meta.sched_fuzz_events` publishes 10. Branch adds 4 events
+        // (live cluster total=4 -> delta 4-0=4 -> total 14). Both cases must
+        // report identical totals with 0 branch events (10) and with 4 (14).
+        let run_case = |published_warm: u64, live_baseline: u64, branch_live_totals: &[u64]| -> u64 {
+            let mut search_cfg = config(ExploreMode::Flat);
+            search_cfg.max_branches = branch_live_totals.len().max(1);
+            let mut s = Search::new(&search_cfg, 100, 1, 2);
+            s.seed_warm_root(&[], &[], 0, published_warm);
+            for &live_total in branch_live_totals {
+                let job = s.next_job().expect("job");
+                let mut rr = result(&[], 100);
+                rr.coverage.sched_fuzz_events = live_total.saturating_sub(live_baseline);
+                s.take(job, rr);
+            }
+            s.finish().sched_fuzz_events
+        };
+
+        assert_eq!(run_case(10, 10, &[14]), 14);
+        assert_eq!(run_case(10, 0, &[4]), 14);
+        assert_eq!(run_case(10, 10, &[10]), 10);
+        assert_eq!(run_case(10, 0, &[0]), 10);
+    }
+
+    #[test]
     fn replace_node_mutation_gating_and_lineage_minimization() {
         // BranchFault::ReplaceNode roundtrips cleanly through FaultKind.
         let bf = BranchFault::ReplaceNode { node: 2 };
@@ -17785,5 +18789,470 @@ mod tests {
         assert_ne!(h_n0_edge, h_n1_edge_same);
         assert_ne!(h_n1_edge_same, h_n1_edge_diff);
         assert_ne!(h_n0_probe, h_n1_probe);
+    }
+
+    #[test]
+    fn glob_match_and_probe_triggered_frontier_schedule_targeted_immediate_faults() {
+        assert!(glob_match("fdisk_commit", "fdisk_commit"));
+        assert!(!glob_match("fdisk_commit", "fdisk_commit2"));
+        assert!(glob_match("fdisk_*", "fdisk_commit"));
+        assert!(glob_match("*_recover", "wal_recover"));
+        assert!(glob_match("a*b*c", "axxxbyyyc"));
+        assert!(!glob_match("a*b*c", "axxxbyyy"));
+        assert!(glob_match("*", "anything"));
+
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 100;
+        cfg.trigger_probes = vec!["fdisk_*".into()];
+        cfg.template.fault_window = 50_000_000..200_000_000;
+        cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 100_000_000,
+            partition_prob_ppm: 50_000,
+            heal_prob_ppm: 250_000,
+            crash_prob_ppm: 50_000,
+            restart_prob_ppm: 250_000,
+            max_crashed: 1,
+            clog_prob_ppm: 50_000,
+            pause_prob_ppm: 50_000,
+            disk_stall_prob_ppm: 50_000,
+            max_disk_stall_ns: 200_000_000,
+            disk_error_prob_ppm: 50_000,
+            max_disk_error_ns: 200_000_000,
+            disk_error_io_ppm: 500_000,
+            eligible_nodes: vec![0, 1, 2],
+            ..NemesisConfig::default()
+        });
+
+        let mut s = Search::new(&cfg, 10_000_000, 1, 3);
+        let first = s.next_job().expect("root job");
+        let mut r = result(&[(feature(1), 75_000_000)], 150_000_000);
+        // Trigger hit inside fault_window (75ms) plus one outside (250ms, ignored).
+        r.coverage.trigger_hits = vec![
+            (0, 0xCAFE_BABE, 1, 75_000_000),
+            (0, 0xDEAD_BEEF, 1, 250_000_000),
+        ];
+        s.take(first, r);
+        assert_eq!(s.trigger_frontier.len(), 1);
+
+        let mut saw_crash = false;
+        let mut saw_asym = false;
+        let mut saw_clog = false;
+        let mut saw_stall = false;
+        let mut saw_disk_err = false;
+        let mut saw_pause = false;
+        let mut fork_times = BTreeSet::new();
+
+        for _ in 0..16 {
+            let job = s.next_job().expect("trigger job");
+            if !matches!(job.target, Some(Target::Trigger(_))) {
+                break;
+            }
+            let step = job.lineage.last().unwrap();
+            fork_times.insert(step.from_ns);
+            for f in &step.faults {
+                match f {
+                    BranchFault::Crash { node: 0 } => saw_crash = true,
+                    BranchFault::AsymmetricPartition { .. } => saw_asym = true,
+                    BranchFault::ClogLink { from: 0, .. } => saw_clog = true,
+                    BranchFault::StallDisk { node: 0, .. } => saw_stall = true,
+                    BranchFault::SetDiskError { node: 0, .. } => saw_disk_err = true,
+                    BranchFault::Pause { node: 0 } => saw_pause = true,
+                    other => panic!("unexpected trigger fault: {other:?}"),
+                }
+            }
+            // Feeding the same trigger hit again must not re-queue duplicates.
+            let mut child_r = result(&[(feature(1), 75_000_000)], 150_000_000);
+            child_r.coverage.trigger_hits = vec![(0, 0xCAFE_BABE, 1, 75_000_000)];
+            s.take(job, child_r);
+        }
+
+        assert!(saw_crash && saw_asym && saw_clog && saw_stall && saw_disk_err && saw_pause);
+        assert!(fork_times.contains(&75_000_000));
+        assert!(fork_times.contains(&75_000_001));
+        assert!(s.trigger_forks >= 6);
+        assert_eq!(s.trigger_frontier.len(), 1);
+        assert!(s.next_trigger_job(0).is_none());
+
+        // New BranchFault variants roundtrip through JSON and convert cleanly.
+        let new_faults = vec![
+            BranchFault::ClogLink {
+                from: 0,
+                to: 1,
+                until_ns: 50_000_000,
+            },
+            BranchFault::StallDisk {
+                node: 0,
+                until_ns: 100_000_000,
+            },
+            BranchFault::UnstallDisk { node: 0 },
+            BranchFault::SetDiskError {
+                node: 1,
+                io_error_ppm: 500_000,
+                until_ns: 80_000_000,
+            },
+        ];
+        let encoded = serde_json::to_string(&new_faults).unwrap();
+        let decoded: Vec<BranchFault> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, new_faults);
+    }
+
+    #[test]
+    fn review_2091_warm_disk_policy_trigger_bounds_syscalls_and_diskless_filter() {
+        // 1. #8316: apply_warm_disk_fault_policy prepends at_ns=0 policy-only
+        // SetDiskFaults before scripted SetDiskError on disk-backed nodes only
+        // when a warm prefix runs, and changes warm_root_cache_key.
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-warm-policy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_kernel = tmp.join("vmlinux");
+        std::fs::write(&fake_kernel, b"kernel-bytes").unwrap();
+        let make_node = |name: &str, disk_mib: Option<u64>| ClusterNodeConfig {
+            name: name.into(),
+            role: NodeRole::Service,
+            config: falsim_vmm::Config {
+                kernel: fake_kernel.clone(),
+                initrd: Vec::new(),
+                image: None,
+                layers: Vec::new(),
+                mem_bytes: 64 * 1024 * 1024,
+                cmdline: String::new(),
+                seed: [0; 32],
+                epoch: 0,
+                quantum: 1,
+                schedule: falsim_trace::schedule::Schedule::default(),
+                cpu: CpuModel::default(),
+                clock: ClockSource::Exits,
+                preemption: falsim_vmm::Preemption::AtExits,
+                extras: falsim_vmm::Extras::Absent,
+                net: None,
+                fb: None,
+                disk_mib,
+                disk_image: None,
+                disk_image_hash: None,
+                disk_dir: None,
+                disk_attached: disk_mib.is_some(),
+                nested_kvm: false,
+                x86_nested_phys_bits: None,
+                coverage: false,
+                virtio_devices: true,
+                virtio_devices_v2: true,
+                fast_cluster_exits: true,
+                virtio_fast_path: true,
+                fast_restart: false,
+                root_blk: None,
+                root_blk_hash: None,
+                sched_fuzz_ppm: 0,
+                sched_fuzz_seed: None,
+            },
+            clock_skew_ns: 0,
+            clock_drift_ppm: 0,
+            base_seed: 0,
+        };
+        let mut base = ClusterConfig {
+            nodes: vec![make_node("stateless", None), make_node("storage", Some(16))],
+            network: NetSwitchConfig {
+                node_count: 2,
+                faults: vec![falsim_vmm::net::ScheduledFault {
+                    at_ns: 0,
+                    at_step: None,
+                    kind: FaultKind::SetDiskError {
+                        node: 1,
+                        io_error_ppm: 1_000_000,
+                        until_ns: 100_000_000,
+                    },
+                }],
+                ..NetSwitchConfig::default()
+            },
+            stop_when: StopWhen::All,
+            max_virtual_ns: Some(200_000_000),
+            stop_at_step: None,
+            slice_ns: 1_000_000,
+            parallel: false,
+        };
+        let key_plain = warm_root_cache_key(&base, 50_000_000).unwrap();
+
+        // Default (false/false) or no warm prefix leaves config untouched.
+        assert!(!apply_warm_disk_fault_policy(
+            &mut base,
+            Some(DiskFaultConfig {
+                io_error_ppm: 500_000,
+                ..DiskFaultConfig::default()
+            }),
+            true,
+        ));
+        assert!(!apply_warm_disk_fault_policy(
+            &mut base,
+            Some(DiskFaultConfig {
+                arm_after_mount: true,
+                ..DiskFaultConfig::default()
+            }),
+            false,
+        ));
+        assert_eq!(base.network.faults.len(), 1);
+
+        // With warm prefix and policy flags enabled, SetDiskFaults is prepended
+        // before at_ns=0 SetDiskError for disk-backed node 1 only, with io_error_ppm=0.
+        assert!(apply_warm_disk_fault_policy(
+            &mut base,
+            Some(DiskFaultConfig {
+                io_error_ppm: 500_000,
+                arm_after_mount: true,
+                fail_writes_only: true,
+                ..DiskFaultConfig::default()
+            }),
+            true,
+        ));
+        assert_eq!(base.network.faults.len(), 2);
+        assert_eq!(base.network.faults[0].at_ns, 0);
+        assert!(matches!(
+            base.network.faults[0].kind,
+            FaultKind::SetDiskFaults {
+                node: 1,
+                faults: DiskFaultConfig {
+                    io_error_ppm: 0,
+                    arm_after_mount: true,
+                    fail_writes_only: true,
+                    ..
+                },
+            }
+        ));
+        assert!(matches!(
+            base.network.faults[1].kind,
+            FaultKind::SetDiskError { node: 1, .. }
+        ));
+        let key_armed = warm_root_cache_key(&base, 50_000_000).unwrap();
+        assert_ne!(key_plain, key_armed);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 2. #8317: InMemoryJudgeObserver::on_round_syscalls captures watched
+        // syscalls at their exact cluster slice (including final-slice calls
+        // with no periodic sample_ms).
+        let make_sc_buf = |arch: u32, nrs: &[u16]| -> Vec<u8> {
+            let l1_cap: usize = 8;
+            let l2_cap: usize = 8;
+            let mut buf = vec![0u8; 64 + l1_cap * 8 + l2_cap * 8];
+            buf[0..4].copy_from_slice(&falsim_vmm::coverage::SYSCALL_COV_MAGIC.to_le_bytes());
+            buf[4..8].copy_from_slice(&falsim_vmm::coverage::SYSCALL_COV_VERSION.to_le_bytes());
+            buf[8..12].copy_from_slice(&arch.to_le_bytes());
+            buf[12..16].copy_from_slice(&(l1_cap as u32).to_le_bytes());
+            buf[16..20].copy_from_slice(&(l2_cap as u32).to_le_bytes());
+            for (i, &nr) in nrs.iter().enumerate() {
+                let packed = (u64::from(nr) << 52)
+                    | (u64::from(falsim_vmm::coverage::SC_KIND_BASE) << 32);
+                let off = 64 + i * 8;
+                buf[off..off + 8].copy_from_slice(&packed.to_le_bytes());
+            }
+            buf
+        };
+        let mut obs = InMemoryJudgeObserver::new(2);
+        // Install watcher directly via round callback path: watch `rename` on x86_64 (nr=82).
+        // Simulate pre-window call at 1ms (ignored), final-slice call at 3ms (captured at exact 3ms).
+        let watch_cluster_obs = obs.clone();
+        // Use helper by testing `on_round_syscalls` after installing via `configure` isn't needed
+        // if we test `select_bounded_trigger_hits` + `InMemoryJudgeObserver` directly:
+        // Exercise `ClusterObserver::on_round_syscalls` on a dummy observer configured for [2ms, 10ms).
+        use falsim_vmm::cluster::ClusterObserver;
+        assert!(!watch_cluster_obs.wants_syscall_round_watch());
+        // Build a 1-node raw buffer with rename (82) and fsync (74) on x86_64.
+        let sc_rename = make_sc_buf(falsim_vmm::coverage::SYSCALL_ARCH_X86_64, &[82]);
+        let sc_rename_fsync = make_sc_buf(falsim_vmm::coverage::SYSCALL_ARCH_X86_64, &[82, 74]);
+        obs.enable_syscall_trigger_watch_for_test(
+            vec!["rename".into(), "fsync".into()],
+            (2_000_000, 10_000_000),
+        );
+        assert!(obs.wants_syscall_round_watch());
+        // Round at 3ms: `rename` appears in the final slice before 5ms exit.
+        obs.on_round_syscalls(3_000_000, 0, 1, 0, Some(&sc_rename));
+        // Round at 5ms: `fsync` appears right before exit.
+        obs.on_round_syscalls(5_000_000, 0, 1, 0, Some(&sc_rename_fsync));
+        let hits = obs.syscall_trigger_hits();
+        let h_rename = falsim_vmm::coverage::name_hash(b"syscall:rename");
+        let h_fsync = falsim_vmm::coverage::name_hash(b"syscall:fsync");
+        assert!(hits.contains(&(0, h_rename, 1, 3_000_000)));
+        assert!(hits.contains(&(0, h_fsync, 1, 5_000_000)));
+        // Fork-hit compatibility check and post-rewind `syscall_clear_gen` resync:
+        // a restored pre-window slot under bumped `syscall_clear_gen` must not
+        // re-fire while preserving prefix hits.
+        assert!(obs.has_compatible_syscall_watch(
+            &["rename".into(), "fsync".into()],
+            (2_000_000, 10_000_000),
+        ));
+        assert!(!obs.has_compatible_syscall_watch(
+            &["rename".into()],
+            (2_000_000, 10_000_000),
+        ));
+        assert!(!obs.has_compatible_syscall_watch(
+            &["rename".into(), "fsync".into()],
+            (0, 10_000_000),
+        ));
+        let mut fork_obs = obs.clone();
+        fork_obs.resync_syscall_trigger_watch_for_test(0, 1, 1, Some(&sc_rename_fsync));
+        // Re-scanning the restored buffer at 6ms under bumped clear_gen=1 must not
+        // shift existing hit timestamps or invent new hits.
+        fork_obs.on_round_syscalls(6_000_000, 0, 1, 1, Some(&sc_rename_fsync));
+        let hits_after = fork_obs.syscall_trigger_hits();
+        assert_eq!(hits_after, hits);
+
+        // 3. #8318: 300 warm-prefix hits must not starve post-warm hits, and
+        // truncation past MAX_TRIGGER_HITS_PER_RUN is deterministic by (at_ns, node, hash, bucket).
+        let mut cands = Vec::new();
+        for i in 0..300u64 {
+            // Warm-prefix hits (< 50ms) and post-window hits (>= 200ms).
+            cands.push((0u16, 1000 + i, 1u8, 10_000_000 + i));
+            cands.push((0u16, 2000 + i, 1u8, 250_000_000 + i));
+        }
+        // Eligible hits inside [50ms, 200ms), pushed in reverse order.
+        for i in (0..300u64).rev() {
+            cands.push((0u16, 5000 + i, 1u8, 60_000_000 + i * 1_000));
+        }
+        let selected = select_bounded_trigger_hits(cands, (50_000_000, 200_000_000), MAX_TRIGGER_HITS_PER_RUN);
+        assert_eq!(selected.len(), MAX_TRIGGER_HITS_PER_RUN);
+        assert_eq!(selected[0], (0, 5000, 1, 60_000_000));
+        assert_eq!(selected[255], (0, 5255, 1, 60_255_000));
+
+        // 4. #8320: diskless nodes are skipped by disk MutOps, trigger shots,
+        // and persisted corpus seed validation.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.template.fault_window = 10_000_000..200_000_000;
+        cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 50_000_000,
+            disk_stall_prob_ppm: 500_000,
+            max_disk_stall_ns: 100_000_000,
+            disk_error_prob_ppm: 500_000,
+            max_disk_error_ns: 100_000_000,
+            disk_error_io_ppm: 500_000,
+            eligible_nodes: vec![0, 1],
+            ..NemesisConfig::default()
+        });
+        // Node 0 diskless, node 1 has disk.
+        let s_mixed = Search::new_with_disks(&cfg, 10_000_000, 1, 2, vec![false, true]);
+        assert!(s_mixed.enabled_ops(true, false).contains(&MutOp::StallDisk));
+        assert!(s_mixed.enabled_ops(true, false).contains(&MutOp::DiskError));
+        let shots = s_mixed.build_trigger_shots(0, 50_000_000);
+        for (_, faults, _) in &shots {
+            for f in faults {
+                assert!(!matches!(
+                    f,
+                    BranchFault::StallDisk { node: 0, .. }
+                        | BranchFault::SetDiskError { node: 0, .. }
+                ));
+            }
+        }
+        assert!(shots.iter().any(|(_, faults, _)| {
+            faults
+                .iter()
+                .any(|f| matches!(f, BranchFault::StallDisk { node: 1, .. }))
+        }));
+        // All nodes diskless: disk MutOps disabled completely.
+        let s_none = Search::new_with_disks(&cfg, 10_000_000, 1, 2, vec![false, false]);
+        assert!(!s_none.enabled_ops(true, false).contains(&MutOp::StallDisk));
+        assert!(!s_none.enabled_ops(true, false).contains(&MutOp::DiskError));
+
+        // Persisted corpus rejects StallDisk on diskless node 0, accepts on disk-backed node 1.
+        let bad_seed = vec![LineageStep {
+            from_ns: 10_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::StallDisk {
+                node: 0,
+                until_ns: 50_000_000,
+            }],
+            delayed_faults: Vec::new(),
+        }];
+        let good_seed = vec![LineageStep {
+            from_ns: 10_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: true,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::StallDisk {
+                node: 1,
+                until_ns: 50_000_000,
+            }],
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage_with_disks(
+                &bad_seed,
+                10_000_000,
+                10_000_000,
+                2,
+                &[false, true],
+                &cfg.template,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            normalize_seed_lineage_with_disks(
+                &good_seed,
+                10_000_000,
+                10_000_000,
+                2,
+                &[false, true],
+                &cfg.template,
+                false,
+            )
+            .is_some()
+        );
+
+        // 5. #8343: Trigger hit discovered in an earlier prefix of a multi-step
+        // lineage truncates the suffix past `target_at` and injects at the exact
+        // hit timestamp instead of clamping forward to the last step (200ms).
+        let mut multi_cfg = config(ExploreMode::Guided);
+        multi_cfg.template.fault_window = 10_000_000..300_000_000;
+        multi_cfg.template.nemesis = Some(NemesisConfig {
+            tick_ns: 50_000_000,
+            disk_stall_prob_ppm: 500_000,
+            max_disk_stall_ns: 100_000_000,
+            eligible_nodes: vec![0],
+            ..NemesisConfig::default()
+        });
+        multi_cfg.seed_lineages = vec![vec![
+            LineageStep {
+                from_ns: 10_000_000,
+                seed: 10,
+                schedule: 1,
+                buggify: false,
+                nemesis: true,
+                force_buggify: Vec::new(),
+                faults: Vec::new(),
+                delayed_faults: Vec::new(),
+            },
+            LineageStep {
+                from_ns: 200_000_000,
+                seed: 11,
+                schedule: 2,
+                buggify: false,
+                nemesis: true,
+                force_buggify: Vec::new(),
+                faults: Vec::new(),
+                delayed_faults: Vec::new(),
+            },
+        ]];
+        let mut s_multi = Search::new_with_disks(&multi_cfg, 10_000_000, 1, 1, vec![true]);
+        let seed_job = s_multi.next_job().expect("seed job");
+        let mut seed_res = result(&[(feature(1), 50_000_000)], 250_000_000);
+        seed_res.coverage.trigger_hits = vec![(0, 0xCAFE, 1, 50_000_000)];
+        s_multi.take(seed_job, seed_res);
+        let trig_job = s_multi.next_job().expect("trigger job");
+        assert!(matches!(trig_job.target, Some(Target::Trigger(_))));
+        assert_eq!(trig_job.lineage.len(), 2);
+        assert_eq!(trig_job.lineage[0].from_ns, 10_000_000);
+        assert_eq!(trig_job.lineage[1].from_ns, 50_000_000);
+        assert!(matches!(
+            trig_job.lineage[1].faults.as_slice(),
+            [BranchFault::StallDisk {
+                node: 0,
+                until_ns: 100_000_000
+            }]
+        ));
     }
 }

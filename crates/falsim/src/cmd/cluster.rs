@@ -400,6 +400,18 @@ pub(crate) struct ClusterExploreArgs {
     /// Probability (ppm) that a disk read/write/flush returns `EIO`.
     #[arg(long = "disk-io-error-ppm", default_value_t = 0)]
     pub(crate) disk_io_error_ppm: u32,
+    /// Arm `disk_io_error_ppm` (and transient `SetDiskError` faults) only after
+    /// `falsim-init` finishes mounting `/data` on initial boot and crash-restarts.
+    #[arg(long = "disk-arm-after-mount")]
+    pub(crate) disk_arm_after_mount: bool,
+    /// Inject disk `EIO` faults only on writes/flushes while allowing reads to succeed.
+    #[arg(long = "disk-fail-writes-only")]
+    pub(crate) disk_fail_writes_only: bool,
+    /// Watched probe/syscall name (`wal_recover`, `wal_*`, or `syscall:rename`)
+    /// that triggers high-priority targeted fault forks right at its exact crossing
+    /// timestamp (repeatable).
+    #[arg(long = "trigger-probe", value_name = "NAME")]
+    pub(crate) trigger_probes: Vec<String>,
     /// Evaluate all branches instead of stopping at the first failure.
     #[arg(long)]
     pub(crate) all: bool,
@@ -428,6 +440,13 @@ pub(crate) struct ClusterExploreArgs {
     /// mutations across child forks).
     #[arg(long = "edge-pause-mode", default_value = "uniform")]
     pub(crate) edge_pause_mode: EdgePauseMode,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`, `0` falls back to the spec's
+    /// `sched_fuzz_ppm`). Perturbs `futex_wake`, `epoll_wait`, and
+    /// `userfaultfd` ordering in guest RAM without dedicated fuzz or yield
+    /// VM exits.
+    #[arg(long = "sched-fuzz-ppm", default_value_t = 0)]
+    pub(crate) sched_fuzz_ppm: u32,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
@@ -1357,6 +1376,7 @@ fn build_options(
         wall_timeout: common.timeout.map(Duration::from_secs),
         parent: None,
         fast_restart: None,
+        sched_fuzz_ppm: None,
     })
 }
 
@@ -1399,6 +1419,8 @@ fn cmd_explore(
             partial_flush_on_crash_ppm: args.disk_partial_flush_ppm,
             torn_write_on_crash_ppm: args.disk_torn_write_ppm,
             io_error_ppm: args.disk_io_error_ppm,
+            arm_after_mount: args.disk_arm_after_mount,
+            fail_writes_only: args.disk_fail_writes_only,
         };
         let mut options = serde_json::Map::new();
         options.insert(
@@ -1458,8 +1480,11 @@ fn cmd_explore(
         if let Some(ju) = args.jitter_us {
             options.insert("jitter_us".into(), serde_json::json!(ju));
         }
-        if disk_cfg.is_active() {
+        if disk_cfg.is_configured() {
             options.insert("disk_faults".into(), serde_json::json!(disk_cfg));
+        }
+        if !args.trigger_probes.is_empty() {
+            options.insert("trigger_probes".into(), serde_json::json!(args.trigger_probes));
         }
         options.insert("all".into(), serde_json::json!(args.all));
         if let Some(mfg) = args.max_failure_groups {
@@ -1480,6 +1505,10 @@ fn cmd_explore(
         options.insert(
             "edge_pause_mode".into(),
             serde_json::json!(args.edge_pause_mode.as_str()),
+        );
+        options.insert(
+            "sched_fuzz_ppm".into(),
+            serde_json::json!(args.sched_fuzz_ppm),
         );
         options.insert(
             "record_failure".into(),
@@ -1615,8 +1644,10 @@ fn cmd_explore(
         partial_flush_on_crash_ppm: args.disk_partial_flush_ppm,
         torn_write_on_crash_ppm: args.disk_torn_write_ppm,
         io_error_ppm: args.disk_io_error_ppm,
+        arm_after_mount: args.disk_arm_after_mount,
+        fail_writes_only: args.disk_fail_writes_only,
     };
-    let disk_faults = disk_cfg.is_active().then_some(disk_cfg);
+    let disk_faults = disk_cfg.is_configured().then_some(disk_cfg);
 
     let sancov_nodes = (!args.sancov_node.is_empty()).then(|| args.sancov_node.clone());
     let sancov_filter = falsim_core::explore::SancovFilter::from_scope_and_nodes(
@@ -1655,6 +1686,7 @@ fn cmd_explore(
         strict_properties: args.strict_properties,
         edge_pause_ppm: args.edge_pause_ppm,
         edge_pause_mode: args.edge_pause_mode,
+        sched_fuzz_ppm: args.sched_fuzz_ppm,
         record_failure: args.record_failure,
         record_max_groups: args.record_max_groups,
         minimize: args.minimize,
@@ -1671,6 +1703,7 @@ fn cmd_explore(
         coverage_out: args.coverage_out.clone(),
         corpus_in: args.corpus_in.clone(),
         corpus_out: args.corpus_out.clone(),
+        trigger_probes: args.trigger_probes.clone(),
     };
 
     let print_progress = !args.json;
@@ -1976,6 +2009,9 @@ fn print_explore_summary(
         }
         if report.edge_pauses > 0 {
             println!("  edge pauses: {}", report.edge_pauses);
+        }
+        if report.sched_fuzz_events > 0 {
+            println!("  sched fuzz events: {}", report.sched_fuzz_events);
         }
         if report.cross_node_pairs > 0
             || report.switch_features > 0
@@ -2934,7 +2970,10 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::ClockDrift { ns, .. }
         | NetEvent::NemesisToggled { ns, .. }
         | NetEvent::BuggifyToggled { ns, .. }
-        | NetEvent::DiskPowerLoss { ns, .. } => *ns,
+        | NetEvent::DiskPowerLoss { ns, .. }
+        | NetEvent::DiskStall { ns, .. }
+        | NetEvent::DiskUnstall { ns, .. }
+        | NetEvent::DiskError { ns, .. } => *ns,
     }
 }
 
@@ -2955,7 +2994,10 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::NodeResume { node: n, .. }
         | NetEvent::ClockStep { node: n, .. }
         | NetEvent::ClockDrift { node: n, .. }
-        | NetEvent::DiskPowerLoss { node: n, .. } => *n == node,
+        | NetEvent::DiskPowerLoss { node: n, .. }
+        | NetEvent::DiskStall { node: n, .. }
+        | NetEvent::DiskUnstall { node: n, .. }
+        | NetEvent::DiskError { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

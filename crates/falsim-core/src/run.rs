@@ -200,6 +200,8 @@ impl SpecExt for Spec {
             fast_cluster_exits: false,
             virtio_fast_path: false,
             fast_restart: false,
+            sched_fuzz_ppm: 0,
+            sched_fuzz_seed: None,
             root_blk,
             root_blk_hash,
         })

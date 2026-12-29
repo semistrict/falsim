@@ -1544,6 +1544,7 @@ mod tests {
             committed: Vec<(u64, Vec<u8>)>,
             dirty: Vec<(u64, Vec<u8>)>,
             stats: V3DiskStats,
+            #[serde(with = "falsim_vmm::disk::disk_fault_v14")]
             faults: DiskFaultConfig,
             rng_state: u64,
         }
@@ -1663,6 +1664,8 @@ mod tests {
                     stats: DiskStats::default(),
                     faults: DiskFaultConfig::default(),
                     rng_state: 0,
+                    disk_mounted: false,
+                    transient_io_error_ppm: None,
                 }),
                 pending_rx: Vec::new(),
                 pending_vsock_responses: Vec::new(),
@@ -1672,6 +1675,7 @@ mod tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
+            has_disk_fault_ext: true,
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         let exported = crate::cluster_session::SavedClusterSnapshot {
@@ -1910,6 +1914,7 @@ mod tests {
                 node_schedules: Vec::new(),
                 node_base_seeds: Vec::new(),
                 dynamic_faults: Vec::new(),
+                has_disk_fault_ext: true,
             };
             crate::cluster::save_cluster_keyframe(&cdir, &ckf).unwrap();
             h

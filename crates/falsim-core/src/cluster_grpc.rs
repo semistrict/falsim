@@ -779,6 +779,9 @@ enum WorkerOp {
     SetClockDrift(SetClockDriftRequest),
     DiskStats(NodeRequest),
     SetDiskFaults(SetDiskFaultsRequest),
+    StallDisk(StallDiskRequest),
+    UnstallDisk(NodeRequest),
+    SetDiskError(SetDiskErrorRequest),
     SendInput(SendInputRequest),
     SendHid(SendHidRequest),
     Logs(LogsRequest),
@@ -883,6 +886,8 @@ struct StartParams {
     max_virtual_ms: Option<u64>,
     slice_us: Option<u64>,
     #[serde(default)]
+    sched_fuzz_ppm: u32,
+    #[serde(default)]
     packages: Vec<String>,
     stop_when: Option<String>,
     keyframes: Option<bool>,
@@ -975,6 +980,8 @@ struct ExploreParams {
     max_virtual_ms: Option<u64>,
     slice_us: Option<u64>,
     #[serde(default)]
+    sched_fuzz_ppm: u32,
+    #[serde(default)]
     packages: Vec<String>,
     #[serde(default)]
     network: NetworkSpecFile,
@@ -1048,6 +1055,10 @@ struct ExploreParams {
     coverage_out: Option<PathBuf>,
     corpus_in: Option<PathBuf>,
     corpus_out: Option<PathBuf>,
+    #[serde(default)]
+    trigger_probes: Vec<String>,
+    #[serde(default)]
+    spec_trigger_probes: Vec<String>,
 }
 
 fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
@@ -1125,12 +1136,14 @@ fn start_session_from_params(
         stop_when: p.stop_when,
         max_virtual_ms: p.max_virtual_ms,
         slice_us: p.slice_us,
+        sched_fuzz_ppm: p.sched_fuzz_ppm,
         packages: p.packages,
         network,
         faults: p.faults,
         nemesis: p.nemesis,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: p
             .nodes
             .into_iter()
@@ -1176,6 +1189,7 @@ fn start_session_from_params(
         wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
         parent: None,
         fast_restart: None,
+        sched_fuzz_ppm: None,
     };
 
     ClusterSession::start(
@@ -1492,12 +1506,58 @@ fn handle_worker_op(
                 partial_flush_on_crash_ppm: p.partial_flush_on_crash_ppm,
                 torn_write_on_crash_ppm: p.torn_write_on_crash_ppm,
                 io_error_ppm: p.io_error_ppm,
+                arm_after_mount: p.arm_after_mount,
+                fail_writes_only: p.fail_writes_only,
             };
             s.set_disk_faults(&p.node, cfg)?;
             let st = s.status()?;
             Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
+            }))
+        }
+        WorkerOp::StallDisk(p) => {
+            let duration_ns = p
+                .duration_ns
+                .or_else(|| p.duration_us.map(|u| u.saturating_mul(1_000)))
+                .or_else(|| p.duration_ms.map(|m| m.saturating_mul(1_000_000)))
+                .context("StallDisk requires duration_ms, duration_us, or duration_ns")?;
+            let s = require_session(session)?;
+            let until_ns = s.stall_disk(&p.node, duration_ns)?;
+            let st = s.status()?;
+            Ok(WorkerResp::Until(UntilResponse {
+                cluster_ns: st.cluster_ns,
+                cluster_step: st.cluster_step,
+                until_ns,
+            }))
+        }
+        WorkerOp::UnstallDisk(p) => {
+            let s = require_session(session)?;
+            s.unstall_disk(&p.node)?;
+            let st = s.status()?;
+            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
+                cluster_ns: st.cluster_ns,
+                cluster_step: st.cluster_step,
+            }))
+        }
+        WorkerOp::SetDiskError(p) => {
+            let duration_ns = if p.io_error_ppm == 0 {
+                0
+            } else {
+                p.duration_ns
+                    .or_else(|| p.duration_us.map(|u| u.saturating_mul(1_000)))
+                    .or_else(|| p.duration_ms.map(|m| m.saturating_mul(1_000_000)))
+                    .context(
+                        "SetDiskError with io_error_ppm > 0 requires duration_ms, duration_us, or duration_ns",
+                    )?
+            };
+            let s = require_session(session)?;
+            let until_ns = s.set_disk_error(&p.node, p.io_error_ppm, duration_ns)?;
+            let st = s.status()?;
+            Ok(WorkerResp::Until(UntilResponse {
+                cluster_ns: st.cluster_ns,
+                cluster_step: st.cluster_step,
+                until_ns,
             }))
         }
         WorkerOp::ClogLink(p) => {
@@ -2012,6 +2072,7 @@ fn handle_worker_op(
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
                 parent: None,
                 fast_restart: None,
+                sched_fuzz_ppm: None,
             };
             let prepared = prepare_cluster(
                 &defaults.home,
@@ -2282,12 +2343,14 @@ fn handle_worker_op(
                     stop_when: params.stop_when,
                     max_virtual_ms: params.max_virtual_ms,
                     slice_us: params.slice_us,
+                    sched_fuzz_ppm: params.sched_fuzz_ppm,
                     packages: params.packages,
                     network,
                     faults: params.faults,
                     nemesis: params.nemesis,
                     corpus_in: None,
                     corpus_out: None,
+                    trigger_probes: params.spec_trigger_probes,
                     nodes: params
                         .nodes
                         .into_iter()
@@ -2340,13 +2403,14 @@ fn handle_worker_op(
                 buggify_enabled: params.buggify,
                 jitter_ns,
                 link_overrides: params.link_overrides,
-                disk_faults: params.disk_faults.filter(DiskFaultConfig::is_active),
+                disk_faults: params.disk_faults.filter(DiskFaultConfig::is_configured),
                 run_all: params.all,
                 max_failure_groups: params.max_failure_groups,
                 abort_on_systematic_failure: params.abort_on_systematic_failure,
                 strict_properties: params.strict_properties,
                 edge_pause_ppm: params.edge_pause_ppm,
                 edge_pause_mode,
+                sched_fuzz_ppm: params.sched_fuzz_ppm,
                 record_failure: params.record_failure,
                 record_max_groups: params.record_max_groups,
                 minimize: params.minimize,
@@ -2367,6 +2431,7 @@ fn handle_worker_op(
                 coverage_out: params.coverage_out.map(|p| resolve_path(p, defaults)),
                 corpus_in: params.corpus_in.map(|p| resolve_path(p, defaults)),
                 corpus_out: params.corpus_out.map(|p| resolve_path(p, defaults)),
+                trigger_probes: params.trigger_probes,
             };
             let report = explore_cluster_spec(
                 &defaults.home,
@@ -2835,6 +2900,40 @@ impl ClusterService for ClusterGrpcService {
     ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
         self.call_time(WorkerOp::SetDiskFaults(req.into_inner()))
             .await
+    }
+
+    async fn stall_disk(
+        &self,
+        req: Request<StallDiskRequest>,
+    ) -> std::result::Result<Response<UntilResponse>, Status> {
+        match self
+            .call_worker(WorkerOp::StallDisk(req.into_inner()))
+            .await?
+        {
+            WorkerResp::Until(r) => Ok(Response::new(r)),
+            _ => Err(Status::internal("unexpected worker response variant")),
+        }
+    }
+
+    async fn unstall_disk(
+        &self,
+        req: Request<NodeRequest>,
+    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
+        self.call_time(WorkerOp::UnstallDisk(req.into_inner()))
+            .await
+    }
+
+    async fn set_disk_error(
+        &self,
+        req: Request<SetDiskErrorRequest>,
+    ) -> std::result::Result<Response<UntilResponse>, Status> {
+        match self
+            .call_worker(WorkerOp::SetDiskError(req.into_inner()))
+            .await?
+        {
+            WorkerResp::Until(r) => Ok(Response::new(r)),
+            _ => Err(Status::internal("unexpected worker response variant")),
+        }
     }
 
     async fn send_input(
@@ -3364,7 +3463,10 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::ClockDrift { ns, .. }
         | NetEvent::NemesisToggled { ns, .. }
         | NetEvent::BuggifyToggled { ns, .. }
-        | NetEvent::DiskPowerLoss { ns, .. } => *ns,
+        | NetEvent::DiskPowerLoss { ns, .. }
+        | NetEvent::DiskStall { ns, .. }
+        | NetEvent::DiskUnstall { ns, .. }
+        | NetEvent::DiskError { ns, .. } => *ns,
     }
 }
 
@@ -3385,7 +3487,10 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::NodeResume { node: n, .. }
         | NetEvent::ClockStep { node: n, .. }
         | NetEvent::ClockDrift { node: n, .. }
-        | NetEvent::DiskPowerLoss { node: n, .. } => *n == node,
+        | NetEvent::DiskPowerLoss { node: n, .. }
+        | NetEvent::DiskStall { node: n, .. }
+        | NetEvent::DiskUnstall { node: n, .. }
+        | NetEvent::DiskError { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

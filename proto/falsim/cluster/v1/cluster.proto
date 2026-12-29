@@ -50,6 +50,9 @@ service ClusterService {
   rpc SetClockDrift(SetClockDriftRequest) returns (ClusterTimeResponse);
   rpc DiskStats(NodeRequest) returns (JsonResponse);
   rpc SetDiskFaults(SetDiskFaultsRequest) returns (ClusterTimeResponse);
+  rpc StallDisk(StallDiskRequest) returns (UntilResponse);
+  rpc UnstallDisk(NodeRequest) returns (ClusterTimeResponse);
+  rpc SetDiskError(SetDiskErrorRequest) returns (UntilResponse);
   rpc SendInput(SendInputRequest) returns (ClusterTimeResponse);
   rpc SendHid(SendHidRequest) returns (ClusterTimeResponse);
   rpc Logs(LogsRequest) returns (LogsResponse);
@@ -514,6 +517,23 @@ message SetDiskFaultsRequest {
   uint32 partial_flush_on_crash_ppm = 7;
   uint32 torn_write_on_crash_ppm = 8;
   uint32 io_error_ppm = 9;
+  bool arm_after_mount = 10;
+  bool fail_writes_only = 11;
+}
+
+message StallDiskRequest {
+  string node = 1;
+  optional uint64 duration_ms = 2;
+  optional uint64 duration_us = 3;
+  optional uint64 duration_ns = 4;
+}
+
+message SetDiskErrorRequest {
+  string node = 1;
+  uint32 io_error_ppm = 2;
+  optional uint64 duration_ms = 3;
+  optional uint64 duration_us = 4;
+  optional uint64 duration_ns = 5;
 }
 
 message CheckpointRequest {

@@ -179,7 +179,23 @@ struct falsim_shared {
 	 * between falsim-swcount (EL0) and the monitor (0 on x86/legacy).
 	 */
 	u64 swcount_buf;
-	u8 reserved_tail[PAGE_SIZE - 3760];
+	/*
+	 * Deterministic guest scheduler and wakeup-order perturbation state
+	 * (negotiated via FALSIM_TRACE_CAP_SCHED_FUZZ /
+	 * FALSIM_TRACE_FLAG_SCHED_FUZZ; all zero on legacy monitors and
+	 * default runs for bit-for-bit backwards compatibility):
+	 * - sched_fuzz_seed: 64-bit splitmix64 PRNG state seeded at PORT_SETUP
+	 *   and updated directly in guest RAM on branch fork/reseed with zero
+	 *   extra VM exits.
+	 * - sched_fuzz_ppm: perturbation rate in parts per million
+	 *   (0..=1_000_000; 0 disables all perturbation).
+	 * - sched_fuzz_events: cumulative count of applied perturbations.
+	 */
+	u64 sched_fuzz_seed;
+	u32 sched_fuzz_ppm;
+	u32 sched_fuzz_pad;
+	u64 sched_fuzz_events;
+	u8 reserved_tail[PAGE_SIZE - 3784];
 };
 static_assert(sizeof(struct falsim_shared) == PAGE_SIZE);
 static_assert(offsetof(struct falsim_shared, io_lost) == 3288);
@@ -193,6 +209,9 @@ static_assert(offsetof(struct falsim_shared, timer_pending_dirty) == 3680);
 static_assert(offsetof(struct falsim_shared, virtio_isr_mask) == 3684);
 static_assert(offsetof(struct falsim_shared, virtio_isr) == 3688);
 static_assert(offsetof(struct falsim_shared, swcount_buf) == 3752);
+static_assert(offsetof(struct falsim_shared, sched_fuzz_seed) == 3760);
+static_assert(offsetof(struct falsim_shared, sched_fuzz_ppm) == 3768);
+static_assert(offsetof(struct falsim_shared, sched_fuzz_events) == 3776);
 
 /*
  * Trace/exit fast-path capability and activation bits in `falsim_shared.trace_flags`:
@@ -207,12 +226,14 @@ static_assert(offsetof(struct falsim_shared, swcount_buf) == 3752);
 #define FALSIM_TRACE_FLAG_SHARED_TIMER		BIT(3)
 #define FALSIM_TRACE_FLAG_BUFFER_EVENTS		BIT(4)
 #define FALSIM_TRACE_FLAG_SWCOUNT		BIT(5)
+#define FALSIM_TRACE_FLAG_SCHED_FUZZ		BIT(6)
 #define FALSIM_TRACE_CAP_BUFFER_SWITCH		BIT(16)
 #define FALSIM_TRACE_CAP_DEFERRED_IRQ		BIT(17)
 #define FALSIM_TRACE_CAP_FAST_VIRTIO		BIT(18)
 #define FALSIM_TRACE_CAP_SHARED_TIMER		BIT(19)
 #define FALSIM_TRACE_CAP_BUFFER_EVENTS		BIT(20)
 #define FALSIM_TRACE_CAP_SWCOUNT		BIT(21)
+#define FALSIM_TRACE_CAP_SCHED_FUZZ		BIT(22)
 
 #define FALSIM_VIRTIO_MAX_SLOTS			16U
 #define FALSIM_VIRTIO_NOTIFY_SYNC		BIT(31)

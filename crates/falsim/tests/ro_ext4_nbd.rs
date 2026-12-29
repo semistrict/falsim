@@ -347,6 +347,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(15_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         nodes: vec![make_node(
             ext4_path.display().to_string(),
             None,
@@ -357,6 +358,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
     };
     let spec_pmem_json = serde_json::to_string(&spec_pmem).expect("serialize pmem spec");
     let opts = ClusterRunOptions {
@@ -379,6 +381,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         wall_timeout: Some(Duration::from_secs(60)),
         parent: None,
         fast_restart: None,
+        sched_fuzz_ppm: None,
     };
     let prepared_pmem =
         prepare_cluster(&home_pmem, &guest, &spec_pmem, &tmp.0, &spec_pmem_json, &opts)
@@ -411,6 +414,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(15_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         nodes: vec![make_node(
             nbd.uri(),
             Some(pinned_hash.clone()),
@@ -421,6 +425,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
     };
     let spec_nbd_json = serde_json::to_string_pretty(&spec_nbd).expect("serialize nbd spec");
     let prepared_nbd =

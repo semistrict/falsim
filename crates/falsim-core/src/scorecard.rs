@@ -305,6 +305,13 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
     if report.edge_pauses > 0 {
         push_card(&mut cards, "Edge Pauses", &report.edge_pauses.to_string());
     }
+    if report.sched_fuzz_events > 0 {
+        push_card(
+            &mut cards,
+            "Sched Fuzz Events",
+            &report.sched_fuzz_events.to_string(),
+        );
+    }
     push_card(
         &mut cards,
         "Failure Groups",
@@ -614,7 +621,10 @@ mod tests {
             properties_failed: true,
             verdict: "failed".to_string(),
             edge_pauses: 77,
+            sched_fuzz_events: 0,
             buggify_sites: 0,
+            trigger_probes: Vec::new(),
+            trigger_forks: 0,
             cross_node_pairs: 0,
             state_features: 0,
             cross_node_state_pairs: 0,

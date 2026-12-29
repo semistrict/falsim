@@ -26,4 +26,8 @@
 [Nix build reference](nix-builds.md): machine settings, runtime identity,
 the external builder, and exporting a recorded build's files.
 
+[Prebuilt releases and commit snapshots](releases.md): stable `v*` archives,
+automated `main` `sha-<short12>` Linux prereleases, URL layout, and SHA-256
+verification.
+
 [Notes](notes/README.md): dated audits, reviews and design investigations.

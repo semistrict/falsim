@@ -127,6 +127,8 @@ class NodeHandle:
         partial_flush_on_crash_ppm: int = 0,
         torn_write_on_crash_ppm: int = 0,
         io_error_ppm: int = 0,
+        arm_after_mount: bool = False,
+        fail_writes_only: bool = False,
     ) -> Dict[str, Any]:
         """Configures deterministic disk fault injection on this node's virtual disk."""
         return await self._cluster.set_disk_faults(
@@ -140,6 +142,44 @@ class NodeHandle:
             partial_flush_on_crash_ppm=partial_flush_on_crash_ppm,
             torn_write_on_crash_ppm=torn_write_on_crash_ppm,
             io_error_ppm=io_error_ppm,
+            arm_after_mount=arm_after_mount,
+            fail_writes_only=fail_writes_only,
+        )
+
+    async def stall_disk(
+        self,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Deterministically stalls ``virtio-blk`` completions on this node."""
+        return await self._cluster.stall_disk(
+            self.name,
+            duration_ms=duration_ms,
+            duration_us=duration_us,
+            duration_ns=duration_ns,
+        )
+
+    async def unstall_disk(self) -> Dict[str, Any]:
+        """Immediately clears an active disk stall on this node."""
+        return await self._cluster.unstall_disk(self.name)
+
+    async def set_disk_error(
+        self,
+        io_error_ppm: int,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Injects a bounded transient ``EIO`` burst on this node's virtual disk."""
+        return await self._cluster.set_disk_error(
+            self.name,
+            io_error_ppm,
+            duration_ms=duration_ms,
+            duration_us=duration_us,
+            duration_ns=duration_ns,
         )
 
     async def clog(
