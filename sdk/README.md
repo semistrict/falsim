@@ -338,23 +338,28 @@ and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
   assertions and schedule points (`always`, `sometimes`, `unreachable`, `point`,
   `testBegin`, `testEnd`, `guestTest`), `/dev/falsim-cov` probes and BUGGIFY
   (`probe`, `probeMax`, `probeMin`, `stateTag`, `stateClear`, `buggify`,
-  `nodeIncarnation`), and
-  `http://falsim` control-plane calls (`meta`, `signal`, `barrier`, `GuestClient`).
-  All device calls no-op safely outside Falsim.
+  `nodeIncarnation`), `http://falsim` control-plane calls (`meta`, `signal`,
+  `barrier`, `GuestClient`), and privileged driver-node cluster control +
+  whole-cluster Unix-`fork()`-style CoW branching (`sim.network.*`,
+  `sim.node(...)`, `sim.status()`, `sim.report(...)`, `sim.fork(branches)`).
+  All device calls no-op safely outside Falsim, and `/sim/*` + `/fork` return
+  `403 Forbidden` for `role = "service"` nodes.
 - **`falsim`** (host orchestrator and declarative workload DSL): `defineWorkload`,
   `defineNode`, `defineCompose`, `defineNemesis`, `defineDiskFaults`,
-  `defineBranch`, `Cluster` / `Simulation`, `NodeHandle`, `SnapshotHandle`,
-  `CheckpointHandle`, zero-port `inspect` (`TunnelConnection` + `LocalTcpProxy`),
-  `runs`, `hid`, and `HotbedBackend`.
+  `defineBranch`, `Cluster` / `Simulation` (including `runForkTree`),
+  `NodeHandle`, `SnapshotHandle`, `CheckpointHandle`, zero-port `inspect`
+  (`TunnelConnection` + `LocalTcpProxy`), `runs`, `hid`, and `HotbedBackend`.
 - **`falsim/vitest`**, **`falsim/vite`**, and **`falsim/playwright`**:
   first-principles Vitest test fixtures with file-scoped `ready()` warmup and
-  VM snapshotting, opt-in persistent on-disk snapshot caching (`cache: true`),
+  VM snapshotting, `runFalsimForkSuite(...)` for guest-driven `sim.fork(...)`
+  suites (such as vanilla `@playwright/test` running inside the cluster with
+  zero CDP tunneling), opt-in persistent on-disk snapshot caching (`cache: true`),
   automatic in-place `restore()` for sequential tests and CoW `fork()` for
   `test.concurrent(...)`, hierarchical `.snapshot(name, setup)` derivation,
   snapshot-backed `fast-check` property testing (`test.prop(...)`),
   coverage-guided exploration (`test.explore(...)`), direct `.yaml` Compose
-  imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port CDP browser
-  connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).
+  imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port historical
+  inspection CDP connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).
 
 Declare single-node, multi-node, or Docker Compose workloads and run them
 directly via the CLI or Vitest:

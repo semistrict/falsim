@@ -22,6 +22,7 @@ pub mod forward;
 pub mod frame_strip;
 pub mod gc;
 pub mod gdb_regs;
+pub mod guest_control;
 pub mod guest_path;
 pub mod home;
 pub mod host_instructions;

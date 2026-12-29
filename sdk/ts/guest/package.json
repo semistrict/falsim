@@ -14,10 +14,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./cdp-bridge": {
-      "types": "./dist/cdpBridge.d.ts",
-      "import": "./dist/cdpBridge.js"
     }
   },
   "scripts": {

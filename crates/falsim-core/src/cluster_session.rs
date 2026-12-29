@@ -167,6 +167,9 @@ struct SessionRecorder {
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
     next_mark_signal_seq: u64,
+    pending_guest_control: Vec<ControlSignal>,
+    pending_guest_fork: Option<ControlSignal>,
+    guest_reports: Vec<serde_json::Value>,
     echo: bool,
 }
 
@@ -184,6 +187,9 @@ impl SessionRecorder {
             signals: Vec::new(),
             consumed_signals: BTreeSet::new(),
             next_mark_signal_seq: MARK_SIGNAL_SEQ_BASE,
+            pending_guest_control: Vec::new(),
+            pending_guest_fork: None,
+            guest_reports: Vec::new(),
             echo,
         }
     }
@@ -279,6 +285,18 @@ impl SessionRecorder {
     }
 
     fn record_signal(&mut self, signal: &ControlSignal) {
+        if crate::guest_control::is_internal_guest_control_signal(signal) {
+            self.consumed_signals.insert(signal.seq);
+            self.pending_guest_control.push(signal.clone());
+            return;
+        }
+        if crate::guest_control::is_guest_fork_signal(signal) {
+            self.consumed_signals.insert(signal.seq);
+            if self.pending_guest_fork.is_none() {
+                self.pending_guest_fork = Some(signal.clone());
+            }
+            return;
+        }
         self.signals.push(signal.clone());
     }
 
@@ -337,6 +355,10 @@ impl ClusterObserver for SessionRecorder {
 
     fn control_signal(&mut self, signal: &ControlSignal) {
         self.record_signal(signal);
+    }
+
+    fn stop(&self) -> bool {
+        !self.pending_guest_control.is_empty()
     }
 }
 
@@ -510,14 +532,16 @@ impl ClusterObserver for WaitSignalObserver<'_> {
 
     fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
-        if self.matched.is_some() {
+        if self.matched.is_some() || !self.rec.pending_guest_control.is_empty() {
             return true;
         }
         self.deadlock.check_quiescent(cluster_ns, state)
     }
 
     fn stop(&self) -> bool {
-        self.matched.is_some() || self.deadlock.detected.is_some()
+        self.matched.is_some()
+            || !self.rec.pending_guest_control.is_empty()
+            || self.deadlock.detected.is_some()
     }
 }
 
@@ -648,7 +672,7 @@ impl ClusterObserver for WaitProbeObserver<'_> {
 
     fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
-        if self.matched.is_some() {
+        if self.matched.is_some() || !self.rec.pending_guest_control.is_empty() {
             return true;
         }
         self.deadlock.check_quiescent(cluster_ns, state)
@@ -693,14 +717,18 @@ impl ClusterObserver for WaitProbeObserver<'_> {
     }
 
     fn stop(&self) -> bool {
-        self.matched.is_some() || self.deadlock.detected.is_some()
+        self.matched.is_some()
+            || !self.rec.pending_guest_control.is_empty()
+            || self.deadlock.detected.is_some()
     }
 }
 
-/// Observer wrapper that stops as soon as `target_node` exits or deadlocks.
+/// Observer wrapper that stops as soon as `target_node` exits, a guest control
+/// RPC arrives, an optional whole-cluster fork arrives, or a deadlock occurs.
 struct WaitExitObserver<'a> {
     rec: &'a mut SessionRecorder,
     target_node: Option<usize>,
+    stop_on_fork: bool,
     deadlock: &'a mut DeadlockTracker,
     last_ns: u64,
 }
@@ -735,6 +763,11 @@ impl ClusterObserver for WaitExitObserver<'_> {
 
     fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
+        if !self.rec.pending_guest_control.is_empty()
+            || (self.stop_on_fork && self.rec.pending_guest_fork.is_some())
+        {
+            return true;
+        }
         if let Some(idx) = self.target_node
             && self.rec.statuses[idx].is_some()
         {
@@ -744,8 +777,11 @@ impl ClusterObserver for WaitExitObserver<'_> {
     }
 
     fn stop(&self) -> bool {
-        self.target_node
-            .is_some_and(|idx| self.rec.statuses[idx].is_some())
+        !self.rec.pending_guest_control.is_empty()
+            || (self.stop_on_fork && self.rec.pending_guest_fork.is_some())
+            || self
+                .target_node
+                .is_some_and(|idx| self.rec.statuses[idx].is_some())
             || self.deadlock.detected.is_some()
     }
 }
@@ -1655,6 +1691,13 @@ pub struct WaitExitResult {
     pub deadlock: Option<DeadlockInfo>,
 }
 
+/// Outcome of [`ClusterSession::wait_exit_or_fork`]: either the cluster exited
+/// (or stopped/timed out) or a guest invoked `POST http://falsim/fork`.
+pub(crate) enum WaitExitOrFork {
+    Exited(WaitExitResult),
+    Fork(ControlSignal),
+}
+
 /// Result of `ClusterSession::screenshot`.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ScreenshotResult {
@@ -1896,6 +1939,9 @@ impl ClusterSession {
             signals: saved.signals,
             consumed_signals: saved.consumed_signals,
             next_mark_signal_seq,
+            pending_guest_control: Vec::new(),
+            pending_guest_fork: None,
+            guest_reports: Vec::new(),
             echo,
         };
         let prepared = PreparedCluster {
@@ -1930,6 +1976,78 @@ impl ClusterSession {
 
     pub fn id(&self) -> &str {
         self.prepared.id.as_str()
+    }
+
+    pub(crate) fn home(&self) -> &Home {
+        &self.home
+    }
+
+    pub(crate) fn node_name(&self, node_idx: usize) -> &str {
+        self.node_names
+            .get(node_idx)
+            .map_or("", String::as_str)
+    }
+
+    /// Returns `true` when `node_idx` is permitted to invoke privileged
+    /// `http://falsim/sim/*` or `POST /fork` cluster control RPCs.
+    pub(crate) fn is_guest_control_allowed(&self, node_idx: usize) -> bool {
+        self.prepared
+            .manifest
+            .nodes
+            .get(node_idx)
+            .is_some_and(|n| n.role == "driver")
+    }
+
+    pub(crate) fn driver_node_names(&self) -> Vec<String> {
+        self.prepared
+            .manifest
+            .nodes
+            .iter()
+            .filter(|n| n.role == "driver")
+            .map(|n| n.name.clone())
+            .collect()
+    }
+
+    pub(crate) fn driver_exit_statuses(&self) -> Vec<(String, Option<i32>)> {
+        self.prepared
+            .manifest
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.role == "driver")
+            .map(|(i, n)| (n.name.clone(), self.recorder.statuses[i].map(decode_exit_code)))
+            .collect()
+    }
+
+    pub(crate) fn record_guest_report(&mut self, report: serde_json::Value) {
+        self.recorder.guest_reports.push(report);
+    }
+
+    pub fn guest_reports(&self) -> &[serde_json::Value] {
+        &self.recorder.guest_reports
+    }
+
+    /// Services all pending `http://falsim/sim/<op>` guest control RPCs
+    /// immediately and records both their faults and `ControlRelease` replies.
+    /// Returns `true` if at least one request was serviced.
+    fn service_pending_guest_control(&mut self) -> Result<bool> {
+        if self.recorder.pending_guest_control.is_empty() {
+            return Ok(false);
+        }
+        let pending = std::mem::take(&mut self.recorder.pending_guest_control);
+        for sig in pending {
+            let node_name = self.node_name(sig.node).to_string();
+            let (status, payload) = crate::guest_control::dispatch_guest_control(self, &sig);
+            let body = serde_json::to_vec(&payload)?;
+            self.release_barrier(
+                &sig.name,
+                Some(&node_name),
+                status,
+                Some("application/json".into()),
+                body,
+            )?;
+        }
+        Ok(true)
     }
 
     pub fn node_names(&self) -> &[String] {
@@ -2203,6 +2321,9 @@ impl ClusterSession {
                 .cluster
                 .run(&mut self.recorder, chunk_target, deadline)?;
             self.last_stop = out.stop;
+            if self.service_pending_guest_control()? {
+                continue;
+            }
             if out.stop != ClusterStop::Paused {
                 break out.stop;
             }
@@ -2321,11 +2442,15 @@ impl ClusterSession {
             let mut obs = WaitExitObserver {
                 rec: &mut self.recorder,
                 target_node: target_idx,
+                stop_on_fork: false,
                 deadlock: &mut tracker,
                 last_ns: start_ns,
             };
             let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
             self.last_stop = out.stop;
+            if self.service_pending_guest_control()? {
+                continue;
+            }
             if let Some(idx) = target_idx
                 && self.recorder.statuses[idx].is_some()
             {
@@ -2377,6 +2502,113 @@ impl ClusterSession {
             cluster_step: self.cluster.cluster_step(),
             deadlock,
         })
+    }
+
+    /// Runs the cluster until either the stop condition is satisfied (or
+    /// timeout/deadlock) or a guest invokes `POST http://falsim/fork`.
+    pub(crate) fn wait_exit_or_fork(
+        &mut self,
+        timeout_ns: Option<u64>,
+        wall_timeout: Option<Duration>,
+    ) -> Result<WaitExitOrFork> {
+        if let Some(fork_sig) = self.recorder.pending_guest_fork.take() {
+            return Ok(WaitExitOrFork::Fork(fork_sig));
+        }
+
+        let driver_nodes = self.driver_node_indices();
+        let watched_nodes = if self.prepared.manifest.stop_when == "driver" && !driver_nodes.is_empty() {
+            driver_nodes.clone()
+        } else {
+            (0..self.node_names.len()).collect()
+        };
+        let waiting_desc = "waiting for cluster exit or guest fork".to_string();
+        let mut tracker = DeadlockTracker {
+            enabled: true,
+            target_nodes: watched_nodes,
+            driver_nodes,
+            last_progress_ns: self.cluster.cluster_ns(),
+            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
+            waiting_desc: waiting_desc.clone(),
+            detected: None,
+        };
+
+        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
+        let deadline = wall_timeout.map(|d| Instant::now() + d);
+
+        let mut stalled = false;
+        let exited = loop {
+            if let Some(fork_sig) = self.recorder.pending_guest_fork.take() {
+                return Ok(WaitExitOrFork::Fork(fork_sig));
+            }
+            let chunk_target = match (target_ns, self.keyframes_mode) {
+                (Some(t), Keyframes::Take) => Some(t.min(self.next_kf_ns)),
+                (Some(t), Keyframes::Skip | Keyframes::AtExit) => Some(t),
+                (None, Keyframes::Take) => Some(self.next_kf_ns),
+                (None, Keyframes::Skip | Keyframes::AtExit) => None,
+            };
+            let start_ns = self.cluster.cluster_ns();
+            let mut obs = WaitExitObserver {
+                rec: &mut self.recorder,
+                target_node: None,
+                stop_on_fork: true,
+                deadlock: &mut tracker,
+                last_ns: start_ns,
+            };
+            let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
+            self.last_stop = out.stop;
+            if self.service_pending_guest_control()? {
+                continue;
+            }
+            if let Some(fork_sig) = self.recorder.pending_guest_fork.take() {
+                return Ok(WaitExitOrFork::Fork(fork_sig));
+            }
+            if out.stop == ClusterStop::Completed {
+                break true;
+            }
+            if tracker.detected.is_some() {
+                break false;
+            }
+            if out.stop == ClusterStop::Stalled {
+                stalled = true;
+                break false;
+            }
+            if out.stop != ClusterStop::Paused {
+                break false;
+            }
+            self.maybe_capture_periodic_keyframe()?;
+            if let Some(t) = target_ns
+                && self.cluster.cluster_ns() >= t
+            {
+                break false;
+            }
+        };
+
+        let deadlock = if exited {
+            None
+        } else if let Some((kind, msg)) = tracker.detected.take() {
+            Some(self.build_deadlock_info(kind, msg))
+        } else if stalled {
+            Some(self.build_deadlock_info(
+                "stalled",
+                format!(
+                    "deadlock {waiting_desc}: all live nodes idle with no timers, packets, or faults"
+                ),
+            ))
+        } else {
+            None
+        };
+
+        let exit_code = self
+            .driver_exit_statuses()
+            .into_iter()
+            .find_map(|(_, c)| c);
+        Ok(WaitExitOrFork::Exited(WaitExitResult {
+            exited,
+            exit_code,
+            cluster_ns: self.cluster.cluster_ns(),
+            cluster_step: self.cluster.cluster_step(),
+            deadlock,
+        }))
     }
 
     /// Applies an interactive fault right now and records it at
@@ -2844,6 +3076,12 @@ impl ClusterSession {
             let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
             let found = obs.matched.take();
             self.last_stop = out.stop;
+            if self.service_pending_guest_control()? {
+                if let Some(sig) = found {
+                    break Some(sig);
+                }
+                continue;
+            }
             if let Some(sig) = found {
                 break Some(sig);
             }
@@ -3080,6 +3318,12 @@ impl ClusterSession {
             let found = obs.matched.take();
             last_totals = obs.last_totals;
             self.last_stop = out.stop;
+            if self.service_pending_guest_control()? {
+                if let Some(hit) = found {
+                    break Some(hit);
+                }
+                continue;
+            }
             if let Some(hit) = found {
                 break Some(hit);
             }
@@ -3307,6 +3551,9 @@ impl ClusterSession {
         self.recorder.signals = branch.signals;
         self.recorder.consumed_signals = branch.consumed_signals;
         self.recorder.next_mark_signal_seq = next_mark_signal_seq(&self.recorder.signals);
+        self.recorder.pending_guest_control.clear();
+        self.recorder.pending_guest_fork = None;
+        self.recorder.guest_reports.clear();
         self.recorded_faults = branch.recorded_faults;
         self.keyframes = branch.keyframes;
         self.node_kf_parents = branch.node_kf_parents;

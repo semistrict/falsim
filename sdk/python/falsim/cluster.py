@@ -966,8 +966,7 @@ class Cluster:
             "override": override_payload,
         }
 
-    async def start(self) -> Dict[str, Any]:
-        """Boots all configured VMs and begins deterministic recording."""
+    def _build_start_params(self) -> Dict[str, Any]:
         if not self._nodes:
             raise ClusterError("add at least one node before calling start()")
         params: Dict[str, Any] = {
@@ -1006,13 +1005,58 @@ class Cluster:
             params["keyframes"] = self._keyframes
         if self._wall_timeout_ms is not None:
             params["wall_timeout_ms"] = self._wall_timeout_ms
+        return params
 
+    async def start(self) -> Dict[str, Any]:
+        """Boots all configured VMs and begins deterministic recording."""
+        params = self._build_start_params()
         resp = await self._grpc.invoke(
             lambda s: s.Start(cluster_pb2.StartRequest(params_json=json.dumps(params)))
         )
         self._started = True
         self._finished = False
         self.result = None
+        return json.loads(resp.json)
+
+    async def run_fork_tree(
+        self,
+        *,
+        cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
+        cache_key: Optional[str] = None,
+        branches_override: Optional[Sequence[Any]] = None,
+        max_workers: Optional[int] = None,
+        max_depth: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        wall_timeout_ms: Optional[int] = None,
+        keyframes: Optional[bool] = None,
+        echo: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Runs this cluster while servicing in-guest ``/sim/*`` control calls
+        and expanding any guest ``POST /fork`` calls into parallel CoW children."""
+        req = cluster_pb2.RunForkTreeRequest()
+        if not self._started:
+            req.start_params_json = json.dumps(self._build_start_params())
+        if cache_dir is not None:
+            req.cache_dir = self._host_path(cache_dir)
+        if cache_key is not None:
+            req.cache_key = cache_key
+        if branches_override is not None:
+            req.branches_override_json = json.dumps(list(branches_override))
+        if max_workers is not None:
+            req.max_workers = int(max_workers)
+        if max_depth is not None:
+            req.max_depth = int(max_depth)
+        if timeout_ms is not None:
+            req.timeout_ms = int(timeout_ms)
+        if wall_timeout_ms is not None:
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        if keyframes is not None:
+            req.keyframes = bool(keyframes)
+        if echo is not None:
+            req.echo = bool(echo)
+        resp = await self._grpc.invoke(lambda s: s.RunForkTree(req))
+        self._started = False
+        self._finished = True
         return json.loads(resp.json)
 
     async def status(self) -> Dict[str, Any]:

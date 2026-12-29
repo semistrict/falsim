@@ -69,7 +69,7 @@ import {
   stateClear,
   stateTag,
 } from "../dist/cov.js";
-import { GuestClient, GuestError, barrier, meta, signal } from "../dist/control.js";
+import { GuestClient, GuestError, GuestSimClient, barrier, meta, signal } from "../dist/control.js";
 
 const tempDirs: string[] = [];
 
@@ -446,6 +446,111 @@ describe("in-guest http://falsim control-plane client", () => {
       assert.equal(jsonReq?.method, "POST");
       assert.equal(jsonReq?.body, "ping");
       assert.equal(emptyReq?.method, "GET");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("GuestSimClient encodes /sim/* control calls, /fork, and preserves 403 status", async () => {
+    const received: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        received.push({ url: req.url ?? "", body: parsed });
+
+        if (req.url === "/sim/partition") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, blocked_links: 2 }));
+          return;
+        }
+        if (req.url === "/sim/heal") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === "/sim/set-disk-faults") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, node: parsed.node }));
+          return;
+        }
+        if (req.url === "/sim/crash") {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: "guest cluster control requires node role=driver",
+            }),
+          );
+          return;
+        }
+        if (req.url === "/fork") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          const branches = (parsed.branches as unknown[]) ?? [];
+          res.end(
+            JSON.stringify({
+              ok: true,
+              index: 0,
+              total: branches.length,
+              branch: branches[0],
+              depth: 1,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/sim/report") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "not found" }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
+
+    try {
+      const part = await sim.network.partition(["db"], ["app", "browser"]);
+      assert.equal(part.blocked_links, 2);
+
+      const healed = await sim.network.heal();
+      assert.equal(healed.ok, true);
+
+      await sim.node("db").setDiskFaults({ readErrorPpm: 1000, dropUnflushedOnCrash: true });
+      const diskReq = received.find((r) => r.url === "/sim/set-disk-faults");
+      assert.deepEqual(diskReq?.body, {
+        node: "db",
+        faults: { read_error_ppm: 1000, drop_unflushed_on_crash: true },
+      });
+
+      await assert.rejects(
+        () => sim.crash("db"),
+        (err: unknown) =>
+          err instanceof GuestError && err.status === 403 && err.message.includes("role=driver"),
+      );
+
+      await assert.rejects(() => sim.fork([]), GuestError);
+
+      const forked = await sim.fork(["spec-a", "spec-b"], {
+        name: "warm",
+        maxWorkers: 2,
+      });
+      assert.deepEqual(forked, {
+        ok: true,
+        index: 0,
+        total: 2,
+        branch: "spec-a",
+        depth: 1,
+      });
+
+      const rep = await sim.report({ passed: 1 });
+      assert.equal(rep.ok, true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

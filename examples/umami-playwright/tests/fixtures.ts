@@ -1,11 +1,10 @@
 /**
- * Shared Playwright UI and authenticated API helpers for the Umami example.
- * All API calls run inside the in-VM browser via `page.evaluate(fetch)` so
- * they traverse the simulated VM network (`http://app:3000`) and respect live
- * `sim.network.partition(...)` / `sim.network.heal()` faults.
+ * Vanilla `@playwright/test` fixtures attaching `page` to the already-logged-in
+ * local Chromium instance (`http://127.0.0.1:9222`) captured in Falsim's
+ * pre-fork snapshot, plus small Umami UI/API helpers.
  */
 
-import type { Page } from "falsim/playwright";
+import { chromium, test as base, expect, type Page } from "@playwright/test";
 
 export const APP_URL = "http://app:3000";
 
@@ -13,6 +12,23 @@ export interface UmamiWebsite {
   id: string;
   name: string;
   domain: string;
+}
+
+export interface UmamiApiResponse<T = unknown> {
+  ok: boolean;
+  status: number;
+  data: T;
+}
+
+export interface UmamiFixture {
+  createWebsite(name: string, domain: string): Promise<void>;
+  listWebsites(): Promise<UmamiWebsite[]>;
+  api<T = unknown>(
+    method: "GET" | "POST" | "DELETE",
+    apiPath: string,
+    body?: unknown,
+    opts?: { auth?: boolean; timeoutMs?: number },
+  ): Promise<UmamiApiResponse<T>>;
 }
 
 export async function loginToUmami(page: Page): Promise<void> {
@@ -54,27 +70,13 @@ export async function loginToUmami(page: Page): Promise<void> {
   });
 }
 
-export async function createWebsiteViaUi(page: Page, name: string, domain: string): Promise<void> {
-  await page.goto(`${APP_URL}/websites`, { waitUntil: "domcontentloaded" });
-  const addBtn = page.getByRole("button", { name: "Add website" }).first();
-  await addBtn.waitFor({ state: "visible", timeout: 20_000 });
-  await addBtn.click();
-
-  const dialog = page.getByRole("dialog").first();
-  await dialog.waitFor({ state: "visible", timeout: 10_000 });
-  await dialog.locator('input[name="name"]').first().fill(name);
-  await dialog.locator('input[name="domain"]').first().fill(domain);
-  await dialog.getByRole("button", { name: "Save" }).first().click();
-  await dialog.waitFor({ state: "hidden", timeout: 15_000 });
-}
-
-export async function umamiApi<T = unknown>(
+async function umamiApi<T = unknown>(
   page: Page,
   method: "GET" | "POST" | "DELETE",
   apiPath: string,
   body?: unknown,
   opts: { auth?: boolean; timeoutMs?: number } = {},
-): Promise<{ ok: boolean; status: number; data: T }> {
+): Promise<UmamiApiResponse<T>> {
   const auth = opts.auth ?? true;
   const timeoutMs = opts.timeoutMs ?? 15_000;
   return page.evaluate(
@@ -114,17 +116,53 @@ export async function umamiApi<T = unknown>(
       return { ok: resp.ok, status: resp.status, data };
     },
     { method, apiPath, body, auth, timeoutMs },
-  ) as Promise<{ ok: boolean; status: number; data: T }>;
+  ) as Promise<UmamiApiResponse<T>>;
 }
 
-export async function listWebsites(page: Page): Promise<UmamiWebsite[]> {
-  const res = await umamiApi<{ data?: UmamiWebsite[] } | UmamiWebsite[]>(
-    page,
-    "GET",
-    "/api/websites",
-  );
-  if (!res.ok) {
-    throw new Error(`GET /api/websites failed: ${res.status} ${JSON.stringify(res.data)}`);
-  }
-  return Array.isArray(res.data) ? res.data : (res.data.data ?? []);
+async function createWebsiteViaUi(page: Page, name: string, domain: string): Promise<void> {
+  await page.goto(`${APP_URL}/websites`, { waitUntil: "domcontentloaded" });
+  const addBtn = page.getByRole("button", { name: "Add website" }).first();
+  await addBtn.waitFor({ state: "visible", timeout: 20_000 });
+  await addBtn.click();
+
+  const dialog = page.getByRole("dialog").first();
+  await dialog.waitFor({ state: "visible", timeout: 10_000 });
+  await dialog.locator('input[name="name"]').first().fill(name);
+  await dialog.locator('input[name="domain"]').first().fill(domain);
+  await dialog.getByRole("button", { name: "Save" }).first().click();
+  await dialog.waitFor({ state: "hidden", timeout: 15_000 });
 }
+
+export const test = base.extend<{ umami: UmamiFixture }>({
+  page: async ({ baseURL: _baseURL }, use) => {
+    const cdpUrl = process.env.CDP_URL || "http://127.0.0.1:9222";
+    const browser = await chromium.connectOverCDP(cdpUrl);
+    try {
+      const context = browser.contexts()[0] ?? (await browser.newContext());
+      const page = context.pages()[0] ?? (await context.newPage());
+      await use(page);
+    } finally {
+      await browser.close();
+    }
+  },
+
+  umami: async ({ page }, use) => {
+    await use({
+      createWebsite: (name, domain) => createWebsiteViaUi(page, name, domain),
+      api: (method, apiPath, body, opts) => umamiApi(page, method, apiPath, body, opts),
+      async listWebsites(): Promise<UmamiWebsite[]> {
+        const res = await umamiApi<{ data?: UmamiWebsite[] } | UmamiWebsite[]>(
+          page,
+          "GET",
+          "/api/websites",
+        );
+        if (!res.ok) {
+          throw new Error(`GET /api/websites failed: ${res.status} ${JSON.stringify(res.data)}`);
+        }
+        return Array.isArray(res.data) ? res.data : (res.data.data ?? []);
+      },
+    });
+  },
+});
+
+export { expect };

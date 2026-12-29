@@ -25,7 +25,12 @@ import { parseComposeFileMetadata } from "./composeCodegen.js";
 import { findFalsimBin } from "./grpcClient.js";
 import type { NodeHandle } from "./node.js";
 import { configureClusterFromWorkload } from "./runner.js";
-import { ClusterError } from "./types.js";
+import {
+  ClusterError,
+  type ForkBranchResult,
+  type ForkRunReport,
+  type RunForkTreeOptions,
+} from "./types.js";
 import {
   composeInputPath,
   isDefinedWorkload,
@@ -1171,6 +1176,115 @@ export function createFalsimTest(
     });
   }
   return buildFalsimTest<string>(merged, setupChain);
+}
+
+/** Options for `runFalsimForkSuite(...)`. */
+export interface FalsimForkSuiteOptions<TNodeName extends string = string>
+  extends
+    Omit<
+      FalsimTestOptions<TNodeName>,
+      "ready" | "snapshotName" | "snapshotOnStart" | "isolation" | "baseTest"
+    >,
+    Omit<RunForkTreeOptions, "cacheDir" | "cacheKey"> {
+  compose?: ComposeInput<TNodeName>;
+  services?: Partial<Record<TNodeName, Partial<NodeDefinition>>>;
+  links?: readonly LinkDefinition<TNodeName>[];
+  nodes?: Record<string, NodeDefinition>;
+  node?: NodeDefinition & { name?: TNodeName };
+}
+
+function collectLeafBranches<TBranch>(
+  branches: readonly ForkBranchResult<TBranch>[],
+): ForkBranchResult<TBranch>[] {
+  const out: ForkBranchResult<TBranch>[] = [];
+  for (const b of branches) {
+    if (b.children && b.children.length > 0) {
+      out.push(...collectLeafBranches(b.children as ForkBranchResult<TBranch>[]));
+    } else {
+      out.push(b);
+    }
+  }
+  return out;
+}
+
+/**
+ * Runs a guest-driven `sim.fork(...)` simulation suite (with opt-in persistent
+ * on-disk caching of the pre-fork snapshot via `cache: true` and optional
+ * `verifyReplay: "every"` verification on every leaf recording).
+ */
+export async function runFalsimForkSuite<TBranch = unknown, TNodeName extends string = string>(
+  config: FalsimForkSuiteOptions<TNodeName> | DefinedWorkload,
+  extra: Partial<FalsimForkSuiteOptions<TNodeName>> = {},
+): Promise<ForkRunReport<TBranch>> {
+  const merged: Record<string, unknown> = isDefinedWorkload(config)
+    ? { ...(config.definition as Record<string, unknown>), ...extra }
+    : { ...(config as Record<string, unknown>), ...extra };
+
+  const def: Record<string, unknown> = { ...merged };
+  for (const k of [
+    "cache",
+    "verifyReplay",
+    "dumpLogsOnFailure",
+    "tailLogLines",
+    "branchesOverride",
+    "maxWorkers",
+    "maxDepth",
+    "timeoutMs",
+    "wallTimeoutMs",
+    "keyframes",
+    "echo",
+  ]) {
+    delete def[k];
+  }
+
+  const workloadDef = def as AnyWorkloadDefinition;
+  const clusterOpts = workloadToClusterOptions(workloadDef);
+  const verifyMode = resolveVerifyReplayMode(merged.verifyReplay as ReplayVerifyMode | undefined);
+  const forceKeyframes = Boolean(merged.keyframes ?? verifyMode === "every");
+  const cacheSpec = resolveSnapshotCacheSpec(
+    workloadDef,
+    [],
+    merged.cache as boolean | FalsimSnapshotCacheOptions | undefined,
+    forceKeyframes,
+  );
+
+  const cluster = new Cluster<TNodeName>(clusterOpts);
+  try {
+    await configureClusterFromWorkload(cluster as unknown as Cluster<string>, workloadDef);
+    const report = await cluster.runForkTree<TBranch>({
+      cacheDir: cacheSpec?.cacheDir,
+      cacheKey: cacheSpec?.key,
+      branchesOverride: merged.branchesOverride as readonly unknown[] | undefined,
+      maxWorkers: merged.maxWorkers as number | undefined,
+      maxDepth: merged.maxDepth as number | undefined,
+      timeoutMs: merged.timeoutMs as number | undefined,
+      wallTimeoutMs: merged.wallTimeoutMs as number | undefined,
+      keyframes: merged.keyframes as boolean | undefined,
+      echo: merged.echo as boolean | undefined,
+    });
+
+    if (verifyMode === "every" || verifyMode === "none") {
+      const leaves = collectLeafBranches(report.branches);
+      const ids = leaves
+        .map((l) => l.cluster_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+      if (ids.length === 0 && report.root_cluster_id) {
+        ids.push(report.root_cluster_id);
+      }
+      for (const id of ids) {
+        const rep = await cluster.replay({ cluster: id, machine: verifyMode });
+        if (rep.identical !== true) {
+          throw new ClusterError(
+            `deterministic replay mismatch for forked cluster ${id} (machine=${verifyMode}): ${JSON.stringify(rep)}`,
+          );
+        }
+      }
+    }
+
+    return report;
+  } finally {
+    await cluster.close().catch(() => {});
+  }
 }
 
 /**

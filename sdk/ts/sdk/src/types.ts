@@ -458,6 +458,54 @@ export interface RewindResult extends CheckpointResult {
   pages_rewritten: number;
 }
 
+export interface ForkBranchResult<TBranch = unknown> {
+  index: number;
+  depth: number;
+  branch: TBranch;
+  verdict: "passed" | "failed" | string;
+  exit_code?: number | null;
+  cluster_id?: string | null;
+  cluster_ns: number;
+  wall_ms: number;
+  error?: string | null;
+  reports?: unknown[];
+  driver_logs?: string[];
+  children?: ForkBranchResult[];
+}
+
+export interface ForkRunReport<TBranch = unknown> {
+  verdict: "passed" | "failed" | string;
+  cache_hit: boolean;
+  total_leaves: number;
+  passed_leaves: number;
+  failed_leaves: number;
+  wall_ms: number;
+  root_cluster_id?: string | null;
+  reports?: unknown[];
+  branches: ForkBranchResult<TBranch>[];
+}
+
+export interface RunForkTreeOptions {
+  /** Host directory for opt-in pre-fork `.rwcsnap` caching. */
+  cacheDir?: PathInput;
+  /** Content-addressed cache key computed by the host caller. */
+  cacheKey?: string;
+  /** Optional branch filter/override applied when resuming a cached root fork. */
+  branchesOverride?: readonly unknown[];
+  /** Maximum concurrent CoW child clusters. */
+  maxWorkers?: number;
+  /** Maximum allowed nested `sim.fork(...)` depth (default: 8). */
+  maxDepth?: number;
+  /** Per-branch virtual-time timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Per-branch wall-clock timeout in milliseconds. */
+  wallTimeoutMs?: number;
+  /** Whether child clusters record keyframes. */
+  keyframes?: boolean;
+  /** Whether child clusters echo guest logs to stderr. */
+  echo?: boolean;
+}
+
 export type ForwardSpec<TNodeName extends string = string> =
   | readonly [TNodeName, number]
   | readonly [TNodeName, number, number]

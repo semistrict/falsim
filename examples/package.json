@@ -9,6 +9,7 @@
     "falsim": "workspace:*"
   },
   "devDependencies": {
+    "@playwright/test": "catalog:",
     "@types/node": "catalog:",
     "fast-check": "catalog:",
     "playwright-core": "catalog:",

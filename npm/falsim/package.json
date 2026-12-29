@@ -52,10 +52,6 @@
       "types": "./sdk/guest/index.d.ts",
       "import": "./sdk/guest/index.js"
     },
-    "./guest/cdp-bridge": {
-      "types": "./sdk/guest/cdpBridge.d.ts",
-      "import": "./sdk/guest/cdpBridge.js"
-    },
     "./runner": {
       "types": "./sdk/host/runner.d.ts",
       "import": "./sdk/host/runner.js"

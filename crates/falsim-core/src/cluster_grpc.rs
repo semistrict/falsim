@@ -793,6 +793,7 @@ enum WorkerOp {
     Checkpoint(CheckpointRequest),
     Rewind(RewindRequest),
     RunSpec(RunSpecRequest),
+    RunForkTree(RunForkTreeRequest),
     Explore(ExploreRequest),
     PullImages(PullImagesRequest),
     FromCompose(FromComposeRequest),
@@ -1109,6 +1110,83 @@ fn env_bool(key: &str) -> Option<bool> {
     })
 }
 
+fn start_session_from_params(
+    params_json: &str,
+    defaults: &ServeDefaults,
+) -> Result<ClusterSession> {
+    let p: StartParams =
+        serde_json::from_str(params_json).context("invalid params_json for Start")?;
+    let mut network = p.network;
+    network.links.extend(p.links);
+    let spec = ClusterSpecFile {
+        name: p.name,
+        mem_mib: p.mem_mib,
+        cores: p.cores,
+        stop_when: p.stop_when,
+        max_virtual_ms: p.max_virtual_ms,
+        slice_us: p.slice_us,
+        packages: p.packages,
+        network,
+        faults: p.faults,
+        nemesis: p.nemesis,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: p
+            .nodes
+            .into_iter()
+            .map(|n| node_start_to_spec(n, defaults))
+            .collect(),
+    };
+
+    let seed = env_u64("FALSIM_SEED").or(p.seed).unwrap_or(0);
+    let schedule = env_u64("FALSIM_SCHEDULE").or(p.schedule).unwrap_or(0);
+    let nemesis_enabled = env_bool("FALSIM_NEMESIS")
+        .or(p.nemesis_enabled)
+        .unwrap_or(false);
+    let buggify_enabled = env_bool("FALSIM_BUGGIFY")
+        .or(p.buggify)
+        .unwrap_or(false);
+    let from_ms = env_u64("FALSIM_FAULT_FROM_MS").or(p.fault_window_from_ms);
+    let until_ms = env_u64("FALSIM_FAULT_UNTIL_MS").or(p.fault_window_until_ms);
+    let take_kf = env_bool("FALSIM_KEYFRAMES")
+        .or(p.keyframes)
+        .unwrap_or(true);
+
+    let opts = ClusterRunOptions {
+        seed,
+        schedule,
+        fault_window_from_ns: from_ms.map_or(0, |m| m.saturating_mul(1_000_000)),
+        fault_window_until_ns: until_ms.map_or(u64::MAX, |m| m.saturating_mul(1_000_000)),
+        epoch: p.epoch,
+        cpu: defaults.cpu,
+        clock: defaults.clock,
+        mem_mib_override: None,
+        cores_override: None,
+        max_virtual_ms_override: None,
+        nemesis_enabled,
+        buggify_enabled,
+        jitter_ns: None,
+        link_overrides: Vec::new(),
+        keyframes: if take_kf {
+            Keyframes::Take
+        } else {
+            Keyframes::Skip
+        },
+        echo: p.echo,
+        wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
+        parent: None,
+        fast_restart: None,
+    };
+
+    ClusterSession::start(
+        defaults.home.clone(),
+        &defaults.guest,
+        &spec,
+        &defaults.workdir,
+        &opts,
+    )
+}
+
 fn handle_worker_op(
     op: WorkerOp,
     session: &mut Option<ClusterSession>,
@@ -1123,86 +1201,70 @@ fn handle_worker_op(
         }
         WorkerOp::LastFinishedDir => Ok(WorkerResp::LastFinishedDir(last_finished_dir.clone())),
         WorkerOp::Start(req) => {
-            let p: StartParams = serde_json::from_str(&req.params_json)
-                .context("invalid params_json for Start")?;
-            let mut network = p.network;
-            network.links.extend(p.links);
-            let spec = ClusterSpecFile {
-                name: p.name,
-                mem_mib: p.mem_mib,
-                cores: p.cores,
-                stop_when: p.stop_when,
-                max_virtual_ms: p.max_virtual_ms,
-                slice_us: p.slice_us,
-                packages: p.packages,
-                network,
-                faults: p.faults,
-                nemesis: p.nemesis,
-                corpus_in: None,
-                corpus_out: None,
-                nodes: p
-                    .nodes
-                    .into_iter()
-                    .map(|n| node_start_to_spec(n, defaults))
-                    .collect(),
-            };
-
-            let seed = env_u64("FALSIM_SEED").or(p.seed).unwrap_or(0);
-            let schedule = env_u64("FALSIM_SCHEDULE").or(p.schedule).unwrap_or(0);
-            let nemesis_enabled = env_bool("FALSIM_NEMESIS")
-                .or(p.nemesis_enabled)
-                .unwrap_or(false);
-            let buggify_enabled = env_bool("FALSIM_BUGGIFY")
-                .or(p.buggify)
-                .unwrap_or(false);
-            let from_ms = env_u64("FALSIM_FAULT_FROM_MS").or(p.fault_window_from_ms);
-            let until_ms = env_u64("FALSIM_FAULT_UNTIL_MS").or(p.fault_window_until_ms);
-            let take_kf = env_bool("FALSIM_KEYFRAMES")
-                .or(p.keyframes)
-                .unwrap_or(true);
-
-            let opts = ClusterRunOptions {
-                seed,
-                schedule,
-                fault_window_from_ns: from_ms.map_or(0, |m| m.saturating_mul(1_000_000)),
-                fault_window_until_ns: until_ms.map_or(u64::MAX, |m| m.saturating_mul(1_000_000)),
-                epoch: p.epoch,
-                cpu: defaults.cpu,
-                clock: defaults.clock,
-                mem_mib_override: None,
-                cores_override: None,
-                max_virtual_ms_override: None,
-                nemesis_enabled,
-                buggify_enabled,
-                jitter_ns: None,
-                link_overrides: Vec::new(),
-                keyframes: if take_kf {
-                    Keyframes::Take
-                } else {
-                    Keyframes::Skip
-                },
-                echo: p.echo,
-                wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
-                parent: None,
-                fast_restart: None,
-            };
-
             if session.is_some() {
                 bail!(
                     "a cluster session is already active on this server; call Finish before starting another cluster, or connect to a dedicated server"
                 );
             }
             *last_finished_dir = None;
-            let s = ClusterSession::start(
-                defaults.home.clone(),
-                &defaults.guest,
-                &spec,
-                &defaults.workdir,
-                &opts,
-            )?;
+            let s = start_session_from_params(&req.params_json, defaults)?;
             let status = s.status()?;
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
+        }
+        WorkerOp::RunForkTree(req) => {
+            let cache_dir = req.cache_dir.map(|p| resolve_path(PathBuf::from(p), defaults));
+            let branches_override = match req.branches_override_json {
+                Some(raw) => {
+                    let parsed: Vec<Value> = serde_json::from_str(&raw)
+                        .context("invalid branches_override_json for RunForkTree")?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let take_kf = env_bool("FALSIM_KEYFRAMES")
+                .or(req.keyframes)
+                .unwrap_or(true);
+            let fork_opts = crate::guest_control::ForkRunOptions {
+                cache_dir,
+                cache_key: req.cache_key,
+                branches_override,
+                max_workers: req.max_workers.map(|w| w as usize),
+                max_depth: req
+                    .max_depth
+                    .map_or(crate::guest_control::DEFAULT_MAX_FORK_DEPTH, |d| d as usize),
+                timeout_ns: req.timeout_ms.map(|m| m.saturating_mul(1_000_000)),
+                wall_timeout: req.wall_timeout_ms.map(Duration::from_millis),
+                keyframes: if take_kf {
+                    Keyframes::Take
+                } else {
+                    Keyframes::Skip
+                },
+                echo: req.echo.unwrap_or(false),
+            };
+
+            if session.is_none()
+                && let Some(report) =
+                    crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
+            {
+                return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
+            }
+
+            let active = match session.take() {
+                Some(s) => s,
+                None => {
+                    let params = req.start_params_json.as_deref().context(
+                        "RunForkTree requires either an active started session or start_params_json",
+                    )?;
+                    *last_finished_dir = None;
+                    start_session_from_params(params, defaults)?
+                }
+            };
+            let report = crate::guest_control::run_fork_tree(active, &fork_opts)?;
+            if let Some(root_id) = &report.root_cluster_id {
+                *last_finished_dir = Some(defaults.home.clusters().join(root_id));
+            }
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
         WorkerOp::StartFromSnapshot(p) => {
             if session.is_some() {
@@ -1409,47 +1471,8 @@ fn handle_worker_op(
         }
         WorkerOp::Coverage(p) => {
             let s = require_session(session)?;
-            let mut nodes = serde_json::Map::new();
-            for (name, cov) in s.coverage()? {
-                if p.node.as_ref().is_some_and(|n| *n != name) {
-                    continue;
-                }
-                // Each module's key, as hex, with its counters and how many
-                // of its edges were taken.
-                let modules: Vec<_> = cov
-                    .edges
-                    .iter()
-                    .map(|(key, counters)| {
-                        json!({
-                            "key": format!("{key:016x}"),
-                            "edges": counters.len(),
-                            "taken": counters.iter().filter(|c| **c != 0).count(),
-                        })
-                    })
-                    .collect();
-                nodes.insert(
-                    name,
-                    json!({
-                        "probes": cov.probes(),
-                        "max_probes": cov.max_probes(),
-                        "buggify_sites": cov.buggify_sites(),
-                        "buggify": cov.buggify,
-                        "features": crate::coverage::features(0, &cov).len(),
-                        "edges_taken": cov.edges_reached(),
-                        "modules": modules,
-                        "syscalls_reached": cov.syscalls_reached(),
-                        "syscalls": cov.syscalls.formatted(),
-                        "syscalls_dropped": cov.syscalls.total_dropped(),
-                        "stats": cov.stats,
-                    }),
-                );
-            }
-            if let Some(n) = &p.node
-                && !nodes.contains_key(n)
-            {
-                bail!("node {n:?} has no coverage region");
-            }
-            Ok(WorkerResp::Json(json!({ "nodes": nodes }).to_string()))
+            let val = crate::guest_control::coverage_json(s.coverage()?, p.node.as_deref())?;
+            Ok(WorkerResp::Json(val.to_string()))
         }
         WorkerOp::DiskStats(p) => {
             let s = require_session(session)?;
@@ -1724,11 +1747,11 @@ fn handle_worker_op(
                 )?;
                 let node_run = run.node_run(&p.node)?;
                 let trace = node_run.trace()?;
-                processes_json(trace, p.step, p.all)
+                crate::guest_control::processes_json(trace, p.step, p.all)
             } else {
                 let s = require_session(session)?;
                 let trace = s.node_trace(&p.node)?;
-                processes_json(&trace, p.step, p.all)
+                crate::guest_control::processes_json(&trace, p.step, p.all)
             };
             Ok(WorkerResp::Json(val.to_string()))
         }
@@ -2590,6 +2613,13 @@ impl ClusterService for ClusterGrpcService {
         self.call_json(WorkerOp::WaitExit(req.into_inner())).await
     }
 
+    async fn run_fork_tree(
+        &self,
+        req: Request<RunForkTreeRequest>,
+    ) -> std::result::Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::RunForkTree(req.into_inner())).await
+    }
+
     async fn finish(
         &self,
         req: Request<FinishRequest>,
@@ -3405,35 +3435,6 @@ fn filter_net_events(
         })
         .cloned()
         .collect())
-}
-
-fn processes_json(trace: &falsim_trace::Trace, step: Option<u64>, all: bool) -> Value {
-    let at = step.unwrap_or_else(|| trace.last_step());
-    let processes: Vec<Value> = trace
-        .processes()
-        .into_iter()
-        .filter(|p| p.alive_at(at))
-        .filter(|p| {
-            all || (p.pid != falsim_trace::KTHREADD_PID && p.parent != falsim_trace::KTHREADD_PID)
-        })
-        .map(|p| p.as_of(at))
-        .map(|p| {
-            let threads: Vec<u32> = p
-                .threads
-                .iter()
-                .filter(|(_, start, end)| *start <= at && end.is_none_or(|e| at < e))
-                .map(|(tid, _, _)| *tid)
-                .collect();
-            json!({
-                "pid": p.pid,
-                "parent": p.parent,
-                "argv": p.argv,
-                "execd": p.execd,
-                "threads": threads,
-            })
-        })
-        .collect();
-    json!({ "step": at, "processes": processes })
 }
 
 #[cfg(all(test, unix))]

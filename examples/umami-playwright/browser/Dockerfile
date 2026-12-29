@@ -7,3 +7,8 @@ RUN apt-get update \
       fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/* \
  && rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-*
+
+WORKDIR /build
+RUN printf '{"name":"umami-playwright-guest","private":true,"type":"module"}\n' > /build/package.json \
+ && npm install --no-audit --no-fund --save-exact @playwright/test@1.58.0 \
+ && rm -rf /root/.npm

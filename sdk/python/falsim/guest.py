@@ -46,6 +46,9 @@ from .types import ClusterError
 
 __all__ = [
     "GuestClient",
+    "GuestNetworkControl",
+    "GuestNodeControl",
+    "GuestSimClient",
     "barrier",
     "buggify",
     "meta",
@@ -54,6 +57,7 @@ __all__ = [
     "probe_max",
     "probe_min",
     "signal",
+    "sim",
     "state_clear",
     "state_tag",
 ]
@@ -264,3 +268,392 @@ async def barrier(
 ) -> Any:
     """Blocks inside a guest on ``http://falsim/barrier/<name>`` until host release."""
     return await GuestClient(base_url).barrier(name, payload, timeout=timeout)
+
+
+class GuestNetworkControl:
+    """Network fault-injection sub-client on :class:`GuestSimClient`."""
+
+    def __init__(self, client: "GuestSimClient") -> None:
+        self._sim = client
+
+    async def partition(
+        self,
+        a: Any,
+        b: Any = None,
+        *,
+        symmetric: bool = True,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "a": [a] if isinstance(a, str) else list(a),
+            "symmetric": bool(symmetric),
+        }
+        if b is not None:
+            body["b"] = [b] if isinstance(b, str) else list(b)
+        return await self._sim.call("partition", body)
+
+    async def heal(self, a: Any = None, b: Any = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if a is not None:
+            body["a"] = [a] if isinstance(a, str) else list(a)
+        if b is not None:
+            body["b"] = [b] if isinstance(b, str) else list(b)
+        return await self._sim.call("heal", body)
+
+    async def partition_zone(
+        self, zone: str, *, symmetric: bool = True
+    ) -> Dict[str, Any]:
+        return await self._sim.call(
+            "partition-zone", {"zone": zone, "symmetric": bool(symmetric)}
+        )
+
+    async def set_link(
+        self,
+        src: str,
+        dst: str,
+        *,
+        latency_ms: Optional[int] = None,
+        latency_us: Optional[int] = None,
+        latency_ns: Optional[int] = None,
+        jitter_ms: Optional[int] = None,
+        jitter_us: Optional[int] = None,
+        jitter_ns: Optional[int] = None,
+        drop_ppm: Optional[int] = None,
+        duplicate_ppm: Optional[int] = None,
+        bidirectional: bool = True,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "from": src,
+            "to": dst,
+            "bidirectional": bool(bidirectional),
+        }
+        for key, val in (
+            ("latency_ms", latency_ms),
+            ("latency_us", latency_us),
+            ("latency_ns", latency_ns),
+            ("jitter_ms", jitter_ms),
+            ("jitter_us", jitter_us),
+            ("jitter_ns", jitter_ns),
+            ("drop_ppm", drop_ppm),
+            ("duplicate_ppm", duplicate_ppm),
+        ):
+            if val is not None:
+                body[key] = int(val)
+        return await self._sim.call("set-link", body)
+
+    async def clog_link(
+        self,
+        src: str,
+        dst: str,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+        bidirectional: bool = False,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {
+            "from": src,
+            "to": dst,
+            "bidirectional": bool(bidirectional),
+        }
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        if duration_us is not None:
+            body["duration_us"] = int(duration_us)
+        if duration_ns is not None:
+            body["duration_ns"] = int(duration_ns)
+        return await self._sim.call("clog-link", body)
+
+    async def unclog_link(
+        self, src: str, dst: str, *, bidirectional: bool = False
+    ) -> Dict[str, Any]:
+        return await self._sim.call(
+            "unclog-link",
+            {"from": src, "to": dst, "bidirectional": bool(bidirectional)},
+        )
+
+    async def clog_node(
+        self,
+        node: str,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+        mode: str = "all",
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "mode": mode}
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        if duration_us is not None:
+            body["duration_us"] = int(duration_us)
+        if duration_ns is not None:
+            body["duration_ns"] = int(duration_ns)
+        return await self._sim.call("clog-node", body)
+
+    async def unclog(self, node: Optional[str] = None) -> Dict[str, Any]:
+        return await self._sim.call("unclog", {"node": node} if node else {})
+
+
+class GuestNodeControl:
+    """Node-scoped helper returned by ``sim.node(name)``."""
+
+    def __init__(self, client: "GuestSimClient", name: str) -> None:
+        self._sim = client
+        self.name = name
+
+    async def crash(self) -> Dict[str, Any]:
+        return await self._sim.crash(self.name)
+
+    async def restart(self) -> Dict[str, Any]:
+        return await self._sim.restart(self.name)
+
+    async def replace(self) -> Dict[str, Any]:
+        return await self._sim.replace(self.name)
+
+    async def pause(self) -> Dict[str, Any]:
+        return await self._sim.pause(self.name)
+
+    async def resume(self) -> Dict[str, Any]:
+        return await self._sim.resume(self.name)
+
+    async def step_clock(
+        self,
+        *,
+        delta_ms: Optional[int] = None,
+        delta_us: Optional[int] = None,
+        delta_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.step_clock(
+            self.name, delta_ms=delta_ms, delta_us=delta_us, delta_ns=delta_ns
+        )
+
+    async def set_clock_drift(self, drift_ppm: int) -> Dict[str, Any]:
+        return await self._sim.set_clock_drift(self.name, drift_ppm)
+
+    async def set_disk_faults(self, faults: Dict[str, Any]) -> Dict[str, Any]:
+        return await self._sim.set_disk_faults(self.name, faults)
+
+    async def send_input(self, data: str) -> Dict[str, Any]:
+        return await self._sim.send_input(self.name, data)
+
+    async def logs(
+        self,
+        *,
+        stream: Optional[str] = None,
+        since: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.logs(
+            self.name, stream=stream, since=since, limit=limit
+        )
+
+    async def ps(
+        self, *, step: Optional[int] = None, all: bool = False
+    ) -> Dict[str, Any]:
+        return await self._sim.ps(self.name, step=step, all=all)
+
+    async def events(
+        self,
+        *,
+        from_step: Optional[int] = None,
+        to_step: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.events(
+            self.name, from_step=from_step, to_step=to_step, limit=limit
+        )
+
+    async def disk_stats(self) -> Dict[str, Any]:
+        return await self._sim.disk_stats(self.name)
+
+
+class GuestSimClient:
+    """Privileged in-guest cluster control and whole-cluster ``fork()`` client."""
+
+    def __init__(self, base_url: str = DEFAULT_CONTROL_URL) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.network = GuestNetworkControl(self)
+
+    def node(self, name: str) -> GuestNodeControl:
+        return GuestNodeControl(self, name)
+
+    async def call(
+        self,
+        op: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = 30.0,
+    ) -> Dict[str, Any]:
+        body = json.dumps(payload or {}).encode("utf-8")
+        status, _, resp_body = await _http_request(
+            self.base_url,
+            "POST",
+            f"/sim/{op}",
+            body=body,
+            content_type="application/json",
+            timeout=timeout,
+        )
+        text = resp_body.decode("utf-8", errors="replace")
+        parsed: Any = json.loads(text) if text else {}
+        if not (200 <= status < 300):
+            err_msg = parsed.get("error", text) if isinstance(parsed, dict) else text
+            raise ClusterError(f"POST /sim/{op} failed ({status}): {err_msg}")
+        return parsed
+
+    async def fork(
+        self,
+        branches: Any,
+        *,
+        name: Optional[str] = None,
+        max_workers: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        branch_list = list(branches)
+        if not branch_list:
+            raise ClusterError("sim.fork requires at least one branch")
+        req: Dict[str, Any] = {"branches": branch_list}
+        if name is not None:
+            req["name"] = name
+        if max_workers is not None:
+            req["max_workers"] = int(max_workers)
+        status, _, resp_body = await _http_request(
+            self.base_url,
+            "POST",
+            "/fork",
+            body=json.dumps(req).encode("utf-8"),
+            content_type="application/json",
+            timeout=timeout,
+        )
+        text = resp_body.decode("utf-8", errors="replace")
+        parsed: Any = json.loads(text) if text else {}
+        if not (200 <= status < 300):
+            err_msg = parsed.get("error", text) if isinstance(parsed, dict) else text
+            raise ClusterError(f"POST /fork failed ({status}): {err_msg}")
+        return parsed
+
+    async def crash(self, node: str) -> Dict[str, Any]:
+        return await self.call("crash", {"node": node})
+
+    async def restart(self, node: str) -> Dict[str, Any]:
+        return await self.call("restart", {"node": node})
+
+    async def replace(self, node: str) -> Dict[str, Any]:
+        return await self.call("replace", {"node": node})
+
+    async def pause(self, node: str) -> Dict[str, Any]:
+        return await self.call("pause", {"node": node})
+
+    async def resume(self, node: str) -> Dict[str, Any]:
+        return await self.call("resume", {"node": node})
+
+    async def step_clock(
+        self,
+        node: str,
+        *,
+        delta_ms: Optional[int] = None,
+        delta_us: Optional[int] = None,
+        delta_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node}
+        if delta_ms is not None:
+            body["delta_ms"] = int(delta_ms)
+        if delta_us is not None:
+            body["delta_us"] = int(delta_us)
+        if delta_ns is not None:
+            body["delta_ns"] = int(delta_ns)
+        return await self.call("step-clock", body)
+
+    async def set_clock_drift(self, node: str, drift_ppm: int) -> Dict[str, Any]:
+        return await self.call(
+            "set-clock-drift", {"node": node, "drift_ppm": int(drift_ppm)}
+        )
+
+    async def set_disk_faults(
+        self, node: str, faults: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return await self.call("set-disk-faults", {"node": node, "faults": faults})
+
+    async def send_input(self, node: str, data: str) -> Dict[str, Any]:
+        return await self.call("send-input", {"node": node, "data": data})
+
+    async def set_nemesis(self, enabled: bool) -> Dict[str, Any]:
+        return await self.call("set-nemesis", {"enabled": bool(enabled)})
+
+    async def set_buggify(self, enabled: bool) -> Dict[str, Any]:
+        return await self.call("set-buggify", {"enabled": bool(enabled)})
+
+    async def status(self) -> Dict[str, Any]:
+        return await self.call("status")
+
+    async def coverage(self, node: Optional[str] = None) -> Dict[str, Any]:
+        return await self.call("coverage", {"node": node} if node else {})
+
+    async def probes(self) -> Dict[str, Any]:
+        return await self.call("probes")
+
+    async def buggify_sites(self) -> Dict[str, Any]:
+        return await self.call("buggify-sites")
+
+    async def net_events(
+        self, *, since: Optional[int] = None, limit: Optional[int] = None
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if since is not None:
+            body["since"] = int(since)
+        if limit is not None:
+            body["limit"] = int(limit)
+        return await self.call("net-events", body)
+
+    async def logs(
+        self,
+        node: str,
+        *,
+        stream: Optional[str] = None,
+        since: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node}
+        if stream is not None:
+            body["stream"] = stream
+        if since is not None:
+            body["since"] = int(since)
+        if limit is not None:
+            body["limit"] = int(limit)
+        return await self.call("logs", body)
+
+    async def ps(
+        self, node: str, *, step: Optional[int] = None, all: bool = False
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "all": bool(all)}
+        if step is not None:
+            body["step"] = int(step)
+        return await self.call("ps", body)
+
+    async def events(
+        self,
+        node: str,
+        *,
+        from_step: Optional[int] = None,
+        to_step: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node}
+        if from_step is not None:
+            body["from_step"] = int(from_step)
+        if to_step is not None:
+            body["to_step"] = int(to_step)
+        if limit is not None:
+            body["limit"] = int(limit)
+        return await self.call("events", body)
+
+    async def disk_stats(self, node: str) -> Dict[str, Any]:
+        return await self.call("disk-stats", {"node": node})
+
+    async def signals(self, *, since_seq: Optional[int] = None) -> Dict[str, Any]:
+        body = {"since_seq": int(since_seq)} if since_seq is not None else {}
+        return await self.call("signals", body)
+
+    async def report(self, data: Any) -> Dict[str, Any]:
+        return await self.call("report", {"data": data})
+
+
+sim = GuestSimClient(DEFAULT_CONTROL_URL)

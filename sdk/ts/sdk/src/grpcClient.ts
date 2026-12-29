@@ -107,11 +107,7 @@ function findCachedReleaseBin(): string | null {
   return null;
 }
 
-function buildFalsimSpawnEnv(bin: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (!path.isAbsolute(bin)) return env;
-  const binDir = path.dirname(bin);
-  const root = path.dirname(binDir);
+function populateShareEnvFromRoot(env: NodeJS.ProcessEnv, root: string): void {
   const shareDir = path.join(root, "share", "falsim");
   if (fs.existsSync(shareDir)) {
     if (!env.FALSIM_KERNEL) {
@@ -137,17 +133,63 @@ function buildFalsimSpawnEnv(bin: string): NodeJS.ProcessEnv {
         : missing.join(path.delimiter);
     }
   }
+}
+
+function buildFalsimSpawnEnv(bin: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (path.isAbsolute(bin)) {
+    const binDir = path.dirname(bin);
+    const root = path.dirname(binDir);
+    populateShareEnvFromRoot(env, root);
+  }
+  // When running a locally-compiled repo binary (e.g. `target/debug/falsim`),
+  // fall back to a cached release bundle for `FALSIM_KERNEL`/`FALSIM_INITRD`
+  // when neither is already set.
+  if (!env.FALSIM_KERNEL || !env.FALSIM_INITRD) {
+    const cached = findCachedReleaseBin();
+    if (cached) {
+      populateShareEnvFromRoot(env, path.dirname(path.dirname(cached)));
+    }
+  }
   return env;
 }
 
+function findWorkspaceTargetBin(): string | null {
+  let dir = process.cwd();
+  for (let i = 0; i < 6; i += 1) {
+    const marker = path.join(dir, "crates", "falsim", "Cargo.toml");
+    if (fs.existsSync(marker)) {
+      const candidates = [
+        path.join(dir, "target", "release", "falsim"),
+        path.join(dir, "target", "debug", "falsim"),
+      ].filter(isExecutableFile);
+      if (candidates.length === 1) return candidates[0];
+      if (candidates.length > 1) {
+        // Prefer whichever local build was compiled most recently.
+        candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+        return candidates[0];
+      }
+      return null;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 /**
- * Locates the `falsim` CLI binary: explicit arg -> `FALSIM_BIN` -> `PATH` ->
- * cached release binary -> `"falsim"`.
+ * Locates the `falsim` CLI binary: explicit arg -> `FALSIM_BIN` ->
+ * local workspace `target/{release,debug}/falsim` (inside the falsim repo) ->
+ * `PATH` -> cached release binary -> `"falsim"`.
  */
 export function findFalsimBin(explicit?: string | null): string {
   if (explicit) return explicit;
   const envBin = process.env.FALSIM_BIN;
   if (envBin) return envBin;
+
+  const workspaceBin = findWorkspaceTargetBin();
+  if (workspaceBin) return workspaceBin;
 
   const pathEnv = process.env.PATH ?? "";
   for (const dir of pathEnv.split(path.delimiter)) {

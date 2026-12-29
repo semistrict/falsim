@@ -33,6 +33,14 @@ pub const CONTROL_PORT: u16 = 80;
 /// Hostname injected into every guest's `/etc/hosts` pointing at `control_ip`.
 pub const CONTROL_HOST: &str = "falsim";
 
+/// Reserved internal barrier prefix emitted for `http://falsim/sim/<op>`
+/// privileged guest cluster-control RPCs.
+pub const GUEST_CONTROL_BARRIER_PREFIX: &str = "__falsim_ctl:";
+
+/// Reserved internal barrier name emitted for `POST http://falsim/fork`
+/// whole-cluster snapshot and parallel CoW fan-out requests.
+pub const GUEST_FORK_BARRIER_NAME: &str = "__falsim_fork";
+
 /// Sentinel `InFlightFrame::src` value for frames originating from the switch's
 /// virtual coordinator (never matches any node index in `blocked`).
 pub const CONTROL_SRC_NODE: usize = usize::MAX;
@@ -852,6 +860,41 @@ impl ControlPlane {
                     "application/json",
                     body.as_bytes(),
                 ));
+            }
+        }
+
+        if path_only == "/fork" || path_only == "/fork/" {
+            self.state.next_signal_seq += 1;
+            let seq = self.state.next_signal_seq;
+            let name = GUEST_FORK_BARRIER_NAME.to_string();
+            out.signals.push(ControlSignal {
+                seq,
+                ns: now_ns,
+                node: src_node,
+                name: name.clone(),
+                payload: payload_str,
+                barrier: true,
+                conn_id: Some(conn_id),
+            });
+            return HttpAction::WaitBarrier { name };
+        }
+
+        if let Some(raw_op) = path_only.strip_prefix("/sim/") {
+            let op = percent_decode(raw_op.trim_end_matches('/'));
+            if !op.is_empty() {
+                self.state.next_signal_seq += 1;
+                let seq = self.state.next_signal_seq;
+                let name = format!("{GUEST_CONTROL_BARRIER_PREFIX}{op}");
+                out.signals.push(ControlSignal {
+                    seq,
+                    ns: now_ns,
+                    node: src_node,
+                    name: name.clone(),
+                    payload: payload_str,
+                    barrier: true,
+                    conn_id: Some(conn_id),
+                });
+                return HttpAction::WaitBarrier { name };
             }
         }
 
@@ -1720,5 +1763,98 @@ pub(crate) mod tests {
         );
         assert!(p2.contains(r#""count":2"#), "{p2}");
         assert_eq!(cp2.legacy_probes().get("recovery-complete"), Some(&2));
+    }
+
+    #[test]
+    fn guest_sim_control_and_fork_routes_use_barriers() {
+        let ctrl_ip = [10, 0, 0, 254];
+        let guest_ip = [10, 0, 0, 1];
+        let guest_mac = [0x02, 0xfa, 0x15, 0x00, 0x00, 0x01];
+        let nodes = vec![ControlNodeMeta {
+            name: "driver".into(),
+            ip: "10.0.0.1".into(),
+            zone: None,
+            rack: None,
+            dc: None,
+        }];
+        let mut cp = ControlPlane::new(Some(ctrl_ip), nodes, false, 7);
+
+        // 1. POST /sim/network/partition holds on internal barrier `__falsim_ctl:network/partition`.
+        let req_body = br#"{"a":["db"],"b":["app"],"symmetric":true}"#;
+        let req = format!(
+            "POST /sim/network/partition HTTP/1.1\r\nHost: falsim\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            req_body.len(),
+            std::str::from_utf8(req_body).unwrap(),
+        );
+        let syn = guest_tcp(guest_mac, guest_ip, ctrl_ip, 45000, 1000, 0, TCP_SYN, &[]);
+        let syn_out = cp.on_frame(100, 0, &syn);
+        let (_, _, ctrl_isn) = tcp_payload_from_frame(&syn_out.frames[0].2);
+        let data = guest_tcp(
+            guest_mac,
+            guest_ip,
+            ctrl_ip,
+            45000,
+            1001,
+            ctrl_isn.wrapping_add(1),
+            TCP_ACK | TCP_PSH,
+            req.as_bytes(),
+        );
+        let out = cp.on_frame(200, 0, &data);
+        assert_eq!(out.signals.len(), 1);
+        assert_eq!(out.signals[0].name, "__falsim_ctl:network/partition");
+        assert!(out.signals[0].barrier);
+        assert_eq!(out.signals[0].payload, std::str::from_utf8(req_body).unwrap());
+
+        let rel_out = cp.release_barrier(
+            300,
+            "__falsim_ctl:network/partition",
+            Some(0),
+            200,
+            "application/json",
+            br#"{"ok":true,"blocked_links":2}"#,
+        );
+        assert!(!rel_out.frames.is_empty());
+        let (resp_bytes, _, _) = tcp_payload_from_frame(&rel_out.frames[0].2);
+        let resp_str = String::from_utf8_lossy(resp_bytes);
+        assert!(resp_str.contains("200 OK"), "{resp_str}");
+        assert!(resp_str.contains(r#""blocked_links":2"#), "{resp_str}");
+
+        // 2. POST /fork holds on internal barrier `__falsim_fork`.
+        let fork_body = br#"{"branches":["a","b"],"name":"warm"}"#;
+        let fork_req = format!(
+            "POST /fork HTTP/1.1\r\nHost: falsim\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            fork_body.len(),
+            std::str::from_utf8(fork_body).unwrap(),
+        );
+        let syn2 = guest_tcp(guest_mac, guest_ip, ctrl_ip, 45001, 2000, 0, TCP_SYN, &[]);
+        let syn2_out = cp.on_frame(400, 0, &syn2);
+        let (_, _, ctrl_isn2) = tcp_payload_from_frame(&syn2_out.frames[0].2);
+        let data2 = guest_tcp(
+            guest_mac,
+            guest_ip,
+            ctrl_ip,
+            45001,
+            2001,
+            ctrl_isn2.wrapping_add(1),
+            TCP_ACK | TCP_PSH,
+            fork_req.as_bytes(),
+        );
+        let fork_out = cp.on_frame(500, 0, &data2);
+        assert_eq!(fork_out.signals.len(), 1);
+        assert_eq!(fork_out.signals[0].name, GUEST_FORK_BARRIER_NAME);
+        assert!(fork_out.signals[0].barrier);
+        assert_eq!(fork_out.signals[0].payload, std::str::from_utf8(fork_body).unwrap());
+
+        // 3. Invalid `/sim/` (empty op) returns 404 immediately without opening a barrier.
+        let bad = http_roundtrip(
+            &mut cp,
+            ctrl_ip,
+            guest_mac,
+            guest_ip,
+            45002,
+            600,
+            b"POST /sim/ HTTP/1.1\r\nHost: falsim\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(bad.contains("not found"), "{bad}");
     }
 }

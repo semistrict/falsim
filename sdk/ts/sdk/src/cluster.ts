@@ -53,6 +53,7 @@ import {
   type ClusterTimeResult,
   type DiskFaultsConfig,
   type DiskFaultsInput,
+  type ForkRunReport,
   type ForwardSpec,
   type InspectionInfo,
   type LinkOptions,
@@ -64,6 +65,7 @@ import {
   type ReleaseResult,
   type ReplaceNodeResult,
   type RewindResult,
+  type RunForkTreeOptions,
   type SnapshotResult,
   type ToggleBuggifyResult,
   type ToggleNemesisResult,
@@ -1860,8 +1862,7 @@ export class Cluster<TNodeName extends string = string> {
     });
   }
 
-  /** Boots all configured VMs and begins deterministic recording. */
-  async start(): Promise<Record<string, unknown>> {
+  private buildStartParams(): Record<string, unknown> {
     if (this.nodesList.length === 0) {
       throw new ClusterError("add at least one node before calling start()");
     }
@@ -1895,7 +1896,12 @@ export class Cluster<TNodeName extends string = string> {
     if (this.wallTimeoutMs !== undefined) {
       params.wall_timeout_ms = Math.trunc(this.wallTimeoutMs);
     }
+    return params;
+  }
 
+  /** Boots all configured VMs and begins deterministic recording. */
+  async start(): Promise<Record<string, unknown>> {
+    const params = this.buildStartParams();
     const res = await this.grpc.invokeJson("Start", {
       params_json: JSON.stringify(params),
     });
@@ -1903,6 +1909,58 @@ export class Cluster<TNodeName extends string = string> {
     this.finished = false;
     this.result = null;
     return res;
+  }
+
+  /**
+   * Runs the cluster while servicing guest `http://falsim/sim/*` control calls
+   * and expanding any guest `POST http://falsim/fork` calls (including nested
+   * forks) into parallel CoW child clusters across host CPU cores.
+   *
+   * May be called either before `start()` (enabling opt-in disk cache hits via
+   * `cacheDir` + `cacheKey` that skip booting the root cluster completely) or
+   * on an already-started cluster.
+   */
+  async runForkTree<TBranch = unknown>(
+    opts: RunForkTreeOptions = {},
+  ): Promise<ForkRunReport<TBranch>> {
+    const req: Record<string, unknown> = {};
+    if (!this.started) {
+      req.start_params_json = JSON.stringify(this.buildStartParams());
+    }
+    if (opts.cacheDir !== undefined) {
+      req.cache_dir = this.hostPath(opts.cacheDir);
+    }
+    if (opts.cacheKey !== undefined) {
+      req.cache_key = opts.cacheKey;
+    }
+    if (opts.branchesOverride !== undefined) {
+      req.branches_override_json = JSON.stringify(opts.branchesOverride);
+    }
+    if (opts.maxWorkers !== undefined) {
+      req.max_workers = Math.trunc(opts.maxWorkers);
+    }
+    if (opts.maxDepth !== undefined) {
+      req.max_depth = Math.trunc(opts.maxDepth);
+    }
+    if (opts.timeoutMs !== undefined) {
+      req.timeout_ms = Math.trunc(opts.timeoutMs);
+    }
+    if (opts.wallTimeoutMs !== undefined) {
+      req.wall_timeout_ms = Math.trunc(opts.wallTimeoutMs);
+    }
+    if (opts.keyframes !== undefined) {
+      req.keyframes = Boolean(opts.keyframes);
+    }
+    if (opts.echo !== undefined) {
+      req.echo = Boolean(opts.echo);
+    }
+    const report = (await this.grpc.invokeJson(
+      "RunForkTree",
+      req,
+    )) as unknown as ForkRunReport<TBranch>;
+    this.started = false;
+    this.finished = true;
+    return report;
   }
 
   async status(): Promise<Record<string, unknown>> {

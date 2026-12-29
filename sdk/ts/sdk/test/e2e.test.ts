@@ -5,24 +5,23 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 
-import { defineWorkload, executeWorkload } from "../dist/index.js";
+import { Cluster, defineWorkload, executeWorkload, findFalsimBin } from "../dist/index.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..", "..", "..");
 const GUEST_DIST_DIR = path.join(REPO_ROOT, "sdk", "ts", "guest", "dist");
 const GUEST_SCRIPT = path.join(THIS_DIR, "fixtures", "tsGuest.mjs");
+const FORK_DRIVER_SCRIPT = path.join(THIS_DIR, "fixtures", "forkDriver.mjs");
+const UNPRIV_SERVICE_SCRIPT = path.join(THIS_DIR, "fixtures", "unprivService.mjs");
 
 function findLiveFalsimEnv(): {
   bin: string;
   kernel?: string;
   initrd?: string;
 } | null {
-  if (process.env.FALSIM_BIN && fs.existsSync(process.env.FALSIM_BIN)) {
-    return {
-      bin: process.env.FALSIM_BIN,
-      kernel: process.env.FALSIM_KERNEL,
-      initrd: process.env.FALSIM_INITRD,
-    };
+  const bin = findFalsimBin();
+  if (!bin || (bin === "falsim" && !process.env.FALSIM_BIN)) {
+    return null;
   }
   const cacheDir =
     process.platform === "darwin"
@@ -30,25 +29,25 @@ function findLiveFalsimEnv(): {
       : path.join(os.homedir(), ".cache", "falsim");
   const platformKey = `${process.platform}-${process.arch}`;
   const version = fs.readFileSync(path.join(REPO_ROOT, "VERSION"), "utf8").trim();
-  const installDir = path.join(cacheDir, "releases", `v${version}`, platformKey);
-  const bin = path.join(installDir, "bin", "falsim");
-  if (!fs.existsSync(bin)) {
-    return null;
-  }
-  const shareDir = path.join(installDir, "share", "falsim");
+  const shareDir = path.join(cacheDir, "releases", `v${version}`, platformKey, "share", "falsim");
   const kernelName = process.arch === "arm64" ? "Image" : "vmlinux";
-  const kernel = path.join(shareDir, kernelName);
-  const initrd = path.join(shareDir, "initrd");
-  if (!fs.existsSync(kernel) || !fs.existsSync(initrd)) {
+  const kernel =
+    process.env.FALSIM_KERNEL ??
+    (fs.existsSync(path.join(shareDir, kernelName)) ? path.join(shareDir, kernelName) : undefined);
+  const initrd =
+    process.env.FALSIM_INITRD ??
+    (fs.existsSync(path.join(shareDir, "initrd")) ? path.join(shareDir, "initrd") : undefined);
+  if (!kernel || !initrd) {
     return null;
   }
   return { bin, kernel, initrd };
 }
 
-function collectGuestSdkFiles(): Record<string, string> {
+function collectGuestSdkFiles(extraFiles: Record<string, string> = {}): Record<string, string> {
   const files: Record<string, string> = {
     "/build/package.json": JSON.stringify({ type: "module" }),
     "/build/tsGuest.mjs": fs.readFileSync(GUEST_SCRIPT, "utf8"),
+    ...extraFiles,
   };
   for (const name of fs.readdirSync(GUEST_DIST_DIR)) {
     if (name.endsWith(".js")) {
@@ -153,6 +152,94 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
         await executeWorkload(wl, "run");
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test(
+    "enforces role=driver on /sim/* & /fork, supports nested sim.fork + disk cache hit, and replays identically",
+    { skip: !liveEnv || process.env.FALSIM_RUN_TS_E2E !== "1" },
+    async () => {
+      assert.ok(liveEnv);
+      if (liveEnv.kernel && !process.env.FALSIM_KERNEL) {
+        process.env.FALSIM_KERNEL = liveEnv.kernel;
+      }
+      if (liveEnv.initrd && !process.env.FALSIM_INITRD) {
+        process.env.FALSIM_INITRD = liveEnv.initrd;
+      }
+      const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-fork-cache-"));
+      try {
+        const makeCluster = () => {
+          const cluster = new Cluster({
+            name: "ts-guest-control-fork",
+            falsimBin: liveEnv.bin,
+            maxVirtual: "30s",
+            memMib: 256,
+            seed: 77,
+            schedule: 1,
+            keyframes: true,
+          });
+          cluster.addNode("svc", ["node", "/build/unprivService.mjs"], {
+            role: "service",
+            image: "node:22-alpine",
+            files: collectGuestSdkFiles({
+              "/build/unprivService.mjs": fs.readFileSync(UNPRIV_SERVICE_SCRIPT, "utf8"),
+            }),
+          });
+          cluster.addNode("driver", ["node", "/build/forkDriver.mjs"], {
+            role: "driver",
+            image: "node:22-alpine",
+            files: collectGuestSdkFiles({
+              "/build/forkDriver.mjs": fs.readFileSync(FORK_DRIVER_SCRIPT, "utf8"),
+            }),
+          });
+          return cluster;
+        };
+
+        // 1. Cold run: boots root cluster, verifies 403 on service, runs nested forks, caches snapshot.
+        const cold = makeCluster();
+        let leafClusterId: string | null = null;
+        try {
+          const report = await cold.runForkTree<string>({
+            cacheDir,
+            cacheKey: "nested-e2e-v1",
+            keyframes: true,
+          });
+          assert.equal(report.verdict, "passed");
+          assert.equal(report.cache_hit, false);
+          assert.equal(report.total_leaves, 3);
+          assert.equal(report.passed_leaves, 3);
+          assert.equal(report.failed_leaves, 0);
+
+          const outerA = report.branches.find((b) => b.branch === "outer-a");
+          assert.ok(outerA && outerA.children && outerA.children.length === 2);
+          leafClusterId = outerA.children[0].cluster_id ?? null;
+          assert.ok(leafClusterId, "expected recorded cluster_id on nested leaf");
+
+          // Verify deterministic replay(machine="every") on the nested forked leaf that ran sim.network.partition/heal!
+          const rep = await cold.replay({ cluster: leafClusterId, machine: "every" });
+          assert.equal(rep.identical, true);
+        } finally {
+          await cold.close();
+        }
+
+        // 2. Warm cached run: skips root boot completely (`cache_hit === true`).
+        const warm = makeCluster();
+        try {
+          const report2 = await warm.runForkTree<string>({
+            cacheDir,
+            cacheKey: "nested-e2e-v1",
+            keyframes: true,
+          });
+          assert.equal(report2.verdict, "passed");
+          assert.equal(report2.cache_hit, true);
+          assert.equal(report2.total_leaves, 3);
+          assert.equal(report2.passed_leaves, 3);
+        } finally {
+          await warm.close();
+        }
+      } finally {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
       }
     },
   );

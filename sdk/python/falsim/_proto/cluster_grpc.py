@@ -59,6 +59,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def RunForkTree(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.RunForkTreeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def Finish(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.FinishRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
         pass
 
@@ -344,6 +348,12 @@ class ClusterServiceBase(abc.ABC):
                 self.WaitExit,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitExitRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/RunForkTree': grpclib.const.Handler(
+                self.RunForkTree,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.RunForkTreeRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
             ),
             '/falsim.cluster.v1.ClusterService/Finish': grpclib.const.Handler(
@@ -746,6 +756,12 @@ class ClusterServiceStub:
             channel,
             '/falsim.cluster.v1.ClusterService/WaitExit',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitExitRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
+        )
+        self.RunForkTree = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/RunForkTree',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.RunForkTreeRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
         )
         self.Finish = grpclib.client.UnaryUnaryMethod(
