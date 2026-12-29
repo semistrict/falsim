@@ -38,6 +38,8 @@ const TAG_DISK_STALL: u8 = 20;
 const TAG_DISK_UNSTALL: u8 = 21;
 const TAG_DISK_ERROR: u8 = 22;
 const TAG_FILES_MOUNTED: u8 = 23;
+const TAG_ROOTFS_MOUNTED: u8 = 24;
+const MAX_ROOTFS_LAYERS_IN_EVENT: usize = 256;
 
 /// Direction for node-level network clogging (`FaultKind::ClogNode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +194,11 @@ pub enum NetEvent {
         node: usize,
         bundle_hash: [u8; 32],
     },
+    RootfsMounted {
+        ns: u64,
+        node: usize,
+        layer_hashes: Vec<[u8; 32]>,
+    },
 }
 
 impl NetEvent {
@@ -220,7 +227,8 @@ impl NetEvent {
             | NetEvent::DiskStall { ns, .. }
             | NetEvent::DiskUnstall { ns, .. }
             | NetEvent::DiskError { ns, .. }
-            | NetEvent::FilesMounted { ns, .. } => ns,
+            | NetEvent::FilesMounted { ns, .. }
+            | NetEvent::RootfsMounted { ns, .. } => ns,
         }
     }
 
@@ -562,6 +570,17 @@ fn encode_event_body(ev: &NetEvent, prev_ns: &mut u64, out: &mut Vec<u8>) {
             put_varint(out, *node as u64);
             out.extend_from_slice(bundle_hash);
         }
+        NetEvent::RootfsMounted {
+            node, layer_hashes, ..
+        } => {
+            out.push(TAG_ROOTFS_MOUNTED);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+            put_varint(out, layer_hashes.len() as u64);
+            for h in layer_hashes {
+                out.extend_from_slice(h);
+            }
+        }
     }
 }
 
@@ -754,6 +773,28 @@ fn decode_event_body(mut s: &[u8], prev_ns: &mut u64) -> io::Result<NetEvent> {
                 ns,
                 node,
                 bundle_hash,
+            }
+        }
+        TAG_ROOTFS_MOUNTED => {
+            let node = get_varint(&mut s)? as usize;
+            let count = get_varint(&mut s)? as usize;
+            if count == 0 || count > MAX_ROOTFS_LAYERS_IN_EVENT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid rootfs layer count {count} in network.bin"),
+                ));
+            }
+            let mut layer_hashes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let hash_bytes = get_bytes(&mut s, 32)?;
+                let mut h = [0u8; 32];
+                h.copy_from_slice(hash_bytes);
+                layer_hashes.push(h);
+            }
+            NetEvent::RootfsMounted {
+                ns,
+                node,
+                layer_hashes,
             }
         }
         other => {

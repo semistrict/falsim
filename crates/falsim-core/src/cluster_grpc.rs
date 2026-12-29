@@ -1488,6 +1488,7 @@ fn handle_worker_op(
                 cache_dir,
                 cache_key: req.cache_key,
                 current_bundles: std::collections::BTreeMap::new(),
+                current_rootfs_layers: std::collections::BTreeMap::new(),
                 branches_override,
                 max_workers: req.max_workers.map(|w| w as usize),
                 max_depth: req
@@ -1516,6 +1517,11 @@ fn handle_worker_op(
                         .context("invalid start_params_json for RunForkTree")?;
                     let (spec, _) = start_params_into_spec(parsed, defaults);
                     fork_opts.current_bundles = crate::files_bundle::seal_spec_mounts(
+                        &defaults.home,
+                        &spec,
+                        &defaults.workdir,
+                    )?;
+                    fork_opts.current_rootfs_layers = crate::cluster::resolve_spec_rootfs_layers(
                         &defaults.home,
                         &spec,
                         &defaults.workdir,
@@ -2379,6 +2385,7 @@ fn handle_worker_op(
                     .map(|raw| resolve_path(PathBuf::from(raw), defaults)),
                 cache_key: p.fork_cache_key,
                 current_bundles: std::collections::BTreeMap::new(),
+                current_rootfs_layers: std::collections::BTreeMap::new(),
                 branches_override: None,
                 max_workers: p.fork_workers.map(|w| w as usize),
                 max_depth: crate::guest_control::DEFAULT_MAX_FORK_DEPTH,
@@ -2396,6 +2403,11 @@ fn handle_worker_op(
                 && fork_opts.cache_key.is_some()
             {
                 fork_opts.current_bundles = crate::files_bundle::seal_spec_mounts(
+                    &defaults.home,
+                    &spec_file,
+                    &spec_dir,
+                )?;
+                fork_opts.current_rootfs_layers = crate::cluster::resolve_spec_rootfs_layers(
                     &defaults.home,
                     &spec_file,
                     &spec_dir,
@@ -3702,7 +3714,8 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::DiskStall { ns, .. }
         | NetEvent::DiskUnstall { ns, .. }
         | NetEvent::DiskError { ns, .. }
-        | NetEvent::FilesMounted { ns, .. } => *ns,
+        | NetEvent::FilesMounted { ns, .. }
+        | NetEvent::RootfsMounted { ns, .. } => *ns,
     }
 }
 
@@ -3727,7 +3740,8 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::DiskStall { node: n, .. }
         | NetEvent::DiskUnstall { node: n, .. }
         | NetEvent::DiskError { node: n, .. }
-        | NetEvent::FilesMounted { node: n, .. } => *n == node,
+        | NetEvent::FilesMounted { node: n, .. }
+        | NetEvent::RootfsMounted { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

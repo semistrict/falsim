@@ -208,6 +208,8 @@ impl SpecExt for Spec {
             virtio_fs_bundle: None,
             virtio_fs_bundle_hash: None,
             virtio_fs_bundles_dir: None,
+            virtio_fs_rootfs_layers: Vec::new(),
+            virtio_fs_layers_dir: None,
         })
     }
 }
@@ -3364,6 +3366,7 @@ pub(crate) mod tests {
                 net: None,
                 disk_mount: None,
                 root_blk: false,
+                virtio_rootfs: false,
                 virtio_mounts: Vec::new(),
                 ebpf: Vec::new(),
             },

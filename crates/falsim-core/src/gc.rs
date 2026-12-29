@@ -174,7 +174,12 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     let assets = scan_live_assets(home, true)?;
     let images = unused_images_with_used(home, &assets.used_images)?;
     let source_caches = orphan_source_caches(home)?;
-    let leftovers = leftovers(home, &assets.used_images, &assets.used_bundles)?;
+    let leftovers = leftovers(
+        home,
+        &assets.used_images,
+        &assets.used_bundles,
+        &assets.used_layers,
+    )?;
     let store_act = match act {
         Act::DryRun => falsim_store::Act::DryRun,
         Act::Remove => falsim_store::Act::Remove,
@@ -245,6 +250,7 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
 struct LiveAssets {
     used_images: HashSet<(u64, u64)>,
     used_bundles: HashSet<[u8; 32]>,
+    used_layers: HashSet<[u8; 32]>,
     live_pages: PageSet,
     unreadable_keyframes: usize,
 }
@@ -306,6 +312,7 @@ fn format_scan_issues(issues: Vec<ScanIssue>) -> anyhow::Error {
 fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut named: HashSet<PathBuf> = HashSet::new();
     let mut used_bundles: HashSet<[u8; 32]> = HashSet::new();
+    let mut used_layers: HashSet<[u8; 32]> = HashSet::new();
     let mut live_pages = PageSet::default();
     let mut issues: Vec<ScanIssue> = Vec::new();
 
@@ -333,9 +340,10 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     cdirs.sort();
     for dir in cdirs {
         match scan_cluster_dir_assets(&dir, Some(home)) {
-            Ok((hashes, images, bundles)) => {
+            Ok((hashes, images, bundles, layers)) => {
                 named.extend(images);
                 used_bundles.extend(bundles);
+                used_layers.extend(layers);
                 if collect_pages {
                     live_pages.extend(hashes);
                 }
@@ -387,9 +395,10 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
                 snap_path.display()
             )
         }) {
-            Ok((hashes, images, bundles)) => {
+            Ok((hashes, images, bundles, layers)) => {
                 named.extend(images);
                 used_bundles.extend(bundles);
+                used_layers.extend(layers);
                 if collect_pages {
                     live_pages.extend(hashes);
                 }
@@ -437,10 +446,21 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
             )
         })?;
     }
+    // Validate every referenced live OCI `.flayer` fail-closed before deleting anything.
+    for hash in &used_layers {
+        let path = crate::oci_layers::layer_path(home, hash);
+        crate::oci_layers::validate_layer_file(&path, Some(*hash)).with_context(|| {
+            format!(
+                "validating referenced virtio-fs OCI layer {} before gc",
+                path.display()
+            )
+        })?;
+    }
 
     Ok(LiveAssets {
         used_images,
         used_bundles,
+        used_layers,
         live_pages,
         unreadable_keyframes: 0,
     })
@@ -632,6 +652,7 @@ fn leftovers(
     home: &Home,
     used_images: &HashSet<(u64, u64)>,
     used_bundles: &HashSet<[u8; 32]>,
+    used_layers: &HashSet<[u8; 32]>,
 ) -> Result<Vec<Leftover>> {
     let mut found = Vec::new();
 
@@ -687,7 +708,7 @@ fn leftovers(
 
     // Stale OCI staging directories and orphaned OCI metadata under
     // `$FALSIM_HOME/cache/oci/`.
-    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images, alive)? {
+    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images, used_layers, alive)? {
         found.push(Leftover { path, bytes });
     }
 
@@ -695,6 +716,29 @@ fn leftovers(
     // `$FALSIM_HOME/bundles/`.
     for (path, hash_opt, bytes) in crate::files_bundle::list_stored_bundles(home)? {
         let keep = hash_opt.is_some_and(|h| used_bundles.contains(&h));
+        if !keep {
+            found.push(Leftover { path, bytes });
+        }
+    }
+
+    // Unreferenced content-addressed `virtio-fs` OCI `.flayer` files under
+    // `$FALSIM_HOME/layers/`.
+    for (path, hash_opt, bytes) in crate::oci_layers::list_stored_layers(home)? {
+        let keep = hash_opt.is_some_and(|h| used_layers.contains(&h));
+        if !keep {
+            found.push(Leftover { path, bytes });
+        }
+    }
+
+    // Orphaned pre-merged `.fstack` index files under `$FALSIM_HOME/layers/.stacks/`.
+    for (path, layers_opt, bytes) in crate::oci_layers::list_stored_stacks(home)? {
+        if let Some(pid) = crate::image::temp_writer(&path)
+            && alive(pid)
+        {
+            continue;
+        }
+        let keep = layers_opt
+            .is_some_and(|ls| !ls.is_empty() && ls.iter().all(|h| used_layers.contains(h)));
         if !keep {
             found.push(Leftover { path, bytes });
         }
@@ -1045,6 +1089,7 @@ pub(crate) fn scan_cluster_dir_assets(
     let nodes_dir = dir.join(falsim_trace::cluster::CLUSTER_NODES_DIR);
     let mut images = Vec::new();
     let mut bundles = Vec::new();
+    let mut layers = Vec::new();
     match fs::read_dir(&nodes_dir) {
         Ok(entries) => {
             for entry in entries {
@@ -1060,15 +1105,16 @@ pub(crate) fn scan_cluster_dir_assets(
     let manifest_path = dir.join(falsim_trace::cluster::CLUSTER_MANIFEST);
     match fs::read(&manifest_path) {
         Ok(bytes) => {
-            let (m_images, m_bundles) =
+            let (m_images, m_bundles, m_layers) =
                 crate::cluster::extract_cluster_manifest_assets(&bytes).with_context(|| {
                     format!(
-                        "{} does not say which images or bundles the cluster uses; remove the cluster or the file",
+                        "{} does not say which images, bundles, or layers the cluster uses; remove the cluster or the file",
                         manifest_path.display()
                     )
                 })?;
             images.extend(m_images);
             bundles.extend(m_bundles);
+            layers.extend(m_layers);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -1081,22 +1127,29 @@ pub(crate) fn scan_cluster_dir_assets(
             let reader = falsim_trace::net_log::NetLogReader::new(file)
                 .with_context(|| format!("reading {}", net_log_path.display()))?;
             for ev in reader {
-                if let falsim_trace::net_log::NetEvent::FilesMounted { bundle_hash, .. } = ev? {
-                    bundles.push(bundle_hash);
+                match ev? {
+                    falsim_trace::net_log::NetEvent::FilesMounted { bundle_hash, .. } => {
+                        bundles.push(bundle_hash);
+                    }
+                    falsim_trace::net_log::NetEvent::RootfsMounted { layer_hashes, .. } => {
+                        layers.extend_from_slice(&layer_hashes);
+                    }
+                    _ => {}
                 }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("opening {}", net_log_path.display())),
     }
-    // Also mark any `disk.base_image` and `.fbundle` referenced directly inside
-    // recorded `.ckf` keyframes while validating RAM chains and virtio-fs
-    // extensions against `cluster.json`.
-    let (hashes, ckf_images, ckf_bundles) =
+    // Also mark any `disk.base_image`, `.fbundle`, and `.flayer` referenced
+    // directly inside recorded `.ckf` keyframes while validating RAM chains and
+    // virtio-fs extensions against `cluster.json`.
+    let (hashes, ckf_images, ckf_bundles, ckf_layers) =
         crate::cluster::scan_cluster_dir_keyframes(dir, home)?;
     images.extend(ckf_images);
     bundles.extend(ckf_bundles);
-    Ok((hashes, images, bundles))
+    layers.extend(ckf_layers);
+    Ok((hashes, images, bundles, layers))
 }
 
 #[cfg(test)]
@@ -1727,6 +1780,8 @@ mod tests {
                 coverage_carry: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_prior_rootfs_read_set: falsim_vmm::oci_layer::RootfsReadSet::default(),
             }],
             switch_config: None,
             node_schedules: Vec::new(),
@@ -1970,6 +2025,8 @@ mod tests {
                     coverage_carry: None,
                     virtio_fs_bundle_hash: None,
                     virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
+                    virtio_fs_rootfs_layers: Vec::new(),
+                    virtio_fs_prior_rootfs_read_set: falsim_vmm::oci_layer::RootfsReadSet::default(),
                 }],
                 switch_config: None,
                 node_schedules: Vec::new(),
@@ -2214,6 +2271,100 @@ mod tests {
             "gc must fail closed on malformed network_json in cluster.json"
         );
         assert!(orphan_img.exists(), "orphan image must survive failed gc");
+        let _ = fs::remove_dir_all(h.root());
+    }
+
+    #[test]
+    fn gc_retains_live_oci_layers_and_fstacks_sweeps_orphans_and_fails_closed() {
+        use falsim_vmm::oci_layer::{
+            OciLayerEntry, OciLayerEntryKind, OciLayerManifest, StackedRootfsTree,
+            compute_rootfs_stack_hash, encode_layer_bytes, format_layer_hash, layer_path_in_dir,
+            stack_cache_path,
+        };
+
+        let h = home("gc-oci-layers");
+        fs::create_dir_all(h.layers()).unwrap();
+
+        let mk_layer_on_disk = |path: &str, body: &[u8]| {
+            let (bytes, hash) = encode_layer_bytes(
+                &OciLayerManifest {
+                    entries: vec![OciLayerEntry {
+                        path: path.into(),
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o644,
+                        kind: OciLayerEntryKind::File {
+                            size: body.len() as u64,
+                            content_hash: *blake3::hash(body).as_bytes(),
+                            data_offset: 0,
+                        },
+                        xattrs: Vec::new(),
+                    }],
+                },
+                body,
+            )
+            .unwrap();
+            let lp = layer_path_in_dir(&h.layers(), &hash);
+            fs::write(&lp, &bytes).unwrap();
+            (hash, lp)
+        };
+
+        let (live_hash, live_path) = mk_layer_on_disk("etc/live", b"live-layer");
+        let (orphan_hash, orphan_path) = mk_layer_on_disk("etc/orphan", b"orphan-layer");
+
+        // Build both live and orphan `.fstack` caches on disk.
+        let _live_tree = StackedRootfsTree::load_from_dir(&h.layers(), &[live_hash]).unwrap();
+        let _orphan_tree =
+            StackedRootfsTree::load_from_dir(&h.layers(), &[orphan_hash]).unwrap();
+        let live_fstack = stack_cache_path(&h.layers(), &compute_rootfs_stack_hash(&[live_hash]));
+        let orphan_fstack =
+            stack_cache_path(&h.layers(), &compute_rootfs_stack_hash(&[orphan_hash]));
+        assert!(live_fstack.exists());
+        assert!(orphan_fstack.exists());
+
+        // Live cluster referencing `live_hash`.
+        let cdir = h.clusters().join("bbbb000000000001");
+        fs::create_dir_all(&cdir).unwrap();
+        let mut manifest = crate::cluster_session::test_cluster_manifest(&["n1"]);
+        manifest.nodes[0].spec.image = None;
+        manifest.nodes[0].spec.job.virtio_rootfs = true;
+        manifest.nodes[0].rootfs_layers = vec![format_layer_hash(&live_hash)];
+        fs::write(
+            cdir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // GC sweeps unreferenced orphan `.flayer` + `.fstack` and preserves live ones.
+        let removed = collect(&h, Act::Remove).unwrap();
+        assert!(removed.leftover_bytes() > 0);
+        assert!(live_path.exists(), "live .flayer must be retained");
+        assert!(live_fstack.exists(), "live .fstack must be retained");
+        assert!(!orphan_path.exists(), "orphan .flayer must be swept");
+        assert!(!orphan_fstack.exists(), "orphan .fstack must be swept");
+
+        // Corrupt 1 byte in `live_path`: GC must fail closed and leave unrelated orphans untouched.
+        let unrelated = h.images().join("keep-on-error.erofs");
+        fs::create_dir_all(h.images()).unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+        let mut corrupt = fs::read(&live_path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0x01;
+        fs::write(&live_path, &corrupt).unwrap();
+        assert!(
+            collect(&h, Act::Remove).is_err(),
+            "gc must fail closed when a live .flayer is corrupted"
+        );
+        assert!(unrelated.exists(), "unrelated image must survive failed gc");
+
+        // Missing `live_path`: GC must also fail closed.
+        fs::remove_file(&live_path).unwrap();
+        assert!(
+            collect(&h, Act::Remove).is_err(),
+            "gc must fail closed when a live .flayer is missing"
+        );
+        assert!(unrelated.exists());
+
         let _ = fs::remove_dir_all(h.root());
     }
 }

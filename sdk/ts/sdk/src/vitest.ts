@@ -504,9 +504,14 @@ function hashExplicitMountContents(
   }
 }
 
+function ociRootfsUsesVirtioFs(): boolean {
+  const raw = (process.env.FALSIM_OCI_ROOTFS ?? "").trim().toLowerCase();
+  return !["erofs", "0", "false", "off", "no"].includes(raw);
+}
+
 function collectComposeInputPaths(
   composePath: string,
-  opts: { skipReadOnlyDirMounts?: boolean } = {},
+  opts: { skipReadOnlyDirMounts?: boolean; skipVirtioFsBuilds?: boolean } = {},
 ): {
   paths: string[];
   envVars: Record<string, string>;
@@ -566,13 +571,15 @@ function collectComposeInputPaths(
           }
         }
       }
-      if (typeof svc.build === "string") {
-        paths.add(path.resolve(baseDir, svc.build));
-      } else if (svc.build && typeof svc.build === "object") {
-        const ctxDir = path.resolve(baseDir, svc.build.context ?? ".");
-        paths.add(ctxDir);
-        if (typeof svc.build.dockerfile === "string") {
-          paths.add(path.resolve(ctxDir, svc.build.dockerfile));
+      if (!opts.skipVirtioFsBuilds) {
+        if (typeof svc.build === "string") {
+          paths.add(path.resolve(baseDir, svc.build));
+        } else if (svc.build && typeof svc.build === "object") {
+          const ctxDir = path.resolve(baseDir, svc.build.context ?? ".");
+          paths.add(ctxDir);
+          if (typeof svc.build.dockerfile === "string") {
+            paths.add(path.resolve(ctxDir, svc.build.dockerfile));
+          }
         }
       }
       if (typeof svc.env_file === "string") {
@@ -763,6 +770,7 @@ export function resolveSnapshotCacheSpec(
         FALSIM_SWCOUNT: process.env.FALSIM_SWCOUNT ?? "",
         FALSIM_KERNEL: process.env.FALSIM_KERNEL ?? "",
         FALSIM_INITRD: process.env.FALSIM_INITRD ?? "",
+        FALSIM_OCI_ROOTFS: ociRootfsUsesVirtioFs() ? "virtiofs" : "erofs",
       },
     }),
   );
@@ -772,6 +780,7 @@ export function resolveSnapshotCacheSpec(
     const absCompose = path.resolve(composeInputPath(def.compose));
     const composeInputs = collectComposeInputPaths(absCompose, {
       skipReadOnlyDirMounts: Boolean(extraOpts.readSetValidated),
+      skipVirtioFsBuilds: Boolean(extraOpts.readSetValidated) && ociRootfsUsesVirtioFs(),
     });
     for (const inputPath of composeInputs.paths) {
       hashPathInto(hash, inputPath, path.relative(path.dirname(absCompose), inputPath) || ".");

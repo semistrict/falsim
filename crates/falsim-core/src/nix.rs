@@ -636,6 +636,7 @@ impl Build {
             net: None,
             disk_mount: None,
             root_blk: false,
+            virtio_rootfs: false,
             virtio_mounts: Vec::new(),
             ebpf: Vec::new(),
         }

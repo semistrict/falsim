@@ -187,6 +187,12 @@ pub enum FaultKind {
     /// Attaches or replaces the immutable content-addressed read-only
     /// `virtio-fs` `/files` bundle on `node` at this exact cluster step.
     MountFiles { node: usize, bundle_hash: [u8; 32] },
+    /// Replaces the immutable content-addressed read-only `virtio-fs` `/rootfs`
+    /// OCI layer stack on `node` at this exact cluster step.
+    MountRootfs {
+        node: usize,
+        layer_hashes: Vec<[u8; 32]>,
+    },
 }
 
 fn default_branch_fault_window() -> std::ops::Range<u64> {
@@ -521,6 +527,9 @@ pub enum FaultAction {
     /// Attach or replace `node`'s immutable read-only `virtio-fs` `/files`
     /// bundle identified by `bundle_hash`.
     MountFiles(usize, [u8; 32]),
+    /// Replace `node`'s immutable read-only `virtio-fs` `/rootfs` OCI layer
+    /// stack identified by ordered `layer_hashes`.
+    MountRootfs(usize, Vec<[u8; 32]>),
 }
 
 impl FaultAction {
@@ -538,7 +547,8 @@ impl FaultAction {
             FaultAction::Buggify
             | FaultAction::EdgePause
             | FaultAction::VsockResponse(_, _, _)
-            | FaultAction::MountFiles(_, _) => None,
+            | FaultAction::MountFiles(_, _)
+            | FaultAction::MountRootfs(_, _) => None,
         }
     }
 }
@@ -2851,6 +2861,14 @@ impl NetSwitch {
                     // commits `FaultAction::MountFiles` so failed mounts never
                     // pollute `network.bin` (#8635).
                     actions.push(FaultAction::MountFiles(*node, *bundle_hash));
+                }
+            }
+            FaultKind::MountRootfs { node, layer_hashes } => {
+                if *node < self.config.node_count {
+                    // `NetEvent::RootfsMounted` is emitted only after the worker
+                    // commits `FaultAction::MountRootfs` so failed mounts never
+                    // pollute `network.bin`.
+                    actions.push(FaultAction::MountRootfs(*node, layer_hashes.clone()));
                 }
             }
             FaultKind::SetDiskFaults { node, faults } => {

@@ -2705,6 +2705,7 @@ fn prepare_image(
         net: None,
         disk_mount: None,
         root_blk,
+        virtio_rootfs: false,
         virtio_mounts: Vec::new(),
         ebpf: Vec::new(),
     };
@@ -2729,12 +2730,14 @@ fn prepare_oci_workload(
     }
     let cwd_host = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let arch = falsim_core::oci::default_guest_arch();
-    let resolved = if let Some(img_ref) = args.image.as_deref() {
-        falsim_core::oci::resolve_oci_image(home, img_ref, &cwd_host, arch)?
-    } else {
-        let build_spec = docker_build_spec_from_args(args, &cwd_host)?;
-        falsim_core::oci::build_and_resolve_dockerfile(home, &build_spec, None, &cwd_host, arch)?
-    };
+    let resolved = falsim_core::oci_layers::with_erofs_mode(|| {
+        if let Some(img_ref) = args.image.as_deref() {
+            falsim_core::oci::resolve_oci_image(home, img_ref, &cwd_host, arch)
+        } else {
+            let build_spec = docker_build_spec_from_args(args, &cwd_host)?;
+            falsim_core::oci::build_and_resolve_dockerfile(home, &build_spec, None, &cwd_host, arch)
+        }
+    })?;
 
     let entrypoint = match args.entrypoint.as_deref() {
         Some(raw) if raw.trim().is_empty() => Some(Vec::new()),
@@ -2787,6 +2790,7 @@ fn prepare_oci_workload(
         net: None,
         disk_mount: None,
         root_blk: false,
+        virtio_rootfs: false,
         virtio_mounts: Vec::new(),
         ebpf: Vec::new(),
     };
@@ -2955,6 +2959,7 @@ fn prepare_store_command(
         net: None,
         disk_mount: None,
         root_blk: false,
+        virtio_rootfs: false,
         virtio_mounts: Vec::new(),
         ebpf: Vec::new(),
     };

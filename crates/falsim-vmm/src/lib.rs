@@ -16,6 +16,7 @@ pub mod checkpoint;
 pub mod cluster;
 pub mod control;
 pub mod coverage;
+pub mod oci_layer;
 pub mod syscall_names;
 pub mod virtio_blk;
 pub mod virtio_console;
@@ -938,6 +939,13 @@ pub struct Config {
     /// used during `FaultKind::MountFiles` and snapshot restore.
     #[serde(default)]
     pub virtio_fs_bundles_dir: Option<PathBuf>,
+    /// Ordered bottom-to-top content-addressed `.flayer` hashes backing a
+    /// stacked OCI container rootfs served at `virtio-fs` `/rootfs`.
+    #[serde(default)]
+    pub virtio_fs_rootfs_layers: Vec<[u8; 32]>,
+    /// Directory storing content-addressed `.flayer` files (`<home>/layers`).
+    #[serde(default)]
+    pub virtio_fs_layers_dir: Option<PathBuf>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1325,6 +1333,7 @@ pub struct Machine {
     pub(crate) interrupt: std::sync::Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<virtio_fs::VirtioFs>,
     pub(crate) virtio_fs_bundles_dir: Option<PathBuf>,
+    pub(crate) virtio_fs_layers_dir: Option<PathBuf>,
     pub(crate) virtio_vsock: Option<virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<virtio_gpu::VirtioGpu>,
@@ -1723,13 +1732,15 @@ impl Machine {
             .then_some(())
             .and(top.coverage)
             .map(|(info, _)| {
-                virtio_fs::init_from_config(
+                virtio_fs::init_from_config_with_rootfs(
                     info.addr,
                     u64::from(info.size),
                     config.virtio_fs_files,
                     config.virtio_fs_bundle.as_deref(),
                     config.virtio_fs_bundle_hash,
                     config.virtio_fs_bundles_dir.as_deref(),
+                    &config.virtio_fs_rootfs_layers,
+                    config.virtio_fs_layers_dir.as_deref(),
                 )
             })
             .transpose()?;
@@ -1874,6 +1885,7 @@ impl Machine {
             interrupt: interrupt::Shared::new(immediate_exit),
             virtio_fs,
             virtio_fs_bundles_dir: config.virtio_fs_bundles_dir.clone(),
+            virtio_fs_layers_dir: config.virtio_fs_layers_dir.clone(),
             virtio_vsock,
             virtio_net,
             virtio_gpu,
@@ -4238,6 +4250,36 @@ impl Machine {
         self.virtio_fs
             .as_ref()
             .and_then(|vfs| vfs.mounted_bundle_hash())
+    }
+
+    /// Replaces the stacked OCI `/rootfs` tree on this VM from content-addressed
+    /// `.flayer` files under `layers_dir`.
+    pub fn mount_virtio_fs_rootfs(
+        &mut self,
+        layers_dir: &std::path::Path,
+        layer_hashes: &[[u8; 32]],
+    ) -> Result<()> {
+        let Some(vfs) = self.virtio_fs.as_mut() else {
+            bail!("mount_virtio_fs_rootfs requires a virtio-fs device");
+        };
+        let tree = oci_layer::StackedRootfsTree::load_from_dir(layers_dir, layer_hashes)?;
+        vfs.attach_rootfs(tree)?;
+        Ok(())
+    }
+
+    /// Returns the deterministic FUSE read set observed on `/rootfs`, if any.
+    pub fn virtio_fs_rootfs_read_set(&self) -> Option<oci_layer::RootfsReadSet> {
+        self.virtio_fs
+            .as_ref()
+            .filter(|vfs| vfs.rootfs_enabled())
+            .map(|vfs| vfs.rootfs_read_set().clone())
+    }
+
+    /// Returns the active stacked OCI `.flayer` hashes on `/rootfs`, if any.
+    pub fn virtio_fs_rootfs_layers(&self) -> Option<Vec<[u8; 32]>> {
+        self.virtio_fs
+            .as_ref()
+            .and_then(|vfs| vfs.mounted_rootfs_layers().map(ToOwned::to_owned))
     }
 
     /// Maps `image` into the extras slot, for a fork: the VM sees it as the
@@ -6637,6 +6679,8 @@ mod machine_tests {
             virtio_fs_bundle: None,
             virtio_fs_bundle_hash: None,
             virtio_fs_bundles_dir: None,
+            virtio_fs_rootfs_layers: Vec::new(),
+            virtio_fs_layers_dir: None,
         }
     }
 

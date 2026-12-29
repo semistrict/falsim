@@ -145,10 +145,18 @@ impl Home {
     }
 
     /// Cached OCI/Docker image config metadata and tag-to-digest mappings
-    /// (the packed EROFS roots themselves live in [`Self::images`] so
-    /// `falsim gc` sweeps unused images automatically).
+    /// (the packed EROFS roots themselves live in [`Self::images`] and stacked
+    /// OCI `.flayer` files live in [`Self::layers`] so `falsim gc` sweeps
+    /// unused images and layers automatically).
     pub fn oci_cache(&self) -> PathBuf {
         self.root.join("cache").join("oci")
+    }
+
+    /// Content-addressed immutable OCI `.flayer` files served over `virtio-fs`
+    /// `/rootfs` (swept by `falsim gc` when unreferenced by manifests,
+    /// keyframes, or snapshots).
+    pub fn layers(&self) -> PathBuf {
+        self.root.join("layers")
     }
 
     /// The kernel, initramfs and image of each imported replayable run,

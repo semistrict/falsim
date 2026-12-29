@@ -475,6 +475,12 @@ pub struct Job {
     /// with no `virtio-fs` mounts so legacy job JSON stays unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub virtio_mounts: Vec<JobVirtioMount>,
+    /// When `true`, the read-only container root filesystem is served from
+    /// `virtio-fs` at `/dev/.falsim-fs/rootfs` (stacked OCI layers) instead of
+    /// `/dev/pmem0` or `virtio-blk`. Absent when `false` so legacy job JSON
+    /// stays byte-for-byte unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtio_rootfs: bool,
     /// Compiled eBPF ELF64 objects staged in the initramfs that `falsim-init`
     /// loads and attaches before starting the job. Omitted when empty so
     /// legacy jobs and run IDs stay byte-for-byte identical.
@@ -1341,6 +1347,7 @@ mod tests {
             disk_mount: None,
             root_blk: false,
             virtio_mounts: Vec::new(),
+            virtio_rootfs: false,
             ebpf: Vec::new(),
         }
     }

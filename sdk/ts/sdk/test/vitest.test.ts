@@ -299,6 +299,44 @@ describe("falsim/vitest helpers", () => {
     expect(strict1?.key).not.toBe(strict2?.key);
     expect(readSet1?.key).toBe(readSet2?.key);
 
+    // `FALSIM_OCI_ROOTFS` isolates EROFS vs virtiofs cache keys, and under
+    // virtiofs + `readSetValidated: true`, `build:` Dockerfile context edits
+    // keep the outer stage key stable so `RootfsReadSet` can decide soundness.
+    const buildDir = path.join(dir, "img");
+    fs.mkdirSync(buildDir, { recursive: true });
+    const dfPath = path.join(buildDir, "Dockerfile");
+    fs.writeFileSync(dfPath, "FROM alpine:3.21\nRUN echo v1 > /tag\n");
+    const buildCompose = path.join(dir, "build.compose.yaml");
+    fs.writeFileSync(buildCompose, "services:\n  app:\n    build: ./img\n");
+    const buildDef = { compose: buildCompose } as never;
+    const prevOciRootfs = process.env.FALSIM_OCI_ROOTFS;
+    try {
+      delete process.env.FALSIM_OCI_ROOTFS;
+      const vfs1 = resolveSnapshotCacheSpec(buildDef, [], { dir: cacheDir }, false, {
+        readSetValidated: true,
+      });
+      process.env.FALSIM_OCI_ROOTFS = "erofs";
+      const erofs1 = resolveSnapshotCacheSpec(buildDef, [], { dir: cacheDir }, false, {
+        readSetValidated: true,
+      });
+      expect(vfs1?.key).not.toBe(erofs1?.key);
+
+      fs.writeFileSync(dfPath, "FROM alpine:3.21\nRUN echo v2 > /tag\n");
+      delete process.env.FALSIM_OCI_ROOTFS;
+      const vfs2 = resolveSnapshotCacheSpec(buildDef, [], { dir: cacheDir }, false, {
+        readSetValidated: true,
+      });
+      process.env.FALSIM_OCI_ROOTFS = "erofs";
+      const erofs2 = resolveSnapshotCacheSpec(buildDef, [], { dir: cacheDir }, false, {
+        readSetValidated: true,
+      });
+      expect(vfs1?.key).toBe(vfs2?.key);
+      expect(erofs1?.key).not.toBe(erofs2?.key);
+    } finally {
+      if (prevOciRootfs === undefined) delete process.env.FALSIM_OCI_ROOTFS;
+      else process.env.FALSIM_OCI_ROOTFS = prevOciRootfs;
+    }
+
     // Non-fork `ready()` snapshots MUST also hash explicit `x-falsim.mounts`
     // and programmatic `node.mounts` / `services[s].mounts` contents (#8644).
     const xFalsimCompose = path.join(dir, "x-falsim.compose.yaml");

@@ -796,9 +796,10 @@ impl Machine {
         // Stage and validate any virtio-fs `/files` bundle BEFORE mutating
         // vCPU registers or hypervisor DAX memslots (stage-then-commit).
         let staged_vfs = if self.virtio_fs.is_some() {
-            crate::virtio_fs::stage_live_from_snapshot(
+            crate::virtio_fs::stage_live_from_snapshot_with_layers(
                 devices.virtio.fs.as_ref(),
                 self.virtio_fs_bundles_dir.as_deref(),
+                self.virtio_fs_layers_dir.as_deref(),
             )?
         } else {
             None

@@ -36,6 +36,7 @@ pub mod link_map;
 pub mod maps;
 pub mod nix;
 pub mod oci;
+pub mod oci_layers;
 pub mod pmu;
 pub mod progress;
 pub mod prune;

@@ -14,6 +14,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::Mapping;
+use crate::oci_layer::{
+    FUSE_ROOTFS_ID, RootfsObservedPath, RootfsReadSet, StackedRootfsTree,
+};
 use crate::virtio_mmio::{
     INT_VRING, REG_CONFIG_BASE, REG_CONFIG_GENERATION, REG_DEVICE_FEATURES,
     REG_DEVICE_FEATURES_SEL, REG_DEVICE_ID, REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL,
@@ -34,8 +37,10 @@ const QUEUE_NUM_MAX: u32 = 64;
 
 /// Maximum readable bytes in a single FUSE request descriptor chain.
 const MAX_FUSE_REQ_BYTES: usize = 64 * 1024;
-/// Maximum payload bytes returned by a single `FUSE_READ` / `FUSE_READDIR`.
-const MAX_FUSE_READ_BYTES: usize = 128 * 1024;
+/// Maximum payload bytes returned by a single `FUSE_READ` / `FUSE_READDIR` / `FUSE_READDIRPLUS`.
+const MAX_FUSE_READ_BYTES: usize = 1024 * 1024;
+/// Maximum pages per FUSE request advertised in `FUSE_INIT` (256 * 4 KiB = 1 MiB).
+const MAX_FUSE_PAGES: u16 = 256;
 /// Maximum descriptors processed per queue kick.
 const MAX_KICK_REQS: usize = 256;
 /// Maximum simultaneously open file handles (shared across `/cov` and `/files`).
@@ -55,6 +60,10 @@ const FUSE_ROOT_ID: u64 = 1;
 const FUSE_COV_ID: u64 = 2;
 /// Fixed inode ID for the read-only `/files` directory under `/`.
 pub const FUSE_FILES_ID: u64 = 3;
+/// Base inode ID for path-derived entries under `/files/...` (`[1 << 52, 1 << 53)`),
+/// keeping `/files` inodes strictly disjoint from sequential `/rootfs` inodes
+/// (`4 .. 1 << 52`) while staying inside IEEE-754 safe integer range.
+pub const FUSE_FILES_INO_BASE: u64 = 1u64 << 52;
 
 const FUSE_LOOKUP: u32 = 1;
 const FUSE_FORGET: u32 = 2;
@@ -74,19 +83,39 @@ const FUSE_WRITE: u32 = 16;
 const FUSE_STATFS: u32 = 17;
 const FUSE_RELEASE: u32 = 18;
 const FUSE_SETXATTR: u32 = 21;
+const FUSE_GETXATTR: u32 = 22;
+const FUSE_LISTXATTR: u32 = 23;
 const FUSE_REMOVEXATTR: u32 = 24;
 const FUSE_FLUSH: u32 = 25;
 const FUSE_INIT: u32 = 26;
 const FUSE_OPENDIR: u32 = 27;
 const FUSE_READDIR: u32 = 28;
 const FUSE_RELEASEDIR: u32 = 29;
+const FUSE_ACCESS: u32 = 34;
 const FUSE_CREATE: u32 = 35;
 const FUSE_FALLOCATE: u32 = 43;
+const FUSE_READDIRPLUS: u32 = 44;
 const FUSE_RENAME2: u32 = 45;
 const FUSE_COPY_FILE_RANGE: u32 = 47;
 const FUSE_SETUPMAPPING: u32 = 48;
 const FUSE_REMOVEMAPPING: u32 = 49;
 
+/// `FUSE_ASYNC_READ` (`include/uapi/linux/fuse.h`): enables asynchronous readahead.
+const FUSE_ASYNC_READ: u32 = 1 << 0;
+/// `FUSE_DO_READDIRPLUS` (`include/uapi/linux/fuse.h`): enables `FUSE_READDIRPLUS`.
+const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
+/// `FUSE_READDIRPLUS_AUTO`: let kernel adaptively choose `READDIRPLUS` vs `READDIR`.
+const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
+/// `FUSE_NO_OPEN_SUPPORT`: kernel handles `-ENOSYS` on `FUSE_OPEN` by skipping
+/// `OPEN`/`RELEASE` and keeping page cache (`FOPEN_KEEP_CACHE`).
+const FUSE_NO_OPEN_SUPPORT: u32 = 1 << 17;
+/// `FUSE_MAX_PAGES`: honors `fuse_init_out.max_pages` (up to 256 pages = 1 MiB).
+const FUSE_MAX_PAGES: u32 = 1 << 22;
+/// `FUSE_CACHE_SYMLINKS`: cache immutable `FUSE_READLINK` replies in kernel page cache.
+const FUSE_CACHE_SYMLINKS: u32 = 1 << 23;
+/// `FUSE_NO_OPENDIR_SUPPORT`: kernel handles `-ENOSYS` on `FUSE_OPENDIR` by
+/// skipping `OPENDIR`/`RELEASEDIR`.
+const FUSE_NO_OPENDIR_SUPPORT: u32 = 1 << 24;
 /// `FUSE_INIT_EXT` (`include/uapi/linux/fuse.h`): enables `flags2` in
 /// `fuse_init_in` / `fuse_init_out`.
 const FUSE_INIT_EXT: u32 = 1 << 30;
@@ -129,14 +158,15 @@ const EINVAL: i32 = 22;
 const EMFILE: i32 = 24;
 const ENOSPC: i32 = 28;
 const EROFS: i32 = 30;
+const ERANGE: i32 = 34;
 const ENOSYS: i32 = 38;
+const ENODATA: i32 = 61;
 const EOPNOTSUPP: i32 = 95;
 
 /// Deterministic path-derived FUSE inode number for a normalized relative path
-/// under `/files` (`""` maps to [`FUSE_FILES_ID`]; non-empty paths map to
-/// values `>= 4`). Because inode numbers depend only on the normalized path,
-/// swapping bundles across snapshot restores keeps every cached parent
-/// directory inode stable in the guest Linux dcache/icache.
+/// under `/files` (`""` maps to [`FUSE_FILES_ID`]; non-empty paths map into
+/// `[FUSE_FILES_INO_BASE, 2 * FUSE_FILES_INO_BASE)` so they never collide with
+/// sequential `/rootfs` inodes).
 pub fn path_inode(rel_path: &str) -> u64 {
     if rel_path.is_empty() {
         return FUSE_FILES_ID;
@@ -146,7 +176,17 @@ pub fn path_inode(rel_path: &str) -> u64 {
     h.update(rel_path.as_bytes());
     let digest = h.finalize();
     let raw = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"));
-    if raw < 4 { raw + 4 } else { raw }
+    FUSE_FILES_INO_BASE | (raw & (FUSE_FILES_INO_BASE - 1))
+}
+
+#[inline]
+fn is_files_ino(ino: u64) -> bool {
+    ino == FUSE_FILES_ID || ino >= FUSE_FILES_INO_BASE
+}
+
+#[inline]
+fn is_rootfs_ino(ino: u64) -> bool {
+    (FUSE_ROOTFS_ID..FUSE_FILES_INO_BASE).contains(&ino)
 }
 
 /// Entry kind stored in an immutable [`MountedFilesTree`].
@@ -847,6 +887,34 @@ pub fn init_from_config(
     bundle_hash: Option<[u8; 32]>,
     bundles_dir: Option<&Path>,
 ) -> Result<VirtioFs> {
+    init_from_config_with_rootfs(
+        cov_addr,
+        cov_size,
+        files_enabled,
+        bundle_path,
+        bundle_hash,
+        bundles_dir,
+        &[],
+        None,
+    )
+}
+
+/// Extended platform-neutral constructor that also attaches stacked OCI rootfs
+/// layers under `/rootfs` when `rootfs_layers` is non-empty.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "platform-neutral VirtioFs constructor shared across x86 KVM, arm64 KVM, and macOS HVF"
+)]
+pub fn init_from_config_with_rootfs(
+    cov_addr: u64,
+    cov_size: u64,
+    files_enabled: bool,
+    bundle_path: Option<&Path>,
+    bundle_hash: Option<[u8; 32]>,
+    bundles_dir: Option<&Path>,
+    rootfs_layers: &[[u8; 32]],
+    layers_dir: Option<&Path>,
+) -> Result<VirtioFs> {
     let tree = match (bundle_path, bundle_hash) {
         (Some(path), expected) => Some(load_bundle_file(path, expected)?),
         (None, Some(hash)) => {
@@ -861,6 +929,17 @@ pub fn init_from_config(
     let mut vfs = VirtioFs::new(cov_addr, cov_size);
     if files_enabled || tree.is_some() {
         vfs.enable_files(tree);
+    }
+    if !rootfs_layers.is_empty() {
+        let resolved_layers_dir = match layers_dir {
+            Some(d) => d.to_path_buf(),
+            None => bundles_dir
+                .and_then(|b| b.parent())
+                .map(|home| home.join("layers"))
+                .context("virtio_fs_rootfs_layers set without virtio_fs_layers_dir")?,
+        };
+        let rootfs_tree = StackedRootfsTree::load_from_dir(&resolved_layers_dir, rootfs_layers)?;
+        vfs.enable_rootfs(rootfs_tree);
     }
     Ok(vfs)
 }
@@ -959,12 +1038,81 @@ pub fn validate_files_state(
     Ok(())
 }
 
+/// Out-of-band snapshot state for `VirtioFs` `/rootfs` (stacked OCI container
+/// layers) persisted in trailing `.ckf` / `.rwcsnap` extensions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtioFsRootfsState {
+    pub rootfs_enabled: bool,
+    pub layer_hashes: Vec<[u8; 32]>,
+    pub read_set: RootfsReadSet,
+    pub no_open_negotiated: bool,
+    pub no_opendir_negotiated: bool,
+    #[serde(default)]
+    pub xattrs_unsupported: bool,
+}
+
+/// Single-authority structural validator for [`VirtioFsRootfsState`], shared by
+/// live snapshot staging, restore, and `falsim gc`.
+pub fn validate_rootfs_state(
+    state: &VirtioFsRootfsState,
+    tree: Option<&StackedRootfsTree>,
+) -> Result<()> {
+    if !state.rootfs_enabled {
+        if !state.layer_hashes.is_empty()
+            || !state.read_set.is_empty()
+            || state.no_open_negotiated
+            || state.no_opendir_negotiated
+            || state.xattrs_unsupported
+        {
+            bail!(
+                "invalid virtio-fs rootfs extension: rootfs_enabled=false cannot carry layers, read set, or negotiated flags"
+            );
+        }
+        return Ok(());
+    }
+    if state.layer_hashes.is_empty() {
+        bail!("invalid virtio-fs rootfs extension: rootfs_enabled=true requires at least one layer");
+    }
+    if let Some(t) = tree {
+        if t.layer_hashes != state.layer_hashes {
+            bail!("virtio-fs mounted rootfs layer stack mismatch during validation");
+        }
+        if state.xattrs_unsupported && t.has_any_xattrs() {
+            bail!(
+                "virtio-fs rootfs stack carries xattrs after guest already observed -ENOSYS for xattrs"
+            );
+        }
+        if let Some(m) = state.read_set.first_mismatch(t) {
+            bail!(
+                "virtio-fs rootfs read set contradicts mounted layer stack at {:?} ({}): {}",
+                m.path,
+                m.op,
+                m.detail
+            );
+        }
+    } else {
+        bail!("virtio-fs rootfs extension references layers that are not loaded");
+    }
+    Ok(())
+}
+
 /// Platform-neutral staging helper shared by x86_64 KVM, ARM64 KVM, and macOS
-/// HVF: loads and validates any referenced `.fbundle` BEFORE `apply_state`
-/// mutates vCPU registers, hypervisor DAX slots, or live device state.
+/// HVF: loads and validates any referenced `.fbundle` and `.flayer` stack
+/// BEFORE `apply_state` mutates vCPU registers, hypervisor DAX slots, or live
+/// device state.
 pub fn stage_live_from_snapshot(
     saved: Option<&VirtioFs>,
     bundles_dir: Option<&Path>,
+) -> Result<Option<VirtioFs>> {
+    stage_live_from_snapshot_with_layers(saved, bundles_dir, None)
+}
+
+/// Extended staging helper that also hydrates deferred `/rootfs` OCI layers
+/// from `layers_dir`.
+pub fn stage_live_from_snapshot_with_layers(
+    saved: Option<&VirtioFs>,
+    bundles_dir: Option<&Path>,
+    layers_dir: Option<&Path>,
 ) -> Result<Option<VirtioFs>> {
     let Some(saved) = saved else {
         return Ok(None);
@@ -979,6 +1127,22 @@ pub fn stage_live_from_snapshot(
         next.hydrate_mounted_files(tree)?;
     } else if let Some(st) = next.files_state() {
         validate_files_state(&st, &next.open_fhs, next.mounted_files.as_deref())?;
+    }
+    if let Some(hashes) = next.pending_rootfs_layers().map(ToOwned::to_owned) {
+        let dir = layers_dir
+            .or_else(|| bundles_dir.and_then(|b| b.parent()).map(Path::to_path_buf).as_deref().map(|_| Path::new("")))
+            .filter(|p| !p.as_os_str().is_empty());
+        let resolved_layers_dir = match dir {
+            Some(d) => d.to_path_buf(),
+            None => bundles_dir
+                .and_then(|b| b.parent())
+                .map(|home| home.join("layers"))
+                .context("restoring virtio-fs /rootfs snapshot requires virtio_fs_layers_dir")?,
+        };
+        let tree = StackedRootfsTree::load_from_dir(&resolved_layers_dir, &hashes)?;
+        next.hydrate_mounted_rootfs(tree)?;
+    } else if let Some(st) = next.rootfs_state() {
+        validate_rootfs_state(&st, next.mounted_rootfs.as_deref())?;
     }
     Ok(Some(next))
 }
@@ -1088,6 +1252,30 @@ pub struct VirtioFs {
     /// Exact deterministic FUSE read set observed on `/files` from boot.
     #[serde(skip)]
     read_set: FuseReadSet,
+    /// Enables the stacked immutable OCI `/rootfs` subtree under `/` (with
+    /// per-inode DAX on `/cov` and stateless `FUSE_NO_OPEN_SUPPORT`).
+    #[serde(skip)]
+    rootfs_enabled: bool,
+    /// Currently attached stacked OCI rootfs served under `/rootfs`.
+    #[serde(skip)]
+    mounted_rootfs: Option<Arc<StackedRootfsTree>>,
+    /// Deferred OCI layer hashes awaiting hydration from `<home>/layers/`.
+    #[serde(skip)]
+    pending_rootfs_layers: Option<Vec<[u8; 32]>>,
+    /// Exact deterministic FUSE read set observed on `/rootfs` from boot.
+    #[serde(skip)]
+    rootfs_read_set: RootfsReadSet,
+    /// Whether `FUSE_NO_OPEN_SUPPORT` was negotiated with the guest kernel.
+    #[serde(skip)]
+    no_open_negotiated: bool,
+    /// Whether `FUSE_NO_OPENDIR_SUPPORT` was negotiated with the guest kernel.
+    #[serde(skip)]
+    no_opendir_negotiated: bool,
+    /// Whether `-ENOSYS` was returned to `FUSE_GETXATTR`/`FUSE_LISTXATTR`
+    /// because the booted rootfs stack had zero xattrs (disallowing hot-swaps
+    /// to a layer stack that adds xattrs).
+    #[serde(skip)]
+    xattrs_unsupported: bool,
 }
 
 impl VirtioFs {
@@ -1114,6 +1302,13 @@ impl VirtioFs {
             pending_bundle_hash: None,
             open_ro_fhs: BTreeMap::new(),
             read_set: FuseReadSet::default(),
+            rootfs_enabled: false,
+            mounted_rootfs: None,
+            pending_rootfs_layers: None,
+            rootfs_read_set: RootfsReadSet::default(),
+            no_open_negotiated: false,
+            no_opendir_negotiated: false,
+            xattrs_unsupported: false,
         }
     }
 
@@ -1123,6 +1318,149 @@ impl VirtioFs {
         self.files_enabled = true;
         self.pending_bundle_hash = None;
         self.mounted_files = tree;
+    }
+
+    /// Enables the stacked OCI `/rootfs` subtree (with per-inode `FUSE_ATTR_DAX`
+    /// on `/cov`, `FUSE_NO_OPEN_SUPPORT`, `FUSE_NO_OPENDIR_SUPPORT`, and
+    /// `FUSE_READDIRPLUS`) backed by `tree`.
+    pub fn enable_rootfs(&mut self, tree: Arc<StackedRootfsTree>) {
+        self.rootfs_enabled = true;
+        self.pending_rootfs_layers = None;
+        self.mounted_rootfs = Some(tree);
+    }
+
+    /// Replaces the stacked OCI `/rootfs` tree (e.g., when resuming a cached
+    /// pre-fork snapshot after an incremental Dockerfile rebuild), failing
+    /// closed if `/rootfs` was not enabled at boot or if `tree` contradicts any
+    /// path already observed in `rootfs_read_set`.
+    pub fn attach_rootfs(&mut self, tree: Arc<StackedRootfsTree>) -> Result<()> {
+        if !self.rootfs_enabled {
+            bail!("cannot mount virtio-fs /rootfs on a node booted without virtio-fs rootfs");
+        }
+        if self.xattrs_unsupported && tree.has_any_xattrs() {
+            bail!(
+                "cannot replace virtio-fs /rootfs: new layer stack adds xattrs after guest already disabled xattrs via -ENOSYS"
+            );
+        }
+        if let Some(m) = self.rootfs_read_set.first_mismatch(&tree) {
+            bail!(
+                "cannot replace virtio-fs /rootfs: guest already observed modified path {:?} ({}): {}",
+                m.path,
+                m.op,
+                m.detail
+            );
+        }
+        self.pending_rootfs_layers = None;
+        self.mounted_rootfs = Some(tree);
+        Ok(())
+    }
+
+    pub fn rootfs_enabled(&self) -> bool {
+        self.rootfs_enabled
+    }
+
+    pub fn mounted_rootfs_layers(&self) -> Option<&[[u8; 32]]> {
+        if let Some(ref tree) = self.mounted_rootfs {
+            Some(&tree.layer_hashes)
+        } else {
+            self.pending_rootfs_layers.as_deref()
+        }
+    }
+
+    pub fn pending_rootfs_layers(&self) -> Option<&[[u8; 32]]> {
+        if self.mounted_rootfs.is_some() {
+            None
+        } else {
+            self.pending_rootfs_layers.as_deref()
+        }
+    }
+
+    pub fn rootfs_read_set(&self) -> &RootfsReadSet {
+        &self.rootfs_read_set
+    }
+
+    pub fn hydrate_mounted_rootfs(&mut self, tree: Arc<StackedRootfsTree>) -> Result<()> {
+        if let Some(ref expected) = self.pending_rootfs_layers
+            && tree.layer_hashes != *expected
+        {
+            bail!("virtio-fs hydrated rootfs layer stack mismatch");
+        }
+        let staged = VirtioFsRootfsState {
+            rootfs_enabled: self.rootfs_enabled,
+            layer_hashes: tree.layer_hashes.clone(),
+            read_set: self.rootfs_read_set.clone(),
+            no_open_negotiated: self.no_open_negotiated,
+            no_opendir_negotiated: self.no_opendir_negotiated,
+            xattrs_unsupported: self.xattrs_unsupported,
+        };
+        validate_rootfs_state(&staged, Some(&tree))?;
+        self.pending_rootfs_layers = None;
+        self.mounted_rootfs = Some(tree);
+        Ok(())
+    }
+
+    pub fn rootfs_state(&self) -> Option<VirtioFsRootfsState> {
+        if !self.rootfs_enabled
+            && self.mounted_rootfs.is_none()
+            && self.pending_rootfs_layers.is_none()
+            && self.rootfs_read_set.is_empty()
+            && !self.no_open_negotiated
+            && !self.no_opendir_negotiated
+            && !self.xattrs_unsupported
+        {
+            return None;
+        }
+        Some(VirtioFsRootfsState {
+            rootfs_enabled: self.rootfs_enabled,
+            layer_hashes: self
+                .mounted_rootfs_layers()
+                .map(ToOwned::to_owned)
+                .unwrap_or_default(),
+            read_set: self.rootfs_read_set.clone(),
+            no_open_negotiated: self.no_open_negotiated,
+            no_opendir_negotiated: self.no_opendir_negotiated,
+            xattrs_unsupported: self.xattrs_unsupported,
+        })
+    }
+
+    pub fn restore_rootfs_state(
+        &mut self,
+        state: Option<VirtioFsRootfsState>,
+        tree: Option<Arc<StackedRootfsTree>>,
+    ) -> Result<()> {
+        match state {
+            None => {
+                self.rootfs_enabled = false;
+                self.mounted_rootfs = None;
+                self.pending_rootfs_layers = None;
+                self.rootfs_read_set = RootfsReadSet::default();
+                self.no_open_negotiated = false;
+                self.no_opendir_negotiated = false;
+                self.xattrs_unsupported = false;
+                Ok(())
+            }
+            Some(st) => {
+                if !st.rootfs_enabled {
+                    validate_rootfs_state(&st, None)?;
+                } else if let Some(ref t) = tree {
+                    validate_rootfs_state(&st, Some(t))?;
+                } else if st.layer_hashes.is_empty() {
+                    bail!("virtio-fs rootfs extension missing layer_hashes");
+                }
+                self.rootfs_enabled = st.rootfs_enabled;
+                self.pending_rootfs_layers = if tree.is_some() || !st.rootfs_enabled {
+                    None
+                } else {
+                    Some(st.layer_hashes)
+                };
+                self.mounted_rootfs = tree;
+                self.rootfs_read_set = st.read_set;
+                self.no_open_negotiated = st.no_open_negotiated;
+                self.no_opendir_negotiated = st.no_opendir_negotiated;
+                self.xattrs_unsupported = st.xattrs_unsupported;
+                Ok(())
+            }
+        }
     }
 
     /// Attaches or replaces the active read-only [`MountedFilesTree`] served
@@ -1433,6 +1771,12 @@ impl VirtioFs {
         self.mounted_files = None;
         self.pending_bundle_hash = None;
         self.read_set = FuseReadSet::default();
+        self.rootfs_enabled = false;
+        self.mounted_rootfs = None;
+        self.pending_rootfs_layers = None;
+        self.rootfs_read_set = RootfsReadSet::default();
+        self.no_open_negotiated = false;
+        self.no_opendir_negotiated = false;
     }
 
     /// Reads `size` bytes (1, 2, 4, or 8) from MMIO register `offset`.
@@ -1686,6 +2030,7 @@ impl VirtioFs {
         let nodeid = le_u64(&req[16..24]);
         let body = &req[FUSE_IN_HEADER_LEN..];
 
+        let vfs_active = self.files_enabled || self.rootfs_enabled;
         match opcode {
             FUSE_FORGET => Vec::new(),
             FUSE_INIT => {
@@ -1706,19 +2051,44 @@ impl VirtioFs {
                 let mut out = [0u8; 64];
                 out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
                 out[4..8].copy_from_slice(&minor.min(FUSE_KERNEL_MINOR_VERSION).to_le_bytes());
-                if self.files_enabled {
-                    // Enable 128 KiB kernel readahead for cached read-only `/files`.
+                if vfs_active {
                     out[8..12].copy_from_slice(&(MAX_FUSE_READ_BYTES as u32).to_le_bytes());
-                    // Advertise per-inode DAX (`FUSE_HAS_INODE_DAX` via `FUSE_INIT_EXT`)
-                    // so `-o dax=inode` enables DAX on `/cov` while `/files` uses page cache.
+                    let mut out_flags = 0u32;
+                    let mut out_flags2 = 0u32;
                     if (in_flags & FUSE_INIT_EXT) != 0
                         && (in_flags2 & FUSE_HAS_INODE_DAX_FLAGS2) != 0
                     {
-                        out[12..16].copy_from_slice(&FUSE_INIT_EXT.to_le_bytes());
-                        out[32..36].copy_from_slice(&FUSE_HAS_INODE_DAX_FLAGS2.to_le_bytes());
+                        out_flags |= FUSE_INIT_EXT;
+                        out_flags2 |= FUSE_HAS_INODE_DAX_FLAGS2;
                     }
-                    // Allow up to 32 pages (128 KiB) per FUSE read request.
-                    out[28..30].copy_from_slice(&32u16.to_le_bytes());
+                    if self.rootfs_enabled {
+                        if (in_flags & FUSE_ASYNC_READ) != 0 {
+                            out_flags |= FUSE_ASYNC_READ;
+                        }
+                        if (in_flags & FUSE_MAX_PAGES) != 0 {
+                            out_flags |= FUSE_MAX_PAGES;
+                        }
+                        if (in_flags & FUSE_CACHE_SYMLINKS) != 0 {
+                            out_flags |= FUSE_CACHE_SYMLINKS;
+                        }
+                        if (in_flags & FUSE_DO_READDIRPLUS) != 0 {
+                            out_flags |= FUSE_DO_READDIRPLUS;
+                            if (in_flags & FUSE_READDIRPLUS_AUTO) != 0 {
+                                out_flags |= FUSE_READDIRPLUS_AUTO;
+                            }
+                        }
+                        if (in_flags & FUSE_NO_OPEN_SUPPORT) != 0 {
+                            out_flags |= FUSE_NO_OPEN_SUPPORT;
+                            self.no_open_negotiated = true;
+                        }
+                        if (in_flags & FUSE_NO_OPENDIR_SUPPORT) != 0 {
+                            out_flags |= FUSE_NO_OPENDIR_SUPPORT;
+                            self.no_opendir_negotiated = true;
+                        }
+                    }
+                    out[12..16].copy_from_slice(&out_flags.to_le_bytes());
+                    out[32..36].copy_from_slice(&out_flags2.to_le_bytes());
+                    out[28..30].copy_from_slice(&MAX_FUSE_PAGES.to_le_bytes());
                 }
                 // `flags` = 0 in legacy mode (keep POSIX locks local; standard `FUSE_READDIR`).
                 out[20..24].copy_from_slice(&65536u32.to_le_bytes()); // `max_write`
@@ -1743,24 +2113,61 @@ impl VirtioFs {
                         FUSE_COV_ID
                     } else if self.files_enabled && name_bytes == b"files" {
                         FUSE_FILES_ID
+                    } else if self.rootfs_enabled && name_bytes == b"rootfs" {
+                        FUSE_ROOTFS_ID
                     } else {
                         return fuse_error(unique, -ENOENT);
                     };
                     let Some(attr) = self.attr_for(target_ino) else {
                         return fuse_error(unique, -ENOENT);
                     };
-                    if target_ino == FUSE_FILES_ID {
-                        self.record_entry_lookup_obs(FUSE_FILES_ID);
+                    if target_ino == FUSE_FILES_ID || target_ino == FUSE_ROOTFS_ID {
+                        self.record_entry_lookup_obs(target_ino);
                     }
                     return fuse_entry_reply(unique, target_ino, &attr);
                 }
-                if !self.files_enabled {
+                if !vfs_active {
                     return fuse_error(unique, -ENOENT);
                 }
                 let Ok(name) = std::str::from_utf8(name_bytes) else {
                     return fuse_error(unique, -ENOENT);
                 };
                 if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                    return fuse_error(unique, -ENOENT);
+                }
+                if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+                    let Some(tree) = self.mounted_rootfs.as_ref() else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    let Some(parent) = tree.get_ino(nodeid) else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    if !parent.is_dir() {
+                        return fuse_error(unique, -ENOTDIR);
+                    }
+                    let parent_path = parent.primary_path();
+                    let child_path = if parent_path.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{parent_path}/{name}")
+                    };
+                    let Some(target_ino) = parent.lookup_child(name) else {
+                        self.rootfs_read_set
+                            .record(child_path, RootfsObservedPath::Missing);
+                        // Cache negative dentries forever in Linux dcache;
+                        // `attach_rootfs` rejects any hot-swap that adds a
+                        // previously-Missing path.
+                        return fuse_negative_entry_reply(unique);
+                    };
+                    let Some(attr) = self.attr_for(target_ino) else {
+                        self.rootfs_read_set
+                            .record(child_path, RootfsObservedPath::Missing);
+                        return fuse_negative_entry_reply(unique);
+                    };
+                    self.record_rootfs_entry_obs(target_ino, Some(child_path));
+                    return fuse_entry_reply(unique, target_ino, &attr);
+                }
+                if !self.files_enabled || !is_files_ino(nodeid) {
                     return fuse_error(unique, -ENOENT);
                 }
                 let Some(parent_path) = self.dir_path_for(nodeid) else {
@@ -1792,8 +2199,20 @@ impl VirtioFs {
                 self.record_entry_lookup_obs(target_ino);
                 fuse_entry_reply(unique, target_ino, &attr)
             }
-            FUSE_READLINK if self.files_enabled => {
-                if nodeid < FUSE_FILES_ID {
+            FUSE_READLINK if vfs_active => {
+                if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+                    let Some(inode) = self.mounted_rootfs.as_ref().and_then(|t| t.get_ino(nodeid))
+                    else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    let Some(target) = inode.symlink_target() else {
+                        return fuse_error(unique, -EINVAL);
+                    };
+                    let reply = fuse_ok(unique, target);
+                    self.record_rootfs_entry_obs(nodeid, None);
+                    return reply;
+                }
+                if !self.files_enabled || !is_files_ino(nodeid) {
                     return fuse_error(unique, -EINVAL);
                 }
                 let Some(entry) = self.mounted_files.as_ref().and_then(|t| t.get_ino(nodeid))
@@ -1814,6 +2233,60 @@ impl VirtioFs {
                 );
                 fuse_ok(unique, &target_clone)
             }
+            FUSE_GETXATTR if vfs_active => {
+                if body.len() < 8 {
+                    return fuse_error(unique, -EINVAL);
+                }
+                if !self.rootfs_has_any_xattrs() {
+                    self.xattrs_unsupported = true;
+                    return fuse_error(unique, -ENOSYS);
+                }
+                let max_size = le_u32(&body[0..4]) as usize;
+                let name = body[8..].split(|&b| b == 0).next().unwrap_or(&[]);
+                let Some(val) = self.get_xattr_for(nodeid, name) else {
+                    return fuse_error(unique, -ENODATA);
+                };
+                if max_size == 0 {
+                    let mut out = [0u8; 8];
+                    out[0..4].copy_from_slice(&(val.len() as u32).to_le_bytes());
+                    return fuse_ok(unique, &out);
+                }
+                if max_size < val.len() {
+                    return fuse_error(unique, -ERANGE);
+                }
+                fuse_ok(unique, val)
+            }
+            FUSE_LISTXATTR if vfs_active => {
+                if body.len() < 8 {
+                    return fuse_error(unique, -EINVAL);
+                }
+                if !self.rootfs_has_any_xattrs() {
+                    self.xattrs_unsupported = true;
+                    return fuse_error(unique, -ENOSYS);
+                }
+                let max_size = le_u32(&body[0..4]) as usize;
+                let mut buf = Vec::new();
+                if self.rootfs_enabled
+                    && is_rootfs_ino(nodeid)
+                    && let Some(inode) = self.mounted_rootfs.as_ref().and_then(|t| t.get_ino(nodeid))
+                {
+                    for (k, _) in inode.xattrs_iter() {
+                        buf.extend_from_slice(k);
+                        buf.push(0);
+                    }
+                }
+                let total = buf.len();
+                if max_size == 0 {
+                    let mut out = [0u8; 8];
+                    out[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+                    return fuse_ok(unique, &out);
+                }
+                if max_size < total {
+                    return fuse_error(unique, -ERANGE);
+                }
+                fuse_ok(unique, &buf)
+            }
+            FUSE_ACCESS => fuse_error(unique, -ENOSYS),
             FUSE_OPEN => {
                 if nodeid == FUSE_COV_ID {
                     if self.open_fhs.len() + self.open_ro_fhs.len() >= MAX_OPEN_FHS {
@@ -1825,7 +2298,7 @@ impl VirtioFs {
                     out[0..8].copy_from_slice(&fh.to_le_bytes());
                     return fuse_ok(unique, &out);
                 }
-                if !self.files_enabled || nodeid < FUSE_FILES_ID {
+                if !vfs_active {
                     return fuse_error(unique, -ENOENT);
                 }
                 if body.len() >= 4 {
@@ -1833,6 +2306,43 @@ impl VirtioFs {
                     if is_write_open_flags(flags) {
                         return fuse_error(unique, -EROFS);
                     }
+                }
+                if self.no_open_negotiated {
+                    // Signal stateless open to Linux FUSE (`fc->no_open = 1`),
+                    // eliminating all future `FUSE_OPEN` and `FUSE_RELEASE`
+                    // VM exits while retaining `FOPEN_KEEP_CACHE`.
+                    return fuse_error(unique, -ENOSYS);
+                }
+                if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+                    let Some(inode) = self.mounted_rootfs.as_ref().and_then(|t| t.get_ino(nodeid))
+                    else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    if inode.is_dir() {
+                        return fuse_error(unique, -EISDIR);
+                    }
+                    if !inode.is_file() {
+                        return fuse_error(unique, -EINVAL);
+                    }
+                    if self.open_fhs.len() + self.open_ro_fhs.len() >= MAX_OPEN_FHS {
+                        return fuse_error(unique, -EMFILE);
+                    }
+                    self.record_rootfs_entry_obs(nodeid, None);
+                    let fh = self.alloc_fh();
+                    self.open_ro_fhs.insert(
+                        fh,
+                        OpenRoHandle {
+                            ino: nodeid,
+                            is_dir: false,
+                        },
+                    );
+                    let mut out = [0u8; 16];
+                    out[0..8].copy_from_slice(&fh.to_le_bytes());
+                    out[8..12].copy_from_slice(&FOPEN_KEEP_CACHE.to_le_bytes());
+                    return fuse_ok(unique, &out);
+                }
+                if !self.files_enabled || !is_files_ino(nodeid) {
+                    return fuse_error(unique, -ENOENT);
                 }
                 let Some(entry) = self.mounted_files.as_ref().and_then(|t| t.get_ino(nodeid))
                 else {
@@ -1860,18 +2370,39 @@ impl VirtioFs {
                 out[8..12].copy_from_slice(&FOPEN_KEEP_CACHE.to_le_bytes());
                 fuse_ok(unique, &out)
             }
-            FUSE_READ if self.files_enabled => {
+            FUSE_READ if vfs_active => {
                 if body.len() < 20 {
                     return fuse_error(unique, -EINVAL);
                 }
                 let fh = le_u64(&body[0..8]);
                 let offset = le_u64(&body[8..16]);
                 let size = (le_u32(&body[16..20]) as usize).min(MAX_FUSE_READ_BYTES);
-                let Some(&handle) = self.open_ro_fhs.get(&fh) else {
-                    return fuse_error(unique, -EBADF);
-                };
-                if handle.is_dir || handle.ino != nodeid {
-                    return fuse_error(unique, -EINVAL);
+                if fh != 0 || !self.no_open_negotiated {
+                    let Some(&handle) = self.open_ro_fhs.get(&fh) else {
+                        return fuse_error(unique, -EBADF);
+                    };
+                    if handle.is_dir || handle.ino != nodeid {
+                        return fuse_error(unique, -EINVAL);
+                    }
+                }
+                if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+                    let Some(tree) = self.mounted_rootfs.as_ref() else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    let Some(inode) = tree.get_ino(nodeid) else {
+                        return fuse_error(unique, -ENOENT);
+                    };
+                    let Some(bytes) = tree.file_bytes(inode) else {
+                        return fuse_error(unique, -EINVAL);
+                    };
+                    let start = usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len());
+                    let end = start.saturating_add(size).min(bytes.len());
+                    let reply = fuse_ok(unique, &bytes[start..end]);
+                    self.record_rootfs_entry_obs(nodeid, None);
+                    return reply;
+                }
+                if !self.files_enabled || !is_files_ino(nodeid) {
+                    return fuse_error(unique, -ENOENT);
                 }
                 let Some(tree) = self.mounted_files.as_ref() else {
                     return fuse_error(unique, -ENOENT);
@@ -1889,10 +2420,13 @@ impl VirtioFs {
                 fuse_ok(unique, &chunk)
             }
             FUSE_OPENDIR => {
-                if !self.files_enabled {
+                if !vfs_active {
                     return fuse_error(unique, -ENOSYS);
                 }
-                if nodeid != FUSE_ROOT_ID && self.dir_path_for(nodeid).is_none() {
+                if self.no_opendir_negotiated {
+                    return fuse_error(unique, -ENOSYS);
+                }
+                if nodeid != FUSE_ROOT_ID && !self.is_dir_ino(nodeid) {
                     if self.attr_for(nodeid).is_some() {
                         return fuse_error(unique, -ENOTDIR);
                     }
@@ -1914,26 +2448,26 @@ impl VirtioFs {
                 out[8..12].copy_from_slice(&(FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR).to_le_bytes());
                 fuse_ok(unique, &out)
             }
-            FUSE_READDIR if self.files_enabled => {
+            FUSE_READDIR if vfs_active => {
                 if body.len() < 20 {
                     return fuse_error(unique, -EINVAL);
                 }
                 let fh = le_u64(&body[0..8]);
                 let offset = le_u64(&body[8..16]);
                 let max_bytes = (le_u32(&body[16..20]) as usize).min(MAX_FUSE_READ_BYTES);
-                let Some(&handle) = self.open_ro_fhs.get(&fh) else {
-                    return fuse_error(unique, -EBADF);
-                };
-                if !handle.is_dir || handle.ino != nodeid {
-                    return fuse_error(unique, -ENOTDIR);
+                if fh != 0 || !self.no_opendir_negotiated {
+                    let Some(&handle) = self.open_ro_fhs.get(&fh) else {
+                        return fuse_error(unique, -EBADF);
+                    };
+                    if !handle.is_dir || handle.ino != nodeid {
+                        return fuse_error(unique, -ENOTDIR);
+                    }
                 }
                 let entries = match self.list_dir_entries(nodeid) {
                     Some(e) => e,
                     None => return fuse_error(unique, -ENOENT),
                 };
-                if nodeid >= FUSE_FILES_ID {
-                    self.record_dir_listed_obs(nodeid);
-                }
+                self.record_dir_listed_obs(nodeid);
                 let mut out = Vec::new();
                 for (idx, (ino, dt, name)) in entries.iter().enumerate() {
                     let next_off = (idx as u64) + 1;
@@ -1954,8 +2488,88 @@ impl VirtioFs {
                 }
                 fuse_ok(unique, &out)
             }
+            FUSE_READDIRPLUS if vfs_active => {
+                if body.len() < 20 {
+                    return fuse_error(unique, -EINVAL);
+                }
+                let fh = le_u64(&body[0..8]);
+                let offset = le_u64(&body[8..16]);
+                let max_bytes = (le_u32(&body[16..20]) as usize).min(MAX_FUSE_READ_BYTES);
+                if fh != 0 || !self.no_opendir_negotiated {
+                    let Some(&handle) = self.open_ro_fhs.get(&fh) else {
+                        return fuse_error(unique, -EBADF);
+                    };
+                    if !handle.is_dir || handle.ino != nodeid {
+                        return fuse_error(unique, -ENOTDIR);
+                    }
+                }
+                let entries = match self.list_dir_entries(nodeid) {
+                    Some(e) => e,
+                    None => return fuse_error(unique, -ENOENT),
+                };
+                self.record_dir_listed_obs(nodeid);
+                // Populate full `fuse_entry_out` ONLY for `/rootfs` children
+                // (eliminating follow-up `FUSE_LOOKUP` exits on `node_modules`
+                // and Chromium). For `/files` directories we intentionally set
+                // `entry_out.nodeid = 0` so `readdir` never pre-populates
+                // kernel `i_size` on untouched host bind-mounted files.
+                let populate_entries = self.rootfs_enabled && is_rootfs_ino(nodeid);
+                let parent_rootfs_path = if populate_entries {
+                    self.mounted_rootfs
+                        .as_ref()
+                        .and_then(|t| t.get_ino(nodeid))
+                        .map(|n| n.primary_path().to_string())
+                } else {
+                    None
+                };
+                let mut out = Vec::new();
+                let mut populated_children: Vec<(u64, String)> = Vec::new();
+                for (idx, (ino, dt, name)) in entries.iter().enumerate() {
+                    let next_off = (idx as u64) + 1;
+                    if next_off <= offset {
+                        continue;
+                    }
+                    let dirent_len = (24 + name.len() + 7) & !7;
+                    let rec_len = 128 + dirent_len;
+                    if out.len() + rec_len > max_bytes {
+                        break;
+                    }
+                    let mut entry_out = [0u8; 128];
+                    if populate_entries
+                        && name != "."
+                        && name != ".."
+                        && let Some(attr) = self.attr_for(*ino)
+                    {
+                        entry_out[0..8].copy_from_slice(&ino.to_le_bytes());
+                        entry_out[8..16].copy_from_slice(&1u64.to_le_bytes());
+                        entry_out[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+                        entry_out[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+                        entry_out[40..128].copy_from_slice(&attr);
+                        if let Some(ref pdir) = parent_rootfs_path {
+                            let cpath = if pdir.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{pdir}/{name}")
+                            };
+                            populated_children.push((*ino, cpath));
+                        }
+                    }
+                    out.extend_from_slice(&entry_out);
+                    out.extend_from_slice(&ino.to_le_bytes());
+                    out.extend_from_slice(&next_off.to_le_bytes());
+                    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&u32::from(*dt).to_le_bytes());
+                    out.extend_from_slice(name.as_bytes());
+                    let pad = dirent_len - (24 + name.len());
+                    out.resize(out.len() + pad, 0);
+                }
+                for (c_ino, c_path) in populated_children {
+                    self.record_rootfs_entry_obs(c_ino, Some(c_path));
+                }
+                fuse_ok(unique, &out)
+            }
             FUSE_RELEASEDIR => {
-                if !self.files_enabled {
+                if !vfs_active {
                     return fuse_error(unique, -ENOSYS);
                 }
                 if body.len() >= 8 {
@@ -1988,17 +2602,17 @@ impl VirtioFs {
             | FUSE_FALLOCATE
             | FUSE_RENAME2
             | FUSE_COPY_FILE_RANGE
-                if self.files_enabled && (nodeid == FUSE_ROOT_ID || nodeid >= FUSE_FILES_ID) =>
+                if vfs_active && (nodeid == FUSE_ROOT_ID || nodeid >= FUSE_FILES_ID) =>
             {
                 fuse_error(unique, -EROFS)
             }
             FUSE_STATFS => {
                 let mut out = [0u8; 80];
                 let blocks = self.cov_size / 4096;
-                // Keep total file count independent of untouched `/files`
-                // contents so `statvfs` never leaks unrecorded dependencies
-                // across cached snapshots (and stays `2` for legacy recordings).
-                let files = if self.files_enabled { 1_048_576u64 } else { 2u64 };
+                // Keep total file count independent of untouched `/files` or
+                // `/rootfs` contents so `statvfs` never leaks unrecorded
+                // dependencies across cached snapshots (and stays `2` for legacy).
+                let files = if vfs_active { 1_048_576u64 } else { 2u64 };
                 out[0..8].copy_from_slice(&blocks.to_le_bytes()); // blocks
                 out[24..32].copy_from_slice(&files.to_le_bytes()); // files
                 out[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
@@ -2088,6 +2702,38 @@ impl VirtioFs {
         }
     }
 
+    fn is_dir_ino(&self, nodeid: u64) -> bool {
+        if nodeid == FUSE_ROOT_ID {
+            return true;
+        }
+        if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+            return self
+                .mounted_rootfs
+                .as_ref()
+                .and_then(|t| t.get_ino(nodeid))
+                .is_some_and(|n| n.is_dir());
+        }
+        self.dir_path_for(nodeid).is_some()
+    }
+
+    fn rootfs_has_any_xattrs(&self) -> bool {
+        self.rootfs_enabled
+            && self
+                .mounted_rootfs
+                .as_ref()
+                .is_some_and(|t| t.has_any_xattrs())
+    }
+
+    fn get_xattr_for(&self, nodeid: u64, name: &[u8]) -> Option<&[u8]> {
+        if self.rootfs_enabled
+            && is_rootfs_ino(nodeid)
+            && let Some(inode) = self.mounted_rootfs.as_ref().and_then(|t| t.get_ino(nodeid))
+        {
+            return inode.get_xattr(name);
+        }
+        None
+    }
+
     fn dir_path_for(&self, nodeid: u64) -> Option<String> {
         if nodeid == FUSE_FILES_ID {
             return Some(String::new());
@@ -2108,6 +2754,31 @@ impl VirtioFs {
             ];
             if self.files_enabled {
                 out.push((FUSE_FILES_ID, DT_DIR, "files".to_string()));
+            }
+            if self.rootfs_enabled {
+                out.push((FUSE_ROOTFS_ID, DT_DIR, "rootfs".to_string()));
+            }
+            return Some(out);
+        }
+        if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+            let tree = self.mounted_rootfs.as_ref()?;
+            let inode = tree.get_ino(nodeid)?;
+            if !inode.is_dir() {
+                return None;
+            }
+            let parent_ino = if nodeid == FUSE_ROOTFS_ID {
+                FUSE_ROOT_ID
+            } else {
+                match inode.primary_path().rsplit_once('/') {
+                    Some((parent, _)) => tree.get_path(parent).map_or(FUSE_ROOTFS_ID, |p| p.ino),
+                    None => FUSE_ROOTFS_ID,
+                }
+            };
+            let mut out = Vec::with_capacity(inode.children_len() + 2);
+            out.push((inode.ino, DT_DIR, ".".to_string()));
+            out.push((parent_ino, DT_DIR, "..".to_string()));
+            for (name, child_ino, dt) in inode.children_iter() {
+                out.push((child_ino, dt, name.to_string()));
             }
             return Some(out);
         }
@@ -2133,8 +2804,63 @@ impl VirtioFs {
         Some(out)
     }
 
+    fn record_rootfs_entry_obs(&mut self, nodeid: u64, explicit_path: Option<String>) {
+        if !self.rootfs_enabled || !is_rootfs_ino(nodeid) {
+            return;
+        }
+        let Some(inode) = self.mounted_rootfs.as_ref().and_then(|t| t.get_ino(nodeid)) else {
+            return;
+        };
+        let path = explicit_path.unwrap_or_else(|| inode.primary_path().to_string());
+        let xh = inode.xattrs_hash();
+        let obs = if inode.is_dir() {
+            RootfsObservedPath::DirLookup {
+                ino: inode.ino,
+                uid: inode.uid,
+                gid: inode.gid,
+                mode: inode.mode,
+                xattrs_hash: xh,
+            }
+        } else if inode.is_file() {
+            RootfsObservedPath::File {
+                ino: inode.ino,
+                uid: inode.uid,
+                gid: inode.gid,
+                mode: inode.mode,
+                nlink: inode.nlink,
+                size: inode.size(),
+                content_hash: inode.content_hash(),
+                xattrs_hash: xh,
+            }
+        } else if let Some(target) = inode.symlink_target() {
+            RootfsObservedPath::Symlink {
+                ino: inode.ino,
+                uid: inode.uid,
+                gid: inode.gid,
+                mode: inode.mode,
+                target: target.to_vec(),
+                xattrs_hash: xh,
+            }
+        } else {
+            RootfsObservedPath::Special {
+                ino: inode.ino,
+                uid: inode.uid,
+                gid: inode.gid,
+                mode: inode.mode,
+                dt_type: inode.dt_type(),
+                rdev: inode.rdev(),
+                xattrs_hash: xh,
+            }
+        };
+        self.rootfs_read_set.record(path, obs);
+    }
+
     fn record_entry_lookup_obs(&mut self, nodeid: u64) {
-        if !self.files_enabled || nodeid < FUSE_FILES_ID {
+        if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+            self.record_rootfs_entry_obs(nodeid, None);
+            return;
+        }
+        if !self.files_enabled || !is_files_ino(nodeid) {
             return;
         }
         if nodeid == FUSE_FILES_ID && self.mounted_files.is_none() {
@@ -2167,7 +2893,33 @@ impl VirtioFs {
     }
 
     fn record_dir_listed_obs(&mut self, nodeid: u64) {
-        if !self.files_enabled || nodeid < FUSE_FILES_ID {
+        if self.rootfs_enabled && is_rootfs_ino(nodeid) {
+            let Some(tree) = self.mounted_rootfs.as_ref() else {
+                return;
+            };
+            let Some(inode) = tree.get_ino(nodeid) else {
+                return;
+            };
+            if !inode.is_dir() {
+                return;
+            }
+            let mut child_map = BTreeMap::new();
+            for (name, child_ino, dt) in inode.children_iter() {
+                child_map.insert(name.to_string(), (dt, child_ino));
+            }
+            let path = inode.primary_path().to_string();
+            let obs = RootfsObservedPath::DirListed {
+                ino: inode.ino,
+                uid: inode.uid,
+                gid: inode.gid,
+                mode: inode.mode,
+                xattrs_hash: inode.xattrs_hash(),
+                children: child_map,
+            };
+            self.rootfs_read_set.record(path, obs);
+            return;
+        }
+        if !self.files_enabled || !is_files_ino(nodeid) {
             return;
         }
         if nodeid == FUSE_FILES_ID && self.mounted_files.is_none() {
@@ -2221,7 +2973,7 @@ impl VirtioFs {
                 attr[60..64].copy_from_slice(&(S_IFREG | 0o666).to_le_bytes()); // mode
                 attr[64..68].copy_from_slice(&1u32.to_le_bytes()); // nlink
                 attr[80..84].copy_from_slice(&4096u32.to_le_bytes()); // blksize
-                if self.files_enabled {
+                if self.files_enabled || self.rootfs_enabled {
                     // Per-inode DAX for `/cov` only when mounted `-o dax=inode`.
                     attr[84..88].copy_from_slice(&FUSE_ATTR_DAX.to_le_bytes());
                 }
@@ -2241,7 +2993,22 @@ impl VirtioFs {
                 attr[80..84].copy_from_slice(&4096u32.to_le_bytes());
                 Some(attr)
             }
-            ino if self.files_enabled && ino >= 4 => {
+            ino if self.rootfs_enabled && is_rootfs_ino(ino) => {
+                let inode = self.mounted_rootfs.as_ref()?.get_ino(ino)?;
+                let size = inode.size();
+                let rdev = inode.rdev();
+                attr[8..16].copy_from_slice(&size.to_le_bytes());
+                attr[16..24].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+                attr[60..64]
+                    .copy_from_slice(&(inode.s_ifmt() | (inode.mode & 0o7777)).to_le_bytes());
+                attr[64..68].copy_from_slice(&inode.nlink.max(1).to_le_bytes());
+                attr[68..72].copy_from_slice(&inode.uid.to_le_bytes());
+                attr[72..76].copy_from_slice(&inode.gid.to_le_bytes());
+                attr[76..80].copy_from_slice(&rdev.to_le_bytes());
+                attr[80..84].copy_from_slice(&4096u32.to_le_bytes());
+                Some(attr)
+            }
+            ino if self.files_enabled && is_files_ino(ino) => {
                 let entry = self.mounted_files.as_ref()?.get_ino(ino)?;
                 match &entry.kind {
                     MountedEntryKind::Dir { mode, .. } => {
@@ -2285,6 +3052,15 @@ fn fuse_entry_reply(unique: u64, nodeid: u64, attr: &[u8; 88]) -> Vec<u8> {
     out[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
     out[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
     out[40..40 + 88].copy_from_slice(attr);
+    fuse_ok(unique, &out)
+}
+
+/// Negative dentry reply (`nodeid = 0`, `entry_valid = u64::MAX`) so Linux
+/// FUSE caches missing `/rootfs` paths in kernel dcache and avoids repeat
+/// `ENOENT` VM exits (e.g. `node_modules` module resolution).
+fn fuse_negative_entry_reply(unique: u64) -> Vec<u8> {
+    let mut out = [0u8; 40 + 88];
+    out[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
     fuse_ok(unique, &out)
 }
 
@@ -2553,7 +3329,7 @@ mod tests {
         req[16..24].copy_from_slice(&nodeid.to_le_bytes());
         req[FUSE_IN_HEADER_LEN..].copy_from_slice(body);
         write_bytes(ram, req_gpa, &req);
-        write_bytes(ram, resp_gpa, &[0u8; 256]);
+        write_bytes(ram, resp_gpa, &[0u8; 4096]);
 
         let mut d0 = [0u8; 16];
         d0[0..8].copy_from_slice(&req_gpa.to_le_bytes());
@@ -2564,7 +3340,7 @@ mod tests {
 
         let mut d1 = [0u8; 16];
         d1[0..8].copy_from_slice(&resp_gpa.to_le_bytes());
-        d1[8..12].copy_from_slice(&256u32.to_le_bytes());
+        d1[8..12].copy_from_slice(&4096u32.to_le_bytes());
         d1[12..14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
         write_bytes(ram, q.desc + 16, &d1);
 
@@ -3204,5 +3980,320 @@ mod tests {
         let m3 = rs_missing.first_mismatch(&tree_added).expect("missing file created");
         assert_eq!(m3.path, "build/tests/b.spec.ts");
         assert_eq!(m3.op, "missing");
+    }
+
+    #[test]
+    fn virtio_fs_rootfs_no_open_readdirplus_xattrs_and_hot_swap() {
+        use crate::oci_layer::{
+            OciLayerEntry, OciLayerEntryKind, OciLayerManifest, decode_layer_bytes,
+            encode_layer_bytes,
+        };
+
+        let sh_bytes = b"#!/bin/sh\necho ok\n";
+        let (l1_bytes, l1_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![
+                    OciLayerEntry {
+                        path: "bin".into(),
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                        kind: OciLayerEntryKind::Dir,
+                        xattrs: Vec::new(),
+                    },
+                    OciLayerEntry {
+                        path: "bin/busybox".into(),
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o4755,
+                        kind: OciLayerEntryKind::File {
+                            size: sh_bytes.len() as u64,
+                            content_hash: *blake3::hash(sh_bytes).as_bytes(),
+                            data_offset: 0,
+                        },
+                        xattrs: vec![(b"security.capability".to_vec(), vec![0x01, 0x02])],
+                    },
+                    OciLayerEntry {
+                        path: "bin/sh".into(),
+                        uid: 0,
+                        gid: 0,
+                        mode: 0o755,
+                        kind: OciLayerEntryKind::Hardlink {
+                            target: "bin/busybox".into(),
+                        },
+                        xattrs: Vec::new(),
+                    },
+                ],
+            },
+            sh_bytes,
+        )
+        .unwrap();
+        let l1 = decode_layer_bytes(l1_bytes, Some(l1_hash)).unwrap();
+
+        let app1 = b"v1";
+        let (l2a_bytes, l2a_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "app/main.js".into(),
+                    uid: 1001,
+                    gid: 65533,
+                    mode: 0o644,
+                    kind: OciLayerEntryKind::File {
+                        size: app1.len() as u64,
+                        content_hash: *blake3::hash(app1).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            app1,
+        )
+        .unwrap();
+        let l2a = decode_layer_bytes(l2a_bytes, Some(l2a_hash)).unwrap();
+        let rootfs1 = StackedRootfsTree::from_layers(vec![Arc::clone(&l1), l2a]).unwrap();
+        let files_tree = build_test_tree(&[("build/tests/a.spec.ts", b"test(1);\n")]);
+
+        let mut vfs = VirtioFs::new(COV_ADDR, COV_SIZE);
+        vfs.enable_files(Some(Arc::clone(&files_tree)));
+        vfs.enable_rootfs(Arc::clone(&rootfs1));
+        let mut ram = Mapping::anonymous(0x20_0000).unwrap();
+        let q = TestQueue {
+            desc: RAM_BASE + 0x1_0000,
+            avail: RAM_BASE + 0x2_0000,
+            used: RAM_BASE + 0x3_0000,
+        };
+        setup_queue(&mut vfs, &mut ram, 1, q);
+
+        // FUSE_INIT negotiates READDIRPLUS + NO_OPEN + NO_OPENDIR + INODE_DAX.
+        let mut init_in = [0u8; 24];
+        init_in[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+        init_in[4..8].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+        let want_flags = FUSE_INIT_EXT
+            | FUSE_DO_READDIRPLUS
+            | FUSE_READDIRPLUS_AUTO
+            | FUSE_NO_OPEN_SUPPORT
+            | FUSE_NO_OPENDIR_SUPPORT;
+        init_in[12..16].copy_from_slice(&want_flags.to_le_bytes());
+        init_in[16..20].copy_from_slice(&FUSE_HAS_INODE_DAX_FLAGS2.to_le_bytes());
+        let (err, init_out, _) = submit_fuse(&mut vfs, &mut ram, q, 0, FUSE_INIT, 0, &init_in);
+        assert_eq!(err, 0);
+        let neg_flags = le_u32(&init_out[12..16]);
+        assert_eq!(neg_flags & want_flags, want_flags);
+
+        // Lookup /rootfs and /rootfs/bin.
+        let (err, entry, _) = submit_fuse(&mut vfs, &mut ram, q, 1, FUSE_LOOKUP, FUSE_ROOT_ID, b"rootfs\0");
+        assert_eq!(err, 0);
+        assert_eq!(le_u64(&entry[0..8]), FUSE_ROOTFS_ID);
+        let (err, bin_entry, _) = submit_fuse(&mut vfs, &mut ram, q, 2, FUSE_LOOKUP, FUSE_ROOTFS_ID, b"bin\0");
+        assert_eq!(err, 0);
+        let bin_ino = le_u64(&bin_entry[0..8]);
+
+        // OPENDIR returns -ENOSYS (no_opendir negotiated); stateless READDIRPLUS (fh=0) succeeds!
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 3, FUSE_OPENDIR, bin_ino, &[0u8; 8]);
+        assert_eq!(err, -ENOSYS);
+        let mut rd_in = [0u8; 24];
+        rd_in[16..20].copy_from_slice(&4096u32.to_le_bytes());
+        let (err, rdp_out, _) = submit_fuse(&mut vfs, &mut ram, q, 4, FUSE_READDIRPLUS, bin_ino, &rd_in);
+        assert_eq!(err, 0);
+        assert!(!rdp_out.is_empty());
+
+        // OPEN returns -ENOSYS (no_open negotiated); stateless READ (fh=0) on /rootfs/bin/sh returns bytes!
+        let sh_ino = rootfs1.get_path("bin/sh").unwrap().ino;
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 5, FUSE_OPEN, sh_ino, &[0u8; 8]);
+        assert_eq!(err, -ENOSYS);
+        let mut read_in = [0u8; 24];
+        read_in[16..20].copy_from_slice(&64u32.to_le_bytes());
+        let (err, read_out, _) = submit_fuse(&mut vfs, &mut ram, q, 6, FUSE_READ, sh_ino, &read_in);
+        assert_eq!(err, 0);
+        assert_eq!(read_out, sh_bytes);
+
+        // GETXATTR returns exact security.capability bytes and -ENODATA for absent xattr.
+        let mut gx_in = Vec::new();
+        gx_in.extend_from_slice(&64u32.to_le_bytes());
+        gx_in.extend_from_slice(&0u32.to_le_bytes());
+        gx_in.extend_from_slice(b"security.capability\0");
+        let (err, xval, _) = submit_fuse(&mut vfs, &mut ram, q, 7, FUSE_GETXATTR, sh_ino, &gx_in);
+        assert_eq!(err, 0);
+        assert_eq!(xval, vec![0x01, 0x02]);
+        let mut gx_miss = Vec::new();
+        gx_miss.extend_from_slice(&64u32.to_le_bytes());
+        gx_miss.extend_from_slice(&0u32.to_le_bytes());
+        gx_miss.extend_from_slice(b"user.missing\0");
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 8, FUSE_GETXATTR, sh_ino, &gx_miss);
+        assert_eq!(err, -ENODATA);
+
+        // READDIRPLUS on `/files/build/tests` sets `entry_out.nodeid = 0` so untouched
+        // `/files` children are NOT pre-populated into kernel icache.
+        let tests_ino = files_tree.get_path("build/tests").unwrap().ino;
+        let (err, files_rdp, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 9, FUSE_READDIRPLUS, tests_ino, &rd_in);
+        assert_eq!(err, 0);
+        // Every entry in `files_rdp` has `entry_out.nodeid == 0`.
+        let mut off = 0usize;
+        let mut seen = 0usize;
+        while off < files_rdp.len() {
+            assert_eq!(le_u64(&files_rdp[off..off + 8]), 0);
+            let namelen = le_u32(&files_rdp[off + 128 + 16..off + 128 + 20]) as usize;
+            let dirent_len = (24 + namelen + 7) & !7;
+            off += 128 + dirent_len;
+            seen += 1;
+        }
+        assert_eq!(seen, 3); // ., .., a.spec.ts
+
+        // Rebuilding ONLY top layer l2 leaves observed `/rootfs/bin/sh` valid -> attach_rootfs succeeds!
+        let app2 = b"v2-updated";
+        let (l2b_bytes, l2b_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "app/main.js".into(),
+                    uid: 1001,
+                    gid: 65533,
+                    mode: 0o644,
+                    kind: OciLayerEntryKind::File {
+                        size: app2.len() as u64,
+                        content_hash: *blake3::hash(app2).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            app2,
+        )
+        .unwrap();
+        let l2b = decode_layer_bytes(l2b_bytes, Some(l2b_hash)).unwrap();
+        let rootfs2 = StackedRootfsTree::from_layers(vec![l1, l2b]).unwrap();
+        assert!(vfs.attach_rootfs(rootfs2).is_ok());
+    }
+
+    #[test]
+    fn virtio_fs_rootfs_xattrs_enosys_negative_dentry_and_xattr_swap_rejection() {
+        use crate::oci_layer::{
+            OciLayerEntry, OciLayerEntryKind, OciLayerManifest, RootfsObservedPath,
+            decode_layer_bytes, encode_layer_bytes,
+        };
+
+        let body = b"plain-file";
+        let (l_no_xattr_bytes, l_no_xattr_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "etc/plain".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                    kind: OciLayerEntryKind::File {
+                        size: body.len() as u64,
+                        content_hash: *blake3::hash(body).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            body,
+        )
+        .unwrap();
+        let l_no_xattr = decode_layer_bytes(l_no_xattr_bytes, Some(l_no_xattr_hash)).unwrap();
+        let rootfs_plain = StackedRootfsTree::from_layers(vec![Arc::clone(&l_no_xattr)]).unwrap();
+        assert!(!rootfs_plain.has_any_xattrs());
+
+        let mut vfs = VirtioFs::new(COV_ADDR, COV_SIZE);
+        vfs.enable_rootfs(Arc::clone(&rootfs_plain));
+        let mut ram = Mapping::anonymous(0x20_0000).unwrap();
+        let q = TestQueue {
+            desc: RAM_BASE + 0x1_0000,
+            avail: RAM_BASE + 0x2_0000,
+            used: RAM_BASE + 0x3_0000,
+        };
+        setup_queue(&mut vfs, &mut ram, 1, q);
+
+        // Lookup a missing path under /rootfs: returns cached negative dentry
+        // (err=0, nodeid=0, entry_valid=u64::MAX) and records Missing in rootfs_read_set.
+        let (err, neg_entry, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 0, FUSE_LOOKUP, FUSE_ROOTFS_ID, b"nope\0");
+        assert_eq!(err, 0);
+        assert_eq!(le_u64(&neg_entry[0..8]), 0);
+        assert_eq!(le_u64(&neg_entry[16..24]), u64::MAX);
+        assert_eq!(
+            vfs.rootfs_read_set().entries.get("nope"),
+            Some(&RootfsObservedPath::Missing)
+        );
+
+        // GETXATTR and LISTXATTR return -ENOSYS when tree has no xattrs at all,
+        // latching `xattrs_unsupported = true`.
+        let plain_ino = rootfs_plain.get_path("etc/plain").unwrap().ino;
+        let mut gx_in = Vec::new();
+        gx_in.extend_from_slice(&64u32.to_le_bytes());
+        gx_in.extend_from_slice(&0u32.to_le_bytes());
+        gx_in.extend_from_slice(b"security.capability\0");
+        let (err, _, _) = submit_fuse(&mut vfs, &mut ram, q, 1, FUSE_GETXATTR, plain_ino, &gx_in);
+        assert_eq!(err, -ENOSYS);
+        let (err, _, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 2, FUSE_LISTXATTR, plain_ino, &[0u8; 8]);
+        assert_eq!(err, -ENOSYS);
+        assert!(vfs.rootfs_state().unwrap().xattrs_unsupported);
+
+        // 1. Hot-swap that creates previously-Missing `/nope` must be rejected cleanly.
+        let (l_nope_bytes, l_nope_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "nope".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                    kind: OciLayerEntryKind::File {
+                        size: 1,
+                        content_hash: *blake3::hash(b"x").as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            b"x",
+        )
+        .unwrap();
+        let l_nope = decode_layer_bytes(l_nope_bytes, Some(l_nope_hash)).unwrap();
+        let rootfs_nope =
+            StackedRootfsTree::from_layers(vec![Arc::clone(&l_no_xattr), l_nope]).unwrap();
+        assert!(
+            vfs.attach_rootfs(rootfs_nope).is_err(),
+            "adding a previously-Missing path must be rejected"
+        );
+
+        // 2. Hot-swap that introduces xattrs after -ENOSYS was returned must be rejected cleanly.
+        let (l_xattr_bytes, l_xattr_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "bin/cap".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    kind: OciLayerEntryKind::File {
+                        size: 1,
+                        content_hash: *blake3::hash(b"y").as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: vec![(b"security.capability".to_vec(), vec![1, 2])],
+                }],
+            },
+            b"y",
+        )
+        .unwrap();
+        let l_xattr = decode_layer_bytes(l_xattr_bytes, Some(l_xattr_hash)).unwrap();
+        let rootfs_xattr =
+            StackedRootfsTree::from_layers(vec![Arc::clone(&l_no_xattr), l_xattr]).unwrap();
+        assert!(rootfs_xattr.has_any_xattrs());
+        let err = vfs
+            .attach_rootfs(rootfs_xattr)
+            .expect_err("introducing xattrs after -ENOSYS must be rejected");
+        assert!(format!("{err:#}").contains("xattrs"));
+
+        // 3. Post-error usability: live VirtioFs still holds original `rootfs_plain` intact.
+        assert_eq!(
+            vfs.rootfs_state().map(|s| s.layer_hashes),
+            Some(rootfs_plain.layer_hashes.clone())
+        );
+        let (err, stat_out, _) =
+            submit_fuse(&mut vfs, &mut ram, q, 3, FUSE_GETATTR, plain_ino, &[0u8; 16]);
+        assert_eq!(err, 0);
+        assert_eq!(le_u64(&stat_out[16..24]), plain_ino);
     }
 }

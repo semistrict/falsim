@@ -2444,6 +2444,7 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         cache_dir: args.fork_cache_dir.clone(),
         cache_key: args.fork_cache_key.clone(),
         current_bundles: std::collections::BTreeMap::new(),
+        current_rootfs_layers: std::collections::BTreeMap::new(),
         branches_override: None,
         max_workers: args.fork_workers,
         max_depth: falsim_core::guest_control::DEFAULT_MAX_FORK_DEPTH,
@@ -2459,6 +2460,8 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     if !fork_opts.no_cache && fork_opts.cache_dir.is_some() && fork_opts.cache_key.is_some() {
         fork_opts.current_bundles =
             falsim_core::files_bundle::seal_spec_mounts(home, &spec_file, &spec_dir)?;
+        fork_opts.current_rootfs_layers =
+            falsim_core::cluster::resolve_spec_rootfs_layers(home, &spec_file, &spec_dir)?;
     }
 
     let probe = falsim_core::guest_control::probe_fork_tree_cache(home, &fork_opts)?;
@@ -3130,7 +3133,8 @@ fn net_event_ns(ev: &NetEvent) -> u64 {
         | NetEvent::DiskStall { ns, .. }
         | NetEvent::DiskUnstall { ns, .. }
         | NetEvent::DiskError { ns, .. }
-        | NetEvent::FilesMounted { ns, .. } => *ns,
+        | NetEvent::FilesMounted { ns, .. }
+        | NetEvent::RootfsMounted { ns, .. } => *ns,
     }
 }
 
@@ -3155,7 +3159,8 @@ fn net_event_involves(ev: &NetEvent, node: usize) -> bool {
         | NetEvent::DiskStall { node: n, .. }
         | NetEvent::DiskUnstall { node: n, .. }
         | NetEvent::DiskError { node: n, .. }
-        | NetEvent::FilesMounted { node: n, .. } => *n == node,
+        | NetEvent::FilesMounted { node: n, .. }
+        | NetEvent::RootfsMounted { node: n, .. } => *n == node,
         NetEvent::Partition { .. }
         | NetEvent::Heal { .. }
         | NetEvent::NemesisToggled { .. }

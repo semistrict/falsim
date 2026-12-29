@@ -142,13 +142,17 @@ pub struct OciImageConfig {
     pub gid: Option<u32>,
 }
 
-/// Result of resolving an OCI image into a cached deterministic EROFS root.
+/// Result of resolving an OCI image into either a cached deterministic EROFS
+/// root or a stacked content-addressed `virtio-fs` `.flayer` root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedOciImage {
     pub image_path: PathBuf,
     pub image_hash: String,
     pub digest: String,
     pub config: OciImageConfig,
+    /// Ordered bottom-to-top content-addressed `.flayer` BLAKE3 hashes in
+    /// `$FALSIM_HOME/layers/` when stacked `virtio-fs` mode is active.
+    pub rootfs_layers: Vec<[u8; 32]>,
 }
 
 /// Prefixes whose suffix is a host filesystem path.
@@ -309,8 +313,9 @@ fn validate_sha256_digest(digest: &str) -> Result<&str> {
     Ok(hex)
 }
 
-/// Resolves an OCI/Docker image reference into a cached deterministic EROFS
-/// root image under `home.images()` plus its parsed [`OciImageConfig`].
+/// Resolves an OCI/Docker image reference into a cached deterministic root
+/// (stacked `virtio-fs` `.flayer`s by default, or EROFS when
+/// `FALSIM_OCI_ROOTFS=erofs`) plus its parsed [`OciImageConfig`].
 ///
 /// Unprefixed image references (for example `mylib`, `my-app:dev`, or
 /// `alpine:3.21`) check the local Docker daemon first when an image matching
@@ -322,13 +327,27 @@ pub fn resolve_oci_image(
     base_dir: &Path,
     guest_arch: &str,
 ) -> Result<ResolvedOciImage> {
+    resolve_oci_image_with_cache_policy(home, raw_ref, base_dir, guest_arch, false)
+}
+
+fn resolve_oci_image_with_cache_policy(
+    home: &Home,
+    raw_ref: &str,
+    base_dir: &Path,
+    guest_arch: &str,
+    prefer_cached_registry_refs: bool,
+) -> Result<ResolvedOciImage> {
     let source = parse_oci_source(raw_ref, base_dir)?;
     ensure_oci_dirs(home)?;
 
     match source {
-        OciSource::Registry(rref) => {
-            resolve_local_or_registry_image(home, raw_ref.trim(), &rref, guest_arch)
-        }
+        OciSource::Registry(rref) => resolve_local_or_registry_image(
+            home,
+            raw_ref.trim(),
+            &rref,
+            guest_arch,
+            prefer_cached_registry_refs,
+        ),
         OciSource::Archive(path) => resolve_archive_image(home, &path, guest_arch),
         OciSource::Dir(dir) => resolve_oci_dir_image(home, &dir, guest_arch),
         OciSource::DockerDaemon(name) => resolve_docker_daemon_image(home, &name, guest_arch),
@@ -425,11 +444,33 @@ pub fn resolve_node_oci_source(
     base_dir: &Path,
     guest_arch: &str,
 ) -> Result<ResolvedOciImage> {
+    resolve_node_oci_source_with_policy(home, image, build, base_dir, guest_arch, false)
+}
+
+/// Like [`resolve_node_oci_source`], but when `prefer_cached_registry_refs` is
+/// `true` (and `FALSIM_OCI_REFRESH` is unset), already-pulled remote registry
+/// tags hit the local `$FALSIM_HOME/cache/oci/refs/` cache without waiting on
+/// remote HTTPS manifest checks (while still honoring local Docker builds,
+/// local `docker build -t` retags, and local archives/dirs).
+pub fn resolve_node_oci_source_with_policy(
+    home: &Home,
+    image: Option<&str>,
+    build: Option<&DockerBuildSpec>,
+    base_dir: &Path,
+    guest_arch: &str,
+    prefer_cached_registry_refs: bool,
+) -> Result<ResolvedOciImage> {
     match (build, image) {
         (Some(build_spec), tag) => {
             build_and_resolve_dockerfile(home, build_spec, tag, base_dir, guest_arch)
         }
-        (None, Some(img_ref)) => resolve_oci_image(home, img_ref, base_dir, guest_arch),
+        (None, Some(img_ref)) => resolve_oci_image_with_cache_policy(
+            home,
+            img_ref,
+            base_dir,
+            guest_arch,
+            prefer_cached_registry_refs,
+        ),
         (None, None) => bail!("neither `image` nor `build` was specified"),
     }
 }
@@ -588,6 +629,7 @@ fn oci_staging_pid(name: &str) -> Option<u32> {
 pub(crate) fn collect_oci_leftovers(
     home: &Home,
     used_images: &HashSet<(u64, u64)>,
+    used_layers: &HashSet<[u8; 32]>,
     is_pid_alive: impl Fn(u32) -> bool,
 ) -> Result<Vec<(PathBuf, u64)>> {
     let mut found = Vec::new();
@@ -630,7 +672,23 @@ pub(crate) fn collect_oci_leftovers(
             .unwrap_or(false)
     };
 
-    // 2. Config JSONs whose matching EROFS image is missing or no longer used.
+    let layers_cfg_is_retained = |cfg_path: &Path| -> bool {
+        let Ok(bytes) = fs::read(cfg_path) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_slice::<CachedOciLayersFile>(&bytes) else {
+            return false;
+        };
+        !parsed.layer_hashes.is_empty()
+            && parsed.layer_hashes.iter().all(|hex| {
+                crate::oci_layers::parse_layer_hash(hex)
+                    .map(|h| used_layers.contains(&h))
+                    .unwrap_or(false)
+            })
+    };
+
+    // 2. Config JSONs whose matching EROFS image or `.flayer` stack is missing
+    //    or no longer used.
     let configs_dir = oci_root.join("configs");
     match fs::read_dir(&configs_dir) {
         Ok(entries) => {
@@ -642,7 +700,11 @@ pub(crate) fn collect_oci_leftovers(
                 let retain = if let Some(stem) = name_str.strip_suffix(".json")
                     && !name_str.starts_with('.')
                 {
-                    erofs_is_retained(&home.images().join(format!("{stem}.erofs")))
+                    if name_str.starts_with("layers-") {
+                        layers_cfg_is_retained(&path)
+                    } else {
+                        erofs_is_retained(&home.images().join(format!("{stem}.erofs")))
+                    }
                 } else {
                     false
                 };
@@ -677,6 +739,11 @@ pub(crate) fn collect_oci_leftovers(
                     && let Ok(ptr) = serde_json::from_slice::<CachedRefPointer>(&bytes)
                 {
                     erofs_is_retained(&cached_erofs_path(home, arch, &ptr.key_hex))
+                        || layers_cfg_is_retained(&cached_layers_config_path(
+                            home,
+                            arch,
+                            &ptr.key_hex,
+                        ))
                 } else {
                     false
                 };
@@ -696,7 +763,135 @@ pub(crate) fn collect_oci_leftovers(
         }
     }
 
+    // 4. OCI layer-index cache pointers whose target `.flayer` is no longer used.
+    let layer_index_dir = oci_root.join("layer-index");
+    match fs::read_dir(&layer_index_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let retain = if !name_str.starts_with('.')
+                    && let Ok(text) = fs::read_to_string(&path)
+                    && let Ok(hash) = crate::oci_layers::parse_layer_hash(text.trim())
+                {
+                    used_layers.contains(&hash)
+                } else {
+                    false
+                };
+                if !retain {
+                    let bytes = if entry.file_type()?.is_dir() {
+                        crate::home::bytes_under(&path)
+                    } else {
+                        entry.metadata()?.len()
+                    };
+                    found.push((path, bytes));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", layer_index_dir.display()));
+        }
+    }
+
     Ok(found)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedOciLayersFile {
+    #[serde(flatten)]
+    config: OciImageConfig,
+    layer_hashes: Vec<String>,
+    stack_hash: String,
+}
+
+fn cached_layers_config_path(home: &Home, arch: &str, key_hex: &str) -> PathBuf {
+    home.oci_cache()
+        .join("configs")
+        .join(format!("layers-{arch}-{key_hex}.json"))
+}
+
+fn parse_raw_image_config_from_tree(
+    bytes: &[u8],
+    tree: &crate::oci_layers::StackedRootfsTree,
+    guest_arch: &str,
+) -> Result<OciImageConfig> {
+    let raw: OciRawImageConfigFile =
+        serde_json::from_slice(bytes).context("parsing OCI image config JSON")?;
+    if let Some(os) = raw.os.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !os.eq_ignore_ascii_case("linux")
+    {
+        bail!("OCI image targets OS {os:?}, expected \"linux\"");
+    }
+    if let Some(arch) = raw
+        .architecture
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_oci_arch(arch);
+        if norm != normalize_oci_arch(guest_arch) {
+            bail!(
+                "OCI image targets linux/{arch}, which does not match guest VM architecture linux/{guest_arch}; \
+                 build or pull a linux/{guest_arch} image (for example `docker build --platform linux/{guest_arch} ...`)"
+            );
+        }
+    }
+    let c = raw.config.unwrap_or(OciRawContainerConfig {
+        entrypoint: None,
+        cmd: None,
+        env: None,
+        working_dir: None,
+        user: None,
+    });
+    let user = c.user.filter(|u| !u.trim().is_empty());
+    let (uid, gid) = match user.as_deref() {
+        Some(u) => crate::oci_layers::resolve_container_user_from_tree(u, tree),
+        None => (None, None),
+    };
+    Ok(OciImageConfig {
+        entrypoint: c.entrypoint.unwrap_or_default(),
+        cmd: c.cmd.unwrap_or_default(),
+        env: c.env.unwrap_or_default(),
+        working_dir: c.working_dir.filter(|w| !w.trim().is_empty()),
+        user,
+        uid,
+        gid,
+    })
+}
+
+fn finalize_staged_oci_layers(
+    home: &Home,
+    guest_arch: &str,
+    digest: &str,
+    key_hex: &str,
+    config_bytes: &[u8],
+    layer_hashes: Vec<[u8; 32]>,
+) -> Result<ResolvedOciImage> {
+    let tree = crate::oci_layers::load_stacked_rootfs(home, &layer_hashes)?;
+    let config = parse_raw_image_config_from_tree(config_bytes, &tree, guest_arch)?;
+    let stack_hash = crate::oci_layers::format_layer_hash(&tree.stack_hash);
+    let layer_hexes: Vec<String> = layer_hashes
+        .iter()
+        .map(crate::oci_layers::format_layer_hash)
+        .collect();
+    write_json_atomic(
+        &cached_layers_config_path(home, guest_arch, key_hex),
+        &CachedOciLayersFile {
+            config: config.clone(),
+            layer_hashes: layer_hexes,
+            stack_hash: stack_hash.clone(),
+        },
+    )?;
+    Ok(ResolvedOciImage {
+        image_path: PathBuf::new(),
+        image_hash: stack_hash,
+        digest: digest.to_string(),
+        config,
+        rootfs_layers: layer_hashes,
+    })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -784,6 +979,40 @@ fn load_cached_oci(
     digest: &str,
     key_hex: &str,
 ) -> Result<Option<ResolvedOciImage>> {
+    if crate::oci_layers::oci_rootfs_uses_virtiofs() {
+        let cfg_path = cached_layers_config_path(home, arch, key_hex);
+        if !cfg_path.is_file() {
+            return Ok(None);
+        }
+        let cfg_text = fs::read_to_string(&cfg_path)?;
+        let cached: CachedOciLayersFile = match serde_json::from_str(&cfg_text) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        if cached.layer_hashes.is_empty() {
+            return Ok(None);
+        }
+        let mut parsed_hashes = Vec::with_capacity(cached.layer_hashes.len());
+        for h in &cached.layer_hashes {
+            let Ok(bytes) = crate::oci_layers::parse_layer_hash(h) else {
+                return Ok(None);
+            };
+            if !crate::oci_layers::layer_path(home, &bytes).is_file() {
+                return Ok(None);
+            }
+            parsed_hashes.push(bytes);
+        }
+        let stack_hash = crate::oci_layers::format_layer_hash(
+            &crate::oci_layers::compute_rootfs_stack_hash(&parsed_hashes),
+        );
+        return Ok(Some(ResolvedOciImage {
+            image_path: PathBuf::new(),
+            image_hash: stack_hash,
+            digest: digest.to_string(),
+            config: cached.config,
+            rootfs_layers: parsed_hashes,
+        }));
+    }
     let erofs = cached_erofs_path(home, arch, key_hex);
     let cfg_path = cached_config_path(home, arch, key_hex);
     if !erofs.is_file() || !cfg_path.is_file() {
@@ -845,6 +1074,7 @@ fn load_cached_oci(
         image_hash,
         digest: digest.to_string(),
         config: cached.config,
+        rootfs_layers: Vec::new(),
     }))
 }
 
@@ -1092,9 +1322,19 @@ fn resolve_registry_image(
     home: &Home,
     rref: &RegistryRef,
     guest_arch: &str,
+    prefer_cached_refs: bool,
 ) -> Result<ResolvedOciImage> {
     let offline = std::env::var_os("FALSIM_OCI_OFFLINE")
         .is_some_and(|v| v == "1" || v == "true" || v == "yes");
+    let refresh = std::env::var_os("FALSIM_OCI_REFRESH")
+        .is_some_and(|v| v == "1" || v == "true" || v == "yes");
+    if prefer_cached_refs
+        && !refresh
+        && !rref.is_digest
+        && let Some(hit) = lookup_cached_ref(home, guest_arch, &rref.canonical_string())?
+    {
+        return Ok(hit);
+    }
     resolve_registry_image_with_mode(home, rref, guest_arch, offline)
 }
 
@@ -1239,37 +1479,80 @@ fn resolve_registry_image_with_mode(
     )?;
     verify_sha256(&config_bytes, &platform_manifest.config.digest)?;
 
-    // Fetch, verify, and extract each layer in order.
-    for (idx, layer) in platform_manifest.layers.iter().enumerate() {
-        let layer_file = stage.path.join(format!("layer-{idx}.blob"));
-        fetch_blob_to_file(
-            &agent,
-            &rref.registry,
-            &rref.repository,
-            &layer.digest,
-            &mut bearer_token,
-            &layer_file,
-        )?;
-        unpack_layer_file(&layer_file, &rootfs, &mut meta_map, None).with_context(|| {
-            format!(
-                "unpacking layer {idx} ({}) of {}",
-                layer.digest,
-                rref.canonical_string()
+    // Fetch, verify, and pack or extract each layer in order.
+    let resolved = if crate::oci_layers::oci_rootfs_uses_virtiofs() {
+        let mut layer_hashes = Vec::with_capacity(platform_manifest.layers.len());
+        for (idx, layer) in platform_manifest.layers.iter().enumerate() {
+            if let Some(hit) = crate::oci_layers::lookup_cached_layer_by_digest(home, &layer.digest)
+            {
+                layer_hashes.push(hit);
+                continue;
+            }
+            let layer_file = stage.path.join(format!("layer-{idx}.blob"));
+            fetch_blob_to_file(
+                &agent,
+                &rref.registry,
+                &rref.repository,
+                &layer.digest,
+                &mut bearer_token,
+                &layer_file,
+            )?;
+            let h = crate::oci_layers::pack_layer_file_to_cas(
+                home,
+                &layer_file,
+                Some(&layer.digest),
+                None,
             )
-        })?;
-        let _ = fs::remove_file(&layer_file);
-    }
+            .with_context(|| {
+                format!(
+                    "packing layer {idx} ({}) of {}",
+                    layer.digest,
+                    rref.canonical_string()
+                )
+            })?;
+            let _ = fs::remove_file(&layer_file);
+            layer_hashes.push(h);
+        }
+        finalize_staged_oci_layers(
+            home,
+            guest_arch,
+            &resolved_digest,
+            &key_hex,
+            &config_bytes,
+            layer_hashes,
+        )?
+    } else {
+        for (idx, layer) in platform_manifest.layers.iter().enumerate() {
+            let layer_file = stage.path.join(format!("layer-{idx}.blob"));
+            fetch_blob_to_file(
+                &agent,
+                &rref.registry,
+                &rref.repository,
+                &layer.digest,
+                &mut bearer_token,
+                &layer_file,
+            )?;
+            unpack_layer_file(&layer_file, &rootfs, &mut meta_map, None).with_context(|| {
+                format!(
+                    "unpacking layer {idx} ({}) of {}",
+                    layer.digest,
+                    rref.canonical_string()
+                )
+            })?;
+            let _ = fs::remove_file(&layer_file);
+        }
 
-    let resolved = finalize_staged_oci_image(
-        home,
-        guest_arch,
-        &resolved_digest,
-        &key_hex,
-        &config_bytes,
-        &rootfs,
-        &meta_map,
-        &stage.path,
-    )?;
+        finalize_staged_oci_image(
+            home,
+            guest_arch,
+            &resolved_digest,
+            &key_hex,
+            &config_bytes,
+            &rootfs,
+            &meta_map,
+            &stage.path,
+        )?
+    };
     let _ = write_json_atomic(
         &cached_ref_path(home, guest_arch, &canonical),
         &CachedRefPointer {
@@ -1967,6 +2250,7 @@ fn resolve_local_or_registry_image(
     raw_ref: &str,
     rref: &RegistryRef,
     guest_arch: &str,
+    prefer_cached_registry_refs: bool,
 ) -> Result<ResolvedOciImage> {
     // Digest-pinned refs are immutable: check Falsim's own content-addressed
     // cache before consulting Docker or the network.
@@ -2004,7 +2288,7 @@ fn resolve_local_or_registry_image(
         ));
     }
 
-    match resolve_registry_image(home, rref, guest_arch) {
+    match resolve_registry_image(home, rref, guest_arch, prefer_cached_registry_refs) {
         Ok(img) => Ok(img),
         Err(reg_err) => {
             if let Some(mismatch) = local_arch_mismatch {
@@ -2051,13 +2335,58 @@ fn resolve_inspected_docker_image(
     }
 
     let stage = TempStageDir::new(&home.oci_cache().join("staging"), "docker-save")?;
+    let immutable_id = normalize_docker_image_id(&meta.id).ok();
+    let primary_ref = immutable_id.as_deref().unwrap_or(save_target);
+
+    // Fast path for stacked `virtio-fs`: stream `docker save` directly from
+    // stdout and skip writing any `blobs/sha256/<hex>` layer already present
+    // in `$FALSIM_HOME/layers/` (eliminating multi-GB temp writes on
+    // incremental Dockerfile rebuilds).
+    if crate::oci_layers::oci_rootfs_uses_virtiofs()
+        && let Some((ref digest, ref hex)) = cache_key
+    {
+        let unpacked_archive = stage.path.join("oci");
+        fs::create_dir_all(&unpacked_archive)?;
+        let streamed = stream_docker_save_to_dir(home, primary_ref, &unpacked_archive);
+        let ok = match streamed {
+            Ok(()) => true,
+            Err(_) if primary_ref != save_target => {
+                let _ = fs::remove_dir_all(&unpacked_archive);
+                fs::create_dir_all(&unpacked_archive)?;
+                stream_docker_save_to_dir(home, save_target, &unpacked_archive)?;
+                match inspect_local_docker_image(save_target) {
+                    DockerInspectOutcome::Found(after) if after.id == meta.id => true,
+                    DockerInspectOutcome::Found(after) => {
+                        bail!(
+                            "Docker tag {save_target:?} moved from {} to {} during `docker save`",
+                            meta.id,
+                            after.id
+                        );
+                    }
+                    _ => {
+                        bail!("Docker tag {save_target:?} disappeared during `docker save`");
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if ok {
+            return resolve_extracted_oci_layout(
+                home,
+                &unpacked_archive,
+                &stage.path,
+                guest_arch,
+                digest,
+                hex,
+            );
+        }
+    }
+
     let archive_path = stage.path.join("image.tar");
     // Prefer saving by immutable image ID (`sha256:...`) so concurrent retags
     // cannot swap the layers cached under `meta`'s content key. Fall back to
     // `save_target` only if a minimal wrapper does not accept IDs, verifying
     // post-save that `save_target` still resolves to the exact same image ID.
-    let immutable_id = normalize_docker_image_id(&meta.id).ok();
-    let primary_ref = immutable_id.as_deref().unwrap_or(save_target);
     let mut output = Command::new(docker_command())
         .args(["save", "-o"])
         .arg(&archive_path)
@@ -2418,6 +2747,37 @@ fn resolve_extracted_oci_layout(
         let manifest: OciManifest =
             serde_json::from_slice(&manifest_bytes).context("parsing OCI layout manifest")?;
         let config_bytes = read_oci_layout_blob(layout_dir, &manifest.config.digest)?;
+        if crate::oci_layers::oci_rootfs_uses_virtiofs() {
+            let mut layer_hashes = Vec::with_capacity(manifest.layers.len());
+            for (idx, layer) in manifest.layers.iter().enumerate() {
+                if let Some(hit) =
+                    crate::oci_layers::lookup_cached_layer_by_digest(home, &layer.digest)
+                {
+                    layer_hashes.push(hit);
+                    continue;
+                }
+                let hex = validate_sha256_digest(&layer.digest)?;
+                let blob_rel = PathBuf::from("blobs").join("sha256").join(hex);
+                let (blob_path, _) = open_regular_in_dir(layout_dir, &blob_rel)?;
+                verify_file_sha256(&blob_path, &layer.digest)?;
+                let h = crate::oci_layers::pack_layer_file_to_cas(
+                    home,
+                    &blob_path,
+                    Some(&layer.digest),
+                    None,
+                )
+                .with_context(|| format!("packing OCI layout layer {idx} ({})", layer.digest))?;
+                layer_hashes.push(h);
+            }
+            return finalize_staged_oci_layers(
+                home,
+                guest_arch,
+                digest,
+                key_hex,
+                &config_bytes,
+                layer_hashes,
+            );
+        }
         for (idx, layer) in manifest.layers.iter().enumerate() {
             let hex = validate_sha256_digest(&layer.digest)?;
             let blob_rel = PathBuf::from("blobs").join("sha256").join(hex);
@@ -2458,6 +2818,36 @@ fn resolve_extracted_oci_layout(
                 "docker-save config rootfs.diff_ids count ({}) does not match manifest layer count ({})",
                 diff_ids.len(),
                 entry.layers.len()
+            );
+        }
+        if crate::oci_layers::oci_rootfs_uses_virtiofs() {
+            let mut layer_hashes = Vec::with_capacity(entry.layers.len());
+            for (idx, layer_rel) in entry.layers.iter().enumerate() {
+                let expected_diff_id = &diff_ids[idx];
+                validate_sha256_digest(expected_diff_id)?;
+                if let Some(hit) =
+                    crate::oci_layers::lookup_cached_layer_by_digest(home, expected_diff_id)
+                {
+                    layer_hashes.push(hit);
+                    continue;
+                }
+                let (layer_path, _) = open_regular_in_dir(layout_dir, Path::new(layer_rel))?;
+                let h = crate::oci_layers::pack_layer_file_to_cas(
+                    home,
+                    &layer_path,
+                    None,
+                    Some(expected_diff_id),
+                )
+                .with_context(|| format!("packing docker-save layer {idx} ({layer_rel})"))?;
+                layer_hashes.push(h);
+            }
+            return finalize_staged_oci_layers(
+                home,
+                guest_arch,
+                digest,
+                key_hex,
+                &config_bytes,
+                layer_hashes,
             );
         }
         for (idx, layer_rel) in entry.layers.iter().enumerate() {
@@ -2515,7 +2905,69 @@ fn extract_outer_archive_no_symlinks(archive_path: &Path, dst_dir: &Path) -> Res
     }
 }
 
+fn stream_docker_save_to_dir(home: &Home, image_ref: &str, dst_dir: &Path) -> Result<()> {
+    let mut child = Command::new(docker_command())
+        .args(["save", image_ref])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "running `{} save {image_ref}` (is docker installed?)",
+                docker_command().to_string_lossy()
+            )
+        })?;
+    let stdout = child.stdout.take().context("docker save stdout missing")?;
+    let extract_res =
+        extract_outer_tar_reader_inner(BufReader::with_capacity(256 * 1024, stdout), dst_dir, Some(home));
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "`{} save {image_ref}` failed with status {}",
+                docker_command().to_string_lossy(),
+                output.status
+            );
+        }
+        bail!(
+            "`{} save {image_ref}` failed: {detail}",
+            docker_command().to_string_lossy()
+        );
+    }
+    extract_res.with_context(|| format!("streaming saved Docker image {image_ref:?}"))
+}
+
+fn is_cached_oci_blob_entry(home: &Home, rel: &Path) -> bool {
+    let mut comps = rel.components();
+    let (Some(c0), Some(c1), Some(c2), None) =
+        (comps.next(), comps.next(), comps.next(), comps.next())
+    else {
+        return false;
+    };
+    if c0.as_os_str() != "blobs" || c1.as_os_str() != "sha256" {
+        return false;
+    }
+    let Some(hex) = c2.as_os_str().to_str() else {
+        return false;
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let digest = format!("sha256:{}", hex.to_ascii_lowercase());
+    crate::oci_layers::lookup_cached_layer_by_digest(home, &digest).is_some()
+}
+
 fn extract_outer_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<()> {
+    extract_outer_tar_reader_inner(reader, dst_dir, None)
+}
+
+fn extract_outer_tar_reader_inner<R: Read>(
+    reader: R,
+    dst_dir: &Path,
+    skip_cached_layers_home: Option<&Home>,
+) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     for entry_res in archive.entries().context("reading outer OCI archive")? {
         let mut entry = entry_res.context("reading outer OCI archive entry")?;
@@ -2537,6 +2989,13 @@ fn extract_outer_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<()> {
                 fs::create_dir_all(&dest)?;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
+                if let Some(home) = skip_cached_layers_home
+                    && is_cached_oci_blob_entry(home, &rel)
+                {
+                    // Layer blob is already packed and indexed in `$FALSIM_HOME/layers/`;
+                    // skip writing it to staging disk.
+                    continue;
+                }
                 verify_no_symlink_ancestors(dst_dir, &rel)?;
                 let dest = dst_dir.join(&rel);
                 if let Some(parent) = dest.parent() {
@@ -2607,6 +3066,7 @@ fn finalize_staged_oci_image(
         image_hash,
         digest: digest.to_string(),
         config,
+        rootfs_layers: Vec::new(),
     })
 }
 
@@ -3599,7 +4059,8 @@ mod tests {
         )
         .unwrap();
 
-        let leftovers: HashSet<PathBuf> = collect_oci_leftovers(&home, &used, |pid| pid == 4242)
+        let leftovers: HashSet<PathBuf> =
+            collect_oci_leftovers(&home, &used, &HashSet::new(), |pid| pid == 4242)
             .unwrap()
             .into_iter()
             .map(|(p, _)| p)
@@ -3878,7 +4339,8 @@ mod tests {
 
     #[test]
     fn load_cached_oci_persists_and_revalidates_erofs_hash_by_stat_stamp() {
-        let tmp = std::env::temp_dir().join(format!(
+        crate::oci_layers::with_erofs_mode(|| {
+            let tmp = std::env::temp_dir().join(format!(
             "falsim-oci-erofs-hash-cache-{}",
             std::process::id()
         ));
@@ -3934,5 +4396,6 @@ mod tests {
         assert_eq!(parsed.arch, "arm64");
 
         let _ = fs::remove_dir_all(&tmp);
+        });
     }
 }

@@ -869,6 +869,19 @@ pub struct CacheMissReason {
     pub detail: String,
 }
 
+/// Current resolved stacked `virtio-fs` `/rootfs` for one OCI-backed node,
+/// used to validate cached stage/leaf [`falsim_vmm::oci_layer::RootfsReadSet`]s
+/// across Docker image rebuilds.
+#[derive(Clone, Debug)]
+pub struct ResolvedNodeRootfs {
+    pub tree: Arc<falsim_vmm::oci_layer::StackedRootfsTree>,
+    pub layer_hashes: Vec<[u8; 32]>,
+    /// BLAKE3 hex digest of the node's `OciImageConfig` (`Entrypoint`/`Cmd`/
+    /// `Env`/`WorkingDir`/`User`) so config-only image rebuilds never reuse
+    /// a snapshot booted with old environment/entrypoint settings.
+    pub config_hash: String,
+}
+
 /// Host options controlling whole-cluster `POST http://falsim/fork` execution.
 #[derive(Clone, Debug)]
 pub struct ForkRunOptions {
@@ -880,6 +893,11 @@ pub struct ForkRunOptions {
     /// each cached stage's recorded [`falsim_vmm::virtio_fs::FuseReadSet`] and
     /// attached via step-pinned `FaultKind::MountFiles` on cache hit.
     pub current_bundles: BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
+    /// Current per-node stacked `virtio-fs` `/rootfs` OCI layer stacks,
+    /// validated against each cached stage/leaf's recorded
+    /// [`falsim_vmm::oci_layer::RootfsReadSet`] and hot-swapped via
+    /// step-pinned `FaultKind::MountRootfs` on cache hit.
+    pub current_rootfs_layers: BTreeMap<String, ResolvedNodeRootfs>,
     /// Optional branch filter/override applied when resuming a cached root fork.
     pub branches_override: Option<Vec<Value>>,
     /// Maximum concurrent CoW child clusters (defaults to host CPU parallelism).
@@ -912,6 +930,7 @@ impl Default for ForkRunOptions {
             cache_dir: None,
             cache_key: None,
             current_bundles: BTreeMap::new(),
+            current_rootfs_layers: BTreeMap::new(),
             branches_override: None,
             max_workers: None,
             max_depth: DEFAULT_MAX_FORK_DEPTH,
@@ -1050,9 +1069,10 @@ struct GuestForkRequest {
     stage: bool,
 }
 
-/// Schema version stamped on [`CachedForkMeta`] so domain-separated `base:` /
-/// `fresh:<seed>:` cache keys can never alias legacy pre-upgrade stage metadata.
-const FORK_CACHE_SCHEMA_VERSION: u32 = 2;
+/// Schema version stamped on [`CachedForkMeta`] so upgrades (domain-separated
+/// cache keys in v2, stacked `virtio-fs` `/rootfs` read sets in v3) never
+/// alias legacy stage metadata.
+const FORK_CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
@@ -1087,6 +1107,16 @@ struct CachedForkMeta {
     /// was captured.
     #[serde(default)]
     bundle_hashes: BTreeMap<String, String>,
+    /// Per-node exact deterministic FUSE read set observed on `/rootfs` from
+    /// boot up to this cached snapshot.
+    #[serde(default)]
+    rootfs_read_sets: BTreeMap<String, falsim_vmm::oci_layer::RootfsReadSet>,
+    /// Per-node ordered `.flayer` BLAKE3 hex hashes active at snapshot capture.
+    #[serde(default)]
+    rootfs_layer_hashes: BTreeMap<String, Vec<String>>,
+    /// Per-node `OciImageConfig` BLAKE3 hex hashes active at snapshot capture.
+    #[serde(default)]
+    rootfs_config_hashes: BTreeMap<String, String>,
 }
 
 /// Single authoritative rule shared across cold root, cold nested, and warm
@@ -1309,6 +1339,14 @@ struct CachedLeafEntry {
     /// `MountFiles` swap and before releasing the fork barrier).
     resume_bundle_hashes: BTreeMap<String, String>,
     bundle_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    rootfs_read_sets: BTreeMap<String, falsim_vmm::oci_layer::RootfsReadSet>,
+    #[serde(default)]
+    resume_rootfs_layers: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    rootfs_layer_hashes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    rootfs_config_hashes: BTreeMap<String, String>,
     result: ForkBranchResult,
 }
 
@@ -1396,6 +1434,10 @@ fn persist_cached_leaf(
     read_sets: BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
     resume_bundle_hashes: BTreeMap<String, String>,
     bundle_hashes: BTreeMap<String, String>,
+    rootfs_read_sets: BTreeMap<String, falsim_vmm::oci_layer::RootfsReadSet>,
+    resume_rootfs_layers: BTreeMap<String, Vec<String>>,
+    rootfs_layer_hashes: BTreeMap<String, Vec<String>>,
+    rootfs_config_hashes: BTreeMap<String, String>,
     result: &ForkBranchResult,
 ) {
     let path = cache_leaf_path(
@@ -1427,12 +1469,110 @@ fn persist_cached_leaf(
         read_sets,
         resume_bundle_hashes,
         bundle_hashes,
+        rootfs_read_sets,
+        resume_rootfs_layers,
+        rootfs_layer_hashes,
+        rootfs_config_hashes,
         result: stored_result,
     };
     let Ok(bytes) = serde_json::to_vec_pretty(&entry) else {
         return;
     };
     let _ = crate::image::write_atomic(&path, &bytes);
+}
+
+fn explain_rootfs_read_set_mismatch(
+    scope: &str,
+    rootfs_read_sets: &BTreeMap<String, falsim_vmm::oci_layer::RootfsReadSet>,
+    rootfs_layer_hashes: &BTreeMap<String, Vec<String>>,
+    rootfs_config_hashes: &BTreeMap<String, String>,
+    current_rootfs_layers: &BTreeMap<String, ResolvedNodeRootfs>,
+) -> Option<CacheMissReason> {
+    for node in rootfs_layer_hashes.keys() {
+        if !rootfs_read_sets.contains_key(node) {
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: None,
+                op: "corrupt".into(),
+                detail: "cached metadata is missing per-node rootfs FUSE read set".into(),
+            });
+        }
+    }
+    for (node, cur) in current_rootfs_layers {
+        if !rootfs_layer_hashes.contains_key(node) {
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: None,
+                op: "rootfs_added".into(),
+                detail: "node switched to stacked virtio-fs /rootfs after cached snapshot was captured".into(),
+            });
+        }
+        if rootfs_config_hashes.get(node).map(String::as_str) != Some(cur.config_hash.as_str()) {
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: None,
+                op: "oci_config_changed".into(),
+                detail: "node OCI image runtime config (Env/Entrypoint/Cmd/User/WorkingDir) changed".into(),
+            });
+        }
+    }
+    for node in rootfs_layer_hashes.keys() {
+        if !current_rootfs_layers.contains_key(node) {
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: None,
+                op: "rootfs_removed".into(),
+                detail: "node no longer uses stacked virtio-fs /rootfs".into(),
+            });
+        }
+    }
+    for (node, read_set) in rootfs_read_sets {
+        let Some(cur) = current_rootfs_layers.get(node) else {
+            if !read_set.is_empty() {
+                return Some(CacheMissReason {
+                    scope: scope.to_string(),
+                    node: Some(node.clone()),
+                    path: None,
+                    op: "rootfs_removed".into(),
+                    detail: "node no longer uses stacked virtio-fs /rootfs".into(),
+                });
+            }
+            continue;
+        };
+        if let Some(m) = read_set.first_mismatch(&cur.tree) {
+            let guest_path = if m.path.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", m.path)
+            };
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: Some(guest_path),
+                op: m.op,
+                detail: m.detail,
+            });
+        }
+    }
+    None
+}
+
+fn compute_rootfs_updates(
+    meta: &CachedForkMeta,
+    current_rootfs_layers: &BTreeMap<String, ResolvedNodeRootfs>,
+) -> BTreeMap<String, Vec<[u8; 32]>> {
+    let mut updates = BTreeMap::new();
+    for (node, cur) in current_rootfs_layers {
+        let cur_hex = crate::oci_layers::format_layer_hashes(&cur.layer_hashes);
+        if meta.rootfs_layer_hashes.get(node) != Some(&cur_hex) {
+            updates.insert(node.clone(), cur.layer_hashes.clone());
+        }
+    }
+    updates
 }
 
 fn explain_read_set_mismatch(
@@ -1622,10 +1762,19 @@ fn try_load_cached_leaf(
     ) {
         return Err(miss);
     }
+    if let Some(miss) = explain_rootfs_read_set_mismatch(
+        &scope,
+        &entry.rootfs_read_sets,
+        &entry.resume_rootfs_layers,
+        &entry.rootfs_config_hashes,
+        &opts.current_rootfs_layers,
+    ) {
+        return Err(miss);
+    }
     // If the leaf invoked guest `/sim/*` control RPCs (which observe
-    // `cluster_step` or event/log streams), a bundle swap at fork resume adds
-    // a `FilesMounted` fault step that could alter control-plane replies;
-    // require exact equality against the bundles active at fork resume.
+    // `cluster_step` or event/log streams), a bundle or rootfs swap at fork
+    // resume adds a fault step that could alter control-plane replies;
+    // require exact equality against the mounts/layers active at fork resume.
     if entry.observed_cluster_state {
         for (node, (_, cur_hash)) in &opts.current_bundles {
             let cur_hex = crate::files_bundle::format_bundle_hash(cur_hash);
@@ -1636,6 +1785,19 @@ fn try_load_cached_leaf(
                     path: None,
                     op: "bundle_step_changed".into(),
                     detail: "leaf inspected cluster control-plane state and mounted bundle hash changed"
+                        .into(),
+                });
+            }
+        }
+        for (node, cur) in &opts.current_rootfs_layers {
+            let cur_hex = crate::oci_layers::format_layer_hashes(&cur.layer_hashes);
+            if entry.resume_rootfs_layers.get(node) != Some(&cur_hex) {
+                return Err(CacheMissReason {
+                    scope,
+                    node: Some(node.clone()),
+                    path: None,
+                    op: "rootfs_step_changed".into(),
+                    detail: "leaf inspected cluster control-plane state and rootfs layer stack changed"
                         .into(),
                 });
             }
@@ -1971,6 +2133,16 @@ pub fn probe_fork_tree_cache(home: &Home, opts: &ForkRunOptions) -> Result<ForkC
             stage_misses.push(miss);
             continue;
         }
+        if let Some(miss) = explain_rootfs_read_set_mismatch(
+            &scope,
+            &meta.rootfs_read_sets,
+            &meta.rootfs_layer_hashes,
+            &meta.rootfs_config_hashes,
+            &opts.current_rootfs_layers,
+        ) {
+            stage_misses.push(miss);
+            continue;
+        }
         let snap_path = cache_dir.join(&meta.snapshot_file);
         let Some(read_lease) = acquire_snapshot_read_lease(&snap_path) else {
             stage_misses.push(CacheMissReason {
@@ -2126,6 +2298,7 @@ pub fn probe_fork_tree_cache(home: &Home, opts: &ForkRunOptions) -> Result<ForkC
         };
 
         let bundle_updates = compute_bundle_updates(&meta, &opts.current_bundles);
+        let rootfs_updates = compute_rootfs_updates(&meta, &opts.current_rootfs_layers);
         let host_parallel = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4);
@@ -2154,6 +2327,7 @@ pub fn probe_fork_tree_cache(home: &Home, opts: &ForkRunOptions) -> Result<ForkC
             Some(probe),
             child_on_spine,
             &bundle_updates,
+            &rootfs_updates,
             if !is_stage { Some(&leaf_ctx) } else { None },
         );
         drop(read_lease);
@@ -2417,6 +2591,7 @@ pub fn run_fork_tree_in_place(
                 opts.clone()
             };
             let no_updates = BTreeMap::new();
+            let no_rootfs_updates = BTreeMap::new();
 
             let children_res = fan_out_fork_children(
                 &home,
@@ -2432,6 +2607,7 @@ pub fn run_fork_tree_in_place(
                 None,
                 child_on_spine,
                 &no_updates,
+                &no_rootfs_updates,
                 if !is_stage { leaf_ctx.as_ref() } else { None },
             );
             drop(cached_lease);
@@ -2661,6 +2837,20 @@ fn persist_fork_snapshot(
                 bundle_hashes.insert(node, crate::files_bundle::format_bundle_hash(&h));
             }
         }
+        let vfs_rootfs_states = session.virtio_fs_rootfs_states()?;
+        let mut rootfs_read_sets = BTreeMap::new();
+        let mut rootfs_layer_hashes = BTreeMap::new();
+        for (node, (rs, layers)) in vfs_rootfs_states {
+            rootfs_read_sets.insert(node.clone(), rs);
+            if !layers.is_empty() {
+                rootfs_layer_hashes.insert(node, crate::oci_layers::format_layer_hashes(&layers));
+            }
+        }
+        let rootfs_config_hashes: BTreeMap<String, String> = opts
+            .current_rootfs_layers
+            .iter()
+            .map(|(node, r)| (node.clone(), r.config_hash.clone()))
+            .collect();
 
         let pid = std::process::id();
         let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2701,6 +2891,9 @@ fn persist_fork_snapshot(
                 reports: prefix_reports.to_vec(),
                 read_sets,
                 bundle_hashes,
+                rootfs_read_sets,
+                rootfs_layer_hashes,
+                rootfs_config_hashes,
             };
             std::fs::write(&tmp_meta, serde_json::to_vec_pretty(&meta)?)?;
             std::fs::rename(&tmp_meta, &meta_path)?;
@@ -2780,6 +2973,7 @@ fn fan_out_fork_children(
     first_preopened: Option<ClusterSession>,
     on_cache_spine: bool,
     bundle_updates: &BTreeMap<String, [u8; 32]>,
+    rootfs_updates: &BTreeMap<String, Vec<[u8; 32]>>,
     leaf_cache_ctx: Option<&LeafCacheContext>,
 ) -> Result<Vec<ForkBranchResult>> {
     let plan: Vec<(usize, Option<CacheMissReason>)> =
@@ -2799,6 +2993,7 @@ fn fan_out_fork_children(
         first_preopened,
         on_cache_spine,
         bundle_updates,
+        rootfs_updates,
         leaf_cache_ctx,
     )
 }
@@ -2822,6 +3017,7 @@ fn fan_out_fork_children_indices(
     first_preopened: Option<ClusterSession>,
     on_cache_spine: bool,
     bundle_updates: &BTreeMap<String, [u8; 32]>,
+    rootfs_updates: &BTreeMap<String, Vec<[u8; 32]>>,
     leaf_cache_ctx: Option<&LeafCacheContext>,
 ) -> Result<Vec<ForkBranchResult>> {
     if plan.is_empty() {
@@ -2875,6 +3071,7 @@ fn fan_out_fork_children_indices(
                 initial_session,
                 on_cache_spine,
                 bundle_updates,
+                rootfs_updates,
                 leaf_cache_ctx,
             );
             res.cache_miss = cache_miss.clone();
@@ -2946,6 +3143,7 @@ fn run_single_fork_branch(
     preopened: Option<ClusterSession>,
     on_cache_spine: bool,
     bundle_updates: &BTreeMap<String, [u8; 32]>,
+    rootfs_updates: &BTreeMap<String, Vec<[u8; 32]>>,
     leaf_cache_ctx: Option<&LeafCacheContext>,
 ) -> ForkBranchResult {
     let t0 = Instant::now();
@@ -3019,6 +3217,32 @@ fn run_single_fork_branch(
         }
     }
 
+    for (target_node, layer_hashes) in rootfs_updates {
+        if let Err(e) = session.mount_rootfs_layers(target_node, layer_hashes.clone()) {
+            return ForkBranchResult {
+                index,
+                depth,
+                branch,
+                verdict: "failed".into(),
+                exit_code: None,
+                cluster_id: None,
+                cluster_ns: session.cluster_ns(),
+                wall_ms: t0.elapsed().as_millis() as u64,
+                cache_hit: false,
+                cache_miss: None,
+                error: Some(format!(
+                    "failed to mount updated virtio-fs /rootfs layers on {target_node}: {e:#}"
+                )),
+                reports: Vec::new(),
+                driver_logs: collect_driver_tail_logs(&session, 30),
+                children: Vec::new(),
+                recorded: false,
+                tx_frames: 0,
+                dropped_frames: 0,
+            };
+        }
+    }
+
     let resume_bundle_hashes: BTreeMap<String, String> = session
         .virtio_fs_states()
         .ok()
@@ -3027,6 +3251,19 @@ fn run_single_fork_branch(
                 .into_iter()
                 .filter_map(|(node, (_, bundle_opt))| {
                     bundle_opt.map(|h| (node, crate::files_bundle::format_bundle_hash(&h)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let resume_rootfs_layers: BTreeMap<String, Vec<String>> = session
+        .virtio_fs_rootfs_states()
+        .ok()
+        .map(|states| {
+            states
+                .into_iter()
+                .filter_map(|(node, (_, layers))| {
+                    (!layers.is_empty())
+                        .then(|| (node, crate::oci_layers::format_layer_hashes(&layers)))
                 })
                 .collect()
         })
@@ -3123,6 +3360,11 @@ fn run_single_fork_branch(
                 } else {
                     None
                 };
+                let final_rootfs_vfs = if leaf_cache_ctx.is_some() && !opts.no_cache {
+                    session.virtio_fs_rootfs_states().ok()
+                } else {
+                    None
+                };
                 let observed_cluster_state =
                     session.guest_control_state_reads() > before_ctrl_reads;
                 let all_reports = session.guest_reports();
@@ -3209,6 +3451,24 @@ fn run_single_fork_branch(
                             bundle_hashes.insert(node, crate::files_bundle::format_bundle_hash(&h));
                         }
                     }
+                    let mut rootfs_read_sets = BTreeMap::new();
+                    let mut rootfs_layer_hashes = BTreeMap::new();
+                    if let Some(r_states) = final_rootfs_vfs {
+                        for (node, (rs, layers)) in r_states {
+                            rootfs_read_sets.insert(node.clone(), rs);
+                            if !layers.is_empty() {
+                                rootfs_layer_hashes.insert(
+                                    node,
+                                    crate::oci_layers::format_layer_hashes(&layers),
+                                );
+                            }
+                        }
+                    }
+                    let rootfs_config_hashes: BTreeMap<String, String> = opts
+                        .current_rootfs_layers
+                        .iter()
+                        .map(|(node, r)| (node.clone(), r.config_hash.clone()))
+                        .collect();
                     let expected_keyframes = result
                         .cluster_id
                         .as_deref()
@@ -3226,6 +3486,10 @@ fn run_single_fork_branch(
                         read_sets,
                         resume_bundle_hashes.clone(),
                         bundle_hashes,
+                        rootfs_read_sets,
+                        resume_rootfs_layers.clone(),
+                        rootfs_layer_hashes,
+                        rootfs_config_hashes,
                         &result,
                     );
                 }
@@ -3320,6 +3584,7 @@ fn run_single_fork_branch(
                     opts.clone()
                 };
                 let no_updates = BTreeMap::new();
+                let no_rootfs_updates = BTreeMap::new();
                 let nested = fan_out_fork_children(
                     home,
                     &child_snap,
@@ -3334,6 +3599,7 @@ fn run_single_fork_branch(
                     None,
                     next_on_spine,
                     &no_updates,
+                    &no_rootfs_updates,
                     if !is_stage {
                         child_leaf_ctx.as_ref()
                     } else {
@@ -3673,6 +3939,9 @@ mod tests {
             reports: Vec::new(),
             read_sets,
             bundle_hashes,
+            rootfs_read_sets: BTreeMap::new(),
+            rootfs_layer_hashes: BTreeMap::new(),
+            rootfs_config_hashes: BTreeMap::new(),
         };
 
         // Case 1: edit untouched `tests/a.spec.ts` -> read set still matches,
@@ -3806,6 +4075,9 @@ mod tests {
             reports: vec![json!({ "phase": "specs" })],
             read_sets: stage_read_sets,
             bundle_hashes: bundle_hashes.clone(),
+            rootfs_read_sets: BTreeMap::new(),
+            rootfs_layer_hashes: BTreeMap::new(),
+            rootfs_config_hashes: BTreeMap::new(),
         };
         std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
 
@@ -3857,6 +4129,10 @@ mod tests {
                 lrs_map,
                 bundle_hashes.clone(),
                 bundle_hashes.clone(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
                 &res,
             );
         }
@@ -3926,6 +4202,10 @@ mod tests {
                 lrs_map,
                 bundle_hashes.clone(),
                 bundle_hashes.clone(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
                 &ctrl_res,
             );
             // Same bundles still hit; changed bundles miss with `bundle_step_changed`.
@@ -4037,5 +4317,221 @@ mod tests {
         assert!(explained.contains("[browser:/build/tests/a.spec.ts op=file]"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rootfs_read_set_pruning_oci_config_hash_and_step_change_guards() {
+        use falsim_vmm::oci_layer::{
+            OciLayerEntry, OciLayerEntryKind, OciLayerManifest, RootfsObservedPath, RootfsReadSet,
+            StackedRootfsTree, decode_layer_bytes, encode_layer_bytes, format_layer_hash,
+        };
+
+        let base_bytes = b"base-bin";
+        let (l1_bytes, l1_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "usr/bin/app".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    kind: OciLayerEntryKind::File {
+                        size: base_bytes.len() as u64,
+                        content_hash: *blake3::hash(base_bytes).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            base_bytes,
+        )
+        .unwrap();
+        let l1 = decode_layer_bytes(l1_bytes, Some(l1_hash)).unwrap();
+
+        let top1_bytes = b"v1";
+        let (l2a_bytes, l2a_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "app/extra.txt".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                    kind: OciLayerEntryKind::File {
+                        size: top1_bytes.len() as u64,
+                        content_hash: *blake3::hash(top1_bytes).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            top1_bytes,
+        )
+        .unwrap();
+        let l2a = decode_layer_bytes(l2a_bytes, Some(l2a_hash)).unwrap();
+
+        let top2_bytes = b"v2-untouched";
+        let (l2b_bytes, l2b_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "app/extra.txt".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                    kind: OciLayerEntryKind::File {
+                        size: top2_bytes.len() as u64,
+                        content_hash: *blake3::hash(top2_bytes).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            top2_bytes,
+        )
+        .unwrap();
+        let l2b = decode_layer_bytes(l2b_bytes, Some(l2b_hash)).unwrap();
+
+        let edited_bin = b"base-bin-v2";
+        let (l2c_bytes, l2c_hash) = encode_layer_bytes(
+            &OciLayerManifest {
+                entries: vec![OciLayerEntry {
+                    path: "usr/bin/app".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    kind: OciLayerEntryKind::File {
+                        size: edited_bin.len() as u64,
+                        content_hash: *blake3::hash(edited_bin).as_bytes(),
+                        data_offset: 0,
+                    },
+                    xattrs: Vec::new(),
+                }],
+            },
+            edited_bin,
+        )
+        .unwrap();
+        let l2c = decode_layer_bytes(l2c_bytes, Some(l2c_hash)).unwrap();
+
+        let tree_a = StackedRootfsTree::from_layers(vec![Arc::clone(&l1), l2a]).unwrap();
+        let tree_b = StackedRootfsTree::from_layers(vec![Arc::clone(&l1), l2b]).unwrap();
+        let tree_c = StackedRootfsTree::from_layers(vec![l1, l2c]).unwrap();
+
+        let app_ref = tree_a.get_path("usr/bin/app").unwrap();
+        let mut rrs = RootfsReadSet::default();
+        rrs.record(
+            "usr/bin/app".into(),
+            RootfsObservedPath::File {
+                ino: app_ref.ino,
+                uid: app_ref.uid,
+                gid: app_ref.gid,
+                mode: app_ref.mode,
+                nlink: app_ref.nlink,
+                size: app_ref.size(),
+                content_hash: app_ref.content_hash(),
+                xattrs_hash: app_ref.xattrs_hash(),
+            },
+        );
+        let mut rootfs_read_sets = BTreeMap::new();
+        rootfs_read_sets.insert("app".to_string(), rrs);
+        let mut rootfs_layer_hashes = BTreeMap::new();
+        rootfs_layer_hashes.insert(
+            "app".to_string(),
+            vec![format_layer_hash(&l1_hash), format_layer_hash(&l2a_hash)],
+        );
+        let mut rootfs_config_hashes = BTreeMap::new();
+        rootfs_config_hashes.insert("app".to_string(), "cfg-v1".to_string());
+
+        let meta = CachedForkMeta {
+            cache_schema: FORK_CACHE_SCHEMA_VERSION,
+            cache_key: "k".into(),
+            stage_depth: 1,
+            stage: true,
+            snapshot_file: "snap.rwcsnap".into(),
+            node: "app".into(),
+            barrier_name: GUEST_FORK_BARRIER_NAME.into(),
+            name: Some("stage1".into()),
+            branches: vec![json!("b1")],
+            max_workers: None,
+            reports: Vec::new(),
+            read_sets: BTreeMap::new(),
+            bundle_hashes: BTreeMap::new(),
+            rootfs_read_sets: rootfs_read_sets.clone(),
+            rootfs_layer_hashes: rootfs_layer_hashes.clone(),
+            rootfs_config_hashes: rootfs_config_hashes.clone(),
+        };
+
+        // 1. Rebuilding untouched top layer hits rootfs read-set and emits MountRootfs update!
+        let mut cur_b = BTreeMap::new();
+        cur_b.insert(
+            "app".to_string(),
+            ResolvedNodeRootfs {
+                tree: Arc::clone(&tree_b),
+                layer_hashes: vec![l1_hash, l2b_hash],
+                config_hash: "cfg-v1".to_string(),
+            },
+        );
+        assert!(
+            explain_rootfs_read_set_mismatch(
+                "stage1",
+                &rootfs_read_sets,
+                &rootfs_layer_hashes,
+                &rootfs_config_hashes,
+                &cur_b,
+            )
+            .is_none()
+        );
+        let updates = compute_rootfs_updates(&meta, &cur_b);
+        assert_eq!(updates.get("app"), Some(&vec![l1_hash, l2b_hash]));
+
+        // 2. Editing an observed OCI file misses with exact `(app, /usr/bin/app, file)`.
+        let mut cur_c = BTreeMap::new();
+        cur_c.insert(
+            "app".to_string(),
+            ResolvedNodeRootfs {
+                tree: tree_c,
+                layer_hashes: vec![l1_hash, l2c_hash],
+                config_hash: "cfg-v1".to_string(),
+            },
+        );
+        let miss_file = explain_rootfs_read_set_mismatch(
+            "stage1",
+            &rootfs_read_sets,
+            &rootfs_layer_hashes,
+            &rootfs_config_hashes,
+            &cur_c,
+        )
+        .expect("observed rootfs file edit must invalidate");
+        assert_eq!(miss_file.node.as_deref(), Some("app"));
+        assert_eq!(miss_file.path.as_deref(), Some("/usr/bin/app"));
+        assert_eq!(miss_file.op, "file");
+
+        // 3. Changing OCI image config (Env/Entrypoint/Cmd/User) misses soundly even if layers match.
+        let mut cur_cfg = BTreeMap::new();
+        cur_cfg.insert(
+            "app".to_string(),
+            ResolvedNodeRootfs {
+                tree: Arc::clone(&tree_a),
+                layer_hashes: vec![l1_hash, l2a_hash],
+                config_hash: "cfg-v2".to_string(),
+            },
+        );
+        let miss_cfg = explain_rootfs_read_set_mismatch(
+            "stage1",
+            &rootfs_read_sets,
+            &rootfs_layer_hashes,
+            &rootfs_config_hashes,
+            &cur_cfg,
+        )
+        .expect("OCI config change must invalidate");
+        assert_eq!(miss_cfg.op, "oci_config_changed");
+
+        // 4. Removing a node's stacked rootfs fails closed with `rootfs_removed`.
+        let miss_rm = explain_rootfs_read_set_mismatch(
+            "stage1",
+            &rootfs_read_sets,
+            &rootfs_layer_hashes,
+            &rootfs_config_hashes,
+            &BTreeMap::new(),
+        )
+        .expect("removing stacked rootfs must fail closed");
+        assert_eq!(miss_rm.op, "rootfs_removed");
     }
 }

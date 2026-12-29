@@ -93,6 +93,7 @@ pub struct Machine {
     pub(crate) interrupt: Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
     pub(crate) virtio_fs_bundles_dir: Option<std::path::PathBuf>,
+    pub(crate) virtio_fs_layers_dir: Option<std::path::PathBuf>,
     pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<crate::virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
@@ -226,13 +227,15 @@ impl Machine {
             .then_some(())
             .and(top.coverage)
             .map(|(info, _)| {
-                crate::virtio_fs::init_from_config(
+                crate::virtio_fs::init_from_config_with_rootfs(
                     info.addr,
                     u64::from(info.size),
                     config.virtio_fs_files,
                     config.virtio_fs_bundle.as_deref(),
                     config.virtio_fs_bundle_hash,
                     config.virtio_fs_bundles_dir.as_deref(),
+                    &config.virtio_fs_rootfs_layers,
+                    config.virtio_fs_layers_dir.as_deref(),
                 )
             })
             .transpose()?;
@@ -373,6 +376,7 @@ impl Machine {
             interrupt,
             virtio_fs,
             virtio_fs_bundles_dir: config.virtio_fs_bundles_dir.clone(),
+            virtio_fs_layers_dir: config.virtio_fs_layers_dir.clone(),
             virtio_vsock,
             virtio_net,
             virtio_gpu,
@@ -2193,6 +2197,32 @@ impl Machine {
             .and_then(|vfs| vfs.mounted_bundle_hash())
     }
 
+    pub fn mount_virtio_fs_rootfs(
+        &mut self,
+        layers_dir: &std::path::Path,
+        layer_hashes: &[[u8; 32]],
+    ) -> Result<()> {
+        let Some(vfs) = self.virtio_fs.as_mut() else {
+            bail!("mount_virtio_fs_rootfs requires a virtio-fs device");
+        };
+        let tree = crate::oci_layer::StackedRootfsTree::load_from_dir(layers_dir, layer_hashes)?;
+        vfs.attach_rootfs(tree)?;
+        Ok(())
+    }
+
+    pub fn virtio_fs_rootfs_read_set(&self) -> Option<crate::oci_layer::RootfsReadSet> {
+        self.virtio_fs
+            .as_ref()
+            .filter(|vfs| vfs.rootfs_enabled())
+            .map(|vfs| vfs.rootfs_read_set().clone())
+    }
+
+    pub fn virtio_fs_rootfs_layers(&self) -> Option<Vec<[u8; 32]>> {
+        self.virtio_fs
+            .as_ref()
+            .and_then(|vfs| vfs.mounted_rootfs_layers().map(ToOwned::to_owned))
+    }
+
     pub fn attach_extras(&mut self, image: &std::path::Path) -> Result<()> {
         let slot = self.extras.as_ref().context(
             "this run was recorded without the extras slot; record it again to use --with",
@@ -2608,6 +2638,8 @@ mod tests {
             virtio_fs_bundle: None,
             virtio_fs_bundle_hash: None,
             virtio_fs_bundles_dir: None,
+            virtio_fs_rootfs_layers: Vec::new(),
+            virtio_fs_layers_dir: None,
         }
     }
 

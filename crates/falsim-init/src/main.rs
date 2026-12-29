@@ -187,7 +187,7 @@ fn run() -> Result<()> {
         &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
     )
     .map_err(|e| format!("parsing {JOB_PATH}: {e}"))?;
-    let virtiofs_dax_inode = mount_cov_fs(!job.virtio_mounts.is_empty())?;
+    let virtiofs_dax_inode = mount_cov_fs(!job.virtio_mounts.is_empty() || job.virtio_rootfs)?;
 
     set_hostname(&job.hostname)?;
     loopback_up()?;
@@ -196,7 +196,7 @@ fn run() -> Result<()> {
         write_hosts(Path::new("/"), &net.hosts)?;
     }
 
-    let image_device = if job.root != Root::Initramfs {
+    let image_device = if job.root != Root::Initramfs && !job.virtio_rootfs {
         let dev = if job.root_blk {
             wait_for_virtio_blk_by_serial(ROOT_BLK_SERIAL)?
         } else {
@@ -222,7 +222,7 @@ fn run() -> Result<()> {
             "/"
         }
         Root::Image => {
-            image_root(&job, &image_device)?;
+            image_root(&job, &image_device, virtiofs_dax_inode)?;
             if let Some(net) = &job.net {
                 write_hosts(Path::new(IMAGE_ROOT), &net.hosts)?;
             }
@@ -682,8 +682,23 @@ fn mount_disk(
 /// Image mode: the image is a root filesystem; overlay it and its layers
 /// writable at IMAGE_ROOT, with /dev, /proc and /sys bound into it, for
 /// the job to be chrooted into.
-fn image_root(job: &Job, image_device: &str) -> Result<()> {
-    let lower = mount_lower(job, image_device, IMAGE_LOWER)?;
+fn image_root(job: &Job, image_device: &str, virtiofs_dax_inode: bool) -> Result<()> {
+    let lower = if job.virtio_rootfs {
+        if !virtiofs_dax_inode {
+            return Err(
+                "virtio-fs rootfs requires `-o dax=inode` support on /dev/.falsim-fs".to_string(),
+            );
+        }
+        const VIRTIO_ROOTFS_SRC: &str = "/dev/.falsim-fs/rootfs";
+        if !Path::new(VIRTIO_ROOTFS_SRC).is_dir() {
+            return Err(format!(
+                "missing virtio-fs rootfs directory {VIRTIO_ROOTFS_SRC}"
+            ));
+        }
+        VIRTIO_ROOTFS_SRC.to_string()
+    } else {
+        mount_lower(job, image_device, IMAGE_LOWER)?
+    };
     mkdir("/rw")?;
     mount("tmpfs", "/rw", "tmpfs", 0, "mode=0755")?;
     mkdir("/rw/upper")?;
@@ -696,7 +711,12 @@ fn image_root(job: &Job, image_device: &str) -> Result<()> {
         0,
         &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
-    default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
+    let lower_root = if job.virtio_rootfs {
+        Path::new("/dev/.falsim-fs/rootfs")
+    } else {
+        Path::new(IMAGE_LOWER)
+    };
+    default_hosts(lower_root, Path::new(IMAGE_ROOT))?;
     default_libvoidstar(Path::new(IMAGE_ROOT), &job.env)?;
     for dir in ["/dev", "/proc", "/sys"] {
         let target = format!("{IMAGE_ROOT}{dir}");
@@ -3027,6 +3047,7 @@ mod tests {
             disk_mount: None,
             root_blk: false,
             virtio_mounts: Vec::new(),
+            virtio_rootfs: false,
             ebpf: Vec::new(),
         };
         assert_eq!(

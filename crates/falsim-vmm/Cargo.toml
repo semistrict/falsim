@@ -16,6 +16,8 @@ libc = "0.2"
 # Content-addressed page store, opened directly by cluster workers during
 # parallel snapshot capture and restore instead of copying raw pages over IPC.
 falsim-store = { version = "0.3.0", path = "../falsim-store" }
+# Zero-copy read-only file mappings for immutable content-addressed OCI layers.
+falsim-mapped = { version = "0.3.0", path = "../falsim-mapped" }
 # The machine a run's spec describes, in the types its manifest records.
 falsim-trace = { version = "0.3.0", path = "../falsim-trace" }
 anyhow = "1"

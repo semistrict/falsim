@@ -69,12 +69,15 @@ const CKF_VERSION_V13: u32 = 13;
 const CKF_VERSION_V14: u32 = 14;
 const CKF_VERSION_V15: u32 = 15;
 const CKF_VERSION_V16: u32 = 16;
+const CKF_VERSION_V17: u32 = 17;
 /// The layout after the header. 3..16: historical layouts through
 /// [`ClusterDiskFaultExtension`]. 17: v16 followed by
 /// [`ClusterVirtioFsFilesExtension`] carrying per-node `virtio-fs` `/files`
 /// bundle hash, open RO handles, and FUSE read sets outside the frozen
-/// `VirtioFs` bincode. Unshipped dev versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 17;
+/// `VirtioFs` bincode. 18: v17 followed by [`ClusterVirtioFsRootfsExtension`]
+/// carrying per-node `virtio-fs` `/rootfs` OCI layer stack hashes and FUSE
+/// read sets. Unshipped dev versions 5 and 6 are rejected fail-closed.
+const CKF_VERSION: u32 = 18;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -673,14 +676,96 @@ pub(crate) fn restore_virtio_fs_files_ext(
     Ok(())
 }
 
-/// Validates every node's restored `virtio-fs` `/files` snapshot state against
-/// its referenced `.fbundle` under `home.bundles()`, caching loaded bundles in
-/// `bundle_cache` so multi-keyframe GC scans hash each unique `.fbundle` once
-/// while sharing the exact same single-authority validator as hypervisor restore.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterNodeVirtioFsRootfsExt {
+    pub(crate) live_state: Option<falsim_vmm::virtio_fs::VirtioFsRootfsState>,
+    pub(crate) effective_layer_hashes: Vec<[u8; 32]>,
+    pub(crate) prior_boots_read_set: falsim_vmm::oci_layer::RootfsReadSet,
+}
+
+/// Out-of-band per-node `virtio-fs` `/rootfs` state persisted in `.ckf` v18
+/// and saved cluster snapshot v19 so v3..v17 `.ckf` and v3..v18 `.rwcsnap`
+/// bincode streams stay untouched.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterVirtioFsRootfsExtension {
+    pub(crate) nodes: Vec<ClusterNodeVirtioFsRootfsExt>,
+}
+
+pub(crate) fn extract_virtio_fs_rootfs_ext(
+    ckf: &ClusterKeyframe,
+) -> ClusterVirtioFsRootfsExtension {
+    ClusterVirtioFsRootfsExtension {
+        nodes: ckf
+            .nodes
+            .iter()
+            .map(|n| ClusterNodeVirtioFsRootfsExt {
+                live_state: n
+                    .keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.rootfs_state()),
+                effective_layer_hashes: n.virtio_fs_rootfs_layers.clone(),
+                prior_boots_read_set: n.virtio_fs_prior_rootfs_read_set.clone(),
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn restore_virtio_fs_rootfs_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterVirtioFsRootfsExtension,
+) -> Result<()> {
+    if ext.nodes.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe virtio-fs-rootfs extension has {} nodes, expected {}",
+            ext.nodes.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, (node, node_ext)) in ckf.nodes.iter_mut().zip(ext.nodes).enumerate() {
+        node.virtio_fs_rootfs_layers = node_ext.effective_layer_hashes;
+        node.virtio_fs_prior_rootfs_read_set = node_ext.prior_boots_read_set;
+        let Some(state) = node_ext.live_state else {
+            continue;
+        };
+        let Some(kf) = node.keyframe.as_mut() else {
+            bail!(
+                "cluster keyframe node {i} carries virtio-fs-rootfs state without a node keyframe"
+            );
+        };
+        let mut virtio = kf.virtio_state().clone();
+        let Some(fs) = virtio.fs.as_mut() else {
+            bail!(
+                "cluster keyframe node {i} carries virtio-fs-rootfs state without a virtio-fs device"
+            );
+        };
+        if !state.layer_hashes.is_empty()
+            && !node.virtio_fs_rootfs_layers.is_empty()
+            && state.layer_hashes != node.virtio_fs_rootfs_layers
+        {
+            bail!(
+                "cluster keyframe node {i} live virtio-fs rootfs layers disagree with effective reboot layers"
+            );
+        }
+        fs.restore_rootfs_state(Some(state), None)?;
+        kf.set_virtio_state(virtio);
+    }
+    Ok(())
+}
+
+/// Validates every node's restored `virtio-fs` `/files` and `/rootfs` snapshot
+/// state against its referenced `.fbundle` / `.flayer` artifacts under `home`,
+/// caching loaded bundles in `bundle_cache` so multi-keyframe GC scans hash
+/// each unique artifact once while sharing the exact same single-authority
+/// validator as hypervisor restore.
 pub(crate) fn validate_keyframe_virtio_fs_bundles(
     home: &Home,
     ckf: &ClusterKeyframe,
     bundle_cache: &mut HashMap<[u8; 32], std::sync::Arc<falsim_vmm::virtio_fs::MountedFilesTree>>,
+    rootfs_cache: &mut HashMap<
+        Vec<[u8; 32]>,
+        std::sync::Arc<falsim_vmm::oci_layer::StackedRootfsTree>,
+    >,
 ) -> Result<()> {
     let mut load_cached = |hash: [u8; 32]| -> Result<std::sync::Arc<falsim_vmm::virtio_fs::MountedFilesTree>> {
         if let Some(tree) = bundle_cache.get(&hash) {
@@ -693,20 +778,51 @@ pub(crate) fn validate_keyframe_virtio_fs_bundles(
         bundle_cache.insert(hash, std::sync::Arc::clone(&tree));
         Ok(tree)
     };
+    let layers_dir = home.layers();
+    let mut load_rootfs_cached =
+        |layers: &[[u8; 32]]| -> Result<std::sync::Arc<falsim_vmm::oci_layer::StackedRootfsTree>> {
+            if let Some(tree) = rootfs_cache.get(layers) {
+                return Ok(std::sync::Arc::clone(tree));
+            }
+            let tree = falsim_vmm::oci_layer::StackedRootfsTree::load_from_dir(
+                &layers_dir,
+                layers,
+            )?;
+            rootfs_cache.insert(layers.to_vec(), std::sync::Arc::clone(&tree));
+            Ok(tree)
+        };
     for (i, node) in ckf.nodes.iter().enumerate() {
         if let Some(fs) = node
             .keyframe
             .as_ref()
             .and_then(|kf| kf.virtio_state().fs.as_ref())
-            && fs.files_state().is_some()
         {
-            let tree = match fs.mounted_bundle_hash() {
-                Some(h) => Some(load_cached(h)?),
-                None => None,
-            };
-            fs.validate_with_tree(tree.as_deref()).with_context(|| {
-                format!("validating virtio-fs /files snapshot state for cluster node {i}")
-            })?;
+            if fs.files_state().is_some() {
+                let tree = match fs.mounted_bundle_hash() {
+                    Some(h) => Some(load_cached(h)?),
+                    None => None,
+                };
+                fs.validate_with_tree(tree.as_deref()).with_context(|| {
+                    format!("validating virtio-fs /files snapshot state for cluster node {i}")
+                })?;
+            }
+            if let Some(rootfs_state) = fs.rootfs_state() {
+                let tree = if rootfs_state.layer_hashes.is_empty() {
+                    None
+                } else {
+                    Some(
+                        load_rootfs_cached(&rootfs_state.layer_hashes).with_context(|| {
+                            format!("loading virtio-fs /rootfs layers for cluster node {i}")
+                        })?,
+                    )
+                };
+                falsim_vmm::virtio_fs::validate_rootfs_state(&rootfs_state, tree.as_deref())
+                    .with_context(|| {
+                        format!(
+                            "validating virtio-fs /rootfs snapshot state for cluster node {i}"
+                        )
+                    })?;
+            }
         }
         if let Some(hash) = node.virtio_fs_bundle_hash {
             let tree = load_cached(hash).with_context(|| {
@@ -730,8 +846,77 @@ pub(crate) fn validate_keyframe_virtio_fs_bundles(
                     format!("validating prior-boot virtio-fs read set for cluster node {i}")
                 })?;
         }
+        if !node.virtio_fs_rootfs_layers.is_empty() {
+            let tree = load_rootfs_cached(&node.virtio_fs_rootfs_layers).with_context(|| {
+                format!("validating reboot virtio-fs /rootfs layers for cluster node {i}")
+            })?;
+            if !node.virtio_fs_prior_rootfs_read_set.matches(&tree) {
+                bail!(
+                    "cluster keyframe node {i} prior-boot virtio-fs /rootfs read set contradicts effective layer stack"
+                );
+            }
+        } else if !node.virtio_fs_prior_rootfs_read_set.is_empty() {
+            bail!(
+                "cluster keyframe node {i} has prior-boot virtio-fs /rootfs read set without rootfs layers"
+            );
+        }
     }
     Ok(())
+}
+
+/// Collects every content-addressed `.flayer` hash referenced by a
+/// [`ClusterKeyframe`] (live `virtio-fs` `/rootfs` state, reboot layer stack,
+/// plus scheduled/dynamic `FaultKind::MountRootfs` entries).
+pub(crate) fn collect_keyframe_layer_hashes(ckf: &ClusterKeyframe, out: &mut Vec<[u8; 32]>) {
+    for node in &ckf.nodes {
+        if let Some(layers) = node
+            .keyframe
+            .as_ref()
+            .and_then(|kf| kf.virtio_state().fs.as_ref())
+            .and_then(|fs| fs.mounted_rootfs_layers())
+        {
+            out.extend_from_slice(layers);
+        }
+        out.extend_from_slice(&node.virtio_fs_rootfs_layers);
+    }
+    if let Some(sc) = &ckf.switch_config {
+        for f in &sc.faults {
+            if let FaultKind::MountRootfs { layer_hashes, .. } = &f.kind {
+                out.extend_from_slice(layer_hashes);
+            }
+        }
+    }
+    for (_, kind) in &ckf.dynamic_faults {
+        if let FaultKind::MountRootfs { layer_hashes, .. } = kind {
+            out.extend_from_slice(layer_hashes);
+        }
+    }
+}
+
+/// Extracts every `.flayer` hash referenced in a persisted `cluster.json`
+/// manifest (`nodes[].rootfs_layers` and `network_json.faults`). Fails closed
+/// on malformed layer hex or invalid `network_json`.
+pub(crate) fn collect_manifest_layer_hashes(manifest: &ClusterManifest) -> Result<Vec<[u8; 32]>> {
+    let mut out = Vec::new();
+    for node in &manifest.nodes {
+        for hex in &node.rootfs_layers {
+            let hash = crate::oci_layers::parse_layer_hash(hex).with_context(|| {
+                format!(
+                    "node {:?} has malformed rootfs_layers hash {hex:?}",
+                    node.name
+                )
+            })?;
+            out.push(hash);
+        }
+    }
+    let sc: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
+        .context("decoding cluster network_json from manifest")?;
+    for f in &sc.faults {
+        if let FaultKind::MountRootfs { layer_hashes, .. } = &f.kind {
+            out.extend_from_slice(layer_hashes);
+        }
+    }
+    Ok(out)
 }
 
 /// Collects every content-addressed `.fbundle` hash referenced by a
@@ -977,6 +1162,7 @@ fn resolve_cluster_oci_sources_parallel(
     spec_file: &ClusterSpecFile,
     spec_dir: &Path,
     arch: &str,
+    prefer_cached_registry_refs: bool,
 ) -> Result<HashMap<OciSourceCacheKey, crate::oci::ResolvedOciImage>> {
     let mut builders: Vec<(OciSourceCacheKey, String, String)> = Vec::new();
     let mut image_only: Vec<(OciSourceCacheKey, String, String)> = Vec::new();
@@ -1013,12 +1199,13 @@ fn resolve_cluster_oci_sources_parallel(
         }
         if batch.len() == 1 {
             let (key, node_name, label) = batch.into_iter().next().expect("len == 1");
-            let resolved = crate::oci::resolve_node_oci_source(
+            let resolved = crate::oci::resolve_node_oci_source_with_policy(
                 home,
                 key.1.as_deref(),
                 key.0.as_ref(),
                 spec_dir,
                 arch,
+                prefer_cached_registry_refs,
             )
             .with_context(|| {
                 format!("resolving OCI image/build {label:?} for node {node_name:?}")
@@ -1031,12 +1218,13 @@ fn resolve_cluster_oci_sources_parallel(
                     .into_iter()
                     .map(|(key, node_name, label)| {
                         scope.spawn(move || {
-                            let resolved = crate::oci::resolve_node_oci_source(
+                            let resolved = crate::oci::resolve_node_oci_source_with_policy(
                                 home,
                                 key.1.as_deref(),
                                 key.0.as_ref(),
                                 spec_dir,
                                 arch,
+                                prefer_cached_registry_refs,
                             )
                             .with_context(|| {
                                 format!(
@@ -1112,7 +1300,7 @@ pub fn pull_cluster_images(
     spec_dir: &Path,
 ) -> Result<Vec<PulledImageInfo>> {
     let arch = crate::oci::default_guest_arch();
-    let cache = resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, arch)?;
+    let cache = resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, arch, false)?;
     let mut out = Vec::new();
     for n in &spec_file.nodes {
         if n.image.is_none() && n.build.is_none() {
@@ -1137,6 +1325,60 @@ pub fn pull_cluster_images(
             image_hash: resolved.image_hash.clone(),
             erofs_path: resolved.image_path.clone(),
         });
+    }
+    Ok(out)
+}
+
+/// Resolves every OCI-backed node's current stacked `virtio-fs` `/rootfs`
+/// layer tree and OCI runtime config hash for read-set fork-cache validation.
+///
+/// Returns an empty map when stacked `virtio-fs` OCI mode is disabled or when
+/// no nodes use `image:`/`build:`.
+pub fn resolve_spec_rootfs_layers(
+    home: &Home,
+    spec_file: &ClusterSpecFile,
+    spec_dir: &Path,
+) -> Result<BTreeMap<String, crate::guest_control::ResolvedNodeRootfs>> {
+    if !crate::oci_layers::oci_rootfs_uses_virtiofs() {
+        return Ok(BTreeMap::new());
+    }
+    let has_any = spec_file
+        .nodes
+        .iter()
+        .any(|n| n.image.is_some() || n.build.is_some());
+    if !has_any {
+        return Ok(BTreeMap::new());
+    }
+    let arch = crate::oci::default_guest_arch();
+    let oci_cache = resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, arch, true)?;
+    let layers_dir = home.layers();
+    let mut out = BTreeMap::new();
+    for n in &spec_file.nodes {
+        if n.image.is_none() && n.build.is_none() {
+            continue;
+        }
+        let cache_key = (n.build.clone(), n.image.clone());
+        let resolved = oci_cache
+            .get(&cache_key)
+            .with_context(|| format!("missing resolved OCI image for node {:?}", n.name))?;
+        if resolved.rootfs_layers.is_empty() {
+            continue;
+        }
+        let tree = falsim_vmm::oci_layer::StackedRootfsTree::load_from_dir(
+            &layers_dir,
+            &resolved.rootfs_layers,
+        )
+        .with_context(|| format!("loading stacked virtio-fs rootfs for node {:?}", n.name))?;
+        let cfg_bytes = serde_json::to_vec(&resolved.config)?;
+        let config_hash = blake3::hash(&cfg_bytes).to_hex().to_string();
+        out.insert(
+            n.name.clone(),
+            crate::guest_control::ResolvedNodeRootfs {
+                tree,
+                layer_hashes: resolved.rootfs_layers.clone(),
+                config_hash,
+            },
+        );
     }
     Ok(out)
 }
@@ -1193,6 +1435,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_disk_fault_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_virtio_fs_files_ext(ckf))?);
+    out.extend_from_slice(&bincode::serialize(&extract_virtio_fs_rootfs_ext(ckf))?);
     Ok(out)
 }
 
@@ -1278,6 +1521,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
     );
     match version {
         CKF_VERSION
+        | CKF_VERSION_V17
         | CKF_VERSION_V16
         | CKF_VERSION_V15
         | CKF_VERSION_V14
@@ -1295,82 +1539,116 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             };
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
-            let (branch_ext, nested_ext, root_blk_ext, inc_ext, disk_fault_ext, fs_files_ext) =
-                if version == CKF_VERSION {
-                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                    let nested_ext: ClusterNestedStateExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_ext: ClusterRootBlkExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let inc_ext: ClusterIncarnationExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let disk_fault_ext: ClusterDiskFaultExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let fs_files_ext: ClusterVirtioFsFilesExtension =
-                        bincode_deserialize_exact(rest)?;
-                    (
-                        branch_ext,
-                        Some(nested_ext),
-                        Some(root_blk_ext),
-                        Some(inc_ext),
-                        Some(disk_fault_ext),
-                        Some(fs_files_ext),
-                    )
-                } else if version == CKF_VERSION_V16 {
-                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                    let nested_ext: ClusterNestedStateExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_ext: ClusterRootBlkExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let inc_ext: ClusterIncarnationExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let disk_fault_ext: ClusterDiskFaultExtension =
-                        bincode_deserialize_exact(rest)?;
-                    (
-                        branch_ext,
-                        Some(nested_ext),
-                        Some(root_blk_ext),
-                        Some(inc_ext),
-                        Some(disk_fault_ext),
-                        None,
-                    )
-                } else if version == CKF_VERSION_V15 {
-                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                    let nested_ext: ClusterNestedStateExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_ext: ClusterRootBlkExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let inc_ext: ClusterIncarnationExtension = bincode_deserialize_exact(rest)?;
-                    (
-                        branch_ext,
-                        Some(nested_ext),
-                        Some(root_blk_ext),
-                        Some(inc_ext),
-                        None,
-                        None,
-                    )
-                } else if version == CKF_VERSION_V14 {
-                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                    let nested_ext: ClusterNestedStateExtension =
-                        bincode::deserialize_from(&mut rest)?;
-                    let root_blk_ext: ClusterRootBlkExtension = bincode_deserialize_exact(rest)?;
-                    (
-                        branch_ext,
-                        Some(nested_ext),
-                        Some(root_blk_ext),
-                        None,
-                        None,
-                        None,
-                    )
-                } else if version == CKF_VERSION_V13 {
-                    let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-                    let nested_ext: ClusterNestedStateExtension =
-                        bincode_deserialize_exact(rest)?;
-                    (branch_ext, Some(nested_ext), None, None, None, None)
-                } else {
-                    let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
-                    (branch_ext, None, None, None, None, None)
-                };
+            let (
+                branch_ext,
+                nested_ext,
+                root_blk_ext,
+                inc_ext,
+                disk_fault_ext,
+                fs_files_ext,
+                fs_rootfs_ext,
+            ) = if version == CKF_VERSION {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_ext: ClusterIncarnationExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let disk_fault_ext: ClusterDiskFaultExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let fs_files_ext: ClusterVirtioFsFilesExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let fs_rootfs_ext: ClusterVirtioFsRootfsExtension =
+                    bincode_deserialize_exact(rest)?;
+                (
+                    branch_ext,
+                    Some(nested_ext),
+                    Some(root_blk_ext),
+                    Some(inc_ext),
+                    Some(disk_fault_ext),
+                    Some(fs_files_ext),
+                    Some(fs_rootfs_ext),
+                )
+            } else if version == CKF_VERSION_V17 {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_ext: ClusterIncarnationExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let disk_fault_ext: ClusterDiskFaultExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let fs_files_ext: ClusterVirtioFsFilesExtension =
+                    bincode_deserialize_exact(rest)?;
+                (
+                    branch_ext,
+                    Some(nested_ext),
+                    Some(root_blk_ext),
+                    Some(inc_ext),
+                    Some(disk_fault_ext),
+                    Some(fs_files_ext),
+                    None,
+                )
+            } else if version == CKF_VERSION_V16 {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_ext: ClusterIncarnationExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let disk_fault_ext: ClusterDiskFaultExtension =
+                    bincode_deserialize_exact(rest)?;
+                (
+                    branch_ext,
+                    Some(nested_ext),
+                    Some(root_blk_ext),
+                    Some(inc_ext),
+                    Some(disk_fault_ext),
+                    None,
+                    None,
+                )
+            } else if version == CKF_VERSION_V15 {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let inc_ext: ClusterIncarnationExtension = bincode_deserialize_exact(rest)?;
+                (
+                    branch_ext,
+                    Some(nested_ext),
+                    Some(root_blk_ext),
+                    Some(inc_ext),
+                    None,
+                    None,
+                    None,
+                )
+            } else if version == CKF_VERSION_V14 {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension = bincode_deserialize_exact(rest)?;
+                (
+                    branch_ext,
+                    Some(nested_ext),
+                    Some(root_blk_ext),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            } else if version == CKF_VERSION_V13 {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode_deserialize_exact(rest)?;
+                (branch_ext, Some(nested_ext), None, None, None, None, None)
+            } else {
+                let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
+                (branch_ext, None, None, None, None, None, None)
+            };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
                     serde_json::from_str(&json)
@@ -1394,6 +1672,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             }
             if let Some(fs_files_ext) = fs_files_ext {
                 restore_virtio_fs_files_ext(&mut ckf, fs_files_ext)?;
+            }
+            if let Some(fs_rootfs_ext) = fs_rootfs_ext {
+                restore_virtio_fs_rootfs_ext(&mut ckf, fs_rootfs_ext)?;
             }
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
@@ -1783,6 +2064,8 @@ pub(crate) fn convert_v3_keyframe(
             coverage_carry: None,
             virtio_fs_bundle_hash: None,
             virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
+            virtio_fs_rootfs_layers: Vec::new(),
+            virtio_fs_prior_rootfs_read_set: falsim_vmm::oci_layer::RootfsReadSet::default(),
         });
     }
     if wrote_pages
@@ -1833,14 +2116,18 @@ pub(crate) fn validate_manifest_disk_image_pair<'a>(
 }
 
 /// Single authoritative extractor for image paths (`spec.image` and
-/// `disk_image`) and `.fbundle` hashes (`nodes[].files_bundle` and
+/// `disk_image`), `.fbundle` hashes (`nodes[].files_bundle` and
+/// `network_json.faults`), and `.flayer` hashes (`nodes[].rootfs_layers` and
 /// `network_json.faults`) named by a cluster manifest JSON blob (recorded
 /// `cluster.json` or embedded inside an exported snapshot). Fails closed if
-/// `nodes` is missing, `files_bundle` is malformed, or `network_json` is
-/// invalid.
+/// `nodes` is missing, any hash is malformed, or `network_json` is invalid.
+#[allow(
+    clippy::type_complexity,
+    reason = "returns (image_paths, bundle_hashes, layer_hashes)"
+)]
 pub(crate) fn extract_cluster_manifest_assets(
     bytes: &[u8],
-) -> Result<(Vec<PathBuf>, Vec<[u8; 32]>)> {
+) -> Result<(Vec<PathBuf>, Vec<[u8; 32]>, Vec<[u8; 32]>)> {
     peek_cluster_manifest_version(bytes)?;
     #[derive(serde::Deserialize)]
     struct MinNode {
@@ -1855,6 +2142,8 @@ pub(crate) fn extract_cluster_manifest_assets(
         disk_image_hash: Option<String>,
         #[serde(default)]
         files_bundle: Option<String>,
+        #[serde(default)]
+        rootfs_layers: Vec<String>,
     }
     #[derive(serde::Deserialize)]
     struct MinManifest {
@@ -1865,6 +2154,7 @@ pub(crate) fn extract_cluster_manifest_assets(
     let manifest: MinManifest = serde_json::from_slice(bytes)?;
     let mut images = Vec::new();
     let mut bundles = Vec::new();
+    let mut layers = Vec::new();
     for (idx, node) in manifest.nodes.into_iter().enumerate() {
         let label = node
             .name
@@ -1889,7 +2179,19 @@ pub(crate) fn extract_cluster_manifest_assets(
                 .context("decoding cluster node `spec.job.root_blk`")?,
             None => false,
         };
-        validate_manifest_node_root_fields(&label, node.root_blk, job_root_blk, image.is_some())?;
+        let job_virtio_rootfs = match job_obj.get("virtio_rootfs") {
+            Some(v) => serde_json::from_value::<bool>(v.clone())
+                .context("decoding cluster node `spec.job.virtio_rootfs`")?,
+            None => false,
+        };
+        validate_manifest_node_root_fields(
+            &label,
+            node.root_blk,
+            job_root_blk,
+            job_virtio_rootfs,
+            !node.rootfs_layers.is_empty(),
+            image.is_some(),
+        )?;
         if let Some(img) = image {
             images.push(img);
         }
@@ -1906,17 +2208,27 @@ pub(crate) fn extract_cluster_manifest_assets(
             })?;
             bundles.push(hash);
         }
+        for hex in &node.rootfs_layers {
+            let hash = crate::oci_layers::parse_layer_hash(hex).with_context(|| {
+                format!("cluster node {label} has malformed rootfs_layers hash {hex:?}")
+            })?;
+            layers.push(hash);
+        }
     }
     if let Some(net_json) = manifest.network_json {
         let sc: NetSwitchConfig = serde_json::from_value(net_json)
             .context("decoding cluster network_json from manifest")?;
         for f in &sc.faults {
-            if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
-                bundles.push(bundle_hash);
+            match &f.kind {
+                FaultKind::MountFiles { bundle_hash, .. } => bundles.push(*bundle_hash),
+                FaultKind::MountRootfs { layer_hashes, .. } => {
+                    layers.extend_from_slice(layer_hashes)
+                }
+                _ => {}
             }
         }
     }
-    Ok((images, bundles))
+    Ok((images, bundles, layers))
 }
 
 #[cfg(test)]
@@ -2117,15 +2429,20 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
     )
 }
 
-/// Live store page hashes, image paths, and `.fbundle` hashes referenced by a
-/// cluster run or saved snapshot.
-pub(crate) type ClusterLiveAssets = (Vec<[u8; 32]>, Vec<PathBuf>, Vec<[u8; 32]>);
+/// Live store page hashes, image paths, `.fbundle` hashes, and `.flayer`
+/// hashes referenced by a cluster run or saved snapshot.
+#[allow(
+    clippy::type_complexity,
+    reason = "live (page_hashes, image_paths, bundle_hashes, layer_hashes) tuple"
+)]
+pub(crate) type ClusterLiveAssets = (Vec<[u8; 32]>, Vec<PathBuf>, Vec<[u8; 32]>, Vec<[u8; 32]>);
 
 /// Scans a recorded cluster run directory's sorted `.ckf` keyframe sequence,
 /// validating every keyframe (including per-boot RAM chains, page bounds
-/// against the run's `cluster.json` manifest, and `virtio-fs` `/files`
-/// bundle consistency when `home` is provided) and returning every referenced
-/// non-zero page hash, `disk.base_image` path, and `.fbundle` hash (#1422).
+/// against the run's `cluster.json` manifest, and `virtio-fs` `/files` &
+/// `/rootfs` consistency when `home` is provided) and returning every
+/// referenced non-zero page hash, `disk.base_image` path, `.fbundle` hash, and
+/// `.flayer` hash (#1422).
 pub(crate) fn scan_cluster_dir_keyframes(
     dir: &Path,
     home: Option<&Home>,
@@ -2134,7 +2451,7 @@ pub(crate) fn scan_cluster_dir_keyframes(
     let entries = match fs::read_dir(&kf_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
         Err(e) => return Err(e).with_context(|| format!("reading {}", kf_dir.display())),
     };
@@ -2149,7 +2466,7 @@ pub(crate) fn scan_cluster_dir_keyframes(
         }
     }
     if files.is_empty() {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     }
     files.sort();
     let mut decoded = Vec::with_capacity(files.len());
@@ -2208,7 +2525,9 @@ pub(crate) fn scan_cluster_dir_keyframes(
     let mut hashes = Vec::new();
     let mut images = Vec::new();
     let mut bundles = Vec::new();
+    let mut layers = Vec::new();
     let mut bundle_cache = HashMap::new();
+    let mut rootfs_cache = HashMap::new();
     for kf in &decoded {
         match kf {
             DecodedKeyframeFile::Current(c) => {
@@ -2220,28 +2539,32 @@ pub(crate) fn scan_cluster_dir_keyframes(
                         )
                     })?;
                 if let Some(h) = home {
-                    validate_keyframe_virtio_fs_bundles(h, c, &mut bundle_cache).with_context(|| {
-                        format!(
-                            "validating recorded cluster virtio-fs bundles under {} (repair or remove the cluster before running gc)",
-                            kf_dir.display()
-                        )
-                    })?;
+                    validate_keyframe_virtio_fs_bundles(h, c, &mut bundle_cache, &mut rootfs_cache)
+                        .with_context(|| {
+                            format!(
+                                "validating recorded cluster virtio-fs bundles under {} (repair or remove the cluster before running gc)",
+                                kf_dir.display()
+                            )
+                        })?;
                 }
                 collect_keyframe_live_assets(c, &mut hashes, &mut images)?;
                 collect_keyframe_bundle_hashes(c, &mut bundles);
+                collect_keyframe_layer_hashes(c, &mut layers);
             }
             DecodedKeyframeFile::LegacyV3(c) => {
                 collect_v3_keyframe_live_assets(c, &mut hashes);
             }
         }
     }
-    Ok((hashes, images, bundles))
+    Ok((hashes, images, bundles, layers))
 }
 
 fn validate_manifest_node_root_fields(
     label: &str,
     manifest_root_blk: bool,
     job_root_blk: bool,
+    job_virtio_rootfs: bool,
+    has_rootfs_layers: bool,
     has_image: bool,
 ) -> Result<()> {
     if manifest_root_blk != job_root_blk {
@@ -2252,6 +2575,16 @@ fn validate_manifest_node_root_fields(
     if manifest_root_blk && !has_image {
         bail!("cluster node {label} manifest enables root_blk without spec.image");
     }
+    if job_virtio_rootfs != has_rootfs_layers {
+        bail!(
+            "cluster node {label} manifest rootfs_layers presence ({has_rootfs_layers}) disagrees with spec.job.virtio_rootfs ({job_virtio_rootfs})"
+        );
+    }
+    if job_virtio_rootfs && (manifest_root_blk || has_image) {
+        bail!(
+            "cluster node {label} manifest cannot combine virtio_rootfs with root_blk or spec.image"
+        );
+    }
     Ok(())
 }
 
@@ -2261,6 +2594,8 @@ fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
         &label,
         node.root_blk,
         node.spec.job.root_blk,
+        node.spec.job.virtio_rootfs,
+        !node.rootfs_layers.is_empty(),
         node.spec.image.is_some(),
     )
 }
@@ -3309,7 +3644,8 @@ pub fn prepare_cluster(
     let mut node_configs = Vec::with_capacity(spec_file.nodes.len());
     let mut nix_cache: HashMap<Vec<String>, (PathBuf, String, Vec<String>)> = HashMap::new();
     let oci_arch = crate::oci::default_guest_arch();
-    let oci_cache = resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, oci_arch)?;
+    let oci_cache =
+        resolve_cluster_oci_sources_parallel(home, spec_file, spec_dir, oci_arch, true)?;
 
     for (idx, n) in spec_file.nodes.iter().enumerate() {
         let mac = mac_for_node(idx);
@@ -3325,23 +3661,33 @@ pub fn prepare_cluster(
             );
         }
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
-        let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
+        let (image, image_hash, root_kind, nix_bins, root_blk, rootfs_layers) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
             let resolved = oci_cache
                 .get(&cache_key)
                 .cloned()
                 .with_context(|| format!("missing resolved OCI image for node {:?}", n.name))?;
             oci_config = Some(resolved.config);
-            (
-                Some(resolved.image_path),
-                Some(resolved.image_hash),
-                Root::Image,
-                Vec::new(),
-                false,
-            )
+            if !resolved.rootfs_layers.is_empty() {
+                let layer_hexes = resolved
+                    .rootfs_layers
+                    .iter()
+                    .map(crate::oci_layers::format_layer_hash)
+                    .collect();
+                (None, None, Root::Image, Vec::new(), false, layer_hexes)
+            } else {
+                (
+                    Some(resolved.image_path),
+                    Some(resolved.image_hash),
+                    Root::Image,
+                    Vec::new(),
+                    false,
+                    Vec::new(),
+                )
+            }
         } else if !merged_pkgs.is_empty() {
             let (img, hash, bins) = resolve_nix_packages(home, &merged_pkgs, &mut nix_cache)?;
-            (Some(img), Some(hash), Root::Store, bins, false)
+            (Some(img), Some(hash), Root::Store, bins, false, Vec::new())
         } else if let Some(p) = &n.root {
             let resolved = if falsim_vmm::ro_block::is_root_uri(p) || p.is_absolute() {
                 p.clone()
@@ -3350,9 +3696,16 @@ pub fn prepare_cluster(
             };
             let (img, hash, use_root_blk) =
                 resolve_root_image(home, &resolved, n.root_hash.as_deref())?;
-            (Some(img), Some(hash), Root::Image, Vec::new(), use_root_blk)
+            (
+                Some(img),
+                Some(hash),
+                Root::Image,
+                Vec::new(),
+                use_root_blk,
+                Vec::new(),
+            )
         } else {
-            (None, None, Root::Initramfs, Vec::new(), false)
+            (None, None, Root::Initramfs, Vec::new(), false, Vec::new())
         };
         let user_env = parse_env_list(&n.env)?;
         let (argv, mut env, cwd, uid, gid) = if let Some(oci_cfg) = &oci_config {
@@ -3453,6 +3806,7 @@ pub fn prepare_cluster(
                 None
             },
             root_blk,
+            virtio_rootfs: !rootfs_layers.is_empty(),
             virtio_mounts: Vec::new(),
             ebpf: job_ebpf,
         };
@@ -3591,6 +3945,7 @@ pub fn prepare_cluster(
                 && !has_raw_unmounted_disk,
             root_blk,
             files_bundle,
+            rootfs_layers,
             spec,
         });
         let cfg = node_machine_config(
@@ -3746,6 +4101,13 @@ pub(crate) fn compute_cluster_id(
             hasher.update(b"files_bundle=");
             hasher.update(bundle.as_bytes());
         }
+        if !n.rootfs_layers.is_empty() {
+            hasher.update(b"rootfs_layers=");
+            for layer in &n.rootfs_layers {
+                hasher.update(layer.as_bytes());
+                hasher.update(b",");
+            }
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -3835,6 +4197,7 @@ fn node_machine_config(
     cfg.fast_restart = n.fast_restart;
     cfg.sched_fuzz_ppm = sched_fuzz_ppm;
     cfg.virtio_fs_bundles_dir = Some(home.bundles());
+    cfg.virtio_fs_layers_dir = Some(home.layers());
     if let Some(hex) = n.files_bundle.as_deref() {
         let hash = crate::files_bundle::parse_bundle_hash(hex).with_context(|| {
             format!("node {:?} has invalid files_bundle hash {hex:?}", n.name)
@@ -3844,6 +4207,16 @@ fn node_machine_config(
         cfg.virtio_fs_bundle_hash = Some(hash);
     } else if !n.spec.job.virtio_mounts.is_empty() {
         cfg.virtio_fs_files = true;
+    }
+    if !n.rootfs_layers.is_empty() {
+        let mut parsed = Vec::with_capacity(n.rootfs_layers.len());
+        for hex in &n.rootfs_layers {
+            let hash = crate::oci_layers::parse_layer_hash(hex).with_context(|| {
+                format!("node {:?} has invalid rootfs_layers hash {hex:?}", n.name)
+            })?;
+            parsed.push(hash);
+        }
+        cfg.virtio_fs_rootfs_layers = parsed;
     }
     Ok(cfg)
 }
@@ -6040,6 +6413,8 @@ fn compare_cluster_keyframe(
             || rec.coverage_carry != act.coverage_carry
             || rec.virtio_fs_bundle_hash != act.virtio_fs_bundle_hash
             || rec.virtio_fs_prior_read_set != act.virtio_fs_prior_read_set
+            || rec.virtio_fs_rootfs_layers != act.virtio_fs_rootfs_layers
+            || rec.virtio_fs_prior_rootfs_read_set != act.virtio_fs_prior_rootfs_read_set
         {
             return Ok(Some(format!(
                 "node {name} metadata differs at keyframe ({at}): \
@@ -6686,6 +7061,22 @@ fn fingerprint_net_event(event: &NetEvent) -> u64 {
                 h = fnv_u64(h, u64::from_le_bytes(*chunk));
             }
         }
+        NetEvent::RootfsMounted {
+            ns,
+            node,
+            layer_hashes,
+        } => {
+            h = fnv_u64(h, 24);
+            h = fnv_u64(h, *ns);
+            h = fnv_u64(h, *node as u64);
+            h = fnv_u64(h, layer_hashes.len() as u64);
+            for layer in layer_hashes {
+                let (chunks, _) = layer.as_chunks::<8>();
+                for chunk in chunks {
+                    h = fnv_u64(h, u64::from_le_bytes(*chunk));
+                }
+            }
+        }
     }
     h
 }
@@ -6820,6 +7211,15 @@ fn format_net_event_compact(event: &NetEvent) -> (String, Option<u64>) {
             format!(
                 "files_mounted node{node} ({})",
                 &crate::files_bundle::format_bundle_hash(bundle_hash)[..12]
+            ),
+            None,
+        ),
+        NetEvent::RootfsMounted {
+            node, layer_hashes, ..
+        } => (
+            format!(
+                "rootfs_mounted node{node} ({} layers)",
+                layer_hashes.len()
             ),
             None,
         ),
@@ -8380,6 +8780,16 @@ pub fn format_net_event(event: &NetEvent, names: &[String]) -> String {
             name(*node),
             &crate::files_bundle::format_bundle_hash(bundle_hash)[..16],
         ),
+        NetEvent::RootfsMounted {
+            ns,
+            node,
+            layer_hashes,
+        } => format!(
+            "{:>10.3}ms  ROOTFS   {}  layers={}",
+            *ns as f64 / 1_000_000.0,
+            name(*node),
+            layer_hashes.len(),
+        ),
     }
 }
 
@@ -8701,6 +9111,8 @@ mod keyframe_file_tests {
                 coverage_carry: carry,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_prior_rootfs_read_set: falsim_vmm::oci_layer::RootfsReadSet::default(),
             }],
             switch_config: None,
             node_schedules: Vec::new(),
@@ -10384,6 +10796,8 @@ mod keyframe_file_tests {
                 coverage_carry: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_prior_rootfs_read_set: falsim_vmm::oci_layer::RootfsReadSet::default(),
             }
         };
 
@@ -11161,6 +11575,7 @@ mod keyframe_file_tests {
             out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(&ckf)).unwrap());
             out.extend_from_slice(&bincode::serialize(ext).unwrap());
             out.extend_from_slice(&bincode::serialize(&extract_virtio_fs_files_ext(&ckf)).unwrap());
+            out.extend_from_slice(&bincode::serialize(&extract_virtio_fs_rootfs_ext(&ckf)).unwrap());
             out
         };
         let baseline_ext = make_v15_with_ext(&extract_disk_fault_ext(&ckf));
@@ -11253,5 +11668,87 @@ mod keyframe_file_tests {
         assert_eq!(df_back.io_error_ppm, 50_000);
         assert!(!df_back.arm_after_mount);
         assert!(df_back.fail_writes_only);
+    }
+
+    #[test]
+    fn ckf_v18_rootfs_roundtrip_v17_legacy_decode_and_fail_closed_parity() {
+        let layer_a = [0x11u8; 32];
+        let layer_b = [0x22u8; 32];
+        let mut ckf = keyframe(None);
+        ckf.nodes[0].virtio_fs_rootfs_layers = vec![layer_a, layer_b];
+        ckf.nodes[0].virtio_fs_prior_rootfs_read_set.record(
+            "etc/os-release".into(),
+            falsim_vmm::oci_layer::RootfsObservedPath::Missing,
+        );
+
+        let encoded = encode_keyframe(&ckf).expect("encode v18 keyframe");
+        assert_eq!(
+            u32::from_le_bytes(encoded[8..12].try_into().unwrap()),
+            CKF_VERSION
+        );
+        let decoded = decode_keyframe(&encoded).expect("decode v18 keyframe");
+        assert_eq!(decoded.nodes[0].virtio_fs_rootfs_layers, vec![layer_a, layer_b]);
+        assert!(
+            decoded.nodes[0]
+                .virtio_fs_prior_rootfs_read_set
+                .entries
+                .contains_key("etc/os-release")
+        );
+        decode_keyframe_live_assets(&encoded).expect("gc accepts v18");
+        let mut layers = Vec::new();
+        collect_keyframe_layer_hashes(&decoded, &mut layers);
+        assert!(layers.contains(&layer_a));
+        assert!(layers.contains(&layer_b));
+
+        // Legacy v17 (without ClusterVirtioFsRootfsExtension) decodes cleanly in restore and GC.
+        let mut v17 = CKF_MAGIC.to_vec();
+        v17.extend_from_slice(&CKF_VERSION_V17.to_le_bytes());
+        v17.extend_from_slice(&bincode::serialize(&ckf).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&keyframe_carries(&ckf)).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&None::<String>).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_virtio_ext(&ckf)).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_branch_ext(&ckf).unwrap()).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(&ckf)).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(&ckf)).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(&ckf)).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_disk_fault_ext(&ckf)).unwrap());
+        v17.extend_from_slice(&bincode::serialize(&extract_virtio_fs_files_ext(&ckf)).unwrap());
+        let decoded_v17 = decode_keyframe(&v17).expect("decode legacy v17");
+        assert!(decoded_v17.nodes[0].virtio_fs_rootfs_layers.is_empty());
+        assert!(decoded_v17.nodes[0].virtio_fs_prior_rootfs_read_set.is_empty());
+        decode_keyframe_live_assets(&v17).expect("gc accepts legacy v17");
+        let mut v17_layers = Vec::new();
+        collect_keyframe_layer_hashes(&decoded_v17, &mut v17_layers);
+        assert!(v17_layers.is_empty());
+
+        // Trailing byte after v18 fails closed in both restore and GC.
+        let mut trailing = encoded.clone();
+        trailing.push(0x42);
+        assert!(decode_keyframe(&trailing).is_err());
+        assert!(decode_keyframe_live_assets(&trailing).is_err());
+
+        // Truncated v18 fails closed in both restore and GC.
+        let truncated = &encoded[..encoded.len() - 1];
+        assert!(decode_keyframe(truncated).is_err());
+        assert!(decode_keyframe_live_assets(truncated).is_err());
+
+        // Count-mismatched ClusterVirtioFsRootfsExtension fails closed in both restore and GC.
+        let mut bad_ext = extract_virtio_fs_rootfs_ext(&ckf);
+        bad_ext.nodes.pop();
+        let mut bad_v18 = CKF_MAGIC.to_vec();
+        bad_v18.extend_from_slice(&CKF_VERSION.to_le_bytes());
+        bad_v18.extend_from_slice(&bincode::serialize(&ckf).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&keyframe_carries(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&None::<String>).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_virtio_ext(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_branch_ext(&ckf).unwrap()).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_disk_fault_ext(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&extract_virtio_fs_files_ext(&ckf)).unwrap());
+        bad_v18.extend_from_slice(&bincode::serialize(&bad_ext).unwrap());
+        assert!(decode_keyframe(&bad_v18).is_err());
+        assert!(decode_keyframe_live_assets(&bad_v18).is_err());
     }
 }

@@ -529,6 +529,12 @@ pub struct ClusterNodeManifest {
     /// `virtio-fs` mounts so legacy manifests and cluster IDs stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_bundle: Option<String>,
+    /// Optional ordered bottom-to-top BLAKE3 hex hashes of `.flayer` OCI
+    /// rootfs layers served via `virtio-fs` `/rootfs`. Empty when the node uses
+    /// an EROFS/block root or initramfs so legacy manifests and cluster IDs
+    /// stay unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rootfs_layers: Vec<String>,
     pub spec: Spec,
 }
 

@@ -324,6 +324,16 @@ pub struct ClusterNodeKeyframe {
     /// Persisted out-of-band in `.ckf` v17 / `.rwcsnap` v18.
     #[serde(skip)]
     pub virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet,
+    /// Effective ordered bottom-to-top `virtio-fs` `/rootfs` `.flayer` hashes
+    /// for future reboots (also preserved while a node is crashed). Persisted
+    /// out-of-band in `.ckf` v18 / `.rwcsnap` v19 (`ClusterVirtioFsRootfsExtension`).
+    #[serde(skip)]
+    pub virtio_fs_rootfs_layers: Vec<[u8; 32]>,
+    /// Cumulative `virtio-fs` `/rootfs` read dependencies observed in prior
+    /// boots of this node (carried across crash/restart/`replace_node`).
+    /// Persisted out-of-band in `.ckf` v18 / `.rwcsnap` v19.
+    #[serde(skip)]
+    pub virtio_fs_prior_rootfs_read_set: crate::oci_layer::RootfsReadSet,
 }
 
 /// Whole-cluster snapshot at a deterministic cluster point, sharing the same
@@ -1018,7 +1028,12 @@ enum WorkerReq {
         bundle_path: PathBuf,
         bundle_hash: [u8; 32],
     },
+    MountRootfs {
+        layers_dir: PathBuf,
+        layer_hashes: Vec<[u8; 32]>,
+    },
     ReadVirtioFsState,
+    ReadVirtioFsRootfsState,
     ReadFramebuffer,
     ReadCoverage,
     ReadSyscallCoverage,
@@ -1204,6 +1219,12 @@ enum WorkerResp {
             Option<[u8; 32]>,
         )>,
     ),
+    VirtioFsRootfsState(
+        Option<(
+            crate::oci_layer::RootfsReadSet,
+            Vec<[u8; 32]>,
+        )>,
+    ),
     Unit,
     ResultUnit(Result<()>),
     ResultBool(Result<bool>),
@@ -1329,6 +1350,14 @@ impl NodeWorker {
     }
 }
 
+fn opt_rootfs_stack_hash(layers: &[[u8; 32]]) -> Option<[u8; 32]> {
+    if layers.is_empty() {
+        None
+    } else {
+        Some(crate::oci_layer::compute_rootfs_stack_hash(layers))
+    }
+}
+
 /// Metadata identifying a pre-mount template VM's private checkpoint, captured
 /// local virtual clock, probed disk geometry (`None` = no disk attached), and
 /// configured guest `sched_fuzz_ppm` rate.
@@ -1339,6 +1368,7 @@ struct ActiveTemplateMeta {
     disk_cap: Option<u64>,
     sched_fuzz_ppm: u32,
     virtio_fs_bundle_hash: Option<[u8; 32]>,
+    virtio_fs_rootfs_stack_hash: Option<[u8; 32]>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1439,6 +1469,7 @@ enum RestartTemplate {
         disk_cap: Option<u64>,
         sched_fuzz_ppm: u32,
         virtio_fs_bundle_hash: Option<[u8; 32]>,
+        virtio_fs_rootfs_stack_hash: Option<[u8; 32]>,
         active_vm_gen: Option<u64>,
     },
     Unsupported,
@@ -1457,13 +1488,17 @@ impl RestartTemplate {
         &mut self,
         sched_fuzz_ppm: u32,
         virtio_fs_bundle_hash: Option<[u8; 32]>,
+        virtio_fs_rootfs_stack_hash: Option<[u8; 32]>,
     ) {
         if let Self::Ready {
             sched_fuzz_ppm: cached_ppm,
             virtio_fs_bundle_hash: cached_bundle,
+            virtio_fs_rootfs_stack_hash: cached_rootfs,
             ..
         } = self
-            && (*cached_ppm != sched_fuzz_ppm || *cached_bundle != virtio_fs_bundle_hash)
+            && (*cached_ppm != sched_fuzz_ppm
+                || *cached_bundle != virtio_fs_bundle_hash
+                || *cached_rootfs != virtio_fs_rootfs_stack_hash)
         {
             *self = Self::Uninit;
         }
@@ -1491,6 +1526,7 @@ impl RestartTemplate {
             disk_cap,
             sched_fuzz_ppm,
             virtio_fs_bundle_hash,
+            virtio_fs_rootfs_stack_hash,
             active_vm_gen,
             ..
         } = self
@@ -1503,6 +1539,7 @@ impl RestartTemplate {
                 disk_cap: *disk_cap,
                 sched_fuzz_ppm: *sched_fuzz_ppm,
                 virtio_fs_bundle_hash: *virtio_fs_bundle_hash,
+                virtio_fs_rootfs_stack_hash: *virtio_fs_rootfs_stack_hash,
             });
         }
         None
@@ -1555,10 +1592,15 @@ impl RestartTemplate {
             parked: slot @ None,
             sched_fuzz_ppm,
             virtio_fs_bundle_hash,
+            virtio_fs_rootfs_stack_hash,
             ..
         } = self
             && m.dev.sched_fuzz_ppm == *sched_fuzz_ppm
             && m.virtio_fs_bundle_hash() == *virtio_fs_bundle_hash
+            && m.virtio_fs_rootfs_layers()
+                .as_deref()
+                .and_then(opt_rootfs_stack_hash)
+                == *virtio_fs_rootfs_stack_hash
         {
             m.detach_disk_keep_virtio_blk();
             *slot = Some(m);
@@ -1583,15 +1625,18 @@ impl RestartTemplate {
         if matches!(self, Self::Unsupported) {
             return Ok(true);
         }
+        let template_rootfs_hash = opt_rootfs_stack_hash(&template_cfg.virtio_fs_rootfs_layers);
         if let Self::Ready {
             disk_cap: cached_cap,
             sched_fuzz_ppm: cached_ppm,
             virtio_fs_bundle_hash: cached_bundle,
+            virtio_fs_rootfs_stack_hash: cached_rootfs,
             ..
         } = self
             && (*cached_cap != disk_cap
                 || *cached_ppm != template_cfg.sched_fuzz_ppm
-                || *cached_bundle != template_cfg.virtio_fs_bundle_hash)
+                || *cached_bundle != template_cfg.virtio_fs_bundle_hash
+                || *cached_rootfs != template_rootfs_hash)
         {
             *self = Self::Uninit;
         }
@@ -1611,6 +1656,7 @@ impl RestartTemplate {
                     disk_cap,
                     sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                     virtio_fs_bundle_hash: template_cfg.virtio_fs_bundle_hash,
+                    virtio_fs_rootfs_stack_hash: template_rootfs_hash,
                     active_vm_gen: prev_active,
                 };
                 Ok(true)
@@ -1655,19 +1701,22 @@ impl RestartTemplate {
         let disk_cap = disk
             .as_ref()
             .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+        let template_rootfs_hash = opt_rootfs_stack_hash(&template_cfg.virtio_fs_rootfs_layers);
         if let Self::Ready {
             disk_cap: cached_cap,
             sched_fuzz_ppm: cached_ppm,
             virtio_fs_bundle_hash: cached_bundle,
+            virtio_fs_rootfs_stack_hash: cached_rootfs,
             ..
         } = self
             && (*cached_cap != disk_cap
                 || *cached_ppm != template_cfg.sched_fuzz_ppm
-                || *cached_bundle != template_cfg.virtio_fs_bundle_hash)
+                || *cached_bundle != template_cfg.virtio_fs_bundle_hash
+                || *cached_rootfs != template_rootfs_hash)
         {
             // Restored or changed disk presence/geometry, sched_fuzz_ppm, or
-            // virtio-fs bundle invalidates the cached template so the guest
-            // boots cleanly with the active configuration.
+            // virtio-fs bundle/rootfs invalidates the cached template so the
+            // guest boots cleanly with the active configuration.
             *self = Self::Uninit;
         }
         if matches!(self, Self::Uninit) {
@@ -1680,6 +1729,7 @@ impl RestartTemplate {
                         disk_cap,
                         sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                         virtio_fs_bundle_hash: template_cfg.virtio_fs_bundle_hash,
+                        virtio_fs_rootfs_stack_hash: template_rootfs_hash,
                         active_vm_gen: None,
                     };
                 }
@@ -1699,6 +1749,7 @@ impl RestartTemplate {
             disk_cap: cached_cap,
             sched_fuzz_ppm: cached_ppm,
             virtio_fs_bundle_hash: cached_bundle,
+            virtio_fs_rootfs_stack_hash: cached_rootfs,
             ..
         } = self
         else {
@@ -1713,6 +1764,7 @@ impl RestartTemplate {
                     *cached_cap = disk_cap;
                     *cached_ppm = template_cfg.sched_fuzz_ppm;
                     *cached_bundle = template_cfg.virtio_fs_bundle_hash;
+                    *cached_rootfs = template_rootfs_hash;
                     new_m
                 }
                 crate::checkpoint::TemplateBootOutcome::Unsupported => {
@@ -2178,12 +2230,29 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::MountRootfs {
+                layers_dir,
+                layer_hashes,
+            } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.mount_virtio_fs_rootfs(&layers_dir, &layer_hashes),
+                    None => Err(anyhow!("worker has no live Machine for MountRootfs")),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::ReadVirtioFsState => {
                 let st = machine.as_ref().and_then(|m| {
                     m.virtio_fs_read_set()
                         .map(|rs| (rs, m.virtio_fs_bundle_hash()))
                 });
                 WorkerResp::VirtioFsState(st)
+            }
+            WorkerReq::ReadVirtioFsRootfsState => {
+                let st = machine.as_ref().and_then(|m| {
+                    m.virtio_fs_rootfs_read_set()
+                        .map(|rs| (rs, m.virtio_fs_rootfs_layers().unwrap_or_default()))
+                });
+                WorkerResp::VirtioFsRootfsState(st)
             }
             WorkerReq::ReadFramebuffer => {
                 let res = match machine.as_ref() {
@@ -2787,6 +2856,7 @@ mod proc_worker {
         bool,
         bool,
         Option<crate::virtio_fs::VirtioFsFilesState>,
+        Option<crate::virtio_fs::VirtioFsRootfsState>,
     );
 
     impl IpcKeyframe {
@@ -2795,8 +2865,9 @@ mod proc_worker {
             let root_blk = virtio.root_blk.clone();
             let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
             let fs_files = virtio.fs.as_ref().and_then(|f| f.files_state());
+            let fs_rootfs = virtio.fs.as_ref().and_then(|f| f.rootfs_state());
             let idle = kf.monitor_idle();
-            Self(kf, virtio, root_blk, idle, blk_stalled, fs_files)
+            Self(kf, virtio, root_blk, idle, blk_stalled, fs_files, fs_rootfs)
         }
         fn unpack(mut self) -> Keyframe {
             self.1.root_blk = self.2;
@@ -2805,6 +2876,7 @@ mod proc_worker {
             }
             if let Some(fs) = self.1.fs.as_mut() {
                 let _ = fs.restore_files_state(self.5, None);
+                let _ = fs.restore_rootfs_state(self.6, None);
             }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
@@ -2820,6 +2892,7 @@ mod proc_worker {
         bool,
         bool,
         Option<crate::virtio_fs::VirtioFsFilesState>,
+        Option<crate::virtio_fs::VirtioFsRootfsState>,
     );
 
     impl IpcPreparedKeyframe {
@@ -2828,8 +2901,9 @@ mod proc_worker {
             let root_blk = virtio.root_blk.clone();
             let blk_stalled = virtio.blk.as_ref().is_some_and(|b| b.stalled);
             let fs_files = virtio.fs.as_ref().and_then(|f| f.files_state());
+            let fs_rootfs = virtio.fs.as_ref().and_then(|f| f.rootfs_state());
             let idle = pkf.monitor_idle();
-            Self(pkf, virtio, root_blk, idle, blk_stalled, fs_files)
+            Self(pkf, virtio, root_blk, idle, blk_stalled, fs_files, fs_rootfs)
         }
         fn unpack(mut self) -> PreparedKeyframe {
             self.1.root_blk = self.2;
@@ -2838,6 +2912,7 @@ mod proc_worker {
             }
             if let Some(fs) = self.1.fs.as_mut() {
                 let _ = fs.restore_files_state(self.5, None);
+                let _ = fs.restore_rootfs_state(self.6, None);
             }
             self.0.set_virtio_state(self.1);
             self.0.set_monitor_idle(self.3);
@@ -2936,7 +3011,12 @@ mod proc_worker {
             bundle_path: PathBuf,
             bundle_hash: [u8; 32],
         },
+        MountRootfs {
+            layers_dir: PathBuf,
+            layer_hashes: Vec<[u8; 32]>,
+        },
         ReadVirtioFsState,
+        ReadVirtioFsRootfsState,
         ReadFramebuffer,
         ReadCoverage,
         ReadSyscallCoverage,
@@ -3082,6 +3162,12 @@ mod proc_worker {
             Option<(
                 crate::virtio_fs::FuseReadSet,
                 Option<[u8; 32]>,
+            )>,
+        ),
+        VirtioFsRootfsState(
+            Option<(
+                crate::oci_layer::RootfsReadSet,
+                Vec<[u8; 32]>,
             )>,
         ),
         Unit,
@@ -3254,6 +3340,9 @@ mod proc_worker {
                                     }
                                     WireResp::RamHash(h) => WorkerResp::RamHash(h),
                                     WireResp::VirtioFsState(st) => WorkerResp::VirtioFsState(st),
+                                    WireResp::VirtioFsRootfsState(st) => {
+                                        WorkerResp::VirtioFsRootfsState(st)
+                                    }
                                     WireResp::Unit => WorkerResp::Unit,
                                     WireResp::ResultUnit(r) => {
                                         WorkerResp::ResultUnit(r.map_err(|e| anyhow!(e)))
@@ -3396,7 +3485,15 @@ mod proc_worker {
                     bundle_path,
                     bundle_hash,
                 },
+                WorkerReq::MountRootfs {
+                    layers_dir,
+                    layer_hashes,
+                } => WireReq::MountRootfs {
+                    layers_dir,
+                    layer_hashes,
+                },
                 WorkerReq::ReadVirtioFsState => WireReq::ReadVirtioFsState,
+                WorkerReq::ReadVirtioFsRootfsState => WireReq::ReadVirtioFsRootfsState,
                 WorkerReq::ReadFramebuffer => WireReq::ReadFramebuffer,
                 WorkerReq::ReadCoverage => WireReq::ReadCoverage,
                 WorkerReq::ReadSyscallCoverage => WireReq::ReadSyscallCoverage,
@@ -3987,12 +4084,29 @@ mod proc_worker {
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
                 }
+                WireReq::MountRootfs {
+                    layers_dir,
+                    layer_hashes,
+                } => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.mount_virtio_fs_rootfs(&layers_dir, &layer_hashes),
+                        None => Err(anyhow!("worker has no live Machine for MountRootfs")),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
                 WireReq::ReadVirtioFsState => {
                     let st = if vm_live { machine.as_ref() } else { None }.and_then(|m| {
                         m.virtio_fs_read_set()
                             .map(|rs| (rs, m.virtio_fs_bundle_hash()))
                     });
                     WireResp::VirtioFsState(st)
+                }
+                WireReq::ReadVirtioFsRootfsState => {
+                    let st = if vm_live { machine.as_ref() } else { None }.and_then(|m| {
+                        m.virtio_fs_rootfs_read_set()
+                            .map(|rs| (rs, m.virtio_fs_rootfs_layers().unwrap_or_default()))
+                    });
+                    WireResp::VirtioFsRootfsState(st)
                 }
                 WireReq::ReadFramebuffer => {
                     let res = match if vm_live { machine.as_ref() } else { None } {
@@ -4849,6 +4963,8 @@ struct NodeCheckpointState {
     virtio_fs_bundle: Option<PathBuf>,
     virtio_fs_bundle_hash: Option<[u8; 32]>,
     prior_boots_read_set: crate::virtio_fs::FuseReadSet,
+    virtio_fs_rootfs_layers: Vec<[u8; 32]>,
+    prior_boots_rootfs_read_set: crate::oci_layer::RootfsReadSet,
 }
 
 struct ClusterCheckpoint {
@@ -4956,6 +5072,10 @@ struct LiveNode {
     /// this node (merged on crash/restart/`replace_node` so reboots never erase
     /// fork-cache dependencies).
     prior_boots_read_set: crate::virtio_fs::FuseReadSet,
+    /// Cumulative `virtio-fs` `/rootfs` read dependencies from prior boots of
+    /// this node (merged on crash/restart/`replace_node` so reboots never erase
+    /// OCI layer read-set dependencies).
+    prior_boots_rootfs_read_set: crate::oci_layer::RootfsReadSet,
     /// Coverage of the node's earlier boots: a crash takes the node's RAM,
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
@@ -5267,6 +5387,7 @@ impl LiveNode {
         self.restart_template.invalidate_if_template_mismatch(
             self.cfg.config.sched_fuzz_ppm,
             self.cfg.config.virtio_fs_bundle_hash,
+            opt_rootfs_stack_hash(&self.cfg.config.virtio_fs_rootfs_layers),
         );
         #[cfg(target_os = "macos")]
         {
@@ -5285,6 +5406,130 @@ impl LiveNode {
             }
         }
         Ok(())
+    }
+
+    fn mount_rootfs_layers(&mut self, layer_hashes: Vec<[u8; 32]>) -> Result<()> {
+        if self.cfg.config.virtio_fs_rootfs_layers.is_empty() {
+            bail!(
+                "node {} was booted without virtio-fs /rootfs layers; cannot swap rootfs after boot",
+                self.cfg.name
+            );
+        }
+        if layer_hashes.is_empty() {
+            bail!(
+                "cannot mount empty virtio-fs /rootfs layer list on node {}",
+                self.cfg.name
+            );
+        }
+        let layers_dir = self
+            .cfg
+            .config
+            .virtio_fs_layers_dir
+            .as_deref()
+            .with_context(|| {
+                format!(
+                    "node {} cannot mount virtio-fs /rootfs without virtio_fs_layers_dir",
+                    self.cfg.name
+                )
+            })?
+            .to_path_buf();
+        let tree = crate::oci_layer::StackedRootfsTree::load_from_dir(&layers_dir, &layer_hashes)?;
+        if !self.prior_boots_rootfs_read_set.matches(&tree) {
+            bail!(
+                "cannot swap virtio-fs /rootfs layers on node {}: earlier boot already observed paths that differ in the new layer stack",
+                self.cfg.name
+            );
+        }
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                if let Some(m) = opt.as_mut() {
+                    m.mount_virtio_fs_rootfs(&layers_dir, &layer_hashes)?;
+                }
+            }
+            NodeBackend::Worker(w) => {
+                if self.meta.is_some() {
+                    w.send(WorkerReq::MountRootfs {
+                        layers_dir,
+                        layer_hashes: layer_hashes.clone(),
+                    })?;
+                    match w.recv()? {
+                        WorkerResp::ResultUnit(res) => res?,
+                        _ => bail!(
+                            "unexpected response to MountRootfs from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                }
+            }
+        }
+        let next_stack_hash = opt_rootfs_stack_hash(&layer_hashes);
+        self.cfg.config.virtio_fs_rootfs_layers = layer_hashes;
+        self.restart_template.invalidate_if_template_mismatch(
+            self.cfg.config.sched_fuzz_ppm,
+            self.cfg.config.virtio_fs_bundle_hash,
+            next_stack_hash,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            if self
+                .restart_worker
+                .as_ref()
+                .is_some_and(|(_, m)| m.virtio_fs_rootfs_stack_hash != next_stack_hash)
+            {
+                self.restart_worker = None;
+            }
+            if self
+                .restart_worker_meta
+                .is_some_and(|m| m.virtio_fs_rootfs_stack_hash != next_stack_hash)
+            {
+                self.restart_worker_meta = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn live_virtio_fs_rootfs_state(
+        &mut self,
+    ) -> Result<Option<(crate::oci_layer::RootfsReadSet, Vec<[u8; 32]>)>> {
+        if self.cfg.config.virtio_fs_rootfs_layers.is_empty() {
+            return Ok(None);
+        }
+        match &mut self.backend {
+            NodeBackend::Local(opt) => Ok(opt.as_ref().and_then(|m| {
+                m.virtio_fs_rootfs_read_set()
+                    .map(|rs| (rs, m.virtio_fs_rootfs_layers().unwrap_or_default()))
+            })),
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(None);
+                }
+                w.send(WorkerReq::ReadVirtioFsRootfsState)?;
+                match w.recv()? {
+                    WorkerResp::VirtioFsRootfsState(st) => Ok(st),
+                    _ => bail!(
+                        "unexpected response to ReadVirtioFsRootfsState from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    fn virtio_fs_rootfs_state(
+        &mut self,
+    ) -> Result<Option<(crate::oci_layer::RootfsReadSet, Vec<[u8; 32]>)>> {
+        if self.cfg.config.virtio_fs_rootfs_layers.is_empty() {
+            return Ok(None);
+        }
+        let mut combined = self.prior_boots_rootfs_read_set.clone();
+        let mut layers = self.cfg.config.virtio_fs_rootfs_layers.clone();
+        if let Some((live_rs, live_layers)) = self.live_virtio_fs_rootfs_state()? {
+            combined.merge_from(&live_rs);
+            if !live_layers.is_empty() {
+                layers = live_layers;
+            }
+        }
+        Ok(Some((combined, layers)))
     }
 
     fn live_virtio_fs_state(
@@ -5399,6 +5644,7 @@ impl LiveNode {
         let next_carry = self.coverage()?.map(Box::new);
         let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let live_fs_read_set = self.live_virtio_fs_state()?.map(|(rs, _)| rs);
+        let live_rootfs_read_set = self.live_virtio_fs_rootfs_state()?.map(|(rs, _)| rs);
         let (steps, power_loss) = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let power_loss = if let Some(d) = &self.disk {
@@ -5438,6 +5684,9 @@ impl LiveNode {
         self.sched_fuzz_boot_base = 0;
         if let Some(rs) = live_fs_read_set {
             self.prior_boots_read_set.merge_from(&rs);
+        }
+        if let Some(rs) = live_rootfs_read_set {
+            self.prior_boots_rootfs_read_set.merge_from(&rs);
         }
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
@@ -6398,10 +6647,13 @@ impl LiveNode {
                     if self.restart_unsupported {
                         return Ok(true);
                     }
+                    let template_rootfs_hash =
+                        opt_rootfs_stack_hash(&template_cfg.virtio_fs_rootfs_layers);
                     if self.restart_worker.as_ref().is_some_and(|(_, m)| {
                         m.disk_cap == disk_cap
                             && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                             && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
+                            && m.virtio_fs_rootfs_stack_hash == template_rootfs_hash
                     }) {
                         return Ok(true);
                     }
@@ -6451,6 +6703,7 @@ impl LiveNode {
                                     disk_cap,
                                     sched_fuzz_ppm: template_sched_fuzz_ppm,
                                     virtio_fs_bundle_hash: template_bundle_hash,
+                                    virtio_fs_rootfs_stack_hash: template_rootfs_hash,
                                 },
                             ));
                             Ok(true)
@@ -6520,12 +6773,15 @@ impl LiveNode {
                         };
                         (has_cps, disk_cap)
                     };
+                    let template_rootfs_hash =
+                        opt_rootfs_stack_hash(&template_cfg.virtio_fs_rootfs_layers);
                     if self.restart_worker_meta.is_some_and(|m| {
                         !has_cps
                             && self.meta.is_none()
                             && m.disk_cap == disk_cap
                             && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                             && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
+                            && m.virtio_fs_rootfs_stack_hash == template_rootfs_hash
                     }) {
                         return Ok(true);
                     }
@@ -6533,6 +6789,7 @@ impl LiveNode {
                         m.disk_cap == disk_cap
                             && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                             && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
+                            && m.virtio_fs_rootfs_stack_hash == template_rootfs_hash
                     }) {
                         return Ok(true);
                     }
@@ -6582,6 +6839,7 @@ impl LiveNode {
                                     disk_cap,
                                     sched_fuzz_ppm: template_sched_fuzz_ppm,
                                     virtio_fs_bundle_hash: template_bundle_hash,
+                                    virtio_fs_rootfs_stack_hash: template_rootfs_hash,
                                 },
                             ));
                             Ok(true)
@@ -6633,6 +6891,7 @@ impl LiveNode {
         let _ = has_cluster_checkpoints;
         let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let live_fs_read_set = self.live_virtio_fs_state()?.map(|(rs, _)| rs);
+        let live_rootfs_read_set = self.live_virtio_fs_rootfs_state()?.map(|(rs, _)| rs);
         let effective_carry = carry_override.or_else(|| self.coverage_carry.clone());
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
@@ -6652,12 +6911,17 @@ impl LiveNode {
             if let Some(rs) = live_fs_read_set {
                 self.prior_boots_read_set.merge_from(&rs);
             }
+            if let Some(rs) = live_rootfs_read_set {
+                self.prior_boots_rootfs_read_set.merge_from(&rs);
+            }
             self.incarnation = next_incarnation;
             self.cold_restarts += 1;
             return Ok(());
         }
         let booted_schedule = self.cfg.config.schedule.clone();
         let template_cfg = self.cfg.config.clone();
+        #[cfg(target_os = "macos")]
+        let template_rootfs_hash = opt_rootfs_stack_hash(&template_cfg.virtio_fs_rootfs_layers);
         let new_vm_gen = self.alloc_vm_gen();
         #[cfg(target_os = "macos")]
         let macos_promoted_local: Option<FastRestartedNode> = if matches!(
@@ -6675,6 +6939,7 @@ impl LiveNode {
                 m.disk_cap == disk_cap
                     && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                     && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
+                    && m.virtio_fs_rootfs_stack_hash == template_rootfs_hash
             }) {
                 let clear_disk = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
@@ -6930,6 +7195,7 @@ impl LiveNode {
                             && tpl_meta.disk_cap == disk_cap
                             && tpl_meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                             && tpl_meta.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
+                            && tpl_meta.virtio_fs_rootfs_stack_hash == template_rootfs_hash
                         {
                             let restart_local = tpl_meta
                                 .template_now
@@ -6989,6 +7255,7 @@ impl LiveNode {
                                     && meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                                     && meta.virtio_fs_bundle_hash
                                         == template_cfg.virtio_fs_bundle_hash
+                                    && meta.virtio_fs_rootfs_stack_hash == template_rootfs_hash
                             });
                             let tpl = if let Some(p) = parked_tpl {
                                 Some(p)
@@ -7043,6 +7310,7 @@ impl LiveNode {
                                             sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                                             virtio_fs_bundle_hash: template_cfg
                                                 .virtio_fs_bundle_hash,
+                                            virtio_fs_rootfs_stack_hash: template_rootfs_hash,
                                         },
                                     )),
                                     WorkerResp::PreMountTemplate(Ok(
@@ -7184,6 +7452,9 @@ impl LiveNode {
                 if let Some(rs) = live_fs_read_set {
                     self.prior_boots_read_set.merge_from(&rs);
                 }
+                if let Some(rs) = live_rootfs_read_set {
+                    self.prior_boots_rootfs_read_set.merge_from(&rs);
+                }
                 self.incarnation = next_incarnation;
                 self.fast_restarts += 1;
                 Ok(())
@@ -7205,6 +7476,9 @@ impl LiveNode {
                 )?;
                 if let Some(rs) = live_fs_read_set {
                     self.prior_boots_read_set.merge_from(&rs);
+                }
+                if let Some(rs) = live_rootfs_read_set {
+                    self.prior_boots_rootfs_read_set.merge_from(&rs);
                 }
                 self.incarnation = next_incarnation;
                 self.cold_restarts += 1;
@@ -7525,6 +7799,7 @@ impl LiveNode {
                     disk_cap: tpl.disk_cap,
                     sched_fuzz_ppm: tpl.sched_fuzz_ppm,
                     virtio_fs_bundle_hash: tpl.virtio_fs_bundle_hash,
+                    virtio_fs_rootfs_stack_hash: tpl.virtio_fs_rootfs_stack_hash,
                     active_vm_gen: Some(self.vm_gen),
                 };
             }
@@ -8122,6 +8397,7 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
+                    prior_boots_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
@@ -8200,6 +8476,7 @@ impl Cluster {
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
                     prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
+                    prior_boots_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
@@ -8373,6 +8650,18 @@ impl Cluster {
                     live_cfg.config.virtio_fs_bundle_hash = None;
                     live_cfg.config.virtio_fs_bundle = None;
                 }
+                let restored_rootfs_layers = if !last_nk.virtio_fs_rootfs_layers.is_empty() {
+                    last_nk.virtio_fs_rootfs_layers.clone()
+                } else {
+                    last_nk
+                        .keyframe
+                        .as_ref()
+                        .and_then(|kf| kf.virtio_state().fs.as_ref())
+                        .and_then(|fs| fs.mounted_rootfs_layers())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_default()
+                };
+                live_cfg.config.virtio_fs_rootfs_layers = restored_rootfs_layers;
                 let active_schedule = last
                     .node_schedules
                     .get(idx)
@@ -8416,6 +8705,7 @@ impl Cluster {
                         .cloned()
                         .collect(),
                     prior_boots_read_set: last_nk.virtio_fs_prior_read_set.clone(),
+                    prior_boots_rootfs_read_set: last_nk.virtio_fs_prior_rootfs_read_set.clone(),
                     coverage_carry: last_nk.coverage_carry.clone(),
                     carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                     syscall_clear_gen: 0,
@@ -8574,6 +8864,18 @@ impl Cluster {
                 live_cfg.config.virtio_fs_bundle_hash = None;
                 live_cfg.config.virtio_fs_bundle = None;
             }
+            let restored_rootfs_layers = if !last_nk.virtio_fs_rootfs_layers.is_empty() {
+                last_nk.virtio_fs_rootfs_layers.clone()
+            } else {
+                last_nk
+                    .keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.mounted_rootfs_layers())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default()
+            };
+            live_cfg.config.virtio_fs_rootfs_layers = restored_rootfs_layers;
             let active_schedule = last
                 .node_schedules
                 .get(idx)
@@ -8618,6 +8920,7 @@ impl Cluster {
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
                 prior_boots_read_set: last_nk.virtio_fs_prior_read_set.clone(),
+                prior_boots_rootfs_read_set: last_nk.virtio_fs_prior_rootfs_read_set.clone(),
                 coverage_carry: last_nk.coverage_carry.clone(),
                 carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                 syscall_clear_gen: 0,
@@ -8985,6 +9288,8 @@ impl Cluster {
                 virtio_fs_bundle: node.cfg.config.virtio_fs_bundle.clone(),
                 virtio_fs_bundle_hash: node.cfg.config.virtio_fs_bundle_hash,
                 prior_boots_read_set: node.prior_boots_read_set.clone(),
+                virtio_fs_rootfs_layers: node.cfg.config.virtio_fs_rootfs_layers.clone(),
+                prior_boots_rootfs_read_set: node.prior_boots_rootfs_read_set.clone(),
             });
         }
         let id = ClusterCheckpointId(self.next_checkpoint_id);
@@ -9937,21 +10242,27 @@ impl Cluster {
             node.cfg.config.virtio_fs_bundle = ncp.virtio_fs_bundle.clone();
             node.cfg.config.virtio_fs_bundle_hash = ncp.virtio_fs_bundle_hash;
             node.prior_boots_read_set = ncp.prior_boots_read_set.clone();
+            node.cfg.config.virtio_fs_rootfs_layers = ncp.virtio_fs_rootfs_layers.clone();
+            node.prior_boots_rootfs_read_set = ncp.prior_boots_rootfs_read_set.clone();
+            let cp_rootfs_hash = opt_rootfs_stack_hash(&ncp.virtio_fs_rootfs_layers);
             node.restart_template.invalidate_if_template_mismatch(
                 cp_sched_fuzz_ppm,
                 ncp.virtio_fs_bundle_hash,
+                cp_rootfs_hash,
             );
             #[cfg(target_os = "macos")]
             {
                 if node.restart_worker.as_ref().is_some_and(|(_, m)| {
                     m.sched_fuzz_ppm != cp_sched_fuzz_ppm
                         || m.virtio_fs_bundle_hash != ncp.virtio_fs_bundle_hash
+                        || m.virtio_fs_rootfs_stack_hash != cp_rootfs_hash
                 }) {
                     node.restart_worker = None;
                 }
                 if node.restart_worker_meta.is_some_and(|m| {
                     m.sched_fuzz_ppm != cp_sched_fuzz_ppm
                         || m.virtio_fs_bundle_hash != ncp.virtio_fs_bundle_hash
+                        || m.virtio_fs_rootfs_stack_hash != cp_rootfs_hash
                 }) {
                     node.restart_worker_meta = None;
                 }
@@ -11492,10 +11803,43 @@ impl Cluster {
                 node.cfg.config.virtio_fs_bundle = None;
             }
             node.prior_boots_read_set = last_nk.virtio_fs_prior_read_set.clone();
+            let restored_rootfs_layers = if !last_nk.virtio_fs_rootfs_layers.is_empty() {
+                last_nk.virtio_fs_rootfs_layers.clone()
+            } else {
+                last_nk
+                    .keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.mounted_rootfs_layers())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default()
+            };
+            node.cfg.config.virtio_fs_rootfs_layers = restored_rootfs_layers;
+            node.prior_boots_rootfs_read_set = last_nk.virtio_fs_prior_rootfs_read_set.clone();
+            let restored_rootfs_hash =
+                opt_rootfs_stack_hash(&node.cfg.config.virtio_fs_rootfs_layers);
             node.restart_template.invalidate_if_template_mismatch(
                 restore_sched_fuzz_ppm,
                 node.cfg.config.virtio_fs_bundle_hash,
+                restored_rootfs_hash,
             );
+            #[cfg(target_os = "macos")]
+            {
+                if node.restart_worker.as_ref().is_some_and(|(_, m)| {
+                    m.sched_fuzz_ppm != restore_sched_fuzz_ppm
+                        || m.virtio_fs_bundle_hash != node.cfg.config.virtio_fs_bundle_hash
+                        || m.virtio_fs_rootfs_stack_hash != restored_rootfs_hash
+                }) {
+                    node.restart_worker = None;
+                }
+                if node.restart_worker_meta.is_some_and(|m| {
+                    m.sched_fuzz_ppm != restore_sched_fuzz_ppm
+                        || m.virtio_fs_bundle_hash != node.cfg.config.virtio_fs_bundle_hash
+                        || m.virtio_fs_rootfs_stack_hash != restored_rootfs_hash
+                }) {
+                    node.restart_worker_meta = None;
+                }
+            }
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -11799,6 +12143,8 @@ impl Cluster {
                 incarnation: node.incarnation,
                 virtio_fs_bundle_hash: node.cfg.config.virtio_fs_bundle_hash,
                 virtio_fs_prior_read_set: node.prior_boots_read_set.clone(),
+                virtio_fs_rootfs_layers: node.cfg.config.virtio_fs_rootfs_layers.clone(),
+                virtio_fs_prior_rootfs_read_set: node.prior_boots_rootfs_read_set.clone(),
             });
         }
         Ok(ClusterKeyframe {
@@ -13976,13 +14322,24 @@ impl Cluster {
                     });
                 }
             }
+            FaultAction::MountRootfs(idx, layer_hashes) => {
+                if idx < self.nodes.len() {
+                    self.nodes[idx].mount_rootfs_layers(layer_hashes.clone())?;
+                    events.push(NetEvent::RootfsMounted {
+                        ns: at_ns,
+                        node: idx,
+                        layer_hashes,
+                    });
+                }
+            }
         }
         Ok(())
     }
 
-    /// Validates every node's reboot `virtio-fs` bundle hash and carried
-    /// `prior_boots_read_set` BEFORE mutating live cluster state (matching
-    /// `falsim gc` fail-closed validation even when a node is crashed).
+    /// Validates every node's reboot `virtio-fs` bundle hash, `/rootfs` layer
+    /// stack, and carried prior-boot read sets BEFORE mutating live cluster
+    /// state (matching `falsim gc` fail-closed validation even when a node is
+    /// crashed).
     fn validate_keyframe_virtio_fs_reboot_state(
         last: &ClusterKeyframe,
         node_cfgs: &[ClusterNodeConfig],
@@ -14043,6 +14400,43 @@ impl Cluster {
                         )
                     })?;
             }
+
+            let eff_layers: Vec<[u8; 32]> = if !nk.virtio_fs_rootfs_layers.is_empty() {
+                nk.virtio_fs_rootfs_layers.clone()
+            } else {
+                nk.keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.mounted_rootfs_layers())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default()
+            };
+            if !eff_layers.is_empty() {
+                let dir = ncfg.config.virtio_fs_layers_dir.as_deref().with_context(|| {
+                    format!(
+                        "restoring cluster node {} with virtio-fs /rootfs layers requires virtio_fs_layers_dir",
+                        ncfg.name
+                    )
+                })?;
+                let tree = crate::oci_layer::StackedRootfsTree::load_from_dir(dir, &eff_layers)
+                    .with_context(|| {
+                        format!(
+                            "validating reboot virtio-fs /rootfs layers for cluster node {}",
+                            ncfg.name
+                        )
+                    })?;
+                if !nk.virtio_fs_prior_rootfs_read_set.matches(&tree) {
+                    bail!(
+                        "cluster keyframe node {idx} ({}) prior-boot virtio-fs /rootfs read set contradicts effective layer stack",
+                        ncfg.name
+                    );
+                }
+            } else if !nk.virtio_fs_prior_rootfs_read_set.is_empty() {
+                bail!(
+                    "cluster keyframe node {idx} ({}) has prior-boot virtio-fs /rootfs read set without rootfs layers",
+                    ncfg.name
+                );
+            }
         }
         Ok(())
     }
@@ -14059,6 +14453,22 @@ impl Cluster {
         let mut out = Vec::with_capacity(self.nodes.len());
         for node in &mut self.nodes {
             out.push(node.virtio_fs_state()?);
+        }
+        Ok(out)
+    }
+
+    /// Queries each node's current `virtio-fs` `/rootfs` read set and active
+    /// ordered layer hashes (`None` for nodes without `virtio-fs` `/rootfs`).
+    #[allow(
+        clippy::type_complexity,
+        reason = "per-node optional (RootfsReadSet, layer_hashes) pair"
+    )]
+    pub fn virtio_fs_rootfs_states(
+        &mut self,
+    ) -> Result<Vec<Option<(crate::oci_layer::RootfsReadSet, Vec<[u8; 32]>)>>> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for node in &mut self.nodes {
+            out.push(node.virtio_fs_rootfs_state()?);
         }
         Ok(out)
     }
@@ -14451,6 +14861,8 @@ mod tests {
                 virtio_fs_bundle: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_bundles_dir: None,
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_layers_dir: None,
             },
             base_seed: 1,
             clock_skew_ns: 0,
@@ -14514,6 +14926,7 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
+            prior_boots_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
@@ -14956,6 +15369,7 @@ mod tests {
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
             prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
+            prior_boots_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
@@ -16427,6 +16841,8 @@ mod tests {
                     coverage_carry: None,
                     virtio_fs_bundle_hash: None,
                     virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet::default(),
+                    virtio_fs_rootfs_layers: Vec::new(),
+                    virtio_fs_prior_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
                 },
                 ClusterNodeKeyframe {
                     keyframe: None,
@@ -16449,6 +16865,8 @@ mod tests {
                     coverage_carry: None,
                     virtio_fs_bundle_hash: None,
                     virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet::default(),
+                    virtio_fs_rootfs_layers: Vec::new(),
+                    virtio_fs_prior_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
                 },
             ],
             switch_config: Some(bad_net),
@@ -16519,6 +16937,7 @@ mod tests {
             disk_cap: None,
             sched_fuzz_ppm: 0,
             virtio_fs_bundle_hash: None,
+            virtio_fs_rootfs_stack_hash: None,
             active_vm_gen: None,
         };
         let mut cluster = dummy_two_node_cluster(n0, n1);
@@ -16547,6 +16966,8 @@ mod tests {
                 coverage_carry: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet::default(),
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_prior_rootfs_read_set: crate::oci_layer::RootfsReadSet::default(),
             };
             ClusterKeyframe {
                 cluster_step: 1,
@@ -16585,6 +17006,7 @@ mod tests {
             disk_cap: None,
             sched_fuzz_ppm: 250_000,
             virtio_fs_bundle_hash: None,
+            virtio_fs_rootfs_stack_hash: None,
             active_vm_gen: None,
         };
         let kf_disabled = make_crashed_kf(0, cluster.switch.snapshot(), cluster.switch.config());

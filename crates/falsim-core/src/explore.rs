@@ -17273,6 +17273,8 @@ mod tests {
                 virtio_fs_bundle: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_bundles_dir: None,
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_layers_dir: None,
             };
             ClusterConfig {
                 nodes: vec![ClusterNodeConfig {
@@ -17529,6 +17531,8 @@ mod tests {
                 virtio_fs_bundle: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_bundles_dir: None,
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_layers_dir: None,
             },
             clock_skew_ns: 0,
             clock_drift_ppm: drift_ppm,
@@ -18140,6 +18144,8 @@ mod tests {
                     virtio_fs_bundle: None,
                     virtio_fs_bundle_hash: None,
                     virtio_fs_bundles_dir: None,
+                    virtio_fs_rootfs_layers: Vec::new(),
+                    virtio_fs_layers_dir: None,
                 },
             }],
             network: NetSwitchConfig::default(),
@@ -20247,6 +20253,8 @@ mod tests {
                 virtio_fs_bundle: None,
                 virtio_fs_bundle_hash: None,
                 virtio_fs_bundles_dir: None,
+                virtio_fs_rootfs_layers: Vec::new(),
+                virtio_fs_layers_dir: None,
                 sched_fuzz_ppm: 0,
                 sched_fuzz_seed: None,
             },
