@@ -487,17 +487,39 @@ function hashPathInto(hash: crypto.Hash, targetPath: string, label: string): voi
   }
 }
 
-function collectComposeInputPaths(composePath: string): string[] {
+function collectComposeInputPaths(composePath: string): {
+  paths: string[];
+  envVars: Record<string, string>;
+} {
   const absCompose = path.resolve(composePath);
   const baseDir = path.dirname(absCompose);
   const paths = new Set<string>([absCompose]);
+  const envVars: Record<string, string> = {
+    COMPOSE_PROFILES: process.env.COMPOSE_PROFILES ?? "",
+    COMPOSE_PROJECT_NAME: process.env.COMPOSE_PROJECT_NAME ?? "",
+  };
+  const dotEnvPath = path.join(baseDir, ".env");
+  if (fs.existsSync(dotEnvPath)) {
+    paths.add(dotEnvPath);
+  }
   try {
-    const doc = YAML.parse(fs.readFileSync(absCompose, "utf8")) as {
+    const rawYaml = fs.readFileSync(absCompose, "utf8");
+    // Hash every `${VAR...}` or `$VAR` referenced in the Compose file so
+    // changing interpolated host process environment variables invalidates the cache.
+    const varRe = /\$\{([A-Za-z_][A-Za-z0-9_]*)|\$\b([A-Za-z_][A-Za-z0-9_]*)/g;
+    for (const m of rawYaml.matchAll(varRe)) {
+      const varName = m[1] ?? m[2];
+      if (varName) {
+        envVars[varName] = process.env[varName] ?? "";
+      }
+    }
+    const doc = YAML.parse(rawYaml) as {
       services?: Record<
         string,
         {
           build?: string | { context?: string; dockerfile?: string };
           volumes?: Array<string | { type?: string; source?: string }>;
+          env_file?: string | Array<string | { path?: string }>;
         }
       >;
     } | null;
@@ -511,6 +533,17 @@ function collectComposeInputPaths(composePath: string): string[] {
         paths.add(ctxDir);
         if (typeof svc.build.dockerfile === "string") {
           paths.add(path.resolve(ctxDir, svc.build.dockerfile));
+        }
+      }
+      if (typeof svc.env_file === "string") {
+        paths.add(path.resolve(baseDir, svc.env_file));
+      } else if (Array.isArray(svc.env_file)) {
+        for (const ef of svc.env_file) {
+          if (typeof ef === "string") {
+            paths.add(path.resolve(baseDir, ef));
+          } else if (ef && typeof ef === "object" && typeof ef.path === "string") {
+            paths.add(path.resolve(baseDir, ef.path));
+          }
         }
       }
       if (Array.isArray(svc.volumes)) {
@@ -541,21 +574,34 @@ function collectComposeInputPaths(composePath: string): string[] {
   } catch {
     // Compose content itself is still hashed via absCompose.
   }
-  return Array.from(paths).sort();
+  const sortedEnvVars: Record<string, string> = {};
+  for (const k of Object.keys(envVars).sort()) {
+    sortedEnvVars[k] = envVars[k];
+  }
+  return { paths: Array.from(paths).sort(), envVars: sortedEnvVars };
 }
 
-function inferNodeNamesFromDef<TNodeName extends string>(def: AnyWorkloadDefinition): TNodeName[] {
-  if ("compose" in def && def.compose !== undefined) {
-    const absCompose = path.resolve(composeInputPath(def.compose));
+function inferNodeNamesFromStatus<TNodeName extends string>(
+  status: Record<string, unknown>,
+  fallbackDef: AnyWorkloadDefinition,
+): TNodeName[] {
+  if (Array.isArray(status.nodes)) {
+    const names = (status.nodes as Array<{ name?: unknown }>)
+      .map((n) => (typeof n?.name === "string" ? (n.name as TNodeName) : null))
+      .filter((n): n is TNodeName => n !== null);
+    if (names.length > 0) return names;
+  }
+  if ("compose" in fallbackDef && fallbackDef.compose !== undefined) {
+    const absCompose = path.resolve(composeInputPath(fallbackDef.compose));
     return parseComposeFileMetadata(absCompose).services.map((s) => s.name as TNodeName);
   }
-  if ("nodes" in def && def.nodes !== undefined) {
-    return Object.keys(def.nodes) as TNodeName[];
+  if ("nodes" in fallbackDef && fallbackDef.nodes !== undefined) {
+    return Object.keys(fallbackDef.nodes) as TNodeName[];
   }
-  if ("node" in def && def.node !== undefined) {
-    return [(def.node.name ?? "main") as TNodeName];
+  if ("node" in fallbackDef && fallbackDef.node !== undefined) {
+    return [(fallbackDef.node.name ?? "main") as TNodeName];
   }
-  return [(def.name ?? "main") as TNodeName];
+  return [(fallbackDef.name ?? "main") as TNodeName];
 }
 
 /**
@@ -613,7 +659,10 @@ export function resolveSnapshotCacheSpec(
       packages: clusterOpts.packages ?? [],
       seed: clusterOpts.seed ?? 0,
       schedule: clusterOpts.schedule ?? 0,
-      epoch: clusterOpts.epoch ?? 0,
+      epoch:
+        clusterOpts.epoch !== undefined
+          ? clusterOpts.epoch
+          : `utc-day:${Math.floor(Date.now() / 86_400_000)}`,
       slice: clusterOpts.slice ?? null,
       sliceUs: clusterOpts.sliceUs ?? null,
       schedFuzzPpm: clusterOpts.schedFuzzPpm ?? 0,
@@ -649,9 +698,11 @@ export function resolveSnapshotCacheSpec(
 
   if ("compose" in def && def.compose !== undefined) {
     const absCompose = path.resolve(composeInputPath(def.compose));
-    for (const inputPath of collectComposeInputPaths(absCompose)) {
+    const composeInputs = collectComposeInputPaths(absCompose);
+    for (const inputPath of composeInputs.paths) {
       hashPathInto(hash, inputPath, path.relative(path.dirname(absCompose), inputPath) || ".");
     }
+    hash.update(`composeEnv:${JSON.stringify(composeInputs.envVars)}\0`);
     if (isComposeRef(def.compose) && def.compose.overrides) {
       hash.update(`composeRefOverrides:${JSON.stringify(def.compose.overrides)}\0`);
     }
@@ -756,6 +807,12 @@ function buildFalsimTest<TNodeName extends string>(
   const tailLogLines = config.tailLogLines ?? 30;
   const useFileSnapshot = setupChain.length > 0 || Boolean(config.snapshotOnStart);
 
+  if (useFileSnapshot && isolation === "restore" && Boolean(verifyReplay)) {
+    throw new ClusterError(
+      'falsim/vitest: isolation="restore" cannot be combined with verifyReplay because restoring the shared cluster discards earlier tests before replay. Use isolation="auto" (default) or isolation="fork".',
+    );
+  }
+
   interface InternalFixtures extends FalsimFixtures<TNodeName> {
     _falsimShared: SharedClusterState<TNodeName> | null;
     _falsimRun: {
@@ -803,7 +860,8 @@ function buildFalsimTest<TNodeName extends string>(
               socketPath: clusterOpts.socketPath,
             });
             try {
-              const names = inferNodeNamesFromDef<TNodeName>(def);
+              const restoredStatus = await restored.status();
+              const names = inferNodeNamesFromStatus<TNodeName>(restoredStatus, def);
               const handles = buildHandles(restored, names);
               const cachedSnap = await restored.snapshot(snapLabel);
               cachedSnap.seedForkCachePath(cacheSpec.cachePath);
@@ -871,20 +929,28 @@ function buildFalsimTest<TNodeName extends string>(
           anyTestFailed: false,
         };
 
-        let fileReplayErr: Error | null = null;
+        let fileFinishErr: Error | null = null;
         try {
           await use(state);
         } finally {
           try {
             if (!state.broken && state.cluster.isStarted && !state.cluster.isFinished) {
-              await state.cluster.finish({
-                verdict: state.anyTestFailed ? "failed" : "passed",
-                ...(state.recordedFailure ? { reason: state.recordedFailure } : {}),
-              });
-              if (verifyReplay && !state.anyTestFailed) {
+              const fin = await state.cluster.finish(
+                state.anyTestFailed
+                  ? {
+                      verdict: "failed",
+                      ...(state.recordedFailure ? { reason: state.recordedFailure } : {}),
+                    }
+                  : {},
+              );
+              if (!state.anyTestFailed && fin.verdict === "failed") {
+                fileFinishErr = new ClusterError(
+                  `falsim/vitest cluster verdict failed: ${JSON.stringify(fin.verdict_reasons ?? fin)}`,
+                );
+              } else if (verifyReplay && !state.anyTestFailed) {
                 const rep = await state.cluster.replay({ machine: verifyReplay });
                 if (!rep.identical) {
-                  fileReplayErr = new ClusterError(
+                  fileFinishErr = new ClusterError(
                     `falsim/vitest replay mismatch (${verifyReplay}): ${JSON.stringify(rep)}`,
                   );
                 }
@@ -895,7 +961,7 @@ function buildFalsimTest<TNodeName extends string>(
             await state.cluster.close().catch(() => {});
           }
         }
-        if (fileReplayErr) throw fileReplayErr;
+        if (fileFinishErr) throw fileFinishErr;
       },
       { scope: "file" },
     ],
@@ -1008,11 +1074,15 @@ function buildFalsimTest<TNodeName extends string>(
         if (ownsCluster) {
           try {
             if (sim.isStarted && !sim.isFinished) {
-              const fin = await sim.finish({
-                verdict: taskFailed ? "failed" : "passed",
-                ...(taskFailed ? { reason: `vitest failure: ${testName}` } : {}),
-              });
+              const fin = await sim.finish(
+                taskFailed ? { verdict: "failed", reason: `vitest failure: ${testName}` } : {},
+              );
               runId = typeof fin.id === "string" ? fin.id : undefined;
+              if (!taskFailed && fin.verdict === "failed") {
+                postTestErr = new ClusterError(
+                  `falsim/vitest guest/cluster verdict failed for "${testName}": ${JSON.stringify(fin.verdict_reasons ?? fin)}`,
+                );
+              }
             }
           } catch (finishErr) {
             // Preserve the original test failure, but never hide finalization

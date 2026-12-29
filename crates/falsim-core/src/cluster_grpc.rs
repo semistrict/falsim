@@ -1470,23 +1470,28 @@ fn handle_worker_op(
                 if let Some(report) =
                     crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
                 {
+                    *last_finished_dir = None;
                     return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
                 }
                 let fresh = start_session_from_params(params, defaults)?;
                 *last_finished_dir = None;
                 let report = crate::guest_control::run_fork_tree(fresh, &fork_opts)?;
-                if let Some(root_id) = &report.root_cluster_id {
-                    *last_finished_dir = Some(defaults.home.clusters().join(root_id));
-                }
+                *last_finished_dir = report
+                    .root_run
+                    .as_ref()
+                    .filter(|r| r.dir.exists())
+                    .map(|r| r.dir.clone());
                 return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
             }
 
-            // Active-session mode: keep `*session` alive through validation and
-            // snapshot persistence so any failure leaves it usable & retriable.
+            // Active-session mode: keep `*session` alive through validation,
+            // finish, and snapshot persistence so any failure leaves it usable.
             let report = crate::guest_control::run_fork_tree_in_place(session, &fork_opts)?;
-            if let Some(root_id) = &report.root_cluster_id {
-                *last_finished_dir = Some(defaults.home.clusters().join(root_id));
-            }
+            *last_finished_dir = report
+                .root_run
+                .as_ref()
+                .filter(|r| r.dir.exists())
+                .map(|r| r.dir.clone());
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
         WorkerOp::StartFromSnapshot(p) => {
@@ -2295,6 +2300,7 @@ fn handle_worker_op(
                 echo: p.echo,
             };
 
+            *last_finished_dir = None;
             let report = if let Some(cached) =
                 crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
             {
@@ -2310,11 +2316,11 @@ fn handle_worker_op(
                 crate::guest_control::run_fork_tree(sess, &fork_opts)?
             };
 
-            if let Some(root_id) = &report.root_cluster_id {
-                let run_dir = defaults.home.clusters().join(root_id);
-                let run = ClusterRun::open(&run_dir)?;
+            if let Some(run) = report.root_run {
                 let outcome = run.manifest.outcome.clone();
-                *last_finished_dir = Some(run_dir);
+                if run.dir.exists() {
+                    *last_finished_dir = Some(run.dir);
+                }
                 return Ok(WorkerResp::Json(
                     json!({
                         "id": run.manifest.id.as_str(),

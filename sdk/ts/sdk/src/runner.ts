@@ -11,8 +11,9 @@ import { pathToFileURL } from "node:url";
 import { Cluster, type ExploreOptions } from "./cluster.js";
 import { codegenComposeFile } from "./composeCodegen.js";
 import { registerComposeImportHook } from "./composeLoader.js";
+import { durationToMs } from "./duration.js";
 import type { NodeHandle } from "./node.js";
-import { normalizeBuildSpec } from "./paths.js";
+import { normalizeBuildSpec, normalizeOciImageRef } from "./paths.js";
 import { ClusterError } from "./types.js";
 import {
   composeInputPath,
@@ -282,9 +283,11 @@ function applyServiceOverrides(
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
     if (patch.root !== undefined) target.root = cluster.hostPath(patch.root);
     if (patch.rootHash !== undefined) target.root_hash = patch.rootHash;
-    if (patch.image !== undefined) target.image = patch.image;
+    if (patch.image !== undefined) {
+      target.image = normalizeOciImageRef(patch.image, cluster.isLocalTarget);
+    }
     if (patch.build !== undefined) {
-      target.build = normalizeBuildSpec(patch.build, true);
+      target.build = normalizeBuildSpec(patch.build, cluster.isLocalTarget);
     }
     if (patch.packages !== undefined) target.packages = [...patch.packages];
     if (patch.aliases !== undefined) target.aliases = [...patch.aliases];
@@ -465,14 +468,11 @@ function mergeExploreOptions(
   return out;
 }
 
-/**
- * Executes a `DefinedWorkload` in `"run"` or `"explore"` mode.
- */
-export async function executeWorkload(
+async function executeWorkloadInternal(
   wl: DefinedWorkload,
   mode: "run" | "explore",
   rawArgs: readonly string[] = [],
-): Promise<unknown> {
+): Promise<{ value: unknown; verdictFailed: boolean }> {
   const args = parseWorkloadArgs(rawArgs);
   const def = await resolveWorkloadDefinition(wl, args);
 
@@ -490,7 +490,7 @@ export async function executeWorkload(
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
       fs.writeFileSync(outPath, `${JSON.stringify(spec, null, 2)}\n`, "utf8");
       process.stdout.write(`wrote ${outPath}\n`);
-      return spec;
+      return { value: spec, verdictFailed: false };
     } finally {
       await cluster.close();
     }
@@ -507,7 +507,10 @@ export async function executeWorkload(
       const exploreOpts = mergeExploreOptions(def.explore, args.flags);
       const report = await cluster.explore(exploreOpts);
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-      return report;
+      return {
+        value: report,
+        verdictFailed: report.verdict === "failed" || report.properties_failed === true,
+      };
     } finally {
       await cluster.close();
     }
@@ -521,6 +524,7 @@ export async function executeWorkload(
           (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown
         >
       | undefined;
+    let value: unknown;
     if (args.scenario && scenarios) {
       const fn = scenarios[args.scenario];
       if (!fn) {
@@ -528,20 +532,26 @@ export async function executeWorkload(
           `unknown scenario ${JSON.stringify(args.scenario)} (available: ${Object.keys(scenarios).join(", ")})`,
         );
       }
-      return fn({ args, scenario: args.scenario });
-    }
-    if (typeof def.run === "function") {
-      return (
+      value = await fn({ args, scenario: args.scenario });
+    } else if (typeof def.run === "function") {
+      value = await (
         def.run as (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown
       )({
         args,
         scenario: args.scenario,
       });
+    } else {
+      throw new ClusterError("workload has neither a topology nor a run() handler");
     }
-    throw new ClusterError("workload has neither a topology nor a run() handler");
+    const rec = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+    return {
+      value,
+      verdictFailed: rec?.verdict === "failed" || rec?.properties_failed === true,
+    };
   }
 
-  const cluster = new Cluster(workloadToClusterOptions(def));
+  const clusterOpts = workloadToClusterOptions(def);
+  const cluster = new Cluster(clusterOpts);
   try {
     const { nodes, primaryNode } = await configureClusterFromWorkload(cluster, def);
 
@@ -566,12 +576,11 @@ export async function executeWorkload(
       handler = scenarios[firstKey];
     }
 
-    const shouldAutoStart = def.autoStart !== false;
-    if (shouldAutoStart) {
-      await cluster.start();
-    }
-
     if (handler) {
+      const shouldAutoStart = def.autoStart !== false;
+      if (shouldAutoStart) {
+        await cluster.start();
+      }
       const result = await handler({
         sim: cluster,
         cluster,
@@ -583,26 +592,33 @@ export async function executeWorkload(
       if (cluster.isStarted && !cluster.isFinished) {
         await cluster.finish();
       }
-      return result;
+      const rec = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
+      const finalResult = cluster.result;
+      const verdictFailed =
+        finalResult?.verdict === "failed" ||
+        rec?.verdict === "failed" ||
+        rec?.properties_failed === true;
+      return { value: result, verdictFailed };
     }
 
-    // Pure declarative workload with no custom run() hook: wait for completion
-    // up to the workload's configured virtual-time/wall-clock caps and finish.
-    const exitRes = await cluster.waitExit(null, { timeoutMs: null });
-    const res =
-      exitRes.exited === true
-        ? await cluster.finish()
-        : await cluster.finish({
-            verdict: "failed",
-            reason:
-              exitRes.deadlock &&
-              typeof exitRes.deadlock === "object" &&
-              "message" in exitRes.deadlock
-                ? String((exitRes.deadlock as { message: unknown }).message)
-                : "workload did not exit before timeout",
-          });
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-    return res;
+    // Pure declarative workload with no custom run() hook: use the fork-aware
+    // RunForkTree path with the workload's configured wall timeout, keyframes,
+    // and echo so guest `sim.fork()` trees and bounded `stopWhen: "all"` runs
+    // are judged identically to `falsim cluster run`.
+    const effectiveWallTimeoutMs =
+      clusterOpts.wallTimeout !== undefined
+        ? durationToMs(clusterOpts.wallTimeout)
+        : clusterOpts.wallTimeoutMs;
+    const report = await cluster.runForkTree({
+      ...(effectiveWallTimeoutMs !== undefined ? { wallTimeoutMs: effectiveWallTimeoutMs } : {}),
+      ...(clusterOpts.keyframes !== undefined ? { keyframes: clusterOpts.keyframes } : {}),
+      ...(clusterOpts.echo !== undefined ? { echo: clusterOpts.echo } : {}),
+    });
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return {
+      value: report,
+      verdictFailed: report.verdict === "failed",
+    };
   } catch (err) {
     if (cluster.isStarted && !cluster.isFinished) {
       try {
@@ -618,6 +634,18 @@ export async function executeWorkload(
   } finally {
     await cluster.close();
   }
+}
+
+/**
+ * Executes a `DefinedWorkload` in `"run"` or `"explore"` mode.
+ */
+export async function executeWorkload(
+  wl: DefinedWorkload,
+  mode: "run" | "explore",
+  rawArgs: readonly string[] = [],
+): Promise<unknown> {
+  const { value } = await executeWorkloadInternal(wl, mode, rawArgs);
+  return value;
 }
 
 /**
@@ -726,11 +754,8 @@ export async function runCli(
   }
 
   const wl = await loadWorkloadModule(filePath);
-  const res = await executeWorkload(wl, subcommand, argv.slice(1));
-  if (res && typeof res === "object") {
-    const rec = res as Record<string, unknown>;
-    if (rec.verdict === "failed" || rec.properties_failed === true) {
-      process.exitCode = 1;
-    }
+  const { verdictFailed } = await executeWorkloadInternal(wl, subcommand, argv.slice(1));
+  if (verdictFailed) {
+    process.exitCode = 1;
   }
 }

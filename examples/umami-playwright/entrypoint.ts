@@ -210,6 +210,95 @@ function discoverPlaywrightTests(): DiscoveredSpec[] {
   return specs;
 }
 
+function normalizeSpecFile(rawFile: string): string {
+  return !rawFile.startsWith("tests/") && fs.existsSync(path.join("/build/tests", rawFile))
+    ? `tests/${rawFile}`
+    : rawFile;
+}
+
+interface PlaywrightJsonSpecEntry {
+  title?: string;
+  file?: string;
+  line?: number;
+  column?: number;
+  ok?: boolean;
+  tests?: Array<{ results?: unknown[] }>;
+}
+
+interface PlaywrightJsonReport {
+  suites?: Array<{
+    file?: string;
+    specs?: PlaywrightJsonSpecEntry[];
+    suites?: PlaywrightJsonReport["suites"];
+  }>;
+  stats?: {
+    expected?: number;
+    unexpected?: number;
+    skipped?: number;
+    flaky?: number;
+  };
+}
+
+function collectExecutedSpecs(
+  suites: PlaywrightJsonReport["suites"],
+  parentFile?: string,
+): Array<{ title: string; file: string; line: number; column: number; ok: boolean }> {
+  const out: Array<{ title: string; file: string; line: number; column: number; ok: boolean }> = [];
+  if (!suites) return out;
+  for (const s of suites) {
+    const suiteFile = s.file || parentFile;
+    for (const sp of s.specs ?? []) {
+      const rawFile = sp.file || suiteFile;
+      if (sp.title && rawFile && typeof sp.line === "number") {
+        const col = typeof sp.column === "number" ? sp.column : 1;
+        out.push({
+          title: sp.title,
+          file: normalizeSpecFile(rawFile),
+          line: sp.line,
+          column: col,
+          ok: sp.ok === true,
+        });
+      }
+    }
+    out.push(...collectExecutedSpecs(s.suites, suiteFile));
+  }
+  return out;
+}
+
+function verifySingleSpecReport(report: unknown, expected: DiscoveredSpec): string | null {
+  if (!report || typeof report !== "object") {
+    return "Playwright produced empty or non-JSON reporter output";
+  }
+  const parsed = report as PlaywrightJsonReport;
+  const stats = parsed.stats;
+  if (!stats || typeof stats !== "object") {
+    return "Playwright JSON report is missing stats";
+  }
+  if (
+    stats.expected !== 1 ||
+    (stats.unexpected ?? 0) !== 0 ||
+    (stats.skipped ?? 0) !== 0 ||
+    (stats.flaky ?? 0) !== 0
+  ) {
+    return `Playwright executed unexpected test counts: ${JSON.stringify(stats)}`;
+  }
+  const executed = collectExecutedSpecs(parsed.suites);
+  if (executed.length !== 1) {
+    return `Playwright report contained ${executed.length} specs instead of 1 (${expected.target})`;
+  }
+  const actual = executed[0];
+  if (
+    !actual.ok ||
+    actual.title !== expected.title ||
+    actual.file !== expected.file ||
+    actual.line !== expected.line ||
+    actual.column !== expected.column
+  ) {
+    return `Playwright executed ${actual.file}:${actual.line}:${actual.column} (${actual.title}, ok=${String(actual.ok)}) instead of ${expected.target} (${expected.title})`;
+  }
+  return null;
+}
+
 async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
   exitCode: number;
   report: unknown;
@@ -229,7 +318,7 @@ async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
     child.stderr.on("data", (c: Buffer) => errChunks.push(c));
     child.on("close", (code) => {
       const stdout = Buffer.concat(outChunks).toString("utf8");
-      const stderr = Buffer.concat(errChunks).toString("utf8");
+      let stderr = Buffer.concat(errChunks).toString("utf8");
       let report: unknown = null;
       let exitCode = code ?? 1;
       if (stdout.trim()) {
@@ -239,18 +328,12 @@ async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
           report = { rawStdout: stdout };
         }
       }
-      // Verify that Playwright executed exactly the one intended test.
-      if (exitCode === 0 && report && typeof report === "object" && "stats" in report) {
-        const stats = (
-          report as { stats?: { expected?: number; unexpected?: number; skipped?: number } }
-        ).stats;
-        if (
-          !stats ||
-          stats.expected !== 1 ||
-          (stats.unexpected ?? 0) !== 0 ||
-          (stats.skipped ?? 0) !== 0
-        ) {
+      // Fail closed unless the JSON report proves the single intended spec ran and passed.
+      if (exitCode === 0) {
+        const verifyErr = verifySingleSpecReport(report, spec);
+        if (verifyErr) {
           exitCode = 1;
+          stderr = stderr ? `${stderr}\n${verifyErr}` : verifyErr;
         }
       }
       resolve({ exitCode, report, stderr });

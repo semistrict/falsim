@@ -144,13 +144,15 @@ export interface WorkloadBaseOptions {
 }
 
 /** Single-machine shorthand workload (no cluster boilerplate needed). */
-export interface SingleShorthandWorkload extends WorkloadBaseOptions, NodeDefinition {
+export interface SingleShorthandWorkload<TNodeName extends string = "main">
+  extends WorkloadBaseOptions, NodeDefinition {
+  name?: TNodeName;
   node?: undefined;
   nodes?: undefined;
   compose?: undefined;
   links?: undefined;
-  run?: WorkloadRunFn<"main">;
-  scenarios?: Record<string, WorkloadRunFn<"main">>;
+  run?: WorkloadRunFn<TNodeName>;
+  scenarios?: Record<string, WorkloadRunFn<TNodeName>>;
 }
 
 /** Single-machine workload using an explicit `node: defineNode(...)`. */
@@ -204,7 +206,7 @@ export interface CustomWorkload extends WorkloadBaseOptions {
 }
 
 export type AnyWorkloadDefinition =
-  | SingleShorthandWorkload
+  | SingleShorthandWorkload<string>
   | SingleNodeWorkload<string>
   | MultiNodeWorkload<Record<string, NodeDefinition>>
   | ComposeWorkload<string>
@@ -282,9 +284,9 @@ export function defineWorkload<TNodes extends Record<string, NodeDefinition>>(
 export function defineWorkload<TNodeName extends string = "main">(
   spec: SingleNodeWorkload<TNodeName>,
 ): DefinedWorkload<SingleNodeWorkload<TNodeName>>;
-export function defineWorkload(
-  spec: SingleShorthandWorkload,
-): DefinedWorkload<SingleShorthandWorkload>;
+export function defineWorkload<TNodeName extends string = "main">(
+  spec: SingleShorthandWorkload<TNodeName>,
+): DefinedWorkload<SingleShorthandWorkload<TNodeName>>;
 export function defineWorkload(spec: CustomWorkload): DefinedWorkload<CustomWorkload>;
 export function defineWorkload<TDef = AnyWorkloadDefinition>(
   factory: WorkloadFactory<TDef>,

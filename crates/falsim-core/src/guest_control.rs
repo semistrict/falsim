@@ -868,6 +868,12 @@ pub struct ForkBranchResult {
     pub driver_logs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ForkBranchResult>,
+    #[serde(skip)]
+    pub recorded: bool,
+    #[serde(skip)]
+    pub tx_frames: u64,
+    #[serde(skip)]
+    pub dropped_frames: u64,
 }
 
 /// Aggregated report returned by [`run_fork_tree`] / gRPC `RunForkTree`.
@@ -885,6 +891,8 @@ pub struct ForkRunReport {
     pub reports: Vec<Value>,
     #[serde(default)]
     pub branches: Vec<ForkBranchResult>,
+    #[serde(skip)]
+    pub root_run: Option<crate::cluster::ClusterRun>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -898,6 +906,10 @@ struct GuestForkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
+    /// Original unsanitized cache key so distinct keys that sanitize identically
+    /// cannot alias one another.
+    #[serde(default)]
+    cache_key: String,
     /// Filename of the immutable generation snapshot inside `cache_dir`.
     snapshot_file: String,
     node: String,
@@ -919,13 +931,19 @@ static CACHE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 struct WorkerSemaphore {
     state: Mutex<usize>,
     cv: Condvar,
+    /// Tree-wide cap on extra spawned helper OS threads so deep nested forks
+    /// fall back to inline execution on their caller thread instead of spawning
+    /// unbounded waiting threads.
+    extra_threads: Mutex<usize>,
 }
 
 impl WorkerSemaphore {
     fn new(permits: usize) -> Arc<Self> {
+        let cap = permits.max(1);
         Arc::new(Self {
-            state: Mutex::new(permits.max(1)),
+            state: Mutex::new(cap),
             cv: Condvar::new(),
+            extra_threads: Mutex::new(cap.saturating_sub(1)),
         })
     }
 
@@ -937,6 +955,37 @@ impl WorkerSemaphore {
         *guard -= 1;
         WorkerPermit {
             sem: Arc::clone(self),
+        }
+    }
+
+    fn reserve_extra_threads(self: &Arc<Self>, wanted: usize) -> ThreadReservation {
+        let mut avail = self
+            .extra_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let granted = (*avail).min(wanted);
+        *avail -= granted;
+        ThreadReservation {
+            sem: Arc::clone(self),
+            count: granted,
+        }
+    }
+}
+
+struct ThreadReservation {
+    sem: Arc<WorkerSemaphore>,
+    count: usize,
+}
+
+impl Drop for ThreadReservation {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            let mut avail = self
+                .sem
+                .extra_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *avail += self.count;
         }
     }
 }
@@ -986,7 +1035,7 @@ fn derive_branch_run_name(fork_name: Option<&str>, index: usize, branch: &Value)
     )
 }
 
-fn sanitize_cache_key(raw: &str) -> String {
+fn cache_key_stem(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -997,12 +1046,14 @@ fn sanitize_cache_key(raw: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
+    let trimmed = cleaned.trim_matches('.').replace("..", "_");
+    let slug: String = if trimmed.is_empty() {
         "default".to_string()
     } else {
-        trimmed.replace("..", "_")
-    }
+        trimmed.chars().take(40).collect()
+    };
+    let hash = blake3::hash(raw.as_bytes()).to_hex();
+    format!("{slug}-{}", &hash[..16])
 }
 
 fn is_safe_snapshot_filename(name: &str) -> bool {
@@ -1013,11 +1064,65 @@ fn is_safe_snapshot_filename(name: &str) -> bool {
         && name.ends_with(".rwcsnap")
 }
 
-fn cache_meta_path(opts: &ForkRunOptions) -> Option<(PathBuf, String, PathBuf)> {
+fn cache_meta_path(opts: &ForkRunOptions) -> Option<(PathBuf, String, String, PathBuf)> {
     let dir = opts.cache_dir.as_ref()?.clone();
-    let key = sanitize_cache_key(opts.cache_key.as_ref()?);
-    let meta = dir.join(format!("{key}-fork.meta.json"));
-    Some((dir, key, meta))
+    let raw_key = opts.cache_key.as_ref()?.clone();
+    let stem = cache_key_stem(&raw_key);
+    let meta = dir.join(format!("{stem}-fork.meta.json"));
+    Some((dir, raw_key, stem, meta))
+}
+
+fn first_leaf_matching(
+    branches: &[ForkBranchResult],
+    want_failed: bool,
+) -> Option<&ForkBranchResult> {
+    for b in branches {
+        if b.children.is_empty() {
+            let is_failed = b.verdict != "passed";
+            if !want_failed || is_failed {
+                return Some(b);
+            }
+        } else if let Some(found) = first_leaf_matching(&b.children, want_failed) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Publishes one deterministic aggregate trial result to `FALSIM_RESULT_FILE`
+/// when a forked tree runs under `falsim cluster check -- <script>`, avoiding
+/// concurrent overwrites by individual fork leaves.
+fn publish_fork_tree_result_file(report: &ForkRunReport) {
+    let Ok(result_file) = std::env::var("FALSIM_RESULT_FILE") else {
+        return;
+    };
+    if result_file.is_empty() {
+        return;
+    }
+    let passed = report.failed_leaves == 0;
+    let rep_leaf = if !passed {
+        first_leaf_matching(&report.branches, true)
+    } else {
+        first_leaf_matching(&report.branches, false)
+    };
+    let id = rep_leaf
+        .and_then(|l| l.cluster_id.as_deref())
+        .unwrap_or("");
+    let cluster_ns = rep_leaf.map_or(0, |l| l.cluster_ns);
+    let recorded = rep_leaf.is_some_and(|l| l.recorded && l.cluster_id.is_some());
+    let tx_frames = rep_leaf.map_or(0, |l| l.tx_frames);
+    let dropped_frames = rep_leaf.map_or(0, |l| l.dropped_frames);
+    let payload = json!({
+        "id": id,
+        "passed": passed,
+        "cluster_ns": cluster_ns,
+        "recorded": recorded,
+        "tx_frames": tx_frames,
+        "dropped_frames": dropped_frames,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = crate::image::write_atomic(&PathBuf::from(result_file), &bytes);
+    }
 }
 
 fn count_leaves(branch: &ForkBranchResult) -> (usize, usize, usize) {
@@ -1090,7 +1195,7 @@ pub fn try_run_fork_tree_from_cache(
     {
         bail!("branches_override must not be empty");
     }
-    let Some((cache_dir, _key, meta_path)) = cache_meta_path(opts) else {
+    let Some((cache_dir, raw_key, _stem, meta_path)) = cache_meta_path(opts) else {
         return Ok(None);
     };
     if !meta_path.exists() {
@@ -1101,7 +1206,7 @@ pub fn try_run_fork_tree_from_cache(
         Err(_) => return Ok(None),
     };
     let meta: CachedForkMeta = match serde_json::from_slice::<CachedForkMeta>(&meta_bytes) {
-        Ok(m) if is_safe_snapshot_filename(&m.snapshot_file) => m,
+        Ok(m) if is_safe_snapshot_filename(&m.snapshot_file) && m.cache_key == raw_key => m,
         _ => {
             let _ = std::fs::remove_file(&meta_path);
             return Ok(None);
@@ -1166,7 +1271,7 @@ pub fn try_run_fork_tree_from_cache(
         passed += p;
         failed += f;
     }
-    Ok(Some(ForkRunReport {
+    let report = ForkRunReport {
         verdict: if failed == 0 {
             "passed".into()
         } else {
@@ -1180,7 +1285,10 @@ pub fn try_run_fork_tree_from_cache(
         root_cluster_id: None,
         reports: meta.reports,
         branches: results,
-    }))
+        root_run: None,
+    };
+    publish_fork_tree_result_file(&report);
+    Ok(Some(report))
 }
 
 /// Runs `session` until completion, automatically servicing all guest
@@ -1211,7 +1319,11 @@ pub fn run_fork_tree_in_place(
         let session = session_slot
             .as_mut()
             .context("no active cluster session for run_fork_tree")?;
-        run_until_exit_or_fork(session, opts)?
+        let virtual_deadline = opts
+            .timeout_ns
+            .map(|d| session.cluster_ns().saturating_add(d));
+        let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
+        run_until_exit_or_fork(session, virtual_deadline, wall_deadline)?
     };
 
     match outcome {
@@ -1219,18 +1331,25 @@ pub fn run_fork_tree_in_place(
             exited,
             deadlock_msg,
         } => {
-            let mut session = session_slot
-                .take()
-                .context("active cluster session disappeared before finish")?;
-            let (verdict_override, extra_reason) = finish_override_from_exit(
-                exited,
-                session.last_stop(),
-                session.stop_when(),
-                deadlock_msg,
-            );
-            let reports = session.guest_reports().to_vec();
-            let run = session.finish(verdict_override, extra_reason)?;
+            let (run, reports) = {
+                let session = session_slot
+                    .as_mut()
+                    .context("active cluster session disappeared before finish")?;
+                let (verdict_override, extra_reason) = finish_override_from_exit(
+                    exited,
+                    session.last_stop(),
+                    session.stop_when(),
+                    deadlock_msg,
+                );
+                let reports = session.guest_reports().to_vec();
+                let run = session.finish(verdict_override, extra_reason)?;
+                (run, reports)
+            };
+            // Commit consumption only after finish succeeds so failed finishes
+            // leave the live session usable and retriable.
+            let _ = session_slot.take();
             let passed = usize::from(matches!(run.manifest.verdict, ClusterVerdict::Passed));
+            let root_id = run.manifest.id.as_str().to_string();
             Ok(ForkRunReport {
                 verdict: if passed == 1 {
                     "passed".into()
@@ -1242,9 +1361,10 @@ pub fn run_fork_tree_in_place(
                 passed_leaves: passed,
                 failed_leaves: 1 - passed,
                 wall_ms: t0.elapsed().as_millis() as u64,
-                root_cluster_id: Some(run.manifest.id.as_str().to_string()),
+                root_cluster_id: Some(root_id),
                 reports,
                 branches: Vec::new(),
+                root_run: Some(run),
             })
         }
         ExitOrFork::Fork {
@@ -1303,6 +1423,7 @@ pub fn run_fork_tree_in_place(
                 None,
             );
             if let Some(tmp_dir) = owns_temp_dir {
+                crate::cluster_session::unregister_snapshot_root(&home, &snap_path);
                 let _ = std::fs::remove_dir_all(tmp_dir);
             }
             let results = children_res?;
@@ -1316,7 +1437,7 @@ pub fn run_fork_tree_in_place(
                 passed += p;
                 failed += f;
             }
-            Ok(ForkRunReport {
+            let report = ForkRunReport {
                 verdict: if failed == 0 {
                     "passed".into()
                 } else {
@@ -1330,7 +1451,10 @@ pub fn run_fork_tree_in_place(
                 root_cluster_id: None,
                 reports: prefix_reports,
                 branches: results,
-            })
+                root_run: None,
+            };
+            publish_fork_tree_result_file(&report);
+            Ok(report)
         }
     }
 }
@@ -1368,10 +1492,11 @@ fn reject_overlapping_forks(session: &mut ClusterSession) -> Result<()> {
 
 fn run_until_exit_or_fork(
     session: &mut ClusterSession,
-    opts: &ForkRunOptions,
+    virtual_deadline_ns: Option<u64>,
+    wall_deadline: Option<Instant>,
 ) -> Result<ExitOrFork> {
     loop {
-        match session.wait_exit_or_fork(opts.timeout_ns, opts.wall_timeout)? {
+        match session.wait_exit_or_fork_until(virtual_deadline_ns, wall_deadline)? {
             crate::cluster_session::WaitExitOrFork::Exited(res) => {
                 return Ok(ExitOrFork::Exited {
                     exited: res.exited,
@@ -1463,29 +1588,35 @@ fn persist_fork_snapshot(
     depth: usize,
     opts: &ForkRunOptions,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
-    let snap_label = req.name.clone().unwrap_or_else(|| format!("fork-d{depth}"));
-    let (label, _, _) = session.snapshot(Some(snap_label))?;
+    let home = session.home().clone();
 
     if depth == 0
-        && let Some((cache_dir, key, meta_path)) = cache_meta_path(opts)
+        && let Some((cache_dir, raw_key, stem, meta_path)) = cache_meta_path(opts)
     {
         std::fs::create_dir_all(&cache_dir)
             .with_context(|| format!("creating fork cache dir {}", cache_dir.display()))?;
+        let prev_snapshot_file = std::fs::read(&meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CachedForkMeta>(&bytes).ok())
+            .filter(|m| is_safe_snapshot_filename(&m.snapshot_file))
+            .map(|m| m.snapshot_file);
+
         let pid = std::process::id();
         let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        // Write directly to an immutable generation filename via save_snapshot
-        // so the server writes atomically AND registers the exact final path as
-        // a GC root, then atomically publish the single metadata pointer.
-        let snapshot_file = format!("{key}-g{pid}-{ts}-{seq}.rwcsnap");
+        // Export an unpublished capture directly to an immutable generation
+        // filename so user-named snapshots are never displaced and the final
+        // path is registered as a GC root before publishing metadata.
+        let snapshot_file = format!("{stem}-g{pid}-{ts}-{seq}.rwcsnap");
         let snap_path = cache_dir.join(&snapshot_file);
-        let tmp_meta = cache_dir.join(format!("{key}-fork.meta.json.tmp-{pid}-{seq}"));
+        let tmp_meta = cache_dir.join(format!("{stem}-fork.meta.json.tmp-{pid}-{seq}"));
 
         let save_res = (|| -> Result<()> {
-            session.save_snapshot(Some(label.clone()), &snap_path)?;
+            session.export_current_snapshot(&snap_path)?;
             let meta = CachedForkMeta {
+                cache_key: raw_key,
                 snapshot_file: snapshot_file.clone(),
                 node: node_name.to_string(),
                 barrier_name: barrier_name.to_string(),
@@ -1500,8 +1631,19 @@ fn persist_fork_snapshot(
         })();
         if let Err(err) = save_res {
             let _ = std::fs::remove_file(&tmp_meta);
+            crate::cluster_session::unregister_snapshot_root(&home, &snap_path);
             let _ = std::fs::remove_file(&snap_path);
             return Err(err);
+        }
+        // Retire any superseded snapshot generation now that `meta_path`
+        // points atomically to the new generation, so old files and GC roots
+        // do not stay pinned indefinitely.
+        if let Some(old_file) = prev_snapshot_file
+            && old_file != snapshot_file
+        {
+            let old_path = cache_dir.join(old_file);
+            crate::cluster_session::unregister_snapshot_root(&home, &old_path);
+            let _ = std::fs::remove_file(&old_path);
         }
         return Ok((snap_path, None));
     }
@@ -1516,7 +1658,8 @@ fn persist_fork_snapshot(
     ));
     std::fs::create_dir_all(&tmp_dir)?;
     let snap_path = tmp_dir.join("fork.rwcsnap");
-    if let Err(err) = session.save_snapshot(Some(label), &snap_path) {
+    if let Err(err) = session.export_current_snapshot(&snap_path) {
+        crate::cluster_session::unregister_snapshot_root(&home, &snap_path);
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
@@ -1558,41 +1701,53 @@ fn fan_out_fork_children(
     let slots: Vec<Mutex<Option<ForkBranchResult>>> =
         (0..total).map(|_| Mutex::new(None)).collect();
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= total {
-                        break;
-                    }
-                    let branch_val = branches[i].clone();
-                    let initial_session = if i == 0 {
-                        preopened.lock().ok().and_then(|mut g| g.take())
-                    } else {
-                        None
-                    };
-                    let res = run_single_fork_branch(
-                        home,
-                        snap_path,
-                        node_name,
-                        barrier_name,
-                        i,
-                        total,
-                        branch_val,
-                        fork_name,
-                        depth,
-                        opts,
-                        sem,
-                        initial_session,
-                    );
-                    if let Ok(mut slot) = slots[i].lock() {
-                        *slot = Some(res);
-                    }
-                }
-            });
+    // Always execute branches on the current thread and only spawn additional
+    // helper threads up to the global tree-wide thread budget so deep nested
+    // forks cannot exhaust OS thread limits.
+    let extra = sem.reserve_extra_threads(workers.saturating_sub(1));
+    let worker_loop = || {
+        loop {
+            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+            if i >= total {
+                break;
+            }
+            let branch_val = branches[i].clone();
+            let initial_session = if i == 0 {
+                preopened.lock().ok().and_then(|mut g| g.take())
+            } else {
+                None
+            };
+            let res = run_single_fork_branch(
+                home,
+                snap_path,
+                node_name,
+                barrier_name,
+                i,
+                total,
+                branch_val,
+                fork_name,
+                depth,
+                opts,
+                sem,
+                initial_session,
+            );
+            if let Ok(mut slot) = slots[i].lock() {
+                *slot = Some(res);
+            }
         }
-    });
+    };
+
+    if extra.count == 0 {
+        worker_loop();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..extra.count {
+                scope.spawn(worker_loop);
+            }
+            worker_loop();
+        });
+    }
+    drop(extra);
 
     let mut ordered = Vec::with_capacity(total);
     for (i, slot) in slots.into_iter().enumerate() {
@@ -1613,6 +1768,9 @@ fn fan_out_fork_children(
                 reports: Vec::new(),
                 driver_logs: Vec::new(),
                 children: Vec::new(),
+                recorded: false,
+                tx_frames: 0,
+                dropped_frames: 0,
             });
         ordered.push(item);
     }
@@ -1666,10 +1824,15 @@ fn run_single_fork_branch(
                     reports: Vec::new(),
                     driver_logs: Vec::new(),
                     children: Vec::new(),
+                    recorded: false,
+                    tx_frames: 0,
+                    dropped_frames: 0,
                 };
             }
         },
     };
+    session.set_suppress_result_file(true);
+    let prefix_reports_len = session.guest_reports().len();
 
     let reply_body = match serde_json::to_vec(&json!({
         "ok": true,
@@ -1693,6 +1856,9 @@ fn run_single_fork_branch(
                 reports: Vec::new(),
                 driver_logs: Vec::new(),
                 children: Vec::new(),
+                recorded: false,
+                tx_frames: 0,
+                dropped_frames: 0,
             };
         }
     };
@@ -1717,11 +1883,19 @@ fn run_single_fork_branch(
             reports: Vec::new(),
             driver_logs: collect_driver_tail_logs(&session, 30),
             children: Vec::new(),
+            recorded: false,
+            tx_frames: 0,
+            dropped_frames: 0,
         };
     }
 
+    let virtual_deadline = opts
+        .timeout_ns
+        .map(|d| session.cluster_ns().saturating_add(d));
+    let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
+
     loop {
-        match run_until_exit_or_fork(&mut session, opts) {
+        match run_until_exit_or_fork(&mut session, virtual_deadline, wall_deadline) {
             Ok(ExitOrFork::Exited {
                 exited,
                 deadlock_msg,
@@ -1737,41 +1911,56 @@ fn run_single_fork_branch(
                     session.stop_when(),
                     deadlock_msg,
                 );
-                let reports = session.guest_reports().to_vec();
+                let all_reports = session.guest_reports();
+                let reports = all_reports
+                    .get(prefix_reports_len..)
+                    .unwrap_or(&[])
+                    .to_vec();
                 let driver_logs = collect_driver_tail_logs(&session, 40);
                 let finish_res = session.finish(verdict_override, extra_reason.clone());
-                let (cluster_id, final_verdict, err) = match finish_res {
-                    Ok(run) => {
-                        let passed = matches!(run.manifest.verdict, ClusterVerdict::Passed);
-                        let reason = match &run.manifest.verdict {
-                            ClusterVerdict::Passed => None,
-                            ClusterVerdict::Failed { reasons } => {
-                                if !reasons.is_empty() {
-                                    Some(reasons.join("; "))
-                                } else {
-                                    extra_reason
+                let (cluster_id, final_verdict, err, recorded, tx_frames, dropped_frames) =
+                    match finish_res {
+                        Ok(run) => {
+                            let passed = matches!(run.manifest.verdict, ClusterVerdict::Passed);
+                            let reason = match &run.manifest.verdict {
+                                ClusterVerdict::Passed => None,
+                                ClusterVerdict::Failed { reasons } => {
+                                    if !reasons.is_empty() {
+                                        Some(reasons.join("; "))
+                                    } else {
+                                        extra_reason
+                                    }
                                 }
-                            }
-                            ClusterVerdict::Unfinished => {
-                                extra_reason.or_else(|| Some("cluster finished unfinished".into()))
-                            }
-                        };
-                        (
-                            Some(run.manifest.id.as_str().to_string()),
-                            if passed {
-                                "passed".into()
-                            } else {
-                                "failed".into()
-                            },
-                            reason,
-                        )
-                    }
-                    Err(e) => (
-                        None,
-                        "failed".into(),
-                        Some(format!("failed to finish forked cluster: {e:#}")),
-                    ),
-                };
+                                ClusterVerdict::Unfinished => extra_reason
+                                    .or_else(|| Some("cluster finished unfinished".into())),
+                            };
+                            let (tx, drop_f) = run
+                                .manifest
+                                .outcome
+                                .as_ref()
+                                .map_or((0, 0), |o| (o.tx_frames, o.dropped_frames));
+                            (
+                                Some(run.manifest.id.as_str().to_string()),
+                                if passed {
+                                    "passed".into()
+                                } else {
+                                    "failed".into()
+                                },
+                                reason,
+                                run.dir.exists(),
+                                tx,
+                                drop_f,
+                            )
+                        }
+                        Err(e) => (
+                            None,
+                            "failed".into(),
+                            Some(format!("failed to finish forked cluster: {e:#}")),
+                            false,
+                            0,
+                            0,
+                        ),
+                    };
                 return ForkBranchResult {
                     index,
                     depth,
@@ -1785,6 +1974,9 @@ fn run_single_fork_branch(
                     reports,
                     driver_logs,
                     children: Vec::new(),
+                    recorded,
+                    tx_frames,
+                    dropped_frames,
                 };
             }
             Ok(ExitOrFork::Fork {
@@ -1808,7 +2000,11 @@ fn run_single_fork_branch(
                     continue;
                 }
                 let cluster_ns = session.cluster_ns();
-                let reports = session.guest_reports().to_vec();
+                let all_reports = session.guest_reports();
+                let reports = all_reports
+                    .get(prefix_reports_len..)
+                    .unwrap_or(&[])
+                    .to_vec();
                 let persisted = persist_fork_snapshot(
                     &mut session,
                     &child_node,
@@ -1834,6 +2030,9 @@ fn run_single_fork_branch(
                             reports,
                             driver_logs: collect_driver_tail_logs(&session, 40),
                             children: Vec::new(),
+                            recorded: false,
+                            tx_frames: 0,
+                            dropped_frames: 0,
                         };
                     }
                 };
@@ -1856,6 +2055,7 @@ fn run_single_fork_branch(
                     None,
                 );
                 if let Some(dir) = child_tmp {
+                    crate::cluster_session::unregister_snapshot_root(home, &child_snap);
                     let _ = std::fs::remove_dir_all(dir);
                 }
                 match nested {
@@ -1878,6 +2078,9 @@ fn run_single_fork_branch(
                             reports,
                             driver_logs: Vec::new(),
                             children,
+                            recorded: false,
+                            tx_frames: 0,
+                            dropped_frames: 0,
                         };
                     }
                     Err(e) => {
@@ -1894,13 +2097,20 @@ fn run_single_fork_branch(
                             reports,
                             driver_logs: Vec::new(),
                             children: Vec::new(),
+                            recorded: false,
+                            tx_frames: 0,
+                            dropped_frames: 0,
                         };
                     }
                 }
             }
             Err(e) => {
                 let cluster_ns = session.cluster_ns();
-                let reports = session.guest_reports().to_vec();
+                let all_reports = session.guest_reports();
+                let reports = all_reports
+                    .get(prefix_reports_len..)
+                    .unwrap_or(&[])
+                    .to_vec();
                 let driver_logs = collect_driver_tail_logs(&session, 40);
                 return ForkBranchResult {
                     index,
@@ -1915,6 +2125,9 @@ fn run_single_fork_branch(
                     reports,
                     driver_logs,
                     children: Vec::new(),
+                    recorded: false,
+                    tx_frames: 0,
+                    dropped_frames: 0,
                 };
             }
         }
@@ -1994,11 +2207,16 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_cache_key_strips_path_traversal() {
-        assert_eq!(sanitize_cache_key("../etc/passwd"), "_etc_passwd");
-        assert_eq!(sanitize_cache_key("umami-v1_abc.2"), "umami-v1_abc.2");
-        assert_eq!(sanitize_cache_key("..."), "default");
-        assert_eq!(sanitize_cache_key(""), "default");
+    fn cache_key_stem_strips_path_traversal_and_separates_collisions() {
+        let trav = cache_key_stem("../etc/passwd");
+        assert!(trav.starts_with("_etc_passwd-"));
+        assert!(!trav.contains('/'));
+        assert!(!trav.contains(".."));
+        assert!(cache_key_stem("umami-v1_abc.2").starts_with("umami-v1_abc.2-"));
+        assert!(cache_key_stem("...").starts_with("default-"));
+        assert!(cache_key_stem("").starts_with("default-"));
+        // Distinct keys that sanitize to the same slug must never collide (#8563).
+        assert_ne!(cache_key_stem("suite/a"), cache_key_stem("suite_a"));
         assert!(is_safe_snapshot_filename("key-g1-2-3.rwcsnap"));
         assert!(!is_safe_snapshot_filename("../evil.rwcsnap"));
         assert!(!is_safe_snapshot_filename("subdir/snap.rwcsnap"));
@@ -2019,6 +2237,9 @@ mod tests {
             reports: Vec::new(),
             driver_logs: Vec::new(),
             children: Vec::new(),
+            recorded: true,
+            tx_frames: 0,
+            dropped_frames: 0,
         };
         let parent = ForkBranchResult {
             index: 0,
@@ -2033,6 +2254,9 @@ mod tests {
             reports: Vec::new(),
             driver_logs: Vec::new(),
             children: vec![leaf("passed"), leaf("failed"), leaf("passed")],
+            recorded: false,
+            tx_frames: 0,
+            dropped_frames: 0,
         };
         assert_eq!(count_leaves(&parent), (3, 2, 1));
     }
@@ -2072,6 +2296,7 @@ mod tests {
             root_cluster_id: Some("c1".into()),
             reports: Vec::new(),
             branches: Vec::new(),
+            root_run: None,
         };
         let val = serde_json::to_value(&rep).unwrap();
         assert_eq!(val["branches"], json!([]));

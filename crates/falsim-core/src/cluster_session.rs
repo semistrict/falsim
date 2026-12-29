@@ -805,6 +805,7 @@ struct SessionBranchState {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     guest_reports: Vec<serde_json::Value>,
     last_stop: ClusterStop,
     cluster_ns: u64,
@@ -838,6 +839,7 @@ const SAVED_SNAP_VERSION_V12: u32 = 12;
 const SAVED_SNAP_VERSION_V13: u32 = 13;
 const SAVED_SNAP_VERSION_V14: u32 = 14;
 const SAVED_SNAP_VERSION_V15: u32 = 15;
+const SAVED_SNAP_VERSION_V16: u32 = 16;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -859,9 +861,21 @@ const SAVED_SNAP_VERSION_V15: u32 = 15;
 /// [`crate::cluster::ClusterIncarnationExtension`] carrying per-node permanent
 /// replacement incarnation counters. 16: v15 followed by per-keyframe
 /// [`crate::cluster::ClusterDiskFaultExtension`] carrying disk mount/arming
-/// state, transient disk errors, and `virtio-blk` stall state. Unshipped dev
-/// versions 5 and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 16;
+/// state, transient disk errors, and `virtio-blk` stall state. 17: v16
+/// followed by [`SavedSessionControlExtension`] carrying accumulated guest
+/// reports and any parked `POST http://falsim/fork` requests so saved
+/// snapshots preserve in-flight fork barriers and prefix reports identically
+/// to in-memory snapshots. Unshipped dev versions 5 and 6 are rejected
+/// fail-closed.
+const SAVED_SNAP_VERSION: u32 = 17;
+
+/// Trailing v17 extension carrying session-level guest reports and parked
+/// fork requests outside the core bincode [`SavedClusterSnapshot`] struct.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SavedSessionControlExtension {
+    guest_reports_json: String,
+    pending_guest_fork: Vec<ControlSignal>,
+}
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -888,6 +902,10 @@ pub(crate) struct SavedClusterSnapshot {
     pub(crate) consumed_signals: BTreeSet<u64>,
     pub(crate) cluster_ns: u64,
     pub(crate) cluster_step: u64,
+    #[serde(skip)]
+    pub(crate) guest_reports_json: Option<String>,
+    #[serde(skip)]
+    pub(crate) pending_guest_fork: Vec<ControlSignal>,
 }
 
 fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
@@ -947,6 +965,14 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::extract_disk_fault_ext)
         .collect();
     out.extend_from_slice(&bincode::serialize(&disk_fault_exts)?);
+    let control_ext = SavedSessionControlExtension {
+        guest_reports_json: snap
+            .guest_reports_json
+            .clone()
+            .unwrap_or_else(|| "[]".into()),
+        pending_guest_fork: snap.pending_guest_fork.clone(),
+    };
+    out.extend_from_slice(&bincode::serialize(&control_ext)?);
     Ok(out)
 }
 
@@ -995,6 +1021,8 @@ struct ValidatedSavedSnapshot {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    guest_reports: Vec<serde_json::Value>,
+    pending_guest_fork: Vec<ControlSignal>,
 }
 
 /// Ready-to-restore saved snapshot with any legacy v3 inline disk blocks
@@ -1013,6 +1041,8 @@ struct DecodedSavedSnapshot {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    guest_reports: Vec<serde_json::Value>,
+    pending_guest_fork: Vec<ControlSignal>,
 }
 
 fn check_node_vec_len(field: &str, actual: usize, expected: usize) -> Result<()> {
@@ -1038,6 +1068,8 @@ struct RawSavedSnapshot {
     buffers: Vec<NodeBuffers>,
     signals: Vec<ControlSignal>,
     consumed_signals: BTreeSet<u64>,
+    guest_reports_json: Option<String>,
+    pending_guest_fork: Vec<ControlSignal>,
 }
 
 fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSavedSnapshot> {
@@ -1098,6 +1130,19 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
     check_node_vec_len("node_records", raw.node_records.len(), node_count)?;
     check_node_vec_len("statuses", raw.statuses.len(), node_count)?;
     check_node_vec_len("buffers", raw.buffers.len(), node_count)?;
+    let guest_reports: Vec<serde_json::Value> = match raw.guest_reports_json.as_deref() {
+        Some(json) => serde_json::from_str(json)
+            .context("decoding guest_reports from saved snapshot")?,
+        None => Vec::new(),
+    };
+    for sig in &raw.pending_guest_fork {
+        if sig.node >= node_count {
+            bail!(
+                "saved cluster snapshot pending_guest_fork references node {}, manifest has {node_count}",
+                sig.node
+            );
+        }
+    }
 
     Ok(ValidatedSavedSnapshot {
         manifest,
@@ -1114,6 +1159,8 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         buffers: raw.buffers,
         signals: raw.signals,
         consumed_signals: raw.consumed_signals,
+        guest_reports,
+        pending_guest_fork: raw.pending_guest_fork,
     })
 }
 
@@ -1131,6 +1178,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
     );
     let raw = match version {
         SAVED_SNAP_VERSION
+        | SAVED_SNAP_VERSION_V16
         | SAVED_SNAP_VERSION_V15
         | SAVED_SNAP_VERSION_V14
         | SAVED_SNAP_VERSION_V13
@@ -1153,8 +1201,29 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
                 bincode::deserialize_from(&mut rest)?;
-            let (branch_exts, nested_exts, root_blk_exts, inc_exts, disk_fault_exts) =
+            let (branch_exts, nested_exts, root_blk_exts, inc_exts, disk_fault_exts, control_ext) =
                 if version == SAVED_SNAP_VERSION {
+                    let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
+                        bincode::deserialize_from(&mut rest)?;
+                    let control_ext: SavedSessionControlExtension =
+                        crate::cluster::bincode_deserialize_exact(rest)?;
+                    (
+                        branch_exts,
+                        Some(nested_exts),
+                        Some(root_blk_exts),
+                        Some(inc_exts),
+                        Some(disk_fault_exts),
+                        Some(control_ext),
+                    )
+                } else if version == SAVED_SNAP_VERSION_V16 {
                     let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
                         bincode::deserialize_from(&mut rest)?;
                     let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
@@ -1171,6 +1240,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                         Some(root_blk_exts),
                         Some(inc_exts),
                         Some(disk_fault_exts),
+                        None,
                     )
                 } else if version == SAVED_SNAP_VERSION_V15 {
                     let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
@@ -1187,6 +1257,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                         Some(root_blk_exts),
                         Some(inc_exts),
                         None,
+                        None,
                     )
                 } else if version == SAVED_SNAP_VERSION_V14 {
                     let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
@@ -1201,17 +1272,18 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                         Some(root_blk_exts),
                         None,
                         None,
+                        None,
                     )
                 } else if version == SAVED_SNAP_VERSION_V13 {
                     let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
                         bincode::deserialize_from(&mut rest)?;
                     let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
                         crate::cluster::bincode_deserialize_exact(rest)?;
-                    (branch_exts, Some(nested_exts), None, None, None)
+                    (branch_exts, Some(nested_exts), None, None, None, None)
                 } else {
                     let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
                         crate::cluster::bincode_deserialize_exact(rest)?;
-                    (branch_exts, None, None, None, None)
+                    (branch_exts, None, None, None, None, None)
                 };
             if carries.len() != snap.keyframes.len() {
                 bail!(
@@ -1308,6 +1380,10 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                     crate::cluster::restore_disk_fault_ext(kf, disk_fault_exts[idx].clone())?;
                 }
             }
+            let (guest_reports_json, pending_guest_fork) = match control_ext {
+                Some(ext) => (Some(ext.guest_reports_json), ext.pending_guest_fork),
+                None => (None, Vec::new()),
+            };
             RawSavedSnapshot {
                 manifest_json: snap.manifest_json,
                 keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
@@ -1322,6 +1398,8 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 buffers: snap.buffers,
                 signals: snap.signals,
                 consumed_signals: snap.consumed_signals,
+                guest_reports_json,
+                pending_guest_fork,
             }
         }
         SAVED_SNAP_VERSION_V10 | SAVED_SNAP_VERSION_V9 => {
@@ -1394,6 +1472,8 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 buffers: snap.buffers,
                 signals: snap.signals,
                 consumed_signals: snap.consumed_signals,
+                guest_reports_json: None,
+                pending_guest_fork: Vec::new(),
             }
         }
         SAVED_SNAP_VERSION_V8 => {
@@ -1449,6 +1529,8 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 buffers: snap.buffers,
                 signals: snap.signals,
                 consumed_signals: snap.consumed_signals,
+                guest_reports_json: None,
+                pending_guest_fork: Vec::new(),
             }
         }
         SAVED_SNAP_VERSION_V7 => {
@@ -1484,6 +1566,8 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 buffers: snap.buffers,
                 signals: snap.signals,
                 consumed_signals: snap.consumed_signals,
+                guest_reports_json: None,
+                pending_guest_fork: Vec::new(),
             }
         }
         SAVED_SNAP_VERSION_V4 => {
@@ -1503,6 +1587,8 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 buffers: snap.buffers,
                 signals: snap.signals,
                 consumed_signals: snap.consumed_signals,
+                guest_reports_json: None,
+                pending_guest_fork: Vec::new(),
             }
         }
         SAVED_SNAP_VERSION_V3 => {
@@ -1522,6 +1608,8 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 buffers: legacy.buffers,
                 signals: legacy.signals,
                 consumed_signals: legacy.consumed_signals,
+                guest_reports_json: None,
+                pending_guest_fork: Vec::new(),
             }
         }
         v if v > SAVED_SNAP_VERSION => {
@@ -1568,6 +1656,8 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
         buffers: validated.buffers,
         signals: validated.signals,
         consumed_signals: validated.consumed_signals,
+        guest_reports: validated.guest_reports,
+        pending_guest_fork: validated.pending_guest_fork,
     })
 }
 
@@ -1806,6 +1896,7 @@ pub struct ClusterSession {
     next_cp_id: u64,
     last_stop: ClusterStop,
     finished: bool,
+    suppress_result_file: bool,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -1888,6 +1979,7 @@ impl ClusterSession {
             next_cp_id: 1,
             last_stop: ClusterStop::Paused,
             finished: false,
+            suppress_result_file: false,
         })
     }
 
@@ -2040,8 +2132,8 @@ fn recover_legacy_disk_mounted(
             consumed_signals: saved.consumed_signals,
             next_mark_signal_seq,
             pending_guest_control: Vec::new(),
-            pending_guest_fork: std::collections::VecDeque::new(),
-            guest_reports: Vec::new(),
+            pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
+            guest_reports: saved.guest_reports,
             echo,
         };
         let prepared = PreparedCluster {
@@ -2071,7 +2163,15 @@ fn recover_legacy_disk_mounted(
             next_cp_id: 1,
             last_stop: ClusterStop::Paused,
             finished: false,
+            suppress_result_file: false,
         })
+    }
+
+    /// Suppresses writing `FALSIM_RESULT_FILE` from [`ClusterSession::finish`]
+    /// so parallel fork leaves cannot race over the trial result file while the
+    /// fork orchestrator publishes a single deterministic aggregate verdict.
+    pub(crate) fn set_suppress_result_file(&mut self, suppress: bool) {
+        self.suppress_result_file = suppress;
     }
 
     pub fn id(&self) -> &str {
@@ -2617,14 +2717,45 @@ fn recover_legacy_disk_mounted(
     }
 
     /// Runs the cluster until either the stop condition is satisfied (or
-    /// timeout/deadlock) or a guest invokes `POST http://falsim/fork`.
-    pub(crate) fn wait_exit_or_fork(
+    /// timeout/deadlock) or a guest invokes `POST http://falsim/fork`, honoring
+    /// fixed absolute virtual and wall-clock deadlines so rejected forks cannot
+    /// restart branch timeouts.
+    pub(crate) fn wait_exit_or_fork_until(
         &mut self,
-        timeout_ns: Option<u64>,
-        wall_timeout: Option<Duration>,
+        target_ns: Option<u64>,
+        deadline: Option<Instant>,
     ) -> Result<WaitExitOrFork> {
         if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
             return Ok(WaitExitOrFork::Fork(fork_sig));
+        }
+
+        if target_ns.is_some_and(|t| self.cluster.cluster_ns() >= t) {
+            self.last_stop = ClusterStop::Paused;
+            let exit_code = self
+                .driver_exit_statuses()
+                .into_iter()
+                .find_map(|(_, c)| c);
+            return Ok(WaitExitOrFork::Exited(WaitExitResult {
+                exited: false,
+                exit_code,
+                cluster_ns: self.cluster.cluster_ns(),
+                cluster_step: self.cluster.cluster_step(),
+                deadlock: None,
+            }));
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            self.last_stop = ClusterStop::TimedOut;
+            let exit_code = self
+                .driver_exit_statuses()
+                .into_iter()
+                .find_map(|(_, c)| c);
+            return Ok(WaitExitOrFork::Exited(WaitExitResult {
+                exited: false,
+                exit_code,
+                cluster_ns: self.cluster.cluster_ns(),
+                cluster_step: self.cluster.cluster_step(),
+                deadlock: None,
+            }));
         }
 
         let driver_nodes = self.driver_node_indices();
@@ -2643,9 +2774,6 @@ fn recover_legacy_disk_mounted(
             waiting_desc: waiting_desc.clone(),
             detected: None,
         };
-
-        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
-        let deadline = wall_timeout.map(|d| Instant::now() + d);
 
         let mut stalled = false;
         let exited = loop {
@@ -3690,6 +3818,7 @@ fn recover_legacy_disk_mounted(
             buffers: self.recorder.buffers.clone(),
             signals: self.recorder.signals.clone(),
             consumed_signals: self.recorder.consumed_signals.clone(),
+            pending_guest_fork: self.recorder.pending_guest_fork.clone(),
             guest_reports: self.recorder.guest_reports.clone(),
             last_stop: self.last_stop,
             cluster_ns: self.cluster.cluster_ns(),
@@ -3708,7 +3837,7 @@ fn recover_legacy_disk_mounted(
         self.recorder.consumed_signals = branch.consumed_signals;
         self.recorder.next_mark_signal_seq = next_mark_signal_seq(&self.recorder.signals);
         self.recorder.pending_guest_control.clear();
-        self.recorder.pending_guest_fork.clear();
+        self.recorder.pending_guest_fork = branch.pending_guest_fork;
         self.recorder.guest_reports = branch.guest_reports;
         self.recorded_faults = branch.recorded_faults;
         self.keyframes = branch.keyframes;
@@ -3739,6 +3868,66 @@ fn recover_legacy_disk_mounted(
             branch: self.capture_branch_state(),
         };
         Ok((label, snap))
+    }
+
+    fn write_staged_snapshot(&self, snap: &SessionSnapshot, path: &Path) -> Result<(u64, u64)> {
+        if let Some(store) = self.store.as_ref() {
+            store.sync()?;
+        }
+        let b = &snap.branch;
+        let cluster_ns = b.cluster_ns;
+        let cluster_step = b.cluster_step;
+        let saved = SavedClusterSnapshot {
+            manifest_json: serde_json::to_string(&self.prepared.manifest)?,
+            keyframes: b.keyframes.clone(),
+            node_encoders: b.node_encoders.clone(),
+            node_kf_parents: b.node_kf_parents.clone(),
+            node_kf_boots: b.node_kf_boots.clone(),
+            next_kf_ns: b.next_kf_ns,
+            recorded_faults_json: serde_json::to_string(&b.recorded_faults)?,
+            node_records: b.node_records.clone(),
+            net_events_json: serde_json::to_string(&b.net_events)?,
+            statuses: b.statuses.clone(),
+            buffers: b.buffers.clone(),
+            signals: b.signals.clone(),
+            consumed_signals: b.consumed_signals.clone(),
+            cluster_ns,
+            cluster_step,
+            guest_reports_json: Some(serde_json::to_string(&b.guest_reports)?),
+            pending_guest_fork: b.pending_guest_fork.iter().cloned().collect(),
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_and_sync(parent)?;
+        }
+        let encoded = encode_saved_snapshot(&saved)?;
+        // Register and durably fsync the GC root marker BEFORE publishing the
+        // final snapshot file so neither a crash nor a concurrent writer can
+        // leave an unregistered snapshot on disk (#1013, #1066, #1136, #1137).
+        let _ = register_snapshot_root(&self.home, path, false)?;
+        crate::image::write_atomic(path, &encoded)?;
+        sync_parent_dir(path)?;
+        Ok((cluster_ns, cluster_step))
+    }
+
+    /// Exports an unpublished capture of the current cluster state to `path`
+    /// without inserting or displacing any label in `self.snapshots`.
+    pub(crate) fn export_current_snapshot(&mut self, path: &Path) -> Result<(u64, u64)> {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let ft = meta.file_type();
+            if !ft.is_file() && !ft.is_symlink() {
+                bail!(
+                    "snapshot destination {} is not a regular file",
+                    path.display()
+                );
+            }
+        }
+        self.capture_keyframe_now()?;
+        let snap = SessionSnapshot {
+            branch: self.capture_branch_state(),
+        };
+        self.write_staged_snapshot(&snap, path)
     }
 
     /// Exports a named (or newly captured) whole-cluster snapshot to `path` so
@@ -3772,9 +3961,6 @@ fn recover_legacy_disk_mounted(
                 (lbl, Some(snap))
             }
         };
-        if let Some(store) = self.store.as_ref() {
-            store.sync()?;
-        }
         let snap = match staged_new.as_ref() {
             Some(s) => s,
             None => self
@@ -3782,38 +3968,7 @@ fn recover_legacy_disk_mounted(
                 .get(&label)
                 .with_context(|| format!("unknown cluster snapshot {label:?}"))?,
         };
-        let b = &snap.branch;
-        let cluster_ns = b.cluster_ns;
-        let cluster_step = b.cluster_step;
-        let saved = SavedClusterSnapshot {
-            manifest_json: serde_json::to_string(&self.prepared.manifest)?,
-            keyframes: b.keyframes.clone(),
-            node_encoders: b.node_encoders.clone(),
-            node_kf_parents: b.node_kf_parents.clone(),
-            node_kf_boots: b.node_kf_boots.clone(),
-            next_kf_ns: b.next_kf_ns,
-            recorded_faults_json: serde_json::to_string(&b.recorded_faults)?,
-            node_records: b.node_records.clone(),
-            net_events_json: serde_json::to_string(&b.net_events)?,
-            statuses: b.statuses.clone(),
-            buffers: b.buffers.clone(),
-            signals: b.signals.clone(),
-            consumed_signals: b.consumed_signals.clone(),
-            cluster_ns,
-            cluster_step,
-        };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_all_and_sync(parent)?;
-        }
-        let encoded = encode_saved_snapshot(&saved)?;
-        // Register and durably fsync the GC root marker BEFORE publishing the
-        // final snapshot file so neither a crash nor a concurrent writer can
-        // leave an unregistered snapshot on disk (#1013, #1066, #1136, #1137).
-        let _ = register_snapshot_root(&self.home, path, false)?;
-        crate::image::write_atomic(path, &encoded)?;
-        sync_parent_dir(path)?;
+        let (cluster_ns, cluster_step) = self.write_staged_snapshot(snap, path)?;
         if let Some(new_snap) = staged_new {
             self.snapshots.insert(label.clone(), new_snap);
         }
@@ -4230,7 +4385,8 @@ fn recover_legacy_disk_mounted(
 
         // If launched by `falsim cluster check -- <script>`, report the
         // recorded run ID and verdict back to the check coordinator.
-        if let Ok(result_file) = std::env::var("FALSIM_RESULT_FILE")
+        if !self.suppress_result_file
+            && let Ok(result_file) = std::env::var("FALSIM_RESULT_FILE")
             && !result_file.is_empty()
         {
             let report = serde_json::json!({
@@ -4331,6 +4487,27 @@ fn register_snapshot_root(
     crate::image::write_atomic(&root_file, path_bytes)?;
     sync_parent_dir(&root_file)?;
     Ok((root_file, !existed))
+}
+
+/// Removes the GC root marker registered for `path` (if any) so superseded or
+/// temporary snapshot files do not pin obsolete pages indefinitely.
+pub(crate) fn unregister_snapshot_root(home: &Home, path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let roots_dir = home.snapshot_roots();
+    let mut candidates = vec![resolve_parent_only(path)];
+    if let Ok(canon) = fs::canonicalize(path)
+        && !candidates.contains(&canon)
+    {
+        candidates.push(canon);
+    }
+    for cand in candidates {
+        let root_file =
+            roots_dir.join(format!("{}.root", blake3::hash(cand.as_os_str().as_bytes()).to_hex()));
+        if fs::remove_file(&root_file).is_ok() {
+            let _ = sync_parent_dir(&root_file);
+        }
+    }
 }
 
 /// Creates `dir` and any missing parent directories, then fsyncs every newly
@@ -4788,6 +4965,8 @@ mod saved_snapshot_tests {
             consumed_signals: BTreeSet::new(),
             cluster_ns: 10,
             cluster_step: 1,
+            guest_reports_json: None,
+            pending_guest_fork: Vec::new(),
         }
     }
 
@@ -5574,6 +5753,7 @@ mod saved_snapshot_tests {
                 buffers: rec.buffers.clone(),
                 signals: rec.signals.clone(),
                 consumed_signals: rec.consumed_signals.clone(),
+                pending_guest_fork: rec.pending_guest_fork.clone(),
                 guest_reports: rec.guest_reports.clone(),
                 last_stop: ClusterStop::Paused,
                 cluster_ns: step * 10,
@@ -6341,6 +6521,78 @@ mod saved_snapshot_tests {
         assert!(legacy_kfs[1].nodes[0].disk.as_ref().unwrap().disk_mounted);
         assert!(!legacy_kfs[2].nodes[0].disk.as_ref().unwrap().disk_mounted);
         assert!(legacy_kfs.iter().all(|k| k.has_disk_fault_ext));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn saved_snapshot_v17_preserves_guest_reports_and_pending_forks_and_gc_rejects_corrupt() {
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-snap-v17-ctrl-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut store = Store::open(&tmp.join("store")).expect("open store");
+
+        let mut node_kf = falsim_vmm::snapshot::Keyframe::default();
+        node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([5u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        let node = ClusterNodeKeyframe {
+            keyframe: Some(node_kf),
+            idle: false,
+            net_rx_pending: false,
+            cluster_ns: 10,
+            boot_cluster_ns: 0,
+            local_base_ns: 0,
+            boot_count: 1,
+            incarnation: 0,
+            step_base: 0,
+            exited: false,
+            paused: false,
+            clock_drift_ppm: None,
+            reset_switches_next: false,
+            reset_io_next: false,
+            disk: None,
+            pending_rx: Vec::new(),
+            pending_vsock_responses: Vec::new(),
+            coverage_carry: None,
+        };
+        let mut snap = sample_snapshot(vec![node]);
+        snap.guest_reports_json = Some(r#"[{"step":"setup","ok":true}]"#.into());
+        snap.pending_guest_fork = vec![ControlSignal {
+            seq: 7,
+            ns: 10,
+            node: 0,
+            name: "__falsim_fork:1".into(),
+            payload: r#"{"branches":["a","b"]}"#.into(),
+            barrier: true,
+            conn_id: Some(11),
+        }];
+
+        let bytes = encode_saved_snapshot(&snap).expect("encode valid v17 snapshot");
+        let decoded = decode_saved_snapshot(&bytes, &mut store).expect("decode valid v17");
+        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v17");
+        assert_eq!(decoded.guest_reports.len(), 1);
+        assert_eq!(decoded.guest_reports[0]["step"], "setup");
+        assert_eq!(decoded.pending_guest_fork.len(), 1);
+        assert_eq!(decoded.pending_guest_fork[0].name, "__falsim_fork:1");
+
+        // Corrupt guest_reports_json fails both restore and GC identically.
+        let mut bad_json = snap.clone();
+        bad_json.guest_reports_json = Some("{not-json".into());
+        let bad_json_bytes = encode_saved_snapshot(&bad_json).expect("encode bad json");
+        assert!(decode_saved_snapshot(&bad_json_bytes, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(&bad_json_bytes).is_err());
+
+        // Out-of-range pending_guest_fork node index fails both restore and GC identically.
+        let mut bad_node = snap;
+        bad_node.pending_guest_fork[0].node = 99;
+        let bad_node_bytes = encode_saved_snapshot(&bad_node).expect("encode bad node");
+        assert!(decode_saved_snapshot(&bad_node_bytes, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(&bad_node_bytes).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

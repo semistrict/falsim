@@ -1228,6 +1228,10 @@ export class Cluster<TNodeName extends string = string> {
     return this.finished;
   }
 
+  get isLocalTarget(): boolean {
+    return this.grpc.isLocalTarget;
+  }
+
   /** Centralized host path resolution helper (matches Python's `_host_path`). */
   hostPath(input: PathInput): string {
     return hostPath(input, this.grpc.isLocalTarget);
@@ -1993,6 +1997,13 @@ export class Cluster<TNodeName extends string = string> {
     )) as unknown as ForkRunReport<TBranch>;
     this.started = false;
     this.finished = true;
+    const resultRecord: Record<string, unknown> = {
+      ...(report as unknown as Record<string, unknown>),
+    };
+    if (typeof report.root_cluster_id === "string" && report.root_cluster_id) {
+      resultRecord.id = report.root_cluster_id;
+    }
+    this.result = resultRecord;
     return report;
   }
 
@@ -3064,6 +3075,15 @@ export class Cluster<TNodeName extends string = string> {
   ): Promise<Record<string, unknown>> {
     const effectiveBackend = resolveBackend(opts.backend ?? this.backend);
     if (effectiveBackend === "hotbed") {
+      if (
+        opts.forkCacheDir !== undefined ||
+        opts.forkCacheKey !== undefined ||
+        opts.forkWorkers !== undefined
+      ) {
+        throw new ClusterError(
+          "forkCacheDir, forkCacheKey, and forkWorkers are not yet supported with backend='hotbed'; use backend='local'",
+        );
+      }
       const specDict =
         specPath !== undefined && specPath !== null
           ? (JSON.parse(fs.readFileSync(toPathString(specPath), "utf8")) as Record<string, unknown>)
@@ -3309,6 +3329,16 @@ export class Cluster<TNodeName extends string = string> {
       target?: string;
     } = {},
   ): Promise<Array<[TItem, TResult]>> {
+    if (opts.maxWorkers !== undefined) {
+      if (!Number.isInteger(opts.maxWorkers) || opts.maxWorkers < 1) {
+        throw new RangeError(
+          `Cluster.fanOut maxWorkers must be a positive integer (got ${String(opts.maxWorkers)})`,
+        );
+      }
+    }
+    if (items.length === 0) {
+      return [];
+    }
     const workers = opts.maxWorkers ?? Math.max(1, Math.min(items.length, os.cpus().length || 1));
     const effectiveTarget = opts.target ?? process.env.FALSIM_GRPC_TARGET;
     let useDedicated = true;
@@ -3324,23 +3354,34 @@ export class Cluster<TNodeName extends string = string> {
     const prefix = opts.namePrefix ?? "branch";
     const results: Array<[TItem, TResult]> = new Array(items.length);
     let nextIdx = 0;
+    let failed = false;
+    let firstErr: unknown = null;
 
     const runWorker = async () => {
-      while (true) {
+      while (!failed) {
         const idx = nextIdx;
         nextIdx += 1;
         if (idx >= items.length) return;
         const item = items[idx];
-        const c = await Cluster.fromSnapshot<TName>(snapshotPath, {
-          name: `${prefix}-${String(item)}`,
-          keyframes: opts.keyframes,
-          echo: opts.echo,
-          clock: opts.clock,
-          cpu: opts.cpu,
-          falsimBin: opts.falsimBin,
-          target: effectiveTarget,
-          dedicated: useDedicated,
-        });
+        let c: Cluster<TName>;
+        try {
+          c = await Cluster.fromSnapshot<TName>(snapshotPath, {
+            name: `${prefix}-${String(item)}`,
+            keyframes: opts.keyframes,
+            echo: opts.echo,
+            clock: opts.clock,
+            cpu: opts.cpu,
+            falsimBin: opts.falsimBin,
+            target: effectiveTarget,
+            dedicated: useDedicated,
+          });
+        } catch (err) {
+          if (!failed) {
+            failed = true;
+            firstErr = err;
+          }
+          return;
+        }
         try {
           const out = await workerFn(c, item);
           if (c.isStarted && !c.isFinished) {
@@ -3358,7 +3399,11 @@ export class Cluster<TNodeName extends string = string> {
               // Ignore finish error during failure teardown.
             }
           }
-          throw err;
+          if (!failed) {
+            failed = true;
+            firstErr = err;
+          }
+          return;
         } finally {
           await c.close();
         }
@@ -3367,6 +3412,9 @@ export class Cluster<TNodeName extends string = string> {
 
     const pool = Array.from({ length: Math.min(workers, items.length) }, () => runWorker());
     await Promise.all(pool);
+    if (failed) {
+      throw firstErr;
+    }
     return results;
   }
 

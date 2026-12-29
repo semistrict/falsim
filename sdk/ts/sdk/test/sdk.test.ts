@@ -422,5 +422,46 @@ services:
     assert.equal(parsed.flags.replay, true);
     assert.equal(parsed.flags.branches, "50");
     assert.deepEqual(parsed.positionals, ["pos1"]);
+
+    // Named shorthand workload infers its custom node key on ctx.nodes (#8572).
+    const namedShorthand = defineWorkload({
+      name: "api" as const,
+      image: "alpine:3.21",
+      command: ["echo", "ok"],
+      run({ nodes }) {
+        return nodes.api.name;
+      },
+    });
+    assert.ok(isDefinedWorkload(namedShorthand));
+  });
+
+  test("Cluster.fanOut rejects invalid maxWorkers and Hotbed runSpec rejects fork options", async () => {
+    await assert.rejects(
+      () =>
+        Cluster.fanOut("/nonexistent.rwcsnap", ["a", "b"], async () => "ok", {
+          maxWorkers: 0,
+        }),
+      /maxWorkers must be a positive integer/,
+    );
+    await assert.rejects(
+      () =>
+        Cluster.fanOut("/nonexistent.rwcsnap", ["a"], async () => "ok", {
+          maxWorkers: -2,
+        }),
+      /maxWorkers must be a positive integer/,
+    );
+    const empty = await Cluster.fanOut("/nonexistent.rwcsnap", [], async () => "ok");
+    assert.deepEqual(empty, []);
+
+    const c = new Cluster({ name: "hb-test", backend: "hotbed" });
+    c.addNode("n1", ["/bin/true"]);
+    await assert.rejects(
+      () => c.runSpec(undefined, { forkWorkers: 1 }),
+      /not yet supported with backend='hotbed'/,
+    );
+    await assert.rejects(
+      () => c.runSpec(undefined, { forkCacheKey: "k1" }),
+      /not yet supported with backend='hotbed'/,
+    );
   });
 });

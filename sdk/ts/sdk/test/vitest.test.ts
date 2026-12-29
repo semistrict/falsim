@@ -214,6 +214,65 @@ describe("falsim/vitest helpers", () => {
       if (prev === undefined) delete process.env.FALSIM_NO_SNAPSHOT_CACHE;
       else process.env.FALSIM_NO_SNAPSHOT_CACHE = prev;
     }
+
+    // Epoch 0 must not collide with the default UTC-day epoch (#8565).
+    const epochDefault = resolveSnapshotCacheSpec(def, setupChain, { dir: cacheDir }, false);
+    const epochZero = resolveSnapshotCacheSpec(
+      { ...def, epoch: 0 },
+      setupChain,
+      { dir: cacheDir },
+      false,
+    );
+    expect(epochDefault?.key).not.toBe(epochZero?.key);
+
+    // Compose cache invalidates on .env, interpolated env vars, and COMPOSE_PROFILES (#8565).
+    const composeDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-compose-cache-"));
+    const envComposePath = path.join(composeDir, "compose.yaml");
+    fs.writeFileSync(
+      envComposePath,
+      "services:\n  app:\n    image: alpine:${APP_TAG:-3.21}\n    env_file:\n      - app.env\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(composeDir, "app.env"), "FOO=1\n", "utf8");
+    const composeDef = { compose: envComposePath, name: "compose-cache" };
+    const prevTag = process.env.APP_TAG;
+    const prevProfiles = process.env.COMPOSE_PROFILES;
+    try {
+      process.env.APP_TAG = "3.20";
+      process.env.COMPOSE_PROFILES = "a";
+      const k1 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
+      process.env.APP_TAG = "3.21";
+      const k2 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
+      expect(k1?.key).not.toBe(k2?.key);
+
+      process.env.COMPOSE_PROFILES = "b";
+      const k3 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
+      expect(k2?.key).not.toBe(k3?.key);
+
+      fs.writeFileSync(path.join(composeDir, "app.env"), "FOO=2\n", "utf8");
+      const k4 = resolveSnapshotCacheSpec(composeDef, [], { dir: cacheDir }, false);
+      expect(k3?.key).not.toBe(k4?.key);
+    } finally {
+      if (prevTag === undefined) delete process.env.APP_TAG;
+      else process.env.APP_TAG = prevTag;
+      if (prevProfiles === undefined) delete process.env.COMPOSE_PROFILES;
+      else process.env.COMPOSE_PROFILES = prevProfiles;
+      fs.rmSync(composeDir, { recursive: true, force: true });
+    }
+  });
+
+  test("createFalsimTest rejects isolation=restore combined with verifyReplay", () => {
+    expect(() =>
+      createFalsimTest({
+        name: "bad-combo",
+        image: "alpine:3.21",
+        command: ["/bin/true"],
+        snapshotOnStart: true,
+        isolation: "restore",
+        verifyReplay: "every",
+        baseTest: test,
+      }),
+    ).toThrow(/isolation="restore" cannot be combined with verifyReplay/);
   });
 
   test("registerFalsimMatchers wires toReplayIdentically and toExitWith", async () => {

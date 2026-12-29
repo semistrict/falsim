@@ -65,9 +65,13 @@ function releaseCacheDirs(): string[] {
   return dirs;
 }
 
-function releasePlatformDir(): string {
-  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : process.arch;
-  return `${process.platform}-${arch}`;
+function releasePlatformDirs(): string[] {
+  const nativeKey = `${process.platform}-${process.arch}`;
+  const dirs = [nativeKey];
+  if (process.arch === "x64") {
+    dirs.push(`${process.platform}-amd64`);
+  }
+  return dirs;
 }
 
 function isExecutableFile(candidate: string): boolean {
@@ -80,7 +84,7 @@ function isExecutableFile(candidate: string): boolean {
 }
 
 function findCachedReleaseBin(): string | null {
-  const plat = releasePlatformDir();
+  const plats = releasePlatformDirs();
   for (const base of releaseCacheDirs()) {
     if (!fs.existsSync(base)) continue;
     let versions: string[];
@@ -90,17 +94,19 @@ function findCachedReleaseBin(): string | null {
       continue;
     }
     for (const ver of versions) {
-      const platDir = path.join(base, ver, plat);
-      const direct = path.join(platDir, "bin", "falsim");
-      if (isExecutableFile(direct)) return direct;
-      if (!fs.existsSync(platDir)) continue;
-      try {
-        for (const sub of fs.readdirSync(platDir)) {
-          const nested = path.join(platDir, sub, "bin", "falsim");
-          if (isExecutableFile(nested)) return nested;
+      for (const plat of plats) {
+        const platDir = path.join(base, ver, plat);
+        const direct = path.join(platDir, "bin", "falsim");
+        if (isExecutableFile(direct)) return direct;
+        if (!fs.existsSync(platDir)) continue;
+        try {
+          for (const sub of fs.readdirSync(platDir)) {
+            const nested = path.join(platDir, sub, "bin", "falsim");
+            if (isExecutableFile(nested)) return nested;
+          }
+        } catch {
+          // Ignore unreadable cache entries.
         }
-      } catch {
-        // Ignore unreadable cache entries.
       }
     }
   }

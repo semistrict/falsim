@@ -1108,9 +1108,13 @@ class Cluster:
         if echo is not None:
             req.echo = bool(echo)
         resp = await self._grpc.invoke(lambda s: s.RunForkTree(req))
+        report = json.loads(resp.json)
+        if isinstance(report, dict) and report.get("root_cluster_id") and "id" not in report:
+            report["id"] = report["root_cluster_id"]
         self._started = False
         self._finished = True
-        return json.loads(resp.json)
+        self.result = report
+        return report
 
     async def status(self) -> Dict[str, Any]:
         resp = await self._grpc.invoke(lambda s: s.Status(cluster_pb2.Empty()))
@@ -2257,6 +2261,15 @@ class Cluster:
             backend if backend is not None else getattr(self, "_backend", None)
         )
         if effective_backend == "hotbed":
+            if (
+                fork_cache_dir is not None
+                or fork_cache_key is not None
+                or fork_workers is not None
+            ):
+                raise ClusterError(
+                    "fork_cache_dir, fork_cache_key, and fork_workers are not yet "
+                    "supported with backend='hotbed'; use backend='local'"
+                )
             if path is not None:
                 with open(path, "r", encoding="utf-8") as fh:
                     spec_dict = json.load(fh)

@@ -2331,9 +2331,8 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     };
 
     if report.branches.is_empty()
-        && let Some(root_id) = &report.root_cluster_id
+        && let Some(run) = report.root_run
     {
-        let run = ClusterRun::find(home, root_id)?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&run.manifest)?);
         } else {
