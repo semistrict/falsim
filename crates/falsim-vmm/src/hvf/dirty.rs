@@ -65,6 +65,20 @@ impl DirtyTracker {
         self.enabled
     }
 
+    /// Enables stage-2 write-protection dirty tracking on a VM that booted with
+    /// `DirtyLog::Off`, rolling back `enabled` if `hv_vm_protect` fails.
+    pub(crate) fn enable_and_arm_all(&mut self, vm: &HvfVm) -> Result<()> {
+        if self.enabled {
+            return Ok(());
+        }
+        self.enabled = true;
+        if let Err(err) = self.arm_all(vm) {
+            self.enabled = false;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Write-protects all tracked guest RAM (leaving any `untracked` SanCov
     /// counter arena mapped `RWX`) and clears the dirty bitmaps only after
     /// `hv_vm_protect` succeeds.
@@ -216,5 +230,77 @@ impl DirtyTracker {
             guest_pages.extend(first..last);
         }
         Ok(guest_pages)
+    }
+
+    /// Reads all currently dirty canonical backing pages (as 4 KiB guest page
+    /// numbers relative to `RAM_BASE`) WITHOUT re-protecting writable IPA pages
+    /// back to `RX` or clearing `bits`, so hot working-set pages do not fault
+    /// again on subsequent branches.
+    pub(crate) fn peek_dirty(&self, ram_len: usize) -> Vec<usize> {
+        let max_guest_pages = ram_len / PAGE_SIZE;
+        let mut guest_pages = Vec::new();
+        for (word_idx, &word) in self.bits.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let h = word_idx * WORD_BITS + bits.trailing_zeros() as usize;
+                if h < self.host_pages {
+                    let first = h * GUEST_PAGES_PER_HOST;
+                    let last = (first + GUEST_PAGES_PER_HOST).min(max_guest_pages);
+                    guest_pages.extend(first..last);
+                }
+                bits &= bits - 1;
+            }
+        }
+        guest_pages
+    }
+
+    /// Re-protects ONLY host pages whose 4 KiB guest pages are all contained in
+    /// `cold_guest_pages` back to `RX` and clears their dirty/unprotected bits.
+    /// Leaves hot host pages writable.
+    pub(crate) fn reprotect_cold_guest_pages(
+        &mut self,
+        vm: &HvfVm,
+        cold_guest_pages: &[usize],
+    ) -> Result<()> {
+        if !self.enabled || cold_guest_pages.is_empty() {
+            return Ok(());
+        }
+        // Count how many 4 KiB sub-pages of each 16 KiB host page are cold.
+        let mut counts: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+        for &g in cold_guest_pages {
+            let h = g / GUEST_PAGES_PER_HOST;
+            if h >= self.host_pages
+                || self.untracked.as_ref().is_some_and(|r| r.contains(&h))
+            {
+                continue;
+            }
+            *counts.entry(h).or_insert(0) += 1;
+        }
+        let cold_hosts: Vec<usize> = counts
+            .into_iter()
+            .filter_map(|(h, c)| {
+                let expected = GUEST_PAGES_PER_HOST as u8;
+                (c >= expected && (self.unprotected[h / WORD_BITS] & (1u64 << (h % WORD_BITS))) != 0)
+                    .then_some(h)
+            })
+            .collect();
+        let mut i = 0;
+        while i < cold_hosts.len() {
+            let start = cold_hosts[i];
+            let mut end = start + 1;
+            while i + 1 < cold_hosts.len() && cold_hosts[i + 1] == end {
+                i += 1;
+                end += 1;
+            }
+            let ipa = RAM_BASE + (start * HOST_PAGE_SIZE) as u64;
+            let len = (end - start) * HOST_PAGE_SIZE;
+            vm.protect(ipa, len, HV_MEMORY_READ | HV_MEMORY_EXEC)?;
+            for h in start..end {
+                self.unprotected[h / WORD_BITS] &= !(1u64 << (h % WORD_BITS));
+                self.bits[h / WORD_BITS] &= !(1u64 << (h % WORD_BITS));
+            }
+            i += 1;
+        }
+        Ok(())
     }
 }

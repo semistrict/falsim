@@ -12,6 +12,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::layout::PAGE_SIZE;
 
+/// Returns `true` if every byte in `page` is zero, scanning 64-bit words.
+#[inline]
+pub fn page_is_zero(page: &[u8]) -> bool {
+    let (chunks, tail) = page.as_chunks::<8>();
+    chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && tail.iter().all(|&b| b == 0)
+}
+
 /// Whether the host took the advice to back a mapping with huge pages.
 #[derive(Debug)]
 pub enum HugePages {
@@ -119,6 +126,36 @@ impl Mapping {
             .is_some_and(|w| (w & (1 << (page % WORD_BITS))) != 0)
     }
 
+    /// Whether `page` is set in this mapping's written-page bitmap.
+    pub fn is_page_written(&self, page: usize) -> bool {
+        Self::page_in_bitmap(&self.written, page)
+    }
+
+    /// Scans guest RAM for every 4 KiB page that is either non-zero or already
+    /// marked in [`Mapping::written`], excluding any page inside `skip` (such
+    /// as the non-dirty-logged SanCov counter arena). Marks every discovered
+    /// page in [`Mapping::written`] and returns the sorted page indices.
+    pub fn scan_written_or_nonzero_pages(
+        &mut self,
+        skip: Option<std::ops::Range<usize>>,
+    ) -> Vec<usize> {
+        let pages = self.len / PAGE_SIZE;
+        let mut out = Vec::new();
+        for page in 0..pages {
+            if skip.as_ref().is_some_and(|r| r.contains(&page)) {
+                continue;
+            }
+            let at = page * PAGE_SIZE;
+            // SAFETY: `at + PAGE_SIZE <= self.len` and `self` owns the mapping.
+            let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(at), PAGE_SIZE) };
+            if self.is_page_written(page) || !page_is_zero(slice) {
+                self.written[page / WORD_BITS] |= 1 << (page % WORD_BITS);
+                out.push(page);
+            }
+        }
+        out
+    }
+
     /// The pages written since the mapping was made, in order, each once.
     /// Every other page is zero.
     pub fn written_pages(&self) -> Vec<usize> {
@@ -190,6 +227,18 @@ impl Mapping {
         #[cfg(not(target_os = "linux"))]
         {
             huge_pages(-1, std::io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+    }
+
+    /// Restores default page-allocation advice (`MADV_NORMAL`) after switching
+    /// a mapping from huge-page `DirtyLog::Off` execution to 4 KiB dirty
+    /// logging, preventing synchronous THP compaction on future faults while
+    /// keeping already-allocated huge pages intact.
+    pub fn advise_normal_pages(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: advice on our own live mapping changes no contents.
+            let _ = unsafe { libc::madvise(self.ptr.as_ptr().cast(), self.len, libc::MADV_NORMAL) };
         }
     }
 
@@ -514,6 +563,30 @@ mod tests {
         assert!(!Mapping::page_in_bitmap(&bits, 0));
         assert!(!Mapping::page_in_bitmap(&bits, 3));
         assert!(!Mapping::page_in_bitmap(&bits, 999));
+    }
+
+    #[test]
+    fn scan_written_or_nonzero_pages_captures_zeroed_boot_pages_and_skips_range() {
+        let mut ram = Mapping::anonymous(10 * PAGE_SIZE).unwrap();
+        // Page 1: boot wrote non-zero, then guest zeroed it directly without mark.
+        ram.write(PAGE_SIZE as u64, &[0xAA; 16]).unwrap();
+        ram.as_mut_slice()[PAGE_SIZE..2 * PAGE_SIZE].fill(0);
+        // Page 3: guest wrote non-zero directly (simulating DirtyLog::Off execution).
+        ram.as_mut_slice()[3 * PAGE_SIZE + 123] = 0x55;
+        // Pages 5..7: inside skipped range (e.g. SanCov counters), non-zero.
+        ram.as_mut_slice()[5 * PAGE_SIZE] = 0x77;
+        ram.as_mut_slice()[6 * PAGE_SIZE] = 0x88;
+        // Page 8: untouched zero page.
+
+        assert!(page_is_zero(&ram.as_slice()[8 * PAGE_SIZE..9 * PAGE_SIZE]));
+        assert!(!page_is_zero(&ram.as_slice()[3 * PAGE_SIZE..4 * PAGE_SIZE]));
+
+        let found = ram.scan_written_or_nonzero_pages(Some(5..7));
+        assert_eq!(found, vec![1, 3]);
+        assert!(ram.is_page_written(1));
+        assert!(ram.is_page_written(3));
+        assert!(!ram.is_page_written(5));
+        assert!(!ram.is_page_written(8));
     }
 
     #[test]

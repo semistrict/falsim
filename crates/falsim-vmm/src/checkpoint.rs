@@ -506,9 +506,24 @@ impl KeptPages {
 
     /// Room for `pages` pages without growing.
     fn with_capacity(pages: usize) -> KeptPages {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
+        #[cfg(target_os = "linux")]
+        if pages >= 512 && bytes.capacity() >= (2 << 20) {
+            // SAFETY: advising MADV_HUGEPAGE on our own freshly allocated
+            // backing buffer changes no contents; the kernel ignores unaligned
+            // hints safely.
+            let _ = unsafe {
+                libc::madvise(
+                    bytes.as_mut_ptr().cast(),
+                    bytes.capacity(),
+                    libc::MADV_HUGEPAGE,
+                )
+            };
+        }
         KeptPages {
             at: HashMap::with_capacity(pages),
-            bytes: Vec::with_capacity(pages * PAGE_SIZE),
+            bytes,
             holder: None,
         }
     }
@@ -593,7 +608,26 @@ pub(crate) struct Checkpoints {
     /// Any origin page NOT set in this bitmap is guaranteed all-zeros at step 0,
     /// so rewinding it can zero-fill directly without consulting boot images.
     pub(crate) boot_written: Option<Vec<u64>>,
+    /// Per-page hotness / consecutive unchanged rewind state under manual
+    /// dirty-log protection:
+    /// - `0`: unproven page (e.g. left dirty from `INITIALLY_SET` after boot);
+    ///   re-protected immediately on the first rewind where the guest ran and
+    ///   left it unchanged, removing read-only boot pages from subsequent
+    ///   rewind scans.
+    /// - `1..=HOT_COLD_REPROTECT_THRESHOLD`: proven hot working-set page (`1`
+    ///   means modified on the most recent branch); increments on consecutive
+    ///   unchanged rewinds and re-protects only once it stays cold across
+    ///   [`HOT_COLD_REPROTECT_THRESHOLD`] consecutive branches.
+    cold_streaks: Vec<u8>,
+    /// Set whenever the vCPU actually runs (`vcpu.run()`) and cleared when a
+    /// checkpoint is taken or rewound, so no-op rewinds never falsely age or
+    /// re-protect unsplit boot huge pages before a branch executes.
+    pub(crate) guest_ran_since_sync: bool,
 }
+
+/// Number of consecutive unchanged rewinds a proven-hot sticky-writable page
+/// stays writable before being selectively cleared and write-protected.
+const HOT_COLD_REPROTECT_THRESHOLD: u8 = 8;
 
 /// The guest RAM page that holds the physical address `gpa`.
 fn page_of(gpa: Option<u64>) -> Option<Page> {
@@ -602,6 +636,51 @@ fn page_of(gpa: Option<u64>) -> Option<Page> {
 }
 
 impl Machine {
+    /// Like [`Machine::dirty_pages`], but reads the hypervisor dirty log
+    /// without clearing or write-protecting pages when manual dirty-log
+    /// protection is supported, avoiding unnecessary NPT/stage-2 write faults
+    /// across repeated checkpoints and rewinds.
+    pub(crate) fn peek_dirty_pages(&mut self) -> Result<Vec<usize>> {
+        let mut pages = self.peek_newly_dirty()?;
+        if !self.checkpoints.pending.is_empty() {
+            pages.extend(std::mem::take(&mut self.checkpoints.pending));
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        Ok(pages)
+    }
+
+    fn peek_newly_dirty(&mut self) -> Result<Vec<usize>> {
+        if self.dirty_log == crate::DirtyLog::Off {
+            bail!("the machine runs without a dirty log");
+        }
+        let mut pages = self.peek_dirty_log()?;
+        if !self.dev.monitor_dirty_pages.is_empty() {
+            let mut monitor: Vec<usize> = std::mem::take(&mut self.dev.monitor_dirty_pages)
+                .into_iter()
+                .collect();
+            self.dev.exclude_cov_counter_pages(&mut monitor);
+            self.dev.keyframe_dirty_pages.extend(monitor.iter().copied());
+            for &page in &monitor {
+                self.dev.ram.mark_page(page);
+            }
+            pages.extend(monitor);
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        self.dev.exclude_cov_counter_pages(&mut pages);
+        self.checkpoints
+            .since
+            .extend(pages.iter().map(|&i| i as Page));
+        if !self.supports_manual_dirty_log() {
+            self.dev.keyframe_dirty_pages.extend(pages.iter().copied());
+            for &page in &pages {
+                self.dev.ram.mark_page(page);
+            }
+        }
+        Ok(pages)
+    }
+
     /// The pages written since the last call, each once, by the guest or the
     /// monitor, with those a retry read from the log in between.
     pub(crate) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
@@ -764,12 +843,13 @@ impl Machine {
         self.check_not_poisoned()?;
         let prof = crate::profile_stats::enabled();
         self.complete_pending_exit()?;
-        // Drain the hypervisor dirty log into `checkpoints.since` and
-        // `keyframe_dirty_pages`. Do NOT re-insert drained pages into
-        // `monitor_dirty_pages`, or the next checkpoint/falsim would treat
-        // already-captured pages as freshly dirtied.
+        // Peek the hypervisor dirty log into `checkpoints.since` without
+        // write-protecting hot pages when manual dirty-log protection is
+        // supported. Do NOT re-insert drained pages into `monitor_dirty_pages`,
+        // or the next checkpoint would treat already-captured pages as freshly
+        // dirtied.
         let t_dirty = prof.then(std::time::Instant::now);
-        let _ = self.dirty_pages()?;
+        let _ = self.peek_dirty_pages()?;
         if let Some(t) = t_dirty {
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.ckpt_dirty_log_ns,
@@ -791,7 +871,7 @@ impl Machine {
         written.extend(self.shared_page());
 
         let t_copy = prof.then(std::time::Instant::now);
-        let (pages, copied_pages) = if let Some(holder) = holder {
+        let (pages, written, copied_pages) = if let Some(holder) = holder {
             let mut pages = KeptPages {
                 holder: Some(holder),
                 ..KeptPages::default()
@@ -816,16 +896,80 @@ impl Machine {
                 self.read_physical(at, &mut bytes)?;
                 pages.insert(page, &bytes);
             }
-            (pages, count)
+            (pages, written, count)
         } else {
-            let mut pages = KeptPages::with_capacity(written.len());
-            let mut bytes = [0u8; PAGE_SIZE];
+            // Under manual dirty-log protection, `checkpoints.since` holds a
+            // superset (sticky-writable working set + newly dirtied pages).
+            // Filter out pages whose bytes still match the current anchor (or
+            // origin) so each checkpoint retains only its exact minimal delta.
+            let anchor_line = self.checkpoints.tree.line(self.checkpoints.anchor);
+            let no_int3s = self.int3s.replaced.is_empty();
+            let filter_unchanged = self.supports_manual_dirty_log();
+            let mut pages = KeptPages::with_capacity(if filter_unchanged {
+                written.len().min(4096)
+            } else {
+                written.len()
+            });
+            let mut actually_written = BTreeSet::new();
+            let mut scratch = [0u8; PAGE_SIZE];
+            let mut changed_ram_pages: Vec<usize> = Vec::new();
             for &page in &written {
-                let at = RAM_BASE + page as u64 * PAGE_SIZE as u64;
-                self.read_physical(at, &mut bytes)?;
-                pages.insert(page, &bytes);
+                let p = page as usize;
+                let off = p * PAGE_SIZE;
+                let cur: &[u8] = if no_int3s {
+                    let ram = self.dev.ram.as_slice();
+                    if off + PAGE_SIZE > ram.len() {
+                        bail!("checkpoint page {page} exceeds guest RAM");
+                    }
+                    &ram[off..off + PAGE_SIZE]
+                } else {
+                    let at = RAM_BASE + off as u64;
+                    self.read_physical(at, &mut scratch)?;
+                    &scratch
+                };
+                if filter_unchanged {
+                    let unchanged = match self.checkpoints.tree.source_along(&anchor_line, page) {
+                        Source::Origin if self.is_zero_origin_page(page) => {
+                            crate::memory::page_is_zero(cur)
+                        }
+                        Source::Origin => self
+                            .checkpoints
+                            .origin_pages
+                            .get(page)
+                            .is_some_and(|orig| orig == cur),
+                        Source::Checkpoint(from) => self
+                            .checkpoints
+                            .taken
+                            .get(&from)
+                            .and_then(|cp| cp.pages.get(page))
+                            .is_some_and(|anc| anc == cur),
+                    };
+                    if unchanged {
+                        continue;
+                    }
+                }
+                pages.insert(page, cur);
+                actually_written.insert(page);
+                if filter_unchanged {
+                    changed_ram_pages.push(p);
+                }
             }
-            (pages, written.len())
+            let mark_hot = filter_unchanged && self.checkpoints.anchor.is_some();
+            if mark_hot {
+                let ram_pages = self.dev.ram.len() / PAGE_SIZE;
+                if self.checkpoints.cold_streaks.len() != ram_pages {
+                    self.checkpoints.cold_streaks.resize(ram_pages, 0);
+                }
+            }
+            for p in changed_ram_pages {
+                self.dev.ram.mark_page(p);
+                self.dev.keyframe_dirty_pages.insert(p);
+                if mark_hot {
+                    self.checkpoints.cold_streaks[p] = 1;
+                }
+            }
+            let count = actually_written.len();
+            (pages, actually_written, count)
         };
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.ckpt_calls, 1);
@@ -869,6 +1013,7 @@ impl Machine {
             },
         );
         self.checkpoints.anchor = Some(id);
+        self.checkpoints.guest_ran_since_sync = false;
         Ok(id)
     }
 
@@ -1007,11 +1152,12 @@ impl Machine {
         };
         self.complete_pending_exit()?;
         let prof = crate::profile_stats::enabled();
-        // Drain the hypervisor dirty log into `checkpoints.since` and
-        // `keyframe_dirty_pages` without feeding drained pages back into
-        // `monitor_dirty_pages`.
+        // Peek the hypervisor dirty log into `checkpoints.since` without
+        // write-protecting hot pages when manual dirty-log protection is
+        // supported; cold pages are selectively re-protected below after
+        // comparing against the target checkpoint.
         let t_dirty = prof.then(std::time::Instant::now);
-        let _ = self.dirty_pages()?;
+        let _ = self.peek_dirty_pages()?;
         if let Some(t) = t_dirty {
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.rewind_dirty_log_ns,
@@ -1276,40 +1422,86 @@ impl Machine {
         // tracking commit together without any partial failure path.
         let prev_counters_used = self.active_coverage_counters_len();
         let t_copy = prof.then(std::time::Instant::now);
-        for &(page, source) in &planned {
-            let at = page as usize * PAGE_SIZE;
-            if source == Source::Origin && self.is_zero_origin_page(page) {
-                self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].fill(0);
-                self.dev.ram.mark_page(page as usize);
-                self.dev.keyframe_dirty_pages.insert(page as usize);
-                continue;
-            }
-            let kept = match source {
-                Source::Checkpoint(from) => {
-                    &self
-                        .checkpoints
-                        .taken
-                        .get(&from)
-                        .expect("ancestor checkpoint is live")
-                        .pages
-                }
-                Source::Origin => &self.checkpoints.origin_pages,
-            };
-            let contents = kept
-                .get(page)
-                .expect("the page is kept where its source says");
-            self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].copy_from_slice(contents);
-            self.dev.ram.mark_page(page as usize);
-            self.dev.keyframe_dirty_pages.insert(page as usize);
+        let track_cold = self.supports_manual_dirty_log() && self.checkpoints.guest_ran_since_sync;
+        let ram_pages = self.dev.ram.len() / PAGE_SIZE;
+        if track_cold && self.checkpoints.cold_streaks.len() != ram_pages {
+            self.checkpoints.cold_streaks.resize(ram_pages, 0);
         }
-        clean_dcache_for_icache(
-            self.dev.ram.as_slice(),
-            planned.iter().map(|&(page, _)| page as usize),
-        );
+        let target_shared_page = page_of(target_shared);
+        let current_shared_page = self.shared_page();
+        let mut actually_rewritten = 0usize;
+        let mut rewritten_pages: Vec<usize> = Vec::with_capacity(planned.len());
+        let mut to_reprotect: Vec<usize> = Vec::new();
+        for &(page, source) in &planned {
+            let p = page as usize;
+            let at = p * PAGE_SIZE;
+            let changed = if source == Source::Origin && self.is_zero_origin_page(page) {
+                let dst = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
+                if crate::memory::page_is_zero(dst) {
+                    false
+                } else {
+                    dst.fill(0);
+                    true
+                }
+            } else {
+                let kept = match source {
+                    Source::Checkpoint(from) => {
+                        &self
+                            .checkpoints
+                            .taken
+                            .get(&from)
+                            .expect("ancestor checkpoint is live")
+                            .pages
+                    }
+                    Source::Origin => &self.checkpoints.origin_pages,
+                };
+                let contents = kept
+                    .get(page)
+                    .expect("the page is kept where its source says");
+                let dst = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
+                if dst == contents {
+                    false
+                } else {
+                    dst.copy_from_slice(contents);
+                    true
+                }
+            };
+            if changed {
+                actually_rewritten += 1;
+                rewritten_pages.push(p);
+                self.dev.ram.mark_page(p);
+                self.dev.keyframe_dirty_pages.insert(p);
+                if track_cold {
+                    self.checkpoints.cold_streaks[p] = 1;
+                }
+            } else if track_cold
+                && self.checkpoints.since.contains(&page)
+                && Some(page) != target_shared_page
+                && Some(page) != current_shared_page
+            {
+                let cur = self.checkpoints.cold_streaks[p];
+                if cur == 0 {
+                    // Unproven page (left dirty from INITIALLY_SET boot huge
+                    // pages) that stayed untouched across a real branch:
+                    // re-protect immediately so subsequent rewinds stop
+                    // scanning read-only boot pages.
+                    to_reprotect.push(p);
+                } else if cur >= HOT_COLD_REPROTECT_THRESHOLD {
+                    self.checkpoints.cold_streaks[p] = 0;
+                    to_reprotect.push(p);
+                } else {
+                    self.checkpoints.cold_streaks[p] = cur + 1;
+                }
+            }
+        }
+        clean_dcache_for_icache(self.dev.ram.as_slice(), rewritten_pages.iter().copied());
         self.reset_coverage_counters(prev_counters_used, target_saved_counters.as_deref());
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_calls, 1);
-            crate::profile_stats::add(&crate::profile_stats::STATS.rewind_pages, rewritten as u64);
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_pages,
+                actually_rewritten as u64,
+            );
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.rewind_copy_ns,
                 t.elapsed().as_nanos() as u64,
@@ -1331,7 +1523,14 @@ impl Machine {
             .union_with(&target_keyframe_dirty);
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
-        Ok(rewritten)
+        self.checkpoints.guest_ran_since_sync = false;
+        if !to_reprotect.is_empty() {
+            // Re-protecting cold pages is a performance optimization; if the
+            // hypervisor rejects it, keeping the pages dirty/writable remains
+            // strictly sound.
+            let _ = self.clear_dirty_pages(&to_reprotect);
+        }
+        Ok(actually_rewritten)
     }
 
     /// Anchors a machine's memory origin to a just-captured full keyframe's

@@ -999,6 +999,7 @@ enum WorkerReq {
     CommitStagedDisk,
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
+    EnableDirtyLog,
     Checkpoint,
     RollbackCheckpoint {
         id: Option<CheckpointId>,
@@ -1529,19 +1530,26 @@ fn worker_loop(
             }
             WorkerReq::KeyframeDirect { parent, store_path } => {
                 let res = match machine.as_mut() {
-                    Some(m) => store_cache.open(&store_path).and_then(|store| {
-                        let mut sp = StoreMutPages(store);
-                        let kf = m.stage_keyframe(&mut sp, parent)?;
-                        sp.0.sync()?;
-                        Ok(Some(kf))
-                    }),
+                    Some(m) => {
+                        m.enable_dirty_log().and_then(|()| {
+                            store_cache.open(&store_path).and_then(|store| {
+                                let mut sp = StoreMutPages(store);
+                                let kf = m.stage_keyframe(&mut sp, parent)?;
+                                sp.0.sync()?;
+                                Ok(Some(kf))
+                            })
+                        })
+                    }
                     None => Ok(None),
                 };
                 WorkerResp::Keyframe(Box::new(res))
             }
             WorkerReq::PrepareKeyframe { parent } => {
                 let res = match machine.as_mut() {
-                    Some(m) => m.prepare_keyframe(parent).map(Some),
+                    Some(m) => m
+                        .enable_dirty_log()
+                        .and_then(|()| m.prepare_keyframe(parent))
+                        .map(Some),
                     None => Ok(None),
                 };
                 WorkerResp::PreparedKeyframe(Box::new(res))
@@ -1630,10 +1638,20 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::EnableDirtyLog => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.enable_dirty_log(),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::Checkpoint => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
-                        Some(m) => Some(m.checkpoint()?),
+                        Some(m) => {
+                            m.enable_dirty_log()?;
+                            Some(m.checkpoint()?)
+                        }
                         None => None,
                     };
                     let dcp = match &disk {
@@ -2096,6 +2114,7 @@ mod proc_worker {
         CommitStagedDisk,
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
+        EnableDirtyLog,
         Checkpoint,
         RollbackCheckpoint {
             id: Option<CheckpointId>,
@@ -2469,6 +2488,7 @@ mod proc_worker {
                 WorkerReq::CommitStagedDisk => WireReq::CommitStagedDisk,
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
+                WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
                 WorkerReq::RollbackCheckpoint {
                     id,
@@ -2982,11 +3002,13 @@ mod proc_worker {
                 }
                 WireReq::KeyframeDirect { parent, store_path } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
-                        Some(m) => store_cache.open(&store_path).and_then(|store| {
-                            let mut sp = StoreMutPages(store);
-                            let kf = m.stage_keyframe(&mut sp, parent)?;
-                            sp.0.sync()?;
-                            Ok(Some(IpcKeyframe::pack(kf)))
+                        Some(m) => m.enable_dirty_log().and_then(|()| {
+                            store_cache.open(&store_path).and_then(|store| {
+                                let mut sp = StoreMutPages(store);
+                                let kf = m.stage_keyframe(&mut sp, parent)?;
+                                sp.0.sync()?;
+                                Ok(Some(IpcKeyframe::pack(kf)))
+                            })
                         }),
                         None => Ok(None),
                     };
@@ -2995,7 +3017,8 @@ mod proc_worker {
                 WireReq::PrepareKeyframe { parent } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => m
-                            .prepare_keyframe(parent)
+                            .enable_dirty_log()
+                            .and_then(|()| m.prepare_keyframe(parent))
                             .map(|pkf| Some(IpcPreparedKeyframe::pack(pkf))),
                         None => Ok(None),
                     };
@@ -3119,11 +3142,19 @@ mod proc_worker {
                     };
                     WireResp::ResultUnit(res)
                 }
+                WireReq::EnableDirtyLog => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.enable_dirty_log(),
+                        None => Ok(()),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
                 WireReq::Checkpoint => {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                         let cp_id = if vm_live
                             && let Some(m) = machine.as_mut()
                         {
+                            m.enable_dirty_log()?;
                             Some(m.checkpoint()?)
                         } else {
                             None
@@ -4646,8 +4677,6 @@ impl LiveNode {
     }
 
     fn take_machine(&mut self, dirty_log: DirtyLog) -> Result<Machine> {
-        #[cfg(not(target_os = "macos"))]
-        let _ = dirty_log;
         let taken = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 self.parked_machines.clear();
@@ -4749,7 +4778,12 @@ impl LiveNode {
             }
         };
         self.meta = None;
-        taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))
+        let mut m = taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))?;
+        #[cfg(not(target_os = "macos"))]
+        if dirty_log == DirtyLog::On {
+            m.enable_dirty_log()?;
+        }
+        Ok(m)
     }
 
     fn set_disk_faults(&mut self, faults: DiskFaultConfig) -> Result<()> {
@@ -4951,7 +4985,15 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         // Advance wall-clock epoch to reflect elapsed cluster time.
         cfg.epoch = cfg.epoch.saturating_add(boot_ns / 1_000_000_000);
         let initial_local = (node.cfg.clock_skew_ns - self.min_skew_ns).max(0) as u64;
-        node.boot_fresh(cfg, self.dirty_log, boot_ns, initial_local, next_boot)?;
+        // Boot restarted VMs with DirtyLog::Off + MADV_HUGEPAGE so crash-restart
+        // runs in 2 MiB huge pages without 4 KiB NPT page-fault storms; if a
+        // checkpoint or keyframe is later requested while `self.dirty_log ==
+        // DirtyLog::On`, dirty logging is enabled lazily on demand.
+        let restart_dirty_log = match cfg.preemption {
+            crate::Preemption::FixedV1 => self.dirty_log,
+            crate::Preemption::AtExits => DirtyLog::Off,
+        };
+        node.boot_fresh(cfg, restart_dirty_log, boot_ns, initial_local, next_boot)?;
         node.set_buggify(&buggify)?;
         if self.edge_pause_ppm > 0 || self.edge_pause_adaptive {
             node.set_edge_pause(self.edge_pause_ppm, self.edge_pause_adaptive)?;
@@ -5513,6 +5555,69 @@ impl Cluster {
         })
     }
 
+    /// Transitions a cluster booted with [`DirtyLog::Off`] (huge pages) to
+    /// [`DirtyLog::On`], enabling hypervisor dirty-page tracking on every live
+    /// node so subsequent checkpoints and keyframes work seamlessly.
+    pub fn enable_dirty_log(&mut self) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        if self.dirty_log == DirtyLog::On {
+            return Ok(());
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut dispatched: Vec<usize> = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let NodeBackend::Worker(w) = &node.backend {
+                match w.send(WorkerReq::EnableDirtyLog) {
+                    Ok(()) => dispatched.push(idx),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if first_err.is_none() {
+            for node in &mut self.nodes {
+                if let NodeBackend::Local(Some(m)) = &mut node.backend
+                    && let Err(e) = m.enable_dirty_log().with_context(|| {
+                        format!("enabling dirty logging on cluster node {}", node.cfg.name)
+                    })
+                {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        for idx in dispatched {
+            let node = &self.nodes[idx];
+            let NodeBackend::Worker(w) = &node.backend else {
+                unreachable!();
+            };
+            let res = match w.recv() {
+                Err(e) => Err(e),
+                Ok(WorkerResp::ResultUnit(r)) => r.with_context(|| {
+                    format!("enabling dirty logging on cluster node {}", node.cfg.name)
+                }),
+                Ok(_) => Err(anyhow!(
+                    "unexpected response to EnableDirtyLog from node {}",
+                    node.cfg.name
+                )),
+            };
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        self.dirty_log = DirtyLog::On;
+        Ok(())
+    }
+
     /// Captures a fast, purely in-RAM checkpoint of all cluster nodes (vCPU,
     /// dirty-page delta, CoW [`crate::disk::VirtualDisk`]) and the virtual
     /// switch. Zero `falsim-store` disk I/O and zero page bytes over IPC.
@@ -5546,7 +5651,10 @@ impl Cluster {
                 if let NodeBackend::Local(opt) = &mut node.backend {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<DiskCheckpoint>)> {
                         let cp = match opt.as_mut() {
-                            Some(m) => Some(m.checkpoint()?),
+                            Some(m) => {
+                                m.enable_dirty_log()?;
+                                Some(m.checkpoint()?)
+                            }
                             None => None,
                         };
                         let dcp = match &node.disk {
@@ -7940,6 +8048,9 @@ impl Cluster {
         node_parents: &[Option<u64>],
     ) -> Result<ClusterKeyframe> {
         self.ensure_not_poisoned()?;
+        if self.dirty_log != DirtyLog::On {
+            bail!("Cluster::keyframe requires DirtyLog::On");
+        }
         let store_path = pages.store_path().map(Path::to_path_buf);
 
         // Capture non-destructive disk snapshots BEFORE draining guest RAM
@@ -7989,7 +8100,10 @@ impl Cluster {
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 if let NodeBackend::Local(Some(m)) = &mut node.backend {
                     let np = node_parents.get(idx).copied().flatten();
-                    match m.stage_keyframe(pages, np) {
+                    match m
+                        .enable_dirty_log()
+                        .and_then(|()| m.stage_keyframe(pages, np))
+                    {
                         Ok(kf) => {
                             let origin = (kf.parent.is_none() && self.dirty_log == DirtyLog::On)
                                 .then(|| kf.pages.clone());

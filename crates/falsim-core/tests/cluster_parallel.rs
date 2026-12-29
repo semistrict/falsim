@@ -3015,3 +3015,344 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
         .expect("logs2");
     assert_eq!(logs1, logs2, "mid-tso4 snapshot restore diverged");
 }
+
+/// Verifies that booting a cluster with `DirtyLog::Off` (2 MiB huge pages),
+/// rejecting checkpoint/keyframe before enabling dirty logging, transitioning
+/// via `Cluster::enable_dirty_log()`, and running repeated rewinds across the
+/// manual-protect cold-page re-protection threshold produces bit-for-bit
+/// identical RAM hashes and execution traces to booting directly with
+/// `DirtyLog::On`.
+#[test]
+fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("hugepage-boot-sticky-rewinds");
+    let spec = ClusterSpecFile {
+        name: "hugepage-boot-sticky".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![
+            node_spec(
+                "n0",
+                "10.0.0.1",
+                "driver",
+                "dd if=/dev/zero of=/tmp/b bs=1M count=8 2>/dev/null; sleep 0.08; \
+                 dd if=/dev/urandom of=/tmp/b bs=1M count=2 conv=notrunc 2>/dev/null; \
+                 od -An -N8 -tx8 /dev/urandom; echo DONE0",
+                0,
+                0,
+            ),
+            node_spec(
+                "n1",
+                "10.0.0.2",
+                "driver",
+                "dd if=/dev/zero of=/tmp/b bs=1M count=8 2>/dev/null; sleep 0.08; \
+                 dd if=/dev/urandom of=/tmp/b bs=1M count=2 conv=notrunc 2>/dev/null; \
+                 od -An -N8 -tx8 /dev/urandom; echo DONE1",
+                0,
+                0,
+            ),
+        ],
+    };
+    let opts = ClusterRunOptions {
+        seed: 77,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare cluster");
+    let mut cfg = prep.cluster_config.clone();
+    cfg.parallel = false;
+
+    let warm_ns = 60_000_000u64;
+
+    // 1. Reference: boot with DirtyLog::On.
+    let mut ref_cluster = Cluster::boot(cfg.clone(), DirtyLog::On).expect("boot ref DirtyLog::On");
+    let mut ref_warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = ref_cluster
+        .run(&mut ref_warm_obs, Some(warm_ns), None)
+        .expect("run ref warm");
+    let ref_root_hashes = ref_cluster.ram_hashes().expect("ref root hashes");
+
+    // 2. Candidate: boot with DirtyLog::Off, verify fail-closed before enable, then enable.
+    let mut cand = Cluster::boot(cfg, DirtyLog::Off).expect("boot cand DirtyLog::Off");
+    let mut cand_warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cand
+        .run(&mut cand_warm_obs, Some(warm_ns), None)
+        .expect("run cand warm");
+    assert!(
+        cand.checkpoint().is_err(),
+        "checkpoint before enable_dirty_log must fail closed"
+    );
+    let mut dummy_pages = InMemPages::default();
+    assert!(
+        cand.keyframe(&mut dummy_pages, None, &[None, None]).is_err(),
+        "keyframe before enable_dirty_log must fail closed"
+    );
+    assert!(!cand.is_poisoned(), "rejected calls must not poison cluster");
+
+    cand.enable_dirty_log().expect("enable_dirty_log");
+    assert_eq!(
+        cand.ram_hashes().expect("cand root hashes"),
+        ref_root_hashes,
+        "DirtyLog::Off boot + enable_dirty_log must match DirtyLog::On RAM bit-for-bit"
+    );
+    assert_eq!(
+        cand_warm_obs.records, ref_warm_obs.records,
+        "warm-up trace records must be bit-for-bit identical"
+    );
+
+    let root = cand.checkpoint().expect("root checkpoint");
+    let branch_a = falsim_vmm::cluster::BranchConfig {
+        seed: 1001,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let branch_b = falsim_vmm::cluster::BranchConfig {
+        seed: 2002,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+
+    // Run 10 branches across `root` (crossing HOT_COLD_REPROTECT_THRESHOLD=8)
+    // plus a mid-branch child fork checkpoint `fork_cp` to verify both
+    // backward and forward rewinds under sticky-writable manual dirty logging.
+    type NodeTraces = Vec<Vec<(u64, Vec<u8>)>>;
+    let mut first_a_records: Option<NodeTraces> = None;
+    let mut first_b_records: Option<NodeTraces> = None;
+    let mut fork_cp = None;
+    let mut fork_hashes = None;
+
+    for iter in 0..10usize {
+        let branch = if iter % 2 == 0 { &branch_a } else { &branch_b };
+        let _ = cand.rewind(root).expect("plain rewind to root");
+        assert_eq!(
+            cand.ram_hashes().expect("hashes at root"),
+            ref_root_hashes,
+            "iter {iter}: RAM after rewind to root must match bit-for-bit"
+        );
+        let _ = cand
+            .rewind_with_branch(root, branch)
+            .expect("rewind with branch");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        if iter == 2 {
+            let _ = cand
+                .run(&mut obs, Some(warm_ns + 40_000_000), None)
+                .expect("run to fork point");
+            fork_cp = Some(cand.checkpoint().expect("capture child fork checkpoint"));
+            fork_hashes = Some(cand.ram_hashes().expect("hashes at fork"));
+        }
+        let _ = cand.run(&mut obs, None, None).expect("run branch to exit");
+        if iter % 2 == 0 {
+            if let Some(prev) = &first_a_records {
+                assert_eq!(
+                    &obs.records, prev,
+                    "iter {iter}: branch A diverged across sticky rewinds"
+                );
+            } else {
+                first_a_records = Some(obs.records);
+            }
+        } else if let Some(prev) = &first_b_records {
+            assert_eq!(
+                &obs.records, prev,
+                "iter {iter}: branch B diverged across sticky rewinds"
+            );
+        } else {
+            first_b_records = Some(obs.records);
+        }
+    }
+    assert_ne!(
+        first_a_records, first_b_records,
+        "distinct branch seeds must diverge"
+    );
+
+    // Rewind to the child fork checkpoint and confirm exact RAM restoration.
+    let fcp = fork_cp.expect("fork checkpoint captured");
+    let _ = cand.rewind(fcp).expect("rewind to child fork checkpoint");
+    assert_eq!(
+        cand.ram_hashes().expect("hashes after fork rewind"),
+        fork_hashes.expect("fork hashes"),
+        "child fork checkpoint rewind must restore RAM bit-for-bit"
+    );
+}
+
+/// Verifies that nemesis/scheduled `Crash` + `Restart` (which boots restarted
+/// VMs lazily in `DirtyLog::Off` huge-page mode) preserves deterministic ext4
+/// recovery, replays identically under `CompareMachine::Every`, and supports
+/// taking both `Cluster::checkpoint()` and `Cluster::keyframe()` AFTER restart
+/// by enabling dirty logging lazily on demand.
+#[test]
+fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_keyframe() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("fast-restart-lazy-dirty-log");
+    let mut svc = node_spec(
+        "svc",
+        "10.0.0.1",
+        "service",
+        "echo boot >> /data/boots; sync; \
+         dd if=/dev/zero of=/tmp/buf bs=1M count=8 2>/dev/null; \
+         cat /data/boots | wc -l; \
+         while true; do sleep 0.05; done",
+        0,
+        0,
+    );
+    svc.disk_mib = Some(32);
+    svc.disk_mount = Some("/data".into());
+    let drv = node_spec("drv", "10.0.0.2", "driver", "sleep 0.6; echo DRV_DONE", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "fast-restart-lazy-dirty".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 150,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("svc".into()),
+            },
+            FaultSpecFile {
+                at_ms: 200,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("svc".into()),
+            },
+        ],
+        nemesis: None,
+        nodes: vec![svc, drv],
+    };
+    let opts = ClusterRunOptions {
+        seed: 55,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+
+    // 1. Record & replay with CompareMachine::Every to verify full determinism
+    //    across Crash + Restart + ext4 mount + keyframe capture.
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare cluster");
+    let recorded = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record crash-restart cluster");
+    let rep = recorded
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay crash-restart cluster");
+    assert!(
+        rep.identical,
+        "crash-restart cluster replay must match whole-machine state bit-for-bit: {rep:?}"
+    );
+
+    // 2. Take a Cluster::checkpoint() and Cluster::keyframe() AFTER restart
+    //    (exercising lazy enable_dirty_log on the restarted node), advance,
+    //    rewind back to the post-restart checkpoint, and verify exact RAM hash.
+    let mut cfg = prep.cluster_config;
+    cfg.parallel = false;
+    let mut cluster = Cluster::boot(cfg, DirtyLog::On).expect("boot cluster");
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    // Advance past crash (150ms) and restart (200ms) so svc is on boot 2.
+    let _ = cluster
+        .run(&mut obs, Some(320_000_000), None)
+        .expect("run past restart");
+    assert_eq!(cluster.node_boot_count(0), 2, "svc must have restarted");
+
+    let post_restart_cp = cluster
+        .checkpoint()
+        .expect("checkpoint after lazy DirtyLog::Off restart must succeed");
+    let expected_hashes = cluster.ram_hashes().expect("hashes at post-restart cp");
+
+    // Also capture a keyframe on the restarted node (full + delta).
+    let mut mem_pages = InMemPages::default();
+    let kf_full = cluster
+        .keyframe(&mut mem_pages, None, &[None, None])
+        .expect("full keyframe after restart");
+    assert!(kf_full.nodes[0].keyframe.is_some());
+
+    // Advance further, mutate RAM, then rewind back to post_restart_cp.
+    let _ = cluster
+        .run(&mut obs, Some(480_000_000), None)
+        .expect("advance after post-restart cp");
+    assert_ne!(
+        cluster.ram_hashes().expect("mutated hashes"),
+        expected_hashes
+    );
+    let _ = cluster
+        .rewind(post_restart_cp)
+        .expect("rewind to post-restart checkpoint");
+    assert_eq!(
+        cluster.ram_hashes().expect("rewound hashes"),
+        expected_hashes,
+        "post-restart checkpoint rewind must restore RAM bit-for-bit"
+    );
+}

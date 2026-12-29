@@ -420,8 +420,62 @@ impl Machine {
         Ok(())
     }
 
+    /// Transitions a macOS HVF machine booted with [`DirtyLog::Off`] to
+    /// [`DirtyLog::On`], scanning guest RAM so every non-zero or boot-written
+    /// page is captured by subsequent checkpoints and keyframes, then arming
+    /// stage-2 write protection on tracked RAM.
+    pub fn enable_dirty_log(&mut self) -> Result<()> {
+        if self.dirty_log == DirtyLog::On {
+            return Ok(());
+        }
+        self.check_not_poisoned()?;
+        self.complete_pending_exit()?;
+
+        let cov_counter_range = self.dev.cov_counter_page_range();
+        let touched = self.dev.ram.scan_written_or_nonzero_pages(cov_counter_range);
+        self.dirty.enable_and_arm_all(&self.vm)?;
+        for p in touched {
+            self.checkpoints.since.insert(p as u32);
+            self.dev.keyframe_dirty_pages.insert(p);
+        }
+        self.dirty_log = DirtyLog::On;
+        self.dev.dirty_log_enabled = true;
+        Ok(())
+    }
+
+    pub(crate) fn supports_manual_dirty_log(&self) -> bool {
+        self.dirty.is_enabled()
+    }
+
     pub(crate) fn drain_dirty_log(&mut self) -> Result<Vec<usize>> {
         self.dirty.drain(&self.vm, self.dev.ram.len())
+    }
+
+    pub(crate) fn peek_dirty_log(&mut self) -> Result<Vec<usize>> {
+        Ok(self.dirty.peek_dirty(self.dev.ram.len()))
+    }
+
+    pub(crate) fn clear_dirty_pages(&mut self, pages: &[usize]) -> Result<()> {
+        if !self.dirty.is_enabled() || pages.is_empty() {
+            return Ok(());
+        }
+        // Leave the small coverage control region (<= 160 KiB) writable to
+        // avoid re-protecting non-identity virtio-fs DAX aliases selectively.
+        let cov_range = self.dev.cov_region.and_then(|c| {
+            let start = c.addr.checked_sub(RAM_BASE)? as usize / PAGE_SIZE;
+            let end = start + (c.size as usize) / PAGE_SIZE;
+            Some(start..end)
+        });
+        if let Some(range) = cov_range {
+            let filtered: Vec<usize> = pages
+                .iter()
+                .copied()
+                .filter(|p| !range.contains(p))
+                .collect();
+            self.dirty.reprotect_cold_guest_pages(&self.vm, &filtered)
+        } else {
+            self.dirty.reprotect_cold_guest_pages(&self.vm, pages)
+        }
     }
 
     pub fn step(&self) -> u64 {
@@ -877,6 +931,7 @@ impl Machine {
             }
             self.arm_single_step_if_needed()?;
 
+            self.checkpoints.guest_ran_since_sync = true;
             let exit = self.vcpu.run()?;
             let action = match exit.reason {
                 sys::HV_EXIT_REASON_CANCELED => ExitAction::Continue,
