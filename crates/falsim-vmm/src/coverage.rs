@@ -142,13 +142,16 @@ pub const HDR_EDGE_PAUSE_MODE: usize = 112;
 /// per-node state values and simultaneous cross-node state pairs into
 /// high-signal coverage features.
 pub const STATE_SLOTS: usize = 32;
-/// Bitmask (`u64`) of active semantic state slots (`bit k` set once slot `k`
-/// is written, cleared by `state_clear(k)`), allowing value `0` to be
-/// distinguished from an unset slot.
-pub const HDR_STATE_MASK: usize = 128;
+/// Per-slot active flags (`STATE_SLOTS` independent bytes at offset 128..160,
+/// `0` = inactive, `1` = active). Using one byte per slot lets multiple guest
+/// processes across C, Rust, and Python update distinct slots without sharing
+/// a mask word, and lets `state_clear` deactivate a slot with a single atomic
+/// byte store without zeroing the payload (preventing a concurrent `state_tag`
+/// from ever publishing an invented zero state).
+pub const HDR_STATE_ACTIVE: usize = 128;
 /// Base byte offset of the [`STATE_SLOTS`] little-endian `u64` semantic state
-/// values (`HDR_STATE_SLOTS + slot * 8`).
-pub const HDR_STATE_SLOTS: usize = 136;
+/// values (`HDR_STATE_SLOTS + slot * 8`, 8-byte aligned at 160..416).
+pub const HDR_STATE_SLOTS: usize = 160;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;
@@ -221,6 +224,8 @@ pub const DEFAULT_FIRE_PPM: u32 = 250_000;
 const PPM: u64 = 1_000_000;
 
 const _: () = assert!(HDR_EVENTS_USED + 4 <= MODULES_OFFSET);
+const _: () = assert!(HDR_STATE_ACTIVE + STATE_SLOTS <= HDR_STATE_SLOTS);
+const _: () = assert!(HDR_STATE_SLOTS.is_multiple_of(8));
 const _: () = assert!(HDR_STATE_SLOTS + STATE_SLOTS * 8 <= MODULES_OFFSET);
 const _: () = assert!(MODULES_OFFSET + MODULES * MODULE_SIZE == SITES_OFFSET);
 const _: () = assert!(SITES_OFFSET + SITES * SITE_SIZE == NAMES_OFFSET);
@@ -1001,7 +1006,7 @@ impl Coverage {
     /// Reads the active semantic state bitmask (`0..STATE_SLOTS`) and slot
     /// values directly from a validated raw coverage region without
     /// allocating. Returns `None` when the region header is invalid or no
-    /// semantic state slots are set (`mask == 0`).
+    /// semantic state slots are active.
     pub fn read_raw_state_slots(region: &[u8]) -> Option<(u64, [u64; STATE_SLOTS])> {
         if region.len() < CONTROL_LEN
             || u32_at(region, HDR_MAGIC) != MAGIC
@@ -1009,23 +1014,24 @@ impl Coverage {
         {
             return None;
         }
-        let valid_bits = if STATE_SLOTS == 64 {
-            u64::MAX
-        } else {
-            (1u64 << STATE_SLOTS) - 1
-        };
-        let mask = u64_at(region, HDR_STATE_MASK) & valid_bits;
-        if mask == 0 {
+        // Fast 32-byte word check skips all slot reads when no guest uses state tags.
+        let active_bytes = &region[HDR_STATE_ACTIVE..HDR_STATE_ACTIVE + STATE_SLOTS];
+        let any = u64_at(active_bytes, 0)
+            | u64_at(active_bytes, 8)
+            | u64_at(active_bytes, 16)
+            | u64_at(active_bytes, 24);
+        if any == 0 {
             return None;
         }
+        let mut mask = 0u64;
         let mut values = [0u64; STATE_SLOTS];
-        let mut rem = mask;
-        while rem != 0 {
-            let slot = rem.trailing_zeros() as usize;
-            values[slot] = u64_at(region, HDR_STATE_SLOTS + slot * 8);
-            rem &= rem - 1;
+        for (slot, &flag) in active_bytes.iter().enumerate() {
+            if flag != 0 {
+                mask |= 1u64 << slot;
+                values[slot] = u64_at(region, HDR_STATE_SLOTS + slot * 8);
+            }
         }
-        Some((mask, values))
+        (mask != 0).then_some((mask, values))
     }
 
     /// Parses only the control header, site table, event log, stats, and
@@ -2600,11 +2606,11 @@ mod tests {
         // Zero mask returns None even with valid header.
         assert_eq!(Coverage::read_raw_state_slots(&region), None);
 
-        // Slot 0 = explicit 0 (distinguishable from unset via mask bit 0),
-        // slot 3 = 0xdeadbeef, slot 31 = u64::MAX, plus high out-of-range mask
-        // bit 40 which must be masked off cleanly.
-        let mask = (1u64 << 0) | (1u64 << 3) | (1u64 << 31) | (1u64 << 40);
-        region[HDR_STATE_MASK..HDR_STATE_MASK + 8].copy_from_slice(&mask.to_le_bytes());
+        // Slot 0 = explicit 0 (distinguishable from unset via active byte 0),
+        // slot 3 = 0xdeadbeef, slot 31 = u64::MAX.
+        region[HDR_STATE_ACTIVE] = 1;
+        region[HDR_STATE_ACTIVE + 3] = 1;
+        region[HDR_STATE_ACTIVE + 31] = 1;
         region[HDR_STATE_SLOTS..HDR_STATE_SLOTS + 8].copy_from_slice(&0u64.to_le_bytes());
         region[HDR_STATE_SLOTS + 3 * 8..HDR_STATE_SLOTS + 4 * 8]
             .copy_from_slice(&0xdead_beefu64.to_le_bytes());
@@ -2616,6 +2622,11 @@ mod tests {
         assert_eq!(got_vals[0], 0);
         assert_eq!(got_vals[3], 0xdead_beef);
         assert_eq!(got_vals[31], u64::MAX);
+
+        // Clearing slot 3's active byte hides it without needing to zero its payload.
+        region[HDR_STATE_ACTIVE + 3] = 0;
+        let (got_mask2, _) = Coverage::read_raw_state_slots(&region).expect("remaining slots");
+        assert_eq!(got_mask2, (1u64 << 0) | (1u64 << 31));
 
         // Add a ready module and a probe site; parse_control skips edge arrays
         // while matching sites and stats identically.

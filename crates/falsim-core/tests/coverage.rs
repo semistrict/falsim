@@ -985,7 +985,10 @@ fn the_binary_names_its_sites() {
     let mut expect: Vec<(u8, String)> = ["loop", "phase-a", "phase-b", "phase-c", "seven"]
         .iter()
         .map(|n| (coverage::KIND_PROBE, n.to_string()))
-        .chain([(coverage::KIND_MAX, "loop".to_string())])
+        .chain([
+            (coverage::KIND_MAX, "loop".to_string()),
+            (coverage::KIND_MAX, "ops_done".to_string()),
+        ])
         .chain((0..16).map(|i| (coverage::KIND_BUGGIFY, format!("site-{i}"))))
         .collect();
     expect.sort();

@@ -1496,6 +1496,16 @@ fn cmd_explore(
             );
         }
         let want_repro = args.repro_out.is_some() || args.minimize_out.is_some();
+        if args.corpus_in.is_some()
+            || args.corpus_out.is_some()
+            || spec_file.corpus_in.is_some()
+            || spec_file.corpus_out.is_some()
+        {
+            anyhow::bail!(
+                "--corpus-in/--corpus-out (and spec corpus_in/corpus_out) are not yet supported \
+                 with --backend hotbed; run with --backend local"
+            );
+        }
         options.insert(
             "want_report_html".into(),
             serde_json::json!(args.report_html.is_some()),

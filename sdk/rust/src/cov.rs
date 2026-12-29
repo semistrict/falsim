@@ -56,8 +56,8 @@ const NOW_NS: usize = 72;
 const EVENTS_USED: usize = 80;
 /// Number of zero-exit semantic state slots in the coverage region header.
 pub const STATE_SLOTS: usize = 32;
-const STATE_MASK: usize = 128;
-const STATE_SLOTS_OFFSET: usize = 136;
+const STATE_ACTIVE_OFFSET: usize = 128;
+const STATE_SLOTS_OFFSET: usize = 160;
 const EVENTS_OFFSET: usize = 0x10000;
 const EVENT_SIZE: usize = 24;
 const EVENTS: u32 = 4096;
@@ -295,11 +295,8 @@ pub fn state_tag(slot: usize, value: u64) {
     };
     r.u64(STATE_SLOTS_OFFSET + slot * 8)
         .store(value, Ordering::Release);
-    let bit = 1u64 << slot;
-    let mask = r.u64(STATE_MASK);
-    if mask.load(Ordering::Relaxed) & bit == 0 {
-        mask.fetch_or(bit, Ordering::Release);
-    }
+    r.u8(STATE_ACTIVE_OFFSET + slot)
+        .store(1, Ordering::Release);
 }
 
 /// Convenience helper hashing a semantic state label into `state_tag(slot, ...)`.
@@ -309,7 +306,9 @@ pub fn state_tag_str(slot: usize, label: &str) {
 }
 
 /// Clears semantic state `slot` (`0..STATE_SLOTS`) so it no longer participates
-/// in cross-node state pairing until tagged again. Zero VM exits.
+/// in cross-node state pairing until tagged again. Leaves the inactive payload
+/// word untouched so a concurrent `state_tag` on the same slot can never
+/// publish an invented zero state. Zero VM exits.
 pub fn state_clear(slot: usize) {
     if slot >= STATE_SLOTS {
         return;
@@ -317,10 +316,8 @@ pub fn state_clear(slot: usize) {
     let Some(r) = region() else {
         return;
     };
-    let bit = 1u64 << slot;
-    r.u64(STATE_MASK).fetch_and(!bit, Ordering::AcqRel);
-    r.u64(STATE_SLOTS_OFFSET + slot * 8)
-        .store(0, Ordering::Relaxed);
+    r.u8(STATE_ACTIVE_OFFSET + slot)
+        .store(0, Ordering::Release);
 }
 
 /// A call site: its name, hash and kind, and its table entry once looked

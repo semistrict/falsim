@@ -213,16 +213,22 @@ class CovTest(unittest.TestCase):
         self.assertTrue(cov._tried)
         self.assertIsNone(cov._region)
 
-    def test_state_tag_and_clear_write_header_mask_and_slots(self) -> None:
+    def test_state_tag_and_clear_write_per_slot_active_bytes_and_values(self) -> None:
         m = booted_region()
         self.use(m)
+        # Simulate another process setting slot 2 concurrently; updating slot 0
+        # and slot 5 in Python must never touch slot 2's active byte.
+        m[cov.STATE_ACTIVE_OFFSET + 2] = 1
+        struct.pack_into("<Q", m, cov.STATE_SLOTS_OFFSET + 2 * 8, 0x1234)
+
         cov.state_tag(0, 0)
         cov.state_tag(5, 0xCAFEBABE)
         cov.state_tag(-1, 1)
         cov.state_tag(cov.STATE_SLOTS, 1)
 
-        mask = struct.unpack_from("<Q", m, cov.STATE_MASK)[0]
-        self.assertEqual(mask, (1 << 0) | (1 << 5))
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 0], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 2], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 5], 1)
         self.assertEqual(
             struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 0 * 8)[0], 0
         )
@@ -230,11 +236,14 @@ class CovTest(unittest.TestCase):
             struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 5 * 8)[0], 0xCAFEBABE
         )
 
+        # Clearing slot 5 deactivates only slot 5 without clobbering slot 2 or
+        # writing an invented 0 into slot 5's payload.
         cov.state_clear(5)
-        mask_after = struct.unpack_from("<Q", m, cov.STATE_MASK)[0]
-        self.assertEqual(mask_after, 1 << 0)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 0], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 2], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 5], 0)
         self.assertEqual(
-            struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 5 * 8)[0], 0
+            struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 5 * 8)[0], 0xCAFEBABE
         )
 
 

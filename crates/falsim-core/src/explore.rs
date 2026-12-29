@@ -60,7 +60,7 @@ use crate::coverage::{
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE3";
+const FRAME_MAGIC: [u8; 4] = *b"FLE4";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -573,6 +573,11 @@ struct RunResult {
     coverage: RunCoverage,
     #[serde(default)]
     trace: Option<RunTrace>,
+    /// Number of lineage steps actually applied by the worker before the run
+    /// ended (`None` for synthetic unit-test results; `Some(n)` for real
+    /// worker executions so unexecuted suffixes are never kept or forked).
+    #[serde(default)]
+    executed_steps: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -811,6 +816,18 @@ impl Sampler {
                         });
                     }
                     EdgeBuckets::Afl => {
+                        if Arc::strong_count(arc) > 1 {
+                            let has_new = counters.iter().enumerate().any(|(idx, &c)| {
+                                if c == 0 {
+                                    return false;
+                                }
+                                let b = crate::coverage::bucket(u64::from(c));
+                                arc.seen.get(idx).copied().unwrap_or(0) & b == 0
+                            });
+                            if !has_new {
+                                continue;
+                            }
+                        }
                         let st = Arc::make_mut(arc);
                         if st.seen.len() < counters.len() {
                             st.seen.resize(counters.len(), 0);
@@ -1211,6 +1228,24 @@ impl Sampler {
         Ok(())
     }
 
+    /// Lightweight semantic-state-only scan reading just the 32 per-slot
+    /// active bytes in each node's coverage header so transient state tags
+    /// (which may be cleared before run exit) are captured at `sample_ns`
+    /// cadence even while expensive SanCov edge sampling is backed off.
+    fn sample_states_only(&mut self, cluster: &Cluster) -> Result<()> {
+        let now = cluster.cluster_ns();
+        let mut active_states: Vec<(usize, u64, [u64; STATE_SLOTS])> = Vec::new();
+        cluster.visit_node_coverage_raw(|meta, region, _syscalls, _carry| {
+            if let Some(region_bytes) = region
+                && let Some((mask, vals)) = Coverage::read_raw_state_slots(region_bytes)
+            {
+                active_states.push((meta.node_idx, mask, vals));
+            }
+        })?;
+        self.record_semantic_states(&active_states, now);
+        Ok(())
+    }
+
     /// The run's features, its final buckets, each with the first time
     /// its bucket was reached: for a probe, when the event log says its
     /// count entered the bucket; for an edge, the first sample that saw it;
@@ -1603,6 +1638,7 @@ fn run_sampled(
     observer: &mut InMemoryJudgeObserver,
     sampler: &mut Sampler,
     sample_ns: Option<u64>,
+    full_sample: bool,
     until_ns: Option<u64>,
     deadline: Option<Instant>,
 ) -> Result<ClusterOutcome> {
@@ -1617,7 +1653,11 @@ fn run_sampled(
             return Ok(out);
         }
         if sample_ns.is_some() {
-            sampler.sample(cluster)?;
+            if full_sample || sampler.saw_state_slots {
+                sampler.sample(cluster)?;
+            } else {
+                sampler.sample_states_only(cluster)?;
+            }
         }
         if until_ns.is_some_and(|u| cluster.cluster_ns() >= u) {
             return Ok(out);
@@ -1978,6 +2018,7 @@ impl WarmCluster {
                     },
                     coverage: RunCoverage::default(),
                     trace: None,
+                    executed_steps: Some(0),
                 });
             }
         };
@@ -2012,13 +2053,14 @@ impl WarmCluster {
         };
         let any_edge_enabled =
             self.edge_node_mask.is_empty() || self.edge_node_mask.iter().any(|&on| on);
-        let effective_sample_ns = effective_branch_sample_ns(
+        let full_sample = effective_branch_sample_ns(
             self.always_sample,
             any_edge_enabled,
             &mut self.sancov_sampling,
             sample_ns,
             sancov_seen,
-        );
+        )
+        .is_some();
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         self.cluster.set_record_nemesis_faults(false);
         let mut trace_enabled = false;
@@ -2044,6 +2086,7 @@ impl WarmCluster {
             Ok(())
         };
         let mut outcome = None;
+        let mut executed_steps = start_idx;
         for (step_idx, (at_ns, branch)) in steps.iter().enumerate().skip(start_idx) {
             if let Some(trace_ns) = capture_trace_from_ns
                 && !trace_enabled
@@ -2066,7 +2109,8 @@ impl WarmCluster {
                         &mut self.cluster,
                         &mut observer,
                         &mut sampler,
-                        effective_sample_ns,
+                        sample_ns,
+                        full_sample,
                         Some(trace_ns),
                         deadline,
                     )?;
@@ -2086,7 +2130,8 @@ impl WarmCluster {
                     &mut self.cluster,
                     &mut observer,
                     &mut sampler,
-                    effective_sample_ns,
+                    sample_ns,
+                    full_sample,
                     Some(*at_ns),
                     deadline,
                 )?;
@@ -2131,6 +2176,7 @@ impl WarmCluster {
                 outcome = Some(timed_out);
                 break;
             }
+            executed_steps = step_idx + 1;
         }
         let outcome = match outcome {
             Some(o) => o,
@@ -2143,7 +2189,8 @@ impl WarmCluster {
                             &mut self.cluster,
                             &mut observer,
                             &mut sampler,
-                            effective_sample_ns,
+                            sample_ns,
+                            full_sample,
                             Some(trace_ns),
                             deadline,
                         )?;
@@ -2167,7 +2214,8 @@ impl WarmCluster {
                         &mut self.cluster,
                         &mut observer,
                         &mut sampler,
-                        effective_sample_ns,
+                        sample_ns,
+                        full_sample,
                         None,
                         deadline,
                     )?,
@@ -2225,7 +2273,12 @@ impl WarmCluster {
         }
         self.sancov_sampling
             .record_run_signals(&coverage.stats, coverage.saw_state_slots);
-        let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
+        let executed_len = executed_steps.min(steps.len());
+        let (seed, schedule) = executed_len
+            .checked_sub(1)
+            .and_then(|i| steps.get(i))
+            .or_else(|| steps.first())
+            .map_or((0, 0), |(_, b)| (b.seed, b.schedule));
         Ok(RunResult {
             outcome: BranchOutcome {
                 seed,
@@ -2238,7 +2291,7 @@ impl WarmCluster {
                 rewind_us,
                 pages_rewritten: stats.pages_rewritten,
                 failure_reasons,
-                depth: steps.len().saturating_sub(1),
+                depth: executed_len.saturating_sub(1),
                 lineage: Vec::new(),
                 features: coverage.features.len(),
                 new_features: 0,
@@ -2250,6 +2303,7 @@ impl WarmCluster {
             },
             coverage,
             trace,
+            executed_steps: Some(executed_len),
         })
     }
 }
@@ -3975,6 +4029,15 @@ fn hash_point_u64(node: u16, point: Point) -> u64 {
     u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+fn hash_feature_u64(feature: Feature) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"falsim-cov-feature-v1:");
+    h.update(&hash_point_u64(feature.node, feature.point).to_le_bytes());
+    h.update(&[feature.bucket]);
+    let out = h.finalize();
+    u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 /// Format version of [`PersistedCorpus`] files (`--corpus-in` / `--corpus-out`).
 pub const PERSISTED_CORPUS_VERSION: u32 = 1;
 /// Maximum portable corpus entries persisted or reloaded from one corpus file.
@@ -3994,8 +4057,8 @@ pub struct PersistedCorpusEntry {
     pub features: usize,
     #[serde(default)]
     pub new_features: usize,
-    /// Compact hashes of novel features discovered by this entry (capped at
-    /// [`MAX_PERSISTED_ENTRY_FEATURE_HASHES`]).
+    /// Compact hashes of novel `(node, point, bucket)` features discovered by
+    /// this entry (capped at [`MAX_PERSISTED_ENTRY_FEATURE_HASHES`]).
     #[serde(default)]
     pub feature_hashes: Vec<u64>,
     /// Distinct BUGGIFY site hashes discovered along this entry.
@@ -4020,82 +4083,298 @@ pub struct PersistedCorpus {
 }
 
 /// Result of pre-flight loading and validating a `--corpus-in` file against
-/// the current cluster geometry (`current_root_ns`, `current_node_count`).
+/// the current cluster geometry and fault policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LoadedSeedCorpus {
     lineages: Vec<Vec<LineageStep>>,
     dropped: usize,
 }
 
-fn branch_fault_valid_for_nodes(fault: &BranchFault, node_count: usize) -> bool {
+/// Validates and rebases one `BranchFault` against the current cluster's
+/// `node_count`, `template.nemesis`, `edge_pause_adaptive`, step/fire timing,
+/// and recovery tail (`fault_end`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal validator keeping explicit timing and policy parameters"
+)]
+fn rebase_and_validate_branch_fault(
+    fault: &BranchFault,
+    step_nemesis: bool,
+    orig_fire_ns: u64,
+    new_fire_ns: u64,
+    fault_end: u64,
+    node_count: usize,
+    nemesis: Option<&NemesisConfig>,
+    edge_pause_adaptive: bool,
+) -> Option<BranchFault> {
+    if fault_end < u64::MAX && new_fire_ns >= fault_end {
+        return None;
+    }
+    if let BranchFault::SetEdgePause { ppm, adaptive } = fault {
+        if !edge_pause_adaptive || *ppm > 1_000_000 {
+            return None;
+        }
+        return Some(BranchFault::SetEdgePause {
+            ppm: *ppm,
+            adaptive: *adaptive,
+        });
+    }
+    if !step_nemesis {
+        return None;
+    }
+    let nem = nemesis?;
+    let eligible = |n: usize| n < node_count && nem.eligible_nodes.contains(&n);
     match fault {
         BranchFault::Partition { groups } => {
-            !groups.is_empty()
-                && groups
-                    .iter()
-                    .all(|g| !g.is_empty() && g.iter().all(|&n| n < node_count))
+            if nem.partition_prob_ppm == 0 || nem.eligible_nodes.len() < 2 || groups.len() < 2 {
+                return None;
+            }
+            let mut seen = vec![false; node_count];
+            let mut groups_with_eligible = 0usize;
+            for g in groups {
+                if g.is_empty() {
+                    return None;
+                }
+                let mut has_elig = false;
+                for &n in g {
+                    if n >= node_count || seen[n] {
+                        return None;
+                    }
+                    seen[n] = true;
+                    if nem.eligible_nodes.contains(&n) {
+                        has_elig = true;
+                    }
+                }
+                if has_elig {
+                    groups_with_eligible += 1;
+                }
+            }
+            if groups_with_eligible < 2 {
+                return None;
+            }
+            Some(fault.clone())
         }
-        BranchFault::AsymmetricPartition { blocked } => blocked
-            .iter()
-            .all(|&(a, b)| a < node_count && b < node_count && a != b),
-        BranchFault::Heal | BranchFault::UnclogAll | BranchFault::SetEdgePause { .. } => true,
-        BranchFault::Pause { node }
-        | BranchFault::Resume { node }
-        | BranchFault::ClogNode { node, .. }
-        | BranchFault::Crash { node }
-        | BranchFault::Restart { node }
-        | BranchFault::StepClock { node, .. }
-        | BranchFault::SetClockDrift { node, .. } => *node < node_count,
+        BranchFault::AsymmetricPartition { blocked } => {
+            if (nem.partition_prob_ppm == 0 && nem.asymmetric_partition_prob_ppm == 0)
+                || nem.eligible_nodes.len() < 2
+                || blocked.is_empty()
+            {
+                return None;
+            }
+            if !blocked
+                .iter()
+                .all(|&(a, b)| a != b && eligible(a) && eligible(b))
+            {
+                return None;
+            }
+            Some(fault.clone())
+        }
+        BranchFault::Heal => {
+            if nem.heal_prob_ppm == 0
+                && nem.partition_prob_ppm == 0
+                && nem.asymmetric_partition_prob_ppm == 0
+                && nem.pause_prob_ppm == 0
+                && nem.clog_prob_ppm == 0
+            {
+                return None;
+            }
+            Some(BranchFault::Heal)
+        }
+        BranchFault::UnclogAll => {
+            if nem.clog_prob_ppm == 0 {
+                return None;
+            }
+            Some(BranchFault::UnclogAll)
+        }
+        BranchFault::Pause { node } => {
+            if nem.pause_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Pause { node: *node })
+        }
+        BranchFault::Resume { node } => {
+            if nem.pause_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Resume { node: *node })
+        }
+        BranchFault::ClogNode { node, until_ns } => {
+            if nem.clog_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            let dur = until_ns.checked_sub(orig_fire_ns)?;
+            if dur == 0 {
+                return None;
+            }
+            let new_until = new_fire_ns.checked_add(dur)?;
+            if fault_end < u64::MAX && new_until > fault_end {
+                return None;
+            }
+            Some(BranchFault::ClogNode {
+                node: *node,
+                until_ns: new_until,
+            })
+        }
+        BranchFault::Crash { node } => {
+            if nem.crash_prob_ppm == 0 || nem.max_crashed == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Crash { node: *node })
+        }
+        BranchFault::Restart { node } => {
+            if (nem.restart_prob_ppm == 0 && nem.crash_prob_ppm == 0) || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Restart { node: *node })
+        }
+        BranchFault::StepClock { node, delta_ns } => {
+            if nem.clock_step_prob_ppm == 0 || !eligible(*node) || *delta_ns == 0 {
+                return None;
+            }
+            let max_step = if nem.max_clock_step_ns == 0 {
+                falsim_vmm::net::DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS
+            } else {
+                nem.max_clock_step_ns
+            };
+            if *delta_ns > max_step {
+                return None;
+            }
+            Some(BranchFault::StepClock {
+                node: *node,
+                delta_ns: *delta_ns,
+            })
+        }
+        BranchFault::SetClockDrift { node, drift_ppm } => {
+            if nem.clock_drift_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            let max_drift = if nem.max_clock_drift_ppm == 0 {
+                falsim_vmm::net::DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM
+            } else {
+                nem.max_clock_drift_ppm.min(500_000)
+            };
+            if drift_ppm.unsigned_abs() > max_drift {
+                return None;
+            }
+            Some(BranchFault::SetClockDrift {
+                node: *node,
+                drift_ppm: *drift_ppm,
+            })
+        }
+        BranchFault::SetEdgePause { .. } => unreachable!("handled above"),
     }
 }
 
 /// Validates and rebases one persisted lineage onto the current cluster's
-/// `(current_root_ns, current_node_count)`. Returns `None` if the lineage is
-/// empty, non-monotonic, or references out-of-bounds nodes.
+/// `(current_root_ns, current_node_count)`, fault policy (`template`,
+/// `edge_pause_adaptive`), and recovery window (`template.fault_window.end`).
+/// Returns `None` if the lineage is empty, non-monotonic, overflows checked
+/// timing, violates the current fault/BUGGIFY/quiescence policy, or references
+/// out-of-bounds/ineligible nodes.
 fn normalize_seed_lineage(
     lineage: &[LineageStep],
     saved_root_ns: u64,
     current_root_ns: u64,
     current_node_count: usize,
+    template: &BranchConfig,
+    edge_pause_adaptive: bool,
 ) -> Option<Vec<LineageStep>> {
     if lineage.is_empty() || current_node_count == 0 {
         return None;
     }
+    let fault_end = template.fault_window.end;
     let mut prev_raw = 0u64;
+    let mut prev_rebased = current_root_ns;
+    let mut out = Vec::with_capacity(lineage.len());
     for (idx, step) in lineage.iter().enumerate() {
         if idx > 0 && step.from_ns < prev_raw {
             return None;
         }
         prev_raw = step.from_ns;
-        if !step
-            .faults
-            .iter()
-            .all(|f| branch_fault_valid_for_nodes(f, current_node_count))
-        {
+        if !template.buggify_enabled && (step.buggify || !step.force_buggify.is_empty()) {
             return None;
         }
-        if !step
-            .delayed_faults
-            .iter()
-            .all(|(_, f)| branch_fault_valid_for_nodes(f, current_node_count))
-        {
+        if template.nemesis.is_none() && step.nemesis {
             return None;
         }
-    }
-    let mut out = Vec::with_capacity(lineage.len());
-    let mut prev_ns = current_root_ns;
-    for (idx, step) in lineage.iter().enumerate() {
-        let mut s = step.clone();
-        if idx == 0 {
-            s.from_ns = current_root_ns;
+        let rebased_from = if idx == 0 {
+            current_root_ns
         } else {
-            let rel = step.from_ns.saturating_sub(saved_root_ns);
-            s.from_ns = current_root_ns.saturating_add(rel).max(prev_ns);
+            let rel = step.from_ns.checked_sub(saved_root_ns)?;
+            let shifted = current_root_ns.checked_add(rel)?;
+            if shifted < prev_rebased {
+                return None;
+            }
+            shifted
+        };
+        if fault_end < u64::MAX && rebased_from >= fault_end {
+            return None;
         }
-        prev_ns = s.from_ns;
+        let mut rebased_faults = Vec::with_capacity(step.faults.len());
+        for f in &step.faults {
+            rebased_faults.push(rebase_and_validate_branch_fault(
+                f,
+                step.nemesis,
+                step.from_ns,
+                rebased_from,
+                fault_end,
+                current_node_count,
+                template.nemesis.as_ref(),
+                edge_pause_adaptive,
+            )?);
+        }
+        let mut rebased_delayed = Vec::with_capacity(step.delayed_faults.len());
+        for (delay_ns, f) in &step.delayed_faults {
+            let orig_fire = step.from_ns.checked_add(*delay_ns)?;
+            let new_fire = rebased_from.checked_add(*delay_ns)?;
+            let rf = rebase_and_validate_branch_fault(
+                f,
+                step.nemesis,
+                orig_fire,
+                new_fire,
+                fault_end,
+                current_node_count,
+                template.nemesis.as_ref(),
+                edge_pause_adaptive,
+            )?;
+            rebased_delayed.push((*delay_ns, rf));
+        }
+        prev_rebased = rebased_from;
+        let mut s = step.clone();
+        s.from_ns = rebased_from;
+        s.faults = rebased_faults;
+        s.delayed_faults = rebased_delayed;
         out.push(s);
     }
     Some(out)
+}
+
+/// Distributes validated portable corpus seeds across shards (round-robin by
+/// rank so sibling shards never duplicate identical seed replays) and reserves
+/// room for fresh mutations when `max_branches` is bounded.
+fn select_seeds_for_shard(
+    lineages: Vec<Vec<LineageStep>>,
+    shard: Option<ExploreShard>,
+    max_branches: usize,
+) -> Vec<Vec<LineageStep>> {
+    let mut selected: Vec<Vec<LineageStep>> = match shard {
+        Some(sh) if sh.count > 1 => lineages
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| idx % sh.count == sh.index)
+            .map(|(_, lin)| lin)
+            .collect(),
+        _ => lineages,
+    };
+    if max_branches < usize::MAX {
+        let cap = if max_branches >= 2 {
+            max_branches / 2
+        } else {
+            1
+        };
+        selected.truncate(cap);
+    }
+    selected
 }
 
 impl PersistedCorpus {
@@ -4121,12 +4400,14 @@ impl PersistedCorpus {
 
     /// Loads and validates a `--corpus-in` file gracefully without failing the
     /// exploration run on missing, corrupt, unsupported-version, or stale
-    /// cluster-ID/node-count entries. Valid lineages are prioritized deepest-first
-    /// for live re-evaluation on the worker pool.
+    /// cluster-ID/node-count/fault-policy entries. Valid lineages are
+    /// prioritized deepest-first for live re-evaluation on the worker pool.
     fn load_for_explore(
         path: &Path,
         current_root_ns: u64,
         current_node_count: usize,
+        template: &BranchConfig,
+        edge_pause_adaptive: bool,
     ) -> LoadedSeedCorpus {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -4168,6 +4449,8 @@ impl PersistedCorpus {
                 corpus.root_ns,
                 current_root_ns,
                 current_node_count,
+                template,
+                edge_pause_adaptive,
             ) else {
                 dropped += 1;
                 continue;
@@ -4641,7 +4924,11 @@ impl<'a> Search<'a> {
             buggify_site_hashes: BTreeSet::new(),
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
-            pending_seeds: cfg.seed_lineages.iter().cloned().collect(),
+            pending_seeds: if cfg.mode == ExploreMode::Guided {
+                cfg.seed_lineages.iter().cloned().collect()
+            } else {
+                VecDeque::new()
+            },
             corpus_loaded: 0,
             corpus_dropped: cfg.seed_dropped,
             outcomes: Vec::new(),
@@ -4820,7 +5107,9 @@ impl<'a> Search<'a> {
         if self.out_of_budget() {
             return None;
         }
-        if let Some(lineage) = self.pending_seeds.pop_front() {
+        if self.cfg.mode == ExploreMode::Guided
+            && let Some(lineage) = self.pending_seeds.pop_front()
+        {
             self.dispatched += 1;
             return Some(Job {
                 lineage,
@@ -5874,13 +6163,22 @@ impl<'a> Search<'a> {
             mut outcome,
             coverage,
             trace: _,
+            executed_steps,
         } = result;
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
         let is_root = job.parent.is_none();
         self.completed_runs += 1;
+        let executed_lineage: Vec<LineageStep> = match executed_steps {
+            Some(n) if n < job.lineage.len() => job.lineage[..n].to_vec(),
+            _ => job.lineage.clone(),
+        };
         if job.is_seed {
-            self.corpus_loaded += 1;
+            if executed_lineage.is_empty() {
+                self.corpus_dropped += 1;
+            } else {
+                self.corpus_loaded += 1;
+            }
         }
         if is_root {
             self.root_runs += 1;
@@ -5888,7 +6186,7 @@ impl<'a> Search<'a> {
         if coverage.saw_state_slots {
             self.saw_state_slots = true;
         }
-        let fork_at = job.lineage.last().map_or(0, |s| s.from_ns);
+        let fork_at = executed_lineage.last().map_or(0, |s| s.from_ns);
         if let Some(p) = job.parent {
             for (&key, &pt_ns) in &self.corpus[p].points {
                 if pt_ns <= fork_at {
@@ -5960,19 +6258,23 @@ impl<'a> Search<'a> {
         // 4. Guest kernel `Point::Syscall` (on uninstrumented binaries with no
         //    explicit probes, states, or SanCov edges, syscalls drive full
         //    burst preemption).
+        let has_semantic_states = self.organic_point_runs.keys().any(|(_, p)| {
+            matches!(p, Point::State { .. } | Point::CrossNodeState { .. })
+        });
         let has_explicit_probes = self
             .organic_point_runs
             .keys()
             .any(|(_, p)| matches!(p, Point::Probe(_)))
             || !self.max_frontier.is_empty();
+        let has_high_signal = has_semantic_states || has_explicit_probes;
         let has_edges = self
             .organic_point_runs
             .keys()
             .any(|(_, p)| matches!(p, Point::Edge { .. }));
         let mut brand_new_point = brand_new_state
             || brand_new_probe
-            || (!has_explicit_probes && brand_new_edge)
-            || (!has_explicit_probes && !has_edges && brand_new_syscall);
+            || (!has_high_signal && brand_new_edge)
+            || (!has_high_signal && !has_edges && brand_new_syscall);
         // Track continuous max-probes per `(node, hash)` to each node's peak
         // value and earliest timestamp in this run.
         let mut run_max: BTreeMap<(u16, u64), (u64, u64)> = BTreeMap::new();
@@ -6184,8 +6486,8 @@ impl<'a> Search<'a> {
         } else {
             self.runs_since_new_point += 1;
         }
-        outcome.lineage = job.lineage.clone();
-        outcome.depth = job.lineage.len().saturating_sub(1);
+        outcome.lineage = executed_lineage.clone();
+        outcome.depth = executed_lineage.len().saturating_sub(1);
         outcome.new_features = novelty.features.len();
         outcome.at_ms = at_ms;
         // Features unseen before, or reached meaningfully earlier (at least
@@ -6245,7 +6547,9 @@ impl<'a> Search<'a> {
                     .unwrap_or(1)
                     <= 8
         });
-        if !novelty.is_empty() || rare_earlier || !max_updates.is_empty() || secondary_admits {
+        if !executed_lineage.is_empty()
+            && (!novelty.is_empty() || rare_earlier || !max_updates.is_empty() || secondary_admits)
+        {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
             let mut new_syscalls = Vec::new();
@@ -6286,7 +6590,7 @@ impl<'a> Search<'a> {
                 .features
                 .iter()
                 .take(MAX_PERSISTED_ENTRY_FEATURE_HASHES)
-                .map(|f| hash_point_u64(f.node, f.point))
+                .map(|f| hash_feature_u64(*f))
                 .collect();
             novel_feature_hashes.sort_unstable();
             novel_feature_hashes.dedup();
@@ -6363,7 +6667,7 @@ impl<'a> Search<'a> {
                 report: CorpusEntry {
                     id,
                     parent: job.parent,
-                    lineage: job.lineage.clone(),
+                    lineage: executed_lineage,
                     branch,
                     found_ms: at_ms,
                     new_features: novelty.features.len(),
@@ -6424,19 +6728,12 @@ impl<'a> Search<'a> {
     }
 
     /// Takes in a run Falsim failed to make: reported with its lineage, it
-    /// stops nothing, since the guest neither passed nor failed it. Stale
-    /// persisted seeds (`job.is_seed`) that fail re-evaluation are cleanly
-    /// dropped without failing the run or consuming branch budget.
-    fn take_error(&mut self, job: Job, error: String) -> Option<BranchOutcome> {
-        if job.is_seed {
-            self.corpus_dropped += 1;
-            self.dispatched = self.dispatched.saturating_sub(1);
-            return None;
-        }
+    /// stops nothing, since the guest neither passed nor failed it.
+    fn take_error(&mut self, job: Job, error: String) -> BranchOutcome {
         let mut outcome = BranchOutcome::errored(job.lineage, error);
         outcome.at_ms = self.started.elapsed().as_millis() as u64;
         self.outcomes.push(outcome.clone());
-        Some(outcome)
+        outcome
     }
 
     fn finish(self) -> SearchResult {
@@ -7100,7 +7397,7 @@ impl ExplorePool {
             ExploreMode::Guided => cfg.sample_ns,
             ExploreMode::Flat => None,
         };
-        let (tx, rx) = mpsc::channel::<Result<Option<BranchOutcome>>>();
+        let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
             for (wid, worker) in self.workers.iter_mut().enumerate() {
@@ -7154,7 +7451,7 @@ impl ExplorePool {
                         let res = run_out.map(|r| {
                             let mut st = search.lock().expect("explore search lock");
                             match r {
-                                Ok(r) => Some(st.take(job, r)),
+                                Ok(r) => st.take(job, r),
                                 Err(e) => st.take_error(job, e),
                             }
                         });
@@ -7168,8 +7465,7 @@ impl ExplorePool {
             drop(tx);
             for msg in rx {
                 match msg {
-                    Ok(Some(o)) => on_outcome(&o),
-                    Ok(None) => {}
+                    Ok(o) => on_outcome(&o),
                     Err(e) => {
                         let mut st = search.lock().expect("explore search lock");
                         st.failed = true;
@@ -10197,6 +10493,9 @@ pub fn explore_cluster_spec(
             opts.edge_pause_ppm
         );
     }
+    if opts.mode == ExploreMode::Flat && opts.corpus_in.is_some() {
+        bail!("--corpus-in requires --mode guided (flat mode only sweeps fresh root branches)");
+    }
     if let Some(ref html_path) = opts.report_html {
         crate::scorecard::preflight_scorecard_path(html_path)?;
     }
@@ -10338,20 +10637,32 @@ pub fn explore_cluster_spec(
             spec_dir.join(p)
         }
     };
-    let effective_corpus_in = opts
-        .corpus_in
-        .clone()
-        .or_else(|| spec.corpus_in.as_deref().map(resolve_spec_path));
+    let effective_corpus_in = if opts.mode == ExploreMode::Guided {
+        opts.corpus_in
+            .clone()
+            .or_else(|| spec.corpus_in.as_deref().map(resolve_spec_path))
+    } else {
+        None
+    };
     let effective_corpus_out = opts
         .corpus_out
         .clone()
         .or_else(|| spec.corpus_out.as_deref().map(resolve_spec_path));
     let loaded_corpus = match effective_corpus_in.as_deref() {
-        Some(path) => {
-            PersistedCorpus::load_for_explore(path, actual_root_ns, base_cfg.nodes.len())
-        }
+        Some(path) => PersistedCorpus::load_for_explore(
+            path,
+            actual_root_ns,
+            base_cfg.nodes.len(),
+            &branch_template,
+            opts.edge_pause_mode.is_adaptive(),
+        ),
         None => LoadedSeedCorpus::default(),
     };
+    let shard_seeds = select_seeds_for_shard(
+        loaded_corpus.lineages,
+        opts.shard,
+        effective_max_branches.max(1),
+    );
 
     let cfg = SearchConfig {
         mode: opts.mode,
@@ -10366,7 +10677,7 @@ pub fn explore_cluster_spec(
         wall_timeout: opts.wall_timeout,
         edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
         base_edge_pause_ppm: opts.edge_pause_ppm,
-        seed_lineages: loaded_corpus.lineages,
+        seed_lineages: shard_seeds,
         seed_dropped: loaded_corpus.dropped,
     };
     let started = Instant::now();
@@ -11411,6 +11722,7 @@ mod tests {
                 outcome: errored,
                 coverage: RunCoverage::default(),
                 trace: None,
+                executed_steps: Some(1),
             },
             forced,
             budget_cut,
@@ -11545,6 +11857,7 @@ mod tests {
                 ..RunCoverage::default()
             },
             trace: None,
+            executed_steps: None,
         }
     }
 
@@ -11876,9 +12189,7 @@ mod tests {
         let mut s = Search::new(&cfg, 0, 1, 1);
         let job = s.next_job().expect("a job");
         let lineage = job.lineage.clone();
-        let out = s
-            .take_error(job, "cluster scheduler made no progress".into())
-            .expect("non-seed error is reported");
+        let out = s.take_error(job, "cluster scheduler made no progress".into());
         assert_eq!(out.lineage, lineage);
         assert!(!out.failed());
         assert!(s.next_job().is_some());
@@ -16386,6 +16697,46 @@ mod tests {
             "brand-new semantic state / cross-node pair must preempt active SanCov edge bursts"
         );
         assert!(s.saw_state_slots);
+
+        // Opposite direction (#8273): once semantic states exist (even with
+        // zero explicit probes), brand-new SanCov edges and syscalls must NOT
+        // advance `novel_point_epoch` or cancel an active semantic state burst.
+        let epoch_after_state = s.novel_point_epoch;
+        let mut burst = None;
+        let job2 = s
+            .next_job_in_burst(0, &mut burst, FORK_BURST)
+            .expect("burst start");
+        assert!(burst.is_some());
+        let mut edge_and_syscall_noise = with_state.clone();
+        edge_and_syscall_noise.push((
+            Feature {
+                node: 0,
+                point: Point::Edge {
+                    module: 1,
+                    index: 9999,
+                },
+                bucket: 1,
+            },
+            50_000_000,
+        ));
+        edge_and_syscall_noise.push((
+            Feature {
+                node: 0,
+                point: Point::Syscall {
+                    nr: 1,
+                    outcome: 0,
+                    kind: 0,
+                    val: 42,
+                },
+                bucket: 1,
+            },
+            50_000_000,
+        ));
+        s.take(job2, result(&edge_and_syscall_noise, 100_000_000));
+        assert_eq!(
+            s.novel_point_epoch, epoch_after_state,
+            "SanCov edge and syscall noise must not preempt active semantic state bursts"
+        );
         let res = s.finish();
         assert_eq!(res.state_features, 2);
         assert_eq!(res.cross_node_state_pairs, 1);
@@ -16410,16 +16761,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
+        let permissive_template = BranchConfig {
+            fault_window: 30_000_000..u64::MAX,
+            buggify_enabled: true,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 100_000,
+                heal_prob_ppm: 100_000,
+                clog_prob_ppm: 100_000,
+                pause_prob_ppm: 100_000,
+                crash_prob_ppm: 100_000,
+                restart_prob_ppm: 100_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..BranchConfig::default()
+        };
+
         // Missing file loads cleanly as empty without dropping or failing.
         let missing = dir.join("does-not-exist.json");
-        let empty = PersistedCorpus::load_for_explore(&missing, 50_000_000, 2);
+        let empty =
+            PersistedCorpus::load_for_explore(&missing, 50_000_000, 2, &permissive_template, false);
         assert!(empty.lineages.is_empty());
         assert_eq!(empty.dropped, 0);
 
         // Corrupt JSON and unsupported version drop cleanly without failing.
         let corrupt = dir.join("corrupt.json");
         std::fs::write(&corrupt, b"{not valid json").unwrap();
-        let corrupt_res = PersistedCorpus::load_for_explore(&corrupt, 50_000_000, 2);
+        let corrupt_res =
+            PersistedCorpus::load_for_explore(&corrupt, 50_000_000, 2, &permissive_template, false);
         assert!(corrupt_res.lineages.is_empty());
         assert_eq!(corrupt_res.dropped, 1);
 
@@ -16437,24 +16808,44 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let future_res = PersistedCorpus::load_for_explore(&future, 50_000_000, 2);
+        let future_res =
+            PersistedCorpus::load_for_explore(&future, 50_000_000, 2, &permissive_template, false);
         assert!(future_res.lineages.is_empty());
         assert_eq!(future_res.dropped, 1);
 
         // Mixed valid + invalid lineages with a changed root_ns and changed
         // base_cluster_id (binary/rootfs rebuild): deeper valid entries sort
-        // first and rebase onto current_root_ns, while invalid entries (empty,
-        // non-monotonic, out-of-range node fault) drop cleanly.
-        let step = |from_ns, seed, faults: Vec<BranchFault>| LineageStep {
+        // first and rebase onto current_root_ns (including absolute ClogNode
+        // deadlines), while invalid entries drop cleanly.
+        let step = |from_ns, seed, nemesis, faults: Vec<BranchFault>| LineageStep {
             from_ns,
             seed,
             schedule: 1,
             buggify: false,
-            nemesis: false,
+            nemesis,
             force_buggify: Vec::new(),
             faults,
             delayed_faults: Vec::new(),
         };
+        let mut clog_step = step(
+            45_000_000,
+            3,
+            true,
+            vec![
+                BranchFault::Crash { node: 1 },
+                BranchFault::ClogNode {
+                    node: 0,
+                    until_ns: 65_000_000,
+                },
+            ],
+        );
+        clog_step.delayed_faults.push((
+            10_000_000,
+            BranchFault::ClogNode {
+                node: 1,
+                until_ns: 80_000_000,
+            },
+        ));
         let corpus = PersistedCorpus {
             format_version: PERSISTED_CORPUS_VERSION,
             spec_name: "demo".into(),
@@ -16464,7 +16855,7 @@ mod tests {
             buggify_sites: vec![0x1111, 0x2222],
             entries: vec![
                 PersistedCorpusEntry {
-                    lineage: vec![step(20_000_000, 1, vec![])],
+                    lineage: vec![step(20_000_000, 1, false, vec![])],
                     depth: 0,
                     features: 5,
                     new_features: 5,
@@ -16473,10 +16864,7 @@ mod tests {
                     end_ns: 100_000_000,
                 },
                 PersistedCorpusEntry {
-                    lineage: vec![
-                        step(20_000_000, 2, vec![]),
-                        step(45_000_000, 3, vec![BranchFault::Crash { node: 1 }]),
-                    ],
+                    lineage: vec![step(20_000_000, 2, true, vec![]), clog_step],
                     depth: 1,
                     features: 12,
                     new_features: 7,
@@ -16486,7 +16874,7 @@ mod tests {
                 },
                 // Invalid for a 2-node cluster: references node 2.
                 PersistedCorpusEntry {
-                    lineage: vec![step(20_000_000, 4, vec![BranchFault::Pause { node: 2 }])],
+                    lineage: vec![step(20_000_000, 4, true, vec![BranchFault::Pause { node: 2 }])],
                     depth: 2,
                     features: 20,
                     new_features: 10,
@@ -16496,7 +16884,10 @@ mod tests {
                 },
                 // Invalid: non-monotonic timestamps.
                 PersistedCorpusEntry {
-                    lineage: vec![step(50_000_000, 5, vec![]), step(30_000_000, 6, vec![])],
+                    lineage: vec![
+                        step(50_000_000, 5, false, vec![]),
+                        step(30_000_000, 6, false, vec![]),
+                    ],
                     depth: 1,
                     features: 8,
                     new_features: 2,
@@ -16511,48 +16902,226 @@ mod tests {
         let reloaded = PersistedCorpus::load(&corpus_path).unwrap();
         assert_eq!(reloaded, corpus);
 
-        let loaded = PersistedCorpus::load_for_explore(&corpus_path, 30_000_000, 2);
+        let loaded = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            50_000_000,
+            2,
+            &permissive_template,
+            false,
+        );
         assert_eq!(loaded.dropped, 2);
         assert_eq!(loaded.lineages.len(), 2);
-        // Deepest entry comes first and rebases from 20ms/45ms to 30ms/55ms.
+        // Deepest entry comes first and rebases from 20ms/45ms to 50ms/75ms,
+        // shifting immediate ClogNode (65ms -> 95ms) and delayed ClogNode
+        // (fires at 75+10=85ms, until 80ms+30ms=110ms).
         assert_eq!(loaded.lineages[0].len(), 2);
-        assert_eq!(loaded.lineages[0][0].from_ns, 30_000_000);
-        assert_eq!(loaded.lineages[0][1].from_ns, 55_000_000);
+        assert_eq!(loaded.lineages[0][0].from_ns, 50_000_000);
+        assert_eq!(loaded.lineages[0][1].from_ns, 75_000_000);
+        assert_eq!(
+            loaded.lineages[0][1].faults[1],
+            BranchFault::ClogNode {
+                node: 0,
+                until_ns: 95_000_000,
+            }
+        );
+        assert_eq!(
+            loaded.lineages[0][1].delayed_faults[0],
+            (
+                10_000_000,
+                BranchFault::ClogNode {
+                    node: 1,
+                    until_ns: 110_000_000,
+                }
+            )
+        );
         assert_eq!(loaded.lineages[1].len(), 1);
-        assert_eq!(loaded.lineages[1][0].from_ns, 30_000_000);
+        assert_eq!(loaded.lineages[1][0].from_ns, 50_000_000);
 
-        // Live Search: seeds run first, stale seed error drops cleanly without
-        // failing or consuming budget, and guided search forks immediately from
-        // the seeded frontier rather than running redundant depth-0 roots.
+        // Moving root earlier (20ms -> 10ms) shifts deadlines earlier equally.
+        let earlier = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            10_000_000,
+            2,
+            &permissive_template,
+            false,
+        );
+        assert_eq!(earlier.lineages[0][1].from_ns, 35_000_000);
+        assert_eq!(
+            earlier.lineages[0][1].faults[1],
+            BranchFault::ClogNode {
+                node: 0,
+                until_ns: 55_000_000,
+            }
+        );
+
+        // Policy & quiescence enforcement (#8266, #8267):
+        // - Without nemesis, the nemesis/crash/clog lineage is rejected.
+        let strict_template = BranchConfig {
+            fault_window: 50_000_000..100_000_000,
+            buggify_enabled: false,
+            nemesis: None,
+            ..BranchConfig::default()
+        };
+        let strict = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            50_000_000,
+            2,
+            &strict_template,
+            false,
+        );
+        assert_eq!(strict.lineages.len(), 1);
+        assert_eq!(strict.dropped, 3);
+
+        // - With quiesce at 100ms, the delayed clog until 110ms is rejected.
+        let mut quiesce_template = permissive_template.clone();
+        quiesce_template.fault_window = 50_000_000..100_000_000;
+        let quiesced = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            50_000_000,
+            2,
+            &quiesce_template,
+            false,
+        );
+        assert_eq!(quiesced.lineages.len(), 1);
+        assert_eq!(quiesced.dropped, 3);
+
+        // - Rejects BUGGIFY step when buggify_enabled=false, SetEdgePause when
+        //   edge_pause_adaptive=false, and ineligible (driver) node targets.
+        let buggify_step = vec![LineageStep {
+            from_ns: 20_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: true,
+            nemesis: false,
+            force_buggify: vec![(42, true)],
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage(&buggify_step, 20_000_000, 20_000_000, 2, &strict_template, false)
+                .is_none()
+        );
+        let ep_step = vec![LineageStep {
+            from_ns: 20_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::SetEdgePause {
+                ppm: 25_000,
+                adaptive: true,
+            }],
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage(&ep_step, 20_000_000, 20_000_000, 2, &permissive_template, false)
+                .is_none()
+        );
+        assert!(
+            normalize_seed_lineage(&ep_step, 20_000_000, 20_000_000, 2, &permissive_template, true)
+                .is_some()
+        );
+        let mut driver_template = permissive_template.clone();
+        driver_template.nemesis.as_mut().unwrap().eligible_nodes = vec![0];
+        let hit_driver = vec![step(
+            20_000_000,
+            1,
+            true,
+            vec![BranchFault::Crash { node: 1 }],
+        )];
+        assert!(
+            normalize_seed_lineage(&hit_driver, 20_000_000, 20_000_000, 2, &driver_template, false)
+                .is_none()
+        );
+
+        // Live Search:
+        // - Flat mode ignores seed_lineages and runs fresh roots only (#8269).
+        let mut flat_cfg = config(ExploreMode::Flat);
+        flat_cfg.max_branches = 2;
+        flat_cfg.seed_lineages = loaded.lineages.clone();
+        let mut flat_s = Search::new(&flat_cfg, 50_000_000, 1, 2);
+        let fj0 = flat_s.next_job().expect("flat job");
+        assert!(!fj0.is_seed);
+        assert_eq!(fj0.lineage.len(), 1);
+        assert_eq!(fj0.lineage[0].seed, flat_cfg.base_seed + 1);
+
+        // - Guided mode runs seeds first, truncates unexecuted seed suffix
+        //   (#8268), keeps operational worker errors visible (#8272), and forks
+        //   immediately from the seeded frontier.
         let mut cfg = config(ExploreMode::Guided);
-        cfg.max_branches = 3;
+        cfg.max_branches = 4;
         cfg.seed_lineages = loaded.lineages;
         cfg.seed_dropped = loaded.dropped;
-        let mut s = Search::new(&cfg, 30_000_000, 4, 2);
+        let mut s = Search::new(&cfg, 50_000_000, 4, 2);
 
+        // Seed 0 has 2 steps (50ms, 75ms), but the rebuilt guest completed at
+        // 60ms after only executing step 0 (`executed_steps = Some(1)`).
         let j_seed0 = s.next_job().expect("deepest seed first");
         assert!(j_seed0.is_seed);
         assert_eq!(j_seed0.lineage.len(), 2);
-        s.take(j_seed0, result(&[(feature(1), 55_000_000)], 100_000_000));
+        let mut partial = result(&[(feature(1), 55_000_000)], 60_000_000);
+        partial.executed_steps = Some(1);
+        let out0 = s.take(j_seed0, partial);
+        assert_eq!(out0.lineage.len(), 1, "unexecuted suffix must be truncated");
+        assert_eq!(out0.depth, 0);
+        assert_eq!(s.corpus[0].report.lineage.len(), 1);
 
-        // Simulate stale seed 1 failing worker re-evaluation: dropped cleanly,
-        // no error outcome emitted, budget refunded.
+        // Operational worker error on seed 1 stays visible (not silently dropped).
         let j_seed1 = s.next_job().expect("second seed");
         assert!(j_seed1.is_seed);
-        assert!(s.take_error(j_seed1, "stale lineage incompatible".into()).is_none());
+        let err_out = s.take_error(j_seed1, "coverage read I/O failure".into());
+        assert!(err_out.error.is_some());
 
-        // Next job skips `first_wave` fresh roots and immediately forks the
-        // seeded depth-1 frontier!
+        // Next job skips `first_wave` fresh roots and forks the seeded entry at
+        // a valid timestamp <= 60ms (never 75ms!).
         let j_fork = s.next_job().expect("fork from seeded frontier");
         assert!(!j_fork.is_seed);
         assert_eq!(j_fork.parent, Some(0));
-        s.take(j_fork, result(&[(feature(2), 70_000_000)], 100_000_000));
+        assert!(
+            j_fork.lineage.last().unwrap().from_ns <= 60_000_000,
+            "fork must not inherit unexecuted 75ms step: {:?}",
+            j_fork.lineage
+        );
+        s.take(j_fork, result(&[(feature(2), 58_000_000)], 60_000_000));
 
         let res = s.finish();
         assert_eq!(res.corpus_loaded, 1);
-        assert_eq!(res.corpus_dropped, 3);
-        assert!(res.outcomes.iter().all(|o| o.error.is_none()));
+        assert_eq!(res.corpus_dropped, 2);
+        assert_eq!(res.outcomes.iter().filter(|o| o.error.is_some()).count(), 1);
         assert_eq!(res.persisted_entries.len(), 2);
+
+        // Shard distribution & budget reservation (#8278):
+        let eight_seeds: Vec<Vec<LineageStep>> = (0..8u64)
+            .map(|i| vec![step(50_000_000, 100 + i, false, vec![])])
+            .collect();
+        let mut seen_across_shards = HashSet::new();
+        for idx in 0..4 {
+            let sh = ExploreShard::new(idx, 4).unwrap();
+            let picked = select_seeds_for_shard(eight_seeds.clone(), Some(sh), 8);
+            assert_eq!(picked.len(), 2, "each of 4 shards gets 2 distinct seeds");
+            for lin in picked {
+                assert!(seen_across_shards.insert(lin[0].seed));
+            }
+        }
+        assert_eq!(seen_across_shards.len(), 8);
+        // Budget reservation caps seeds to `max_branches / 2` so new mutations
+        // always run.
+        let capped = select_seeds_for_shard(eight_seeds, None, 6);
+        assert_eq!(capped.len(), 3);
+
+        // Bucket-sensitive persisted `feature_hashes` (#8279):
+        let f_b1 = Feature {
+            node: 0,
+            point: Point::Probe(7),
+            bucket: 1,
+        };
+        let f_b2 = Feature {
+            node: 0,
+            point: Point::Probe(7),
+            bucket: 2,
+        };
+        assert_ne!(hash_feature_u64(f_b1), hash_feature_u64(f_b2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16690,6 +17259,20 @@ mod tests {
             // Simulate node crash + reboot (`vm_gen` 1 -> 2) with carry.
             let mut carry = Coverage::default();
             carry.edges.insert(0xaa, child_counters.clone());
+            // Refolding identical carry on a shared fork sampler (as happens
+            // when rewind increments `carry_gen`) must NOT trigger `Arc::make_mut`
+            // in either Presence or Afl mode (#8276).
+            let mut carry_shared = fork_sampler.clone();
+            let carry_ptr = Arc::as_ptr(&carry_shared.edge_modules[&(0, 0xaa)]);
+            assert_eq!(Arc::strong_count(&carry_shared.edge_modules[&(0, 0xaa)]), 2);
+            carry_shared.fold_carry(0, &carry, 35_000_000);
+            assert_eq!(
+                Arc::as_ptr(&carry_shared.edge_modules[&(0, 0xaa)]),
+                carry_ptr,
+                "unchanged carry fold on shared fork sampler must not copy ModuleEdgeState"
+            );
+            drop(carry_shared);
+
             fork_sampler.fold_carry(0, &carry, 40_000_000);
             let mut post_reboot = vec![0u8; 4096];
             // Same live counter value `1` on idx 0 after reboot adds to carry `1` -> total `2`!

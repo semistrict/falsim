@@ -233,8 +233,8 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_COV_NOW_NS 72
 #define FALSIM_COV_EVENTS_USED 80
 #define FALSIM_COV_STATE_SLOTS 32u
-#define FALSIM_COV_STATE_MASK 128u
-#define FALSIM_COV_STATE_SLOTS_OFFSET 136u
+#define FALSIM_COV_STATE_ACTIVE 128u
+#define FALSIM_COV_STATE_SLOTS_OFFSET 160u
 #define FALSIM_COV_EVENTS_OFFSET 0x10000u
 #define FALSIM_COV_EVENT_SIZE 24u
 #define FALSIM_COV_EVENTS 4096u
@@ -613,15 +613,13 @@ static inline void falsim_state_tag(unsigned slot, uint64_t value)
 		return;
 	__atomic_store_n(falsim_cov_u64(cov, FALSIM_COV_STATE_SLOTS_OFFSET + slot * 8u), value,
 			 __ATOMIC_RELEASE);
-	uint64_t bit = 1ull << slot;
-	uint64_t *mask = falsim_cov_u64(cov, FALSIM_COV_STATE_MASK);
-
-	if ((__atomic_load_n(mask, __ATOMIC_RELAXED) & bit) == 0)
-		__atomic_fetch_or(mask, bit, __ATOMIC_RELEASE);
+	__atomic_store_n(cov + FALSIM_COV_STATE_ACTIVE + slot, (unsigned char)1u, __ATOMIC_RELEASE);
 }
 
 /*
- * Clears semantic state `slot` (0..FALSIM_COV_STATE_SLOTS). Zero VM exits.
+ * Clears semantic state `slot` (0..FALSIM_COV_STATE_SLOTS) by clearing only its
+ * per-slot active byte (leaving the inactive payload untouched so concurrent
+ * writers never publish an invented zero state). Zero VM exits.
  */
 static inline void falsim_state_clear(unsigned slot)
 {
@@ -631,11 +629,7 @@ static inline void falsim_state_clear(unsigned slot)
 
 	if (!cov)
 		return;
-	uint64_t bit = 1ull << slot;
-
-	__atomic_fetch_and(falsim_cov_u64(cov, FALSIM_COV_STATE_MASK), ~bit, __ATOMIC_ACQ_REL);
-	__atomic_store_n(falsim_cov_u64(cov, FALSIM_COV_STATE_SLOTS_OFFSET + slot * 8u), 0ull,
-			 __ATOMIC_RELAXED);
+	__atomic_store_n(cov + FALSIM_COV_STATE_ACTIVE + slot, (unsigned char)0u, __ATOMIC_RELEASE);
 }
 
 #define FALSIM_STATE_TAG(slot, val) falsim_state_tag((unsigned)(slot), (uint64_t)(val))

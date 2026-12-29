@@ -2496,6 +2496,11 @@ class Cluster:
             backend if backend is not None else getattr(self, "_backend", None)
         )
         if effective_backend == "hotbed":
+            if corpus_in is not None or corpus_out is not None:
+                raise ClusterError(
+                    "corpus_in and corpus_out are not yet supported with backend='hotbed'; "
+                    "use backend='local'"
+                )
             req_payload = self.to_explore_request(
                 spec_path,
                 mode=mode,
@@ -2542,6 +2547,15 @@ class Cluster:
             hb = HotbedBackend(
                 hotbed_url if hotbed_url is not None else getattr(self, "_hotbed_url", None)
             )
+            spec_dict = req_payload.get("spec")
+            if isinstance(spec_dict, dict) and (
+                spec_dict.get("corpus_in") is not None
+                or spec_dict.get("corpus_out") is not None
+            ):
+                raise ClusterError(
+                    "spec corpus_in and corpus_out are not yet supported with backend='hotbed'; "
+                    "use backend='local'"
+                )
             return await hb.explore(
                 req_payload["spec"],
                 req_payload["options"],
