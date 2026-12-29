@@ -328,6 +328,10 @@ def plan_steps(
             Step("test_test_weakening", (sys.executable, "-m", "unittest", "-v", "tools/test_test_weakening.py")),
         ),
         (
+            {"tools/package-npm.mjs", "tools/package-npm.test.mjs"},
+            Step("package-npm.test", ("node", "--test", "tools/package-npm.test.mjs")),
+        ),
+        (
             {"tools/setup-worktree.mjs", "tools/setup-worktree.test.mjs", "t3.json"},
             Step("setup-worktree.test", ("node", "--test", "tools/setup-worktree.test.mjs")),
         ),

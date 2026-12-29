@@ -1,13 +1,47 @@
 #!/usr/bin/env python3
-"""Set the release version across VERSION, Cargo manifests, Python SDK, UI, and npm."""
+"""Set the release version across VERSION, Cargo manifests, Python SDK, UI, and npm.
+
+Pass --npm to bump only the TypeScript SDK, Web UI, and npm launcher manifests
+without changing VERSION or native Rust/Python manifests (for fast npm-v* releases).
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import re
 import subprocess
-import sys
+
+TS_MANIFESTS = (
+    "npm/falsim/package.json",
+    "ui/package.json",
+    "sdk/ts/guest/package.json",
+    "sdk/ts/sdk/package.json",
+)
+
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def _semver_key(raw: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    m = SEMVER_RE.fullmatch(raw.strip())
+    if not m:
+        raise SystemExit(f"invalid SemVer version: {raw!r}")
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre_raw = m.group(4)
+    if not pre_raw:
+        return (major, minor, patch, 1, ())
+    parts: list[tuple[int, int | str]] = []
+    for ident in pre_raw.split("."):
+        if ident.isdigit():
+            parts.append((0, int(ident)))
+        else:
+            parts.append((1, ident))
+    return (major, minor, patch, 0, tuple(parts))
 
 
 def replace_once(path: pathlib.Path, pattern: str, replacement: str) -> None:
@@ -18,12 +52,45 @@ def replace_once(path: pathlib.Path, pattern: str, replacement: str) -> None:
     path.write_text(new_text, encoding="utf-8")
 
 
-def main() -> None:
-    if len(sys.argv) != 2 or not sys.argv[1].strip():
-        raise SystemExit("usage: tools/set-version <version>")
+def update_ts_manifests(root: pathlib.Path, version: str) -> None:
+    for rel in TS_MANIFESTS:
+        path = root / rel
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["version"] = version
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    version = sys.argv[1].strip()
-    root = pathlib.Path(__file__).resolve().parent.parent
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--npm",
+        action="store_true",
+        help="Bump only npm/falsim, ui, and sdk/ts manifests (leaves VERSION and Cargo untouched)",
+    )
+    parser.add_argument(
+        "--root",
+        default="",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("version", help="SemVer version to set (e.g. 0.3.1)")
+    args = parser.parse_args(argv)
+
+    version = args.version.strip()
+    target_key = _semver_key(version)
+    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
+
+    if args.npm:
+        native_version = (root / "VERSION").read_text(encoding="utf-8").strip()
+        if target_key < _semver_key(native_version):
+            raise SystemExit(
+                f"npm version {version} cannot be older than native VERSION ({native_version})"
+            )
+        update_ts_manifests(root, version)
+        print(
+            f"Updated npm/TS version to {version} "
+            f"(native binaries remain at v{native_version}; push tag npm-v{version} to publish)"
+        )
+        return
 
     (root / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     replace_once(root / "Cargo.toml", r'^version = "[^"]+"', f'version = "{version}"')
@@ -52,16 +119,7 @@ def main() -> None:
         )
         crate_toml.write_text(new_text, encoding="utf-8")
 
-    for rel in (
-        "npm/falsim/package.json",
-        "ui/package.json",
-        "sdk/ts/guest/package.json",
-        "sdk/ts/sdk/package.json",
-    ):
-        path = root / rel
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["version"] = version
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    update_ts_manifests(root, version)
 
     subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
     subprocess.run(

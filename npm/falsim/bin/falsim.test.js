@@ -14,6 +14,8 @@ const {
   findExtractedRoot,
   isWorkloadFileArg,
   parseUiArgs,
+  resolveReleasePaths,
+  resolveReleaseTag,
 } = require("./falsim.js");
 
 const tempDirs = [];
@@ -128,4 +130,48 @@ test("isWorkloadFileArg recognizes TypeScript and JavaScript workload files", ()
   assert.equal(isWorkloadFileArg("--image"), false);
   assert.equal(isWorkloadFileArg("compose.yaml"), false);
   assert.equal(isWorkloadFileArg(undefined), false);
+});
+
+test("resolveReleaseTag falls back to pkg version and validates checksums releaseTag", () => {
+  assert.equal(resolveReleaseTag("0.3.0", {}), "v0.3.0");
+  assert.equal(resolveReleaseTag("0.3.0", { releaseTag: null }), "v0.3.0");
+  assert.equal(resolveReleaseTag("0.3.1", { releaseTag: "v0.3.0" }), "v0.3.0");
+  assert.equal(resolveReleaseTag("0.3.1", { releaseTag: " v0.3.0-rc.1 " }), "v0.3.0-rc.1");
+
+  for (const bad of ["", "  ", "../v0.3.0", "v0.3.0/../x", "sha-1234567890ab", "npm-v0.3.1", 123]) {
+    assert.throws(
+      () => resolveReleaseTag("0.3.1", { releaseTag: bad }),
+      /invalid releaseTag/,
+      `expected failure for ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test("resolveReleasePaths reuses releaseTag for cache directory and download URL", () => {
+  const sha = "a".repeat(64);
+  const paths = resolveReleasePaths(PLATFORMS["darwin-arm64"], "darwin-arm64", {
+    pkgVersion: "0.3.1",
+    checksumMeta: {
+      releaseTag: "v0.3.0",
+      "falsim-aarch64-darwin.tar.gz": sha,
+    },
+    env: { FALSIM_CACHE_DIR: "/cache/falsim" },
+  });
+  assert.equal(paths.releaseTag, "v0.3.0");
+  assert.equal(paths.installDir, path.join("/cache/falsim", "releases", "v0.3.0", "darwin-arm64"));
+  assert.equal(
+    paths.url,
+    "https://github.com/semistrict/falsim/releases/download/v0.3.0/falsim-aarch64-darwin.tar.gz",
+  );
+  assert.equal(paths.expectedSha256, sha);
+
+  const customUrl = resolveReleasePaths(PLATFORMS["linux-x64"], "linux-x64", {
+    pkgVersion: "0.3.1",
+    checksumMeta: { releaseTag: "v0.3.0" },
+    env: {
+      FALSIM_CACHE_DIR: "/cache/falsim",
+      FALSIM_RELEASE_BASE_URL: "https://mirror.example/falsim/",
+    },
+  });
+  assert.equal(customUrl.url, "https://mirror.example/falsim/falsim-x86_64-linux.tar.gz");
 });
