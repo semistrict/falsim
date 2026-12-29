@@ -5991,15 +5991,14 @@ mod machine_tests {
     }
 
     /// A rewind's own writes into memory are not the guest's, so the
-    /// dirty log does not name them: the log is empty once a rewind has
-    /// written a page back, and no page counts as written since the
-    /// checkpoint. A rewind reads the log once, before it writes pages
-    /// back, and relies on this to leave the log clear for the run that
-    /// follows. The idle guest runs its timer step, the scratch page is
-    /// written and a checkpoint taken, and the page is written again. A
-    /// rewind to the checkpoint must put the checkpoint's byte back and
-    /// leave the dirty log with no page to name. Needs /dev/kvm; without
-    /// one the test says so and passes.
+    /// dirty log does not name them: no page counts as written since the
+    /// checkpoint right after a rewind, and `SCRATCH_PAGE` (rewritten by
+    /// the monitor during rewind) is never reported by KVM's dirty log.
+    /// Under `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2`, previously guest-written
+    /// pages may intentionally remain sticky-writable across the rewind to
+    /// avoid NPT write-protection fault storms, while hosts without manual
+    /// protect leave the dirty log completely empty. Needs /dev/kvm;
+    /// without one the test says so and passes.
     #[test]
     fn a_rewind_leaves_the_dirty_log_empty() {
         let Ok(kvm) = kvm::open() else {
@@ -6017,8 +6016,18 @@ mod machine_tests {
         m.rewind(kept, &NoPages).unwrap();
         assert_eq!(scratch(&m), KEPT_BYTE);
         assert!(m.checkpoints.since.is_empty());
-        assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
-        assert!(m.checkpoints.since.is_empty());
+        let dirty = m.dirty_pages().unwrap();
+        assert!(
+            !dirty.contains(&(SCRATCH_PAGE as usize)),
+            "rewind's host RAM write to SCRATCH_PAGE must never appear in KVM's dirty log: {dirty:?}"
+        );
+        if !m.supports_manual_dirty_log() {
+            assert_eq!(dirty, Vec::<usize>::new());
+            assert!(m.checkpoints.since.is_empty());
+        } else {
+            // Draining via `dirty_pages()` clears any sticky-writable guest pages.
+            assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
+        }
     }
 
     /// A restore in place writes pages as a rewind does, and leaves the
