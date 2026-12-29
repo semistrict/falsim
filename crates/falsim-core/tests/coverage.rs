@@ -177,9 +177,9 @@ fn node_coverage(c: &Cluster) -> Coverage {
 }
 
 /// A probe is a store, not an exit: a hundred thousand of them make exactly
-/// the steps one makes, and every one is counted. The one exit probing costs
-/// is the file event of a process's first open of `/dev/falsim-cov`, which
-/// the same program without probes does not make.
+/// the steps one makes, and every one is counted. Opening `/dev/falsim-cov`
+/// is buffered when `TRACE_FLAG_BUFFER_EVENTS` is active (zero extra exits)
+/// or costs a file-open exit on legacy kernels.
 #[test]
 fn probes_make_no_exits_and_are_all_counted() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
@@ -203,7 +203,13 @@ fn probes_make_no_exits_and_are_all_counted() {
 
     assert_eq!(probed_out.nodes[0].steps, once_out.nodes[0].steps);
     assert_eq!(probed_out.cluster_ns, once_out.cluster_ns);
-    assert!(probed_out.nodes[0].steps > plain_out.nodes[0].steps);
+    assert!(
+        probed_out.nodes[0].steps >= plain_out.nodes[0].steps
+            && probed_out.nodes[0].steps <= plain_out.nodes[0].steps + 2,
+        "probed steps ({}) should match plain ({}) within buffered/unbuffered open cost",
+        probed_out.nodes[0].steps,
+        plain_out.nodes[0].steps
+    );
 
     let cov = node_coverage(&probed);
     assert_eq!(
