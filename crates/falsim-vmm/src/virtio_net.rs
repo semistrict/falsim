@@ -783,12 +783,12 @@ fn parse_ipv4_tcp_gso(frame: &[u8]) -> Option<Tso4Meta> {
 
 fn ones_complement_sum(data: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, rem) = data.as_chunks::<2>();
+    for &c in chunks {
+        sum += u32::from(u16::from_be_bytes(c));
     }
-    if let Some(&rem) = chunks.remainder().first() {
-        sum += u32::from(rem) << 8;
+    if let Some(&b) = rem.first() {
+        sum += u32::from(b) << 8;
     }
     sum
 }
