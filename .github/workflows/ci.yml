@@ -73,6 +73,7 @@ jobs:
               - 'tsconfig.base.json'
               - 'vite.config.ts'
               - 'tools/package-npm.mjs'
+              - 'tools/package-npm.test.mjs'
               - 'tools/stage-ts-sdk.mjs'
               - 'VERSION'
               - '.github/workflows/ci.yml'
@@ -87,6 +88,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'tools/publish_release.py'
               - 'tools/test_publish_release.py'
+              - 'tools/set-version'
 
   # Runs on every pull request and push, including docs-only edits.
   prose-lint:
@@ -800,7 +802,7 @@ jobs:
 
       - name: Test npm launcher and package staging
         run: |
-          node --test npm/falsim/bin/falsim.test.js
+          node --test npm/falsim/bin/falsim.test.js tools/package-npm.test.mjs
           node tools/package-npm.mjs --skip-ui-build --allow-empty-checksums
 
   python-sdk:

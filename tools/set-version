@@ -1,13 +1,41 @@
 #!/usr/bin/env python3
-"""Set the release version across VERSION, Cargo manifests, Python SDK, UI, and npm."""
+"""Set release versions across VERSION/Cargo/Python and npm/UI/TypeScript manifests.
+
+Versions for the Rust crates (VERSION + Cargo + Python SDK) and the npm package
+(npm/falsim + ui + sdk/ts) are decoupled:
+  - tools/set-version <version>         Bump both Rust/Python and npm/TS manifests.
+  - tools/set-version --npm <version>   Bump only npm/TS manifests (reuses previous
+                                        native binaries when tagging v<version>).
+  - tools/set-version --rust <version>  Bump only VERSION, Cargo, and Python SDK.
+"""
 
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import re
 import subprocess
-import sys
+
+TS_MANIFESTS = (
+    "npm/falsim/package.json",
+    "ui/package.json",
+    "sdk/ts/guest/package.json",
+    "sdk/ts/sdk/package.json",
+)
+
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def validate_semver(raw: str) -> str:
+    val = raw.strip()
+    if not SEMVER_RE.fullmatch(val):
+        raise SystemExit(f"invalid SemVer version: {raw!r}")
+    return val
 
 
 def replace_once(path: pathlib.Path, pattern: str, replacement: str) -> None:
@@ -18,13 +46,15 @@ def replace_once(path: pathlib.Path, pattern: str, replacement: str) -> None:
     path.write_text(new_text, encoding="utf-8")
 
 
-def main() -> None:
-    if len(sys.argv) != 2 or not sys.argv[1].strip():
-        raise SystemExit("usage: tools/set-version <version>")
+def update_ts_manifests(root: pathlib.Path, version: str) -> None:
+    for rel in TS_MANIFESTS:
+        path = root / rel
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["version"] = version
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    version = sys.argv[1].strip()
-    root = pathlib.Path(__file__).resolve().parent.parent
 
+def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool = True) -> None:
     (root / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     replace_once(root / "Cargo.toml", r'^version = "[^"]+"', f'version = "{version}"')
     replace_once(
@@ -52,28 +82,53 @@ def main() -> None:
         )
         crate_toml.write_text(new_text, encoding="utf-8")
 
-    for rel in (
-        "npm/falsim/package.json",
-        "ui/package.json",
-        "sdk/ts/guest/package.json",
-        "sdk/ts/sdk/package.json",
-    ):
-        path = root / rel
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["version"] = version
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if run_cargo:
+        subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
+        subprocess.run(
+            ["cargo", "update", "--workspace", "--quiet"],
+            cwd=root / "crates" / "falsim-init",
+            check=True,
+        )
+        subprocess.run(
+            ["cargo", "update", "--workspace", "--quiet"],
+            cwd=root / "crates" / "falsim-swcount",
+            check=True,
+        )
 
-    subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
-    subprocess.run(
-        ["cargo", "update", "--workspace", "--quiet"],
-        cwd=root / "crates" / "falsim-init",
-        check=True,
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--npm",
+        action="store_true",
+        help="Bump only npm/falsim, ui, and sdk/ts manifests (leaves VERSION and Cargo untouched)",
     )
-    subprocess.run(
-        ["cargo", "update", "--workspace", "--quiet"],
-        cwd=root / "crates" / "falsim-swcount",
-        check=True,
+    scope.add_argument(
+        "--rust",
+        action="store_true",
+        help="Bump only VERSION, Cargo manifests/lockfiles, and sdk/python (leaves npm/TS untouched)",
     )
+    parser.add_argument("--root", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--no-cargo", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("version", help="SemVer version to set (e.g. 0.3.1)")
+    args = parser.parse_args(argv)
+
+    version = validate_semver(args.version)
+    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
+
+    if args.npm:
+        update_ts_manifests(root, version)
+        print(f"Updated npm/TS version to {version} (tag with v{version} to publish)")
+        return
+
+    if args.rust:
+        update_rust_manifests(root, version, run_cargo=not args.no_cargo)
+        print(f"Updated Rust/Python version to {version} (tag with v{version} to publish)")
+        return
+
+    update_rust_manifests(root, version, run_cargo=not args.no_cargo)
+    update_ts_manifests(root, version)
     print(f"Updated release version to {version}")
 
 

@@ -270,17 +270,50 @@ function resolveSrvxBin() {
   }
 }
 
-async function ensureReleaseInstalled(target, key) {
-  const version = pkg.version;
-  const installDir = path.join(cacheBaseDir(), "releases", `v${version}`, key);
+const RELEASE_TAG_RE = /^v[0-9][A-Za-z0-9._+-]*$/;
+
+function resolveReleaseTag(pkgVersion, checksumMeta = checksums) {
+  if (
+    checksumMeta &&
+    Object.prototype.hasOwnProperty.call(checksumMeta, "releaseTag") &&
+    checksumMeta.releaseTag !== undefined &&
+    checksumMeta.releaseTag !== null
+  ) {
+    if (typeof checksumMeta.releaseTag !== "string") {
+      throw new Error(
+        `invalid releaseTag in package metadata: ${JSON.stringify(checksumMeta.releaseTag)}`,
+      );
+    }
+    const raw = checksumMeta.releaseTag.trim();
+    if (!RELEASE_TAG_RE.test(raw) || raw.includes("..")) {
+      throw new Error(`invalid releaseTag in package metadata: ${raw}`);
+    }
+    return raw;
+  }
+  return `v${pkgVersion}`;
+}
+
+function resolveReleasePaths(target, key, opts = {}) {
+  const pkgVersion = opts.pkgVersion ?? pkg.version;
+  const checksumMeta = opts.checksumMeta ?? checksums;
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const homedir = opts.homedir ?? os.homedir();
+  const releaseTag = resolveReleaseTag(pkgVersion, checksumMeta);
+  const installDir = path.join(cacheBaseDir(env, platform, homedir), "releases", releaseTag, key);
   const binPath = path.join(installDir, "bin", "falsim");
+  const baseUrl =
+    env.FALSIM_RELEASE_BASE_URL ||
+    `https://github.com/semistrict/falsim/releases/download/${releaseTag}`;
+  const url = `${baseUrl.replace(/\/+$/, "")}/${target.archive}`;
+  const expectedSha256 = (checksumMeta && checksumMeta[target.archive]) || "";
+  return { releaseTag, installDir, binPath, url, expectedSha256 };
+}
+
+async function ensureReleaseInstalled(target, key) {
+  const { installDir, binPath, url, expectedSha256 } = resolveReleasePaths(target, key);
 
   if (!fs.existsSync(binPath)) {
-    const baseUrl =
-      process.env.FALSIM_RELEASE_BASE_URL ||
-      `https://github.com/semistrict/falsim/releases/download/v${version}`;
-    const url = `${baseUrl.replace(/\/+$/, "")}/${target.archive}`;
-    const expectedSha256 = checksums[target.archive] || "";
     if (!expectedSha256 && !process.env.FALSIM_RELEASE_BASE_URL) {
       throw new Error(`missing SHA-256 checksum for ${target.archive} in package metadata`);
     }
@@ -476,4 +509,6 @@ module.exports = {
   findExtractedRoot,
   isWorkloadFileArg,
   parseUiArgs,
+  resolveReleasePaths,
+  resolveReleaseTag,
 };

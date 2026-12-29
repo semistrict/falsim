@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Plan, stage, publish, and prune Falsim GitHub Releases.
+"""Plan, stage, publish, and prune Falsim GitHub and npm Releases.
 
 Supports two modes sharing one asset layout and SHA-256 verification format:
-  - release:  full Linux (x86_64, aarch64), debug symbols, and macOS (aarch64)
-              versioned release tagged v<VERSION> (marked latest, triggers npm).
+  - release:  versioned release tagged v<VERSION> (or v<NPM_VERSION> when Rust
+              and npm versions are decoupled). Automatically compares HEAD
+              against the latest published full native release; when no native
+              binary, kernel/initrd, Nix, or protobuf files changed, skips
+              Linux/macOS builds and points the release and npm package at the
+              previous release's verified binaries.
   - snapshot: Linux (x86_64, aarch64) immutable prerelease tagged sha-<12>
               published automatically on pushes to main (never marked latest).
 """
@@ -28,9 +32,55 @@ DEFAULT_KEEP_MIN = 50
 DEFAULT_KEEP_DAYS = 60
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 SHA_TAG_RE = re.compile(r"^sha-[0-9a-f]{12}$")
 VERSION_TAG_RE = re.compile(r"^v[0-9]")
 SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+# Paths that affect the prebuilt Linux/macOS binaries, guest kernel/initrd, or
+# gRPC wire protocol. Changes under these paths since the latest published
+# native release trigger a full native build; pure version bumps in Cargo
+# manifests/lockfiles and VERSION are recognized and do not force a rebuild.
+NATIVE_PATH_EXACT = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        "clippy.toml",
+        "VERSION",
+        "flake.nix",
+        "flake.lock",
+        "tools/bundle-darwin-release.sh",
+        "tools/darwin-launcher.sh",
+    }
+)
+NATIVE_PATH_PREFIXES = (
+    "crates/",
+    "guest/",
+    "proto/",
+    "sdk/c/",
+    "sdk/sh/",
+    "nix/",
+)
+VERSION_BUMP_CARGO_TOMLS = frozenset(
+    {
+        "Cargo.toml",
+        "crates/falsim-init/Cargo.toml",
+        "crates/falsim-swcount/Cargo.toml",
+    }
+)
+VERSION_BUMP_CARGO_LOCKS = frozenset(
+    {
+        "Cargo.lock",
+        "crates/falsim-init/Cargo.lock",
+        "crates/falsim-swcount/Cargo.lock",
+    }
+)
+CRATE_CARGO_TOML_RE = re.compile(r"^crates/[A-Za-z0-9_-]+/Cargo\.toml$")
 
 SNAPSHOT_ASSETS = (
     "falsim-x86_64-linux.tar.gz",
@@ -87,6 +137,23 @@ def expected_assets(mode: str) -> tuple[str, ...]:
     raise ValueError(f"unsupported mode: {mode!r}")
 
 
+def semver_key(raw: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    m = SEMVER_RE.fullmatch(raw.strip())
+    if not m:
+        raise ValueError(f"invalid SemVer version: {raw!r}")
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre_raw = m.group(4)
+    if not pre_raw:
+        return (major, minor, patch, 1, ())
+    parts: list[tuple[int, int | str]] = []
+    for ident in pre_raw.split("."):
+        if ident.isdigit():
+            parts.append((0, int(ident)))
+        else:
+            parts.append((1, ident))
+    return (major, minor, patch, 0, tuple(parts))
+
+
 def validate_tag(tag: str, mode: str) -> str:
     tag = tag.strip()
     if not tag:
@@ -95,10 +162,21 @@ def validate_tag(tag: str, mode: str) -> str:
         raise ValueError("release tag must not be 'main' (collides with refs/heads/main)")
     if ".." in tag or not SAFE_TAG_RE.fullmatch(tag):
         raise ValueError(f"invalid release tag: {tag!r}")
-    if mode == "snapshot" and VERSION_TAG_RE.match(tag):
-        raise ValueError(f"snapshot mode refuses version tag {tag!r}")
-    if mode == "release" and SHA_TAG_RE.fullmatch(tag):
-        raise ValueError(f"release mode refuses snapshot tag {tag!r}")
+    if mode == "snapshot":
+        if VERSION_TAG_RE.match(tag):
+            raise ValueError(f"snapshot mode refuses version tag {tag!r}")
+    elif mode == "release":
+        if SHA_TAG_RE.fullmatch(tag):
+            raise ValueError(f"release mode refuses snapshot tag {tag!r}")
+    else:
+        raise ValueError(f"unsupported mode: {mode!r}")
+    return tag
+
+
+def validate_binary_release_tag(tag: str) -> str:
+    tag = validate_tag(tag, "release")
+    if not VERSION_TAG_RE.match(tag):
+        raise ValueError(f"binary release tag must start with 'v<digit>', got {tag!r}")
     return tag
 
 
@@ -109,9 +187,11 @@ def compute_plan(
     ref_name: str,
     sha: str,
     version: str,
+    npm_version: str = "",
     input_mode: str = "",
     input_publish: str = "",
     input_tag: str = "",
+    input_force_native_build: str = "",
 ) -> dict[str, str]:
     commit = sha.strip().lower()
     if not SHA40_RE.fullmatch(commit):
@@ -121,13 +201,22 @@ def compute_plan(
     version = version.strip()
     if not version:
         raise ValueError("VERSION must not be empty")
+    raw_npm_version = npm_version.strip()
+    effective_npm_version = raw_npm_version or version
+
+    force_native_build = input_force_native_build.strip().lower() == "true"
 
     if event_name == "push":
         if ref_type == "tag":
             mode = "release"
             tag = ref_name.strip()
             publish = True
-            if not tag.startswith("v") or tag[1:] != version:
+            allowed_versions = {version, effective_npm_version}
+            if not tag.startswith("v") or tag[1:] not in allowed_versions:
+                if effective_npm_version != version:
+                    raise ValueError(
+                        f"tag {tag!r} does not match VERSION ({version}) or npm/falsim/package.json ({effective_npm_version})"
+                    )
                 raise ValueError(f"tag {tag!r} does not match VERSION ({version})")
         elif ref_type == "branch":
             if ref_name.strip() != "main":
@@ -142,23 +231,41 @@ def compute_plan(
         if mode not in ("snapshot", "release"):
             raise ValueError(f"invalid workflow_dispatch mode: {mode!r}")
         publish = input_publish.strip().lower() == "true"
-        default_tag = f"sha-{short_commit}" if mode == "snapshot" else f"v{version}"
+        if mode == "snapshot":
+            default_tag = f"sha-{short_commit}"
+        else:
+            default_ver = version
+            if effective_npm_version != version:
+                try:
+                    if semver_key(effective_npm_version) > semver_key(version):
+                        default_ver = effective_npm_version
+                except ValueError:
+                    pass
+            default_tag = f"v{default_ver}"
         tag = validate_tag(input_tag or default_tag, mode)
     else:
         raise ValueError(f"unsupported GitHub event: {event_name!r}")
 
     validate_tag(tag, mode)
     is_release = mode == "release"
+    release_version = tag[1:] if (is_release and tag.startswith("v")) else version
     return {
         "mode": mode,
         "version": version,
+        "npm_version": effective_npm_version,
+        "release_version": release_version,
+        "binary_release_tag": tag,
+        "reused_binaries": "false",
         "commit": commit,
         "short_commit": short_commit,
         "tag": tag,
         "publish": "true" if publish else "false",
+        "build_native": "true",
         "build_debug": "true" if is_release else "false",
         "build_macos": "true" if is_release else "false",
+        "run_npm": "true" if (is_release and publish) else "false",
         "publish_npm": "true" if (is_release and publish) else "false",
+        "force_native_build": "true" if force_native_build else "false",
     }
 
 
@@ -301,7 +408,9 @@ def prepare_assets(
     upload_files.extend([sha_path, manifest_path])
 
     if mode == "release":
-        checksums = {name: asset_info[name]["sha256"] for name in NPM_ARCHIVE_ASSETS}
+        checksums: dict[str, object] = {"releaseTag": tag}
+        for name in NPM_ARCHIVE_ASSETS:
+            checksums[name] = asset_info[name]["sha256"]
         checksums_path = assets_dir / "checksums.json"
         atomic_write_text(checksums_path, json.dumps(checksums, indent=2) + "\n")
         upload_files.append(checksums_path)
@@ -589,18 +698,511 @@ def publish_release(
     }
 
 
+def is_native_path(rel_path: str) -> bool:
+    normalized = rel_path.strip().lstrip("./")
+    if normalized in NATIVE_PATH_EXACT:
+        return True
+    return any(normalized.startswith(prefix) for prefix in NATIVE_PATH_PREFIXES)
+
+
+def _is_version_bump_candidate(rel_path: str) -> bool:
+    return (
+        rel_path == "VERSION"
+        or rel_path in VERSION_BUMP_CARGO_TOMLS
+        or rel_path in VERSION_BUMP_CARGO_LOCKS
+        or bool(CRATE_CARGO_TOML_RE.fullmatch(rel_path))
+    )
+
+
+def _apply_version_bump_transform(
+    rel_path: str, old_text: str, old_version: str, new_version: str
+) -> str | None:
+    if not old_version or not new_version:
+        return None
+    if rel_path == "VERSION":
+        return f"{new_version}\n" if old_text.endswith("\n") else new_version
+    escaped_old = re.escape(old_version)
+    transformed = old_text
+    if rel_path in VERSION_BUMP_CARGO_TOMLS:
+        transformed, count = re.subn(
+            rf'^version = "{escaped_old}"',
+            f'version = "{new_version}"',
+            transformed,
+            count=1,
+            flags=re.MULTILINE,
+        )
+        if count != 1:
+            return None
+    if CRATE_CARGO_TOML_RE.fullmatch(rel_path):
+        transformed = re.sub(
+            rf'(falsim-[a-z0-9-]+\s*=\s*\{{\s*version\s*=\s*"){escaped_old}(")',
+            rf"\g<1>{new_version}\g<2>",
+            transformed,
+        )
+        return transformed
+    if rel_path in VERSION_BUMP_CARGO_TOMLS:
+        return transformed
+    if rel_path in VERSION_BUMP_CARGO_LOCKS:
+        return re.sub(
+            rf'(^name = "falsim(?:-[a-z0-9-]+)?"\nversion = "){escaped_old}(")',
+            rf"\g<1>{new_version}\g<2>",
+            transformed,
+            flags=re.MULTILINE,
+        )
+    return None
+
+
+def _git_show_text(ref: str, rel_path: str, runner: Runner) -> str | None:
+    res = runner(["git", "show", f"{ref}:{rel_path}"])
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def is_version_only_manifest_diff(
+    *,
+    base_ref: str,
+    head_ref: str,
+    rel_path: str,
+    old_version: str,
+    new_version: str,
+    runner: Runner,
+) -> bool:
+    if not _is_version_bump_candidate(rel_path):
+        return False
+    old_text = _git_show_text(base_ref, rel_path, runner)
+    new_text = _git_show_text(head_ref, rel_path, runner)
+    if old_text is None or new_text is None:
+        return False
+    if rel_path == "VERSION":
+        return old_text.strip() == old_version and new_text.strip() == new_version
+    expected = _apply_version_bump_transform(rel_path, old_text, old_version, new_version)
+    return expected is not None and expected == new_text
+
+
+def has_full_native_assets(release: dict) -> bool:
+    assets_raw = release.get("assets")
+    if not isinstance(assets_raw, list):
+        return False
+    asset_sizes = {
+        str(asset.get("name")): int(asset.get("size") or 0)
+        for asset in assets_raw
+        if isinstance(asset, dict) and isinstance(asset.get("name"), str)
+    }
+    required = ("checksums.json", *NPM_ARCHIVE_ASSETS)
+    return all(asset_sizes.get(name, 0) > 0 for name in required)
+
+
+def select_latest_native_release(
+    releases: Iterable[dict],
+    *,
+    current_tag: str,
+) -> dict | None:
+    current_key = None
+    if current_tag.startswith("v"):
+        try:
+            current_key = semver_key(current_tag[1:])
+        except ValueError:
+            current_key = None
+
+    candidates: list[tuple[tuple, dt.datetime, int, dict]] = []
+    for rel in releases:
+        if rel.get("draft") is not False:
+            continue
+        if rel.get("prerelease") is not False:
+            continue
+        tag = rel.get("tag_name")
+        if not isinstance(tag, str) or not VERSION_TAG_RE.match(tag):
+            continue
+        if tag == current_tag:
+            continue
+        try:
+            tag_key = semver_key(tag[1:])
+        except ValueError:
+            continue
+        if current_key is not None and tag_key >= current_key:
+            continue
+        if not has_full_native_assets(rel):
+            continue
+        ts = _parse_iso8601(rel.get("published_at")) or _parse_iso8601(rel.get("created_at"))
+        sort_ts = ts or dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+        rel_id = int(rel.get("id") or 0)
+        candidates.append((tag_key, sort_ts, rel_id, rel))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return candidates[0][3]
+
+
+def find_native_changes_between(
+    *,
+    base_tag: str,
+    head_ref: str = "HEAD",
+    runner: Runner = default_runner,
+) -> list[str]:
+    tag = validate_binary_release_tag(base_tag)
+    base_ref = f"refs/tags/{tag}"
+    verify_res = runner(["git", "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"])
+    if verify_res.returncode != 0:
+        raise RuntimeError(f"base release tag {tag!r} is not present in local git refs")
+
+    diff_res = _run_checked(
+        runner,
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base_ref,
+            head_ref,
+            "--",
+        ],
+    )
+    changed = [p for p in diff_res.stdout.split("\0") if p]
+
+    old_ver_raw = _git_show_text(base_ref, "VERSION", runner)
+    new_ver_raw = _git_show_text(head_ref, "VERSION", runner)
+    old_version = old_ver_raw.strip() if old_ver_raw else ""
+    new_version = new_ver_raw.strip() if new_ver_raw else ""
+
+    native_changes: list[str] = []
+    for path in sorted(set(changed)):
+        if not is_native_path(path):
+            continue
+        if (
+            old_version
+            and new_version
+            and is_version_only_manifest_diff(
+                base_ref=base_ref,
+                head_ref=head_ref,
+                rel_path=path,
+                old_version=old_version,
+                new_version=new_version,
+                runner=runner,
+            )
+        ):
+            continue
+        native_changes.append(path)
+    return native_changes
+
+
+def resolve_binary_reuse(
+    plan: dict[str, str],
+    *,
+    repo: str,
+    head_ref: str = "HEAD",
+    runner: Runner = default_runner,
+) -> tuple[dict[str, str], str]:
+    """Updates a release plan in place when HEAD has no native changes since the
+    latest published full native release. Always fails closed to full builds."""
+    updated = dict(plan)
+    if updated.get("mode") != "release":
+        return updated, "snapshot mode always builds Linux binaries"
+    if updated.get("force_native_build") == "true":
+        return updated, "force_native_build requested; building native binaries"
+
+    try:
+        releases = list_repo_releases(repo, runner)
+    except Exception as exc:
+        return updated, f"could not query prior releases ({exc}); building native binaries"
+
+    prev = select_latest_native_release(releases, current_tag=updated["tag"])
+    if prev is None:
+        return updated, "no previous published native release found; building native binaries"
+
+    prev_tag = str(prev["tag_name"])
+    base_ref = f"refs/tags/{prev_tag}"
+    verify_res = runner(["git", "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"])
+    if verify_res.returncode != 0:
+        fetch_res = runner(
+            ["git", "fetch", "--depth=1", "--no-tags", "origin", f"{base_ref}:{base_ref}"]
+        )
+        if fetch_res.returncode != 0:
+            return (
+                updated,
+                f"could not fetch base release tag {prev_tag}; building native binaries",
+            )
+
+    try:
+        native_changes = find_native_changes_between(
+            base_tag=prev_tag,
+            head_ref=head_ref,
+            runner=runner,
+        )
+    except Exception as exc:
+        return (
+            updated,
+            f"could not diff against {prev_tag} ({exc}); building native binaries",
+        )
+
+    if native_changes:
+        preview = ", ".join(native_changes[:10])
+        if len(native_changes) > 10:
+            preview = f"{preview} (+{len(native_changes) - 10} more)"
+        return (
+            updated,
+            f"native/protocol files changed since {prev_tag} ({preview}); building native binaries",
+        )
+
+    updated["build_native"] = "false"
+    updated["build_debug"] = "false"
+    updated["build_macos"] = "false"
+    updated["reused_binaries"] = "true"
+    updated["binary_release_tag"] = prev_tag
+    updated["run_npm"] = "true"
+    return updated, f"no native/protocol changes since {prev_tag}; reusing {prev_tag} binaries"
+
+
+def render_reused_release_notes(
+    *,
+    repo: str,
+    tag: str,
+    binary_release_tag: str,
+    npm_version: str,
+    commit: str,
+) -> str:
+    return "\n".join(
+        [
+            f"TypeScript SDK and Web UI release for commit `{commit}` (`falsim@{npm_version}` on npm).",
+            "",
+            f"Native binaries are unchanged from [`{binary_release_tag}`](https://github.com/{repo}/releases/tag/{binary_release_tag}).",
+            f"`npx falsim` and `npm` installs automatically download and verify the `{binary_release_tag}` platform archives via `checksums.json`.",
+            "",
+        ]
+    )
+
+
+def publish_reused_release(
+    *,
+    repo: str,
+    tag: str,
+    version: str,
+    npm_version: str,
+    binary_release_tag: str,
+    commit: str,
+    assets_dir: Path,
+    runner: Runner = default_runner,
+) -> dict[str, object]:
+    commit = commit.strip().lower()
+    if not SHA40_RE.fullmatch(commit):
+        raise ValueError(f"expected 40-char hex commit SHA, got {commit!r}")
+    short_commit = commit[:12]
+    validate_tag(tag, "release")
+    base_tag = validate_binary_release_tag(binary_release_tag)
+
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    checksums_path = assets_dir / "checksums.json"
+    checksums = fetch_npm_checksums(
+        repo=repo,
+        binary_release_tag=base_tag,
+        output_path=checksums_path,
+        runner=runner,
+    )
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "release",
+        "tag": tag,
+        "version": version.strip(),
+        "npm_version": npm_version.strip(),
+        "binary_release_tag": base_tag,
+        "reused_binaries": True,
+        "commit": commit,
+        "short_commit": short_commit,
+        "assets": {
+            name: {"sha256": checksums[name]} for name in NPM_ARCHIVE_ASSETS
+        },
+    }
+    manifest_path = assets_dir / "manifest.json"
+    atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+
+    notes = render_reused_release_notes(
+        repo=repo,
+        tag=tag,
+        binary_release_tag=base_tag,
+        npm_version=npm_version.strip(),
+        commit=commit,
+    )
+    notes_path = assets_dir / "reused-release-notes.md"
+    atomic_write_text(notes_path, notes)
+
+    upload_paths = [checksums_path, manifest_path]
+    view_res = runner(["gh", "api", f"repos/{repo}/releases/tags/{tag}"])
+    already_published = False
+    if view_res.returncode == 0:
+        already_published = True
+    elif not _is_not_found(view_res):
+        raise RuntimeError(
+            f"failed to query release {tag}: {view_res.stderr.strip() or view_res.stdout.strip()}"
+        )
+
+    deleted_drafts: list[int] = []
+    if already_published:
+        action = "updated_existing"
+        _run_checked(
+            runner,
+            [
+                "gh",
+                "release",
+                "upload",
+                tag,
+                "--repo",
+                repo,
+                "--clobber",
+                *[str(p) for p in upload_paths],
+            ],
+        )
+    else:
+        existing = list_repo_releases(repo, runner)
+        for rel in existing:
+            if rel.get("draft") is True and rel.get("tag_name") == tag and rel.get("id"):
+                rel_id = int(rel["id"])
+                del_res = runner(["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/{rel_id}"])
+                if del_res.returncode == 0:
+                    deleted_drafts.append(rel_id)
+                elif not _is_not_found(del_res):
+                    raise RuntimeError(
+                        f"failed to delete stale draft {rel_id}: {del_res.stderr.strip()}"
+                    )
+
+        display_ver = tag[1:] if tag.startswith("v") else tag
+        create_cmd = [
+            "gh",
+            "release",
+            "create",
+            tag,
+            "--repo",
+            repo,
+            "--draft",
+            "--latest=false",
+            "--target",
+            commit,
+            "--title",
+            f"Falsim v{display_ver}",
+            "--notes-file",
+            str(notes_path),
+            *[str(p) for p in upload_paths],
+        ]
+        _run_checked(runner, create_cmd)
+        _run_checked(
+            runner,
+            ["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--latest=false"],
+        )
+        action = "published_reused"
+
+    return {
+        "action": action,
+        "tag": tag,
+        "binary_release_tag": base_tag,
+        "deleted_drafts": deleted_drafts,
+    }
+
+
+def fetch_npm_checksums(
+    *,
+    repo: str,
+    binary_release_tag: str,
+    output_path: Path,
+    runner: Runner = default_runner,
+) -> dict[str, str]:
+    tag = validate_binary_release_tag(binary_release_tag)
+    rel_res = _run_checked(runner, ["gh", "api", f"repos/{repo}/releases/tags/{tag}"])
+    try:
+        release = json.loads(rel_res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from GitHub release lookup for {tag}: {exc}") from exc
+    if not isinstance(release, dict):
+        raise RuntimeError(f"expected JSON object from GitHub release lookup for {tag}")
+    if release.get("draft") is not False:
+        raise RuntimeError(f"cannot reuse draft release {tag} for npm publishing")
+    if release.get("prerelease") is not False:
+        raise RuntimeError(f"cannot reuse prerelease {tag} for npm publishing")
+
+    assets_raw = release.get("assets")
+    if not isinstance(assets_raw, list):
+        raise RuntimeError(f"GitHub release {tag} has no assets list")
+    asset_sizes = {
+        str(asset.get("name")): int(asset.get("size") or 0)
+        for asset in assets_raw
+        if isinstance(asset, dict) and isinstance(asset.get("name"), str)
+    }
+    required_remote = ("checksums.json", *NPM_ARCHIVE_ASSETS)
+    missing = [name for name in required_remote if asset_sizes.get(name, 0) <= 0]
+    if missing:
+        raise RuntimeError(
+            f"GitHub release {tag} is missing required non-empty assets: {', '.join(missing)}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="falsim-npm-checksums-") as tmp_dir:
+        staged_download = Path(tmp_dir) / "checksums.json"
+        _run_checked(
+            runner,
+            [
+                "gh",
+                "release",
+                "download",
+                tag,
+                "--repo",
+                repo,
+                "--pattern",
+                "checksums.json",
+                "--output",
+                str(staged_download),
+            ],
+        )
+        try:
+            downloaded = json.loads(staged_download.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"failed to parse downloaded checksums.json from {tag}: {exc}") from exc
+
+    if not isinstance(downloaded, dict):
+        raise RuntimeError(f"downloaded checksums.json from {tag} must be a JSON object")
+
+    embedded_tag = downloaded.get("releaseTag")
+    if embedded_tag is not None:
+        if not isinstance(embedded_tag, str) or embedded_tag.strip() != tag:
+            raise RuntimeError(
+                f"downloaded checksums.json from {tag} has mismatched releaseTag {embedded_tag!r}"
+            )
+
+    staged: dict[str, str] = {"releaseTag": tag}
+    for name in NPM_ARCHIVE_ASSETS:
+        digest = downloaded.get(name)
+        if not isinstance(digest, str) or not SHA64_RE.fullmatch(digest):
+            raise RuntimeError(
+                f"downloaded checksums.json from {tag} has invalid SHA-256 for {name}: {digest!r}"
+            )
+        staged[name] = digest
+
+    atomic_write_text(output_path, json.dumps(staged, indent=2) + "\n")
+    return staged
+
+
 def _cmd_plan(args: argparse.Namespace) -> int:
     version = Path(args.version_file).read_text(encoding="utf-8").strip()
+    npm_version = ""
+    if args.npm_package_json:
+        npm_pkg = json.loads(Path(args.npm_package_json).read_text(encoding="utf-8"))
+        npm_version = str(npm_pkg.get("version") or "").strip()
     plan = compute_plan(
         event_name=args.event_name,
         ref_type=args.ref_type,
         ref_name=args.ref_name,
         sha=args.sha,
         version=version,
+        npm_version=npm_version,
         input_mode=args.input_mode,
         input_publish=args.input_publish,
         input_tag=args.input_tag,
+        input_force_native_build=args.input_force_native_build,
     )
+    if plan["mode"] == "release" and args.repo:
+        plan, reason = resolve_binary_reuse(plan, repo=args.repo, head_ref=args.head_ref)
+        print(f"binary_reuse_reason={reason}", file=sys.stderr)
     if args.github_output:
         out_path = Path(args.github_output)
         with out_path.open("a", encoding="utf-8", newline="\n") as fh:
@@ -608,6 +1210,30 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                 fh.write(f"{key}={value}\n")
     for key, value in plan.items():
         print(f"{key}={value}")
+    return 0
+
+
+def _cmd_publish_reused(args: argparse.Namespace) -> int:
+    result = publish_reused_release(
+        repo=args.repo,
+        tag=args.tag,
+        version=args.version,
+        npm_version=args.npm_version,
+        binary_release_tag=args.binary_release_tag,
+        commit=args.commit,
+        assets_dir=Path(args.assets_dir),
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _cmd_fetch_npm_checksums(args: argparse.Namespace) -> int:
+    staged = fetch_npm_checksums(
+        repo=args.repo,
+        binary_release_tag=args.binary_release_tag,
+        output_path=Path(args.output),
+    )
+    print(f"Staged verified checksums for {staged['releaseTag']} -> {args.output}")
     return 0
 
 
@@ -655,11 +1281,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--ref-name", default="")
     p_plan.add_argument("--sha", required=True)
     p_plan.add_argument("--version-file", default="VERSION")
+    p_plan.add_argument("--npm-package-json", default="npm/falsim/package.json")
+    p_plan.add_argument("--repo", default="")
+    p_plan.add_argument("--head-ref", default="HEAD")
     p_plan.add_argument("--input-mode", default="")
     p_plan.add_argument("--input-publish", default="")
     p_plan.add_argument("--input-tag", default="")
+    p_plan.add_argument("--input-force-native-build", default="")
     p_plan.add_argument("--github-output", default="")
     p_plan.set_defaults(func=_cmd_plan)
+
+    p_pub_reused = sub.add_parser(
+        "publish-reused",
+        help="Publish a lightweight GitHub Release pointing to a previous native release",
+    )
+    p_pub_reused.add_argument("--repo", required=True)
+    p_pub_reused.add_argument("--tag", required=True)
+    p_pub_reused.add_argument("--version", required=True)
+    p_pub_reused.add_argument("--npm-version", required=True)
+    p_pub_reused.add_argument("--binary-release-tag", required=True)
+    p_pub_reused.add_argument("--commit", required=True)
+    p_pub_reused.add_argument("--assets-dir", required=True)
+    p_pub_reused.set_defaults(func=_cmd_publish_reused)
+
+    p_npm_chk = sub.add_parser(
+        "fetch-npm-checksums",
+        help="Fetch and verify checksums.json from an existing v* GitHub Release",
+    )
+    p_npm_chk.add_argument("--repo", required=True)
+    p_npm_chk.add_argument("--binary-release-tag", required=True)
+    p_npm_chk.add_argument("--output", required=True)
+    p_npm_chk.set_defaults(func=_cmd_fetch_npm_checksums)
 
     p_prep = sub.add_parser("prepare", help="Verify assets and generate SHA256SUMS/manifest.json")
     p_prep.add_argument("--mode", choices=("snapshot", "release"), required=True)
