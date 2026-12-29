@@ -1702,8 +1702,14 @@ struct WarmCluster {
     /// Cumulative `libvoidstar.so` edge pauses injected before `self.root`,
     /// subtracted per branch so warm-up pauses are counted once per campaign.
     root_edge_pauses: u64,
-    /// Cumulative guest kernel scheduler perturbations applied before `self.root`.
+    /// Cumulative guest kernel scheduler perturbations applied before `self.root`
+    /// across all warm-up boots (published to `Search::seed_warm_root`).
     root_sched_fuzz_events: u64,
+    /// Live `cluster.total_sched_fuzz_events()` value of THIS cluster at
+    /// `self.root`, subtracted per branch so warm-up events on live boots are
+    /// counted once while cache hits (whose restored carry starts at 0) do not
+    /// under-count branch deltas.
+    root_sched_fuzz_baseline: u64,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
@@ -2285,7 +2291,7 @@ impl WarmCluster {
         coverage.edge_pauses = coverage.edge_pauses.saturating_sub(self.root_edge_pauses);
         coverage.sched_fuzz_events = coverage
             .sched_fuzz_events
-            .saturating_sub(self.root_sched_fuzz_events);
+            .saturating_sub(self.root_sched_fuzz_baseline);
         let branch_max_probes = extract_branch_max_probes(&coverage.max_values, &coverage.names);
         for g in observer.guidance.values() {
             coverage
@@ -3119,10 +3125,11 @@ fn load_warm_root(
         )));
     }
     let root_vm_gens = cluster.node_vm_gens();
-    // Baseline branch deltas against THIS restored cluster's live counter
-    // rather than `meta.sched_fuzz_events` (which includes earlier warm-up
-    // boots that crashed before the snapshot and were dropped on restore).
-    let root_sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
+    // Subtract per-branch deltas against THIS restored cluster's live counter
+    // (whose carry starts at 0 for nodes that crashed before the snapshot),
+    // while publishing `meta.sched_fuzz_events` so the campaign total keeps
+    // pre-crash warm-up perturbations identical to a cold boot.
+    let root_sched_fuzz_baseline = cluster.total_sched_fuzz_events().unwrap_or(0);
     let root_observer = InMemoryJudgeObserver::from_warm_root(
         meta.statuses,
         meta.failed_assertions,
@@ -3151,7 +3158,8 @@ fn load_warm_root(
             root_vm_gens,
             root_observer,
             root_edge_pauses: meta.edge_pauses,
-            root_sched_fuzz_events,
+            root_sched_fuzz_events: meta.sched_fuzz_events,
+            root_sched_fuzz_baseline,
             node_meta,
             stop_when,
             forks: ForkCache::default(),
@@ -3263,6 +3271,7 @@ impl WarmCluster {
                 root_observer,
                 root_edge_pauses,
                 root_sched_fuzz_events,
+                root_sched_fuzz_baseline: root_sched_fuzz_events,
                 node_meta,
                 stop_when,
                 forks: ForkCache::default(),
@@ -17701,5 +17710,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn warm_root_sched_fuzz_accounting_matches_between_cold_and_cache_hit() {
+        // Cold warm-root: node A records 10 fuzz events and crashes before the
+        // root (carry=10, live=0 -> published=10, baseline=10). On a branch,
+        // node B adds 4 events (live cluster total=14 -> delta 14-10=4 -> total 14).
+        // Persistent cache hit: restored cluster carry is 0 (live baseline=0),
+        // while `meta.sched_fuzz_events` publishes 10. Branch adds 4 events
+        // (live cluster total=4 -> delta 4-0=4 -> total 14). Both cases must
+        // report identical totals with 0 branch events (10) and with 4 (14).
+        let run_case = |published_warm: u64, live_baseline: u64, branch_live_totals: &[u64]| -> u64 {
+            let mut search_cfg = config(ExploreMode::Flat);
+            search_cfg.max_branches = branch_live_totals.len().max(1);
+            let mut s = Search::new(&search_cfg, 100, 1, 2);
+            s.seed_warm_root(&[], &[], 0, published_warm);
+            for &live_total in branch_live_totals {
+                let job = s.next_job().expect("job");
+                let mut rr = result(&[], 100);
+                rr.coverage.sched_fuzz_events = live_total.saturating_sub(live_baseline);
+                s.take(job, rr);
+            }
+            s.finish().sched_fuzz_events
+        };
+
+        assert_eq!(run_case(10, 10, &[14]), 14);
+        assert_eq!(run_case(10, 0, &[4]), 14);
+        assert_eq!(run_case(10, 10, &[10]), 10);
+        assert_eq!(run_case(10, 0, &[0]), 10);
     }
 }

@@ -1250,12 +1250,14 @@ impl NodeWorker {
 }
 
 /// Metadata identifying a pre-mount template VM's private checkpoint, captured
-/// local virtual clock, and probed disk geometry (`None` = no disk attached).
+/// local virtual clock, probed disk geometry (`None` = no disk attached), and
+/// configured guest `sched_fuzz_ppm` rate.
 #[derive(Clone, Copy, Debug)]
 struct ActiveTemplateMeta {
     cp: CheckpointId,
     template_now: u64,
     disk_cap: Option<u64>,
+    sched_fuzz_ppm: u32,
 }
 
 #[cfg(target_os = "macos")]
@@ -1345,6 +1347,7 @@ enum RestartTemplate {
         cp: CheckpointId,
         template_now: u64,
         disk_cap: Option<u64>,
+        sched_fuzz_ppm: u32,
         active_vm_gen: Option<u64>,
     },
     Unsupported,
@@ -1356,6 +1359,17 @@ impl RestartTemplate {
             Self::Uninit
         } else {
             Self::Unsupported
+        }
+    }
+
+    fn invalidate_if_sched_fuzz_mismatch(&mut self, sched_fuzz_ppm: u32) {
+        if let Self::Ready {
+            sched_fuzz_ppm: cached_ppm,
+            ..
+        } = self
+            && *cached_ppm != sched_fuzz_ppm
+        {
+            *self = Self::Uninit;
         }
     }
 
@@ -1373,6 +1387,7 @@ impl RestartTemplate {
             cp,
             template_now,
             disk_cap,
+            sched_fuzz_ppm,
             active_vm_gen,
             ..
         } = self
@@ -1383,6 +1398,7 @@ impl RestartTemplate {
                 cp: *cp,
                 template_now: *template_now,
                 disk_cap: *disk_cap,
+                sched_fuzz_ppm: *sched_fuzz_ppm,
             });
         }
         None
@@ -1428,12 +1444,15 @@ impl RestartTemplate {
     }
 
     /// Reclaims a parked template VM once its last external checkpoint is
-    /// released (if the parked template slot is currently empty).
+    /// released (if the parked template slot is currently empty and matches the
+    /// active `sched_fuzz_ppm`).
     fn reclaim_released_parked(&mut self, mut m: Box<Machine>) {
         if let Self::Ready {
             parked: slot @ None,
+            sched_fuzz_ppm,
             ..
         } = self
+            && m.dev.sched_fuzz_ppm == *sched_fuzz_ppm
         {
             m.detach_disk_keep_virtio_blk();
             *slot = Some(m);
@@ -1441,9 +1460,10 @@ impl RestartTemplate {
     }
 
     /// Pre-warms a reusable parked pre-mount template VM if one is not already
-    /// parked for `disk_cap`, without mutating any live VM, disk, or switch
-    /// state. Returns `Ok(true)` when ready (or disabled/unsupported), or
-    /// `Ok(false)` when `deadline` expired before the template finished booting.
+    /// parked for `disk_cap` and `template_cfg.sched_fuzz_ppm`, without
+    /// mutating any live VM, disk, or switch state. Returns `Ok(true)` when
+    /// ready (or disabled/unsupported), or `Ok(false)` when `deadline` expired
+    /// before the template finished booting.
     fn prewarm(
         &mut self,
         template_cfg: &Config,
@@ -1459,9 +1479,10 @@ impl RestartTemplate {
         }
         if let Self::Ready {
             disk_cap: cached_cap,
+            sched_fuzz_ppm: cached_ppm,
             ..
         } = self
-            && *cached_cap != disk_cap
+            && (*cached_cap != disk_cap || *cached_ppm != template_cfg.sched_fuzz_ppm)
         {
             *self = Self::Uninit;
         }
@@ -1479,6 +1500,7 @@ impl RestartTemplate {
                     cp,
                     template_now,
                     disk_cap,
+                    sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                     active_vm_gen: prev_active,
                 };
                 Ok(true)
@@ -1525,12 +1547,14 @@ impl RestartTemplate {
             .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
         if let Self::Ready {
             disk_cap: cached_cap,
+            sched_fuzz_ppm: cached_ppm,
             ..
         } = self
-            && *cached_cap != disk_cap
+            && (*cached_cap != disk_cap || *cached_ppm != template_cfg.sched_fuzz_ppm)
         {
-            // Restored or changed disk presence/geometry invalidates the cached
-            // template so the guest kernel probes the new geometry cleanly.
+            // Restored or changed disk presence/geometry or sched_fuzz_ppm
+            // invalidates the cached template so the guest boots cleanly with
+            // the active configuration.
             *self = Self::Uninit;
         }
         if matches!(self, Self::Uninit) {
@@ -1541,6 +1565,7 @@ impl RestartTemplate {
                         cp,
                         template_now,
                         disk_cap,
+                        sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                         active_vm_gen: None,
                     };
                 }
@@ -1558,6 +1583,7 @@ impl RestartTemplate {
             cp,
             template_now,
             disk_cap: cached_cap,
+            sched_fuzz_ppm: cached_ppm,
             active_vm_gen,
         } = self
         else {
@@ -1570,6 +1596,7 @@ impl RestartTemplate {
                     *cp = new_cp;
                     *template_now = new_now;
                     *cached_cap = disk_cap;
+                    *cached_ppm = template_cfg.sched_fuzz_ppm;
                     new_m
                 }
                 crate::checkpoint::TemplateBootOutcome::Unsupported => {
@@ -5725,11 +5752,9 @@ impl LiveNode {
                     if self.restart_unsupported {
                         return Ok(true);
                     }
-                    if self
-                        .restart_worker
-                        .as_ref()
-                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
-                    {
+                    if self.restart_worker.as_ref().is_some_and(|(_, m)| {
+                        m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    }) {
                         return Ok(true);
                     }
                     self.restart_worker = None;
@@ -5742,6 +5767,7 @@ impl LiveNode {
                     } else {
                         None
                     };
+                    let template_sched_fuzz_ppm = template_cfg.sched_fuzz_ppm;
                     let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
                     w.send(WorkerReq::InitPreMountTemplate {
                         config: Box::new(template_cfg),
@@ -5774,6 +5800,7 @@ impl LiveNode {
                                     cp,
                                     template_now: t_now,
                                     disk_cap,
+                                    sched_fuzz_ppm: template_sched_fuzz_ppm,
                                 },
                             ));
                             Ok(true)
@@ -5843,17 +5870,16 @@ impl LiveNode {
                         };
                         (has_cps, disk_cap)
                     };
-                    if self
-                        .restart_worker_meta
-                        .is_some_and(|m| !has_cps && m.disk_cap == disk_cap)
-                    {
+                    if self.restart_worker_meta.is_some_and(|m| {
+                        !has_cps
+                            && m.disk_cap == disk_cap
+                            && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    }) {
                         return Ok(true);
                     }
-                    if self
-                        .restart_worker
-                        .as_ref()
-                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
-                    {
+                    if self.restart_worker.as_ref().is_some_and(|(_, m)| {
+                        m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    }) {
                         return Ok(true);
                     }
                     self.restart_worker = None;
@@ -5866,6 +5892,7 @@ impl LiveNode {
                     } else {
                         None
                     };
+                    let template_sched_fuzz_ppm = template_cfg.sched_fuzz_ppm;
                     let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
                     w.send(WorkerReq::InitPreMountTemplate {
                         config: Box::new(template_cfg),
@@ -5898,6 +5925,7 @@ impl LiveNode {
                                     cp,
                                     template_now: t_now,
                                     disk_cap,
+                                    sched_fuzz_ppm: template_sched_fuzz_ppm,
                                 },
                             ));
                             Ok(true)
@@ -5976,11 +6004,9 @@ impl LiveNode {
                 .disk
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
-            if let Some((rw, tpl_meta)) = self
-                .restart_worker
-                .take()
-                .filter(|(_, m)| m.disk_cap == disk_cap)
-            {
+            if let Some((rw, tpl_meta)) = self.restart_worker.take().filter(|(_, m)| {
+                m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+            }) {
                 let clear_disk = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
                     {
@@ -6206,10 +6232,11 @@ impl LiveNode {
                         };
                         // Reuse the active template child process directly if
                         // it is already active with no external checkpoints
-                        // and matching disk geometry.
+                        // and matching disk geometry and sched_fuzz_ppm.
                         if let Some(tpl_meta) = self.restart_worker_meta
                             && !has_cps
                             && tpl_meta.disk_cap == disk_cap
+                            && tpl_meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
                         {
                             let restart_local = tpl_meta
                                 .template_now
@@ -6257,11 +6284,11 @@ impl LiveNode {
                             }
                         } else {
                             // Only reuse a parked template worker whose probed
-                            // disk presence & capacity match `disk_cap`.
-                            let parked_tpl = self
-                                .restart_worker
-                                .take()
-                                .filter(|(_, meta)| meta.disk_cap == disk_cap);
+                            // disk presence, capacity, and sched_fuzz_ppm match.
+                            let parked_tpl = self.restart_worker.take().filter(|(_, meta)| {
+                                meta.disk_cap == disk_cap
+                                    && meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                            });
                             let tpl = if let Some(p) = parked_tpl {
                                 Some(p)
                             } else {
@@ -6312,6 +6339,7 @@ impl LiveNode {
                                             cp,
                                             template_now: t_now,
                                             disk_cap,
+                                            sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
                                         },
                                     )),
                                     WorkerResp::PreMountTemplate(Ok(
@@ -6669,6 +6697,7 @@ impl LiveNode {
                     cp: tpl.cp,
                     template_now: tpl.template_now,
                     disk_cap: tpl.disk_cap,
+                    sched_fuzz_ppm: tpl.sched_fuzz_ppm,
                     active_vm_gen: Some(self.vm_gen),
                 };
             }
@@ -7049,10 +7078,12 @@ impl Cluster {
                         .with_context(|| format!("booting cluster node {}", node_cfg.name))?,
                     _ => bail!("unexpected response to Boot from node {}", node_cfg.name),
                 };
+                let mut live_cfg = node_cfg.clone();
+                live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
-                    cfg: node_cfg.clone(),
+                    cfg: live_cfg,
                     backend: NodeBackend::Worker(worker),
                     vm_gen: 1,
                     next_vm_gen: 2,
@@ -7123,10 +7154,12 @@ impl Cluster {
                     m.set_initial_now(initial_local)?;
                 }
                 let meta = NodeMeta::from_machine(&m);
+                let mut live_cfg = node_cfg.clone();
+                live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
-                    cfg: node_cfg.clone(),
+                    cfg: live_cfg,
                     backend: NodeBackend::Local(Some(Box::new(m))),
                     vm_gen: 1,
                     next_vm_gen: 2,
@@ -7307,6 +7340,7 @@ impl Cluster {
                 };
                 let (vm_gen, next_vm_gen) = if is_live { (1, 2) } else { (0, 1) };
                 let mut live_cfg = node_cfg.clone();
+                live_cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
                 if let Some(&bs) = last.node_base_seeds.get(idx) {
                     live_cfg.base_seed = bs;
                 }
@@ -7476,6 +7510,7 @@ impl Cluster {
             };
 
             let mut live_cfg = node_cfg.clone();
+            live_cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
             if let Some(&bs) = last.node_base_seeds.get(idx) {
                 live_cfg.base_seed = bs;
             }
@@ -8786,6 +8821,7 @@ impl Cluster {
             return Err(err);
         }
 
+        let cp_sched_fuzz_ppm = cp_switch_config.sched_fuzz_ppm;
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             if let Some((meta, rewritten)) = worker_metas[idx].take() {
                 node.meta = meta;
@@ -8818,6 +8854,9 @@ impl Cluster {
             node.sched_fuzz_carry = ncp.sched_fuzz_carry;
             node.sched_fuzz_boot_base = ncp.sched_fuzz_boot_base;
             node.cfg.base_seed = node_base_seeds[idx];
+            node.cfg.config.sched_fuzz_ppm = cp_sched_fuzz_ppm;
+            node.restart_template
+                .invalidate_if_sched_fuzz_mismatch(cp_sched_fuzz_ppm);
             node.active_schedule = node_schedules[idx]
                 .clone()
                 .unwrap_or_else(|| ncp.active_schedule.clone());
@@ -10297,6 +10336,9 @@ impl Cluster {
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
             node.sched_fuzz_carry = 0;
             node.sched_fuzz_boot_base = 0;
+            node.cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
+            node.restart_template
+                .invalidate_if_sched_fuzz_mismatch(restore_sched_fuzz_ppm);
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -15068,5 +15110,127 @@ mod tests {
         assert!(!cluster.is_poisoned());
         cluster.rewind(cp).unwrap();
         assert_eq!(cluster.total_sched_fuzz_events().unwrap(), 10);
+    }
+
+    #[test]
+    fn restore_in_place_and_rewind_sync_node_sched_fuzz_ppm_and_invalidate_templates() {
+        let meta = NodeMeta {
+            step: 5,
+            now: 100,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: true,
+        };
+        let make_worker = |name: &'static str| -> NodeWorker {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    proc_worker::WireReq::StageRestoreDisk { .. } => {
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    proc_worker::WireReq::CommitStagedDisk => Some(WorkerResp::Unit),
+                    proc_worker::WireReq::DropMachine => Some(WorkerResp::Unit),
+                    _ => None,
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    WorkerReq::StageRestoreDisk { .. } => Some(WorkerResp::ResultUnit(Ok(()))),
+                    WorkerReq::CommitStagedDisk => Some(WorkerResp::Unit),
+                    WorkerReq::DropMachine => Some(WorkerResp::Unit),
+                    _ => None,
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "a", NodeBackend::Worker(make_worker("a")));
+        let mut n1 = dummy_live_node(1, "b", NodeBackend::Worker(make_worker("b")));
+        n0.meta = Some(meta.clone());
+        n1.meta = Some(meta);
+        n0.cfg.config.sched_fuzz_ppm = 0;
+        n1.cfg.config.sched_fuzz_ppm = 0;
+        n0.restart_template = RestartTemplate::Ready {
+            parked: None,
+            cp: CheckpointId::from_raw_for_test(1),
+            template_now: 10,
+            disk_cap: None,
+            sched_fuzz_ppm: 0,
+            active_vm_gen: None,
+        };
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        let make_crashed_kf = |ppm: u32, sw: NetSwitchState, base_net: &NetSwitchConfig| {
+            let mut net = base_net.clone();
+            net.sched_fuzz_ppm = ppm;
+            let nk = ClusterNodeKeyframe {
+                keyframe: None,
+                idle: false,
+                net_rx_pending: false,
+                cluster_ns: 500,
+                boot_cluster_ns: 0,
+                local_base_ns: 0,
+                boot_count: 1,
+                step_base: 0,
+                exited: false,
+                paused: false,
+                clock_drift_ppm: Some(0),
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: None,
+                pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
+                coverage_carry: None,
+            };
+            ClusterKeyframe {
+                cluster_step: 1,
+                cluster_ns: 500,
+                parent: None,
+                switch: sw,
+                nodes: vec![nk.clone(), nk],
+                switch_config: Some(net),
+                node_schedules: Vec::new(),
+                node_base_seeds: Vec::new(),
+                dynamic_faults: Vec::new(),
+            }
+        };
+
+        // Restoring a keyframe with switch_config.sched_fuzz_ppm = 250_000 must
+        // sync LiveNode.cfg.config.sched_fuzz_ppm (used by cold/fast restarts)
+        // and invalidate cached templates built at rate 0.
+        let kf_enabled = make_crashed_kf(250_000, cluster.switch.snapshot(), cluster.switch.config());
+        let pages = MemPages::default();
+        cluster.restore_in_place(&[kf_enabled], &pages, &[]).unwrap();
+        assert_eq!(cluster.switch.config().sched_fuzz_ppm, 250_000);
+        assert_eq!(cluster.nodes[0].cfg.config.sched_fuzz_ppm, 250_000);
+        assert_eq!(cluster.nodes[1].cfg.config.sched_fuzz_ppm, 250_000);
+        assert!(matches!(
+            cluster.nodes[0].restart_template,
+            RestartTemplate::Uninit
+        ));
+
+        // Caching a template at 250_000 and restoring back to 0 must sync both
+        // nodes back to 0 and invalidate the 250_000 template.
+        cluster.nodes[0].restart_template = RestartTemplate::Ready {
+            parked: None,
+            cp: CheckpointId::from_raw_for_test(2),
+            template_now: 20,
+            disk_cap: None,
+            sched_fuzz_ppm: 250_000,
+            active_vm_gen: None,
+        };
+        let kf_disabled = make_crashed_kf(0, cluster.switch.snapshot(), cluster.switch.config());
+        cluster.restore_in_place(&[kf_disabled], &pages, &[]).unwrap();
+        assert_eq!(cluster.switch.config().sched_fuzz_ppm, 0);
+        assert_eq!(cluster.nodes[0].cfg.config.sched_fuzz_ppm, 0);
+        assert_eq!(cluster.nodes[1].cfg.config.sched_fuzz_ppm, 0);
+        assert!(matches!(
+            cluster.nodes[0].restart_template,
+            RestartTemplate::Uninit
+        ));
     }
 }
