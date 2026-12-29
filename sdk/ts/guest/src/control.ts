@@ -26,6 +26,7 @@ export interface GuestMeta {
   rack?: string | null;
   dc?: string | null;
   buggify?: boolean;
+  nodes: Array<Record<string, unknown>>;
   peers?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }

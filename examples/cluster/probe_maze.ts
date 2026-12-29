@@ -21,7 +21,7 @@ export default defineWorkload((args) => {
     compose,
     services: {
       client: {
-        command: ["python3", "-u", "/build/client.py", String(depth)],
+        command: ["node", "/build/client.ts", String(depth)],
       },
     },
     explore: {

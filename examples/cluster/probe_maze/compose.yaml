@@ -1,7 +1,7 @@
 name: probe-maze
 
 x-falsim:
-  mem_mib: 192
+  mem_mib: 256
   stop_when: driver
   max_virtual_ms: 20000
   network:
@@ -10,13 +10,12 @@ x-falsim:
     jitter_us: 100
 
 x-replica: &replica
-  image: python:3.13-alpine
+  image: node:22-alpine
   command:
-    - python3
-    - -u
-    - /build/server.py
+    - node
+    - /build/server.ts
   volumes:
-    - ./server.py:/build/server.py:ro
+    - ./server.ts:/build/server.ts:ro
   x-falsim:
     role: service
 
@@ -34,18 +33,19 @@ services:
         ipv4_address: 10.0.0.2
 
   client:
-    image: python:3.13-alpine
+    image: node:22-alpine
     command:
-      - python3
-      - -u
-      - /build/client.py
+      - node
+      - /build/client.ts
       - "${MAZE_DEPTH:-12}"
     volumes:
-      - ./client.py:/build/client.py:ro
-      - ../../../sdk/python/falsim/__init__.py:/build/falsim____init__.py:ro
-      - ../../../sdk/python/falsim/cov.py:/build/falsim__cov.py:ro
-      - ../../../sdk/python/falsim/guest.py:/build/falsim__guest.py:ro
-      - ../../../sdk/python/falsim/types.py:/build/falsim__types.py:ro
+      - ./client.ts:/build/client.ts:ro
+      - ../../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+      - ../../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+      - ../../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+      - ../../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+      - ../../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+      - ../../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
     networks:
       default:
         ipv4_address: 10.0.0.10

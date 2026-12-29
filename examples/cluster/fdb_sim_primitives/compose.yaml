@@ -1,7 +1,7 @@
 name: fdb-sim-primitives
 
 x-falsim:
-  mem_mib: 192
+  mem_mib: 256
   stop_when: all
   max_virtual_ms: 60000
   slice_us: 250
@@ -19,17 +19,18 @@ x-falsim:
       - n1
 
 x-node-common: &node-common
-  image: python:3.13-alpine
+  image: node:22-alpine
   command:
-    - python3
-    - -u
-    - /build/guest.py
+    - node
+    - /build/guest.ts
   volumes:
-    - ./guest.py:/build/guest.py:ro
-    - ../../../sdk/python/falsim/__init__.py:/build/falsim____init__.py:ro
-    - ../../../sdk/python/falsim/cov.py:/build/falsim__cov.py:ro
-    - ../../../sdk/python/falsim/guest.py:/build/falsim__guest.py:ro
-    - ../../../sdk/python/falsim/types.py:/build/falsim__types.py:ro
+    - ./guest.ts:/build/guest.ts:ro
+    - ../../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+    - ../../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+    - ../../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+    - ../../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+    - ../../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+    - ../../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
 
 services:
   n1:
