@@ -1104,6 +1104,94 @@ impl Machine {
         Ok(())
     }
 
+    /// Enables or clears a deterministic `virtio-blk` stall (`FaultKind::StallDisk`).
+    pub fn set_disk_stalled(
+        &mut self,
+        stalled: bool,
+        drain: bool,
+    ) -> std::result::Result<(), (bool, anyhow::Error)> {
+        let Some(blk) = self.virtio_blk.as_mut() else {
+            if stalled {
+                return Err((
+                    false,
+                    anyhow::anyhow!("node does not have a writable virtio-blk device attached"),
+                ));
+            }
+            return Ok(());
+        };
+        if !stalled && !drain {
+            blk.force_stalled_flag(false);
+            return Ok(());
+        }
+        let prev_stalled = blk.is_stalled();
+        let (outcome, drain_err) =
+            match blk.set_stalled(stalled, self.dev.disk.as_ref(), RAM_BASE, &mut self.dev.ram) {
+                Ok(outcome) => (outcome, None),
+                Err((outcome, err)) => (outcome, Some(err)),
+            };
+        let irreversible = outcome.completed > 0 || outcome.delay_ns > 0;
+        let fast_status = if self.dev.fast_virtio {
+            blk.peek_interrupt_status()
+        } else {
+            0
+        };
+        if self.dev.dirty_log_enabled {
+            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+        }
+        if outcome.delay_ns > 0 {
+            let delay_res = (|| -> Result<()> {
+                self.dev.sync_shared_timer()?;
+                let target_local = self.dev.clock.now.saturating_add(outcome.delay_ns);
+                self.advance_idle_to(target_local)
+            })();
+            if let Err(e) = delay_res {
+                if let Some(blk) = self.virtio_blk.as_mut() {
+                    blk.force_stalled_flag(prev_stalled);
+                }
+                return Err((irreversible, e));
+            }
+        }
+        let need_fast_irq = self.dev.fast_virtio && fast_status != 0;
+        let need_legacy_irq = !self.dev.fast_virtio && outcome.irq_level;
+        if outcome.completed > 0 || need_fast_irq || need_legacy_irq {
+            let irq_res = if need_fast_irq {
+                self.deliver_virtio_irq(
+                    pv::VIRTIO_SLOT_BLK,
+                    VIRTIO_BLK_SPI_INTID,
+                    fast_status,
+                    false,
+                    true,
+                )
+            } else if need_legacy_irq {
+                self.deliver_virtio_irq(
+                    pv::VIRTIO_SLOT_BLK,
+                    VIRTIO_BLK_SPI_INTID,
+                    0,
+                    true,
+                    true,
+                )
+            } else {
+                Ok(())
+            };
+            if let Err(e) = irq_res {
+                if let Some(blk) = self.virtio_blk.as_mut() {
+                    blk.force_stalled_flag(prev_stalled);
+                }
+                return Err((irreversible, e));
+            }
+            if need_fast_irq
+                && let Some(blk) = self.virtio_blk.as_mut()
+            {
+                blk.clear_interrupt_status(fast_status);
+            }
+            self.dev.idle = false;
+        }
+        if let Some(e) = drain_err {
+            return Err((irreversible, e));
+        }
+        Ok(())
+    }
+
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
         if let Some(vnet) = self.virtio_net.as_mut() {
             let (delivered, outcome) = vnet.push_rx_frame(frame, RAM_BASE, &mut self.dev.ram)?;

@@ -142,6 +142,22 @@ pub enum FaultKind {
         node: usize,
         faults: crate::disk::DiskFaultConfig,
     },
+    /// Deterministically stalls `virtio-blk` request completions on `node`
+    /// until cluster virtual time `until_ns` (or `UnstallDisk` / crash /
+    /// rewind), modeling hung SSDs or cloud block volumes.
+    StallDisk { node: usize, until_ns: u64 },
+    /// Immediately clears an active `FaultKind::StallDisk` on `node` and
+    /// drains queued `virtio-blk` requests.
+    UnstallDisk { node: usize },
+    /// Applies a bounded transient `BLK_STATUS_IOERR` burst (`io_error_ppm` in
+    /// `0..=1_000_000`) on `node`'s virtual disk until cluster virtual time
+    /// `until_ns`, automatically restoring the baseline [`crate::disk::DiskFaultConfig`]
+    /// when `until_ns` is reached (or immediately when `io_error_ppm == 0`).
+    SetDiskError {
+        node: usize,
+        io_error_ppm: u32,
+        until_ns: u64,
+    },
     /// Injects deterministic console input bytes into `node`'s
     /// `/dev/falsim-console` device.
     SendInput { node: usize, data: Vec<u8> },
@@ -276,6 +292,15 @@ pub const DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS: u64 = 500_000_000;
 /// Default max absolute clock drift when `clock_drift_prob_ppm > 0` and
 /// `max_clock_drift_ppm == 0` (2,000 ppm).
 pub const DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM: u32 = 2_000;
+/// Default max disk stall duration when `disk_stall_prob_ppm > 0` and
+/// `max_disk_stall_ns == 0` (500 ms).
+pub const DEFAULT_NEMESIS_MAX_DISK_STALL_NS: u64 = 500_000_000;
+/// Default max transient disk error burst duration when `disk_error_prob_ppm > 0`
+/// and `max_disk_error_ns == 0` (500 ms).
+pub const DEFAULT_NEMESIS_MAX_DISK_ERROR_NS: u64 = 500_000_000;
+/// Default transient `io_error_ppm` burst intensity when `disk_error_prob_ppm > 0`
+/// and `disk_error_io_ppm == 0` (500,000 ppm = 50%).
+pub const DEFAULT_NEMESIS_DISK_ERROR_IO_PPM: u32 = 500_000;
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -335,6 +360,26 @@ pub struct NemesisConfig {
     /// [`DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM`]).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_clock_drift_ppm: u32,
+    /// Probability (ppm) on a tick to stall an eligible live node's virtual
+    /// disk (`FaultKind::StallDisk`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_stall_prob_ppm: u32,
+    /// Upper bound in nanoseconds for nemesis disk stalls (`0` uses
+    /// [`DEFAULT_NEMESIS_MAX_DISK_STALL_NS`]).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_disk_stall_ns: u64,
+    /// Probability (ppm) on a tick to inject a bounded transient disk error
+    /// burst (`FaultKind::SetDiskError`) on an eligible live node.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_error_prob_ppm: u32,
+    /// Upper bound in nanoseconds for nemesis transient disk error bursts
+    /// (`0` uses [`DEFAULT_NEMESIS_MAX_DISK_ERROR_NS`]).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_disk_error_ns: u64,
+    /// Transient `io_error_ppm` intensity injected during a nemesis disk error
+    /// burst (`0` uses [`DEFAULT_NEMESIS_DISK_ERROR_IO_PPM`]).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_error_io_ppm: u32,
 }
 
 /// Static configuration of the virtual L2 switch.
@@ -545,6 +590,50 @@ pub trait FaultHooks {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Stalls or unstalls `node`'s `virtio-blk` device in timeline order before
+    /// the switch commits `stalled_disks` state (and before any later crash or
+    /// restart at the same timestamp).
+    fn on_set_disk_stalled(
+        &mut self,
+        _at_ns: u64,
+        _node: usize,
+        _stalled: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Sets or clears a bounded transient `io_error_ppm` override on `node`'s
+    /// virtual disk in timeline order without mutating baseline disk faults.
+    fn on_set_transient_disk_error(
+        &mut self,
+        _node: usize,
+        _io_error_ppm: Option<u32>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Returns `true` if `node` is currently alive (neither crashed nor exited)
+    /// and has a writable virtual disk attached (used to filter automatic
+    /// nemesis disk-stall / disk-error targets).
+    fn node_has_disk(&self, _node: usize) -> bool {
+        true
+    }
+
+    /// Returns `true` if `node` has already exited (terminal state), so branch
+    /// or scheduled positive disk faults skip it cleanly just like crashed
+    /// nodes without erroring or poisoning a worker (#8369).
+    fn node_is_exited(&self, _node: usize) -> bool {
+        false
+    }
+
+    /// Validates that `node` has a writable virtual disk configured before an
+    /// explicit positive `StallDisk` or `SetDiskError` fault (even if `node` is
+    /// currently crashed, so crashed diskless nodes fail loudly while clears
+    /// stay harmless, #8347).
+    fn validate_disk_target(&self, _node: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 struct NoopFaultHooks;
@@ -612,6 +701,16 @@ pub struct NetSwitchState {
     pub control_tx_seq: u64,
     #[serde(default)]
     pub control: crate::control::ControlPlaneState,
+    /// Active `FaultKind::StallDisk` deadlines (`node -> until_ns`). Skipped
+    /// from the v3..v14 bincode body and carried in the v15
+    /// `ClusterDiskFaultExtension` trailer so legacy keyframes remain
+    /// byte-for-byte decodable.
+    #[serde(skip)]
+    pub stalled_disks: BTreeMap<usize, u64>,
+    /// Active `FaultKind::SetDiskError` windows (`node -> (io_error_ppm, until_ns)`).
+    /// Skipped from the v3..v14 bincode body and carried in the v15 trailer.
+    #[serde(skip)]
+    pub disk_errors: BTreeMap<usize, (u32, u64)>,
 }
 
 /// Maximum distinct switch-level signatures recorded per run when black-box
@@ -842,6 +941,8 @@ pub struct NetSwitch {
     clogged_links: BTreeMap<(usize, usize), u64>,
     clogged_send: BTreeMap<usize, u64>,
     clogged_recv: BTreeMap<usize, u64>,
+    stalled_disks: BTreeMap<usize, u64>,
+    disk_errors: BTreeMap<usize, (u32, u64)>,
     nemesis_enabled: bool,
     links: BTreeMap<(usize, usize), LinkOverride>,
     /// Per-source monotonic TX sequence counters.
@@ -905,6 +1006,12 @@ const NEMESIS_CLOCK_DRIFT_PICK: u64 = 22;
 const NEMESIS_CLOCK_DRIFT_PPM: u64 = 23;
 const NEMESIS_REPLACE_ROLL: u64 = 24;
 const NEMESIS_REPLACE_PICK: u64 = 25;
+const NEMESIS_DISK_STALL_ROLL: u64 = 26;
+const NEMESIS_DISK_STALL_PICK: u64 = 27;
+const NEMESIS_DISK_STALL_DUR: u64 = 28;
+const NEMESIS_DISK_ERROR_ROLL: u64 = 29;
+const NEMESIS_DISK_ERROR_PICK: u64 = 30;
+const NEMESIS_DISK_ERROR_DUR: u64 = 31;
 
 fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -976,6 +1083,8 @@ impl NetSwitch {
             clogged_links: BTreeMap::new(),
             clogged_send: BTreeMap::new(),
             clogged_recv: BTreeMap::new(),
+            stalled_disks: BTreeMap::new(),
+            disk_errors: BTreeMap::new(),
             nemesis_enabled: true,
             links,
             src_tx_seq: vec![0; node_count],
@@ -1066,6 +1175,8 @@ impl NetSwitch {
             clogged_links: state.clogged_links,
             clogged_send: state.clogged_send,
             clogged_recv: state.clogged_recv,
+            stalled_disks: state.stalled_disks,
+            disk_errors: state.disk_errors,
             nemesis_enabled: state.nemesis_enabled,
             links,
             src_tx_seq,
@@ -1173,6 +1284,8 @@ impl NetSwitch {
             stats: self.stats,
             control_tx_seq: self.control_tx_seq,
             control: self.control.snapshot(),
+            stalled_disks: self.stalled_disks.clone(),
+            disk_errors: self.disk_errors.clone(),
         }
     }
 
@@ -1260,6 +1373,7 @@ impl NetSwitch {
         let mut valid_from = 0u64;
         let mut valid_until = u64::MAX;
         let mut has_clog = false;
+        let mut has_disk_fault = false;
         for &u in self
             .clogged_links
             .values()
@@ -1273,10 +1387,23 @@ impl NetSwitch {
                 valid_from = valid_from.max(u);
             }
         }
+        for &u in self
+            .stalled_disks
+            .values()
+            .chain(self.disk_errors.values().map(|(_, u)| u))
+        {
+            if u > now_ns {
+                has_disk_fault = true;
+                valid_until = valid_until.min(u);
+            } else {
+                valid_from = valid_from.max(u);
+            }
+        }
         let sig = if self.blocked.is_empty()
             && self.crashed.is_empty()
             && self.paused.is_empty()
             && !has_clog
+            && !has_disk_fault
         {
             0
         } else {
@@ -1304,6 +1431,18 @@ impl NetSwitch {
                 for (&n, &u) in &self.clogged_recv {
                     if u > now_ns {
                         h = mix64(h ^ (n as u64) ^ 0x6006);
+                    }
+                }
+            }
+            if has_disk_fault {
+                for (&n, &u) in &self.stalled_disks {
+                    if u > now_ns {
+                        h = mix64(h ^ (n as u64) ^ 0x7007);
+                    }
+                }
+                for (&n, &(_, u)) in &self.disk_errors {
+                    if u > now_ns {
+                        h = mix64(h ^ (n as u64) ^ 0x8008);
                     }
                 }
             }
@@ -1837,7 +1976,28 @@ impl NetSwitch {
             .as_ref()
             .filter(|_| self.nemesis_enabled && self.next_nemesis_ns < self.config.fault_window.end)
             .map(|_| self.next_nemesis_ns);
-        [scripted, dynamic, nemesis].into_iter().flatten().min()
+        let disk_stall_expiry = self
+            .stalled_disks
+            .values()
+            .copied()
+            .filter(|&u| u < u64::MAX)
+            .min();
+        let disk_error_expiry = self
+            .disk_errors
+            .values()
+            .map(|&(_, u)| u)
+            .filter(|&u| u < u64::MAX)
+            .min();
+        [
+            scripted,
+            dynamic,
+            nemesis,
+            disk_stall_expiry,
+            disk_error_expiry,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Timestamp of the next step-pinned interactive fault whose step
@@ -2067,6 +2227,25 @@ impl NetSwitch {
     /// dynamic faults/nemesis) upon encountering a due
     /// [`FaultKind::ApplyBranch`], so the cluster executes the branch in exact
     /// timeline order before any subsequent fault at `<= up_to_ns`.
+    fn next_disk_expiry_ns(&self) -> Option<u64> {
+        let s = self
+            .stalled_disks
+            .values()
+            .copied()
+            .filter(|&u| u < u64::MAX)
+            .min();
+        let e = self
+            .disk_errors
+            .values()
+            .map(|&(_, u)| u)
+            .filter(|&u| u < u64::MAX)
+            .min();
+        match (s, e) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn fire_due_timed_faults_with<H: FaultHooks>(
         &mut self,
         up_to_ns: u64,
@@ -2074,76 +2253,137 @@ impl NetSwitch {
         actions: &mut Vec<(u64, FaultAction)>,
         hooks: &mut H,
     ) -> Result<(), H::Error> {
-        // 1. Time-scheduled scripted faults
-        while let Some(fault) = self.timed_faults.get(self.next_timed_fault_idx).cloned() {
-            if fault.at_ns > up_to_ns {
-                break;
+        // Chronologically merge all four due sources (disk expirations,
+        // scripted faults, branch-delayed dynamic faults, and nemesis ticks)
+        // by earliest timestamp <= `up_to_ns` so a batched time jump can never
+        // drain stalled writes before an earlier dynamic crash (#8346, #8370).
+        loop {
+            // Advance past any nemesis ticks outside `fault_window` before
+            // computing the minimum due timestamp.
+            if self.nemesis_enabled
+                && let Some(nem) = &self.config.nemesis
+            {
+                let tick = nem.tick_ns.max(1);
+                while self.next_nemesis_ns <= up_to_ns {
+                    if self.next_nemesis_ns >= self.config.fault_window.end {
+                        self.next_nemesis_ns = u64::MAX;
+                        break;
+                    }
+                    if self.config.fault_window.contains(&self.next_nemesis_ns) {
+                        break;
+                    }
+                    self.next_nemesis_ns = self.next_nemesis_ns.saturating_add(tick);
+                }
             }
-            if matches!(fault.kind, FaultKind::ApplyBranch { .. }) {
+
+            let t_exp = self.next_disk_expiry_ns().filter(|&t| t <= up_to_ns);
+            let t_script = self
+                .timed_faults
+                .get(self.next_timed_fault_idx)
+                .filter(|f| f.at_ns <= up_to_ns)
+                .map(|f| f.at_ns);
+            let t_dyn = self
+                .dynamic_faults
+                .first()
+                .filter(|(t, _)| *t <= up_to_ns)
+                .map(|(t, _)| *t);
+            let t_nem = if self.nemesis_enabled
+                && self.config.nemesis.is_some()
+                && self.next_nemesis_ns <= up_to_ns
+                && self.config.fault_window.contains(&self.next_nemesis_ns)
+            {
+                Some(self.next_nemesis_ns)
+            } else {
+                None
+            };
+
+            let Some(min_t) = [t_exp, t_script, t_dyn, t_nem].into_iter().flatten().min() else {
+                break;
+            };
+
+            // Preserve legacy ApplyBranch stop boundary: all expirations and
+            // faults strictly before `ApplyBranch.at_ns` have already run; stop
+            // immediately when the next scripted fault at `min_t` is ApplyBranch.
+            if t_script == Some(min_t)
+                && self
+                    .timed_faults
+                    .get(self.next_timed_fault_idx)
+                    .is_some_and(|f| matches!(f.kind, FaultKind::ApplyBranch { .. }))
+            {
                 return Ok(());
             }
-            let ev_start = events.len();
-            let mut fault_actions = Vec::new();
-            self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
-            self.next_timed_fault_idx += 1;
-            discard_superseded_actions_for_events(&events[ev_start..], actions);
-            for a in fault_actions {
-                actions.push((fault.at_ns, a));
+            // Canonical tie order at `min_t`:
+            // 1. Disk expirations (error clears before co-expiring unstalls)
+            if t_exp == Some(min_t) {
+                self.expire_due_disk_faults(min_t, events, actions, hooks)?;
             }
-        }
 
-        // 1b. Branch-scheduled dynamic faults
-        let max_crashed = self.config.nemesis.as_ref().map(|n| n.max_crashed);
-        while let Some((at_ns, kind)) = self.dynamic_faults.first().cloned() {
-            if at_ns > up_to_ns {
-                break;
-            }
-            let exceeds_crash_cap = match kind {
-                FaultKind::Crash { .. } => max_crashed.is_some_and(|cap| self.crashed.len() >= cap),
-                FaultKind::ReplaceNode { node } => {
-                    !self.crashed.contains(&node)
-                        && max_crashed.is_some_and(|cap| self.crashed.len() >= cap)
-                }
-                _ => false,
-            };
-            if exceeds_crash_cap {
-                self.dynamic_faults.remove(0);
-                continue;
-            }
-            let ev_start = events.len();
-            let mut fault_actions = Vec::new();
-            self.apply_fault(at_ns, &kind, events, &mut fault_actions, hooks)?;
-            self.dynamic_faults.remove(0);
-            discard_superseded_actions_for_events(&events[ev_start..], actions);
-            for a in fault_actions {
-                actions.push((at_ns, a));
-            }
-        }
-
-        // 2. Schedule-driven nemesis ticks (skipped while disabled via SetNemesis)
-        if self.nemesis_enabled
-            && let Some(nem) = self.config.nemesis.clone()
-        {
-            let tick = nem.tick_ns.max(1);
-            while self.nemesis_enabled && self.next_nemesis_ns <= up_to_ns {
-                let t = self.next_nemesis_ns;
-                if t >= self.config.fault_window.end {
-                    self.next_nemesis_ns = u64::MAX;
+            // 2. Scripted faults at `min_t`
+            while let Some(fault) = self.timed_faults.get(self.next_timed_fault_idx).cloned() {
+                if fault.at_ns > min_t {
                     break;
                 }
-                if !self.config.fault_window.contains(&t) {
-                    self.next_nemesis_ns = t.saturating_add(tick);
+                if matches!(fault.kind, FaultKind::ApplyBranch { .. }) {
+                    return Ok(());
+                }
+                let ev_start = events.len();
+                let mut fault_actions = Vec::new();
+                self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
+                self.next_timed_fault_idx += 1;
+                discard_superseded_actions_for_events(&events[ev_start..], actions);
+                for a in fault_actions {
+                    actions.push((fault.at_ns, a));
+                }
+            }
+
+            // 3. Branch-scheduled dynamic faults at `min_t`
+            let max_crashed = self.config.nemesis.as_ref().map(|n| n.max_crashed);
+            while let Some((at_ns, kind)) = self.dynamic_faults.first().cloned() {
+                if at_ns > min_t {
+                    break;
+                }
+                let exceeds_crash_cap = match kind {
+                    FaultKind::Crash { .. } => {
+                        max_crashed.is_some_and(|cap| self.crashed.len() >= cap)
+                    }
+                    FaultKind::ReplaceNode { node } => {
+                        !self.crashed.contains(&node)
+                            && max_crashed.is_some_and(|cap| self.crashed.len() >= cap)
+                    }
+                    _ => false,
+                };
+                if exceeds_crash_cap {
+                    self.dynamic_faults.remove(0);
                     continue;
                 }
+                let ev_start = events.len();
+                let mut fault_actions = Vec::new();
+                self.apply_fault(at_ns, &kind, events, &mut fault_actions, hooks)?;
+                self.dynamic_faults.remove(0);
+                discard_superseded_actions_for_events(&events[ev_start..], actions);
+                for a in fault_actions {
+                    actions.push((at_ns, a));
+                }
+            }
+
+            // 4. Nemesis tick at `min_t`
+            if self.nemesis_enabled
+                && self.next_nemesis_ns == min_t
+                && let Some(nem) = self.config.nemesis.clone()
+                && self.config.fault_window.contains(&min_t)
+            {
+                let tick = nem.tick_ns.max(1);
                 let ev_start = events.len();
                 let prev_blocked = self.blocked.clone();
                 let prev_stats = self.stats;
                 let prev_recorded = self.recorded_nemesis_faults.len();
                 let mut tick_actions = Vec::new();
-                if let Err(err) = self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks) {
+                if let Err(err) =
+                    self.run_nemesis_tick(min_t, &nem, events, &mut tick_actions, hooks)
+                {
                     // Roll back switch-only mutations (e.g. Partition/Heal) and
                     // emitted events from this tick so a failed ReplaceNode/
-                    // Restart/Crash hook never leaks a partial tick (#8333).
+                    // Restart/Crash hook never leaks a partial tick.
                     self.blocked = prev_blocked;
                     self.stats = prev_stats;
                     self.cached_topo = None;
@@ -2151,17 +2391,64 @@ impl NetSwitch {
                     events.truncate(ev_start);
                     return Err(err);
                 }
-                self.next_nemesis_ns = t.saturating_add(tick);
+                self.next_nemesis_ns = min_t.saturating_add(tick);
                 discard_superseded_actions_for_events(&events[ev_start..], actions);
                 for a in tick_actions {
-                    actions.push((t, a));
-                }
-                if self.next_nemesis_ns == u64::MAX {
-                    break;
+                    actions.push((min_t, a));
                 }
             }
         }
 
+        Ok(())
+    }
+
+    fn expire_due_disk_faults<H: FaultHooks>(
+        &mut self,
+        up_to_ns: u64,
+        events: &mut Vec<NetEvent>,
+        _actions: &mut Vec<(u64, FaultAction)>,
+        hooks: &mut H,
+    ) -> Result<(), H::Error> {
+        // Order all due expirations chronologically by `(until_ns, kind, node)`,
+        // clearing expired transient disk errors (`kind = 0`) BEFORE draining
+        // co-expiring disk stalls (`kind = 1`) so an expired error window never
+        // affects requests drained at the exact same timestamp (#8338).
+        const KIND_ERROR_CLEAR: u8 = 0;
+        const KIND_STALL_CLEAR: u8 = 1;
+        let mut due: Vec<(u64, u8, usize)> = Vec::new();
+        for (&node, &(_, until_ns)) in &self.disk_errors {
+            if until_ns <= up_to_ns && until_ns < u64::MAX {
+                due.push((until_ns, KIND_ERROR_CLEAR, node));
+            }
+        }
+        for (&node, &until_ns) in &self.stalled_disks {
+            if until_ns <= up_to_ns && until_ns < u64::MAX {
+                due.push((until_ns, KIND_STALL_CLEAR, node));
+            }
+        }
+        due.sort_unstable();
+        for (until_ns, kind, node) in due {
+            match kind {
+                KIND_ERROR_CLEAR => {
+                    hooks.on_set_transient_disk_error(node, None)?;
+                    self.disk_errors.remove(&node);
+                    self.cached_topo = None;
+                    events.push(NetEvent::DiskError {
+                        ns: until_ns,
+                        node,
+                        io_error_ppm: 0,
+                        until_ns,
+                    });
+                }
+                KIND_STALL_CLEAR => {
+                    hooks.on_set_disk_stalled(until_ns, node, false)?;
+                    self.stalled_disks.remove(&node);
+                    self.cached_topo = None;
+                    events.push(NetEvent::DiskUnstall { ns: until_ns, node });
+                }
+                _ => unreachable!(),
+            }
+        }
         Ok(())
     }
 
@@ -2406,6 +2693,8 @@ impl NetSwitch {
                     let power_loss = hooks.on_crash(*node)?;
                     self.crashed.insert(*node);
                     self.paused.remove(node);
+                    self.stalled_disks.remove(node);
+                    self.disk_errors.remove(node);
                     actions.retain(|a| a.superseded_node() != Some(*node));
                     self.control.drop_node(*node);
                     self.stats.crashes += 1;
@@ -2431,6 +2720,8 @@ impl NetSwitch {
                     let boot_count = hooks.on_restart(at_ns, *node, self.buggify())?;
                     self.crashed.remove(node);
                     self.paused.remove(node);
+                    self.stalled_disks.remove(node);
+                    self.disk_errors.remove(node);
                     actions.retain(|a| a.superseded_node() != Some(*node));
                     self.stats.restarts += 1;
                     events.push(NetEvent::NodeRestart {
@@ -2447,6 +2738,8 @@ impl NetSwitch {
                         hooks.on_replace_node(at_ns, *node, self.buggify())?;
                     self.crashed.remove(node);
                     self.paused.remove(node);
+                    self.stalled_disks.remove(node);
+                    self.disk_errors.remove(node);
                     actions.retain(|a| a.superseded_node() != Some(*node));
                     self.control.drop_node(*node);
                     self.control.set_node_incarnation(*node, incarnation);
@@ -2548,6 +2841,76 @@ impl NetSwitch {
             FaultKind::SetDiskFaults { node, faults } => {
                 if *node < self.config.node_count {
                     hooks.on_set_disk_faults(*node, *faults)?;
+                }
+            }
+            FaultKind::StallDisk { node, until_ns } => {
+                if *node < self.config.node_count {
+                    if *until_ns > at_ns {
+                        hooks.validate_disk_target(*node)?;
+                        if !self.crashed.contains(node) && !hooks.node_is_exited(*node) {
+                            hooks.on_set_disk_stalled(at_ns, *node, true)?;
+                            self.stalled_disks.insert(*node, *until_ns);
+                            events.push(NetEvent::DiskStall {
+                                ns: at_ns,
+                                node: *node,
+                                until_ns: *until_ns,
+                            });
+                        }
+                    } else if !self.crashed.contains(node) && self.stalled_disks.contains_key(node)
+                    {
+                        hooks.on_set_disk_stalled(at_ns, *node, false)?;
+                        self.stalled_disks.remove(node);
+                        events.push(NetEvent::DiskUnstall {
+                            ns: at_ns,
+                            node: *node,
+                        });
+                    }
+                }
+            }
+            FaultKind::UnstallDisk { node } => {
+                if *node < self.config.node_count && self.stalled_disks.contains_key(node) {
+                    hooks.on_set_disk_stalled(at_ns, *node, false)?;
+                    self.stalled_disks.remove(node);
+                    events.push(NetEvent::DiskUnstall {
+                        ns: at_ns,
+                        node: *node,
+                    });
+                }
+            }
+            FaultKind::SetDiskError {
+                node,
+                io_error_ppm,
+                until_ns,
+            } => {
+                if *node < self.config.node_count {
+                    let clamped_ppm = (*io_error_ppm).min(PPM_SCALE);
+                    if clamped_ppm > 0 && *until_ns > at_ns {
+                        hooks.validate_disk_target(*node)?;
+                        if !self.crashed.contains(node) && !hooks.node_is_exited(*node) {
+                            hooks.on_set_transient_disk_error(*node, Some(clamped_ppm))?;
+                            self.disk_errors.insert(*node, (clamped_ppm, *until_ns));
+                            events.push(NetEvent::DiskError {
+                                ns: at_ns,
+                                node: *node,
+                                io_error_ppm: clamped_ppm,
+                                until_ns: *until_ns,
+                            });
+                        }
+                    } else {
+                        let had = self.disk_errors.contains_key(node);
+                        if had || clamped_ppm == 0 {
+                            hooks.on_set_transient_disk_error(*node, None)?;
+                            self.disk_errors.remove(node);
+                            if had || hooks.node_has_disk(*node) {
+                                events.push(NetEvent::DiskError {
+                                    ns: at_ns,
+                                    node: *node,
+                                    io_error_ppm: 0,
+                                    until_ns: at_ns,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             FaultKind::SendInput { node, data } => {
@@ -2896,6 +3259,82 @@ impl NetSwitch {
                         actions,
                         hooks,
                     )?;
+                }
+            }
+
+            let live_disk_eligible: Vec<usize> = live_eligible
+                .iter()
+                .copied()
+                .filter(|&n| hooks.node_has_disk(n))
+                .collect();
+
+            // Stall an eligible live disk-backed node's virtual disk for up to `max_disk_stall_ns`.
+            if nem.disk_stall_prob_ppm > 0 && !live_disk_eligible.is_empty() {
+                let draw = (nemesis_draw(seed, at_ns, NEMESIS_DISK_STALL_ROLL)
+                    % u64::from(PPM_SCALE)) as u32;
+                if draw < nem.disk_stall_prob_ppm {
+                    let pick = live_disk_eligible[(nemesis_draw(seed, at_ns, NEMESIS_DISK_STALL_PICK)
+                        as usize)
+                        % live_disk_eligible.len()];
+                    let max_dur = if nem.max_disk_stall_ns == 0 {
+                        DEFAULT_NEMESIS_MAX_DISK_STALL_NS
+                    } else {
+                        nem.max_disk_stall_ns
+                    };
+                    let dur = 1 + (nemesis_draw(seed, at_ns, NEMESIS_DISK_STALL_DUR) % max_dur);
+                    let until_ns = at_ns
+                        .saturating_add(dur)
+                        .min(self.config.fault_window.end);
+                    if until_ns > at_ns {
+                        self.apply_nemesis_fault(
+                            at_ns,
+                            FaultKind::StallDisk {
+                                node: pick,
+                                until_ns,
+                            },
+                            events,
+                            actions,
+                            hooks,
+                        )?;
+                    }
+                }
+            }
+
+            // Inject a bounded transient disk error burst on an eligible live disk-backed node.
+            if nem.disk_error_prob_ppm > 0 && !live_disk_eligible.is_empty() {
+                let draw = (nemesis_draw(seed, at_ns, NEMESIS_DISK_ERROR_ROLL)
+                    % u64::from(PPM_SCALE)) as u32;
+                if draw < nem.disk_error_prob_ppm {
+                    let pick = live_disk_eligible[(nemesis_draw(seed, at_ns, NEMESIS_DISK_ERROR_PICK)
+                        as usize)
+                        % live_disk_eligible.len()];
+                    let max_dur = if nem.max_disk_error_ns == 0 {
+                        DEFAULT_NEMESIS_MAX_DISK_ERROR_NS
+                    } else {
+                        nem.max_disk_error_ns
+                    };
+                    let dur = 1 + (nemesis_draw(seed, at_ns, NEMESIS_DISK_ERROR_DUR) % max_dur);
+                    let until_ns = at_ns
+                        .saturating_add(dur)
+                        .min(self.config.fault_window.end);
+                    let io_error_ppm = if nem.disk_error_io_ppm == 0 {
+                        DEFAULT_NEMESIS_DISK_ERROR_IO_PPM
+                    } else {
+                        nem.disk_error_io_ppm.min(PPM_SCALE)
+                    };
+                    if until_ns > at_ns {
+                        self.apply_nemesis_fault(
+                            at_ns,
+                            FaultKind::SetDiskError {
+                                node: pick,
+                                io_error_ppm,
+                                until_ns,
+                            },
+                            events,
+                            actions,
+                            hooks,
+                        )?;
+                    }
                 }
             }
         }
@@ -4445,5 +4884,512 @@ mod tests {
         assert!(ev_atomic.iter().any(|e| matches!(e, NetEvent::Partition { .. })));
         assert!(ev_atomic.iter().any(|e| matches!(e, NetEvent::NodeReplace { .. })));
         assert!(!ev_atomic.iter().any(|e| matches!(e, NetEvent::Heal { .. })));
+    }
+
+    #[test]
+    fn stall_disk_and_set_disk_error_schedule_expire_clear_on_crash_and_nemesis() {
+        struct RecordingHooks {
+            transient_errors: Vec<(usize, Option<u32>)>,
+            stall_ops: Vec<(u64, usize, bool)>,
+            timeline: Vec<String>,
+            disk_nodes: Vec<bool>,
+            fail_unstall: bool,
+            fail_clear_err: bool,
+        }
+        impl FaultHooks for RecordingHooks {
+            type Error = anyhow::Error;
+            fn node_has_disk(&self, node: usize) -> bool {
+                self.disk_nodes.get(node).copied().unwrap_or(true)
+            }
+            fn on_crash(
+                &mut self,
+                node: usize,
+            ) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
+                self.timeline.push(format!("crash:{node}"));
+                Ok(None)
+            }
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                self.timeline.push(format!("restart:{node}"));
+                Ok(2)
+            }
+            fn on_set_disk_stalled(
+                &mut self,
+                at_ns: u64,
+                node: usize,
+                stalled: bool,
+            ) -> Result<(), Self::Error> {
+                if !stalled && self.fail_unstall {
+                    anyhow::bail!("injected unstall failure");
+                }
+                self.stall_ops.push((at_ns, node, stalled));
+                self.timeline.push(format!("stall:{node}:{stalled}"));
+                Ok(())
+            }
+            fn on_set_transient_disk_error(
+                &mut self,
+                node: usize,
+                io_error_ppm: Option<u32>,
+            ) -> Result<(), Self::Error> {
+                if io_error_ppm.is_none() && self.fail_clear_err {
+                    anyhow::bail!("injected clear disk error failure");
+                }
+                self.transient_errors.push((node, io_error_ppm));
+                self.timeline.push(format!("err:{node}:{io_error_ppm:?}"));
+                Ok(())
+            }
+        }
+
+        let cfg = NetSwitchConfig {
+            node_count: 3,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 50_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 15_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetDiskError {
+                        node: 1,
+                        io_error_ppm: 750_000,
+                        until_ns: 60_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 20_000_000,
+                    at_step: None,
+                    kind: FaultKind::StallDisk {
+                        node: 2,
+                        until_ns: 90_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 25_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 2 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut ev = Vec::new();
+        let mut actions = Vec::new();
+        let mut hooks = RecordingHooks {
+            transient_errors: Vec::new(),
+            stall_ops: Vec::new(),
+            timeline: Vec::new(),
+            disk_nodes: vec![true, true, true],
+            fail_unstall: false,
+            fail_clear_err: false,
+        };
+
+        // Fire stall on node 0 (10ms) and disk error on node 1 (15ms).
+        sw.fire_due_timed_faults_with(15_000_000, &mut ev, &mut actions, &mut hooks)
+            .unwrap();
+        assert_eq!(hooks.stall_ops, vec![(10_000_000, 0, true)]);
+        assert_eq!(hooks.transient_errors, vec![(1, Some(750_000))]);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            NetEvent::DiskStall {
+                node: 0,
+                until_ns: 50_000_000,
+                ..
+            }
+        )));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            NetEvent::DiskError {
+                node: 1,
+                io_error_ppm: 750_000,
+                until_ns: 60_000_000,
+                ..
+            }
+        )));
+
+        // Stall node 2 at 20ms, then crash node 2 at 25ms: crash clears its stall.
+        hooks.stall_ops.clear();
+        sw.fire_due_timed_faults_with(25_000_000, &mut ev, &mut actions, &mut hooks)
+            .unwrap();
+        assert_eq!(hooks.stall_ops, vec![(20_000_000, 2, true)]);
+        assert_eq!(sw.next_timed_fault_ns(), Some(50_000_000));
+
+        // Failed unstall at 50ms must preserve the deadline so a retry succeeds (#8311).
+        hooks.stall_ops.clear();
+        hooks.fail_unstall = true;
+        assert!(
+            sw.fire_due_timed_faults_with(50_000_000, &mut ev, &mut actions, &mut hooks)
+                .is_err()
+        );
+        assert_eq!(sw.next_timed_fault_ns(), Some(50_000_000));
+        hooks.fail_unstall = false;
+        sw.fire_due_timed_faults_with(50_000_000, &mut ev, &mut actions, &mut hooks)
+            .unwrap();
+        assert_eq!(hooks.stall_ops, vec![(50_000_000, 0, false)]);
+        assert_eq!(sw.next_timed_fault_ns(), Some(60_000_000));
+
+        // Failed explicit clear of node 1 disk error must preserve the active timer (#8312).
+        hooks.transient_errors.clear();
+        hooks.fail_clear_err = true;
+        assert!(
+            sw.apply_immediate_fault_with(
+                55_000_000,
+                &FaultKind::SetDiskError {
+                    node: 1,
+                    io_error_ppm: 0,
+                    until_ns: 55_000_000,
+                },
+                &mut ev,
+                &mut hooks,
+            )
+            .is_err()
+        );
+        assert_eq!(sw.next_timed_fault_ns(), Some(60_000_000));
+        hooks.fail_clear_err = false;
+        sw.fire_due_timed_faults_with(60_000_000, &mut ev, &mut actions, &mut hooks)
+            .unwrap();
+        assert_eq!(hooks.transient_errors, vec![(1, None)]);
+        // Crashed node 2 must not leave a dangling 90ms unstall timer.
+        assert_eq!(sw.next_timed_fault_ns(), None);
+
+        // Same-timestamp StallDisk -> Crash -> Restart runs inline in exact order
+        // so the stall never leaks onto the restarted VM (#8310).
+        let same_ts_cfg = NetSwitchConfig {
+            node_count: 1,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 90_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Restart { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut same_sw = NetSwitch::new(same_ts_cfg);
+        let mut same_ev = Vec::new();
+        let mut same_actions = Vec::new();
+        let mut same_hooks = RecordingHooks {
+            transient_errors: Vec::new(),
+            stall_ops: Vec::new(),
+            timeline: Vec::new(),
+            disk_nodes: vec![true],
+            fail_unstall: false,
+            fail_clear_err: false,
+        };
+        same_sw
+            .fire_due_timed_faults_with(10_000_000, &mut same_ev, &mut same_actions, &mut same_hooks)
+            .unwrap();
+        assert_eq!(
+            same_hooks.timeline,
+            vec!["stall:0:true", "crash:0", "restart:0"]
+        );
+        assert!(same_sw.snapshot().stalled_disks.is_empty());
+
+        // Nemesis ticks emit StallDisk and SetDiskError ONLY for disk-backed nodes (#8320).
+        let nem_cfg = NetSwitchConfig {
+            node_count: 2,
+            seed: 7,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 0,
+                heal_prob_ppm: 0,
+                crash_prob_ppm: 0,
+                restart_prob_ppm: 0,
+                disk_stall_prob_ppm: 1_000_000,
+                max_disk_stall_ns: 50_000_000,
+                disk_error_prob_ppm: 1_000_000,
+                max_disk_error_ns: 50_000_000,
+                disk_error_io_ppm: 400_000,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut nem_sw = NetSwitch::new(nem_cfg);
+        nem_sw.set_record_nemesis_faults(true);
+        let mut nem_ev = Vec::new();
+        let mut nem_actions = Vec::new();
+        let mut nem_hooks = RecordingHooks {
+            transient_errors: Vec::new(),
+            stall_ops: Vec::new(),
+            timeline: Vec::new(),
+            disk_nodes: vec![false, true],
+            fail_unstall: false,
+            fail_clear_err: false,
+        };
+        nem_sw
+            .fire_due_timed_faults_with(10_000_000, &mut nem_ev, &mut nem_actions, &mut nem_hooks)
+            .unwrap();
+        let recorded = nem_sw.take_recorded_nemesis_faults();
+        assert!(
+            recorded
+                .iter()
+                .any(|(_, k)| matches!(k, FaultKind::StallDisk { node: 1, .. })),
+            "expected nemesis StallDisk on disk-backed node 1: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|(_, k)| matches!(
+                k,
+                FaultKind::SetDiskError {
+                    node: 1,
+                    io_error_ppm: 400_000,
+                    ..
+                }
+            )),
+            "expected nemesis SetDiskError on disk-backed node 1: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|(_, k)| matches!(
+                k,
+                FaultKind::StallDisk { node: 0, .. } | FaultKind::SetDiskError { node: 0, .. }
+            )),
+            "diskless node 0 must not receive nemesis disk faults: {recorded:?}"
+        );
+
+        // #8338: Co-expiring SetDiskError and StallDisk at 100ms clear the error
+        // BEFORE draining the stall (and earlier error at 80ms clears first).
+        let co_cfg = NetSwitchConfig {
+            node_count: 1,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetDiskError {
+                        node: 0,
+                        io_error_ppm: 1_000_000,
+                        until_ns: 100_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 100_000_000,
+                    },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut co_sw = NetSwitch::new(co_cfg);
+        let mut co_ev = Vec::new();
+        let mut co_actions = Vec::new();
+        let mut co_hooks = RecordingHooks {
+            transient_errors: Vec::new(),
+            stall_ops: Vec::new(),
+            timeline: Vec::new(),
+            disk_nodes: vec![true],
+            fail_unstall: false,
+            fail_clear_err: false,
+        };
+        co_sw
+            .fire_due_timed_faults_with(10_000_000, &mut co_ev, &mut co_actions, &mut co_hooks)
+            .unwrap();
+        co_hooks.timeline.clear();
+        co_sw
+            .fire_due_timed_faults_with(100_000_000, &mut co_ev, &mut co_actions, &mut co_hooks)
+            .unwrap();
+        assert_eq!(
+            co_hooks.timeline,
+            vec!["err:0:None", "stall:0:false"],
+            "expired disk error must clear before co-expiring unstall drains"
+        );
+
+        // #8346: Batched jump across Crash(40ms) and StallDisk expiry(50ms)
+        // crashes at 40ms first and never drains stalled writes at 50ms.
+        let jump_cfg = NetSwitchConfig {
+            node_count: 1,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 50_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 40_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut jump_sw = NetSwitch::new(jump_cfg);
+        let mut jump_ev = Vec::new();
+        let mut jump_actions = Vec::new();
+        let mut jump_hooks = RecordingHooks {
+            transient_errors: Vec::new(),
+            stall_ops: Vec::new(),
+            timeline: Vec::new(),
+            disk_nodes: vec![true],
+            fail_unstall: false,
+            fail_clear_err: false,
+        };
+        jump_sw
+            .fire_due_timed_faults_with(10_000_000, &mut jump_ev, &mut jump_actions, &mut jump_hooks)
+            .unwrap();
+        jump_hooks.timeline.clear();
+        jump_sw
+            .fire_due_timed_faults_with(60_000_000, &mut jump_ev, &mut jump_actions, &mut jump_hooks)
+            .unwrap();
+        assert_eq!(
+            jump_hooks.timeline,
+            vec!["crash:0"],
+            "crash at 40ms must cancel 50ms stall without draining"
+        );
+
+        // #8370: Batched jump across dynamic Crash(40ms), StallDisk expiry(50ms),
+        // and scripted Heal(60ms) runs dynamic Crash(40ms) first and cancels the
+        // 50ms stall before the 60ms Heal.
+        let dyn_cfg = NetSwitchConfig {
+            node_count: 1,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 50_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 60_000_000,
+                    at_step: None,
+                    kind: FaultKind::Heal,
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut dyn_sw = NetSwitch::new(dyn_cfg);
+        dyn_sw.set_dynamic_faults(vec![(40_000_000, FaultKind::Crash { node: 0 })]);
+        let mut dyn_ev = Vec::new();
+        let mut dyn_actions = Vec::new();
+        let mut dyn_hooks = RecordingHooks {
+            transient_errors: Vec::new(),
+            stall_ops: Vec::new(),
+            timeline: Vec::new(),
+            disk_nodes: vec![true],
+            fail_unstall: false,
+            fail_clear_err: false,
+        };
+        dyn_sw
+            .fire_due_timed_faults_with(10_000_000, &mut dyn_ev, &mut dyn_actions, &mut dyn_hooks)
+            .unwrap();
+        dyn_hooks.timeline.clear();
+        dyn_sw
+            .fire_due_timed_faults_with(60_000_000, &mut dyn_ev, &mut dyn_actions, &mut dyn_hooks)
+            .unwrap();
+        assert_eq!(
+            dyn_hooks.timeline,
+            vec!["crash:0"],
+            "dynamic crash at 40ms must beat 50ms stall expiry even with scripted Heal at 60ms"
+        );
+
+        // #8347: Crashed diskless node rejects explicit positive StallDisk /
+        // SetDiskError while keeping clears harmless.
+        struct DisklessCrashHooks;
+        impl FaultHooks for DisklessCrashHooks {
+            type Error = anyhow::Error;
+            fn node_has_disk(&self, _node: usize) -> bool {
+                false
+            }
+            fn validate_disk_target(&self, node: usize) -> Result<(), Self::Error> {
+                anyhow::bail!("node {node} does not have a virtual disk attached")
+            }
+            fn on_crash(
+                &mut self,
+                _node: usize,
+            ) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
+                Ok(None)
+            }
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                _node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                Ok(2)
+            }
+        }
+        let mut dc_sw = NetSwitch::new(NetSwitchConfig {
+            node_count: 1,
+            ..NetSwitchConfig::default()
+        });
+        let mut dc_ev = Vec::new();
+        let mut dc_hooks = DisklessCrashHooks;
+        dc_sw
+            .apply_immediate_fault_with(10_000_000, &FaultKind::Crash { node: 0 }, &mut dc_ev, &mut dc_hooks)
+            .unwrap();
+        assert!(
+            dc_sw
+                .apply_immediate_fault_with(
+                    20_000_000,
+                    &FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 50_000_000,
+                    },
+                    &mut dc_ev,
+                    &mut dc_hooks,
+                )
+                .is_err()
+        );
+        assert!(
+            dc_sw
+                .apply_immediate_fault_with(
+                    20_000_000,
+                    &FaultKind::SetDiskError {
+                        node: 0,
+                        io_error_ppm: 500_000,
+                        until_ns: 50_000_000,
+                    },
+                    &mut dc_ev,
+                    &mut dc_hooks,
+                )
+                .is_err()
+        );
+        // Clears remain harmless on crashed diskless nodes.
+        dc_sw
+            .apply_immediate_fault_with(
+                25_000_000,
+                &FaultKind::UnstallDisk { node: 0 },
+                &mut dc_ev,
+                &mut dc_hooks,
+            )
+            .unwrap();
+        dc_sw
+            .apply_immediate_fault_with(
+                25_000_000,
+                &FaultKind::SetDiskError {
+                    node: 0,
+                    io_error_ppm: 0,
+                    until_ns: 25_000_000,
+                },
+                &mut dc_ev,
+                &mut dc_hooks,
+            )
+            .unwrap();
     }
 }

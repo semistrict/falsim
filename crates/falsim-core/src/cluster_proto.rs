@@ -689,6 +689,36 @@ pub struct SetDiskFaultsRequest {
     pub torn_write_on_crash_ppm: u32,
     #[prost(uint32, tag = "9")]
     pub io_error_ppm: u32,
+    #[prost(bool, tag = "10")]
+    pub arm_after_mount: bool,
+    #[prost(bool, tag = "11")]
+    pub fail_writes_only: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StallDiskRequest {
+    #[prost(string, tag = "1")]
+    pub node: ::prost::alloc::string::String,
+    #[prost(uint64, optional, tag = "2")]
+    pub duration_ms: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    pub duration_us: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub duration_ns: ::core::option::Option<u64>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetDiskErrorRequest {
+    #[prost(string, tag = "1")]
+    pub node: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub io_error_ppm: u32,
+    #[prost(uint64, optional, tag = "3")]
+    pub duration_ms: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub duration_us: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "5")]
+    pub duration_ns: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1124,6 +1154,21 @@ pub mod cluster_service_server {
             tonic::Response<super::ClusterTimeResponse>,
             tonic::Status,
         >;
+        async fn stall_disk(
+            &self,
+            request: tonic::Request<super::StallDiskRequest>,
+        ) -> std::result::Result<tonic::Response<super::UntilResponse>, tonic::Status>;
+        async fn unstall_disk(
+            &self,
+            request: tonic::Request<super::NodeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ClusterTimeResponse>,
+            tonic::Status,
+        >;
+        async fn set_disk_error(
+            &self,
+            request: tonic::Request<super::SetDiskErrorRequest>,
+        ) -> std::result::Result<tonic::Response<super::UntilResponse>, tonic::Status>;
         async fn send_input(
             &self,
             request: tonic::Request<super::SendInputRequest>,
@@ -2877,6 +2922,141 @@ pub mod cluster_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = SetDiskFaultsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/falsim.cluster.v1.ClusterService/StallDisk" => {
+                    #[allow(non_camel_case_types)]
+                    struct StallDiskSvc<T: ClusterService>(pub Arc<T>);
+                    impl<
+                        T: ClusterService,
+                    > tonic::server::UnaryService<super::StallDiskRequest>
+                    for StallDiskSvc<T> {
+                        type Response = super::UntilResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::StallDiskRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterService>::stall_disk(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = StallDiskSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/falsim.cluster.v1.ClusterService/UnstallDisk" => {
+                    #[allow(non_camel_case_types)]
+                    struct UnstallDiskSvc<T: ClusterService>(pub Arc<T>);
+                    impl<
+                        T: ClusterService,
+                    > tonic::server::UnaryService<super::NodeRequest>
+                    for UnstallDiskSvc<T> {
+                        type Response = super::ClusterTimeResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::NodeRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterService>::unstall_disk(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = UnstallDiskSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/falsim.cluster.v1.ClusterService/SetDiskError" => {
+                    #[allow(non_camel_case_types)]
+                    struct SetDiskErrorSvc<T: ClusterService>(pub Arc<T>);
+                    impl<
+                        T: ClusterService,
+                    > tonic::server::UnaryService<super::SetDiskErrorRequest>
+                    for SetDiskErrorSvc<T> {
+                        type Response = super::UntilResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::SetDiskErrorRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterService>::set_disk_error(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = SetDiskErrorSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

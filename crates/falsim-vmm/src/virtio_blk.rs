@@ -100,6 +100,8 @@ pub struct BlkWriteOutcome {
     pub dirty_pages: Vec<usize>,
     /// Virtual-time I/O latency delay sampled from [`VirtualDisk`] faults.
     pub delay_ns: u64,
+    /// Number of block requests completed during this operation.
+    pub completed: usize,
 }
 
 /// Serializable snapshot of [`VirtioBlk`] transport state (disk bytes and
@@ -114,6 +116,12 @@ pub struct VirtioBlkSnapshot {
     pub queue_sel: u32,
     pub interrupt_status: u32,
     pub queues: Vec<VringState>,
+    /// Whether `FaultKind::StallDisk` is holding completions on this device.
+    /// Skipped from the v10..v14 bincode body and carried in the v15
+    /// `ClusterDiskFaultExtension` trailer so historical snapshots stay
+    /// byte-for-byte decodable.
+    #[serde(skip)]
+    pub stalled: bool,
 }
 
 impl VirtioBlkSnapshot {
@@ -175,6 +183,9 @@ pub struct VirtioBlk {
     queue_sel: u32,
     interrupt_status: u32,
     queues: [VringState; 1],
+    /// When true (`FaultKind::StallDisk`), queued avail-ring requests are held
+    /// without completing until unstalled.
+    stalled: bool,
 }
 
 impl VirtioBlk {
@@ -194,6 +205,7 @@ impl VirtioBlk {
             queue_sel: 0,
             interrupt_status: 0,
             queues: [VringState::default()],
+            stalled: false,
         }
     }
 
@@ -211,6 +223,7 @@ impl VirtioBlk {
             queue_sel: 0,
             interrupt_status: 0,
             queues: [VringState::default()],
+            stalled: false,
         }
     }
 
@@ -257,6 +270,7 @@ impl VirtioBlk {
             queue_sel: self.queue_sel,
             interrupt_status: self.interrupt_status,
             queues: self.queues.to_vec(),
+            stalled: self.stalled,
         }
     }
 
@@ -269,6 +283,77 @@ impl VirtioBlk {
         self.queue_sel = snap.queue_sel;
         self.interrupt_status = snap.interrupt_status;
         restore_queues(&mut self.queues, &snap.queues);
+        self.stalled = snap.stalled;
+    }
+
+    /// Returns true if host-controlled `FaultKind::StallDisk` is holding
+    /// completions on this block device.
+    pub fn is_stalled(&self) -> bool {
+        self.stalled
+    }
+
+    /// Directly updates the `stalled` flag without draining queued requests
+    /// (used to roll back on post-drain notification errors or clear a stall on
+    /// an already-exited VM without advancing its clock).
+    pub fn force_stalled_flag(&mut self, stalled: bool) {
+        self.stalled = stalled;
+    }
+
+    /// Inspects pending VirtIO interrupt status bits without clearing them.
+    pub fn peek_interrupt_status(&self) -> u32 {
+        self.interrupt_status
+    }
+
+    /// Clears the specified VirtIO interrupt status bits after delivery commits.
+    pub fn clear_interrupt_status(&mut self, bits: u32) {
+        self.interrupt_status &= !bits;
+    }
+
+    /// Enables or clears a deterministic disk stall (`FaultKind::StallDisk`).
+    /// When clearing a stall (`stalled == false`), drains any avail-ring
+    /// requests that queued while stalled and raises `INT_VRING` so blocked
+    /// guest I/O threads wake up deterministically.
+    ///
+    /// On a mid-batch host I/O error during unstall, restores the prior
+    /// `stalled` flag and returns `Err((partial_outcome, err))` so the caller
+    /// still records `dirty_pages`, `delay_ns`, and any `INT_VRING` raised for
+    /// the committed prefix before propagating `err`.
+    pub fn set_stalled(
+        &mut self,
+        stalled: bool,
+        disk: Option<&Arc<Mutex<VirtualDisk>>>,
+        ram_base: u64,
+        ram: &mut Mapping,
+    ) -> std::result::Result<BlkWriteOutcome, (BlkWriteOutcome, anyhow::Error)> {
+        let mut outcome = BlkWriteOutcome {
+            irq_level: self.irq_pending(),
+            dirty_pages: Vec::new(),
+            delay_ns: 0,
+            completed: 0,
+        };
+        if stalled {
+            self.stalled = true;
+            return Ok(outcome);
+        }
+        let prev = self.stalled;
+        self.stalled = false;
+        let res = self.process_requests(
+            false,
+            BlkBackend::Writable(disk),
+            ram_base,
+            ram,
+            &mut outcome.dirty_pages,
+            &mut outcome.delay_ns,
+            &mut outcome.completed,
+        );
+        outcome.irq_level = self.irq_pending();
+        match res {
+            Ok(()) => Ok(outcome),
+            Err(err) => {
+                self.stalled = prev;
+                Err((outcome, err))
+            }
+        }
     }
 
     pub fn irq_pending(&self) -> bool {
@@ -362,6 +447,7 @@ impl VirtioBlk {
             irq_level: self.irq_pending(),
             dirty_pages: Vec::new(),
             delay_ns: 0,
+            completed: 0,
         };
         match offset {
             REG_DEVICE_FEATURES_SEL => self.device_features_sel = value,
@@ -397,6 +483,7 @@ impl VirtioBlk {
                         ram,
                         &mut outcome.dirty_pages,
                         &mut outcome.delay_ns,
+                        &mut outcome.completed,
                     )?;
                 }
             }
@@ -474,6 +561,7 @@ impl VirtioBlk {
             irq_level: self.irq_pending(),
             dirty_pages: Vec::new(),
             delay_ns: 0,
+            completed: 0,
         };
         if queue_idx == 0 {
             self.process_requests(
@@ -483,6 +571,7 @@ impl VirtioBlk {
                 ram,
                 &mut outcome.dirty_pages,
                 &mut outcome.delay_ns,
+                &mut outcome.completed,
             )?;
         }
         outcome.irq_level = self.irq_pending();
@@ -534,6 +623,10 @@ impl VirtioBlk {
         Ok(w_cap as u32)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "virtqueue drain needs device, backend, RAM, dirty-page, delay, and completion outputs"
+    )]
     fn process_requests(
         &mut self,
         suppress_vring_irq: bool,
@@ -542,8 +635,12 @@ impl VirtioBlk {
         ram: &mut Mapping,
         dirty_pages: &mut Vec<usize>,
         delay_ns: &mut u64,
+        completed: &mut usize,
     ) -> Result<()> {
-        if (self.status & STATUS_DRIVER_OK) == 0 || !self.queues[0].is_valid(QUEUE_NUM_MAX) {
+        if self.stalled
+            || (self.status & STATUS_DRIVER_OK) == 0
+            || !self.queues[0].is_valid(QUEUE_NUM_MAX)
+        {
             return Ok(());
         }
         let pending = check_avail_pending(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
@@ -678,6 +775,7 @@ impl VirtioBlk {
                 ram,
                 dirty_pages,
             )?;
+            *completed += 1;
         }
 
         self.finish_blk_notifications(
@@ -833,6 +931,7 @@ impl VirtioBlk {
         let mut disk = disk_arc
             .lock()
             .map_err(|_| anyhow::anyhow!("virtual disk lock poisoned"))?;
+        let (saved_rng, saved_stats) = disk.fault_rng_and_stats();
         let base_us = match req_type {
             VIRTIO_BLK_T_IN => disk.faults().read_latency_us,
             VIRTIO_BLK_T_OUT => disk.faults().write_latency_us,
@@ -840,21 +939,23 @@ impl VirtioBlk {
             _ => 0,
         };
         let req_delay = disk.sample_io_delay_ns(base_us);
-        *delay_ns = delay_ns.saturating_add(req_delay);
 
-        if disk.should_fail_io() {
+        let is_write_or_flush = matches!(req_type, VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH);
+        if disk.should_fail_io_op(is_write_or_flush) {
             drop(disk);
-            return Self::write_status_only(
+            let written = Self::write_status_only(
                 chain,
                 w_cap,
                 VIRTIO_BLK_S_IOERR,
                 ram_base,
                 ram,
                 dirty_pages,
-            );
+            )?;
+            *delay_ns = delay_ns.saturating_add(req_delay);
+            return Ok(written);
         }
 
-        match req_type {
+        let res = match req_type {
             VIRTIO_BLK_T_IN => {
                 let data_len = status_off;
                 if data_len == 0
@@ -862,24 +963,6 @@ impl VirtioBlk {
                     || !data_len.is_multiple_of(SECTOR_SIZE)
                 {
                     drop(disk);
-                    return Self::write_status_only(
-                        chain,
-                        w_cap,
-                        VIRTIO_BLK_S_IOERR,
-                        ram_base,
-                        ram,
-                        dirty_pages,
-                    );
-                }
-                let mut buf = vec![0u8; data_len + 1];
-                let ok = disk.read_sectors(sector, &mut buf[..data_len])?;
-                drop(disk);
-                if ok {
-                    buf[data_len] = VIRTIO_BLK_S_OK;
-                    let wrote = write_chain_exact(chain, &buf, ram_base, ram, dirty_pages)?;
-                    debug_assert!(wrote);
-                    Ok(w_cap as u32)
-                } else {
                     Self::write_status_only(
                         chain,
                         w_cap,
@@ -888,6 +971,33 @@ impl VirtioBlk {
                         ram,
                         dirty_pages,
                     )
+                } else {
+                    let mut buf = vec![0u8; data_len + 1];
+                    match disk.read_sectors(sector, &mut buf[..data_len]) {
+                        Ok(ok) => {
+                            drop(disk);
+                            if ok {
+                                buf[data_len] = VIRTIO_BLK_S_OK;
+                                let wrote =
+                                    write_chain_exact(chain, &buf, ram_base, ram, dirty_pages)?;
+                                debug_assert!(wrote);
+                                Ok(w_cap as u32)
+                            } else {
+                                Self::write_status_only(
+                                    chain,
+                                    w_cap,
+                                    VIRTIO_BLK_S_IOERR,
+                                    ram_base,
+                                    ram,
+                                    dirty_pages,
+                                )
+                            }
+                        }
+                        Err(e) => {
+                            disk.restore_fault_rng_and_stats(saved_rng, saved_stats);
+                            Err(e)
+                        }
+                    }
                 }
             }
             VIRTIO_BLK_T_OUT => {
@@ -896,42 +1006,65 @@ impl VirtioBlk {
                     || !write_payload.len().is_multiple_of(SECTOR_SIZE)
                 {
                     drop(disk);
-                    return Self::write_status_only(
+                    Self::write_status_only(
                         chain,
                         w_cap,
                         VIRTIO_BLK_S_IOERR,
                         ram_base,
                         ram,
                         dirty_pages,
-                    );
-                }
-                // Per VirtIO 1.2 section 5.2.6.2, when FLUSH is offered without
-                // CONFIG_WCE and the driver does not negotiate FLUSH, writes
-                // must be committed durably before reporting completion.
-                let write_through = (self.accepted_features() & u64::from(VIRTIO_BLK_F_FLUSH)) == 0;
-                let ok = disk.write_sectors(sector, write_payload, write_through)?;
-                drop(disk);
-                let status = if ok {
-                    VIRTIO_BLK_S_OK
+                    )
                 } else {
-                    VIRTIO_BLK_S_IOERR
-                };
-                Self::write_status_only(chain, w_cap, status, ram_base, ram, dirty_pages)
+                    // Per VirtIO 1.2 section 5.2.6.2, when FLUSH is offered without
+                    // CONFIG_WCE and the driver does not negotiate FLUSH, writes
+                    // must be committed durably before reporting completion.
+                    let write_through =
+                        (self.accepted_features() & u64::from(VIRTIO_BLK_F_FLUSH)) == 0;
+                    match disk.write_sectors(sector, write_payload, write_through) {
+                        Ok(ok) => {
+                            drop(disk);
+                            let status = if ok {
+                                VIRTIO_BLK_S_OK
+                            } else {
+                                VIRTIO_BLK_S_IOERR
+                            };
+                            Self::write_status_only(
+                                chain,
+                                w_cap,
+                                status,
+                                ram_base,
+                                ram,
+                                dirty_pages,
+                            )
+                        }
+                        Err(e) => {
+                            disk.restore_fault_rng_and_stats(saved_rng, saved_stats);
+                            Err(e)
+                        }
+                    }
+                }
             }
-            VIRTIO_BLK_T_FLUSH => {
-                disk.flush()?;
-                drop(disk);
-                Self::write_status_only(
-                    chain,
-                    w_cap,
-                    VIRTIO_BLK_S_OK,
-                    ram_base,
-                    ram,
-                    dirty_pages,
-                )
-            }
+            VIRTIO_BLK_T_FLUSH => match disk.flush() {
+                Ok(()) => {
+                    drop(disk);
+                    Self::write_status_only(
+                        chain,
+                        w_cap,
+                        VIRTIO_BLK_S_OK,
+                        ram_base,
+                        ram,
+                        dirty_pages,
+                    )
+                }
+                Err(e) => {
+                    disk.restore_fault_rng_and_stats(saved_rng, saved_stats);
+                    Err(e)
+                }
+            },
             _ => unreachable!(),
-        }
+        }?;
+        *delay_ns = delay_ns.saturating_add(req_delay);
+        Ok(res)
     }
 }
 
@@ -1887,5 +2020,287 @@ mod tests {
         let snap = blk.snapshot();
         assert!(snap.validate_features_for(false, true).is_ok());
         assert!(snap.validate_features_for(false, false).is_err());
+    }
+
+    #[test]
+    fn stall_holds_requests_across_snapshot_and_drains_on_unstall() {
+        let mut ram = Mapping::anonymous(64 * 1024).unwrap();
+        let disk = Arc::new(Mutex::new(VirtualDisk::new(1)));
+        let mut blk = VirtioBlk::new(1024 * 1024);
+
+        blk.write_mmio(REG_STATUS, 0x0f, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_SEL, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_NUM, 8, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_READY, 1, Some(&disk), 0, &mut ram)
+            .unwrap();
+
+        // Stall the disk before queuing a write + read pair.
+        let stall_out = blk.set_stalled(true, Some(&disk), 0, &mut ram).unwrap();
+        assert_eq!(stall_out.completed, 0);
+        assert!(blk.is_stalled());
+
+        // Req 0: WRITE 512 bytes of 0x5A to sector 0.
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x4100..0x4300].fill(0x5A);
+        ram.as_mut_slice()[0x4300] = 0xFF;
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x4100, 512, VRING_DESC_F_NEXT, 2);
+        write_desc(&mut ram, 0x1000, 2, 0x4300, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+
+        // Req 1: READ 512 bytes from sector 0.
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        ram.as_mut_slice()[0x5000..0x5010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x5100..0x5300].fill(0x00);
+        ram.as_mut_slice()[0x5300] = 0xFF;
+        write_desc(&mut ram, 0x1000, 3, 0x5000, 16, VRING_DESC_F_NEXT, 4);
+        write_desc(
+            &mut ram,
+            0x1000,
+            4,
+            0x5100,
+            512,
+            VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+            5,
+        );
+        write_desc(&mut ram, 0x1000, 5, 0x5300, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 3);
+
+        // Notify while stalled: nothing executes or raises IRQ.
+        let notify_out = blk
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(notify_out.completed, 0);
+        assert!(!notify_out.irq_level);
+        assert_eq!(ram.as_slice()[0x4300], 0xFF);
+        assert_eq!(ram.as_slice()[0x5300], 0xFF);
+
+        // Snapshot taken mid-stall validates cleanly and preserves stalled flag.
+        let snap = blk.snapshot();
+        assert!(snap.stalled);
+        assert_eq!(snap.queues[0].next_avail, 0);
+        assert_eq!(snap.queues[0].next_used, 0);
+        snap.validate().unwrap();
+
+        let mut restored = VirtioBlk::new(1024 * 1024);
+        restored.restore(&snap);
+        assert!(restored.is_stalled());
+
+        // Unstalling drains both queued requests and raises INT_VRING.
+        let unstall_out = restored
+            .set_stalled(false, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(unstall_out.completed, 2);
+        assert!(unstall_out.irq_level);
+        assert!(!unstall_out.dirty_pages.is_empty());
+        assert!(!restored.is_stalled());
+        assert_eq!(ram.as_slice()[0x4300], VIRTIO_BLK_S_OK);
+        assert_eq!(ram.as_slice()[0x5300], VIRTIO_BLK_S_OK);
+        assert_eq!(&ram.as_slice()[0x5100..0x5300], &[0x5Au8; 512]);
+    }
+
+    #[test]
+    fn arm_after_mount_and_fail_writes_only_gate_virtio_blk_ioerr() {
+        let mut ram = Mapping::anonymous(64 * 1024).unwrap();
+        let disk = Arc::new(Mutex::new(VirtualDisk::new(1)));
+        disk.lock().unwrap().set_faults(DiskFaultConfig {
+            io_error_ppm: 1_000_000,
+            arm_after_mount: true,
+            fail_writes_only: true,
+            ..DiskFaultConfig::default()
+        });
+        let mut blk = VirtioBlk::new(1024 * 1024);
+        blk.write_mmio(REG_STATUS, 0x0f, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_SEL, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_NUM, 8, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_READY, 1, Some(&disk), 0, &mut ram)
+            .unwrap();
+
+        // Pre-mount write succeeds despite io_error_ppm = 1_000_000.
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x4100..0x4300].fill(0x33);
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x4100, 512, VRING_DESC_F_NEXT, 2);
+        write_desc(&mut ram, 0x1000, 2, 0x4300, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x4300], VIRTIO_BLK_S_OK);
+
+        // Post-mount: reads succeed (fail_writes_only), writes fail with IOERR.
+        disk.lock().unwrap().set_mounted(true);
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        ram.as_mut_slice()[0x4400..0x4410].copy_from_slice(&hdr);
+        write_desc(&mut ram, 0x1000, 3, 0x4400, 16, VRING_DESC_F_NEXT, 4);
+        write_desc(
+            &mut ram,
+            0x1000,
+            4,
+            0x4500,
+            512,
+            VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+            5,
+        );
+        write_desc(&mut ram, 0x1000, 5, 0x4700, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 3);
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x4700], VIRTIO_BLK_S_OK);
+        assert_eq!(&ram.as_slice()[0x4500..0x4700], &[0x33u8; 512]);
+
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        ram.as_mut_slice()[0x4800..0x4810].copy_from_slice(&hdr);
+        write_desc(&mut ram, 0x1000, 6, 0x4800, 16, VRING_DESC_F_NEXT, 7);
+        write_desc(&mut ram, 0x1000, 7, 0x4100, 512, VRING_DESC_F_NEXT, 0);
+        // Use desc 0..2 reused safely via desc 6,7,0? No, just overwrite desc 0 for status.
+        write_desc(&mut ram, 0x1000, 0, 0x4900, 1, VRING_DESC_F_WRITE, 0);
+        write_desc(&mut ram, 0x1000, 7, 0x4100, 512, VRING_DESC_F_NEXT, 0);
+        push_avail(&mut ram, 0x2000, 2, 6);
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x4900], VIRTIO_BLK_S_IOERR);
+    }
+
+    #[test]
+    fn unstall_error_preserves_committed_prefix_delay_dirty_pages_and_restores_stalled() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-vblk-unstall-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0x42u8; 64 * 1024]).unwrap();
+        let opts = DiskOptions {
+            base_image: Some(base_path),
+            spill_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let disk = Arc::new(Mutex::new(VirtualDisk::open(opts).unwrap()));
+        disk.lock().unwrap().set_faults(DiskFaultConfig {
+            seed: 42,
+            read_latency_us: 250,
+            write_latency_us: 100,
+            jitter_us: 50,
+            ..DiskFaultConfig::default()
+        });
+
+        let mut ram = Mapping::anonymous(64 * 1024).unwrap();
+        let mut blk = VirtioBlk::new(64 * 1024);
+        blk.write_mmio(REG_STATUS, 0x0f, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_SEL, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_NUM, 8, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, Some(&disk), 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_READY, 1, Some(&disk), 0, &mut ram)
+            .unwrap();
+
+        blk.set_stalled(true, Some(&disk), 0, &mut ram).unwrap();
+
+        // Replace backing file with a read-only fd so request 0 (READ, 250us)
+        // commits while request 1 (WRITE) fails with a host backing error.
+        let ro_path = dir.join("ro.img");
+        std::fs::write(&ro_path, vec![0u8; 64 * 1024]).unwrap();
+        let ro_file = std::fs::File::open(&ro_path).unwrap();
+        let orig_fd = disk.lock().unwrap().swap_backing_file_for_test(ro_file);
+
+        // Request 0: READ sector 0 (succeeds with 250us latency).
+        let mut hdr0 = [0u8; 16];
+        hdr0[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr0);
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(
+            &mut ram,
+            0x1000,
+            1,
+            0x4100,
+            512,
+            VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
+            2,
+        );
+        write_desc(&mut ram, 0x1000, 2, 0x4300, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 0, 0);
+
+        // Request 1: WRITE sector 0 (fails on read-only backing fd after request 0 commits).
+        let mut hdr1 = [0u8; 16];
+        hdr1[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        ram.as_mut_slice()[0x4400..0x4410].copy_from_slice(&hdr1);
+        ram.as_mut_slice()[0x4500..0x4700].fill(0x77);
+        write_desc(&mut ram, 0x1000, 3, 0x4400, 16, VRING_DESC_F_NEXT, 4);
+        write_desc(&mut ram, 0x1000, 4, 0x4500, 512, VRING_DESC_F_NEXT, 5);
+        write_desc(&mut ram, 0x1000, 5, 0x4700, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 3);
+
+        blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+
+        // Unstall fails on request 1 but exposes ONLY request 0's committed
+        // prefix delay/RNG/stats and restores stalled=true (#8311, #8314, #8336).
+        let (partial, _err) = blk
+            .set_stalled(false, Some(&disk), 0, &mut ram)
+            .expect_err("second queued request must fail on read-only backing fd");
+        assert!(blk.is_stalled());
+        assert_eq!(partial.completed, 1);
+        assert!(
+            (250_000..=300_000).contains(&partial.delay_ns),
+            "failed write latency must not be charged: got {}",
+            partial.delay_ns
+        );
+        assert_eq!(disk.lock().unwrap().stats().total_delay_ns, partial.delay_ns);
+        let rng_after_req0 = disk.lock().unwrap().fault_rng_and_stats().0;
+        assert!(partial.irq_level);
+        assert!(!partial.dirty_pages.is_empty());
+        assert_eq!(ram.as_slice()[0x4300], VIRTIO_BLK_S_OK);
+        assert_eq!(&ram.as_slice()[0x4100..0x4300], &[0x42u8; 512]);
+
+        // Restoring the writable backing fd lets retry drain request 1 with the
+        // exact RNG state left by request 0 (no double-charged write latency).
+        let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
+        let retry_out = blk
+            .set_stalled(false, Some(&disk), 0, &mut ram)
+            .expect("retry unstall after restoring backing fd");
+        assert!(!blk.is_stalled());
+        assert_eq!(retry_out.completed, 1);
+        assert!(
+            (100_000..=150_000).contains(&retry_out.delay_ns),
+            "retry write latency out of range: {}",
+            retry_out.delay_ns
+        );
+        assert_eq!(
+            disk.lock().unwrap().stats().total_delay_ns,
+            partial.delay_ns + retry_out.delay_ns
+        );
+        assert_ne!(disk.lock().unwrap().fault_rng_and_stats().0, rng_after_req0);
+        assert_eq!(ram.as_slice()[0x4700], VIRTIO_BLK_S_OK);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

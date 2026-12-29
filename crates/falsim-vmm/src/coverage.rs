@@ -977,6 +977,13 @@ impl Coverage {
         }
     }
 
+    /// Returns the guest syscall architecture tag (`SYSCALL_ARCH_*`) from a
+    /// validated raw `falsim_syscall_cov` buffer, or `0` if the header is
+    /// invalid.
+    pub fn raw_syscall_arch(bytes: &[u8]) -> u32 {
+        validate_syscall_cov_header(bytes, bytes.len()).map_or(0, |hdr| hdr.arch)
+    }
+
     /// Zero-allocation scan over a raw guest `falsim_syscall_cov` buffer,
     /// invoking `on_slot(slot_idx, entry)` for every non-empty L1/L2 slot.
     /// Returns `true` when the header is valid.

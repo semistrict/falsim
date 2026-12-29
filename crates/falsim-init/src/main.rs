@@ -280,6 +280,7 @@ fn run() -> Result<()> {
             job.root_blk,
             pre_mount_disk_dev.as_deref(),
         )?;
+        mark(&Mark::DiskMounted);
     }
     for f in &job.files {
         let path = within(root, &f.path);

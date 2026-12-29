@@ -151,6 +151,18 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def StallDisk(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.StallDiskRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def UnstallDisk(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
+    async def SetDiskError(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetDiskErrorRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def SendInput(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.SendInputRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
         pass
 
@@ -483,6 +495,24 @@ class ClusterServiceBase(abc.ABC):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetDiskFaultsRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/StallDisk': grpclib.const.Handler(
+                self.StallDisk,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.StallDiskRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/UnstallDisk': grpclib.const.Handler(
+                self.UnstallDisk,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/SetDiskError': grpclib.const.Handler(
+                self.SetDiskError,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetDiskErrorRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
             ),
             '/falsim.cluster.v1.ClusterService/SendInput': grpclib.const.Handler(
                 self.SendInput,
@@ -885,6 +915,24 @@ class ClusterServiceStub:
             '/falsim.cluster.v1.ClusterService/SetDiskFaults',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetDiskFaultsRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
+        )
+        self.StallDisk = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/StallDisk',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.StallDiskRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
+        )
+        self.UnstallDisk = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/UnstallDisk',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.NodeRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
+        )
+        self.SetDiskError = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/SetDiskError',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetDiskErrorRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
         )
         self.SendInput = grpclib.client.UnaryUnaryMethod(
             channel,

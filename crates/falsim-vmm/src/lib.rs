@@ -3161,6 +3161,89 @@ impl Machine {
         Ok(())
     }
 
+    /// Enables or clears a deterministic `virtio-blk` stall (`FaultKind::StallDisk`).
+    /// When clearing a stall with `drain = true`, drains any queued requests,
+    /// applies accumulated disk latency, and delivers `INT_VRING` so blocked
+    /// guest I/O threads wake deterministically. Returns `Err((irreversible, e))`
+    /// where `irreversible == true` whenever guest-visible writes, clock
+    /// advancement, or IRQs already committed before the failure so callers can
+    /// poison the cluster fail-closed.
+    /// With `drain = false` (used on an exited VM), only clears the stall flag.
+    pub fn set_disk_stalled(
+        &mut self,
+        stalled: bool,
+        drain: bool,
+    ) -> std::result::Result<(), (bool, anyhow::Error)> {
+        let Some(blk) = self.virtio_blk.as_mut() else {
+            if stalled {
+                return Err((
+                    false,
+                    anyhow::anyhow!("node does not have a writable virtio-blk device attached"),
+                ));
+            }
+            return Ok(());
+        };
+        if !stalled && !drain {
+            blk.force_stalled_flag(false);
+            return Ok(());
+        }
+        let prev_stalled = blk.is_stalled();
+        let (outcome, drain_err) =
+            match blk.set_stalled(stalled, self.dev.disk.as_ref(), 0, &mut self.dev.ram) {
+                Ok(outcome) => (outcome, None),
+                Err((outcome, err)) => (outcome, Some(err)),
+            };
+        let irreversible = outcome.completed > 0 || outcome.delay_ns > 0;
+        let fast_status = if self.dev.fast_virtio {
+            blk.peek_interrupt_status()
+        } else {
+            0
+        };
+        if self.dev.dirty_log_enabled {
+            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+        }
+        if outcome.delay_ns > 0 {
+            let delay_res = (|| -> Result<()> {
+                self.dev.sync_shared_timer()?;
+                let target_local = self.dev.clock.now.saturating_add(outcome.delay_ns);
+                self.advance_idle_to(target_local)
+            })();
+            if let Err(e) = delay_res {
+                if let Some(blk) = self.virtio_blk.as_mut() {
+                    blk.force_stalled_flag(prev_stalled);
+                }
+                return Err((irreversible, e));
+            }
+        }
+        let need_fast_irq = self.dev.fast_virtio && fast_status != 0;
+        let need_legacy_irq = !self.dev.fast_virtio && outcome.irq_level;
+        if outcome.completed > 0 || need_fast_irq || need_legacy_irq {
+            let irq_res = if need_fast_irq {
+                self.deliver_virtio_irq(pv::VIRTIO_SLOT_BLK, VIRTIO_BLK_IRQ, fast_status, false, true)
+            } else if need_legacy_irq {
+                self.deliver_virtio_irq(pv::VIRTIO_SLOT_BLK, VIRTIO_BLK_IRQ, 0, true, true)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = irq_res {
+                if let Some(blk) = self.virtio_blk.as_mut() {
+                    blk.force_stalled_flag(prev_stalled);
+                }
+                return Err((irreversible, e));
+            }
+            if need_fast_irq
+                && let Some(blk) = self.virtio_blk.as_mut()
+            {
+                blk.clear_interrupt_status(fast_status);
+            }
+            self.dev.idle = false;
+        }
+        if let Some(e) = drain_err {
+            return Err((irreversible, e));
+        }
+        Ok(())
+    }
+
     /// Delivers one inbound Ethernet frame to the guest's RX ring and raises
     /// `PENDING_NET`. Returns `Ok(false)` if the guest's RX ring is currently
     /// full or the guest has not completed `PORT_SETUP` yet.
@@ -3400,7 +3483,7 @@ impl Machine {
         }
         if let Some(shared) = self.dev.shared {
             let now = self.dev.clock.now.to_le_bytes();
-            self.dev.ram.write(shared + pv::SHARED_NOW, &now)?;
+            self.dev.ram_write(shared + pv::SHARED_NOW, &now)?;
         }
         if self.dev.clock.due() {
             if self.inject(pv::PENDING_TIMER)? {
@@ -4035,7 +4118,7 @@ impl Machine {
         // refreshed at every step.
         if let Some(shared) = self.dev.shared {
             let now = self.dev.clock.now.to_le_bytes();
-            self.dev.ram.write(shared + pv::SHARED_NOW, &now)?;
+            self.dev.ram_write(shared + pv::SHARED_NOW, &now)?;
         }
         let mut reasons = 0;
         if self.dev.clock.due() {
@@ -4548,6 +4631,24 @@ impl Devices {
                 self.record_buffer.resize(len, 0);
                 self.ram.read_gpa(value, &mut self.record_buffer)?;
                 let record = &self.record_buffer;
+                // Arm post-mount disk I/O errors as soon as PID 1 reports
+                // `Mark::DiskMounted` (right after `mount_disk` succeeds) or
+                // `Mark::Start` (fallback for older initrds / raw disks).
+                // Note: `record` here is the unstamped 20-byte guest header
+                // (`[len:4][kind:2][flags:2][pid:4][tid:4][aux:4][payload...]`).
+                if self.disk.is_some()
+                    && record.len() >= pv::RECORD_HEADER
+                    && u16::from_le_bytes([record[4], record[5]]) == 10
+                    && u32::from_le_bytes([record[8], record[9], record[10], record[11]]) == 1
+                    && matches!(
+                        &record[pv::RECORD_HEADER..],
+                        b"falsim-disk-mounted" | b"falsim-start" | b"falsum-start"
+                    )
+                    && let Some(disk_arc) = self.disk.as_ref()
+                    && let Ok(mut disk) = disk_arc.lock()
+                {
+                    disk.set_mounted(true);
+                }
                 if self.swcount_enabled && record.len() >= 6 {
                     let kind = u16::from_le_bytes([record[4], record[5]]);
                     let is_workload_exec = kind == 3
@@ -4635,7 +4736,11 @@ impl Devices {
                         _ => 0,
                     };
                     let delay_ns = disk.sample_io_delay_ns(base_us);
-                    if disk.should_fail_io() {
+                    let is_write_or_flush = matches!(
+                        op,
+                        pv::BLK_OP_WRITE | pv::BLK_OP_WRITE_FUA | pv::BLK_OP_FLUSH
+                    );
+                    if disk.should_fail_io_op(is_write_or_flush) {
                         (pv::BLK_STATUS_IOERR, delay_ns)
                     } else {
                         let st = match op {
@@ -6394,7 +6499,29 @@ mod tests {
         assert_eq!(read_status(&dev), pv::BLK_STATUS_IOERR);
         assert_eq!(disk.lock().unwrap().stats().io_errors_injected, 1);
 
+        // 6. Legacy PORT_BLK_REQ honors fail_writes_only: reads succeed while
+        // WRITE, WRITE_FUA, and FLUSH fail with BLK_STATUS_IOERR (#8315).
         let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
+        disk.lock().unwrap().set_faults(disk::DiskFaultConfig {
+            seed: 1,
+            io_error_ppm: 1_000_000,
+            fail_writes_only: true,
+            ..Default::default()
+        });
+        write_req(&mut dev, pv::BLK_OP_READ, 8, 512);
+        dev.io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+            .unwrap();
+        assert_eq!(read_status(&dev), pv::BLK_STATUS_OK);
+        assert_eq!(disk.lock().unwrap().stats().io_errors_injected, 1);
+
+        for op in [pv::BLK_OP_WRITE, pv::BLK_OP_WRITE_FUA, pv::BLK_OP_FLUSH] {
+            write_req(&mut dev, op, 8, if op == pv::BLK_OP_FLUSH { 0 } else { 512 });
+            dev.io_out_u64(pv::PORT_BLK_REQ, req_gpa, &mut Ignore)
+                .unwrap();
+            assert_eq!(read_status(&dev), pv::BLK_STATUS_IOERR);
+        }
+        assert_eq!(disk.lock().unwrap().stats().io_errors_injected, 4);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

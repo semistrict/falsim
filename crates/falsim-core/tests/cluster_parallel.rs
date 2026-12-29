@@ -121,6 +121,7 @@ fn three_node_tcp_spec(faults: Vec<FaultSpecFile>, latency_us: u64) -> ClusterSp
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec(
                 "s1",
@@ -350,6 +351,8 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
             groups: vec![vec!["s1".into(), "cli".into()], vec!["s2".into()]],
             blocked: Vec::new(),
             node: None,
+            until_ms: None,
+            io_error_ppm: None,
         },
         FaultSpecFile {
             at_ms: 300,
@@ -357,6 +360,8 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
             groups: Vec::new(),
             blocked: Vec::new(),
             node: None,
+            until_ms: None,
+            io_error_ppm: None,
         },
     ];
     let spec = three_node_tcp_spec(faults, 100);
@@ -515,6 +520,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec(
                 "srv",
@@ -877,6 +883,7 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec("srv", "10.0.0.1", "service", "exit 7", 0, 0),
             node_spec(
@@ -1028,6 +1035,7 @@ fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec("n0", "10.0.0.1", "service", "sleep 2; echo n0", 0, 0),
             node_spec("n1", "10.0.0.2", "service", "sleep 2; echo n1", 0, 0),
@@ -1190,6 +1198,7 @@ fn local_full_restore_failure_preserves_vm_and_checkpoints() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo n0", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1274,6 +1283,7 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1366,6 +1376,7 @@ fn restored_two_node_cluster_rewinds_modified_nonzero_origin_pages_cleanly() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec("a", "10.0.0.1", "service", "sleep 2; echo a", 0, 0),
             node_spec(
@@ -1483,6 +1494,7 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![node_spec("n0", "10.0.0.1", "driver", "sleep 2; echo ok", 0, 0)],
     };
     let opts = ClusterRunOptions {
@@ -1620,6 +1632,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            trigger_probes: Vec::new(),
             nodes: vec![node],
         };
         let opts = ClusterRunOptions {
@@ -1802,6 +1815,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![node_spec(
             "n0",
             "10.0.0.1",
@@ -1901,6 +1915,7 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2094,6 +2109,7 @@ fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2184,6 +2200,7 @@ fn recorded_branch_in_place_replays_and_seeks_deterministically() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2364,6 +2381,7 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![n0],
     };
     let opts = ClusterRunOptions {
@@ -2574,6 +2592,7 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![n0, n1],
     };
     let opts = ClusterRunOptions {
@@ -2749,6 +2768,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            trigger_probes: Vec::new(),
             nodes: vec![n0],
         };
         let spec_src = serde_json::to_string(&spec).unwrap();
@@ -2848,6 +2868,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![svc, drv],
     };
     let net_opts = ClusterRunOptions {
@@ -2966,6 +2987,7 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![srv, cli],
     };
     let spec_src = serde_json::to_string(&spec).unwrap();
@@ -3106,6 +3128,7 @@ fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds()
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec(
                 "n0",
@@ -3326,6 +3349,8 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("svc".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
             FaultSpecFile {
                 at_ms: 200,
@@ -3333,11 +3358,14 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("svc".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
         ],
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![svc, drv],
     };
     let opts = ClusterRunOptions {
@@ -3487,6 +3515,8 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("srv".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
             FaultSpecFile {
                 at_ms: 1_350,
@@ -3494,6 +3524,8 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("srv".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
             FaultSpecFile {
                 at_ms: 1_600,
@@ -3501,6 +3533,8 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("srv".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
             FaultSpecFile {
                 at_ms: 2_700,
@@ -3508,11 +3542,14 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("srv".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
         ],
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![srv, drv],
     };
 
@@ -3938,6 +3975,7 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![svc, drv],
     };
     let opts = ClusterRunOptions {
@@ -4109,6 +4147,7 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![n0],
     };
     let spec_src = serde_json::to_string(&spec).unwrap();
@@ -4298,17 +4337,6 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
     assert!(rep.identical, "wave2 replay diverged: {rep:?}");
 }
 
-/// Verifies permanent node replacement (`FaultKind::ReplaceNode`):
-/// - Ordinary `Crash` + `Restart` preserves `/data/sentinel` and keeps incarnation at 0.
-/// - `ReplaceNode` on both a running node and a crashed node completely wipes `/data`
-///   (forcing fresh ext4 formatting in `falsim-init`), increments the permanent incarnation
-///   counter exposed via `FALSIM_NODE_INCARNATION`, `/dev/falsim-cov` offset 116, and
-///   `GET http://falsim/meta`.
-/// - Works cleanly under both `fast_restart = true` (reusing `#35` `RestartTemplate`) and
-///   `fast_restart = false` (cold boot), and replays bit-for-bit (`CompareMachine::Every`).
-/// - Interactive `ClusterSession::replace_node`, pre-replacement `rewind()`, and v15
-///   `save_snapshot`/`restore_snapshot` restore pre-wipe `/data/sentinel` and preserve
-///   incarnation across snapshot roundtrips.
 #[test]
 fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
@@ -4349,6 +4377,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     groups: Vec::new(),
                     blocked: Vec::new(),
                     node: Some("srv".into()),
+                    until_ms: None,
+                    io_error_ppm: None,
                 },
                 FaultSpecFile {
                     at_ms: 450,
@@ -4356,6 +4386,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     groups: Vec::new(),
                     blocked: Vec::new(),
                     node: Some("srv".into()),
+                    until_ms: None,
+                    io_error_ppm: None,
                 },
                 // ReplaceNode on running srv wipes /data and bumps incarnation to 1.
                 FaultSpecFile {
@@ -4364,6 +4396,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     groups: Vec::new(),
                     blocked: Vec::new(),
                     node: Some("srv".into()),
+                    until_ms: None,
+                    io_error_ppm: None,
                 },
                 // Crash srv then ReplaceNode on crashed srv wipes /data again (incarnation 2).
                 FaultSpecFile {
@@ -4372,6 +4406,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     groups: Vec::new(),
                     blocked: Vec::new(),
                     node: Some("srv".into()),
+                    until_ms: None,
+                    io_error_ppm: None,
                 },
                 FaultSpecFile {
                     at_ms: 1_750,
@@ -4379,11 +4415,14 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     groups: Vec::new(),
                     blocked: Vec::new(),
                     node: Some("srv".into()),
+                    until_ms: None,
+                    io_error_ppm: None,
                 },
             ],
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            trigger_probes: Vec::new(),
             nodes: vec![srv, drv],
         }
     };
@@ -4518,6 +4557,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![srv],
     };
     let opts = ClusterRunOptions {
@@ -4675,6 +4715,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![done_node],
     };
     let mut done_sess = ClusterSession::start(
@@ -4912,6 +4953,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             groups: vec![vec!["n0".into()], vec!["n1".into()]],
             blocked: Vec::new(),
             node: None,
+            until_ms: None,
+            io_error_ppm: None,
         }],
         nemesis: Some(falsim_trace::cluster::NemesisSpecFile {
             tick_ms: 80,
@@ -4928,10 +4971,16 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             max_clock_step_ms: 0,
             clock_drift_prob_ppm: 0,
             max_clock_drift_ppm: 0,
+            disk_stall_prob_ppm: 0,
+            max_disk_stall_ms: 0,
+            disk_error_prob_ppm: 0,
+            max_disk_error_ms: 0,
+            disk_error_io_ppm: 0,
             protect_nodes: Vec::new(),
         }),
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             node_spec("n0", "10.0.0.1", "service", "sleep 2", 0, 0),
             node_spec("n1", "10.0.0.2", "service", "sleep 2", 0, 0),
@@ -5086,6 +5135,8 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("host-a".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
             FaultSpecFile {
                 at_ms: 140,
@@ -5093,6 +5144,8 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("host-a".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
             FaultSpecFile {
                 at_ms: 160,
@@ -5100,11 +5153,14 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("host-b".into()),
+                until_ms: None,
+                io_error_ppm: None,
             },
         ],
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             make_node("host-a", "10.0.0.1", &root_v1, "6"),
             make_node("host-b", "10.0.0.2", &root_v2, "6"),
@@ -5197,6 +5253,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![
             make_node("host-a", "10.0.0.1", &root_v1, "4"),
             make_node("host-b", "10.0.0.2", &root_v2, "4"),
@@ -5301,15 +5358,6 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
     assert_eq!(cl.node_incarnation(1), 0);
 }
 
-
-/// Real multi-threaded concurrency-bug regression test for guest kernel
-/// deterministic schedule/wakeup-order perturbation (`sched_fuzz_ppm`):
-/// - At `sched_fuzz_ppm == 0`, all four subtle 1-vCPU races (`futex-postwake`,
-///   `futex-order`, `epoll-order`, `uffd-race`) stay hidden and pass 100%
-///   deterministically, with `TRACE_FLAG_SCHED_FUZZ` unset in `falsim_shared`.
-/// - With `sched_fuzz_ppm > 0`, direct `ClusterRun::record` catches every race
-///   and replays bit-for-bit identically under `CompareMachine::Every`.
-#[cfg(target_os = "linux")]
 #[test]
 fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
@@ -5349,6 +5397,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         nemesis: None,
         corpus_in: None,
         corpus_out: None,
+        trigger_probes: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "driver".into(),
             ip: Some("10.0.0.10".into()),
@@ -5704,4 +5753,298 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         restored_ram, rip_ram,
         "fresh Cluster::restore and restore_in_place RAM hashes diverged"
     );
+}
+
+#[test]
+fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("arm-after-mount");
+    let srv_script = include_str!("fixtures/arm_after_mount_srv.sh");
+    let mut srv = node_spec("srv", "10.0.0.1", "service", srv_script, 0, 0);
+    srv.disk_mib = Some(32);
+    srv.disk_mount = Some("/data".into());
+    let drv = node_spec("drv", "10.0.0.2", "driver", "sleep 1.4; echo DRV_OK", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "arm-after-mount-e2e".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 400,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+                until_ms: None,
+                io_error_ppm: None,
+            },
+            FaultSpecFile {
+                at_ms: 600,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+                until_ms: None,
+                io_error_ppm: None,
+            },
+        ],
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        nodes: vec![srv, drv],
+    };
+
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let opts = ClusterRunOptions {
+        seed: 19,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        fast_restart: Some(true),
+        ..ClusterRunOptions::default()
+    };
+    let mut prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare arm_after_mount cluster");
+
+    // Arm io_error_ppm=1_000_000 + fail_writes_only + arm_after_mount from t=0!
+    let disk_faults = falsim_vmm::disk::DiskFaultConfig {
+        seed: 19,
+        io_error_ppm: 1_000_000,
+        partial_flush_on_crash_ppm: 500_000,
+        arm_after_mount: true,
+        fail_writes_only: true,
+        ..falsim_vmm::disk::DiskFaultConfig::default()
+    };
+    prep.cluster_config.network.faults.insert(
+        0,
+        falsim_vmm::net::ScheduledFault {
+            at_ns: 0,
+            at_step: None,
+            kind: falsim_vmm::net::FaultKind::SetDiskFaults {
+                node: 0,
+                faults: disk_faults,
+            },
+        },
+    );
+    prep.manifest.network_json =
+        serde_json::to_value(&prep.cluster_config.network).expect("encode network_json");
+
+    let run = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record arm_after_mount cluster");
+    assert!(
+        !run.manifest.verdict.failed(),
+        "arm_after_mount run failed: {:?}",
+        run.manifest.verdict
+    );
+
+    let srv_out = node_stdout_text(&run, "srv");
+    assert_eq!(
+        srv_out.matches("MOUNT_OK").count(),
+        2,
+        "expected MOUNT_OK on both boot 1 and fast-restarted boot 2, got:\n{srv_out}"
+    );
+    assert_eq!(
+        srv_out.matches("DIRECT_READ_OK").count(),
+        2,
+        "expected DIRECT_READ_OK on both boots, got:\n{srv_out}"
+    );
+    assert_eq!(
+        srv_out.matches("WORKLOAD_EIO_OK").count(),
+        2,
+        "expected WORKLOAD_EIO_OK on both boots, got:\n{srv_out}"
+    );
+
+    // Also verify fast pre-mount restart path was taken on a direct Cluster::boot.
+    let mut direct_cfg = prep.cluster_config.clone();
+    direct_cfg.parallel = false;
+    let mut cluster = Cluster::boot(direct_cfg, DirtyLog::Off).expect("boot direct cluster");
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cluster.run(&mut obs, None, None).expect("run direct cluster");
+    assert_eq!(cluster.node_boot_count(0), 2);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (1, 0),
+        "expected fast pre-mount restart with arm_after_mount"
+    );
+
+    let rep = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay arm_after_mount cluster");
+    assert!(rep.identical, "arm_after_mount replay diverged: {rep:?}");
+}
+
+/// Verifies `FaultKind::StallDisk` and `FaultKind::SetDiskError` end-to-end:
+/// - `StallDisk` holds `virtio-blk` completions until `until_ns` while peer
+///   nodes keep advancing, then drains and wakes the guest cleanly.
+/// - `SetDiskError` injects transient `EIO` during `[at_ns, until_ns)` and
+///   heals cleanly back to baseline after `until_ns`.
+/// - Recorded run replays bit-for-bit (`CompareMachine::Every`), and a
+///   checkpoint taken mid-stall rewinds cleanly and still unstalls at `until_ns`.
+#[test]
+fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("disk-stall-e2e");
+    let srv_script = include_str!("fixtures/disk_stall_srv.sh");
+    let mut srv = node_spec("srv", "10.0.0.1", "driver", srv_script, 0, 0);
+    srv.disk_mib = Some(32);
+    srv.disk_mount = Some("/data".into());
+    let peer = node_spec("peer", "10.0.0.2", "service", "sleep 5", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "disk-stall-and-error".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 150,
+                kind: "stall_disk".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+                until_ms: Some(450),
+                io_error_ppm: None,
+            },
+            FaultSpecFile {
+                at_ms: 550,
+                kind: "set_disk_error".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+                until_ms: Some(850),
+                io_error_ppm: Some(1_000_000),
+            },
+        ],
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        nodes: vec![srv, peer],
+    };
+
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let opts = ClusterRunOptions {
+        seed: 23,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare disk_stall cluster");
+
+    let run = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record disk_stall cluster");
+    assert!(
+        !run.manifest.verdict.failed(),
+        "disk_stall run failed: {:?}",
+        run.manifest.verdict
+    );
+
+    let srv_out = node_stdout_text(&run, "srv");
+    assert!(srv_out.contains("STALL_BASELINE_OK"), "{srv_out}");
+    assert!(srv_out.contains("STALL_DONE"), "{srv_out}");
+    assert!(srv_out.contains("TRANSIENT_EIO_OK"), "{srv_out}");
+    assert!(srv_out.contains("TRANSIENT_HEALED_OK"), "{srv_out}");
+
+    let net_events = run.net_events().expect("read net events");
+    assert!(
+        net_events
+            .iter()
+            .any(|e| matches!(e, NetEvent::DiskStall { node: 0, .. })),
+        "missing DiskStall in net log"
+    );
+    assert!(
+        net_events
+            .iter()
+            .any(|e| matches!(e, NetEvent::DiskUnstall { node: 0, .. })),
+        "missing DiskUnstall in net log"
+    );
+    assert!(
+        net_events.iter().any(|e| matches!(
+            e,
+            NetEvent::DiskError {
+                node: 0,
+                io_error_ppm: 1_000_000,
+                ..
+            }
+        )),
+        "missing DiskError start in net log"
+    );
+    assert!(
+        net_events.iter().any(|e| matches!(
+            e,
+            NetEvent::DiskError {
+                node: 0,
+                io_error_ppm: 0,
+                ..
+            }
+        )),
+        "missing DiskError heal in net log"
+    );
+
+    // Replay bit-for-bit across all keyframes.
+    let rep = run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay disk_stall cluster");
+    assert!(rep.identical, "disk_stall replay diverged: {rep:?}");
+
+    // Mid-stall checkpoint + rewind must preserve stalled state and unstall cleanly.
+    let mut cfg = prep.cluster_config;
+    cfg.parallel = false;
+    let mut cluster = Cluster::boot(cfg, DirtyLog::On).expect("boot cluster");
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cluster
+        .run(&mut obs, Some(250_000_000), None)
+        .expect("run into stall window");
+    let cp = cluster.checkpoint().expect("checkpoint mid-stall");
+    let expected_hashes = cluster.ram_hashes().expect("mid-stall hashes");
+    let _ = cluster
+        .run(&mut obs, Some(600_000_000), None)
+        .expect("run past unstall");
+    let _ = cluster.rewind(cp).expect("rewind back into stall");
+    assert_eq!(cluster.ram_hashes().expect("rewound hashes"), expected_hashes);
+    let outcome = cluster.run(&mut obs, None, None).expect("complete after rewind");
+    assert_eq!(outcome.stop, ClusterStop::Completed);
 }
