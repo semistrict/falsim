@@ -10458,6 +10458,7 @@ mod tests {
                 virtio_devices: true,
                 virtio_devices_v2: true,
                 fast_cluster_exits: false,
+                virtio_fast_path: false,
             },
             base_seed: 1,
             clock_skew_ns: 0,

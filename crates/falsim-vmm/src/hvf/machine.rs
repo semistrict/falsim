@@ -222,7 +222,7 @@ impl Machine {
         let virtio_net = (config.virtio_devices && vm.gic_enabled())
             .then_some(())
             .and(config.net)
-            .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
+            .map(|n| crate::virtio_net::VirtioNet::with_fast_path(n.mac, config.virtio_fast_path));
         let virtio_gpu = (config.virtio_devices && vm.gic_enabled())
             .then_some(())
             .and(top.fb)
@@ -245,7 +245,10 @@ impl Machine {
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
                 .unwrap_or(0);
-            Some(crate::virtio_blk::VirtioBlk::new(cap))
+            Some(crate::virtio_blk::VirtioBlk::with_fast_path(
+                cap,
+                config.virtio_fast_path,
+            ))
         } else {
             None
         };
@@ -1948,6 +1951,7 @@ mod tests {
             virtio_devices: false,
             virtio_devices_v2: false,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
         }
     }
 

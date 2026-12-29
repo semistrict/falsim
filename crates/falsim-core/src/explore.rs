@@ -12779,6 +12779,7 @@ mod tests {
                 virtio_devices: true,
                 virtio_devices_v2: true,
                 fast_cluster_exits: true,
+                virtio_fast_path: true,
             };
             ClusterConfig {
                 nodes: vec![ClusterNodeConfig {
@@ -13024,6 +13025,7 @@ mod tests {
                 virtio_devices: true,
                 virtio_devices_v2: true,
                 fast_cluster_exits: true,
+                virtio_fast_path: true,
             },
             clock_skew_ns: 0,
             clock_drift_ppm: drift_ppm,
@@ -13615,6 +13617,7 @@ mod tests {
                     virtio_devices: true,
                     virtio_devices_v2: true,
                     fast_cluster_exits: true,
+                    virtio_fast_path: true,
                 },
             }],
             network: NetSwitchConfig::default(),

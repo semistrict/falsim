@@ -408,6 +408,12 @@ pub struct ClusterNodeManifest {
     /// False for legacy recordings so replay never perturbs reserved shared bytes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fast_cluster_exits: bool,
+    /// Whether `virtio-net` and `virtio-blk` advertise fast-path offloads and
+    /// ring features (`EVENT_IDX`, `INDIRECT_DESC`, `CSUM`/`GUEST_CSUM`,
+    /// `HOST_TSO4`/`GUEST_TSO4`, `MRG_RXBUF`). False for legacy recordings so
+    /// replayed guests negotiate the exact feature bits they were recorded with.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub virtio_fast_path: bool,
     pub spec: Spec,
 }
 

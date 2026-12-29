@@ -2854,3 +2854,164 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         );
     }
 }
+
+/// End-to-end verification of `virtio_fast_path` (TSO4, CSUM, MRG_RXBUF,
+/// INDIRECT_DESC, and EVENT_IDX on `virtio-net` and `virtio-blk`):
+/// 1. Transfers 2 × 2 MiB over TCP with virtio-blk writes + `sync` and verifies
+///    bit-for-bit SHA-256 integrity.
+/// 2. Confirms the guest actually emits >1514-byte TSO4 super-frames over the
+///    virtual switch.
+/// 3. Verifies bit-for-bit determinism across two independent runs, mid-run
+///    snapshot/restore equivalence, and `replay(CompareMachine::Every)`.
+/// 4. Verifies `.pcap` export segments all TSO4 super-frames into standard
+///    <= 1514-byte Ethernet frames.
+#[test]
+fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const SERVER_SCRIPT: &str = include_str!("guest/tso4_bulk_server.sh");
+    const CLIENT_SCRIPT: &str = include_str!("guest/tso4_bulk_client.sh");
+
+    let mut srv = node_spec("srv", "10.0.0.1", "service", "true", 0, 0);
+    srv.disk_mib = Some(16);
+    srv.command = vec!["/bin/sh".into(), "/tmp/tso4_bulk_server.sh".into()];
+    srv.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/tso4_bulk_server.sh".into(),
+        contents: SERVER_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let mut cli = node_spec("cli", "10.0.0.2", "driver", "true", 0, 0);
+    cli.disk_mib = Some(16);
+    cli.command = vec!["/bin/sh".into(), "/tmp/tso4_bulk_client.sh".into()];
+    cli.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/tso4_bulk_client.sh".into(),
+        contents: CLIENT_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let spec = ClusterSpecFile {
+        name: "virtio-fast-path-tso4".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(15_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: None,
+            latency_us: Some(500),
+            jitter_ms: None,
+            jitter_us: Some(100),
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![srv, cli],
+    };
+    let spec_src = serde_json::to_string(&spec).unwrap();
+    let opts = ClusterRunOptions {
+        seed: 7,
+        schedule: 3,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+
+    // 1. Two independent recorded runs must be bit-for-bit identical and use TSO4 super-frames.
+    let tmp_a = TempHome::new("tso4-a");
+    let tmp_b = TempHome::new("tso4-b");
+    let prep_a = prepare_cluster(&tmp_a.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts).unwrap();
+    let prep_b = prepare_cluster(&tmp_b.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts).unwrap();
+    assert!(prep_a.manifest.nodes.iter().all(|n| n.virtio_fast_path));
+    let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None).unwrap();
+    let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None).unwrap();
+    assert!(run_a.manifest.verdict.passed(), "run_a failed: {:?}", run_a.manifest.verdict);
+    assert_runs_bit_for_bit_equal(&run_a, &run_b);
+
+    let net_events = run_a.net_events().unwrap();
+    let max_tx_len = net_events
+        .iter()
+        .filter_map(|e| match e {
+            NetEvent::Tx { len, .. } => Some(*len),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_tx_len > 1514,
+        "expected TSO4 super-frames > 1514 bytes on wire, max_tx_len={max_tx_len}"
+    );
+
+    // 2. Full replay with whole-machine keyframe comparison.
+    let rep = run_a
+        .replay(&tmp_a.home, CompareMachine::Every)
+        .expect("replay tso4 run");
+    assert!(rep.identical, "tso4 replay diverged: {rep:?}");
+
+    // 3. Pcap export must segment every TSO4 super-frame down to <= 1514 bytes.
+    let mut pcap_bytes = Vec::new();
+    let pcap_stats = run_a
+        .export_pcap(&tmp_a.home, &mut pcap_bytes, None, None, None)
+        .expect("export pcap");
+    assert!(pcap_stats.packets > 0);
+    assert!(pcap_bytes.len() >= 24);
+    let mut pos = 24usize;
+    let mut parsed_pkts = 0u64;
+    while pos < pcap_bytes.len() {
+        assert!(pos + 16 <= pcap_bytes.len(), "truncated pcap record header");
+        let incl_len = u32::from_le_bytes(pcap_bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let orig_len = u32::from_le_bytes(pcap_bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        assert_eq!(incl_len, orig_len);
+        assert!(
+            orig_len <= 1514,
+            "pcap packet {parsed_pkts} exceeded 1514 bytes ({orig_len}); TSO4 segmentation missed"
+        );
+        pos += 16 + incl_len;
+        parsed_pkts += 1;
+    }
+    assert_eq!(parsed_pkts, pcap_stats.packets);
+
+    // 4. Mid-run snapshot + restore during bulk transfer must reproduce identical output.
+    let tmp_s = TempHome::new("tso4-snap");
+    let mut session = ClusterSession::start(
+        tmp_s.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start tso4 session");
+    session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance before snapshot");
+    let snap = session
+        .snapshot(Some("mid-tso4".into()))
+        .expect("snapshot mid-tso4");
+    let exit1 = session
+        .wait_exit(Some("cli"), Some(15_000_000_000), None)
+        .expect("wait cli exit 1");
+    assert!(exit1.exited && exit1.exit_code == Some(0), "{exit1:?}");
+    let (logs1, _) = session
+        .logs("cli", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("logs1");
+    assert!(
+        logs1.iter().any(|l| l.contains("TSO4_BULK_OK")),
+        "missing TSO4_BULK_OK in logs1: {logs1:?}"
+    );
+    session.restore(&snap.0).expect("restore mid-tso4");
+    let exit2 = session
+        .wait_exit(Some("cli"), Some(15_000_000_000), None)
+        .expect("wait cli exit 2");
+    assert!(exit2.exited && exit2.exit_code == Some(0), "{exit2:?}");
+    let (logs2, _) = session
+        .logs("cli", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("logs2");
+    assert_eq!(logs1, logs2, "mid-tso4 snapshot restore diverged");
+}
