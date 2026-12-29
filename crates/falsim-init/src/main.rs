@@ -208,18 +208,26 @@ fn run() -> Result<()> {
     };
 
     let (uid, gid) = job.host_ids();
-    if pre_mount_checkpoint_enabled() {
-        if job.disk_mount.is_some() {
+    let pre_mount_disk_dev = if pre_mount_checkpoint_enabled() {
+        let resolved = if job.disk_mount.is_some() {
             let disk_dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
             if disk_dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
                 let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
             }
-        }
+            Some(disk_dev)
+        } else {
+            None
+        };
         mark(&Mark::PreMount);
-        flush_block_cache();
-    }
+        if let Some(disk_dev) = resolved {
+            flush_block_cache(disk_dev)?;
+        }
+        resolved
+    } else {
+        None
+    };
     if let Some(mount_point) = &job.disk_mount {
-        mount_disk(root, mount_point, uid, gid)?;
+        mount_disk(root, mount_point, uid, gid, pre_mount_disk_dev)?;
     }
     for f in &job.files {
         let path = within(root, &f.path);
@@ -431,13 +439,25 @@ fn within(root: &str, path: &str) -> PathBuf {
 /// ext4 on first boot (when the ext4 superblock magic `0xEF53` is absent) and
 /// flushes the formatted filesystem to durable storage, then mounts it at
 /// `mount_point` inside `root`.
-fn mount_disk(root: &str, mount_point: &str, uid: u32, gid: u32) -> Result<()> {
+fn mount_disk(
+    root: &str,
+    mount_point: &str,
+    uid: u32,
+    gid: u32,
+    pre_resolved_dev: Option<&str>,
+) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let disk_dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
-    if disk_dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
-        let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
-    }
+    let disk_dev = match pre_resolved_dev {
+        Some(dev) => dev,
+        None => {
+            let dev = wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?;
+            if dev == VIRTIO_DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+                let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
+            }
+            dev
+        }
+    };
     let mut magic = [0u8; 2];
     {
         let mut dev = File::open(disk_dev).map_err(|e| format!("opening {disk_dev}: {e}"))?;
@@ -2262,21 +2282,22 @@ fn pre_mount_checkpoint_enabled() -> bool {
 
 /// Drops any clean block-device page-cache sectors read during kernel
 /// partition probing so a post-crash persistent disk attached at wakeup is
-/// read fresh from the hypervisor.
-fn flush_block_cache() {
+/// read fresh from the hypervisor. Fails closed if the device cannot be opened
+/// or `BLKFLSBUF` returns an error, so buffered zeroes from the scratch
+/// template disk can never be mistaken for an unformatted persistent disk.
+fn flush_block_cache(dev_path: &str) -> Result<()> {
     use std::os::fd::AsRawFd;
 
-    let dev_path = if Path::new(VIRTIO_DISK_DEVICE).exists() {
-        VIRTIO_DISK_DEVICE
-    } else if Path::new(DISK_DEVICE).exists() {
-        DISK_DEVICE
-    } else {
-        return;
-    };
-    if let Ok(dev) = File::open(dev_path) {
-        // SAFETY: an ioctl without arguments on an open block device.
-        unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as libc::Ioctl, 0) };
+    let dev = File::open(dev_path).map_err(|e| format!("opening {dev_path} for BLKFLSBUF: {e}"))?;
+    // SAFETY: an ioctl without arguments on an open block device.
+    let rc = unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as libc::Ioctl, 0) };
+    if rc != 0 {
+        return Err(format!(
+            "BLKFLSBUF on {dev_path} failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
+    Ok(())
 }
 
 fn set_hostname(name: &str) -> Result<()> {

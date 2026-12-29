@@ -3286,6 +3286,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         cpu,
         clock: ClockSource::Exits,
         keyframes: Keyframes::Take,
+        fast_restart: Some(false),
         ..ClusterRunOptions::default()
     };
 
@@ -3326,6 +3327,11 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         .run(&mut obs, Some(320_000_000), None)
         .expect("run past restart");
     assert_eq!(cluster.node_boot_count(0), 2, "svc must have restarted");
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (0, 1),
+        "cold-restart regression test must stay on the cold AtExits boot path"
+    );
 
     // Review #2042 finding #7992: accessing a restarted local AtExits node
     // via `node_machine_mut` on a `DirtyLog::On` cluster must promote it
@@ -3386,50 +3392,20 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         return;
     };
     let tmp = TempHome::new("fast-pre-mount-restart");
-    let mut srv = node_spec(
-        "srv",
-        "10.0.0.1",
-        "service",
-        "set -e; \
-         n=0; [ -f /data/boots ] && n=$(wc -l < /data/boots); \
-         n=$((n + 1)); \
-         echo \"boot-$n\" >> /data/boots; \
-         sync; \
-         echo \"dirty-$n\" > /data/unflushed; \
-         now_s=$(date +%s); \
-         rnd=$(od -An -N8 -tx8 /dev/urandom | tr -d ' '); \
-         echo \"SRV_BOOT n=$n now=$now_s rnd=$rnd\"; \
-         while true; do printf 'srv-b%s-r%s\\n' \"$n\" \"$rnd\" | /falsim/tools/bin/nc -l -p 7100 >/dev/null 2>&1; done",
-        0,
-        0,
-    );
+    let srv_script = include_str!("fixtures/fast_restart_srv.sh");
+    let drv_script = include_str!("fixtures/fast_restart_drv.sh");
+    let mut srv = node_spec("srv", "10.0.0.1", "service", srv_script, 0, 0);
     srv.disk_mib = Some(32);
     srv.disk_mount = Some("/data".into());
 
-    let drv = node_spec(
-        "drv",
-        "10.0.0.2",
-        "driver",
-        "set -e; \
-         sleep 0.12; \
-         r1=$(/falsim/tools/bin/nc -w 1 srv 7100 2>/dev/null || echo miss); \
-         echo \"CLI_R1=$r1\"; \
-         sleep 0.45; \
-         r2=$(/falsim/tools/bin/nc -w 1 srv 7100 2>/dev/null || echo miss); \
-         echo \"CLI_R2=$r2\"; \
-         sleep 0.45; \
-         r3=$(/falsim/tools/bin/nc -w 1 srv 7100 2>/dev/null || echo miss); \
-         echo \"CLI_R3=$r3\"",
-        0,
-        0,
-    );
+    let drv = node_spec("drv", "10.0.0.2", "driver", drv_script, 0, 0);
 
     let spec = ClusterSpecFile {
         name: "fast-pre-mount-restart".into(),
         mem_mib: Some(128),
         cores: Some(1),
         stop_when: Some("driver".into()),
-        max_virtual_ms: Some(5_000),
+        max_virtual_ms: Some(8_000),
         slice_us: None,
         packages: Vec::new(),
         network: NetworkSpecFile {
@@ -3451,21 +3427,21 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 node: Some("srv".into()),
             },
             FaultSpecFile {
-                at_ms: 300,
+                at_ms: 1_350,
                 kind: "restart".into(),
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("srv".into()),
             },
             FaultSpecFile {
-                at_ms: 700,
+                at_ms: 1_600,
                 kind: "crash".into(),
                 groups: Vec::new(),
                 blocked: Vec::new(),
                 node: Some("srv".into()),
             },
             FaultSpecFile {
-                at_ms: 750,
+                at_ms: 2_700,
                 kind: "restart".into(),
                 groups: Vec::new(),
                 blocked: Vec::new(),
@@ -3534,13 +3510,28 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
     assert_eq!(parse_field(boot_lines[0], "n="), "1");
     assert_eq!(parse_field(boot_lines[1], "n="), "2");
     assert_eq!(parse_field(boot_lines[2], "n="), "3");
+    assert_eq!(
+        parse_field(boot_lines[0], "prev_unflushed="),
+        "absent",
+        "boot 1 starts with clean ext4 filesystem"
+    );
+    assert_eq!(
+        parse_field(boot_lines[1], "prev_unflushed="),
+        "absent",
+        "un-fsynced /data/unflushed from boot 1 must drop on power loss"
+    );
+    assert_eq!(
+        parse_field(boot_lines[2], "prev_unflushed="),
+        "absent",
+        "un-fsynced /data/unflushed from boot 2 must drop on power loss"
+    );
 
     let t1: u64 = parse_field(boot_lines[0], "now=").parse().unwrap();
     let t2: u64 = parse_field(boot_lines[1], "now=").parse().unwrap();
     let t3: u64 = parse_field(boot_lines[2], "now=").parse().unwrap();
     assert!(
-        t1 >= base_epoch && t2 >= t1 && t3 >= t2,
-        "wall clock must not rewind across fast restarts: t1={t1} t2={t2} t3={t3}"
+        t1 >= base_epoch && t2 > t1 && t3 > t2,
+        "wall clock must strictly advance across 1.1s fast-restart crash windows: t1={t1} t2={t2} t3={t3}"
     );
 
     let rnd1 = parse_field(boot_lines[0], "rnd=");
@@ -3557,10 +3548,89 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         "TCP replies across fast restarts must reflect live boots 1, 2, 3: {drv_stdout}"
     );
 
-    // 2. Verify warm-root branch exploration: rewind -> branch A (2 fast restarts)
-    //    -> rewind -> branch B (2 fast restarts) -> rewind -> branch A again.
-    //    Confirm zero cold fallback, bit-for-bit branch A replay, and distinct
-    //    branch B RNG after fast restart.
+    let decode_stdout = |recs: &[(u64, Vec<u8>)]| -> String {
+        let mut out = Vec::new();
+        for (step, raw) in recs {
+            if let Ok(ev) = falsim_trace::Event::decode(*step, raw)
+                && let falsim_trace::EventKind::Output { bytes, .. } = ev.kind
+            {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    // 2. Verify mid-run keyframe restore after fast restart 1 matches the
+    //    uninterrupted run's suffix (including fast restart 2) bit-for-bit.
+    {
+        let mut cfg_kf = prep.cluster_config.clone();
+        cfg_kf.parallel = false;
+        let mut cl_full = Cluster::boot(cfg_kf.clone(), DirtyLog::On).expect("boot kf source");
+        let mut obs_prefix = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = cl_full
+            .run(&mut obs_prefix, Some(1_550_000_000), None)
+            .expect("run past fast restart 1");
+        assert_eq!(cl_full.node_boot_count(0), 2);
+        assert_eq!(cl_full.node_restart_counts(0), (1, 0));
+
+        let mut kf_pages = InMemPages::default();
+        let kf_mid = cl_full
+            .keyframe(&mut kf_pages, None, &[None, None])
+            .expect("capture mid-run keyframe after fast restart 1");
+
+        let mut obs_suffix_orig = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let out_orig = cl_full
+            .run(&mut obs_suffix_orig, None, None)
+            .expect("finish original run from mid-run");
+        assert_eq!(out_orig.stop, ClusterStop::Completed);
+        assert_eq!(cl_full.node_restart_counts(0), (2, 0));
+
+        let mut restored = Cluster::restore(
+            cfg_kf,
+            &[kf_mid],
+            &kf_pages,
+            &obs_prefix.records,
+            DirtyLog::On,
+        )
+        .expect("restore fresh cluster from mid-run keyframe after fast restart 1");
+        let mut obs_suffix_restored = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let out_restored = restored
+            .run(&mut obs_suffix_restored, None, None)
+            .expect("run restored cluster across fast restart 2");
+        assert_eq!(out_restored.stop, ClusterStop::Completed);
+        assert_eq!(
+            restored.node_restart_counts(0),
+            (1, 0),
+            "restored cluster must execute fast restart 2 using its lazy template"
+        );
+        assert_eq!(
+            obs_suffix_orig.records, obs_suffix_restored.records,
+            "mid-run keyframe restore suffix traces must match uninterrupted run bit-for-bit"
+        );
+        assert_eq!(
+            obs_suffix_orig.net, obs_suffix_restored.net,
+            "mid-run keyframe restore suffix net events must match uninterrupted run bit-for-bit"
+        );
+        let restored_srv_out = decode_stdout(&obs_suffix_restored.records[0]);
+        assert!(
+            restored_srv_out.contains("SRV_BOOT n=3 "),
+            "restored suffix must run boot 3 after fast restart 2: {restored_srv_out}"
+        );
+    }
+
+    // 3. Verify warm-root branch exploration: rewind -> branch A (2 fast restarts)
+    //    -> rewind -> branch B (identical schedule, different seed) -> rewind ->
+    //    branch A again. Confirm zero cold fallback, bit-for-bit branch A replay,
+    //    and distinct post-restart RNG samples when only `seed` changes.
     let mut cfg = prep.cluster_config.clone();
     cfg.parallel = false;
     let mut cluster = Cluster::boot(cfg, DirtyLog::Off).expect("boot explore-like cluster");
@@ -3583,7 +3653,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
     };
     let branch_b = falsim_vmm::cluster::BranchConfig {
         seed: 2002,
-        schedule: 22,
+        schedule: 11,
         fault_window: 0..u64::MAX,
         ..falsim_vmm::cluster::BranchConfig::default()
     };
@@ -3612,9 +3682,24 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         (4, 0),
         "branch B must reuse the parked template for 2 more fast restarts"
     );
+    let extract_post_restart_rng = |recs: &[(u64, Vec<u8>)]| -> Vec<String> {
+        decode_stdout(recs)
+            .lines()
+            .filter(|l| l.starts_with("SRV_BOOT "))
+            .map(|l| parse_field(l, "rnd="))
+            .collect()
+    };
+    let rng_a = extract_post_restart_rng(&rec_a1[0]);
+    let rng_b = extract_post_restart_rng(&rec_b[0]);
+    assert_eq!(rng_a.len(), 2, "expected boot 2 & boot 3 RNG in branch A");
+    assert_eq!(rng_b.len(), 2, "expected boot 2 & boot 3 RNG in branch B");
     assert_ne!(
-        rec_a1[0], rec_b[0],
-        "distinct branch seeds must diverge fast-restarted node traces"
+        rng_a[0], rng_b[0],
+        "changing only branch seed must produce distinct boot-2 RNG after fast restart"
+    );
+    assert_ne!(
+        rng_a[1], rng_b[1],
+        "changing only branch seed must produce distinct boot-3 RNG after fast restart"
     );
 
     let (rec_a2, net_a2) = run_branch(&mut cluster, &branch_a);

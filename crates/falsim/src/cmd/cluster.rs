@@ -1254,6 +1254,7 @@ fn build_options(
         echo,
         wall_timeout: common.timeout.map(Duration::from_secs),
         parent: None,
+        fast_restart: None,
     })
 }
 

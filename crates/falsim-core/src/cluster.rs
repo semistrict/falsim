@@ -409,6 +409,10 @@ pub struct ClusterRunOptions {
     pub echo: bool,
     pub wall_timeout: Option<Duration>,
     pub parent: Option<ClusterParent>,
+    /// Explicit override for fast pre-mount checkpoint restarts (`None` uses
+    /// [`fast_restart_enabled()`]). Used by reproducers and cold-restart tests
+    /// so preparation is independent of `FALSIM_FAST_RESTART`.
+    pub fast_restart: Option<bool>,
 }
 
 impl Default for ClusterRunOptions {
@@ -435,6 +439,7 @@ impl Default for ClusterRunOptions {
             echo: false,
             wall_timeout: None,
             parent: None,
+            fast_restart: None,
         }
     }
 }
@@ -2512,7 +2517,7 @@ pub fn prepare_cluster(
             virtio_devices_v2: true,
             fast_cluster_exits: opts.clock == ClockSource::Exits,
             virtio_fast_path: true,
-            fast_restart: fast_restart_enabled(),
+            fast_restart: opts.fast_restart.unwrap_or_else(fast_restart_enabled),
             spec,
         });
         let cfg = node_machine_config(
@@ -8166,6 +8171,16 @@ mod keyframe_file_tests {
             Some(falsim_vmm::X86_NESTED_PHYS_BITS)
         );
         assert_eq!(id_fast_restart, prepared.id);
+        let cold_opts = ClusterRunOptions {
+            fast_restart: Some(false),
+            ..opts
+        };
+        let prepared_cold =
+            prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &cold_opts).unwrap();
+        assert_eq!(
+            id_virtio_fast, prepared_cold.id,
+            "cold-restart mode must preserve the legacy virtio_fast_path cluster ID"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

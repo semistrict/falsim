@@ -668,6 +668,28 @@ const TEMPLATE_BOOT_MAX_STEPS: u64 = 2_000_000;
 /// Exits executed per slice during isolated pre-mount template boot.
 const TEMPLATE_BOOT_SLICE_STEPS: u64 = 16_384;
 
+/// Typed error returned when an isolated pre-mount template boot exceeds the
+/// cluster's host wall-clock deadline so [`crate::cluster::Cluster::run`] can
+/// report [`crate::cluster::ClusterStop::TimedOut`] without caching the guest
+/// as unsupported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TemplateBootTimedOut;
+
+impl std::fmt::Display for TemplateBootTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pre-mount template boot hit wall-clock deadline")
+    }
+}
+
+impl std::error::Error for TemplateBootTimedOut {}
+
+/// Outcome of attempting to boot a reusable pre-mount template VM.
+pub(crate) enum TemplateBootOutcome {
+    Ready(Machine, CheckpointId, u64),
+    Unsupported,
+    TimedOut,
+}
+
 /// Observer used by [`Machine::boot_pre_mount_template`] to pause right when
 /// PID 1 emits `falsim-pre-mount`, or abort cleanly if an older `initrd`
 /// reaches `falsim-start` / `falsim-exit` without emitting it.
@@ -683,7 +705,7 @@ impl crate::Observer for PreMountObserver {
             && ev.pid == 1
             && let falsim_trace::EventKind::Mark { text } = ev.kind
         {
-            if text == "falsim-pre-mount" || text == "falsum-pre-mount" {
+            if text == "falsim-pre-mount" {
                 self.reached_pre_mount = true;
                 self.stop = true;
             } else if text == "falsim-start"
@@ -847,13 +869,22 @@ impl Machine {
     /// real persistent disk) up to PID 1's `falsim-pre-mount` mark, enables
     /// dirty logging, and captures an in-RAM pre-mount [`CheckpointId`].
     ///
-    /// Returns `Ok(None)` if the guest `initrd` does not emit
-    /// `falsim-pre-mount` (for example a legacy initrd), allowing callers to
-    /// fall back cleanly to cold boot.
+    /// Returns [`TemplateBootOutcome::Unsupported`] if the guest `initrd` does
+    /// not emit `falsim-pre-mount` (for example a legacy initrd), allowing
+    /// callers to fall back cleanly to cold boot. Returns
+    /// [`TemplateBootOutcome::TimedOut`] if `deadline` fires first so callers
+    /// discard staging without caching the guest as unsupported.
     pub(crate) fn boot_pre_mount_template(
         config: &crate::Config,
         disk_capacity_bytes: Option<u64>,
-    ) -> Result<Option<(Machine, CheckpointId, u64)>> {
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TemplateBootOutcome> {
+        use std::sync::atomic::Ordering;
+
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(TemplateBootOutcome::TimedOut);
+        }
+
         let mut tpl_cfg = config.clone();
         tpl_cfg.disk_attached = disk_capacity_bytes.is_some()
             || config.disk_mib.is_some()
@@ -890,8 +921,43 @@ impl Machine {
         }
         m.set_cluster_mode(true);
 
+        struct TemplateWatchdogGuard {
+            watchdog: Option<crate::watchdog::Watchdog>,
+            intr: crate::Interrupter,
+            expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for TemplateWatchdogGuard {
+            fn drop(&mut self) {
+                drop(self.watchdog.take());
+                self.intr.clear();
+            }
+        }
+        let wd_guard = deadline.map(|d| {
+            let intr = m.interrupter();
+            let list = std::sync::Arc::new(std::sync::Mutex::new(vec![intr.clone()]));
+            let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
+                crate::Deadline::At(d),
+                list,
+            );
+            let expired = watchdog.expired();
+            TemplateWatchdogGuard {
+                watchdog: Some(watchdog),
+                intr,
+                expired,
+            }
+        });
+        let timed_out = || {
+            deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                || wd_guard
+                    .as_ref()
+                    .is_some_and(|g| g.expired.load(Ordering::Acquire))
+        };
+
         let mut obs = PreMountObserver::default();
         while !obs.stop && m.now() < TEMPLATE_BOOT_MAX_NS && m.step() < TEMPLATE_BOOT_MAX_STEPS {
+            if timed_out() {
+                return Ok(TemplateBootOutcome::TimedOut);
+            }
             match m.run_cluster_slice(
                 TEMPLATE_BOOT_MAX_NS,
                 TEMPLATE_BOOT_SLICE_STEPS,
@@ -908,13 +974,22 @@ impl Machine {
                         break;
                     }
                 }
-                crate::Outcome::Stopped(_)
-                | crate::Outcome::Interrupted
-                | crate::Outcome::Debug(_) => break,
+                crate::Outcome::Interrupted => {
+                    if timed_out() {
+                        return Ok(TemplateBootOutcome::TimedOut);
+                    }
+                    break;
+                }
+                crate::Outcome::Stopped(_) | crate::Outcome::Debug(_) => break,
             }
         }
+        let expired_now = timed_out();
+        drop(wd_guard);
         if !obs.reached_pre_mount {
-            return Ok(None);
+            if expired_now {
+                return Ok(TemplateBootOutcome::TimedOut);
+            }
+            return Ok(TemplateBootOutcome::Unsupported);
         }
 
         let _ = m.take_tx_frames();
@@ -924,7 +999,7 @@ impl Machine {
         let template_now = m.now();
         let cp = m.checkpoint()?;
         m.detach_disk_keep_virtio_blk();
-        Ok(Some((m, cp, template_now)))
+        Ok(TemplateBootOutcome::Ready(m, cp, template_now))
     }
 
     /// Resets boot-local monitor counters and trace encoders, advances the

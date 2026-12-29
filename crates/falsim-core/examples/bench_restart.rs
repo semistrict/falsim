@@ -8,17 +8,40 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use falsim_core::cluster::{ClusterRunOptions, PreparedClusterTemplate};
 use falsim_core::explore::ExplorePool;
 use falsim_core::{Guest, Home};
 use falsim_trace::cluster::ClusterSpecFile;
+use falsim_trace::{Event, EventKind};
 use falsim_vmm::cluster::{BranchConfig, Cluster, ClusterObserver, ClusterStop};
 use falsim_vmm::net::FaultKind;
 use falsim_vmm::DirtyLog;
 
-struct NoopObserver;
-impl ClusterObserver for NoopObserver {}
+#[derive(Default)]
+struct BootCountObserver {
+    srv_stdout: Vec<u8>,
+}
+
+impl BootCountObserver {
+    fn srv_boot_lines(&self) -> usize {
+        String::from_utf8_lossy(&self.srv_stdout)
+            .lines()
+            .filter(|l| l.starts_with("SRV_BOOT "))
+            .count()
+    }
+}
+
+impl ClusterObserver for BootCountObserver {
+    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+        if node == 0
+            && let Ok(ev) = Event::decode(step, record)
+            && let EventKind::Output { bytes, .. } = ev.kind
+        {
+            self.srv_stdout.extend_from_slice(&bytes);
+        }
+    }
+}
 
 fn resolve_guest() -> Result<Guest> {
     let kernel = std::env::var("FALSIM_KERNEL")
@@ -45,12 +68,17 @@ fn make_crash_spec(with_scheduled_restarts: bool) -> ClusterSpecFile {
     } else {
         serde_json::json!([])
     };
+    let drv_cmd = if with_scheduled_restarts {
+        "sleep 0.75; echo DONE"
+    } else {
+        "sleep 5; echo DONE"
+    };
     serde_json::from_value(serde_json::json!({
         "name": "bench-crash-restart",
         "mem_mib": 128,
         "cores": 1,
         "stop_when": "driver",
-        "max_virtual_ms": 5000,
+        "max_virtual_ms": 10000,
         "network": {
             "latency_ms": 1,
             "jitter_us": 100
@@ -65,7 +93,7 @@ fn make_crash_spec(with_scheduled_restarts: bool) -> ClusterSpecFile {
                 "command": [
                     "/bin/sh",
                     "-c",
-                    "echo boot >> /data/boots; sync; while true; do sleep 0.05; done"
+                    "echo boot >> /data/boots; sync; echo SRV_BOOT $(wc -l < /data/boots); while true; do sleep 0.05; done"
                 ]
             },
             {
@@ -74,7 +102,7 @@ fn make_crash_spec(with_scheduled_restarts: bool) -> ClusterSpecFile {
                 "command": [
                     "/bin/sh",
                     "-c",
-                    "sleep 0.75; echo DONE"
+                    drv_cmd
                 ]
             }
         ]
@@ -92,18 +120,42 @@ fn measure_single_restarts(
         n.config.fast_restart = fast_restart;
     }
     let mut cl = Cluster::boot(cfg, DirtyLog::Off)?;
-    let mut obs = NoopObserver;
-    let _ = cl.run(&mut obs, Some(150_000_000), None)?;
+    let mut obs = BootCountObserver::default();
+    let warm = cl.run(&mut obs, Some(150_000_000), None)?;
+    ensure!(
+        warm.stop == ClusterStop::Paused && cl.cluster_ns() >= 150_000_000,
+        "warmup did not reach 150ms interval: stop={:?} ns={}",
+        warm.stop,
+        cl.cluster_ns()
+    );
+    ensure!(
+        obs.srv_boot_lines() == 1,
+        "expected 1 initial SRV_BOOT after warmup, got {}",
+        obs.srv_boot_lines()
+    );
 
     let mut ms = Vec::with_capacity(iters);
     let mut first_ms = 0.0;
     for i in 0..iters {
+        let before_boots = obs.srv_boot_lines();
         cl.apply_fault_now(&FaultKind::Crash { node: 0 }, &mut obs)?;
         let t0 = Instant::now();
         cl.apply_fault_now(&FaultKind::Restart { node: 0 }, &mut obs)?;
         let until = cl.cluster_ns() + 120_000_000;
-        let _ = cl.run(&mut obs, Some(until), None)?;
+        let step_out = cl.run(&mut obs, Some(until), None)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        ensure!(
+            step_out.stop == ClusterStop::Paused && cl.cluster_ns() >= until,
+            "iteration {i} ended early: stop={:?} ns={} expected_until={until}",
+            step_out.stop,
+            cl.cluster_ns()
+        );
+        ensure!(
+            obs.srv_boot_lines() == before_boots + 1,
+            "iteration {i} service did not finish mounting /data (boots {} -> {})",
+            before_boots,
+            obs.srv_boot_lines()
+        );
         if i == 0 {
             first_ms = elapsed_ms;
         } else {
@@ -111,6 +163,17 @@ fn measure_single_restarts(
         }
     }
     let (fast_c, cold_c) = cl.node_restart_counts(0);
+    if fast_restart {
+        ensure!(
+            fast_c == iters as u64 && cold_c == 0,
+            "expected {iters} fast restarts and 0 cold fallbacks, got ({fast_c}, {cold_c})"
+        );
+    } else {
+        ensure!(
+            fast_c == 0 && cold_c == iters as u64,
+            "expected 0 fast restarts and {iters} cold restarts, got ({fast_c}, {cold_c})"
+        );
+    }
     println!(
         "    fast_restart={fast_restart:<5} counts=(fast={fast_c}, cold={cold_c}) first={first_ms:.1}ms steady_avg={:.1}ms steady_min={:.1}ms steady_max={:.1}ms",
         ms.iter().sum::<f64>() / ms.len().max(1) as f64,
@@ -163,6 +226,10 @@ fn measure_explore_pool(
         "    fast_restart={fast_restart:<5} j={workers:>2}: {:>6.2}s ({:>6.2} br/s) avg_wall={avg_wall:.1}ms avg_rw={avg_rw_ms:.2}ms ok={ok}/{trials} (warm_ok={warm_ok}/{workers})",
         dur.as_secs_f64(),
         rate,
+    );
+    ensure!(
+        warm_ok == workers && ok == trials,
+        "benchmark pool had failing branches: fast_restart={fast_restart} j={workers} ok={ok}/{trials} warm_ok={warm_ok}/{workers}"
     );
     Ok(rate)
 }
