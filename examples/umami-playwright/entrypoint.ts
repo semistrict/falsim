@@ -251,14 +251,6 @@ function collectExecutedSpecs(
 }
 
 function verifySpecFileReport(report: unknown, expected: DiscoveredSpecFile): string | null {
-  try {
-    const src = fs.readFileSync(path.join("/build", expected.file), "utf8");
-    if (/\b(?:test|describe)\.only\s*\(/.test(src)) {
-      return `Spec file ${expected.file} contains .only(), which omits sibling tests`;
-    }
-  } catch (err) {
-    return `Failed to read spec file ${expected.file} for verification: ${String(err)}`;
-  }
   if (!report || typeof report !== "object") {
     return "Playwright produced empty or non-JSON reporter output";
   }
@@ -315,11 +307,15 @@ async function runPlaywrightSpecFile(spec: DiscoveredSpecFile): Promise<{
   stderr: string;
 }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [PW_CLI, "test", spec.file, "--reporter=json"], {
-      cwd: "/build",
-      env: { ...process.env, CDP_URL },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      process.execPath,
+      [PW_CLI, "test", spec.file, "--forbid-only", "--reporter=json"],
+      {
+        cwd: "/build",
+        env: { ...process.env, CDP_URL },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     child.stdout.on("data", (c: Buffer) => outChunks.push(c));

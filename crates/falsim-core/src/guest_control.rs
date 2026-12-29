@@ -1050,8 +1050,14 @@ struct GuestForkRequest {
     stage: bool,
 }
 
+/// Schema version stamped on [`CachedForkMeta`] so domain-separated `base:` /
+/// `fresh:<seed>:` cache keys can never alias legacy pre-upgrade stage metadata.
+const FORK_CACHE_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
+    #[serde(default)]
+    cache_schema: u32,
     /// Original unsanitized cache key so distinct keys that sanitize identically
     /// cannot alias one another.
     #[serde(default)]
@@ -1252,6 +1258,34 @@ fn keyframes_mode_str(mode: Keyframes) -> &'static str {
     }
 }
 
+fn count_cluster_keyframes(home: &Home, cid: &str) -> usize {
+    let kf_dir = home.clusters().join(cid).join("keyframes");
+    let Ok(rd) = std::fs::read_dir(kf_dir) else {
+        return 0;
+    };
+    rd.filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".ckf"))
+        })
+        .count()
+}
+
+fn recorded_cluster_valid(home: &Home, cid: &str, min_keyframes: usize) -> bool {
+    if cid.is_empty() || cid.contains('/') || cid.contains('\\') || cid.contains("..") {
+        return false;
+    }
+    let dir = home.clusters().join(cid);
+    if !dir.join(falsim_trace::cluster::CLUSTER_MANIFEST).is_file() {
+        return false;
+    }
+    if min_keyframes > 0 && count_cluster_keyframes(home, cid) < min_keyframes {
+        return false;
+    }
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedLeafEntry {
     cache_key: String,
@@ -1263,6 +1297,7 @@ struct CachedLeafEntry {
     max_depth: usize,
     timeout_ns: Option<u64>,
     keyframes_mode: String,
+    expected_keyframes: usize,
     deterministic_complete: bool,
     observed_cluster_state: bool,
     #[serde(default)]
@@ -1270,6 +1305,9 @@ struct CachedLeafEntry {
     #[serde(default)]
     dropped_frames: u64,
     read_sets: BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
+    /// Per-node bundle hashes active at fork resume (after any pre-barrier
+    /// `MountFiles` swap and before releasing the fork barrier).
+    resume_bundle_hashes: BTreeMap<String, String>,
     bundle_hashes: BTreeMap<String, String>,
     result: ForkBranchResult,
 }
@@ -1353,8 +1391,10 @@ fn persist_cached_leaf(
     max_depth: usize,
     timeout_ns: Option<u64>,
     keyframes: Keyframes,
+    expected_keyframes: usize,
     observed_cluster_state: bool,
     read_sets: BTreeMap<String, falsim_vmm::virtio_fs::FuseReadSet>,
+    resume_bundle_hashes: BTreeMap<String, String>,
     bundle_hashes: BTreeMap<String, String>,
     result: &ForkBranchResult,
 ) {
@@ -1379,11 +1419,13 @@ fn persist_cached_leaf(
         max_depth,
         timeout_ns,
         keyframes_mode: keyframes_mode_str(keyframes).to_string(),
+        expected_keyframes,
         deterministic_complete: true,
         observed_cluster_state,
         tx_frames: result.tx_frames,
         dropped_frames: result.dropped_frames,
         read_sets,
+        resume_bundle_hashes,
         bundle_hashes,
         result: stored_result,
     };
@@ -1399,6 +1441,17 @@ fn explain_read_set_mismatch(
     bundle_hashes: &BTreeMap<String, String>,
     current_bundles: &BTreeMap<String, (Arc<falsim_vmm::virtio_fs::MountedFilesTree>, [u8; 32])>,
 ) -> Option<CacheMissReason> {
+    for node in bundle_hashes.keys() {
+        if !read_sets.contains_key(node) {
+            return Some(CacheMissReason {
+                scope: scope.to_string(),
+                node: Some(node.clone()),
+                path: None,
+                op: "corrupt".into(),
+                detail: "cached metadata is missing per-node FUSE read set".into(),
+            });
+        }
+    }
     for (node, read_set) in read_sets {
         match current_bundles.get(node) {
             Some((tree, _)) => {
@@ -1533,20 +1586,22 @@ fn try_load_cached_leaf(
             detail: "leaf parent snapshot, branch payload, or execution options changed".into(),
         });
     }
+    let min_kf = if matches!(opts.keyframes, Keyframes::Skip) {
+        0
+    } else {
+        entry.expected_keyframes
+    };
     match entry.result.cluster_id.as_deref() {
-        Some(cid)
-            if !cid.is_empty()
-                && !cid.contains('/')
-                && !cid.contains('\\')
-                && !cid.contains("..")
-                && home.clusters().join(cid).join("manifest.json").is_file() => {}
+        Some(cid) if recorded_cluster_valid(home, cid, min_kf) => {}
         Some(cid) => {
             return Err(CacheMissReason {
                 scope,
                 node: None,
                 path: None,
                 op: "cluster_missing".into(),
-                detail: format!("recorded cluster {cid} manifest is no longer present in store"),
+                detail: format!(
+                    "recorded cluster {cid} manifest or keyframes are no longer present in store"
+                ),
             });
         }
         None => {
@@ -1562,7 +1617,7 @@ fn try_load_cached_leaf(
     if let Some(miss) = explain_read_set_mismatch(
         &scope,
         &entry.read_sets,
-        &entry.bundle_hashes,
+        &entry.resume_bundle_hashes,
         &opts.current_bundles,
     ) {
         return Err(miss);
@@ -1570,11 +1625,11 @@ fn try_load_cached_leaf(
     // If the leaf invoked guest `/sim/*` control RPCs (which observe
     // `cluster_step` or event/log streams), a bundle swap at fork resume adds
     // a `FilesMounted` fault step that could alter control-plane replies;
-    // require exact bundle hash equality for such leaves.
+    // require exact equality against the bundles active at fork resume.
     if entry.observed_cluster_state {
         for (node, (_, cur_hash)) in &opts.current_bundles {
             let cur_hex = crate::files_bundle::format_bundle_hash(cur_hash);
-            if entry.bundle_hashes.get(node).map(String::as_str) != Some(cur_hex.as_str()) {
+            if entry.resume_bundle_hashes.get(node).map(String::as_str) != Some(cur_hex.as_str()) {
                 return Err(CacheMissReason {
                     scope,
                     node: Some(node.clone()),
@@ -1595,7 +1650,7 @@ fn try_load_cached_leaf(
     hit.recorded = hit
         .cluster_id
         .as_deref()
-        .is_some_and(|cid| home.clusters().join(cid).join("manifest.json").is_file());
+        .is_some_and(|cid| recorded_cluster_valid(home, cid, min_kf));
     Ok(hit)
 }
 
@@ -1887,7 +1942,8 @@ pub fn probe_fork_tree_cache(home: &Home, opts: &ForkRunOptions) -> Result<ForkC
         };
         let meta: CachedForkMeta = match serde_json::from_slice::<CachedForkMeta>(&meta_bytes) {
             Ok(m)
-                if is_safe_snapshot_filename(&m.snapshot_file)
+                if m.cache_schema == FORK_CACHE_SCHEMA_VERSION
+                    && is_safe_snapshot_filename(&m.snapshot_file)
                     && m.cache_key == raw_key
                     && m.stage_depth == stage_depth =>
             {
@@ -2632,6 +2688,7 @@ fn persist_fork_snapshot(
                 )
             })?;
             let meta = CachedForkMeta {
+                cache_schema: FORK_CACHE_SCHEMA_VERSION,
                 cache_key: raw_key.clone(),
                 stage_depth: depth,
                 stage: req.stage,
@@ -2962,6 +3019,19 @@ fn run_single_fork_branch(
         }
     }
 
+    let resume_bundle_hashes: BTreeMap<String, String> = session
+        .virtio_fs_states()
+        .ok()
+        .map(|states| {
+            states
+                .into_iter()
+                .filter_map(|(node, (_, bundle_opt))| {
+                    bundle_opt.map(|h| (node, crate::files_bundle::format_bundle_hash(&h)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let reply_body = match serde_json::to_vec(&json!({
         "ok": true,
         "index": index,
@@ -3139,6 +3209,10 @@ fn run_single_fork_branch(
                             bundle_hashes.insert(node, crate::files_bundle::format_bundle_hash(&h));
                         }
                     }
+                    let expected_keyframes = result
+                        .cluster_id
+                        .as_deref()
+                        .map_or(0, |cid| count_cluster_keyframes(home, cid));
                     persist_cached_leaf(
                         ctx,
                         index,
@@ -3147,8 +3221,10 @@ fn run_single_fork_branch(
                         opts.max_depth,
                         opts.timeout_ns,
                         opts.keyframes,
+                        expected_keyframes,
                         observed_cluster_state,
                         read_sets,
+                        resume_bundle_hashes.clone(),
                         bundle_hashes,
                         &result,
                     );
@@ -3584,6 +3660,7 @@ mod tests {
             crate::files_bundle::format_bundle_hash(&hash1),
         );
         let meta = CachedForkMeta {
+            cache_schema: FORK_CACHE_SCHEMA_VERSION,
             cache_key: "k".into(),
             stage_depth: 1,
             stage: true,
@@ -3696,11 +3773,12 @@ mod tests {
         // Touch a placeholder snapshot file (zero-VM all-leaf-hit fast path never opens it as a cluster).
         std::fs::write(cache_dir.join(snap_file), b"placeholder").unwrap();
 
-        // Create recorded cluster dirs + manifest.json for both leaves.
+        // Create recorded cluster dirs + cluster.json + keyframe for both leaves.
         for cid in ["leaf-a-cid", "leaf-b-cid"] {
             let dir = home.clusters().join(cid);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("manifest.json"), b"{}").unwrap();
+            std::fs::create_dir_all(dir.join("keyframes")).unwrap();
+            std::fs::write(dir.join(falsim_trace::cluster::CLUSTER_MANIFEST), b"{}").unwrap();
+            std::fs::write(dir.join("keyframes").join("000000.ckf"), b"kf").unwrap();
         }
 
         let mut cur_bundles = BTreeMap::new();
@@ -3715,6 +3793,7 @@ mod tests {
         let (_, raw_key, stem, meta_path) = cache_meta_path_for_depth(&opts, 2).unwrap();
         let branches = vec![json!("a.spec.ts"), json!("b.spec.ts")];
         let meta = CachedForkMeta {
+            cache_schema: FORK_CACHE_SCHEMA_VERSION,
             cache_key: raw_key.clone(),
             stage_depth: 2,
             stage: false,
@@ -3773,8 +3852,10 @@ mod tests {
                 opts.max_depth,
                 None,
                 Keyframes::Take,
+                1,
                 false,
                 lrs_map,
+                bundle_hashes.clone(),
                 bundle_hashes.clone(),
                 &res,
             );
@@ -3840,8 +3921,10 @@ mod tests {
                 opts.max_depth,
                 None,
                 Keyframes::Take,
+                1,
                 true,
                 lrs_map,
+                bundle_hashes.clone(),
                 bundle_hashes.clone(),
                 &ctrl_res,
             );
@@ -3852,6 +3935,14 @@ mod tests {
                     .unwrap_err();
             assert_eq!(miss_ctrl.op, "bundle_step_changed");
         }
+
+        // 2c. Missing per-node read set in metadata must fail closed as `corrupt`.
+        assert_eq!(
+            explain_read_set_mismatch("stage", &BTreeMap::new(), &bundle_hashes, &cur_bundles)
+                .unwrap()
+                .op,
+            "corrupt"
+        );
 
         // 2c. Increasing `max_depth` invalidates a cached leaf.
         let mut opts_deeper = opts.clone();
@@ -3899,8 +3990,31 @@ mod tests {
         assert!(probe_seed.hit.is_none());
         assert_eq!(probe_seed.misses[0].op, "fresh_seed");
 
-        // 6. Empty recorded cluster dir (missing manifest.json) invalidates cached leaf.
-        std::fs::remove_file(home.clusters().join("leaf-b-cid").join("manifest.json")).unwrap();
+        // 6. Stripped keyframes or missing cluster.json invalidates cached leaf.
+        std::fs::remove_file(
+            home.clusters()
+                .join("leaf-b-cid")
+                .join("keyframes")
+                .join("000000.ckf"),
+        )
+        .unwrap();
+        let miss_missing_kf =
+            try_load_cached_leaf(&home, &leaf_ctx, 1, 2, &json!("b.spec.ts"), &opts).unwrap_err();
+        assert_eq!(miss_missing_kf.op, "cluster_missing");
+        std::fs::write(
+            home.clusters()
+                .join("leaf-b-cid")
+                .join("keyframes")
+                .join("000000.ckf"),
+            b"kf",
+        )
+        .unwrap();
+        std::fs::remove_file(
+            home.clusters()
+                .join("leaf-b-cid")
+                .join(falsim_trace::cluster::CLUSTER_MANIFEST),
+        )
+        .unwrap();
         let miss_missing_cluster =
             try_load_cached_leaf(&home, &leaf_ctx, 1, 2, &json!("b.spec.ts"), &opts).unwrap_err();
         assert_eq!(miss_missing_cluster.op, "cluster_missing");

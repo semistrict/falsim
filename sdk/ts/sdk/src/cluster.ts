@@ -2162,10 +2162,11 @@ export class Cluster<TNodeName extends string = string> {
           opts.timeoutMs !== undefined ||
           opts.noCache ||
           opts.noLeafCache ||
-          opts.freshSeed !== undefined
+          opts.freshSeed !== undefined ||
+          opts.explainCache
         ) {
           throw new ClusterError(
-            "runForkTree with fork cache, branch override, depth, timeout, freshSeed, or worker options is not yet supported with backend='hotbed'; use backend='local'",
+            "runForkTree with fork cache, branch override, depth, timeout, freshSeed, explainCache, or worker options is not yet supported with backend='hotbed'; use backend='local'",
           );
         }
         const res = await this.runSpec(undefined, {
@@ -3357,10 +3358,11 @@ export class Cluster<TNodeName extends string = string> {
         opts.forkWorkers !== undefined ||
         opts.noCache ||
         opts.noLeafCache ||
-        opts.freshSeed !== undefined
+        opts.freshSeed !== undefined ||
+        opts.explainCache
       ) {
         throw new ClusterError(
-          "forkCacheDir, forkCacheKey, forkWorkers, noCache, noLeafCache, and freshSeed are not yet supported with backend='hotbed'; use backend='local'",
+          "forkCacheDir, forkCacheKey, forkWorkers, noCache, noLeafCache, freshSeed, and explainCache are not yet supported with backend='hotbed'; use backend='local'",
         );
       }
       const specDict: ClusterSpecFile =
