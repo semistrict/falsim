@@ -369,9 +369,14 @@ class AsyncGrpcClient:
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
         clock: Optional[str] = None,
+        swcount: Optional[str] = None,
         cpu: Optional[str] = None,
         strict_server_options: bool = False,
     ) -> None:
+        if swcount is not None and swcount not in ("auto", "on", "off"):
+            raise ValueError(
+                f"invalid swcount mode {swcount!r} (expected 'auto', 'on', or 'off')"
+            )
         self._falsim_bin: Optional[str] = falsim_bin
         self._auto_socket = False
         if target:
@@ -387,12 +392,13 @@ class AsyncGrpcClient:
             )
         else:
             self._target = None
-        if self._target is not None and strict_server_options and (clock or cpu):
+        if self._target is not None and strict_server_options and (clock or swcount or cpu):
             raise ValueError(
-                "clock and cpu cannot be configured when connecting to an "
+                "clock, swcount, and cpu cannot be configured when connecting to an "
                 "existing gRPC server via target or socket_path"
             )
         self._clock = clock
+        self._swcount = swcount
         self._cpu = cpu
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._channel: Optional[grpclib.client.Channel] = None
@@ -418,7 +424,13 @@ class AsyncGrpcClient:
             if self._stub is not None:
                 return self._stub
             endpoint = self._target
-            if endpoint is None and self._auto_socket and not self._clock and not self._cpu:
+            if (
+                endpoint is None
+                and self._auto_socket
+                and not self._clock
+                and not self._swcount
+                and not self._cpu
+            ):
                 discovered = await discover_app_socket()
                 if discovered:
                     endpoint = (
@@ -436,6 +448,8 @@ class AsyncGrpcClient:
                 ]
                 if self._clock:
                     cmd.extend(["--clock", self._clock])
+                if self._swcount:
+                    cmd.extend(["--swcount", self._swcount])
                 if self._cpu:
                     cmd.extend(["--cpu", self._cpu])
                 self._proc = await asyncio.create_subprocess_exec(

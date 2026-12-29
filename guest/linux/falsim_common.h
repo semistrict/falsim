@@ -174,7 +174,12 @@ struct falsim_shared {
 	u32 timer_pending_dirty;
 	u32 virtio_isr_mask;
 	u32 virtio_isr[16];
-	u8 reserved_tail[PAGE_SIZE - 3752];
+	/*
+	 * Guest physical address of the 4 KiB falsim_swcount_page shared
+	 * between falsim-swcount (EL0) and the monitor (0 on x86/legacy).
+	 */
+	u64 swcount_buf;
+	u8 reserved_tail[PAGE_SIZE - 3760];
 };
 static_assert(sizeof(struct falsim_shared) == PAGE_SIZE);
 static_assert(offsetof(struct falsim_shared, io_lost) == 3288);
@@ -187,6 +192,7 @@ static_assert(offsetof(struct falsim_shared, timer_pending_delta) == 3672);
 static_assert(offsetof(struct falsim_shared, timer_pending_dirty) == 3680);
 static_assert(offsetof(struct falsim_shared, virtio_isr_mask) == 3684);
 static_assert(offsetof(struct falsim_shared, virtio_isr) == 3688);
+static_assert(offsetof(struct falsim_shared, swcount_buf) == 3752);
 
 /*
  * Trace/exit fast-path capability and activation bits in `falsim_shared.trace_flags`:
@@ -200,14 +206,32 @@ static_assert(offsetof(struct falsim_shared, virtio_isr) == 3688);
 #define FALSIM_TRACE_FLAG_FAST_VIRTIO		BIT(2)
 #define FALSIM_TRACE_FLAG_SHARED_TIMER		BIT(3)
 #define FALSIM_TRACE_FLAG_BUFFER_EVENTS		BIT(4)
+#define FALSIM_TRACE_FLAG_SWCOUNT		BIT(5)
 #define FALSIM_TRACE_CAP_BUFFER_SWITCH		BIT(16)
 #define FALSIM_TRACE_CAP_DEFERRED_IRQ		BIT(17)
 #define FALSIM_TRACE_CAP_FAST_VIRTIO		BIT(18)
 #define FALSIM_TRACE_CAP_SHARED_TIMER		BIT(19)
 #define FALSIM_TRACE_CAP_BUFFER_EVENTS		BIT(20)
+#define FALSIM_TRACE_CAP_SWCOUNT		BIT(21)
 
 #define FALSIM_VIRTIO_MAX_SLOTS			16U
 #define FALSIM_VIRTIO_NOTIFY_SYNC		BIT(31)
+
+#define FALSIM_SWCOUNT_FLAG_ACTIVE		BIT_ULL(0)
+#define FALSIM_SWCOUNT_FLAG_INIT_READY		BIT_ULL(1)
+
+/*
+ * Single-page memory shared between EL0 falsim-swcount and the Falsim VMM
+ * (mapped via /dev/falsim-swcount).
+ */
+struct falsim_swcount_page {
+	u64 retired_branches;	/* +0: monotonic branch count from EL0 */
+	u64 target_branches;	/* +8: monitor-armed preemption target */
+	u64 last_preempt_pc;	/* +16: guest user PC at exact preemption */
+	u64 flags;		/* +24: bit 0 = active, bit 1 = init ready */
+	u8 reserved[PAGE_SIZE - 32];
+};
+static_assert(sizeof(struct falsim_swcount_page) == PAGE_SIZE);
 
 /*
  * Presence-only syscall coverage shared-memory table.
@@ -297,6 +321,7 @@ void falsim_arch_yield(void);
 void falsim_arch_on_switch(struct task_struct *next);
 void falsim_arch_events_init(void);
 bool falsim_arch_is_compat_syscall(void);
+void falsim_arch_swcount_preempt(u64 pc);
 struct clock_event_device *falsim_arch_clockevent(void);
 int falsim_arch_virtio_slot(phys_addr_t base);
 void falsim_arch_virtio_notify(u32 val, bool sync);

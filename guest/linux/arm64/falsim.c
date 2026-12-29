@@ -68,6 +68,7 @@ static inline void __iomem *falsim_io_base(void)
 #define FALSIM_MMIO_SERIAL	0x38
 #define FALSIM_MMIO_IRQ_POLL	0x50
 #define FALSIM_MMIO_VIRTIO_NOTIFY 0x58
+#define FALSIM_MMIO_SWC_PREEMPT	0x60
 
 bool falsim_has_gic __ro_after_init;
 static bool falsim_gic_irq_ready;
@@ -198,6 +199,13 @@ void falsim_arch_on_switch(struct task_struct *next)
 bool falsim_arch_is_compat_syscall(void)
 {
 	return is_compat_task();
+}
+
+void falsim_arch_swcount_preempt(u64 pc)
+{
+	writeq_relaxed(pc, falsim_io_base() + FALSIM_MMIO_SWC_PREEMPT);
+	isb();
+	falsim_sync_irq();
 }
 
 int falsim_arch_virtio_slot(phys_addr_t base)

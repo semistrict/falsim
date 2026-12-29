@@ -372,9 +372,11 @@ impl Machine {
         if config.mem_bytes > MEM_MAX || config.mem_bytes < (64 << 20) {
             bail!("VM memory must be between 64 MiB and {} MiB", MEM_MAX >> 20);
         }
-        if matches!(config.clock, crate::ClockSource::Branches(_)) {
+        if matches!(config.clock, crate::ClockSource::Branches(ev) if ev != crate::CounterEvent::SoftwareConditionalBranches)
+        {
             bail!(
-                "branch-counter virtual time is not supported on ARM64 KVM; use `--clock exits`"
+                "hardware branch-counter virtual time is not supported on ARM64 KVM; \
+                 use software branch counting (--swcount on/auto) or `--clock exits`"
             );
         }
         crate::no_preempt::validate(config)?;
@@ -654,6 +656,12 @@ impl Machine {
                 fast_virtio: false,
                 shared_timer: false,
                 virtio_irq_pending: false,
+                swcount_enabled: config.clock
+                    == crate::ClockSource::Branches(
+                        crate::CounterEvent::SoftwareConditionalBranches,
+                    ),
+                swcount_buf: None,
+                swcount_target_written: 0,
                 poisoned: None,
             },
             _tlbi_trampoline: tlbi_trampoline,
@@ -2180,6 +2188,11 @@ impl Machine {
             if self.interrupt.take() {
                 return Ok(Outcome::Interrupted);
             }
+            self.dev.swcount_arm_target(
+                self.work_base,
+                self.config.preemption == crate::Preemption::FixedV1,
+                until_ns,
+            )?;
 
             self.checkpoints.guest_ran_since_sync = true;
             let exit = match self.vcpu.run() {
@@ -2218,6 +2231,8 @@ impl Machine {
                             self.dev.drain_io(obs)?;
                             if port == pv::PORT_COM1 {
                                 obs.serial(self.dev.step, val as u8);
+                            } else if port == pv::HVC_SWC_PREEMPT {
+                                // Handled via `swcount_sync` in `after_step(true)`.
                             } else {
                                 self.dev.io_out_u64(port, val, obs)?;
                             }
@@ -2252,6 +2267,7 @@ impl Machine {
                                 .dev
                                 .shared
                                 .context("the VM read the clock before setup")?;
+                            self.dev.swcount_sync(&mut self.work_base)?;
                             let now = self.dev.clock.now;
                             self.dev
                                 .ram_write(shared + pv::SHARED_NOW, &now.to_le_bytes())?;
@@ -2468,7 +2484,7 @@ impl Machine {
                 let pc = cpu::get_u64(&self.vcpu, cpu::REG_PC)?;
                 *profile.entry((port, pc)).or_default() += 1;
             }
-            self.after_step()?;
+            self.after_step(port == pv::HVC_SWC_PREEMPT)?;
             self.dev.write_event(obs);
             if let Some(frame) = self.dev.tx_pending.take() {
                 self.dev.tx_queue.push_back((self.dev.clock.now, frame));
@@ -2520,8 +2536,11 @@ impl Machine {
         }
     }
 
-    fn after_step(&mut self) -> Result<()> {
-        self.dev.clock.tick();
+    fn after_step(&mut self, skip_quantum: bool) -> Result<()> {
+        if !skip_quantum {
+            self.dev.clock.tick();
+        }
+        self.dev.swcount_sync(&mut self.work_base)?;
         if let Some(shared) = self.dev.shared {
             let now = self.dev.clock.now.to_le_bytes();
             self.dev.ram_write(shared + pv::SHARED_NOW, &now)?;

@@ -125,7 +125,12 @@ impl SpecExt for Spec {
     fn config(&self) -> Result<Config> {
         // Imported recordings can come from a different CPU or boot.
         // An early overflow compensates for skid, never for miscounting.
-        if self.preemption == Preemption::FixedV1 {
+        if self.preemption == Preemption::FixedV1
+            && self.clock
+                != falsim_vmm::ClockSource::Branches(
+                    falsim_vmm::CounterEvent::SoftwareConditionalBranches,
+                )
+        {
             let vendor = crate::pmu::Vendor::detect()?;
             if Some(self.clock) != vendor.event().map(falsim_vmm::ClockSource::Branches) {
                 bail!("preemption needs the host branch event for {vendor}");

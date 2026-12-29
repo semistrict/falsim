@@ -1,0 +1,45 @@
+[package]
+name = "falsim-swcount"
+description = "Freestanding AArch64 shadow code-cache binary rewriter for deterministic software branch counting"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/semistrict/falsim"
+
+# Standalone workspace (like crates/falsim-init) so the freestanding AArch64
+# Linux runtime builds cleanly without affecting host workspace targets.
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lib]
+name = "falsim_swcount"
+path = "src/lib.rs"
+
+[[bin]]
+name = "falsim-swcount"
+path = "src/main.rs"
+required-features = ["linux-exec"]
+
+[features]
+default = []
+linux-exec = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

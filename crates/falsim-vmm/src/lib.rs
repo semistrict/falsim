@@ -1214,6 +1214,15 @@ pub(crate) struct Devices {
     /// A fast VirtIO shared-page interrupt was written whose callback IRQ was
     /// not yet accepted; retried in `after_step`.
     pub virtio_irq_pending: bool,
+    /// True when software conditional-branch counting (`falsim-swcount`) drives
+    /// virtual time (`ClockSource::Branches(SoftwareConditionalBranches)`).
+    pub swcount_enabled: bool,
+    /// Guest physical address of `struct falsim_swcount_page` published by the
+    /// ARM64 guest kernel at `PORT_SETUP` (resolved lazily after restore).
+    pub swcount_buf: Option<u64>,
+    /// Last `target_branches` written into `swcount_buf`, avoiding redundant
+    /// RAM writes and dirty-page marks when the target has not changed.
+    pub swcount_target_written: u64,
     /// Set if an unrecoverable rollback failure left vCPU/device state
     /// inconsistent with RAM; blocks all subsequent execution or capture (#3021).
     pub poisoned: Option<String>,
@@ -1465,6 +1474,9 @@ impl Machine {
     /// Creates the VM with its memory and devices, but no guest state:
     /// either [`Machine::boot`] or a snapshot restore supplies that.
     pub(crate) fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
+        if config.clock == ClockSource::Branches(CounterEvent::SoftwareConditionalBranches) {
+            bail!("software branch counting is only supported on ARM64 guests");
+        }
         preempt::validate(config)?;
         // A live preemption retry must be able to undo guest writes.
         let dirty_log = match config.preemption {
@@ -1771,6 +1783,10 @@ impl Machine {
                 fast_virtio: false,
                 shared_timer: false,
                 virtio_irq_pending: false,
+                swcount_enabled: config.clock
+                    == ClockSource::Branches(CounterEvent::SoftwareConditionalBranches),
+                swcount_buf: None,
+                swcount_target_written: 0,
                 poisoned: None,
             },
             pmem,
@@ -4278,6 +4294,139 @@ impl Devices {
         Ok(Some((info, pixels)))
     }
 
+    /// Validates restored software branch-counter metadata against staged RAM
+    /// before committing live state (shared across snapshot restore and
+    /// in-place checkpoint rewind).
+    pub(crate) fn validate_swcount_in_ram<F>(
+        swcount_enabled: bool,
+        ram_len: usize,
+        shared: u64,
+        trace_flags: u32,
+        work_base: u64,
+        mut read_ram: F,
+    ) -> Result<(Option<u64>, u64)>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<()>,
+    {
+        if !swcount_enabled {
+            return Ok((None, 0));
+        }
+        if trace_flags & pv::TRACE_FLAG_SWCOUNT == 0 {
+            bail!(
+                "restored snapshot shared page lacks TRACE_FLAG_SWCOUNT for a \
+                 software-branch-counted machine"
+            );
+        }
+        let mut buf_b = [0u8; 8];
+        let swc_gpa = shared
+            .checked_add(pv::SHARED_SWCOUNT_BUF)
+            .context("restored snapshot shared swcount_buf offset overflow")?;
+        read_ram(swc_gpa, &mut buf_b)?;
+        let buf = u64::from_le_bytes(buf_b);
+        if buf == 0 || !buf.is_multiple_of(PAGE_SIZE as u64) {
+            bail!("restored snapshot has invalid swcount_buf GPA {buf:#x}");
+        }
+        let Some(off) = buf.checked_sub(RAM_BASE) else {
+            bail!("restored snapshot swcount_buf GPA {buf:#x} is below RAM_BASE");
+        };
+        if off
+            .checked_add(PAGE_SIZE as u64)
+            .is_none_or(|end| end > ram_len as u64)
+        {
+            bail!("restored snapshot swcount_buf GPA {buf:#x} exceeds guest RAM");
+        }
+        let mut flags_b = [0u8; 8];
+        read_ram(buf + pv::SWCOUNT_FLAGS, &mut flags_b)?;
+        if u64::from_le_bytes(flags_b) & pv::SWCOUNT_FLAG_ACTIVE == 0 {
+            bail!("restored snapshot swcount page lacks SWCOUNT_FLAG_ACTIVE");
+        }
+        let mut retired_b = [0u8; 8];
+        read_ram(buf + pv::SWCOUNT_RETIRED, &mut retired_b)?;
+        let retired = u64::from_le_bytes(retired_b);
+        if retired < work_base {
+            bail!(
+                "restored snapshot swcount retired branches ({retired}) is behind saved \
+                 work_base ({work_base})"
+            );
+        }
+        let mut target_b = [0u8; 8];
+        read_ram(buf + pv::SWCOUNT_TARGET, &mut target_b)?;
+        Ok((Some(buf), u64::from_le_bytes(target_b)))
+    }
+
+    /// Reads `falsim_swcount_page.retired_branches` and advances `clock.now`
+    /// by the newly retired branches (`PS_PER_BRANCH` ps per branch).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code, reason = "ARM64 swcount runtime"))]
+    pub(crate) fn swcount_sync(&mut self, work_base: &mut u64) -> Result<u64> {
+        if !self.swcount_enabled {
+            return Ok(0);
+        }
+        let buf = match self.swcount_buf {
+            Some(addr) => addr,
+            None => {
+                if self.shared.is_none() {
+                    return Ok(0);
+                }
+                bail!("software branch counting is enabled after setup without a valid swcount_buf");
+            }
+        };
+        let mut raw = [0u8; 8];
+        self.ram_read(buf + pv::SWCOUNT_RETIRED, &mut raw)?;
+        let retired = u64::from_le_bytes(raw);
+        let delta = retired.saturating_sub(*work_base);
+        if delta > 0 {
+            *work_base = retired;
+            self.clock.now = self
+                .clock
+                .now
+                .saturating_add(delta.saturating_mul(PS_PER_BRANCH) / 1000);
+        }
+        Ok(delta)
+    }
+
+    /// Writes `falsim_swcount_page.target_branches` before entering guest code
+    /// so CPU-bound loops trap back cleanly at `deadline + LATE_BRANCHES` (for
+    /// `Preemption::FixedV1`) or at the cluster slice horizon `until_ns`.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code, reason = "ARM64 swcount runtime"))]
+    pub(crate) fn swcount_arm_target(
+        &mut self,
+        work_base: u64,
+        preempt_fixed: bool,
+        until_ns: Option<u64>,
+    ) -> Result<()> {
+        const SWC_LATE_BRANCHES: u64 = 10_000_000;
+        if !self.swcount_enabled {
+            return Ok(());
+        }
+        let buf = match self.swcount_buf {
+            Some(addr) => addr,
+            None => {
+                if self.shared.is_none() {
+                    return Ok(());
+                }
+                bail!("software branch counting is enabled after setup without a valid swcount_buf");
+            }
+        };
+        let mut target = u64::MAX;
+        if preempt_fixed && let Some(deadline) = self.clock.deadline {
+            let ns = deadline.saturating_sub(self.clock.now);
+            let t = work_base
+                .saturating_add(ns.saturating_mul(1000) / PS_PER_BRANCH)
+                .saturating_add(SWC_LATE_BRANCHES);
+            target = target.min(t);
+        }
+        if let Some(horizon) = until_ns {
+            let ns = horizon.saturating_sub(self.clock.now);
+            let branches = (ns.saturating_mul(1000) / PS_PER_BRANCH).max(1);
+            target = target.min(work_base.saturating_add(branches));
+        }
+        if target != self.swcount_target_written {
+            self.ram_write(buf + pv::SWCOUNT_TARGET, &target.to_le_bytes())?;
+            self.swcount_target_written = target;
+        }
+        Ok(())
+    }
+
     /// Reads guest RAM at guest physical address `gpa`.
     pub(crate) fn ram_read(&self, gpa: u64, buf: &mut [u8]) -> Result<()> {
         let Some(off) = gpa.checked_sub(RAM_BASE) else {
@@ -4365,6 +4514,27 @@ impl Devices {
                 self.record_buffer.resize(len, 0);
                 self.ram.read_gpa(value, &mut self.record_buffer)?;
                 let record = &self.record_buffer;
+                if self.swcount_enabled && record.len() >= 6 {
+                    let kind = u16::from_le_bytes([record[4], record[5]]);
+                    let is_workload_exec = kind == 3
+                        && !record
+                            .get(pv::RECORD_HEADER..)
+                            .is_some_and(|p| p.starts_with(b"/init\0"));
+                    if kind == 10 || is_workload_exec {
+                        let buf = self.swcount_buf.context(
+                            "software branch counting is enabled, but swcount_buf was not published",
+                        )?;
+                        let mut flags_b = [0u8; 8];
+                        self.ram_read(buf + pv::SWCOUNT_FLAGS, &mut flags_b)?;
+                        if u64::from_le_bytes(flags_b) & pv::SWCOUNT_FLAG_INIT_READY == 0 {
+                            bail!(
+                                "software branch counting is enabled, but guest init did not \
+                                 acknowledge falsim-swcount readiness before launching workload \
+                                 (check initrd)"
+                            );
+                        }
+                    }
+                }
                 if profile_stats::enabled() && record.len() >= 6 {
                     let kind = u16::from_le_bytes([record[4], record[5]]) as usize;
                     let idx = kind.min(profile_stats::EV_KINDS - 1);
@@ -4598,6 +4768,26 @@ impl Devices {
                 #[cfg(target_arch = "aarch64")]
                 if guest_caps & pv::TRACE_CAP_DEFERRED_IRQ != 0 {
                     active_flags |= pv::TRACE_FLAG_DEFERRED_IRQ;
+                }
+                if self.swcount_enabled {
+                    let mut raw_buf = [0u8; 8];
+                    self.ram_read(shared + pv::SHARED_SWCOUNT_BUF, &mut raw_buf)?;
+                    let swc_buf = u64::from_le_bytes(raw_buf);
+                    if swc_buf == 0 || (guest_caps & pv::TRACE_CAP_SWCOUNT) == 0 {
+                        bail!(
+                            "software branch counting is enabled, but this guest kernel does not \
+                             expose /dev/falsim-swcount; rebuild the guest kernel or pass \
+                             --swcount off"
+                        );
+                    }
+                    self.ram_write(swc_buf + pv::SWCOUNT_TARGET, &u64::MAX.to_le_bytes())?;
+                    self.ram_write(
+                        swc_buf + pv::SWCOUNT_FLAGS,
+                        &pv::SWCOUNT_FLAG_ACTIVE.to_le_bytes(),
+                    )?;
+                    self.swcount_buf = Some(swc_buf);
+                    self.swcount_target_written = u64::MAX;
+                    active_flags |= pv::TRACE_FLAG_SWCOUNT;
                 }
                 self.deferred_irq = active_flags & pv::TRACE_FLAG_DEFERRED_IRQ != 0;
                 self.fast_virtio = active_flags & pv::TRACE_FLAG_FAST_VIRTIO != 0;
@@ -5175,6 +5365,9 @@ mod tests {
             fast_virtio: false,
             shared_timer: false,
             virtio_irq_pending: false,
+            swcount_enabled: false,
+            swcount_buf: None,
+            swcount_target_written: 0,
             poisoned: None,
         }
     }

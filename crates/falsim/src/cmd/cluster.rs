@@ -112,6 +112,9 @@ pub(crate) struct ClusterServeArgs {
     /// Virtual clock source (`exits` or `branches`).
     #[arg(long, value_enum)]
     pub(crate) clock: Option<ClockArg>,
+    /// ARM64 software branch counting (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, env = "FALSIM_SWCOUNT")]
+    pub(crate) swcount: Option<SwcountArg>,
 }
 
 #[derive(clap::Args)]
@@ -131,6 +134,9 @@ pub(crate) struct ClusterCommonArgs {
     /// Virtual clock source (`exits` or `branches`).
     #[arg(long, value_enum)]
     pub(crate) clock: Option<ClockArg>,
+    /// ARM64 software branch counting (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, env = "FALSIM_SWCOUNT")]
+    pub(crate) swcount: Option<SwcountArg>,
     /// Override per-node RAM in MiB.
     #[arg(long)]
     pub(crate) mem: Option<u64>,
@@ -162,6 +168,23 @@ pub(crate) enum CpuArg {
 pub(crate) enum ClockArg {
     Exits,
     Branches,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum SwcountArg {
+    Auto,
+    On,
+    Off,
+}
+
+impl From<SwcountArg> for falsim_core::pmu::SwcountMode {
+    fn from(arg: SwcountArg) -> Self {
+        match arg {
+            SwcountArg::Auto => Self::Auto,
+            SwcountArg::On => Self::On,
+            SwcountArg::Off => Self::Off,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -229,6 +252,9 @@ pub(crate) struct ClusterCheckArgs {
     /// Virtual clock source forwarded to `FALSIM_CLOCK` (`exits` or `branches`).
     #[arg(long, value_enum)]
     pub(crate) clock: Option<ClockArg>,
+    /// ARM64 software branch counting forwarded to `FALSIM_SWCOUNT` (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, env = "FALSIM_SWCOUNT")]
+    pub(crate) swcount: Option<SwcountArg>,
     /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
@@ -426,6 +452,9 @@ pub(crate) struct ClusterExploreArgs {
     /// Virtual clock source (`exits` or `branches`).
     #[arg(long, value_enum)]
     pub(crate) clock: Option<ClockArg>,
+    /// ARM64 software branch counting (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, env = "FALSIM_SWCOUNT")]
+    pub(crate) swcount: Option<SwcountArg>,
     /// Override per-node RAM in MiB.
     #[arg(long)]
     pub(crate) mem: Option<u64>,
@@ -808,38 +837,24 @@ fn resolve_cpu(arg: Option<CpuArg>) -> Result<CpuModel> {
     }
 }
 
-fn resolve_clock(home: &Home, guest: &Guest, arg: Option<ClockArg>) -> Result<ClockSource> {
-    use falsim_core::pmu::{self, Vendor};
-    let effective = arg.or_else(|| {
-        std::env::var("FALSIM_CLOCK").ok().and_then(|v| match v.as_str() {
-            "exits" => Some(ClockArg::Exits),
-            "branches" => Some(ClockArg::Branches),
-            _ => None,
-        })
-    });
-    let vendor = Vendor::detect()?;
-    let branches = || {
-        vendor
-            .event()
-            .map(ClockSource::Branches)
-            .context("this CPU has no branch counter rewind knows")
+fn resolve_clock(
+    home: &Home,
+    guest: &Guest,
+    arg: Option<ClockArg>,
+    swcount: Option<SwcountArg>,
+) -> Result<ClockSource> {
+    use falsim_core::pmu::{self, ClockPreference, SwcountMode};
+    let pref = match arg {
+        Some(ClockArg::Exits) => ClockPreference::Exits,
+        Some(ClockArg::Branches) => ClockPreference::Branches,
+        None => ClockPreference::from_env()?.unwrap_or(ClockPreference::Auto),
     };
-    match effective {
-        Some(ClockArg::Exits) => Ok(ClockSource::Exits),
-        Some(ClockArg::Branches) => {
-            let clock = branches()?;
-            if !pmu::counter_usable_this_boot(home, guest, &vendor)? {
-                bail!(pmu::branch_clock_refusal(&vendor));
-            }
-            Ok(clock)
-        }
-        None => {
-            if vendor.event().is_some() && pmu::counter_usable_this_boot(home, guest, &vendor)? {
-                return branches();
-            }
-            Ok(ClockSource::Exits)
-        }
-    }
+    let sw_mode = match swcount {
+        Some(s) => s.into(),
+        None => SwcountMode::from_env()?.unwrap_or(SwcountMode::Auto),
+    };
+    let (clock, _warning) = pmu::resolve_clock(home, guest, pref, sw_mode)?;
+    Ok(clock)
 }
 
 fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
@@ -849,7 +864,7 @@ fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
         home: home.clone(),
         guest: guest.clone(),
         cpu: resolve_cpu(args.cpu)?,
-        clock: resolve_clock(home, &guest, args.clock)?,
+        clock: resolve_clock(home, &guest, args.clock, args.swcount)?,
         workdir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
     let bind = if let Some(addr) = args.listen {
@@ -900,6 +915,7 @@ fn run_script_trial(
     falsim_bin: &PathBuf,
     command: &[String],
     clock: Option<ClockArg>,
+    swcount: Option<SwcountArg>,
     seed: u64,
     schedule: u64,
     nemesis: bool,
@@ -949,6 +965,10 @@ fn run_script_trial(
                 ClockArg::Branches => "branches",
             },
         );
+    }
+    if let Some(s) = swcount {
+        let mode: falsim_core::pmu::SwcountMode = s.into();
+        cmd.env("FALSIM_SWCOUNT", mode.as_str());
     }
     if let Some(f) = from_ms {
         cmd.env("FALSIM_FAULT_FROM_MS", f.to_string());
@@ -1021,6 +1041,7 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
         &falsim_bin,
         &args.command,
         args.clock,
+        args.swcount,
         args.seed,
         0,
         false,
@@ -1059,6 +1080,7 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
     let bin_ref = &falsim_bin;
     let cmd_ref: &[String] = &args.command;
     let clock = args.clock;
+    let swcount = args.swcount;
     let nemesis = args.nemesis;
     let buggify = args.buggify;
     let run_all = args.all;
@@ -1096,6 +1118,7 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
                             bin_ref,
                             cmd_ref,
                             clock,
+                            swcount,
                             seed,
                             sched,
                             nemesis && sched != 0,
@@ -1185,6 +1208,7 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
                                     bin_ref,
                                     cmd_ref,
                                     clock,
+                                    swcount,
                                     seed,
                                     sched,
                                     nemesis,
@@ -1214,6 +1238,7 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
             bin_ref,
             cmd_ref,
             clock,
+            swcount,
             seed,
             sched,
             nemesis,
@@ -1301,7 +1326,7 @@ fn build_options(
         fault_window_until_ns: u64::MAX,
         epoch: common.epoch,
         cpu: resolve_cpu(common.cpu)?,
-        clock: resolve_clock(home, guest, common.clock)?,
+        clock: resolve_clock(home, guest, common.clock, common.swcount)?,
         mem_mib_override: common.mem,
         cores_override: common.cores,
         max_virtual_ms_override: common.max_virtual_ms,
@@ -1587,7 +1612,7 @@ fn cmd_explore(
         jobs,
         epoch: args.epoch,
         cpu: resolve_cpu(args.cpu)?,
-        clock: resolve_clock(home, &guest, args.clock)?,
+        clock: resolve_clock(home, &guest, args.clock, args.swcount)?,
         mem_mib_override: args.mem,
         cores_override: args.cores,
         max_virtual_ms_override: args.max_virtual_ms,

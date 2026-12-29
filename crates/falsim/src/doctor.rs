@@ -208,9 +208,10 @@ fn cpu_finding(default: &DefaultModel) -> Finding {
 }
 
 /// What moves a run's clock here: the branch counter when this boot's
-/// self-test found it exact, as runs decide with `--clock auto`.
+/// self-test found it exact, or ARM64 software branch counting when enabled,
+/// as runs decide with `--clock auto`.
 fn clock(home: &Home, guest: &Guest) -> Finding {
-    use falsim_core::pmu::{self, Vendor};
+    use falsim_core::pmu::{self, SwcountMode, Vendor};
     let vendor = match Vendor::detect() {
         Ok(v) => v,
         Err(e) => return Finding::new(Level::Warn, "clock", format!("{e:#}")),
@@ -219,6 +220,25 @@ fn clock(home: &Home, guest: &Guest) -> Finding {
         && pmu::counter_usable_this_boot(home, guest, &vendor).unwrap_or(false);
     if usable {
         return Finding::new(Level::Ok, "clock", format!("counter time on {vendor}"));
+    }
+    if pmu::swcount_supported() {
+        match SwcountMode::from_env() {
+            Ok(Some(SwcountMode::Off)) => {
+                return Finding::new(
+                    Level::Warn,
+                    "clock",
+                    format!("exit time on {vendor} (FALSIM_SWCOUNT=off)"),
+                );
+            }
+            Ok(_) => {
+                return Finding::new(
+                    Level::Ok,
+                    "clock",
+                    format!("software branch counting on {vendor} (disable with --swcount off)"),
+                );
+            }
+            Err(e) => return Finding::new(Level::Warn, "clock", format!("{e:#}")),
+        }
     }
     Finding::new(Level::Warn, "clock", pmu::exit_time_warning(&vendor))
 }

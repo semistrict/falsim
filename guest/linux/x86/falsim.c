@@ -81,6 +81,11 @@ bool falsim_arch_is_compat_syscall(void)
 	return in_ia32_syscall();
 }
 
+void falsim_arch_swcount_preempt(u64 pc)
+{
+	(void)pc;
+}
+
 int falsim_arch_virtio_slot(phys_addr_t base)
 {
 	const phys_addr_t start = 0xd0000000ULL;

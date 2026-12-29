@@ -1,0 +1,22 @@
+[target.aarch64-unknown-none-softfloat]
+linker = "rust-lld"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-arg=-nostdlib",
+    "-C", "link-arg=-static",
+    "-C", "link-arg=--image-base=0x60000000",
+    "-C", "relocation-model=static",
+    "-C", "panic=abort",
+]
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=no",
+    "-C", "link-arg=-nostdlib",
+    "-C", "link-arg=-static",
+    "-C", "link-arg=--image-base=0x60000000",
+    "-C", "relocation-model=static",
+    "-C", "panic=abort",
+]

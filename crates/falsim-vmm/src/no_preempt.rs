@@ -14,11 +14,22 @@ pub struct RetryPool {
     _nothing: (),
 }
 
-/// Refuses a machine whose timers would need the counter's interrupt.
+/// Validates preemption settings on hosts without an x86 hardware PMU:
+/// allows `Preemption::FixedV1` when software branch counting is active.
 pub(crate) fn validate(config: &Config) -> Result<()> {
     match config.preemption {
         Preemption::AtExits => Ok(()),
-        Preemption::FixedV1 => bail!("--preempt needs an x86_64 Linux host with a branch counter"),
+        Preemption::FixedV1
+            if config.clock
+                == crate::ClockSource::Branches(
+                    crate::CounterEvent::SoftwareConditionalBranches,
+                ) =>
+        {
+            Ok(())
+        }
+        Preemption::FixedV1 => bail!(
+            "--preempt needs a hardware branch counter or software branch counting (--swcount on)"
+        ),
     }
 }
 

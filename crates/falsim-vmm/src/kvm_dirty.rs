@@ -15,9 +15,12 @@ use crate::layout::PAGE_SIZE;
 
 /// `_IOWR(KVMIO, 0xc0, struct kvm_clear_dirty_log)` on 64-bit Linux (`x86_64` and `aarch64`).
 const KVM_CLEAR_DIRTY_LOG: libc::c_ulong = 0xc018_aec0;
+/// `_IOW(KVMIO, 0xa3, struct kvm_enable_cap)` on 64-bit Linux (`x86_64` and `aarch64`).
+const KVM_ENABLE_CAP: libc::c_ulong = 0x4068_aea3;
 
 const _: () = {
     assert!(size_of::<kvm_clear_dirty_log>() == 24);
+    assert!(size_of::<kvm_enable_cap>() == 104);
 };
 
 /// 2 MiB alignment for preserving unsplit huge pages when clearing untouched
@@ -54,7 +57,11 @@ pub(crate) fn enable_manual_dirty_log_protect(vm: &VmFd) -> ManualDirtyLogCaps {
         args: [u64::from(flags), 0, 0, 0],
         ..Default::default()
     };
-    if vm.enable_cap(&cap).is_err() {
+    // `kvm_ioctls::VmFd::enable_cap` is x86_64-only in `kvm-ioctls`, so invoke
+    // `KVM_ENABLE_CAP` directly on both x86_64 and aarch64 Linux.
+    // SAFETY: `vm` is a valid KVM VM fd and `cap` is a valid `kvm_enable_cap`.
+    let rc = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_ENABLE_CAP as _, &raw const cap) };
+    if rc != 0 {
         return ManualDirtyLogCaps::default();
     }
     ManualDirtyLogCaps {

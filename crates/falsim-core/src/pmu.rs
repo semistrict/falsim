@@ -39,6 +39,190 @@ pub const AMD_SPEC_LOCK_MAP_DISABLE: u64 = 1 << 54;
 /// The first AMD family with Zen cores.
 const AMD_ZEN_FAMILY: u32 = 0x17;
 
+/// Whether this host architecture supports ARM64 guest software branch counting
+/// (`falsim-swcount`).
+pub const fn swcount_supported() -> bool {
+    cfg!(target_arch = "aarch64")
+}
+
+/// User preference for virtual clock advancement (`--clock` / `FALSIM_CLOCK`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClockPreference {
+    #[default]
+    Auto,
+    Exits,
+    Branches,
+}
+
+impl ClockPreference {
+    /// Parses `"auto"`, `"exits"`, or `"branches"`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "auto" => Ok(Self::Auto),
+            "exits" => Ok(Self::Exits),
+            "branches" => Ok(Self::Branches),
+            other => bail!("invalid clock value {other:?} (expected auto, exits, or branches)"),
+        }
+    }
+
+    /// Reads `FALSIM_CLOCK` if set and non-empty.
+    pub fn from_env() -> Result<Option<Self>> {
+        match std::env::var("FALSIM_CLOCK") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Software branch-counting policy (`--swcount` / `FALSIM_SWCOUNT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwcountMode {
+    /// Enable automatically where hardware guest-only branch PMU is unavailable
+    /// (ARM64 HVF / ARM64 KVM), and stay off where hardware PMU is used (x86_64).
+    #[default]
+    Auto,
+    /// Explicitly enable software branch counting on ARM64 guests.
+    On,
+    /// Explicitly disable software branch counting even on ARM64 hosts.
+    Off,
+}
+
+impl SwcountMode {
+    /// Parses `"auto"`, `"on"`, or `"off"`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => bail!("invalid swcount mode {other:?} (expected auto, on, or off)"),
+        }
+    }
+
+    /// Reads `FALSIM_SWCOUNT` if set and non-empty.
+    pub fn from_env() -> Result<Option<Self>> {
+        match std::env::var("FALSIM_SWCOUNT") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Canonical CLI/env string for this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Resolves the concrete [`falsim_vmm::ClockSource`] from `--clock` and
+/// `--swcount`, returning an optional user-facing warning when falling back to
+/// exit time without an explicit opt-out.
+pub fn resolve_clock(
+    home: &crate::Home,
+    guest: &Guest,
+    clock: ClockPreference,
+    swcount: SwcountMode,
+) -> Result<(falsim_vmm::ClockSource, Option<String>)> {
+    let vendor = Vendor::detect()?;
+    resolve_clock_for(
+        &vendor,
+        swcount_supported(),
+        || counter_usable_this_boot(home, guest, &vendor),
+        clock,
+        swcount,
+    )
+}
+
+/// Pure clock/swcount resolver separated from host detection for testing.
+pub fn resolve_clock_for<F>(
+    vendor: &Vendor,
+    has_swcount: bool,
+    mut hw_usable: F,
+    clock: ClockPreference,
+    swcount: SwcountMode,
+) -> Result<(falsim_vmm::ClockSource, Option<String>)>
+where
+    F: FnMut() -> Result<bool>,
+{
+    use falsim_vmm::ClockSource;
+
+    match swcount {
+        SwcountMode::On => {
+            if !has_swcount {
+                bail!("--swcount on is supported only on ARM64 guests (this host is {vendor})");
+            }
+            if clock == ClockPreference::Exits {
+                bail!("--swcount on cannot be combined with --clock exits");
+            }
+            Ok((
+                ClockSource::Branches(Event::SoftwareConditionalBranches),
+                None,
+            ))
+        }
+        SwcountMode::Off => match clock {
+            ClockPreference::Exits => Ok((ClockSource::Exits, None)),
+            ClockPreference::Branches => {
+                let Some(ev) = vendor.event() else {
+                    if has_swcount {
+                        bail!(
+                            "--clock branches needs software branch counting on {vendor} \
+                             (remove --swcount off) or use --clock exits"
+                        );
+                    }
+                    bail!("this CPU has no branch counter falsim knows");
+                };
+                if !hw_usable()? {
+                    bail!(branch_clock_refusal(vendor));
+                }
+                Ok((ClockSource::Branches(ev), None))
+            }
+            ClockPreference::Auto => {
+                if let Some(ev) = vendor.event()
+                    && hw_usable()?
+                {
+                    return Ok((ClockSource::Branches(ev), None));
+                }
+                let warn = (!has_swcount).then(|| exit_time_warning(vendor));
+                Ok((ClockSource::Exits, warn))
+            }
+        },
+        SwcountMode::Auto => match clock {
+            ClockPreference::Exits => Ok((ClockSource::Exits, None)),
+            ClockPreference::Branches => {
+                if let Some(ev) = vendor.event() {
+                    if !hw_usable()? {
+                        bail!(branch_clock_refusal(vendor));
+                    }
+                    return Ok((ClockSource::Branches(ev), None));
+                }
+                if has_swcount {
+                    return Ok((
+                        ClockSource::Branches(Event::SoftwareConditionalBranches),
+                        None,
+                    ));
+                }
+                bail!("this CPU has no branch counter falsim knows");
+            }
+            ClockPreference::Auto => {
+                if let Some(ev) = vendor.event()
+                    && hw_usable()?
+                {
+                    return Ok((ClockSource::Branches(ev), None));
+                }
+                if has_swcount {
+                    return Ok((
+                        ClockSource::Branches(Event::SoftwareConditionalBranches),
+                        None,
+                    ));
+                }
+                Ok((ClockSource::Exits, Some(exit_time_warning(vendor))))
+            }
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vendor {
     Intel,
@@ -971,5 +1155,164 @@ mod tests {
             ..partial
         };
         assert!(whole.covers_every_kind());
+    }
+
+    #[test]
+    fn swcount_mode_and_clock_preference_parse_and_reject_invalid() {
+        assert_eq!(SwcountMode::parse("auto").unwrap(), SwcountMode::Auto);
+        assert_eq!(SwcountMode::parse("on").unwrap(), SwcountMode::On);
+        assert_eq!(SwcountMode::parse("off").unwrap(), SwcountMode::Off);
+        assert!(SwcountMode::parse("maybe").is_err());
+
+        assert_eq!(
+            ClockPreference::parse("auto").unwrap(),
+            ClockPreference::Auto
+        );
+        assert_eq!(
+            ClockPreference::parse("exits").unwrap(),
+            ClockPreference::Exits
+        );
+        assert_eq!(
+            ClockPreference::parse("branches").unwrap(),
+            ClockPreference::Branches
+        );
+        assert!(ClockPreference::parse("tsc").is_err());
+    }
+
+    #[test]
+    fn resolve_clock_matrix_for_arm64_and_x86() {
+        use falsim_vmm::ClockSource;
+
+        let apple = Vendor::Other("Apple Silicon".into());
+        let intel = Vendor::Intel;
+        let sw_clock = ClockSource::Branches(Event::SoftwareConditionalBranches);
+        let intel_clock = ClockSource::Branches(Event::IntelRetiredConditionalBranches);
+
+        // ARM64 (has_swcount = true): auto enables swcount by default.
+        assert_eq!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Auto,
+                SwcountMode::Auto
+            )
+            .unwrap(),
+            (sw_clock, None)
+        );
+        assert_eq!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Branches,
+                SwcountMode::Auto
+            )
+            .unwrap(),
+            (sw_clock, None)
+        );
+        assert_eq!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Exits,
+                SwcountMode::Auto
+            )
+            .unwrap(),
+            (ClockSource::Exits, None)
+        );
+
+        // ARM64 with --swcount off opts out cleanly with no warning on --clock auto,
+        // and rejects --clock branches.
+        assert_eq!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Auto,
+                SwcountMode::Off
+            )
+            .unwrap(),
+            (ClockSource::Exits, None)
+        );
+        assert_eq!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Exits,
+                SwcountMode::Off
+            )
+            .unwrap(),
+            (ClockSource::Exits, None)
+        );
+        assert!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Branches,
+                SwcountMode::Off
+            )
+            .is_err()
+        );
+
+        // ARM64 with --swcount on enables software branch counting and rejects --clock exits.
+        assert_eq!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Auto,
+                SwcountMode::On
+            )
+            .unwrap(),
+            (sw_clock, None)
+        );
+        assert!(
+            resolve_clock_for(
+                &apple,
+                true,
+                || Ok(false),
+                ClockPreference::Exits,
+                SwcountMode::On
+            )
+            .is_err()
+        );
+
+        // x86_64 (has_swcount = false): auto uses hardware PMU when exact, warns on exits,
+        // and rejects --swcount on.
+        assert_eq!(
+            resolve_clock_for(
+                &intel,
+                false,
+                || Ok(true),
+                ClockPreference::Auto,
+                SwcountMode::Auto
+            )
+            .unwrap(),
+            (intel_clock, None)
+        );
+        let (clk, warn) = resolve_clock_for(
+            &intel,
+            false,
+            || Ok(false),
+            ClockPreference::Auto,
+            SwcountMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(clk, ClockSource::Exits);
+        assert!(warn.is_some());
+        assert!(
+            resolve_clock_for(
+                &intel,
+                false,
+                || Ok(true),
+                ClockPreference::Auto,
+                SwcountMode::On
+            )
+            .is_err()
+        );
     }
 }

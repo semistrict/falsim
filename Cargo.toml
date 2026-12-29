@@ -10,7 +10,7 @@ members = [
     "crates/falsim-trace",
     "crates/falsim-vmm",
 ]
-exclude = ["crates/falsim-init"]
+exclude = ["crates/falsim-init", "crates/falsim-swcount"]
 
 [workspace.package]
 version = "0.2.0"

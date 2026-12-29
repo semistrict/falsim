@@ -26,6 +26,9 @@ pub const HVC_IRQ_ACK: u16 = 0x5fc;
 /// (`DAIF.I == 0`), asserting any pending Falsim or VirtIO GIC SPIs at a
 /// deterministic instruction boundary.
 pub const HVC_IRQ_POLL: u16 = 0x5fd;
+/// ARM64 HVC/MMIO only: synchronous exact-branch preemption trap raised by
+/// `falsim-swcount` via `/dev/falsim-swcount` when `retired_branches >= target_branches`.
+pub const HVC_SWC_PREEMPT: u16 = 0x5fe;
 
 /// The first serial port. Only the early console uses it, and only when
 /// the command line asks for `earlyprintk`.
@@ -356,6 +359,10 @@ pub const TRACE_FLAG_SHARED_TIMER: u32 = 1 << 3;
 /// `CLOSE`) into `falsim_io_buf` (`FALSIM_IO_EVENT`) without `PORT_EMIT` exits.
 pub const TRACE_FLAG_BUFFER_EVENTS: u32 = 1 << 4;
 
+/// Monitor-activated flag (ARM64): enable software conditional-branch counting
+/// (`falsim-swcount`) for guest user-space processes.
+pub const TRACE_FLAG_SWCOUNT: u32 = 1 << 5;
+
 /// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
 /// understands `SHARED_CLOCK_STRIDE` and `TRACE_FLAG_BUFFER_SWITCH` (#3019).
 pub const TRACE_CAP_BUFFER_SWITCH: u32 = 1 << 16;
@@ -372,6 +379,10 @@ pub const TRACE_CAP_SHARED_TIMER: u32 = 1 << 19;
 
 /// Guest-advertised capability bit for [`TRACE_FLAG_BUFFER_EVENTS`].
 pub const TRACE_CAP_BUFFER_EVENTS: u32 = 1 << 20;
+
+/// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
+/// exposes `/dev/falsim-swcount` and `SHARED_SWCOUNT_BUF`.
+pub const TRACE_CAP_SWCOUNT: u32 = 1 << 21;
 
 /// Bit set in `falsim_shared.pending` when one or more VirtIO GIC SPIs were
 /// deferred because the guest had `DAIF.I == 1`. Cleared by the monitor on
@@ -413,15 +424,30 @@ pub const VIRTIO_NOTIFY_SYNC: u32 = 1 << 31;
 /// timestamps and bounded busy-wait spin loops while cutting clock exits ~98%.
 pub const CLUSTER_EXITS_CLOCK_STRIDE: u32 = 64;
 
+/// Guest physical address of the 4 KiB `struct falsim_swcount_page` shared
+/// between `falsim-swcount` (EL0) and the VMM, written by the guest kernel
+/// before `PORT_SETUP` (0 on kernels without swcount support).
+pub const SHARED_SWCOUNT_BUF: u64 = SHARED_VIRTIO_ISR + (VIRTIO_MAX_SLOTS as u64) * 4;
+
+/// Field offsets inside the 4 KiB `falsim_swcount_page`.
+pub const SWCOUNT_RETIRED: u64 = 0;
+pub const SWCOUNT_TARGET: u64 = 8;
+pub const SWCOUNT_LAST_PC: u64 = 16;
+pub const SWCOUNT_FLAGS: u64 = 24;
+/// Bit 0 in `SWCOUNT_FLAGS`: software branch counting is active for this run.
+pub const SWCOUNT_FLAG_ACTIVE: u64 = 1;
+/// Bit 1 in `SWCOUNT_FLAGS`: guest `falsim-init` staged `/dev/.falsim-swcount`
+/// and is ready to launch wrapped workloads.
+pub const SWCOUNT_FLAG_INIT_READY: u64 = 1 << 1;
+
 const _: () = assert!(SHARED_CLOCK_STRIDE == 3664);
 const _: () = assert!(SHARED_TRACE_FLAGS == 3668);
 const _: () = assert!(SHARED_TIMER_PENDING_DELTA == 3672 && SHARED_TIMER_PENDING_DELTA.is_multiple_of(8));
 const _: () = assert!(SHARED_TIMER_PENDING_DIRTY == 3680);
 const _: () = assert!(SHARED_VIRTIO_ISR_MASK == 3684);
 const _: () = assert!(SHARED_VIRTIO_ISR == 3688 && SHARED_VIRTIO_ISR.is_multiple_of(8));
-const _: () = assert!(
-    SHARED_VIRTIO_ISR + (VIRTIO_MAX_SLOTS as u64) * 4 <= crate::layout::PAGE_SIZE as u64
-);
+const _: () = assert!(SHARED_SWCOUNT_BUF == 3752 && SHARED_SWCOUNT_BUF.is_multiple_of(8));
+const _: () = assert!(SHARED_SWCOUNT_BUF + 8 <= crate::layout::PAGE_SIZE as u64);
 
 /// Whether a guest kernel that names interface `version` is one this
 /// monitor runs: its own, and no other.
