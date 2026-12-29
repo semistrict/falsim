@@ -109,8 +109,14 @@ jobs:
 
       - name: Stage Linux x86_64 release artifacts
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp -L cli/falsim-x86_64-linux.tar.gz debug/falsim-debug-x86_64-linux.tar.gz dist/
+          smoke="$RUNNER_TEMP/smoke-x86_64-linux/falsim-x86_64-linux"
+          cp -L "$smoke/libexec/falsim" dist/falsim-linux-amd64
+          cp -L "$smoke/share/falsim/vmlinux" dist/vmlinux-linux-amd64
+          cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-amd64
+          chmod 0755 dist/falsim-linux-amd64
 
       - uses: actions/upload-artifact@v4
         with:
@@ -172,8 +178,14 @@ jobs:
 
       - name: Stage Linux aarch64 release artifacts
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp -L cli/falsim-aarch64-linux.tar.gz debug/falsim-debug-aarch64-linux.tar.gz dist/
+          smoke="$RUNNER_TEMP/smoke-aarch64-linux/falsim-aarch64-linux"
+          cp -L "$smoke/libexec/falsim" dist/falsim-linux-arm64
+          cp -L "$smoke/share/falsim/Image" dist/Image-linux-arm64
+          cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-arm64
+          chmod 0755 dist/falsim-linux-arm64
 
       - uses: actions/upload-artifact@v4
         with:
@@ -317,6 +329,12 @@ jobs:
             falsim-x86_64-linux.tar.gz
             falsim-debug-aarch64-linux.tar.gz
             falsim-debug-x86_64-linux.tar.gz
+            falsim-linux-amd64
+            vmlinux-linux-amd64
+            initrd-linux-amd64
+            falsim-linux-arm64
+            Image-linux-arm64
+            initrd-linux-arm64
           )
           sha256sum "${assets[@]}" > SHA256SUMS
           cat SHA256SUMS
@@ -346,6 +364,12 @@ jobs:
             release-assets/falsim-x86_64-linux.tar.gz
             release-assets/falsim-debug-aarch64-linux.tar.gz
             release-assets/falsim-debug-x86_64-linux.tar.gz
+            release-assets/falsim-linux-amd64
+            release-assets/vmlinux-linux-amd64
+            release-assets/initrd-linux-amd64
+            release-assets/falsim-linux-arm64
+            release-assets/Image-linux-arm64
+            release-assets/initrd-linux-arm64
             release-assets/SHA256SUMS
             release-assets/checksums.json
           )

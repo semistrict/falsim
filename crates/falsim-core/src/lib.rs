@@ -25,6 +25,7 @@ pub mod gdb_regs;
 pub mod guest_path;
 pub mod home;
 pub mod host_instructions;
+pub mod hotbed_backend;
 pub mod image;
 pub mod inspect;
 pub mod keyframes;

@@ -160,10 +160,15 @@ impl SpecExt for Spec {
         let mut initrd =
             fs::read(&self.initrd).with_context(|| format!("reading {}", self.initrd.display()))?;
         initrd.extend_from_slice(&job_archive(&self.job)?);
+        let (image, root_blk, root_blk_hash) = if self.job.root_blk {
+            (None, self.image.clone(), self.image_hash.clone())
+        } else {
+            (self.image.clone(), None, None)
+        };
         Ok(Config {
             kernel: self.kernel.clone(),
             initrd,
-            image: self.image.clone(),
+            image,
             layers: self.layers.iter().map(|l| l.path.clone()).collect(),
             mem_bytes: self.mem_mib << 20,
             cmdline: self.boot_cmdline(),
@@ -189,6 +194,8 @@ impl SpecExt for Spec {
             virtio_devices_v2: self.virtio_devices,
             fast_cluster_exits: false,
             virtio_fast_path: false,
+            root_blk,
+            root_blk_hash,
         })
     }
 }
@@ -3334,6 +3341,7 @@ pub(crate) mod tests {
                 boot: None,
                 net: None,
                 disk_mount: None,
+                root_blk: false,
             },
         }
     }

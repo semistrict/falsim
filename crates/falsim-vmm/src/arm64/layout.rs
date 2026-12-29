@@ -49,6 +49,8 @@ pub const VIRTIO_CONSOLE_MMIO_BASE: u64 = 0x0908_0000;
 pub const VIRTIO_CONSOLE_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 pub const VIRTIO_RNG_MMIO_BASE: u64 = 0x0909_0000;
 pub const VIRTIO_RNG_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_ROOT_BLK_MMIO_BASE: u64 = 0x090a_0000;
+pub const VIRTIO_ROOT_BLK_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
 /// Monitor-private read-only page holding architectural AArch64 `TLBI`
 /// trampolines executed during in-place restore/rewind to invalidate stale
@@ -127,6 +129,8 @@ pub const VIRTIO_CONSOLE_SPI: u32 = 9;
 pub const VIRTIO_CONSOLE_SPI_INTID: u32 = 32 + VIRTIO_CONSOLE_SPI;
 pub const VIRTIO_RNG_SPI: u32 = 10;
 pub const VIRTIO_RNG_SPI_INTID: u32 = 32 + VIRTIO_RNG_SPI;
+pub const VIRTIO_ROOT_BLK_SPI: u32 = 11;
+pub const VIRTIO_ROOT_BLK_SPI_INTID: u32 = 32 + VIRTIO_ROOT_BLK_SPI;
 
 /// 8-byte aligned paravirtual MMIO register offsets inside `FALSIM_MMIO_BASE`.
 pub const MMIO_EMIT: u16 = 0x00;

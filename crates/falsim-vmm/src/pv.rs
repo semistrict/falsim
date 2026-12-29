@@ -401,6 +401,7 @@ pub const VIRTIO_SLOT_INPUT_KBD: u32 = 5;
 pub const VIRTIO_SLOT_BLK: u32 = 6;
 pub const VIRTIO_SLOT_CONSOLE: u32 = 7;
 pub const VIRTIO_SLOT_RNG: u32 = 8;
+pub const VIRTIO_SLOT_ROOT_BLK: u32 = 9;
 
 /// Flag bit in [`PORT_VIRTIO_NOTIFY`] indicating the guest will poll and
 /// complete the used ring synchronously right after the notify returns, so

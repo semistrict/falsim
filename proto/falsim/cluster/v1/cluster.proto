@@ -71,6 +71,7 @@ service ClusterService {
   rpc FromCompose(FromComposeRequest) returns (JsonResponse);
   rpc ReplayReproducer(ReplayReproducerRequest) returns (JsonResponse);
   rpc MinimizeReproducer(MinimizeReproducerRequest) returns (JsonResponse);
+  rpc MergeReports(MergeReportsRequest) returns (JsonResponse);
   rpc ListClusters(Empty) returns (JsonResponse);
   rpc ShowCluster(OptionalClusterRequest) returns (JsonResponse);
   rpc RemoveClusters(RemoveClustersRequest) returns (RemoveClustersResponse);
@@ -556,6 +557,21 @@ message MinimizeReproducerRequest {
   optional uint64 wall_timeout_ms = 5;
   // When true, record full keyframes for the minimized failing lineage.
   bool record = 6;
+}
+
+message MergeReportsRequest {
+  // Host paths to shard ExploreReport JSON files to merge.
+  repeated string report_paths = 1;
+  // Optional host paths to shard ExploreCoverageDigest JSON files for exact coverage union.
+  repeated string coverage_paths = 2;
+  // Optional host path to atomically write the merged ExploreReport JSON.
+  optional string out_path = 3;
+  // Optional host path to atomically write the merged HTML scorecard.
+  optional string report_html = 4;
+  // Optional host path to atomically copy the winning shard's reproducer JSON.
+  optional string repro_out = 5;
+  // Optional host paths to shard reproducer JSON artifacts.
+  repeated string repro_paths = 6;
 }
 
 message FinishRequest {

@@ -120,6 +120,7 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
             boot: None,
             net: None,
             disk_mount: None,
+            root_blk: false,
         },
     }
 }

@@ -41,6 +41,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "fc91a704267fbb7a37ae1750f800fa59cf3eb2b161dbc77e80526adc41f99ce5",
     ),
     (
+        "keyframe-5.kf",
+        "187d1df26dd2bf450534a2ebc9294a9959a24c6bccb86f29d5c6a8e6038d9a7d",
+    ),
+    (
         "manifest-2.json",
         "78b067050386a89376eadf953f1e4af49c03be1130d25386cd6f4079ff68e02b",
     ),
@@ -134,6 +138,7 @@ fn sample_keyframe() -> Keyframe {
         blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
         console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
         rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([7u8; 32]).snapshot()),
+        root_blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot()),
         ..Default::default()
     });
     kf
@@ -290,6 +295,18 @@ fn the_keyframe_sample_reads_and_writes_back() {
     assert!(v3_kf.virtio_state().has_v2_devices());
     assert!(!v3_kf.monitor_idle());
     assert_eq!(keyframes::encode(&v3_kf).unwrap(), v3_bytes);
+
+    // 9-device VirtIO + idle v4 keyframe sample decodes cleanly and re-encodes back as v4.
+    let v4_bytes = fs::read(samples().join("keyframe-4.kf")).expect("v4 keyframe sample");
+    let v4_kf = keyframes::decode(&v4_bytes).unwrap();
+    assert_eq!(
+        (v4_kf.step, v4_kf.parent, &v4_kf.pages),
+        (want.step, want.parent, &want.pages)
+    );
+    assert!(v4_kf.virtio_state().has_v2_devices());
+    assert!(v4_kf.virtio_state().root_blk.is_none());
+    assert!(v4_kf.monitor_idle());
+    assert_eq!(keyframes::encode(&v4_kf).unwrap(), v4_bytes);
 }
 
 /// A copy of the store sample opens, and gives back every page it holds.

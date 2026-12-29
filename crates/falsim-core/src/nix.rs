@@ -635,6 +635,7 @@ impl Build {
             boot: self.boot.clone(),
             net: None,
             disk_mount: None,
+        root_blk: false,
         }
     }
 }
