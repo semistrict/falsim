@@ -29,14 +29,35 @@ CONFIG_INPUT=y
 CONFIG_INPUT_EVDEV=y
 # CONFIG_FRAMEBUFFER_CONSOLE is not set
 
-# Tracing infrastructure required by Falsim's sched/signal/syscall tracepoints
-# and Go GC uprobes (kernel/events/uprobes.c requires PERF_EVENTS; ARM_PMU stays off).
+# Tracing infrastructure required by Falsim's sched/signal/syscall tracepoints,
+# Go GC uprobes (kernel/events/uprobes.c requires PERF_EVENTS; ARM_PMU stays
+# off), and tracing eBPF (fentry/fexit trampolines, kprobes, uprobes, BTF, and
+# the /dev/falsim-cov BPF kfunc bridge).
 CONFIG_PERF_EVENTS=y
 CONFIG_FTRACE=y
 CONFIG_FTRACE_SYSCALLS=y
 CONFIG_TRACING=y
 CONFIG_EVENT_TRACING=y
 CONFIG_TRACEPOINTS=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_UPROBES=y
+CONFIG_UPROBE_EVENTS=y
+
+# DWARF5 (split to the debug output by nix/kernel.nix) and BTF for CO-RE eBPF
+# programs and kfuncs.
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_INFO_DWARF5=y
+CONFIG_DEBUG_INFO_BTF=y
+
+# Privileged eBPF with JIT for tracing programs and cgroup v2 containers.
+CONFIG_BPF_SYSCALL=y
+CONFIG_CGROUP_BPF=y
+CONFIG_BPF_JIT=y
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+CONFIG_BPF_EVENTS=y
 
 # Deterministic timing and preemption.
 CONFIG_HZ_100=y

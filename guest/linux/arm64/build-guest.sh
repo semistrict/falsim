@@ -28,6 +28,7 @@ cp "$REPO_ROOT/guest/linux/falsim_sdk.h" "$LINUX_SRC/include/linux/falsim_sdk.h"
 cp "$REPO_ROOT/guest/linux/falsim_sdk.c" "$LINUX_SRC/fs/ext4/falsim_sdk.c"
 cp "$REPO_ROOT/guest/linux/falsim_common.h" "$LINUX_SRC/arch/arm64/kernel/falsim_common.h"
 cp "$REPO_ROOT/guest/linux/falsim_common.c" "$LINUX_SRC/arch/arm64/kernel/falsim_common.c"
+cp "$REPO_ROOT/guest/linux/falsim_bpf.c" "$LINUX_SRC/arch/arm64/kernel/falsim_bpf.c"
 cp "$REPO_ROOT/guest/linux/arm64/falsim.c" "$LINUX_SRC/arch/arm64/kernel/falsim.c"
 
 echo "=== 2. Configuring & building ARM64 Linux $LINUX_VERSION Image ==="
@@ -35,7 +36,7 @@ cd "$LINUX_SRC"
 export KBUILD_BUILD_USER=falsim
 export KBUILD_BUILD_HOST=falsim
 export KBUILD_BUILD_TIMESTAMP="1970-01-01"
-if [ ! -f .config ] || ! grep -qxF "CONFIG_FALSIM_GUEST=y" .config || ! grep -qxF "CONFIG_EVENT_TRACING=y" .config || grep -q "^CONFIG_WLAN=y" .config; then
+if [ ! -f .config ] || ! grep -qxF "CONFIG_FALSIM_GUEST=y" .config || ! grep -qxF "CONFIG_EVENT_TRACING=y" .config || ! grep -qxF "CONFIG_DEBUG_INFO_BTF=y" .config || ! grep -qxF "CONFIG_BPF_JIT=y" .config || grep -q "^CONFIG_WLAN=y" .config; then
   make allnoconfig
   scripts/kconfig/merge_config.sh -m .config "$REPO_ROOT/guest/linux/config-arm64"
   make olddefconfig

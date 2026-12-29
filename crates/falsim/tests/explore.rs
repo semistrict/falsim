@@ -1077,3 +1077,234 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
         "probe-triggered recorded failure replay diverged: {rep:?}"
     );
 }
+
+#[test]
+fn ebpf_kfunc_explore_trigger_probes_and_fail() {
+    if require_kvm_and_guest().is_none() {
+        return;
+    }
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
+    if Command::new(&clang).arg("--version").output().is_err() {
+        eprintln!("skipped: {clang} unavailable for BPF compilation");
+        return;
+    }
+
+    let root = TempDir::new("ebpf-explore-root");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sdk = repo.join("sdk/c");
+    let guest_dir = repo.join("crates/falsim-core/tests/guest");
+
+    let bpf_status = Command::new(&clang)
+        .args(["-O2", "-g", "-target", "bpf", "-c", "-I"])
+        .arg(&sdk)
+        .arg(guest_dir.join("ebpf_cov.bpf.c"))
+        .arg("-o")
+        .arg(root.0.join("ebpf_cov.bpf.o"))
+        .status()
+        .expect("compile ebpf_cov.bpf.c");
+    assert!(bpf_status.success(), "{clang} failed compiling ebpf_cov.bpf.c");
+
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let cc_status = Command::new(&cc)
+        .args(["-static", "-O2", "-pthread", "-I"])
+        .arg(&sdk)
+        .arg(guest_dir.join("ebpf_cov_guest.c"))
+        .arg("-o")
+        .arg(root.0.join("ebpf_cov_guest"))
+        .status()
+        .expect("compile ebpf_cov_guest.c");
+    assert!(cc_status.success(), "{cc} failed compiling ebpf_cov_guest.c");
+
+    let make_spec = |name: &str, mode: &str| ClusterSpecFile {
+        name: name.into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: Some(5_000),
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: None,
+            latency_us: Some(500),
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: None,
+            duplicate_ppm: None,
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        nodes: vec![NodeSpecFile {
+            name: "n1".into(),
+            ip: Some("10.0.0.1".into()),
+            root: Some(root.0.clone()),
+            root_hash: None,
+            image: None,
+            build: None,
+            packages: Vec::new(),
+            entrypoint: None,
+            cwd: None,
+            command: vec!["/ebpf_cov_guest".into(), mode.into()],
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(1),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some("driver".into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_image: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
+        }],
+    };
+
+    // 1. Warm-root explore: attach BPF once before setup_complete, verify
+    //    probes, probe_max, and trigger_probes work across rewound branches.
+    {
+        let home_dir = TempDir::new("ebpf-explore-warm");
+        let home_path = home_dir.0.join("home");
+        let spec_path = home_dir.0.join("cluster.json");
+        let spec = make_spec("ebpf-warm-explore", "warm_explore");
+        fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
+            .env("FALSIM_HOME", &home_path)
+            .args([
+                "cluster",
+                "explore",
+                "--mode",
+                "guided",
+                "--warm-until-signal",
+                "setup_complete",
+                "--sample-ms",
+                "20",
+                "--branches",
+                "3",
+                "--jobs",
+                "1",
+                "--seed",
+                "11",
+                "--no-warm-cache",
+                "--trigger-probe",
+                "ebpf_fentry_*",
+                "--json",
+            ])
+            .arg(&spec_path)
+            .output()
+            .expect("running falsim cluster explore warm_explore");
+        assert!(
+            out.status.success(),
+            "warm_explore failed: {:?}\nstderr={}\nstdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let report: ExploreReport =
+            serde_json::from_slice(&out.stdout).expect("parse warm ExploreReport");
+        assert_eq!(report.failed, 0, "unexpected failure: {report:?}");
+        assert!(
+            report.probes.iter().any(|p| p == "ebpf_fentry_sync"),
+            "expected ebpf_fentry_sync in report.probes: {:?}",
+            report.probes
+        );
+        assert!(
+            report.probes.iter().any(|p| p == "ebpf_buf_sync"),
+            "expected ebpf_buf_sync in report.probes: {:?}",
+            report.probes
+        );
+        assert!(
+            report.probes.iter().any(|p| p == "ebpf_raw_tp_sys_enter"),
+            "expected ebpf_raw_tp_sys_enter in report.probes: {:?}",
+            report.probes
+        );
+        assert!(
+            report.trigger_forks >= 1,
+            "expected trigger_forks >= 1 from ebpf_fentry_sync: {report:?}"
+        );
+    }
+
+    // 2. Kernel-detected invariant violations via bpf_falsim_fail and bpf_falsim_fail_buf
+    //    must fail the exploration branch cleanly and replay identically.
+    for (mode, expected_id, expected_msg) in [
+        ("fail", "ebpf_sync_invariant", "sync threshold exceeded"),
+        ("fail_buf", "ebpf_buf_invariant", "sync_hit=1"),
+    ] {
+        let home_dir = TempDir::new(&format!("ebpf-explore-{mode}"));
+        let home_path = home_dir.0.join("home");
+        let spec_path = home_dir.0.join("cluster.json");
+        let spec = make_spec(&format!("ebpf-{mode}"), mode);
+        fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+
+        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
+            .env("FALSIM_HOME", &home_path)
+            .args([
+                "cluster",
+                "explore",
+                "--mode",
+                "guided",
+                "--warm-ms",
+                "0",
+                "--branches",
+                "1",
+                "--jobs",
+                "1",
+                "--seed",
+                "13",
+                "--no-warm-cache",
+                "--record-failure",
+                "--json",
+            ])
+            .arg(&spec_path)
+            .output()
+            .expect("running falsim cluster explore fail mode");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected failing explore exit code 1 for {mode}, got {:?}\nstderr={}\nstdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let report: ExploreReport =
+            serde_json::from_slice(&out.stdout).expect("parse fail ExploreReport");
+        assert!(report.failed >= 1, "expected failed >= 1 for {mode}: {report:?}");
+        let fail = report.first_failure.as_ref().expect("first_failure");
+        assert!(
+            fail.failure_reasons
+                .iter()
+                .any(|r| r.contains(expected_id) && r.contains(expected_msg)),
+            "mode={mode}: unexpected failure_reasons={:?}",
+            fail.failure_reasons
+        );
+
+        let run_id = report
+            .recorded_run_id
+            .as_deref()
+            .expect("recorded failing run id");
+        let home = Home::at(home_path).expect("open home");
+        let recorded = ClusterRun::find(&home, run_id).expect("open recorded run");
+        let rep = recorded
+            .replay(&home, CompareMachine::Every)
+            .expect("replay recorded eBPF failure");
+        assert!(
+            rep.identical,
+            "mode={mode}: recorded eBPF failure replay diverged: {rep:?}"
+        );
+    }
+}

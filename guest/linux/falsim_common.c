@@ -29,6 +29,7 @@
 #include <linux/futex.h>
 #include <linux/hardirq.h>
 #include <linux/init.h>
+#include <linux/kprobes.h>
 #include <linux/kstrtox.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -309,13 +310,20 @@ static bool falsim_event_is_bufferable(u16 kind)
 }
 
 /*
+ * Re-entrancy guard for the single static falsim_buf used by falsim_emit().
+ * Prevents a BPF kfunc or probe invoked from an unexpected nested context from
+ * clobbering an in-flight record.
+ */
+static atomic_t falsim_emit_busy = ATOMIC_INIT(0);
+
+/*
  * Write one record to the monitor. The record is assembled in a single
  * static buffer with interrupts off: the vCPU is the only CPU, and nothing
  * in this kernel raises an NMI, so nothing else can touch the buffer
  * between the copy and the emit exit.
  */
-void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
-		 const void *a, size_t alen, const void *b, size_t blen)
+notrace void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
+			 const void *a, size_t alen, const void *b, size_t blen)
 {
 	struct falsim_record *rec = (struct falsim_record *)falsim_buf;
 	unsigned long irqflags;
@@ -342,6 +350,10 @@ void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 	}
 
 	local_irq_save(irqflags);
+	if (atomic_cmpxchg(&falsim_emit_busy, 0, 1) != 0) {
+		local_irq_restore(irqflags);
+		return;
+	}
 	rec->len = sizeof(*rec) + alen + blen;
 	rec->kind = kind;
 	rec->flags = flags;
@@ -354,9 +366,48 @@ void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 		memcpy(rec->data + alen, b, blen);
 	falsim_arch_emit(__pa_symbol(falsim_buf));
 	WRITE_ONCE(falsim_syscalls_since_exit, 0);
+	atomic_set(&falsim_emit_busy, 0);
 	local_irq_restore(irqflags);
 	falsim_arch_after_emit();
 }
+NOKPROBE_SYMBOL(falsim_emit);
+
+/*
+ * Non-blocking, re-entrancy-safe FALSIM_EV_MARK emitter for BPF kfuncs.
+ * Returns -ENODEV outside Falsim, -EINVAL for empty payloads, or -EBUSY if
+ * falsim_emit() is already active on this CPU.
+ */
+notrace int falsim_emit_trylock_mark(u32 pid, u32 tid, const void *buf, size_t len)
+{
+	struct falsim_record *rec = (struct falsim_record *)falsim_buf;
+	unsigned long irqflags;
+
+	if (!falsim_running)
+		return -ENODEV;
+	if (!buf || !len)
+		return -EINVAL;
+	len = min(len, FALSIM_PAYLOAD_MAX);
+
+	local_irq_save(irqflags);
+	if (atomic_cmpxchg(&falsim_emit_busy, 0, 1) != 0) {
+		local_irq_restore(irqflags);
+		return -EBUSY;
+	}
+	rec->len = sizeof(*rec) + len;
+	rec->kind = FALSIM_EV_MARK;
+	rec->flags = 0;
+	rec->pid = pid;
+	rec->tid = tid;
+	rec->aux = 0;
+	memcpy(rec->data, buf, len);
+	falsim_arch_emit(__pa_symbol(falsim_buf));
+	WRITE_ONCE(falsim_syscalls_since_exit, 0);
+	atomic_set(&falsim_emit_busy, 0);
+	local_irq_restore(irqflags);
+	falsim_arch_after_emit();
+	return 0;
+}
+NOKPROBE_SYMBOL(falsim_emit_trylock_mark);
 
 /*
  * The kernel's "cycle counter" for entropy collection. Reading the virtual
@@ -656,12 +707,13 @@ static void falsim_sched_fuzz_reseed(const u8 *buf, size_t len)
  * still, so the loop uses up none of its slice, and no timer or interrupt
  * comes due for the thread it waits on.
  */
-void falsim_yield(void)
+notrace void falsim_yield(void)
 {
 	WRITE_ONCE(falsim_syscalls_since_exit, 0);
 	if (falsim_running)
 		falsim_arch_yield();
 }
+NOKPROBE_SYMBOL(falsim_yield);
 
 /*
  * Inspection: in a run forked from a recording, the monitor asks what the
