@@ -49,16 +49,16 @@ ls -lh "$OUT_DIR/Image"
 
 echo "=== 3. Building static aarch64 falsim-init, falsim-swcount & initrd ==="
 cd "$REPO_ROOT"
-cargo build -p falsim-init --release --target aarch64-unknown-linux-musl 2>/dev/null || {
+(cd "$REPO_ROOT/crates/falsim-init" && cargo build --release --target aarch64-unknown-linux-musl) 2>/dev/null || {
   rustup target add aarch64-unknown-linux-musl
-  cargo build -p falsim-init --release --target aarch64-unknown-linux-musl
+  (cd "$REPO_ROOT/crates/falsim-init" && cargo build --release --target aarch64-unknown-linux-musl)
 }
 (cd "$REPO_ROOT/crates/falsim-swcount" && cargo build --release --target aarch64-unknown-linux-musl --features linux-exec)
 
 INITRD_ROOT="$OUT_DIR/initrd-root"
 rm -rf "$INITRD_ROOT"
 mkdir -p "$INITRD_ROOT"/{dev,proc,sys,tmp,build,etc,bin,nix,falsim/tools/bin}
-cp "$REPO_ROOT/target/aarch64-unknown-linux-musl/release/falsim-init" "$INITRD_ROOT/init"
+cp "$REPO_ROOT/crates/falsim-init/target/aarch64-unknown-linux-musl/release/falsim-init" "$INITRD_ROOT/init"
 cp "$REPO_ROOT/crates/falsim-swcount/target/aarch64-unknown-linux-musl/release/falsim-swcount" "$INITRD_ROOT/falsim/tools/falsim-swcount"
 chmod 0755 "$INITRD_ROOT/falsim/tools/falsim-swcount"
 cp /bin/busybox "$INITRD_ROOT/falsim/tools/busybox"

@@ -9,8 +9,9 @@ use core::panic::PanicInfo;
 use core::ptr;
 
 use falsim_swcount::linux_sys::{
-    self, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_EXEC, PROT_NONE,
-    PROT_READ, PROT_WRITE,
+    self, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, O_RDONLY, PROT_EXEC,
+    PROT_NONE,
+    PROT_READ, PROT_WRITE, S_IFMT, S_IFREG, Stat, X_OK,
 };
 use falsim_swcount::runtime;
 
@@ -20,7 +21,14 @@ const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
+const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
+const EM_AARCH64: u16 = 183;
+/// Reserved virtual address range occupied by `falsim-swcount` itself
+/// (`--image-base=0x60000000`). Static `ET_EXEC` binaries overlapping this
+/// range are rejected cleanly instead of overwriting the running loader.
+const SELF_IMAGE_LO: u64 = 0x6000_0000;
+const SELF_IMAGE_HI: u64 = 0x6020_0000;
 
 const AT_NULL: u64 = 0;
 const AT_PHDR: u64 = 3;
@@ -115,18 +123,7 @@ const fn elf_prot(pf: u32) -> i32 {
     p
 }
 
-fn load_elf_file(path: *const u8) -> Option<LoadedElf> {
-    // SAFETY: `path` is a NUL-terminated C string from `argv` or `PT_INTERP`.
-    let fd = unsafe { linux_sys::openat(AT_FDCWD, path, O_RDONLY, 0) };
-    if linux_sys::is_err(fd) {
-        linux_sys::write_stderr(b"falsim-swcount: cannot open ");
-        // SAFETY: `path` is NUL-terminated.
-        linux_sys::write_stderr(unsafe { linux_sys::cstr_bytes(path) });
-        linux_sys::write_stderr(b"\n");
-        return None;
-    }
-    let fd = fd as i32;
-
+fn load_elf_fd(fd: i32) -> Option<LoadedElf> {
     let mut eh_bytes = [0u8; size_of::<Elf64Ehdr>()];
     if !read_exact(fd, 0, &mut eh_bytes) {
         linux_sys::close(fd);
@@ -135,6 +132,11 @@ fn load_elf_file(path: *const u8) -> Option<LoadedElf> {
     // SAFETY: `eh_bytes` is the exact size of `Elf64Ehdr` (POD repr(C)).
     let eh: Elf64Ehdr = unsafe { ptr::read_unaligned(eh_bytes.as_ptr().cast::<Elf64Ehdr>()) };
     if &eh.e_ident[0..4] != b"\x7fELF"
+        || eh.e_ident[4] != 2 // ELFCLASS64
+        || eh.e_ident[5] != 1 // ELFDATA2LSB
+        || eh.e_machine != EM_AARCH64
+        || (eh.e_type != ET_EXEC && eh.e_type != ET_DYN)
+        || eh.e_phnum == 0
         || eh.e_phnum > 32
         || usize::from(eh.e_phentsize) != size_of::<Elf64Phdr>()
     {
@@ -155,26 +157,51 @@ fn load_elf_file(path: *const u8) -> Option<LoadedElf> {
 
     let mut min_vaddr = u64::MAX;
     let mut max_vaddr = 0u64;
+    let mut has_load = false;
     let mut interp = [0u8; 256];
     let mut has_interp = false;
 
     for ph in &phdrs[..usize::from(eh.e_phnum)] {
         if ph.p_type == PT_LOAD {
+            if ph.p_filesz > ph.p_memsz {
+                linux_sys::close(fd);
+                return None;
+            }
+            let end_raw = ph.p_vaddr.checked_add(ph.p_memsz)?;
+            let hi = end_raw.checked_add(0xFFF)? & !0xFFF;
             let lo = ph.p_vaddr & !0xFFF;
-            let hi = (ph.p_vaddr.wrapping_add(ph.p_memsz).wrapping_add(0xFFF)) & !0xFFF;
+            if hi < lo {
+                linux_sys::close(fd);
+                return None;
+            }
+            if eh.e_type == ET_EXEC && lo < SELF_IMAGE_HI && hi > SELF_IMAGE_LO {
+                linux_sys::write_stderr(
+                    b"falsim-swcount: static ELF overlaps loader address range\n",
+                );
+                linux_sys::close(fd);
+                return None;
+            }
             if lo < min_vaddr {
                 min_vaddr = lo;
             }
             if hi > max_vaddr {
                 max_vaddr = hi;
             }
-        } else if ph.p_type == PT_INTERP && (ph.p_filesz as usize) < interp.len() {
+            has_load = true;
+        } else if ph.p_type == PT_INTERP && ph.p_filesz > 0 && (ph.p_filesz as usize) < interp.len()
+        {
             let n = ph.p_filesz as usize;
-            if read_exact(fd, ph.p_offset as i64, &mut interp[..n]) {
-                interp[n] = 0;
-                has_interp = true;
+            if !read_exact(fd, ph.p_offset as i64, &mut interp[..n]) {
+                linux_sys::close(fd);
+                return None;
             }
+            interp[n] = 0;
+            has_interp = true;
         }
+    }
+    if !has_load || max_vaddr <= min_vaddr {
+        linux_sys::close(fd);
+        return None;
     }
 
     let mut bias = 0u64;
@@ -296,6 +323,34 @@ fn load_elf_file(path: *const u8) -> Option<LoadedElf> {
     })
 }
 
+fn load_elf_file(path: *const u8, check_exec: bool) -> Option<LoadedElf> {
+    if check_exec {
+        // SAFETY: `path` is a NUL-terminated C string.
+        if linux_sys::is_err(unsafe { linux_sys::faccessat(AT_FDCWD, path, X_OK) }) {
+            return None;
+        }
+    }
+    // SAFETY: `path` is a NUL-terminated C string from `argv` or `PT_INTERP`.
+    let fd = unsafe { linux_sys::openat(AT_FDCWD, path, O_RDONLY, 0) };
+    if linux_sys::is_err(fd) {
+        linux_sys::write_stderr(b"falsim-swcount: cannot open ");
+        // SAFETY: `path` is NUL-terminated.
+        linux_sys::write_stderr(unsafe { linux_sys::cstr_bytes(path) });
+        linux_sys::write_stderr(b"\n");
+        return None;
+    }
+    let fd = fd as i32;
+    let mut st = Stat::default();
+    // SAFETY: `&mut st` is writable.
+    if linux_sys::is_err(unsafe { linux_sys::fstat(fd, &raw mut st) })
+        || (st.st_mode & S_IFMT) != S_IFREG
+    {
+        linux_sys::close(fd);
+        return None;
+    }
+    load_elf_fd(fd)
+}
+
 /// # Safety
 /// Called exclusively from `_start` with the kernel-constructed Linux initial stack pointer.
 #[unsafe(no_mangle)]
@@ -320,29 +375,50 @@ pub unsafe extern "C" fn swc_exec_main(init_sp: *const u64) -> ! {
     // SAFETY: `auxv` follows the NULL terminating `envp`.
     let our_auxv = unsafe { envp.add(envc + 1) }.cast::<Elf64Auxv>();
 
-    // Support both:
-    //   falsim-swcount /path/to/bin [args...]
-    //   falsim-swcount --exec /path/to/bin <guest_argv0> [guest_args...]
-    // Mode 2 lets `falsim-init` and `execve` re-wrapping preserve arbitrary `argv[0]`
-    // (required for BusyBox multicall applets, login shells `-sh`, and virtualenvs).
+    // Support:
+    //   falsim-swcount [--vmm] /path/to/bin [args...]
+    //   falsim-swcount [--vmm] --exec /path/to/bin <guest_argv0> [guest_args...]
+    //   falsim-swcount [--vmm] --exec-fd <fd> <path_label> <guest_argv0> [guest_args...]
+    let mut pos = 1usize;
+    let mut require_vmm = false;
     // SAFETY: `argc >= 2` so `argv[1]` is valid.
-    let arg1 = unsafe { linux_sys::cstr_bytes(*argv.add(1)) };
-    let (target_path, guest_argv_start, guest_argc) = if arg1 == b"--exec" {
-        if argc < 4 {
+    if unsafe { linux_sys::cstr_bytes(*argv.add(pos)) } == b"--vmm" {
+        require_vmm = true;
+        pos += 1;
+        if pos >= argc {
+            linux_sys::exit_group(2);
+        }
+    }
+
+    // SAFETY: `pos < argc` so `argv[pos]` is valid.
+    let mode_arg = unsafe { linux_sys::cstr_bytes(*argv.add(pos)) };
+    let (preopened_fd, target_path, guest_argv_start, guest_argc) = if mode_arg == b"--exec" {
+        if pos + 3 > argc {
             linux_sys::write_stderr(
-                b"usage: falsim-swcount --exec /path/to/binary <argv0> [args...]\n",
+                b"usage: falsim-swcount [--vmm] --exec /path/to/binary <argv0> [args...]\n",
             );
             linux_sys::exit_group(2);
         }
-        // SAFETY: `argc >= 4` so `argv[2]` is valid.
-        (unsafe { *argv.add(2) }, 3usize, argc - 3)
+        // SAFETY: `pos + 3 <= argc`.
+        (None, unsafe { *argv.add(pos + 1) }, pos + 2, argc - (pos + 2))
+    } else if mode_arg == b"--exec-fd" {
+        if pos + 4 > argc {
+            linux_sys::write_stderr(
+                b"usage: falsim-swcount [--vmm] --exec-fd <fd> <label> <argv0> [args...]\n",
+            );
+            linux_sys::exit_group(2);
+        }
+        // SAFETY: `pos + 4 <= argc`.
+        let fd_num = linux_sys::parse_u64(unsafe { linux_sys::cstr_bytes(*argv.add(pos + 1)) }) as i32;
+        // SAFETY: `pos + 4 <= argc`.
+        (Some(fd_num), unsafe { *argv.add(pos + 2) }, pos + 3, argc - (pos + 3))
     } else {
-        // SAFETY: `argc >= 2` so `argv[1]` is valid.
-        (unsafe { *argv.add(1) }, 1usize, argc - 1)
+        // SAFETY: `pos < argc`.
+        (None, unsafe { *argv.add(pos) }, pos, argc - pos)
     };
 
-    // Resolve `#!` shebang scripts directly when launched from `falsim-init`
-    // (supports up to 4 nested shebang levels, matching Linux `binfmt_script`).
+    // Resolve `#!` shebang scripts directly when launched by path (supports
+    // up to 4 nested shebang levels, matching Linux `binfmt_script`).
     let mut cur_path = [0u8; 512];
     // SAFETY: `target_path` is a NUL-terminated C string.
     let tp_bytes = unsafe { linux_sys::cstr_bytes(target_path) };
@@ -356,49 +432,64 @@ pub unsafe extern "C" fn swc_exec_main(init_sp: *const u64) -> ! {
     let mut sb_used = 0usize;
     let mut has_script = false;
 
-    for _ in 0..4 {
-        // SAFETY: `cur_path` is NUL-terminated.
-        let fd = unsafe { linux_sys::openat(AT_FDCWD, cur_path.as_ptr(), O_RDONLY, 0) };
-        if linux_sys::is_err(fd) {
-            break;
-        }
-        let mut hdr = [0u8; 256];
-        // SAFETY: `hdr` is writable.
-        let nr = unsafe { linux_sys::read(fd as i32, hdr.as_mut_ptr(), hdr.len()) };
-        linux_sys::close(fd as i32);
-        if nr <= 0 {
-            break;
-        }
-        let Some((interp, opt_arg)) = runtime::parse_shebang(&hdr[..nr as usize]) else {
-            break;
-        };
-        has_script = true;
-        if sb_used + 2 > sb_bufs.len() || n_sb + 2 > sb_ptrs.len() {
-            break;
-        }
-        let mut level = [ptr::null::<u8>(); 2];
-        let mut ln = 0usize;
-        let in_len = interp.len().min(255);
-        sb_bufs[sb_used][..in_len].copy_from_slice(&interp[..in_len]);
-        sb_bufs[sb_used][in_len] = 0;
-        level[ln] = sb_bufs[sb_used].as_ptr();
-        ln += 1;
-        sb_used += 1;
-        if let Some(arg) = opt_arg {
-            let an = arg.len().min(255);
-            sb_bufs[sb_used][..an].copy_from_slice(&arg[..an]);
-            sb_bufs[sb_used][an] = 0;
+    if preopened_fd.is_none() {
+        for _ in 0..4 {
+            // SAFETY: `cur_path` is NUL-terminated.
+            if linux_sys::is_err(unsafe { linux_sys::faccessat(AT_FDCWD, cur_path.as_ptr(), X_OK) })
+            {
+                linux_sys::exit_group(126);
+            }
+            // SAFETY: `cur_path` is NUL-terminated.
+            let fd = unsafe { linux_sys::openat(AT_FDCWD, cur_path.as_ptr(), O_RDONLY, 0) };
+            if linux_sys::is_err(fd) {
+                break;
+            }
+            let mut st = Stat::default();
+            // SAFETY: `&mut st` is writable.
+            if linux_sys::is_err(unsafe { linux_sys::fstat(fd as i32, &raw mut st) })
+                || (st.st_mode & S_IFMT) != S_IFREG
+            {
+                linux_sys::close(fd as i32);
+                linux_sys::exit_group(126);
+            }
+            let mut hdr = [0u8; 256];
+            // SAFETY: `hdr` is writable.
+            let nr = unsafe { linux_sys::read(fd as i32, hdr.as_mut_ptr(), hdr.len()) };
+            linux_sys::close(fd as i32);
+            if nr <= 0 {
+                break;
+            }
+            let Some((interp, opt_arg)) = runtime::parse_shebang(&hdr[..nr as usize]) else {
+                break;
+            };
+            has_script = true;
+            if sb_used + 2 > sb_bufs.len() || n_sb + 2 > sb_ptrs.len() {
+                break;
+            }
+            let mut level = [ptr::null::<u8>(); 2];
+            let mut ln = 0usize;
+            let in_len = interp.len().min(255);
+            sb_bufs[sb_used][..in_len].copy_from_slice(&interp[..in_len]);
+            sb_bufs[sb_used][in_len] = 0;
             level[ln] = sb_bufs[sb_used].as_ptr();
             ln += 1;
             sb_used += 1;
+            if let Some(arg) = opt_arg {
+                let an = arg.len().min(255);
+                sb_bufs[sb_used][..an].copy_from_slice(&arg[..an]);
+                sb_bufs[sb_used][an] = 0;
+                level[ln] = sb_bufs[sb_used].as_ptr();
+                ln += 1;
+                sb_used += 1;
+            }
+            for i in (0..n_sb).rev() {
+                sb_ptrs[i + ln] = sb_ptrs[i];
+            }
+            sb_ptrs[..ln].copy_from_slice(&level[..ln]);
+            n_sb += ln;
+            cur_path[..in_len].copy_from_slice(&interp[..in_len]);
+            cur_path[in_len] = 0;
         }
-        for i in (0..n_sb).rev() {
-            sb_ptrs[i + ln] = sb_ptrs[i];
-        }
-        sb_ptrs[..ln].copy_from_slice(&level[..ln]);
-        n_sb += ln;
-        cur_path[..in_len].copy_from_slice(&interp[..in_len]);
-        cur_path[in_len] = 0;
     }
 
     let resolved_target = if has_script { cur_path.as_ptr() } else { target_path };
@@ -416,12 +507,16 @@ pub unsafe extern "C" fn swc_exec_main(init_sp: *const u64) -> ! {
     // SAFETY: `base_off < tbytes.len()` within NUL-terminated `resolved_target`.
     unsafe { linux_sys::set_comm(resolved_target.add(base_off)) };
 
-    let Some(target) = load_elf_file(resolved_target) else {
+    let target = match preopened_fd {
+        Some(fd) => load_elf_fd(fd),
+        None => load_elf_file(resolved_target, true),
+    };
+    let Some(target) = target else {
         linux_sys::exit_group(127);
     };
 
     let (start_pc, at_base) = if target.has_interp {
-        let Some(interp) = load_elf_file(target.interp.as_ptr()) else {
+        let Some(interp) = load_elf_file(target.interp.as_ptr(), false) else {
             linux_sys::exit_group(127);
         };
         (interp.entry, interp.load_bias)
@@ -432,7 +527,14 @@ pub unsafe extern "C" fn swc_exec_main(init_sp: *const u64) -> ! {
     let stack_sz: usize = 8 * 1024 * 1024;
     // SAFETY: Anonymous RW guest stack allocation.
     let stack_mem = unsafe {
-        linux_sys::mmap(0, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        linux_sys::mmap(
+            0,
+            stack_sz,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+            -1,
+            0,
+        )
     };
     if linux_sys::is_err(stack_mem) {
         linux_sys::exit_group(126);
@@ -544,7 +646,7 @@ pub unsafe extern "C" fn swc_exec_main(init_sp: *const u64) -> ! {
     push(0);
 
     // SAFETY: `start_pc`, `gsp`, `envp`, and `resolved_target` are valid.
-    unsafe { runtime::start(start_pc, gsp as u64, envp, resolved_target) }
+    unsafe { runtime::start(start_pc, gsp as u64, envp, resolved_target, require_vmm) }
 }
 
 // Freestanding `-nostdlib` builds on `aarch64-unknown-linux-musl` link against

@@ -4294,6 +4294,63 @@ impl Devices {
         Ok(Some((info, pixels)))
     }
 
+    /// Validates restored software branch-counter metadata against staged RAM
+    /// before committing live state (shared across snapshot restore and
+    /// in-place checkpoint rewind).
+    pub(crate) fn validate_swcount_in_ram<F>(
+        swcount_enabled: bool,
+        ram_len: usize,
+        shared: u64,
+        trace_flags: u32,
+        work_base: u64,
+        mut read_ram: F,
+    ) -> Result<(Option<u64>, u64)>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<()>,
+    {
+        if !swcount_enabled {
+            return Ok((None, 0));
+        }
+        if trace_flags & pv::TRACE_FLAG_SWCOUNT == 0 {
+            bail!(
+                "restored snapshot shared page lacks TRACE_FLAG_SWCOUNT for a \
+                 software-branch-counted machine"
+            );
+        }
+        let mut buf_b = [0u8; 8];
+        read_ram(shared + pv::SHARED_SWCOUNT_BUF, &mut buf_b)?;
+        let buf = u64::from_le_bytes(buf_b);
+        if buf == 0 || !buf.is_multiple_of(PAGE_SIZE as u64) {
+            bail!("restored snapshot has invalid swcount_buf GPA {buf:#x}");
+        }
+        let Some(off) = buf.checked_sub(RAM_BASE) else {
+            bail!("restored snapshot swcount_buf GPA {buf:#x} is below RAM_BASE");
+        };
+        if off
+            .checked_add(PAGE_SIZE as u64)
+            .is_none_or(|end| end > ram_len as u64)
+        {
+            bail!("restored snapshot swcount_buf GPA {buf:#x} exceeds guest RAM");
+        }
+        let mut flags_b = [0u8; 8];
+        read_ram(buf + pv::SWCOUNT_FLAGS, &mut flags_b)?;
+        if u64::from_le_bytes(flags_b) & pv::SWCOUNT_FLAG_ACTIVE == 0 {
+            bail!("restored snapshot swcount page lacks SWCOUNT_FLAG_ACTIVE");
+        }
+        let mut retired_b = [0u8; 8];
+        read_ram(buf + pv::SWCOUNT_RETIRED, &mut retired_b)?;
+        let retired = u64::from_le_bytes(retired_b);
+        if retired < work_base {
+            bail!(
+                "restored snapshot swcount retired branches ({retired}) is behind saved \
+                 work_base ({work_base})"
+            );
+        }
+        let mut target_b = [0u8; 8];
+        read_ram(buf + pv::SWCOUNT_TARGET, &mut target_b)?;
+        Ok((Some(buf), u64::from_le_bytes(target_b)))
+    }
+
     /// Reads `falsim_swcount_page.retired_branches` and advances `clock.now`
     /// by the newly retired branches (`PS_PER_BRANCH` ps per branch).
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code, reason = "ARM64 swcount runtime"))]
@@ -4304,17 +4361,10 @@ impl Devices {
         let buf = match self.swcount_buf {
             Some(addr) => addr,
             None => {
-                let Some(shared) = self.shared else {
-                    return Ok(0);
-                };
-                let mut raw = [0u8; 8];
-                self.ram_read(shared + pv::SHARED_SWCOUNT_BUF, &mut raw)?;
-                let addr = u64::from_le_bytes(raw);
-                if addr == 0 {
+                if self.shared.is_none() {
                     return Ok(0);
                 }
-                self.swcount_buf = Some(addr);
-                addr
+                bail!("software branch counting is enabled after setup without a valid swcount_buf");
             }
         };
         let mut raw = [0u8; 8];
@@ -4348,17 +4398,10 @@ impl Devices {
         let buf = match self.swcount_buf {
             Some(addr) => addr,
             None => {
-                let Some(shared) = self.shared else {
-                    return Ok(());
-                };
-                let mut raw = [0u8; 8];
-                self.ram_read(shared + pv::SHARED_SWCOUNT_BUF, &mut raw)?;
-                let addr = u64::from_le_bytes(raw);
-                if addr == 0 {
+                if self.shared.is_none() {
                     return Ok(());
                 }
-                self.swcount_buf = Some(addr);
-                addr
+                bail!("software branch counting is enabled after setup without a valid swcount_buf");
             }
         };
         let mut target = u64::MAX;

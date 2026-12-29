@@ -201,6 +201,8 @@ pub(crate) struct ValidatedSharedPage {
     pub(crate) net_rx_ring: Option<u64>,
     pub(crate) net_rx_slots: u32,
     pub(crate) trace_flags: u32,
+    pub(crate) swcount_buf: Option<u64>,
+    pub(crate) swcount_target: u64,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) pending: u32,
 }
@@ -1083,6 +1085,12 @@ impl Machine {
         page_of(self.dev.shared)
     }
 
+    /// The software branch counter page the monitor writes `target_branches`
+    /// and `flags` into directly.
+    fn swcount_page(&self) -> Option<Page> {
+        page_of(self.dev.swcount_buf)
+    }
+
     pub(crate) fn check_not_poisoned(&self) -> Result<()> {
         if let Some(reason) = &self.dev.poisoned {
             bail!("VM is poisoned after unrecoverable rollback failure: {reason}");
@@ -1160,6 +1168,7 @@ impl Machine {
         // intact for future checkpoints and rewinds.
         let mut written = self.checkpoints.since.clone();
         written.extend(self.shared_page());
+        written.extend(self.swcount_page());
 
         let t_copy = prof.then(std::time::Instant::now);
         let (pages, written, copied_pages) = if let Some(holder) = holder {
@@ -1455,14 +1464,14 @@ impl Machine {
     fn rewind_count(&mut self, id: CheckpointId, pages: &dyn Pages) -> Result<usize> {
         self.check_not_poisoned()?;
         self.can_rewind(id)?;
-        let target_shared = {
+        let (target_shared, target_branches) = {
             let target = self
                 .checkpoints
                 .taken
                 .get(&id)
                 .expect("checked live by can_rewind");
             self.validate_state(&target.cpu, &target.irqchips, &target.devices)?;
-            target.devices.shared
+            (target.devices.shared, target.devices.branches)
         };
         self.complete_pending_exit()?;
         let prof = crate::profile_stats::enabled();
@@ -1488,6 +1497,7 @@ impl Machine {
             id,
         );
         back.extend(self.shared_page());
+        back.extend(self.swcount_page());
         back.extend(page_of(target_shared));
         let rewritten = back.len();
         let target_line = self.checkpoints.tree.line(Some(id));
@@ -1526,7 +1536,7 @@ impl Machine {
         // mutating live RAM, so `apply_state` can run first and never needs an
         // O(dirty) backup allocation of overwritten guest RAM.
         let validated_shared = if let Some(shared) = target_shared {
-            let read_planned = |gpa: u64, dst: &mut [u8]| -> Result<()> {
+            let mut read_planned = |gpa: u64, dst: &mut [u8]| -> Result<()> {
                 let base_off = gpa
                     .checked_sub(RAM_BASE)
                     .context("checkpoint shared page address is outside guest RAM")?;
@@ -1586,6 +1596,15 @@ impl Machine {
             };
             let mut trace_flags_b = [0u8; 4];
             read_planned(shared + crate::pv::SHARED_TRACE_FLAGS, &mut trace_flags_b)?;
+            let trace_flags = u32::from_le_bytes(trace_flags_b);
+            let (swcount_buf, swcount_target) = crate::Devices::validate_swcount_in_ram(
+                self.dev.swcount_enabled,
+                self.dev.ram.len(),
+                shared,
+                trace_flags,
+                target_branches,
+                &mut read_planned,
+            )?;
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             let pending = {
                 let mut pending_b = [0u8; 4];
@@ -1595,7 +1614,9 @@ impl Machine {
             Some(ValidatedSharedPage {
                 net_rx_ring,
                 net_rx_slots,
-                trace_flags: u32::from_le_bytes(trace_flags_b),
+                trace_flags,
+                swcount_buf,
+                swcount_target,
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 pending,
             })
@@ -1770,6 +1791,10 @@ impl Machine {
         }
         let target_shared_page = page_of(target_shared);
         let current_shared_page = self.shared_page();
+        let current_swcount_page = self.swcount_page();
+        let target_swcount_page = validated_shared
+            .as_ref()
+            .and_then(|v| page_of(v.swcount_buf));
         let mut actually_rewritten = 0usize;
         let mut to_reprotect: Vec<usize> = Vec::new();
         for &(page, source) in &planned {
@@ -1817,6 +1842,8 @@ impl Machine {
                 && self.checkpoints.since.contains(&page)
                 && Some(page) != target_shared_page
                 && Some(page) != current_shared_page
+                && Some(page) != current_swcount_page
+                && Some(page) != target_swcount_page
             {
                 let cur = self.checkpoints.cold_streaks[p];
                 let should_reprotect = if cur == 0 {

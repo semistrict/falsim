@@ -357,27 +357,34 @@ swc_asm_svc:
 .globl swc_asm_ic_ivau
 swc_asm_ic_ivau:
     SAVE_CALLER_TO_DBI_STACK
-    str  x17, [sp, #176]
     mov  x0,  x15
     mov  x1,  x16
+    mov  x2,  x17
     bl   swc_slow_ic_ivau
+    str  x0,  [sp, #176]
     RESTORE_CALLER_AND_BR_X17
 
 .globl swc_asm_do_clone
 swc_asm_do_clone:
-    stp  x19, x20, [sp, #-48]!
+    stp  x19, x20, [sp, #-64]!
     stp  x21, x22, [sp, #16]
-    stp  x29, x30, [sp, #32]
+    stp  x23, x24, [sp, #32]
+    stp  x29, x30, [sp, #48]
 
     mov  x19, x5
     mov  x20, x1
     mov  x21, x6
+    mov  x22, x7
 
     ldr  x1,  [x19, #OFF_DBI_STACK_TOP]
     mov  x8,  #220
     svc  #0
 
     cbnz x0, .L_clone_parent
+
+    mov  x0,  x19
+    mov  x1,  x22
+    bl   swc_slow_clone_child_init
 
     mov  x15, x19
     add  sp,  x15, #OFF_INIT_REGS
@@ -390,25 +397,32 @@ swc_asm_do_clone:
     RESTORE_ALL_AND_BR_X17
 
 .L_clone_parent:
-    ldp  x29, x30, [sp, #32]
+    ldp  x29, x30, [sp, #48]
+    ldp  x23, x24, [sp, #32]
     ldp  x21, x22, [sp, #16]
-    ldp  x19, x20, [sp], #48
+    ldp  x19, x20, [sp], #64
     ret
 
 .globl swc_asm_do_clone3
 swc_asm_do_clone3:
-    stp  x19, x20, [sp, #-48]!
+    stp  x19, x20, [sp, #-64]!
     stp  x21, x22, [sp, #16]
-    stp  x29, x30, [sp, #32]
+    stp  x23, x24, [sp, #32]
+    stp  x29, x30, [sp, #48]
 
     mov  x19, x3
     mov  x20, x2
     mov  x21, x4
+    mov  x22, x5
 
     mov  x8,  #435
     svc  #0
 
     cbnz x0, .L_clone3_parent
+
+    mov  x0,  x19
+    mov  x1,  x22
+    bl   swc_slow_clone_child_init
 
     mov  x15, x19
     add  sp,  x15, #OFF_INIT_REGS
@@ -421,9 +435,32 @@ swc_asm_do_clone3:
     RESTORE_ALL_AND_BR_X17
 
 .L_clone3_parent:
-    ldp  x29, x30, [sp, #32]
+    ldp  x29, x30, [sp, #48]
+    ldp  x23, x24, [sp, #32]
     ldp  x21, x22, [sp, #16]
-    ldp  x19, x20, [sp], #48
+    ldp  x19, x20, [sp], #64
+    ret
+
+/* Fault-aware byte copy `swc_asm_safe_copy(dst, src, len) -> 0 | -EFAULT`.
+ * If SIGSEGV/SIGBUS fires on load or store, `swc_signal_handler` redirects
+ * PC to `swc_safe_copy_fault` which returns -14 (`EFAULT`). */
+.globl swc_asm_safe_copy
+.globl swc_safe_copy_start
+.globl swc_safe_copy_end
+.globl swc_safe_copy_fault
+swc_asm_safe_copy:
+    cbz  x2, .L_safe_copy_ok
+swc_safe_copy_start:
+    ldrb w3, [x1], #1
+    strb w3, [x0], #1
+swc_safe_copy_end:
+    subs x2, x2, #1
+    b.ne swc_safe_copy_start
+.L_safe_copy_ok:
+    mov  w0, #0
+    ret
+swc_safe_copy_fault:
+    mov  w0, #-14
     ret
 
 .globl swc_asm_enter_sig_handler
@@ -497,6 +534,7 @@ unsafe extern "C" {
         ctid: u64,
         child_tls: *mut SwcTls,
         shadow_resume_pc: u64,
+        is_private_vm: u64,
     ) -> i64;
     pub(crate) fn swc_asm_do_clone3(
         cl_args: *const CloneArgs,
@@ -504,7 +542,12 @@ unsafe extern "C" {
         guest_child_sp: u64,
         child_tls: *mut SwcTls,
         shadow_resume_pc: u64,
+        is_private_vm: u64,
     ) -> i64;
+    pub(crate) fn swc_asm_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> i32;
+    pub(crate) static swc_safe_copy_start: u8;
+    pub(crate) static swc_safe_copy_end: u8;
+    pub(crate) static swc_safe_copy_fault: u8;
     // Reference SwcRegs so clippy sees it used across the FFI boundary.
     #[allow(dead_code, reason = "exported from runtime.rs and called by swc_asm_svc")]
     pub(crate) fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u64;

@@ -890,12 +890,16 @@ impl Machine {
         // kernel named then, which must be one this monitor speaks.
         self.dev.net_rx_ring = None;
         self.dev.net_rx_slots = 0;
+        self.dev.swcount_buf = None;
+        self.dev.swcount_target_written = 0;
         let mut trace_flags = 0u32;
         let mut shared_pending = 0u32;
         if let Some(shared) = self.dev.shared {
             if let Some(vs) = validated_shared {
                 self.dev.net_rx_ring = vs.net_rx_ring;
                 self.dev.net_rx_slots = vs.net_rx_slots;
+                self.dev.swcount_buf = vs.swcount_buf;
+                self.dev.swcount_target_written = vs.swcount_target;
                 trace_flags = vs.trace_flags;
                 shared_pending = vs.pending;
             } else {

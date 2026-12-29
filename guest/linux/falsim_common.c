@@ -77,7 +77,9 @@ struct falsim_shared falsim_shared __aligned(PAGE_SIZE);
 static u8 falsim_buf[FALSIM_RECORD_MAX] __aligned(PAGE_SIZE);
 u8 falsim_io_buf[FALSIM_IO_BUF_SIZE] __aligned(PAGE_SIZE);
 struct falsim_syscall_cov falsim_syscall_cov __aligned(PAGE_SIZE);
+#ifdef CONFIG_ARM64
 static struct falsim_swcount_page falsim_swcount_page __aligned(PAGE_SIZE);
+#endif
 
 /* Set once the platform is initialized, and read where tracing is off. */
 bool falsim_running __ro_after_init;
@@ -1754,6 +1756,9 @@ static void falsim_probe_exec(void *data, struct task_struct *p,
 	static char args[1024];
 	struct mm_struct *mm = p->mm;
 	size_t len = 0;
+	const char *filename = bprm->filename;
+	const char *emit_args = args;
+	size_t emit_len = 0;
 
 	/*
 	 * The arguments sit on the new stack, written moments ago by exec, so
@@ -1765,9 +1770,47 @@ static void falsim_probe_exec(void *data, struct task_struct *p,
 					   len))
 			len = 0;
 	}
+	emit_len = len;
+
+#ifdef CONFIG_ARM64
+	/*
+	 * Unwrap /dev/.falsim-swcount --vmm --exec <path> <argv0...> (or
+	 * --vmm --exec-fd <fd> <path> <argv0...>) so FALSIM_EV_EXEC records
+	 * the real guest executable and argv rather than the wrapper.
+	 */
+	if ((falsim_shared.trace_flags & FALSIM_TRACE_FLAG_SWCOUNT) &&
+	    strcmp(filename, "/dev/.falsim-swcount") == 0 && len > 0) {
+		size_t pos = 0;
+		const char *tok[5] = { NULL };
+		size_t tok_end[5] = { 0 };
+		int ntok = 0;
+
+		while (pos < len && ntok < 5) {
+			const char *nul = memchr(args + pos, '\0', len - pos);
+
+			if (!nul)
+				break;
+			tok[ntok] = args + pos;
+			pos = (size_t)(nul - args) + 1;
+			tok_end[ntok] = pos;
+			ntok++;
+		}
+		if (ntok >= 3 && strcmp(tok[1], "--vmm") == 0 &&
+		    strcmp(tok[2], "--exec") == 0 && ntok >= 4) {
+			filename = tok[3];
+			emit_args = args + tok_end[3];
+			emit_len = len - tok_end[3];
+		} else if (ntok >= 4 && strcmp(tok[1], "--vmm") == 0 &&
+			   strcmp(tok[2], "--exec-fd") == 0 && ntok >= 5) {
+			filename = tok[4];
+			emit_args = args + tok_end[4];
+			emit_len = len - tok_end[4];
+		}
+	}
+#endif
 
 	falsim_emit(FALSIM_EV_EXEC, 0, p->tgid, p->pid, old_pid,
-		    bprm->filename, strlen(bprm->filename) + 1, args, len);
+		    filename, strlen(filename) + 1, emit_args, emit_len);
 	falsim_go_on_exec(p, bprm);
 }
 
@@ -3053,6 +3096,7 @@ static const struct file_operations falsim_mark_fops = {
 	.write	= falsim_mark_write,
 };
 
+#ifdef CONFIG_ARM64
 static ssize_t falsim_swcount_read(struct file *file, char __user *buf,
 				   size_t count, loff_t *ppos)
 {
@@ -3093,6 +3137,7 @@ static const struct file_operations falsim_swcount_fops = {
 	.mmap		= falsim_swcount_mmap,
 	.llseek		= noop_llseek,
 };
+#endif
 
 static struct miscdevice falsim_devices[] = {
 	{ MISC_DYNAMIC_MINOR, "falsim-stdout", &falsim_stdout_fops,
@@ -3100,9 +3145,11 @@ static struct miscdevice falsim_devices[] = {
 	{ MISC_DYNAMIC_MINOR, "falsim-stderr", &falsim_stderr_fops,
 	  .mode = 0666 },
 	{ MISC_DYNAMIC_MINOR, "falsim", &falsim_mark_fops, .mode = 0666 },
+	{ MISC_DYNAMIC_MINOR, "sysgenid", &falsim_sysgenid_fops, .mode = 0444 },
+#ifdef CONFIG_ARM64
 	{ MISC_DYNAMIC_MINOR, "falsim-swcount", &falsim_swcount_fops,
 	  .mode = 0666 },
-	{ MISC_DYNAMIC_MINOR, "sysgenid", &falsim_sysgenid_fops, .mode = 0444 },
+#endif
 };
 
 /*

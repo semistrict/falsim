@@ -191,14 +191,70 @@ def check_cc1(tmp_path):
     print(f"PASS: gcc cc1 -O2 bit-identical asm (branches={st['branches']}, blocks={st['blocks']})")
 
 
+def check_edge_cases(tmp_path):
+    bin_path = tmp_path / "edge_cases"
+    run_cmd(["gcc", "-O2", "-pthread", str(TEST_DIR / "edge_cases.c"), "-o", str(bin_path)])
+    for interval in (0, 17):
+        env = {
+            **os.environ,
+            "SWC_REWRAP_EXEC": "1",
+            "SWC_MODE": "cond",
+            "SWC_PREEMPT_EVERY": str(interval),
+            "SWC_STATS": "1",
+        }
+        out, _ = run_cmd([str(SWC_BIN), str(bin_path)], env=env)
+        text = out.decode(errors="replace").strip()
+        if text != "EDGE_CASES_OK":
+            raise AssertionError(f"edge_cases unexpected output at interval={interval}: {text!r}")
+    print("PASS: edge_cases (EFAULT, execveat memfd/NOFOLLOW/bad-interp, SA_ONSTACK, custom-stack clone, ic ivau, TLS reclaim)")
+
+
+def check_llsc_retry_determinism(tmp_path):
+    bin_path = tmp_path / "llsc_det"
+    run_cmd(["gcc", "-O2", str(TEST_DIR / "llsc_det.c"), "-o", str(bin_path)])
+    baseline = None
+    for retries in (0, 5):
+        env = {
+            **os.environ,
+            "SWC_MODE": "cond",
+            "SWC_PREEMPT_EVERY": "0",
+            "SWC_STATS": "1",
+        }
+        out, err = run_cmd([str(SWC_BIN), str(bin_path), str(retries)], env=env)
+        text = out.decode(errors="replace").strip()
+        if text != "LLSC_DET_OK 2000 2000":
+            raise AssertionError(f"llsc_det unexpected output for retries={retries}: {text!r}")
+        st = parse_stats(err)
+        if baseline is None:
+            baseline = st
+        else:
+            if st["branches"] != baseline["branches"]:
+                raise AssertionError(
+                    f"llsc_det branch drift across retries=0 vs {retries}: "
+                    f"{baseline['branches']} vs {st['branches']}"
+                )
+            if st["blocks"] != baseline["blocks"]:
+                raise AssertionError(
+                    f"llsc_det block-count drift across retries=0 vs {retries}: "
+                    f"{baseline['blocks']} vs {st['blocks']}"
+                )
+    print(
+        f"PASS: llsc_det retry determinism (branches={baseline['branches']}, "
+        f"blocks={baseline['blocks']}, retries=0 vs 5)"
+    )
+
+
 def main():
     if not SWC_BIN.is_file():
         print(f"missing binary: {SWC_BIN}", file=sys.stderr)
         sys.exit(1)
-    check_softfloat_binary()
+    if os.environ.get("SWC_SKIP_SOFTFLOAT") != "1":
+        check_softfloat_binary()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         check_mt_stress(tmp_path)
+        check_edge_cases(tmp_path)
+        check_llsc_retry_determinism(tmp_path)
         check_determinism_and_zero_skid(tmp_path)
         check_cc1(tmp_path)
     print("ALL VERIFICATION CHECKS PASSED")

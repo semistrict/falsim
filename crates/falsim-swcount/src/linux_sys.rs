@@ -16,8 +16,11 @@ pub const SYS_EXIT: i64 = 93;
 pub const SYS_EXIT_GROUP: i64 = 94;
 pub const SYS_CLOCK_GETTIME: i64 = 113;
 pub const SYS_SCHED_YIELD: i64 = 124;
+pub const SYS_TGKILL: i64 = 131;
 pub const SYS_RT_SIGACTION: i64 = 134;
 pub const SYS_PRCTL: i64 = 167;
+pub const SYS_GETPID: i64 = 172;
+pub const SYS_GETTID: i64 = 178;
 pub const SYS_MUNMAP: i64 = 215;
 pub const SYS_MREMAP: i64 = 216;
 pub const SYS_CLONE: i64 = 220;
@@ -29,18 +32,26 @@ pub const SYS_CLONE3: i64 = 435;
 pub const SYS_CLOSE_RANGE: i64 = 436;
 
 pub const AT_FDCWD: i32 = -100;
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 pub const AT_EMPTY_PATH: i32 = 0x1000;
 pub const O_RDONLY: i32 = 0;
 pub const O_RDWR: i32 = 2;
+pub const O_NOFOLLOW: i32 = 0o100000;
 pub const O_CLOEXEC: i32 = 0x80000;
+pub const F_DUPFD: i32 = 0;
+pub const F_SETFD: i32 = 2;
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const X_OK: i32 = 1;
 pub const PR_SET_NAME: u64 = 15;
 
 pub const ENOENT: i64 = -2;
+pub const ESRCH: i64 = -3;
 pub const ENOEXEC: i64 = -8;
 pub const EACCES: i64 = -13;
+pub const EFAULT: i64 = -14;
 pub const EISDIR: i64 = -21;
+pub const EINVAL: i64 = -22;
+pub const EMFILE: i64 = -24;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -55,6 +66,7 @@ pub const MAP_SHARED: i32 = 0x01;
 pub const MAP_PRIVATE: i32 = 0x02;
 pub const MAP_FIXED: i32 = 0x10;
 pub const MAP_ANONYMOUS: i32 = 0x20;
+pub const MAP_NORESERVE: i32 = 0x4000;
 
 pub const CLONE_VM: u64 = 0x0000_0100;
 
@@ -377,6 +389,24 @@ pub fn clock_gettime(clk: i32) -> Timespec {
         )
     };
     ts
+}
+
+#[inline]
+pub fn gettid() -> i32 {
+    // SAFETY: `gettid(2)` takes no arguments and cannot fail.
+    unsafe { syscall6(SYS_GETTID, 0, 0, 0, 0, 0, 0) as i32 }
+}
+
+#[inline]
+pub fn getpid() -> i32 {
+    // SAFETY: `getpid(2)` takes no arguments and cannot fail.
+    unsafe { syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0) as i32 }
+}
+
+#[inline]
+pub fn tgkill(pid: i32, tid: i32, sig: i32) -> i64 {
+    // SAFETY: `tgkill(2)` takes integer arguments only.
+    unsafe { syscall6(SYS_TGKILL, pid as u64, tid as u64, sig as u64, 0, 0, 0) }
 }
 
 #[inline]

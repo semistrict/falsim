@@ -178,8 +178,8 @@ pub const fn classify_gpr(insn: u32) -> GprInfo {
         if (insn & 0x3F00_0000) == 0x0800_0000 {
             g.rn = GprMode::Read;
             g.rn_is_sp = true;
-            if (insn & 0xBFE0_7C00) == 0x0820_7C00 {
-                // CASP
+            if (insn & 0xBFA0_7C00) == 0x0820_7C00 {
+                // CASP / CASPA / CASPL / CASPAL (L = bit 22, o0 = bit 15)
                 g.rm = GprMode::ReadWritePair;
                 g.rd = GprMode::ReadPair;
                 return g;
@@ -423,7 +423,7 @@ pub const fn may_touch_15_or_18(insn: u32) -> bool {
         || r2 == 18
         || r3 == 15
         || r3 == 18
-        || (insn & 0x3F60_0000) == 0x0820_0000
+        || (insn & 0xBFA0_7C00) == 0x0820_7C00
 }
 
 /// Inspect whether `insn` reads/writes reserved registers `x18`/`x15`.
@@ -506,6 +506,16 @@ mod tests {
                 (r18, w18, r15, w15),
                 "mismatch for {name} (0x{insn:08x}): info={info:?}"
             );
+        }
+        // CASP / CASPA / CASPL / CASPAL x14, x15, x18, x19, [x0]
+        for (l_bit, o0_bit) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+            let casp = 0x4820_7C00 | (l_bit << 22) | (14 << 16) | (o0_bit << 15) | 18;
+            assert!(may_touch_15_or_18(casp));
+            let info = classify_gpr(casp);
+            assert_eq!(info.rm, GprMode::ReadWritePair);
+            assert_eq!(info.rd, GprMode::ReadPair);
+            let u = reserved_usage(casp, &info);
+            assert!(u.reads_15 && u.writes_15 && u.reads_18 && !u.writes_18);
         }
     }
 }

@@ -43,7 +43,9 @@ const LIBVOIDSTAR_SRC: &str = "/falsim/lib/libvoidstar.so";
 /// ARM64 software branch-counter rewriter bundled in the initramfs and staged
 /// into `/dev/.falsim-swcount` (shared across chroots) when `/dev/falsim-swcount`
 /// reports `SWCOUNT_FLAG_ACTIVE`.
+#[cfg(target_arch = "aarch64")]
 const SWCOUNT_DEVICE: &str = "/dev/falsim-swcount";
+#[cfg(target_arch = "aarch64")]
 const SWCOUNT_SRC: &str = "/falsim/tools/falsim-swcount";
 const SWCOUNT_DEV_BIN: &str = "/dev/.falsim-swcount";
 
@@ -308,12 +310,18 @@ fn run() -> Result<()> {
 /// Checks `/dev/falsim-swcount` for `SWCOUNT_FLAG_ACTIVE` and, when enabled,
 /// copies the bundled static rewriter to `/dev/.falsim-swcount` so every chroot
 /// and child `execve` can reach it regardless of rootfs layout.
+#[cfg(target_arch = "aarch64")]
 fn setup_swcount() -> Result<bool> {
-    let Ok(bytes) = fs::read(SWCOUNT_DEVICE) else {
-        return Ok(false);
+    let bytes = match fs::read(SWCOUNT_DEVICE) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("reading {SWCOUNT_DEVICE}: {e}")),
     };
     if bytes.len() < 32 {
-        return Ok(false);
+        return Err(format!(
+            "short read from {SWCOUNT_DEVICE} ({} bytes, expected 32)",
+            bytes.len()
+        ));
     }
     let flags = u64::from_le_bytes([
         bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
@@ -330,6 +338,11 @@ fn setup_swcount() -> Result<bool> {
         .map_err(|e| format!("staging {SWCOUNT_DEV_BIN}: {e}"))?;
     chmod(SWCOUNT_DEV_BIN, 0o555)?;
     Ok(true)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn setup_swcount() -> Result<bool> {
+    Ok(false)
 }
 
 /// Runs the job to its end, then reports its outputs and its status.
@@ -434,9 +447,11 @@ fn boot(program: &str, job: &Job, root: &str, swcount_active: bool) -> Result<()
             let envp: [*const libc::c_char; 1] = [std::ptr::null()];
             if swcount_active {
                 let swc_c = CString::new(SWCOUNT_DEV_BIN).map_err(|e| e.to_string())?;
+                let vmm_c = CString::new("--vmm").map_err(|e| e.to_string())?;
                 let flag_c = CString::new("--exec").map_err(|e| e.to_string())?;
                 let argv = [
                     swc_c.as_ptr(),
+                    vmm_c.as_ptr(),
                     flag_c.as_ptr(),
                     program_c.as_ptr(),
                     program_c.as_ptr(),
@@ -811,7 +826,7 @@ fn spawn_and_reap(job: &Job, root: &str, swcount_active: bool) -> Result<i32> {
 
     let mut cmd = if swcount_active {
         let mut c = Command::new(SWCOUNT_DEV_BIN);
-        c.arg("--exec").arg(&program).args(&job.argv);
+        c.arg("--vmm").arg("--exec").arg(&program).args(&job.argv);
         c
     } else {
         let mut c = Command::new(&program);

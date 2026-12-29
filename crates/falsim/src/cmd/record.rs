@@ -284,7 +284,7 @@ pub(crate) struct CheckArgs {
 
 /// The options of `falsim check` that say what job to record and how,
 /// which a run recorded already has fixed: refused beside --run.
-const RUN_FIXES: [&str; 27] = [
+const RUN_FIXES: [&str; 28] = [
     "installable",
     "layers",
     "root",
@@ -304,6 +304,7 @@ const RUN_FIXES: [&str; 27] = [
     "schedule",
     "cpu",
     "clock",
+    "swcount",
     "preempt",
     "mem",
     "cores",
@@ -2072,14 +2073,18 @@ fn resolve_clock(
     home: &Home,
     guest: &Guest,
     arg: ClockArg,
-    swcount: SwcountArg,
+    swcount: Option<SwcountArg>,
 ) -> Result<falsim_vmm::ClockSource> {
     let pref = match arg {
         ClockArg::Auto => falsim_core::pmu::ClockPreference::Auto,
         ClockArg::Exits => falsim_core::pmu::ClockPreference::Exits,
         ClockArg::Branches => falsim_core::pmu::ClockPreference::Branches,
     };
-    let (clock, warning) = falsim_core::pmu::resolve_clock(home, guest, pref, swcount.into())?;
+    let sw_mode = match swcount {
+        Some(s) => s.into(),
+        None => falsim_core::pmu::SwcountMode::from_env()?.unwrap_or_default(),
+    };
+    let (clock, warning) = falsim_core::pmu::resolve_clock(home, guest, pref, sw_mode)?;
     if let Some(warning) = warning {
         eprintln!("{} {warning}", color::stderr().prefix());
     }
@@ -2217,13 +2222,14 @@ pub(crate) struct MachineArgs {
     /// counting when enabled (`--swcount auto`), else exit time.
     #[arg(long, value_enum, default_value_t = ClockArg::Auto)]
     clock: ClockArg,
-    /// ARM64 software branch counting (`auto`, `on`, or `off`).
+    /// ARM64 software branch counting (`auto`, `on`, or `off`; defaults to
+    /// `FALSIM_SWCOUNT` or `auto`).
     ///
     /// `auto` enables software branch counting on ARM64 hosts without guest
     /// branch PMU (macOS Apple Silicon HVF, Linux ARM64 KVM) and stays off on
     /// x86_64. Pass `off` to skip binary rewriting and use exit time.
-    #[arg(long, value_enum, env = "FALSIM_SWCOUNT", default_value_t = SwcountArg::Auto)]
-    swcount: SwcountArg,
+    #[arg(long, value_enum)]
+    swcount: Option<SwcountArg>,
     /// Preempt computing threads at reproducible user branch boundaries.
     /// Needs an exact branch counter (hardware PMU or ARM64 `--swcount`) and
     /// the Falsim guest kernel.

@@ -827,23 +827,31 @@ impl Machine {
         self.vcpu.set_vtimer_mask(true)?;
 
         let d = devices;
-        self.dev.clock = Clock {
-            now: d.now,
-            deadline: d.deadline,
-            quantum: self.config.quantum,
-        };
-        self.dev.shared = d.shared;
-        self.dev.net_rx_ring = None;
-        self.dev.net_rx_slots = 0;
+        let mut net_rx_ring = None;
+        let mut net_rx_slots = 0u32;
         let mut trace_flags = 0u32;
-        if let Some(shared) = self.dev.shared {
+        let mut swcount_buf = None;
+        let mut swcount_target = 0u64;
+        if let Some(shared) = d.shared {
             if let Some(vs) = validated_shared {
-                self.dev.net_rx_ring = vs.net_rx_ring;
-                self.dev.net_rx_slots = vs.net_rx_slots;
+                net_rx_ring = vs.net_rx_ring;
+                net_rx_slots = vs.net_rx_slots;
                 trace_flags = vs.trace_flags;
+                swcount_buf = vs.swcount_buf;
+                swcount_target = vs.swcount_target;
             } else {
                 crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
                 trace_flags = self.dev.guest_trace_flags(shared)?;
+                let (buf, target) = crate::Devices::validate_swcount_in_ram(
+                    self.dev.swcount_enabled,
+                    self.dev.ram.len(),
+                    shared,
+                    trace_flags,
+                    d.branches,
+                    |gpa, dst| self.dev.ram_read(gpa, dst),
+                )?;
+                swcount_buf = buf;
+                swcount_target = target;
                 if self.config.net.is_some() {
                     let mut ring_b = [0u8; 8];
                     let mut slots_b = [0u8; 4];
@@ -854,12 +862,20 @@ impl Machine {
                     let ring = u64::from_le_bytes(ring_b);
                     let slots = u32::from_le_bytes(slots_b);
                     if ring != 0 && (1..=crate::pv::NET_RX_SLOTS_MAX).contains(&slots) {
-                        self.dev.net_rx_ring = Some(ring);
-                        self.dev.net_rx_slots = slots;
+                        net_rx_ring = Some(ring);
+                        net_rx_slots = slots;
                     }
                 }
             }
         }
+        self.dev.clock = Clock {
+            now: d.now,
+            deadline: d.deadline,
+            quantum: self.config.quantum,
+        };
+        self.dev.shared = d.shared;
+        self.dev.net_rx_ring = net_rx_ring;
+        self.dev.net_rx_slots = net_rx_slots;
         self.dev.epoch = d.epoch;
         self.dev.step = d.step;
         self.dev.stop = None;
@@ -1119,8 +1135,8 @@ impl Machine {
         self.passing_breakpoint = false;
         self.watching_step = None;
         self.work_base = d.branches;
-        self.dev.swcount_buf = None;
-        self.dev.swcount_target_written = 0;
+        self.dev.swcount_buf = swcount_buf;
+        self.dev.swcount_target_written = swcount_target;
         Ok(())
     }
 }

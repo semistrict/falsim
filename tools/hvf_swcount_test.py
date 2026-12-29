@@ -273,7 +273,6 @@ async def test_cluster_sdk_swcount(
             str(snap_path),
             name="hvf-swcount-reopen",
             keyframes=True,
-            swcount="auto",
             falsim_bin=falsim_bin,
         ) as c2:
             await c2.advance(ms=20)

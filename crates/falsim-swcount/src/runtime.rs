@@ -3,7 +3,7 @@
 use core::arch::asm;
 use core::mem::{MaybeUninit, offset_of};
 use core::ptr;
-use core::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::aarch64_gpr::{
     GprInfo, GprMode, ReservedUsage, classify_gpr, may_touch_15_or_18, reserved_usage,
@@ -13,8 +13,10 @@ use crate::encode::{
     block_hash_pc, branch_insn_offset, ind_hash_pc, patch_branch_insn, sext,
 };
 use crate::linux_sys::{
-    self, AT_EMPTY_PATH, AT_FDCWD, CLOCK_MONOTONIC, CLONE_VM, CloneArgs, EACCES, EISDIR, ENOEXEC,
-    F_DUPFD_CLOEXEC, KernelSigaction, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CLOEXEC, O_RDONLY,
+    self, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, CLOCK_MONOTONIC, CLONE_VM, CloneArgs,
+    EACCES, EFAULT, EISDIR, EMFILE, ENOEXEC, ESRCH, F_DUPFD_CLOEXEC, F_SETFD,
+    KernelSigaction, MAP_ANONYMOUS, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, O_CLOEXEC, O_NOFOLLOW,
+    O_RDONLY,
     O_RDWR, PROT_EXEC, PROT_READ, PROT_WRITE, S_IFDIR, S_IFMT, S_IFREG, SA_NODEFER, SA_ONSTACK,
     SA_RESETHAND, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIG_DFL, SIG_IGN, SYS_CLONE, SYS_CLONE3,
     SYS_CLOSE, SYS_CLOSE_RANGE, SYS_DUP3, SYS_EXECVE, SYS_EXECVEAT, SYS_EXIT, SYS_EXIT_GROUP,
@@ -211,6 +213,10 @@ pub struct SwcTls {
     pub exact_len: u32,              // +1136
     pub in_exact: u32,               // +1140
     pub scratch_x11: u64,            // +1144 (CASP base-reg spill)
+    pub scratch_extra: [u64; 4],     // +1152 (x10, x9, x8, x7 CASP spill slots)
+    pub tid: AtomicI32,              // +1184 (kernel thread ID for signal/reclaim)
+    pub exited: AtomicU32,           // +1188 (1 once thread enters SYS_EXIT)
+    pub deferred_sig: AtomicU32,     // +1192 (async signal deferred while holding g.lock)
 }
 
 // Compile-time verification of offsets shared with trampolines.rs and emitted code.
@@ -248,12 +254,14 @@ const _: () = {
 #[repr(C)]
 pub struct SwcGlobal {
     lock: AtomicU32,
+    lock_owner_tid: AtomicI32,
     mode: Mode,
     ras_mode: RasMode,
     ic_mode: IcMode,
     preempt_every: u64,
     print_stats: bool,
     stats_detail: bool,
+    require_vmm: bool,
 
     code_base: *mut u8,
     code_cap: usize,
@@ -266,6 +274,7 @@ pub struct SwcGlobal {
     shared_chain_pc: u64,
     inv_seq: AtomicU64,
     inv_depth: u32,
+    icache_line_size: u64,
 
     block_map: *mut BlockEntry,
     block_count: usize,
@@ -281,15 +290,17 @@ pub struct SwcGlobal {
     pnode_used: u32,
 
     guest_sa: [KernelSigaction; 65],
+    guest_sa_init: [u8; 65],
     exec_path: [u8; 512],
     exec_path_len: usize,
     self_path: [u8; 512],
     self_path_len: usize,
     shared_page: *mut SwcSharedPage,
-    swc_fd: i32,
+    swc_fd: AtomicI32,
     rewrap_exec: bool,
 
     tls_head: *mut SwcTls,
+    live_threads: AtomicU64,
 
     blocks_compiled: u64,
     insns_translated: u64,
@@ -350,7 +361,7 @@ fn read_ctr_el0() -> u64 {
 }
 
 #[inline]
-fn global_lock(g: &SwcGlobal) {
+fn global_lock_with_tid(g: &SwcGlobal, tid: i32) {
     let mut spins = 0u32;
     while g
         .lock
@@ -368,12 +379,29 @@ fn global_lock(g: &SwcGlobal) {
             linux_sys::sched_yield();
         }
     }
+    if tid != 0 {
+        g.lock_owner_tid.store(tid, Ordering::Release);
+    }
 }
 
 #[inline]
-fn global_unlock(g: &SwcGlobal) {
+fn global_unlock_with_tls(g: &SwcGlobal, tls: *mut SwcTls) {
+    g.lock_owner_tid.store(0, Ordering::Release);
     g.lock.store(0, Ordering::Release);
+    if !tls.is_null() {
+        // SAFETY: `tls` is valid for the calling thread.
+        let sig = unsafe { (*tls).deferred_sig.swap(0, Ordering::AcqRel) };
+        if sig != 0 {
+            // SAFETY: `tls` is valid for the calling thread.
+            // SAFETY: `tls` is valid for the calling thread.
+    let tid = unsafe { (*tls).tid.load(Ordering::Acquire) };
+            if tid > 0 {
+                let _ = linux_sys::tgkill(linux_sys::getpid(), tid, sig as i32);
+            }
+        }
+    }
 }
+
 
 fn flush_icache_ranges(r1_start: u64, r1_len: usize, r2_start: u64, r2_len: usize) {
     let ctr = read_ctr_el0();
@@ -782,19 +810,61 @@ fn clear_all_ras_matching(g: &SwcGlobal, clear_all: bool, lo_orig: u64, hi_orig:
 
 fn flush_cache_locked(g: &mut SwcGlobal) {
     inv_seq_begin(g);
-    g.chunk_idx = 0;
-    g.hot_pos = g.shared_stubs_end;
-    g.cold_pos = 0;
+    // When more than one thread may still be executing translated code in the
+    // existing arena, allocate a fresh RWX arena instead of reusing bytes that
+    // live threads or pending patch sites could still reach.
+    if g.live_threads.load(Ordering::Acquire) > 1 {
+        // SAFETY: Anonymous RWX allocation for a new shadow code-cache generation.
+        let fresh = unsafe {
+            linux_sys::mmap(
+                0,
+                SWC_CODE_CACHE_SIZE,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if !linux_sys::is_err(fresh) {
+            g.code_base = fresh as *mut u8;
+            g.code_cap = SWC_CODE_CACHE_SIZE;
+            g.chunk_idx = 0;
+            g.hot_pos = 0;
+            g.cold_pos = 0;
+            emit_shared_indirect_stubs(g);
+        } else {
+            g.chunk_idx = 0;
+            g.hot_pos = g.shared_stubs_end;
+            g.cold_pos = 0;
+        }
+    } else {
+        g.chunk_idx = 0;
+        g.hot_pos = g.shared_stubs_end;
+        g.cold_pos = 0;
+    }
     g.block_count = 0;
     g.page_count = 0;
     g.edge_used = 0;
     g.pnode_used = 0;
 
-    // SAFETY: `block_map`, `page_map`, and `page_bitmap` are mmap'd to their respective sizes.
+    // Atomically clear `orig_pc` and `shadow_indirect_pc` in `block_map` so
+    // lock-free readers never race with non-atomic zeroing.
+    // SAFETY: `block_map`, `page_map`, and `page_bitmap` are valid for their capacities.
     unsafe {
-        ptr::write_bytes(g.block_map, 0, SWC_BLOCK_MAP_SIZE);
+        for i in 0..SWC_BLOCK_MAP_SIZE {
+            let ent = g.block_map.add(i);
+            (&*(&raw const (*ent).shadow_indirect_pc).cast::<AtomicU64>())
+                .store(0, Ordering::Relaxed);
+            (&*(&raw const (*ent).orig_pc).cast::<AtomicU64>()).store(0, Ordering::Relaxed);
+            (*ent).orig_len = 0;
+            (*ent).shadow_len = 0;
+            (*ent).incoming_head = 0;
+            (*ent).inline_mask = 0;
+        }
         ptr::write_bytes(g.page_map, 0, SWC_PAGE_MAP_SIZE);
-        ptr::write_bytes(g.page_bitmap.cast::<u8>(), 0, SWC_PAGE_BITMAP_SIZE);
+        for i in 0..SWC_PAGE_BITMAP_SIZE {
+            (*g.page_bitmap.add(i)).store(0, Ordering::Relaxed);
+        }
     }
 
     let sig_ret = trampolines::swc_asm_sig_return_tramp as *const () as usize as u64;
@@ -802,8 +872,10 @@ fn flush_cache_locked(g: &mut SwcGlobal) {
     // SAFETY: `idx < SWC_BLOCK_MAP_SIZE`.
     unsafe {
         let ent = g.block_map.add(idx);
-        (*ent).orig_pc = SWC_SIG_RETURN_SENTINEL;
-        (*ent).shadow_indirect_pc = sig_ret;
+        (&*(&raw const (*ent).orig_pc).cast::<AtomicU64>())
+            .store(SWC_SIG_RETURN_SENTINEL, Ordering::Relaxed);
+        (&*(&raw const (*ent).shadow_indirect_pc).cast::<AtomicU64>())
+            .store(sig_ret, Ordering::Release);
     }
     g.block_count = 1;
 
@@ -833,7 +905,7 @@ fn block_map_insert(g: &mut SwcGlobal, orig_pc: u64) -> (*mut BlockEntry, u32) {
         // SAFETY: `cur < SWC_BLOCK_MAP_SIZE`.
         let ent = unsafe { g.block_map.add(cur) };
         // SAFETY: `ent` is valid under `global_lock`.
-        let key = unsafe { (*ent).orig_pc };
+        let key = unsafe { (&*(&raw const (*ent).orig_pc).cast::<AtomicU64>()).load(Ordering::Relaxed) };
         if key == SWC_TOMBSTONE {
             if first_tomb.is_none() {
                 first_tomb = Some((ent, cur));
@@ -851,16 +923,16 @@ fn block_map_insert(g: &mut SwcGlobal, orig_pc: u64) -> (*mut BlockEntry, u32) {
             } else {
                 (ent, cur)
             };
-            // SAFETY: `slot` is valid and uniquely held under `global_lock`.
+            // SAFETY: `slot` is valid; atomic stores avoid data races with lock-free readers.
             unsafe {
-                *slot = BlockEntry {
-                    orig_pc,
-                    shadow_indirect_pc: 0,
-                    orig_len: 0,
-                    shadow_len: 0,
-                    incoming_head: 0,
-                    inline_mask: 0,
-                };
+                (&*(&raw const (*slot).shadow_indirect_pc).cast::<AtomicU64>())
+                    .store(0, Ordering::Relaxed);
+                (&*(&raw const (*slot).orig_pc).cast::<AtomicU64>())
+                    .store(orig_pc, Ordering::Relaxed);
+                (*slot).orig_len = 0;
+                (*slot).shadow_len = 0;
+                (*slot).incoming_head = 0;
+                (*slot).inline_mask = 0;
             }
             return (slot, slot_idx as u32);
         }
@@ -870,16 +942,158 @@ fn block_map_insert(g: &mut SwcGlobal, orig_pc: u64) -> (*mut BlockEntry, u32) {
 
 /* ---------- Emitters: counting, edges, x18/x28 virtualization, RAS ---------- */
 
+/// Returns `true` for ARM64 exclusive-load instructions (`LD[A]XR[B|H]`, `LD[A]XP`).
+#[inline]
+const fn is_exclusive_load(insn: u32) -> bool {
+    (insn & 0x3FFF_7C00) == 0x085F_7C00 || (insn & 0xBFFF_0000) == 0x887F_0000
+}
+
+/// Returns `Some(Ws)` (`0..30`) for ARM64 exclusive-store instructions
+/// (`ST[L]XR[B|H]`, `ST[L]XP`), where `Ws` receives the 0/1 store-status result.
+#[inline]
+const fn exclusive_store_status_reg(insn: u32) -> Option<u32> {
+    if (insn & 0x3FE0_7C00) == 0x0800_7C00 || (insn & 0xBFE0_0000) == 0x8820_0000 {
+        let ws = (insn >> 16) & 31;
+        if ws < 31 {
+            return Some(ws);
+        }
+    }
+    None
+}
+
+/// Tracks ARM64 Load-Link / Store-Conditional (`LD[A]XR`..`ST[L]XR`) exclusive
+/// monitor windows inside a basic block so spurious host-preemption retries
+/// never drift the deterministic conditional branch count.
+#[derive(Clone, Copy, Default)]
+struct LlscTracker {
+    in_window: u8,
+    /// `(orig_pc, shadow_pc)` of the opening `LD[A]XR`/`LD[A]XP` in this block,
+    /// so the matching `ST[L]XR` retry branch jumps directly back in-block
+    /// without ever creating a cold chain stub or triggering `swc_slow_chain_miss`
+    /// on spurious host-preemption retries.
+    load_target: Option<(u64, u64)>,
+    status_reg: Option<(u32, u8)>,
+    status_flags_ttl: u8,
+}
+
+impl LlscTracker {
+    #[inline]
+    fn clear(&mut self) {
+        self.in_window = 0;
+        self.load_target = None;
+        self.status_reg = None;
+        self.status_flags_ttl = 0;
+    }
+
+    /// Returns `(skip_count, inline_retry_shadow_pc)`.
+    /// When `skip_count` is `true`, this conditional branch is inside an LL/SC
+    /// region or tests an exclusive-store status register and must not be counted.
+    /// When `inline_retry_shadow_pc` is `Some(sp)`, `target` is the block's own
+    /// `LD[A]XR` and the retry branch must jump directly to `sp` inside the block.
+    #[inline]
+    fn check_cond_branch(
+        &mut self,
+        insn: u32,
+        is_bcond: bool,
+        is_cbz: bool,
+        is_tbz: bool,
+        target: u64,
+    ) -> (bool, Option<u64>) {
+        if self.in_window > 0 {
+            self.in_window = self.in_window.saturating_sub(1);
+            return (true, None);
+        }
+        let inline_shadow = self
+            .load_target
+            .and_then(|(orig, shadow)| (orig == target && shadow != 0).then_some(shadow));
+        if (is_cbz || is_tbz)
+            && let Some((ws, _)) = self.status_reg
+            && (insn & 31) == ws
+        {
+            self.status_reg = None;
+            self.status_flags_ttl = 0;
+            self.load_target = None;
+            return (true, inline_shadow);
+        }
+        if is_bcond && self.status_flags_ttl > 0 {
+            self.status_reg = None;
+            self.status_flags_ttl = 0;
+            self.load_target = None;
+            return (true, inline_shadow);
+        }
+        (false, None)
+    }
+
+    #[inline]
+    fn observe_non_branch(&mut self, insn: u32, orig_pc: u64, shadow_pc: u64) {
+        if is_exclusive_load(insn) {
+            self.in_window = 16;
+            self.load_target = Some((orig_pc, shadow_pc));
+            self.status_reg = None;
+            self.status_flags_ttl = 0;
+            return;
+        }
+        if let Some(ws) = exclusive_store_status_reg(insn) {
+            self.in_window = 0;
+            self.status_reg = Some((ws, 3));
+            self.status_flags_ttl = 0;
+            return;
+        }
+        // CLREX
+        if (insn & 0xFFFF_F0FF) == 0xD503_305F {
+            self.clear();
+            return;
+        }
+        if self.in_window > 0 {
+            self.in_window -= 1;
+            if self.in_window == 0 {
+                self.load_target = None;
+            }
+        }
+        if let Some((ws, ttl)) = self.status_reg {
+            // CMP Ws, #0 (`SUBS WZR, Ws, #0`), CMP Xs, #0 (`SUBS XZR, Xs, #0`),
+            // or TST Ws, Ws (`ANDS WZR, Ws, Ws`).
+            let cmp_w = 0x7100_001F | (ws << 5);
+            let cmp_x = 0xF100_001F | (ws << 5);
+            let tst_w = 0x6A00_001F | (ws << 16) | (ws << 5);
+            if insn == cmp_w || insn == cmp_x || insn == tst_w {
+                self.status_flags_ttl = 2;
+            } else if self.status_flags_ttl > 0 {
+                self.status_flags_ttl -= 1;
+            }
+            if ttl <= 1 {
+                self.status_reg = None;
+                if self.status_flags_ttl == 0 {
+                    self.load_target = None;
+                }
+            } else {
+                self.status_reg = Some((ws, ttl - 1));
+            }
+        } else if self.status_flags_ttl > 0 {
+            self.status_flags_ttl -= 1;
+            if self.status_flags_ttl == 0 {
+                self.load_target = None;
+            }
+        }
+    }
+}
+
 fn block_has_counted_branch(mode: Mode, ras_mode: RasMode, orig_pc: u64) -> bool {
     if mode == Mode::DbiOnly {
         return false;
     }
+    let start_page = orig_pc & !0xFFF;
     let mut pc = orig_pc;
-    for _ in 0..SWC_MAX_BLOCK_INSNS {
+    let mut llsc = LlscTracker::default();
+    for i in 0..SWC_MAX_BLOCK_INSNS {
+        if i > 0 && (pc & !0xFFF) != start_page {
+            break;
+        }
         // SAFETY: `pc` is an executable guest instruction address.
         let insn = unsafe { ptr::read_unaligned(pc as *const u32) };
         if (insn & 0x7C00_0000) == 0x1400_0000 {
             let is_bl = (insn & 0x8000_0000) != 0;
+            llsc.clear();
             if !is_bl {
                 if mode == Mode::Backedge {
                     let off = sext((insn & 0x03FF_FFFF) as u64, 26) << 2;
@@ -899,17 +1113,22 @@ fn block_has_counted_branch(mode: Mode, ras_mode: RasMode, orig_pc: u64) -> bool
         let is_cbz = (insn & 0x7E00_0000) == 0x3400_0000;
         let is_tbz = (insn & 0x7E00_0000) == 0x3600_0000;
         if is_bcond || is_cbz || is_tbz {
-            if mode == Mode::EveryCond {
-                return true;
-            }
             let off = if is_tbz {
                 sext(((insn >> 5) & 0x3FFF) as u64, 14) << 2
             } else {
                 sext(((insn >> 5) & 0x7_FFFF) as u64, 19) << 2
             };
-            if pc.wrapping_add(off as u64) <= pc {
-                return true;
+            let target = pc.wrapping_add(off as u64);
+            if !llsc.check_cond_branch(insn, is_bcond, is_cbz, is_tbz, target).0 {
+                if mode == Mode::EveryCond {
+                    return true;
+                }
+                if target <= pc {
+                    return true;
+                }
             }
+            pc = pc.wrapping_add(4);
+            continue;
         }
         let masked_br = insn & 0xFFFF_FC1F;
         if masked_br == 0xD61F_0000 || masked_br == 0xD63F_0000 || masked_br == 0xD65F_0000 {
@@ -921,6 +1140,7 @@ fn block_has_counted_branch(mode: Mode, ras_mode: RasMode, orig_pc: u64) -> bool
         if (insn & 0xFFE0_001F) == 0xD400_0001 {
             break;
         }
+        llsc.observe_non_branch(insn, pc, 0);
         pc = pc.wrapping_add(4);
     }
     false
@@ -1019,6 +1239,10 @@ const fn scratch_offset_for_reg(reg: u32) -> usize {
         13 => offset_of!(SwcTls, scratch) + 24,
         12 => offset_of!(SwcTls, scratch_x12),
         11 => offset_of!(SwcTls, scratch_x11),
+        10 => offset_of!(SwcTls, scratch_extra),
+        9 => offset_of!(SwcTls, scratch_extra) + 8,
+        8 => offset_of!(SwcTls, scratch_extra) + 16,
+        7 => offset_of!(SwcTls, scratch_extra) + 24,
         _ => 32,
     }
 }
@@ -1076,12 +1300,26 @@ fn emit_virtualized_insn(
         let rs_res = rs == 14 || rs == BUDGET_REG;
         let rt_res = rt == 14 || rt == BUDGET_REG;
 
+        // Track every live register read or written by CASP (plus reserved
+        // x15/x18) so scratch registers never collide with live operands.
+        let mut busy = used_mask
+            | (1u32 << TLS_REG)
+            | (1u32 << BUDGET_REG)
+            | (3u32 << rs)
+            | (3u32 << rt);
+        if rn < 31 {
+            busy |= 1u32 << rn;
+        }
         let mut s_rn = rn;
         if rn_res {
-            s_rn = 11;
-            e.emit32(encode::str_uoff(11, TLS_REG, scratch_offset_for_reg(11)));
+            s_rn = [11u32, 10, 9, 8, 7, 12, 13, 14, 16, 17]
+                .into_iter()
+                .find(|&r| (busy & (1u32 << r)) == 0)
+                .unwrap_or(11);
+            busy |= 1u32 << s_rn;
+            e.emit32(encode::str_uoff(s_rn, TLS_REG, scratch_offset_for_reg(s_rn)));
             e.emit32(encode::ldr_uoff(
-                11,
+                s_rn,
                 TLS_REG,
                 if rn == BUDGET_REG {
                     offset_of!(SwcTls, guest_x18)
@@ -1090,8 +1328,17 @@ fn emit_virtualized_insn(
                 },
             ));
         }
-        let p1 = if (used_mask & (3u32 << 12)) == 0 { 12 } else { 16 };
-        let p2 = if p1 == 12 { 16 } else { 12 };
+        let p1 = [12u32, 16, 10, 8]
+            .into_iter()
+            .find(|&p| (busy & (3u32 << p)) == 0)
+            .unwrap_or(8);
+        if rs_res {
+            busy |= 3u32 << p1;
+        }
+        let p2 = [16u32, 12, 10, 8]
+            .into_iter()
+            .find(|&p| (busy & (3u32 << p)) == 0)
+            .unwrap_or(10);
         let mut new_rs = rs;
         let mut new_rt = rt;
 
@@ -1144,7 +1391,7 @@ fn emit_virtualized_insn(
             e.emit32(encode::ldr_uoff(p2 + 1, TLS_REG, scratch_offset_for_reg(p2 + 1)));
         }
         if rn_res {
-            e.emit32(encode::ldr_uoff(11, TLS_REG, scratch_offset_for_reg(11)));
+            e.emit32(encode::ldr_uoff(s_rn, TLS_REG, scratch_offset_for_reg(s_rn)));
         }
         return;
     }
@@ -1803,10 +2050,13 @@ fn inspect_inlineable_leaf(mode: Mode, target: u64, max_conds: usize) -> Option<
         if masked_br == 0xD61F_0000 || masked_br == 0xD63F_0000 || masked_br == 0xD65F_0000 {
             return None;
         }
-        // Reject SVC #0, IC IVAU, MRS CTR_EL0.
+        // Reject SVC #0, IC IVAU, MRS CTR_EL0, and LL/SC exclusive instructions
+        // (LL/SC loops must run through `translate_body`'s `LlscTracker`).
         if (insn & 0xFFE0_001F) == 0xD400_0001
             || (insn & 0xFFFF_FFE0) == 0xD50B_7520
             || (insn & 0xFFFF_FFE0) == 0xD53B_0020
+            || is_exclusive_load(insn)
+            || exclusive_store_status_reg(insn).is_some()
         {
             return None;
         }
@@ -1957,6 +2207,7 @@ fn translate_body(
     let mut has_entry_tbnz = false;
     let mut bl_ordinal = 0u32;
     let mut inline_mask = 0u32;
+    let mut llsc = LlscTracker::default();
 
     // Deferred-check exact zero-skid counting: emit ONE `tbnz x18, #63` per block
     // with >= 1 counted branch instead of a `cbz x18` on every single branch!
@@ -1965,14 +2216,23 @@ fn translate_body(
         has_entry_tbnz = true;
     }
 
+    let start_page = orig_pc & !0xFFF;
     while !terminated && count < SWC_MAX_BLOCK_INSNS {
-        // SAFETY: `pc` is an executable guest instruction address.
+        // Stop before crossing into the next 4 KiB page so we never speculatively
+        // read an unmapped guard page after a taken conditional branch.
+        if count > 0 && (pc & !0xFFF) != start_page {
+            emit_direct_edge(g, e, &mut df, pc, opts);
+            terminated = true;
+            break;
+        }
+        // SAFETY: `pc` is an executable guest instruction address on `start_page`.
         let insn = unsafe { ptr::read_unaligned(pc as *const u32) };
         e.cur_orig_pc = pc;
         count += 1;
 
         // 1. Unconditional B / BL.
         if (insn & 0x7C00_0000) == 0x1400_0000 {
+            llsc.clear();
             let is_bl = (insn & 0x8000_0000) != 0;
             let off = sext((insn & 0x03FF_FFFF) as u64, 26) << 2;
             let target = pc.wrapping_add(off as u64);
@@ -2184,11 +2444,57 @@ fn translate_body(
             };
             let target = pc.wrapping_add(off as u64);
             let fallthrough = pc.wrapping_add(4);
-            let count_every = g.mode == Mode::EveryCond;
-            let count_back = g.mode == Mode::Backedge && target <= pc;
+            let (skip_llsc, inline_retry_shadow) =
+                llsc.check_cond_branch(insn, is_bcond, is_cbz, is_tbz, target);
+            let count_every = g.mode == Mode::EveryCond && !skip_llsc;
+            let count_back = g.mode == Mode::Backedge && target <= pc && !skip_llsc;
 
             let rt = insn & 31;
             let virt_rt = (is_cbz || is_tbz) && (rt == BUDGET_REG || rt == TLS_REG);
+
+            // Fast in-block LL/SC retry backedge: jump straight back to the opening
+            // `LD[A]XR` inside this same shadow block so spurious host-preemption
+            // retries never trigger `swc_slow_chain_miss`, block-map writes, or
+            // demand-paged memory allocations.
+            if let Some(loop_shadow) = inline_retry_shadow {
+                if virt_rt {
+                    e.emit32(encode::str_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
+                    e.emit32(encode::ldr_uoff(
+                        16,
+                        TLS_REG,
+                        if rt == BUDGET_REG {
+                            offset_of!(SwcTls, guest_x18)
+                        } else {
+                            offset_of!(SwcTls, guest_x15)
+                        },
+                    ));
+                    let test_insn = (insn & !31) | 16;
+                    if let Some(rew) = patch_branch_insn(test_insn, 12) {
+                        e.emit32(rew);
+                    }
+                    e.emit32(encode::ldr_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
+                    e.emit32(encode::b(12));
+                    e.emit32(encode::ldr_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
+                    let b_pc = e.pc();
+                    e.emit32(encode::b(loop_shadow.wrapping_sub(b_pc) as i64));
+                } else {
+                    let br_pc = e.pc();
+                    if let Some(patched) =
+                        patch_branch_insn(insn, loop_shadow.wrapping_sub(br_pc) as i64)
+                    {
+                        e.emit32(patched);
+                    }
+                }
+                pc = fallthrough;
+                if exact_mode
+                    || counted_in_block >= SWC_MAX_COUNTED_PER_BLOCK
+                    || (!e.dry_run && block_map_find(g, pc).is_some())
+                {
+                    emit_direct_edge(g, e, &mut df, pc, opts);
+                    terminated = true;
+                }
+                continue;
+            }
 
             if (count_every || count_back) && !exact_mode && !has_entry_tbnz {
                 emit_guard_tbnz(g, e, ec, pc);
@@ -2250,7 +2556,7 @@ fn translate_body(
 
             emit_cond_edge(g, e, &mut df, insn, target, opts);
             pc = fallthrough;
-            if exact_mode
+            if (exact_mode && llsc.in_window == 0)
                 || counted_in_block >= SWC_MAX_COUNTED_PER_BLOCK
                 || (!e.dry_run && block_map_find(g, pc).is_some())
             {
@@ -2331,9 +2637,12 @@ fn translate_body(
             continue;
         }
 
-        // 5. IC IVAU, Xt: execute inline + 64 KiB byte-map filter; only trap if page was translated.
+        // 5. IC IVAU, Xt: execute inline + 64 KiB byte-map filter; on a potential
+        // hit, trap to `swc_slow_ic_ivau` and redispatch fresh code at `pc + 4`
+        // so self-modifying code later in the same block never runs stale insns.
         if (insn & 0xFFFF_FFE0) == 0xD50B_7520 {
             let rt = insn & 31;
+            let next_pc = pc.wrapping_add(4);
             if rt != SCR2 && rt != 17 && rt != BUDGET_REG && rt != TLS_REG && rt != 31 {
                 e.emit32(insn);
                 e.emit32(encode::stp_off(17, SCR2, TLS_REG, (offset_of!(SwcTls, scratch) + 8) as i32));
@@ -2347,22 +2656,14 @@ fn translate_body(
                 if rt != 16 {
                     ec.emit32(encode::mov_reg(16, rt));
                 }
-                let adr_res = ec.pc();
-                ec.emit32(encode::adr(17, 0));
+                ec.mov_imm64(17, next_pc);
                 ec.emit32(encode::ldr_uoff(SCR2, TLS_REG, offset_of!(SwcTls, ic_ivau_fn)));
                 ec.emit32(encode::br(SCR2));
-                let cold_res = ec.pc();
-                ec.patch32(adr_res, encode::adr(17, cold_res.wrapping_sub(adr_res) as i64));
-                ec.emit32(encode::ldr_uoff(17, TLS_REG, offset_of!(SwcTls, scratch) + 8));
-                let cold_b = ec.pc();
-                ec.emit32(encode::b(0));
 
                 let cbnz_pc = e.pc();
                 e.emit32(encode::cbnz_w(SCR2, cold_trap.wrapping_sub(cbnz_pc) as i64));
                 e.emit32(encode::ldp_off(17, SCR2, TLS_REG, (offset_of!(SwcTls, scratch) + 8) as i32));
-                let resume_hot = e.pc();
-                ec.patch32(cold_b, encode::b(resume_hot.wrapping_sub(cold_b) as i64));
-                pc = pc.wrapping_add(4);
+                pc = next_pc;
                 continue;
             }
             e.emit32(encode::stp_off(16, 17, TLS_REG, offset_of!(SwcTls, scratch) as i32));
@@ -2374,14 +2675,11 @@ fn translate_body(
             } else if rt != 16 {
                 e.emit32(encode::mov_reg(16, rt));
             }
-            let adr_res = e.pc();
-            e.emit32(encode::adr(17, 0));
+            e.mov_imm64(17, next_pc);
             e.emit32(encode::ldr_uoff(SCR2, TLS_REG, offset_of!(SwcTls, ic_ivau_fn)));
             e.emit32(encode::br(SCR2));
-            let res_pc = e.pc();
-            e.patch32(adr_res, encode::adr(17, res_pc.wrapping_sub(adr_res) as i64));
-            e.emit32(encode::ldr_uoff(17, TLS_REG, offset_of!(SwcTls, scratch) + 8));
-            pc = pc.wrapping_add(4);
+            pc = next_pc;
+            terminated = true;
             continue;
         }
 
@@ -2482,6 +2780,7 @@ fn translate_body(
         }
 
         // 9. General instructions: fast pre-filter skips `classify_gpr` on ~95% of insns.
+        llsc.observe_non_branch(insn, pc, e.pc());
         if may_touch_15_or_18(insn) {
             let ginfo = classify_gpr(insn);
             let usage = reserved_usage(insn, &ginfo);
@@ -2912,7 +3211,7 @@ fn alloc_anon_rw(len: usize) -> *mut u8 {
             0,
             len,
             PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
             -1,
             0,
         )
@@ -2924,9 +3223,100 @@ fn alloc_anon_rw(len: usize) -> *mut u8 {
     r as *mut u8
 }
 
-fn alloc_tls(g: &mut SwcGlobal) -> *mut SwcTls {
+fn free_tls_allocs(tls_ptr: *mut SwcTls) {
+    if tls_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `tls_ptr` was allocated by `alloc_tls` and is no longer referenced by any live thread.
+    unsafe {
+        if !(*tls_ptr).exact_buf.is_null() {
+            let _ = linux_sys::munmap((*tls_ptr).exact_buf as u64, SWC_EXACT_BUF_SIZE);
+        }
+        if !(*tls_ptr).ras_buf.is_null() {
+            let _ = linux_sys::munmap((*tls_ptr).ras_buf as u64, SWC_RAS_BYTES);
+        }
+        if !(*tls_ptr).dbi_stack_base.is_null() {
+            let _ = linux_sys::munmap((*tls_ptr).dbi_stack_base as u64, SWC_DBI_STACK_SIZE);
+        }
+        let ind_bytes = SWC_IND_SIZE * size_of::<IndEntry>();
+        let _ = linux_sys::munmap(tls_ptr as u64, 4096 + ind_bytes);
+    }
+}
+
+/// Reclaim any exited threads whose kernel TID has disappeared (`ESRCH`),
+/// keeping the `tls_head` list bounded under repeated thread create/join.
+fn reclaim_dead_tls_locked(g: &mut SwcGlobal) {
+    let pid = linux_sys::getpid();
+    let mut prev: *mut SwcTls = ptr::null_mut();
+    let mut cur = g.tls_head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is in `g.tls_head` under `global_lock`.
+        let next = unsafe { (*cur).next_tls };
+        // SAFETY: `cur` is valid.
+        let is_exited = unsafe { (*cur).exited.load(Ordering::Acquire) } != 0;
+        if is_exited {
+            // SAFETY: `cur` is valid.
+            let tid = unsafe { (*cur).tid.load(Ordering::Acquire) };
+            let gone = tid <= 0 || linux_sys::tgkill(pid, tid, 0) == ESRCH;
+            if gone {
+                if prev.is_null() {
+                    g.tls_head = next;
+                } else {
+                    // SAFETY: `prev` is valid under `global_lock`.
+                    unsafe {
+                        (*prev).next_tls = next;
+                    }
+                }
+                free_tls_allocs(cur);
+                cur = next;
+                continue;
+            }
+        }
+        prev = cur;
+        cur = next;
+    }
+}
+
+fn unlink_and_free_tls(g_ptr: *mut SwcGlobal, caller_tls: *mut SwcTls, target: *mut SwcTls) {
+    // SAFETY: `g_ptr` is valid for process lifetime.
+    let g_ref = unsafe { &*g_ptr };
+    let caller_tid = if caller_tls.is_null() {
+        0
+    } else {
+        // SAFETY: `caller_tls` is valid.
+        unsafe { (*caller_tls).tid.load(Ordering::Acquire) }
+    };
+    global_lock_with_tid(g_ref, caller_tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `tls_head`.
+    let g = unsafe { &mut *g_ptr };
+    let mut prev: *mut SwcTls = ptr::null_mut();
+    let mut cur = g.tls_head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is valid under `global_lock`.
+        let next = unsafe { (*cur).next_tls };
+        if cur == target {
+            if prev.is_null() {
+                g.tls_head = next;
+            } else {
+                // SAFETY: `prev` is valid.
+                unsafe {
+                    (*prev).next_tls = next;
+                }
+            }
+            break;
+        }
+        prev = cur;
+        cur = next;
+    }
+    global_unlock_with_tls(g_ref, caller_tls);
+    free_tls_allocs(target);
+}
+
+fn alloc_tls(g_ptr: *mut SwcGlobal, caller_tls: *mut SwcTls, link_now: bool) -> *mut SwcTls {
+    // SAFETY: `g_ptr` is valid for process lifetime; read-only config fields are immutable.
+    let g_ref = unsafe { &*g_ptr };
     // Allocate SwcTls (4096B) + per-thread ind_entries contiguously so `ind_entries`
-    // is ALWAYS at `x28 + 4096` (accessible in 1 cycle via `add x17, x28, #4096`).
+    // is ALWAYS at `x15 + 4096`.
     let ind_bytes = SWC_IND_SIZE * size_of::<IndEntry>();
     let block = alloc_anon_rw(4096 + ind_bytes);
     let tls_ptr = block.cast::<SwcTls>();
@@ -2935,21 +3325,21 @@ fn alloc_tls(g: &mut SwcGlobal) -> *mut SwcTls {
     let stk = alloc_anon_rw(SWC_DBI_STACK_SIZE);
     let ras = alloc_anon_rw(SWC_RAS_BYTES).cast::<IndEntry>();
 
-    let initial = if !g.shared_page.is_null() {
+    let initial = if !g_ref.shared_page.is_null() {
         // SAFETY: `shared_page` is valid for process lifetime when non-null.
         let (ret, tgt) = unsafe {
             (
-                (*g.shared_page).retired_branches.load(Ordering::Acquire),
-                (*g.shared_page).target_branches.load(Ordering::Acquire),
+                (*g_ref.shared_page).retired_branches.load(Ordering::Acquire),
+                (*g_ref.shared_page).target_branches.load(Ordering::Acquire),
             )
         };
         tgt.saturating_sub(ret).clamp(1, SWC_SHARED_POLL_SLICE)
-    } else if g.preempt_every > 0 {
-        g.preempt_every
+    } else if g_ref.preempt_every > 0 {
+        g_ref.preempt_every
     } else {
         SWC_UNLIMITED_BUDGET as u64
     };
-    let init_hw_budget = if g.mode == Mode::DbiOnly {
+    let init_hw_budget = if g_ref.mode == Mode::DbiOnly {
         initial as i64
     } else {
         (initial as i64) - SWC_BUDGET_BIAS
@@ -2969,21 +3359,32 @@ fn alloc_tls(g: &mut SwcGlobal) -> *mut SwcTls {
         (*tls_ptr).svc_fn = trampolines::swc_asm_svc as *const () as usize as u64;
         (*tls_ptr).ic_ivau_fn = trampolines::swc_asm_ic_ivau as *const () as usize as u64;
         (*tls_ptr).ras_ptr = ras as u64;
-        (*tls_ptr).global = g as *mut SwcGlobal;
-        (*tls_ptr).page_bitmap = g.page_bitmap as u64;
+        (*tls_ptr).global = g_ptr;
+        (*tls_ptr).page_bitmap = g_ref.page_bitmap as u64;
         (*tls_ptr).ind_entries = ind;
         (*tls_ptr).ras_buf = ras;
         (*tls_ptr).ic_fill_fn = trampolines::swc_asm_ic_fill as *const () as usize as u64;
         (*tls_ptr).exact_step_fn = trampolines::swc_asm_exact_step as *const () as usize as u64;
     }
 
-    global_lock(g);
-    // SAFETY: `tls_ptr` is valid; linking under `global_lock`.
-    unsafe {
-        (*tls_ptr).next_tls = g.tls_head;
+    if link_now {
+        let caller_tid = if caller_tls.is_null() {
+            0
+        } else {
+            // SAFETY: `caller_tls` is valid.
+            unsafe { (*caller_tls).tid.load(Ordering::Acquire) }
+        };
+        global_lock_with_tid(g_ref, caller_tid);
+        // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+        let g = unsafe { &mut *g_ptr };
+        reclaim_dead_tls_locked(g);
+        // SAFETY: `tls_ptr` is valid; linking under `global_lock`.
+        unsafe {
+            (*tls_ptr).next_tls = g.tls_head;
+        }
+        g.tls_head = tls_ptr;
+        global_unlock_with_tls(g_ref, caller_tls);
     }
-    g.tls_head = tls_ptr;
-    global_unlock(g);
     tls_ptr
 }
 
@@ -3077,20 +3478,31 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
     if gp.is_null() || sig <= 0 || sig > 64 {
         return;
     }
-    // SAFETY: `gp` is the process-lifetime `SwcGlobal`; `uctx_raw` is kernel-provided `UContext`.
-    let g = unsafe { &mut *gp };
     // SAFETY: Linux kernel provides a valid `UContext` for `SA_SIGINFO` handlers.
     let uc = unsafe { &mut *uctx_raw.cast::<UContext>() };
 
+    // Fault recovery for `swc_asm_safe_copy`: redirect SIGSEGV/SIGBUS on guest
+    // pointers straight to `swc_safe_copy_fault` (-EFAULT) without acquiring locks.
+    if sig == 11 || sig == 7 {
+        let sc_start = (&raw const trampolines::swc_safe_copy_start) as u64;
+        let sc_end = (&raw const trampolines::swc_safe_copy_end) as u64;
+        if uc.uc_mcontext.pc >= sc_start && uc.uc_mcontext.pc < sc_end {
+            uc.uc_mcontext.pc = (&raw const trampolines::swc_safe_copy_fault) as u64;
+            return;
+        }
+    }
+
+    // SAFETY: `gp` is the process-lifetime `SwcGlobal`; take shared reference before locking.
+    let g_ref = unsafe { &*gp };
     let pc = uc.uc_mcontext.pc;
-    let code_lo = g.code_base as u64;
-    let code_hi = code_lo.wrapping_add(g.code_cap as u64);
+    let code_lo = g_ref.code_base as u64;
+    let code_hi = code_lo.wrapping_add(g_ref.code_cap as u64);
     let mut in_exact_buf = false;
     let mut in_shadow = pc >= code_lo && pc < code_hi;
     if !in_shadow {
-        let mut t = g.tls_head;
+        let mut t = g_ref.tls_head;
         while !t.is_null() {
-            // SAFETY: `t` is valid for process lifetime.
+            // SAFETY: `t` is valid.
             let eb = unsafe { (*t).exact_buf };
             if !eb.is_null() {
                 let lo = eb as u64;
@@ -3111,6 +3523,14 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
         asm!("mov {}, sp", out(reg) sig_sp, options(nomem, nostack));
     }
 
+    let cur_tid = if in_shadow {
+        let tp = uc.uc_mcontext.regs[15] as *mut SwcTls;
+        // SAFETY: `x15` holds this thread's valid `*mut SwcTls` inside shadow code.
+        unsafe { (*tp).tid.load(Ordering::Acquire) }
+    } else {
+        linux_sys::gettid()
+    };
+
     let tls_ptr = if in_shadow {
         let tp = uc.uc_mcontext.regs[15] as *mut SwcTls;
         // SAFETY: `x15` holds this thread's valid `*mut SwcTls` inside shadow code.
@@ -3123,38 +3543,84 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
         }
         tp
     } else {
-        // Identify the interrupted thread by matching `sig_sp` against each
-        // thread's `dbi_stack`, falling back to `g.tls_head`.
-        let mut found = g.tls_head;
-        let mut t = g.tls_head;
+        // Identify the interrupted thread by kernel TID (works even on SA_ONSTACK),
+        // falling back to DBI stack range match and then `g_ref.tls_head`.
+        let mut found = ptr::null_mut();
+        let mut t = g_ref.tls_head;
         while !t.is_null() {
-            // SAFETY: `t` is valid for process lifetime.
-            let lo = unsafe { (*t).dbi_stack_base as u64 };
-            let hi = lo.wrapping_add(SWC_DBI_STACK_SIZE as u64);
-            if sig_sp >= lo && sig_sp <= hi {
+            // SAFETY: `t` is valid.
+            if unsafe { (*t).tid.load(Ordering::Acquire) } == cur_tid {
                 found = t;
                 break;
             }
             // SAFETY: `t` is valid.
             t = unsafe { (*t).next_tls };
         }
-        found
+        if found.is_null() {
+            let mut t2 = g_ref.tls_head;
+            while !t2.is_null() {
+                // SAFETY: `t2` is valid.
+                let lo = unsafe { (*t2).dbi_stack_base as u64 };
+                let hi = lo.wrapping_add(SWC_DBI_STACK_SIZE as u64);
+                let uc_sp = uc.uc_mcontext.sp;
+                if (sig_sp >= lo && sig_sp <= hi) || (uc_sp >= lo && uc_sp <= hi) {
+                    found = t2;
+                    break;
+                }
+                // SAFETY: `t2` is valid.
+                t2 = unsafe { (*t2).next_tls };
+            }
+        }
+        if found.is_null() {
+            g_ref.tls_head
+        } else {
+            found
+        }
     };
 
-    let guest_sa = g.guest_sa[sig as usize];
-    if guest_sa.sa_handler == SIG_DFL || guest_sa.sa_handler == SIG_IGN {
+    // Defer asynchronous signals that interrupt the thread currently holding
+    // `g.lock` so `swc_signal_handler` (and any translation inside the guest
+    // handler) can never self-deadlock on `g.lock`.
+    let is_sync_fault = matches!(sig, 4 | 5 | 7 | 8 | 11);
+    if !is_sync_fault && cur_tid > 0 && g_ref.lock_owner_tid.load(Ordering::Acquire) == cur_tid {
+        if !tls_ptr.is_null() {
+            // SAFETY: `tls_ptr` belongs to the interrupted thread.
+            unsafe {
+                (*tls_ptr).deferred_sig.store(sig as u32, Ordering::Release);
+            }
+        }
         return;
     }
 
-    g.signals_delivered.fetch_add(1, Ordering::Relaxed);
+    let guest_sa = g_ref.guest_sa[sig as usize];
+    if guest_sa.sa_handler == SIG_DFL || guest_sa.sa_handler == SIG_IGN {
+        if sig == 11 || sig == 7 {
+            let dfl = KernelSigaction {
+                sa_handler: SIG_DFL,
+                sa_flags: 0,
+                sa_restorer: 0,
+                sa_mask: 0,
+            };
+            // SAFETY: Restoring kernel default disposition so the re-executed
+            // faulting instruction terminates the guest with the real signal.
+            unsafe {
+                let _ = linux_sys::rt_sigaction(sig, &raw const dfl, ptr::null_mut(), 8);
+            }
+        }
+        return;
+    }
+
+    g_ref.signals_delivered.fetch_add(1, Ordering::Relaxed);
 
     let mut orig_pc = pc;
     let saved_hw_x18 = uc.uc_mcontext.regs[18];
     let saved_hw_x15 = uc.uc_mcontext.regs[15];
     if in_shadow {
-        global_lock(g);
+        global_lock_with_tid(g_ref, cur_tid);
+        // SAFETY: Holding `global_lock` grants exclusive access to `gp`.
+        let g = unsafe { &mut *gp };
         orig_pc = map_shadow_to_orig_pc(g, pc);
-        global_unlock(g);
+        global_unlock_with_tls(g_ref, ptr::null_mut());
         uc.uc_mcontext.pc = orig_pc;
         // SAFETY: `tls_ptr` is valid for this thread.
         unsafe {
@@ -3163,39 +3629,72 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
         }
     }
 
-    global_lock(g);
+    global_lock_with_tid(g_ref, cur_tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `gp`.
+    let g = unsafe { &mut *gp };
     let handler_ent = translate_block_locked(g, guest_sa.sa_handler);
     // SAFETY: `handler_ent` is valid under `global_lock`.
     let handler_direct = unsafe { (*handler_ent).shadow_direct_pc() };
-    global_unlock(g);
+    global_unlock_with_tls(g_ref, ptr::null_mut());
 
-    // Preserve `dbi_stack_top` and signal-trampoline save slots so signals
-    // arriving while blocked in a syscall (`!in_shadow`, running on the DBI
-    // stack) or nested signals never overwrite the suspended `swc_slow_svc`
-    // `SwcRegs` frame at the top of `dbi_stack`.
+    // Preserve `dbi_stack_top`, signal-trampoline slots, and all per-thread
+    // translation scratch slots (`scratch`, `scratch_x12`, `scratch_x11`,
+    // `scratch_extra`, `guest_sp_save`, exact-step metadata) so signals arriving
+    // on `dbi_stack`, on an alternate stack (`SA_ONSTACK`), or mid-virtualization
+    // never overwrite suspended state.
     // SAFETY: `tls_ptr` is valid for this thread's lifetime.
-    let (saved_dbi_top, saved_sig_host_sp, saved_sig_callee, guest_sig_sp) = unsafe {
+    let (
+        saved_dbi_top,
+        saved_sig_host_sp,
+        saved_sig_callee,
+        saved_scratch,
+        saved_scratch_x12,
+        saved_scratch_x11,
+        saved_scratch_extra,
+        saved_guest_sp,
+        saved_in_exact,
+        saved_exact_orig_pc,
+        saved_exact_len,
+        guest_sig_sp,
+    ) = unsafe {
         let dbi_lo = (*tls_ptr).dbi_stack_base as u64;
         let dbi_top = (*tls_ptr).dbi_stack_top;
-        let on_dbi_stack = sig_sp >= dbi_lo && sig_sp <= dbi_top;
-        let gsp = if on_dbi_stack {
-            // Run the guest signal handler on the guest's own stack when the
-            // signal interrupted a blocking syscall on `dbi_stack`, and move
-            // `dbi_stack_top` below our current signal frame for any slow-path
-            // translations or syscalls invoked inside the handler.
-            (*tls_ptr).dbi_stack_top = sig_sp.wrapping_sub(256) & !15;
+        let uc_sp = uc.uc_mcontext.sp;
+        let sig_on_dbi = sig_sp >= dbi_lo && sig_sp <= dbi_top;
+        let uc_on_dbi = !in_shadow && uc_sp >= dbi_lo && uc_sp <= dbi_top;
+        if sig_on_dbi || uc_on_dbi {
+            let lowest = if sig_on_dbi && uc_on_dbi {
+                sig_sp.min(uc_sp)
+            } else if sig_on_dbi {
+                sig_sp
+            } else {
+                uc_sp
+            };
+            (*tls_ptr).dbi_stack_top = lowest.wrapping_sub(256) & !15;
+        }
+        let gsp = if sig_on_dbi {
             if (*tls_ptr).guest_sp_save != 0 {
                 (*tls_ptr).guest_sp_save.wrapping_sub(256) & !15
             } else {
                 (*tls_ptr).dbi_stack_top.wrapping_sub(256) & !15
             }
         } else {
+            // `sig_sp` is already on the guest stack or the guest's `SA_ONSTACK`
+            // alternate stack.
             sig_sp.wrapping_sub(256) & !15
         };
         (
             dbi_top,
             (*tls_ptr).sig_ret_host_sp,
             (*tls_ptr).sig_ret_callee,
+            (*tls_ptr).scratch,
+            (*tls_ptr).scratch_x12,
+            (*tls_ptr).scratch_x11,
+            (*tls_ptr).scratch_extra,
+            (*tls_ptr).guest_sp_save,
+            (*tls_ptr).in_exact,
+            (*tls_ptr).exact_orig_pc,
+            (*tls_ptr).exact_len,
             gsp,
         )
     };
@@ -3213,6 +3712,11 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
         (*tls_ptr).dbi_stack_top = saved_dbi_top;
         (*tls_ptr).sig_ret_host_sp = saved_sig_host_sp;
         (*tls_ptr).sig_ret_callee = saved_sig_callee;
+        (*tls_ptr).scratch = saved_scratch;
+        (*tls_ptr).scratch_x12 = saved_scratch_x12;
+        (*tls_ptr).scratch_x11 = saved_scratch_x11;
+        (*tls_ptr).scratch_extra = saved_scratch_extra;
+        (*tls_ptr).guest_sp_save = saved_guest_sp;
     }
 
     if in_shadow {
@@ -3222,26 +3726,53 @@ extern "C" fn swc_signal_handler(sig: i32, info: *mut u8, uctx_raw: *mut u8) {
             (*tls_ptr).guest_x15 = uc.uc_mcontext.regs[15];
         }
         if uc.uc_mcontext.pc != orig_pc {
-            global_lock(g);
+            global_lock_with_tid(g_ref, cur_tid);
+            // SAFETY: Holding `global_lock` grants exclusive access to `gp`.
+            let g = unsafe { &mut *gp };
             let redir = translate_block_locked(g, uc.uc_mcontext.pc);
             // SAFETY: `redir` is valid under `global_lock`.
             let redir_direct = unsafe { (*redir).shadow_direct_pc() };
-            global_unlock(g);
+            global_unlock_with_tls(g_ref, ptr::null_mut());
             uc.uc_mcontext.pc = redir_direct;
-        } else {
-            uc.uc_mcontext.pc = pc;
-            if in_exact_buf {
+        } else if in_exact_buf {
+            // If the nested signal handler also entered `exact_buf` and replaced
+            // its code, re-translate the interrupted instruction at `orig_pc`
+            // into `exact_buf` before resuming so we never jump into overwritten code.
+            // SAFETY: `tls_ptr` is valid.
+            let exact_clobbered = unsafe {
+                (*tls_ptr).exact_orig_pc != saved_exact_orig_pc
+                    || (*tls_ptr).exact_len != saved_exact_len
+            };
+            if exact_clobbered {
+                // SAFETY: `tls_ptr` is valid; re-emit exact step at exact `orig_pc`.
+                unsafe {
+                    (*tls_ptr).in_exact = 1;
+                    (*tls_ptr).budget += SWC_BUDGET_BIAS;
+                }
+                // SAFETY: `tls_ptr` is valid for this thread; re-emits `exact_buf`.
+                let fresh_eb = unsafe { swc_slow_exact_step(tls_ptr, orig_pc) };
+                uc.uc_mcontext.pc = fresh_eb.wrapping_add(4);
+            } else {
+                uc.uc_mcontext.pc = pc;
                 // SAFETY: `tls_ptr` is valid; restore unbiased exact budget when resuming `exact_buf`.
                 unsafe {
+                    (*tls_ptr).in_exact = saved_in_exact.max(1);
                     (*tls_ptr).budget += SWC_BUDGET_BIAS;
-                    (*tls_ptr).in_exact = 1;
                 }
             }
+        } else {
+            uc.uc_mcontext.pc = pc;
         }
         // SAFETY: `tls_ptr` is valid.
         uc.uc_mcontext.regs[18] = unsafe { (*tls_ptr).budget as u64 };
         uc.uc_mcontext.regs[15] = saved_hw_x15;
     } else {
+        // SAFETY: `tls_ptr` is valid; restore interrupted exact metadata.
+        unsafe {
+            (*tls_ptr).in_exact = saved_in_exact;
+            (*tls_ptr).exact_orig_pc = saved_exact_orig_pc;
+            (*tls_ptr).exact_len = saved_exact_len;
+        }
         uc.uc_mcontext.regs[18] = saved_hw_x18;
         uc.uc_mcontext.regs[15] = saved_hw_x15;
     }
@@ -3258,39 +3789,53 @@ pub unsafe extern "C" fn swc_slow_chain_miss(
     target_orig_pc: u64,
 ) -> u64 {
     // SAFETY: `tls` and `(*tls).global` are valid for the process lifetime.
-    let g = unsafe { &mut *(*tls).global };
-    let t0 = if g.stats_detail { read_cntvct() } else { 0 };
-    global_lock(g);
+    let g_ptr = unsafe { (*tls).global };
+    // SAFETY: Shared reference before locking.
+    let g_ref = unsafe { &*g_ptr };
+    // SAFETY: `tls` is valid for the calling thread.
+    let tid = unsafe { (*tls).tid.load(Ordering::Acquire) };
+    let t0 = if g_ref.stats_detail { read_cntvct() } else { 0 };
+    global_lock_with_tid(g_ref, tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+    let g = unsafe { &mut *g_ptr };
     g.chain_misses += 1;
     let ent = translate_block_locked(g, target_orig_pc);
     // SAFETY: `ent` is valid under `global_lock`.
     let (shadow_direct, shadow_indirect) =
         unsafe { ((*ent).shadow_direct_pc(), (*ent).shadow_indirect_pc) };
 
-    // SAFETY: `patch_site` is an aligned 4-byte instruction inside the RWX cache.
-    let orig_br = unsafe { ptr::read_unaligned(patch_site as *const u32) };
-    let (write_addr, patched) = if let Some(p) =
-        patch_branch_insn(orig_br, shadow_direct.wrapping_sub(patch_site) as i64)
-    {
-        (patch_site, p)
-    } else {
-        g.oor_chains += 1;
-        let stub_pc = patch_site.wrapping_add(branch_insn_offset(orig_br) as u64);
-        (stub_pc, encode::b(shadow_direct.wrapping_sub(stub_pc) as i64))
-    };
+    // Discard obsolete patch requests from a retired code-cache generation.
+    let code_lo = g.code_base as u64;
+    let code_hi = code_lo.wrapping_add(g.code_cap as u64);
+    if patch_site >= code_lo && patch_site.wrapping_add(4) <= code_hi {
+        // SAFETY: `patch_site` is an aligned 4-byte instruction inside the active RWX cache.
+        let orig_br = unsafe { ptr::read_unaligned(patch_site as *const u32) };
+        let (write_addr, patched) = if let Some(p) =
+            patch_branch_insn(orig_br, shadow_direct.wrapping_sub(patch_site) as i64)
+        {
+            (patch_site, p)
+        } else {
+            g.oor_chains += 1;
+            let stub_pc = patch_site.wrapping_add(branch_insn_offset(orig_br) as u64);
+            (stub_pc, encode::b(shadow_direct.wrapping_sub(stub_pc) as i64))
+        };
 
-    // SAFETY: `write_addr` is an aligned 4-byte instruction inside the RWX cache.
-    let orig_word = unsafe { ptr::read_unaligned(write_addr as *const u32) };
-    edge_record(g, ent, write_addr, orig_word, 0);
+        if write_addr >= code_lo && write_addr.wrapping_add(4) <= code_hi {
+            // SAFETY: `write_addr` is an aligned 4-byte instruction inside the active RWX cache.
+            let orig_word = unsafe { ptr::read_unaligned(write_addr as *const u32) };
+            edge_record(g, ent, write_addr, orig_word, 0);
 
-    // SAFETY: Atomic 32-bit release store is safe for concurrent instruction fetch on AArch64.
-    unsafe {
-        (&*(write_addr as *const AtomicU32)).store(patched, Ordering::Release);
+            // SAFETY: Atomic 32-bit release store is safe for concurrent instruction fetch on AArch64.
+            unsafe {
+                (&*(write_addr as *const AtomicU32)).store(patched, Ordering::Release);
+            }
+            flush_icache(write_addr, 4);
+        }
     }
-    flush_icache(write_addr, 4);
-    global_unlock(g);
+    global_unlock_with_tls(g_ref, tls);
     if t0 != 0 {
-        g.slow_chain_ticks
+        g_ref
+            .slow_chain_ticks
             .fetch_add(read_cntvct().wrapping_sub(t0), Ordering::Relaxed);
     }
     shadow_indirect
@@ -3302,23 +3847,25 @@ pub unsafe extern "C" fn swc_slow_chain_miss(
 pub unsafe extern "C" fn swc_slow_indirect_miss(tls: *mut SwcTls, target_orig_pc: u64) -> u64 {
     // SAFETY: `tls` and `(*tls).global` are valid.
     let tls_ref = unsafe { &mut *tls };
-    // SAFETY: `global` is valid for process lifetime.
-    let g = unsafe { &mut *tls_ref.global };
-    let t0 = if g.stats_detail { read_cntvct() } else { 0 };
-    g.indirect_misses.fetch_add(1, Ordering::Relaxed);
+    let g_ptr = tls_ref.global;
+    // SAFETY: Shared reference for lock-free read path.
+    let g_ref = unsafe { &*g_ptr };
+    let t0 = if g_ref.stats_detail { read_cntvct() } else { 0 };
+    g_ref.indirect_misses.fetch_add(1, Ordering::Relaxed);
 
     // Fast path: 100% lock-free seqlock lookup in `block_map` (zero atomic writes,
     // zero cache-line bouncing across threads!).
-    let seq1 = g.inv_seq.load(Ordering::Acquire);
+    let seq1 = g_ref.inv_seq.load(Ordering::Acquire);
     if (seq1 & 1) == 0
-        && let Some(ret) = block_map_find_lockfree(g, target_orig_pc)
+        && let Some(ret) = block_map_find_lockfree(g_ref, target_orig_pc)
     {
         core::sync::atomic::fence(Ordering::Acquire);
-        if g.inv_seq.load(Ordering::Relaxed) == seq1 {
+        if g_ref.inv_seq.load(Ordering::Relaxed) == seq1 {
             ind_cache_put(tls_ref, target_orig_pc, ret);
-            if g.inv_seq.load(Ordering::Acquire) == seq1 {
+            if g_ref.inv_seq.load(Ordering::Acquire) == seq1 {
                 if t0 != 0 {
-                    g.slow_ind_ticks
+                    g_ref
+                        .slow_ind_ticks
                         .fetch_add(read_cntvct().wrapping_sub(t0), Ordering::Relaxed);
                 }
                 return ret;
@@ -3326,14 +3873,18 @@ pub unsafe extern "C" fn swc_slow_indirect_miss(tls: *mut SwcTls, target_orig_pc
         }
     }
 
-    global_lock(g);
+    let tid = tls_ref.tid.load(Ordering::Acquire);
+    global_lock_with_tid(g_ref, tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+    let g = unsafe { &mut *g_ptr };
     let ent = translate_block_locked(g, target_orig_pc);
     // SAFETY: `ent` is valid under `global_lock`.
     let ret = unsafe { (*ent).shadow_indirect_pc };
     ind_cache_put(tls_ref, target_orig_pc, ret);
-    global_unlock(g);
+    global_unlock_with_tls(g_ref, tls);
     if t0 != 0 {
-        g.slow_ind_ticks
+        g_ref
+            .slow_ind_ticks
             .fetch_add(read_cntvct().wrapping_sub(t0), Ordering::Relaxed);
     }
     ret
@@ -3349,53 +3900,66 @@ pub unsafe extern "C" fn swc_slow_ic_fill(
 ) -> u64 {
     // SAFETY: `tls` and `(*tls).global` are valid.
     let tls_ref = unsafe { &mut *tls };
-    // SAFETY: `global` is valid for process lifetime.
-    let g = unsafe { &mut *tls_ref.global };
-    let t0 = if g.stats_detail { read_cntvct() } else { 0 };
-    global_lock(g);
+    let g_ptr = tls_ref.global;
+    // SAFETY: Shared reference before locking.
+    let g_ref = unsafe { &*g_ptr };
+    let tid = tls_ref.tid.load(Ordering::Acquire);
+    let t0 = if g_ref.stats_detail { read_cntvct() } else { 0 };
+    global_lock_with_tid(g_ref, tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+    let g = unsafe { &mut *g_ptr };
     g.indirect_misses.fetch_add(1, Ordering::Relaxed);
     let ent = translate_block_locked(g, target_orig_pc);
     // SAFETY: `ent` is valid under `global_lock`.
     let (shadow_direct, shadow_indirect) =
         unsafe { ((*ent).shadow_direct_pc(), (*ent).shadow_indirect_pc) };
 
-    // SAFETY: `desc_ptr` points to an 8-byte aligned `IcDesc` in the RWX code cache.
-    let desc = unsafe { &*desc_ptr.cast::<IcDesc>() };
-    let cached_atom =
-        // SAFETY: `cached_orig_pc` is 8-byte aligned within `IcDesc`.
-        unsafe { &*(&raw const desc.cached_orig_pc).cast::<AtomicU64>() };
-    if cached_atom.load(Ordering::Relaxed) == 0
-        && let Some(patched) =
-            patch_branch_insn(encode::b(0), shadow_direct.wrapping_sub(desc.b_site) as i64)
-    {
-        let unchain = encode::b(desc.cold_relink.wrapping_sub(desc.b_site) as i64);
-        edge_record(g, ent, desc.b_site, unchain, 0);
-        // SAFETY: Atomic 32-bit release store patches `b_site` before publishing `cached_orig_pc`.
-        unsafe {
-            (&*(desc.b_site as *const AtomicU32)).store(patched, Ordering::Release);
-        }
-        // Redirect `cbnz sr, cold_miss` (at `b_site - 8`) straight to `desc.next_on_miss`
-        // (`cold_slot1` for Slot 0, `cold_poly` for Slot 1), eliminating the first-fill check.
-        let cbnz_site = desc.b_site.wrapping_sub(8);
-        // SAFETY: `cbnz_site` is an aligned 4-byte `cbnz` emitted 8 bytes before `b_site`.
-        let orig_cbnz = unsafe { ptr::read_unaligned(cbnz_site as *const u32) };
-        if let Some(patched_cbnz) =
-            patch_branch_insn(orig_cbnz, desc.next_on_miss.wrapping_sub(cbnz_site) as i64)
+    // Discard obsolete IC-fill requests from a retired code-cache generation.
+    let code_lo = g.code_base as u64;
+    let code_hi = code_lo.wrapping_add(g.code_cap as u64);
+    let desc_addr = desc_ptr as u64;
+    if desc_addr >= code_lo && desc_addr.wrapping_add(size_of::<IcDesc>() as u64) <= code_hi {
+        // SAFETY: `desc_ptr` points to an 8-byte aligned `IcDesc` in the active RWX cache.
+        let desc = unsafe { &*desc_ptr.cast::<IcDesc>() };
+        let cached_atom =
+            // SAFETY: `cached_orig_pc` is 8-byte aligned within `IcDesc`.
+            unsafe { &*(&raw const desc.cached_orig_pc).cast::<AtomicU64>() };
+        if cached_atom.load(Ordering::Relaxed) == 0
+            && desc.b_site >= code_lo
+            && desc.b_site.wrapping_add(4) <= code_hi
+            && let Some(patched) =
+                patch_branch_insn(encode::b(0), shadow_direct.wrapping_sub(desc.b_site) as i64)
         {
-            // SAFETY: Atomic 32-bit release store on aligned instruction word.
+            let unchain = encode::b(desc.cold_relink.wrapping_sub(desc.b_site) as i64);
+            edge_record(g, ent, desc.b_site, unchain, 0);
+            // SAFETY: Atomic 32-bit release store patches `b_site` before publishing `cached_orig_pc`.
             unsafe {
-                (&*(cbnz_site as *const AtomicU32)).store(patched_cbnz, Ordering::Release);
+                (&*(desc.b_site as *const AtomicU32)).store(patched, Ordering::Release);
             }
-            flush_icache(cbnz_site, 12);
-        } else {
-            flush_icache(desc.b_site, 4);
+            // Redirect `cbnz sr, cold_miss` (at `b_site - 8`) straight to `desc.next_on_miss`
+            // (`cold_slot1` for Slot 0, `cold_poly` for Slot 1), eliminating the first-fill check.
+            let cbnz_site = desc.b_site.wrapping_sub(8);
+            // SAFETY: `cbnz_site` is an aligned 4-byte `cbnz` emitted 8 bytes before `b_site`.
+            let orig_cbnz = unsafe { ptr::read_unaligned(cbnz_site as *const u32) };
+            if let Some(patched_cbnz) =
+                patch_branch_insn(orig_cbnz, desc.next_on_miss.wrapping_sub(cbnz_site) as i64)
+            {
+                // SAFETY: Atomic 32-bit release store on aligned instruction word.
+                unsafe {
+                    (&*(cbnz_site as *const AtomicU32)).store(patched_cbnz, Ordering::Release);
+                }
+                flush_icache(cbnz_site, 12);
+            } else {
+                flush_icache(desc.b_site, 4);
+            }
+            cached_atom.store(target_orig_pc, Ordering::Release);
         }
-        cached_atom.store(target_orig_pc, Ordering::Release);
     }
     ind_cache_put(tls_ref, target_orig_pc, shadow_indirect);
-    global_unlock(g);
+    global_unlock_with_tls(g_ref, tls);
     if t0 != 0 {
-        g.slow_ic_ticks
+        g_ref
+            .slow_ic_ticks
             .fetch_add(read_cntvct().wrapping_sub(t0), Ordering::Relaxed);
     }
     shadow_indirect
@@ -3407,16 +3971,28 @@ pub unsafe extern "C" fn swc_slow_ic_fill(
 pub unsafe extern "C" fn swc_slow_exact_step(tls: *mut SwcTls, orig_pc: u64) -> u64 {
     // SAFETY: `tls` and `(*tls).global` are valid.
     let tls_ref = unsafe { &mut *tls };
-    // SAFETY: `global` is valid for process lifetime.
-    let g = unsafe { &mut *tls_ref.global };
+
+    // Handle signal-return sentinel before decoding in every dispatch mode so
+    // exact-mode RET never tries to read instructions from 0xDEAD_0000_0000_1000.
+    if orig_pc == SWC_SIG_RETURN_SENTINEL {
+        exit_exact_for_fast(tls_ref);
+        return trampolines::swc_asm_sig_return_tramp as *const () as usize as u64;
+    }
+
+    let g_ptr = tls_ref.global;
+    // SAFETY: Shared reference before locking.
+    let g_ref = unsafe { &*g_ptr };
+    let tid = tls_ref.tid.load(Ordering::Acquire);
 
     if tls_ref.in_exact == 0 {
         if tls_ref.budget >= 0 {
-            global_lock(g);
+            global_lock_with_tid(g_ref, tid);
+            // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+            let g = unsafe { &mut *g_ptr };
             let ent = translate_block_locked(g, orig_pc);
             // SAFETY: `ent` is valid under `global_lock`.
             let ret = unsafe { (*ent).shadow_indirect_pc };
-            global_unlock(g);
+            global_unlock_with_tls(g_ref, tls);
             return ret;
         }
         tls_ref.in_exact = 1;
@@ -3424,13 +4000,13 @@ pub unsafe extern "C" fn swc_slow_exact_step(tls: *mut SwcTls, orig_pc: u64) -> 
     }
 
     if tls_ref.exact_buf.is_null() {
-        // SAFETY: Anonymous private RWX 4 KiB page for per-thread exact-boundary stepping.
+        // SAFETY: Anonymous private RWX 8 KiB mapping for per-thread exact-boundary stepping.
         let r = unsafe {
             linux_sys::mmap(
                 0,
                 SWC_EXACT_BUF_SIZE,
                 PROT_READ | PROT_WRITE | PROT_EXEC,
-                MAP_PRIVATE | MAP_ANONYMOUS,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                 -1,
                 0,
             )
@@ -3465,6 +4041,9 @@ pub unsafe extern "C" fn swc_slow_exact_step(tls: *mut SwcTls, orig_pc: u64) -> 
 
     e.emit32(encode::ldr_uoff(17, TLS_REG, offset_of!(SwcTls, scratch) + 8));
     let mut no_leaves = PendingLeaves::new();
+    global_lock_with_tid(g_ref, tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+    let g = unsafe { &mut *g_ptr };
     let _ = translate_body(
         g,
         &mut e,
@@ -3478,6 +4057,7 @@ pub unsafe extern "C" fn swc_slow_exact_step(tls: *mut SwcTls, orig_pc: u64) -> 
         },
         &mut no_leaves,
     );
+    global_unlock_with_tls(g_ref, tls);
     tls_ref.exact_orig_pc = orig_pc;
     tls_ref.exact_len = e.pos as u32;
 
@@ -3493,7 +4073,8 @@ pub unsafe extern "C" fn swc_slow_exact_step(tls: *mut SwcTls, orig_pc: u64) -> 
 /// Flush this thread's retired conditional branches to `SwcSharedPage` (if mapped)
 /// and re-arm `tls.slice_budget` / `tls.budget` against `target_branches`.
 /// When `preempt_pc` is `Some(pc)` and `retired >= target`, notifies the VMM via
-/// `write(g.swc_fd, &pc, 8)` before refreshing the next slice.
+/// `write(g.swc_fd, &pc, 8)` and reloads BOTH `retired` and `target` afterwards
+/// in case a scheduler handoff occurred during the kernel write.
 fn sync_shared_branches(
     g: &SwcGlobal,
     tls: &mut SwcTls,
@@ -3511,7 +4092,7 @@ fn sync_shared_branches(
     let delta = (tls.slice_budget as i64 - rem).max(0) as u64;
     // SAFETY: `g.shared_page` is a valid 4 KiB MAP_SHARED mapping for process lifetime.
     let sp = unsafe { &*g.shared_page };
-    let retired = if delta > 0 {
+    let mut retired = if delta > 0 {
         tls.total_retired = tls.total_retired.wrapping_add(delta);
         sp.retired_branches
             .fetch_add(delta, Ordering::AcqRel)
@@ -3521,14 +4102,28 @@ fn sync_shared_branches(
     };
 
     let mut target = sp.target_branches.load(Ordering::Acquire);
-    if let Some(orig_pc) = preempt_pc
-        && retired >= target
-        && g.swc_fd >= 0
-    {
-        sp.last_preempt_pc.store(orig_pc, Ordering::Release);
-        // SAFETY: `&orig_pc` is 8 readable bytes; triggers `MMIO_SWC_PREEMPT` in guest kernel.
-        let _ = unsafe { linux_sys::write(g.swc_fd, (&raw const orig_pc).cast::<u8>(), 8) };
-        target = sp.target_branches.load(Ordering::Acquire);
+    let swc_fd = g.swc_fd.load(Ordering::Acquire);
+    if let Some(orig_pc) = preempt_pc {
+        if retired >= target && swc_fd >= 0 {
+            sp.last_preempt_pc.store(orig_pc, Ordering::Release);
+            // SAFETY: `&orig_pc` is 8 readable bytes; triggers `MMIO_SWC_PREEMPT` in guest kernel.
+            let w = unsafe { linux_sys::write(swc_fd, (&raw const orig_pc).cast::<u8>(), 8) };
+            if g.require_vmm && (linux_sys::is_err(w) || w != 8) {
+                linux_sys::write_stderr(b"falsim-swcount: preemption notify write failed\n");
+                linux_sys::exit_group(126);
+            }
+            // Reload BOTH retired and target after the scheduling point so another
+            // task retiring branches during our preemption never leaves a stale budget.
+            retired = sp.retired_branches.load(Ordering::Acquire);
+            target = sp.target_branches.load(Ordering::Acquire);
+        } else if g.live_threads.load(Ordering::Acquire) > 1 {
+            // Deterministic scheduler yield for multi-threaded pure-CPU spin loops
+            // (e.g. Go runtime bgsweep/goschedIfBusy on 1 vCPU without --preempt)
+            // when a thread burns a full poll slice without syscalls.
+            linux_sys::sched_yield();
+            retired = sp.retired_branches.load(Ordering::Acquire);
+            target = sp.target_branches.load(Ordering::Acquire);
+        }
     }
 
     let next = target.saturating_sub(retired).clamp(1, SWC_SHARED_POLL_SLICE);
@@ -3539,6 +4134,37 @@ fn sync_shared_branches(
     } else {
         tls.in_exact = 1;
         tls.budget = next as i64;
+    }
+}
+
+/// # Safety
+/// Called exclusively from `swc_asm_do_clone` / `swc_asm_do_clone3` on the child's
+/// own DBI stack immediately after `clone` returns 0 in the child.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn swc_slow_clone_child_init(tls: *mut SwcTls, is_private_vm: u64) {
+    // SAFETY: `tls` and `(*tls).global` are valid in the newly created child.
+    let tls_ref = unsafe { &mut *tls };
+    let g_ptr = tls_ref.global;
+    // SAFETY: `g_ptr` is valid for process lifetime.
+    let g_ref = unsafe { &*g_ptr };
+    tls_ref.tid.store(linux_sys::gettid(), Ordering::Release);
+    tls_ref.exited.store(0, Ordering::Release);
+    tls_ref.deferred_sig.store(0, Ordering::Release);
+    if is_private_vm != 0 {
+        g_ref.lock.store(0, Ordering::Release);
+        g_ref.lock_owner_tid.store(0, Ordering::Release);
+        g_ref.live_threads.store(1, Ordering::Release);
+    }
+    // Re-arm child's branch budget from fresh `(retired, target)` after clone.
+    if !g_ref.shared_page.is_null() && g_ref.mode != Mode::DbiOnly {
+        // SAFETY: `shared_page` is valid.
+        let sp = unsafe { &*g_ref.shared_page };
+        let retired = sp.retired_branches.load(Ordering::Acquire);
+        let target = sp.target_branches.load(Ordering::Acquire);
+        let next = target.saturating_sub(retired).clamp(1, SWC_SHARED_POLL_SLICE);
+        tls_ref.slice_budget = next;
+        tls_ref.in_exact = 0;
+        tls_ref.budget = (next as i64) - SWC_BUDGET_BIAS;
     }
 }
 
@@ -3580,21 +4206,38 @@ pub unsafe extern "C" fn swc_slow_preempt(tls: *mut SwcTls, orig_pc: u64) {
 
 /// # Safety
 /// Called exclusively from `swc_asm_ic_ivau` with valid `tls`.
+/// Invalidates the architectural I-cache line containing `addr` and returns
+/// the freshly translated shadow block for `next_orig_pc`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn swc_slow_ic_ivau(tls: *mut SwcTls, addr: u64) {
+pub unsafe extern "C" fn swc_slow_ic_ivau(
+    tls: *mut SwcTls,
+    addr: u64,
+    next_orig_pc: u64,
+) -> u64 {
     // SAFETY: `tls` and `(*tls).global` are valid.
-    let g = unsafe { &mut *(*tls).global };
-    g.ic_ivau_calls.fetch_add(1, Ordering::Relaxed);
+    let tls_ref = unsafe { &mut *tls };
+    let g_ptr = tls_ref.global;
+    // SAFETY: Shared reference before locking.
+    let g_ref = unsafe { &*g_ptr };
+    g_ref.ic_ivau_calls.fetch_add(1, Ordering::Relaxed);
     // SAFETY: Executing guest's requested `ic ivau` for hardware I-cache coherence.
     unsafe {
         asm!("ic ivau, {}", in(reg) addr, options(nostack));
     }
-    if !page_set_contains(g, addr) {
-        return;
+    let tid = tls_ref.tid.load(Ordering::Acquire);
+    let line = g_ref.icache_line_size.max(16);
+    if page_set_contains(g_ref, addr) {
+        global_lock_with_tid(g_ref, tid);
+        // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+        let g = unsafe { &mut *g_ptr };
+        invalidate_range_locked(g, addr & !(line - 1), line);
+        let next_ent = translate_block_locked(g, next_orig_pc);
+        // SAFETY: `next_ent` is valid under `global_lock`.
+        let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
+        global_unlock_with_tls(g_ref, tls);
+        return next_shadow;
     }
-    global_lock(g);
-    invalidate_range_locked(g, addr & !63, 64);
-    global_unlock(g);
+    lookup_or_translate_next(g_ptr, tls, next_orig_pc)
 }
 
 /// Parse a Linux `#!` shebang header from `hdr` (up to 256 bytes, matching `fs/binfmt_script.c`).
@@ -3687,9 +4330,226 @@ fn pick_launcher_path(g: &SwcGlobal) -> Option<*const u8> {
     None
 }
 
+fn safe_copy_from_guest(dst: &mut [u8], src: *const u8) -> Result<(), i64> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    if src.is_null() {
+        return Err(EFAULT);
+    }
+    // SAFETY: `dst` is writable for `dst.len()`; `swc_asm_safe_copy` catches
+    // SIGSEGV/SIGBUS on `src` and returns `-EFAULT`.
+    let rc = unsafe { trampolines::swc_asm_safe_copy(dst.as_mut_ptr(), src, dst.len()) };
+    if rc == 0 { Ok(()) } else { Err(EFAULT) }
+}
+
+fn safe_copy_to_guest(dst: *mut u8, src: &[u8]) -> Result<(), i64> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if dst.is_null() {
+        return Err(EFAULT);
+    }
+    // SAFETY: `src` is readable for `src.len()`; `swc_asm_safe_copy` catches
+    // SIGSEGV/SIGBUS on `dst` and returns `-EFAULT`.
+    let rc = unsafe { trampolines::swc_asm_safe_copy(dst, src.as_ptr(), src.len()) };
+    if rc == 0 { Ok(()) } else { Err(EFAULT) }
+}
+
+/// Fault-safe copy of a NUL-terminated C string from guest memory into `dst`,
+/// always NUL-terminating `dst` and returning the byte length (excluding NUL).
+fn safe_copy_cstr(dst: &mut [u8], src: *const u8) -> Result<usize, i64> {
+    if src.is_null() || dst.is_empty() {
+        return Err(EFAULT);
+    }
+    let max_len = dst.len() - 1;
+    let mut n = 0usize;
+    while n < max_len {
+        let mut b = 0u8;
+        // SAFETY: Reading 1 byte at a time via fault-safe copy.
+        let rc = unsafe { trampolines::swc_asm_safe_copy(&raw mut b, src.add(n), 1) };
+        if rc != 0 {
+            return Err(EFAULT);
+        }
+        if b == 0 {
+            dst[n] = 0;
+            return Ok(n);
+        }
+        dst[n] = b;
+        n += 1;
+    }
+    dst[max_len] = 0;
+    Ok(max_len)
+}
+
+fn format_u32_decimal(mut v: u32, out: &mut [u8; 16]) -> usize {
+    let mut digits = [0u8; 12];
+    let mut n = 0usize;
+    if v == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 {
+            digits[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    for i in 0..n {
+        out[i] = digits[n - 1 - i];
+    }
+    out[n] = 0;
+    n
+}
+
+fn read_exact_fd(fd: i32, off: i64, buf: &mut [u8]) -> bool {
+    if linux_sys::lseek(fd, off, 0) < 0 {
+        return false;
+    }
+    let mut got = 0usize;
+    while got < buf.len() {
+        // SAFETY: `buf[got..]` is writable for `buf.len() - got` bytes.
+        let r = unsafe { linux_sys::read(fd, buf.as_mut_ptr().add(got), buf.len() - got) };
+        if r <= 0 {
+            return false;
+        }
+        got += r as usize;
+    }
+    true
+}
+
+/// Pre-validate an ELF64 AArch64 binary (and its `PT_INTERP` dynamic linker, if
+/// any) BEFORE calling kernel `execve`, so missing/corrupt/overlapping targets
+/// return exact Linux errnos to the calling process instead of replacing it.
+fn validate_elf_fd_for_exec(fd: i32, check_interp: bool) -> Result<(), i64> {
+    const PT_LOAD: u32 = 1;
+    const PT_INTERP: u32 = 3;
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+    const EM_AARCH64: u16 = 183;
+    const SELF_IMAGE_LO: u64 = 0x6000_0000;
+    const SELF_IMAGE_HI: u64 = 0x6020_0000;
+
+    let mut eh = [0u8; 64];
+    if !read_exact_fd(fd, 0, &mut eh) {
+        return Err(ENOEXEC);
+    }
+    if &eh[0..4] != b"\x7fELF" || eh[4] != 2 || eh[5] != 1 {
+        return Err(ENOEXEC);
+    }
+    let e_type = u16::from_le_bytes([eh[16], eh[17]]);
+    let e_machine = u16::from_le_bytes([eh[18], eh[19]]);
+    let e_phoff = u64::from_le_bytes([
+        eh[32], eh[33], eh[34], eh[35], eh[36], eh[37], eh[38], eh[39],
+    ]);
+    let e_phentsize = u16::from_le_bytes([eh[54], eh[55]]);
+    let e_phnum = u16::from_le_bytes([eh[56], eh[57]]);
+    if (e_type != ET_EXEC && e_type != ET_DYN)
+        || e_machine != EM_AARCH64
+        || e_phentsize != 56
+        || e_phnum == 0
+        || e_phnum > 32
+    {
+        return Err(ENOEXEC);
+    }
+
+    let mut ph_buf = [0u8; 32 * 56];
+    let ph_len = usize::from(e_phnum) * 56;
+    if !read_exact_fd(fd, e_phoff as i64, &mut ph_buf[..ph_len]) {
+        return Err(ENOEXEC);
+    }
+
+    let mut has_load = false;
+    let mut interp_path = [0u8; 256];
+    let mut has_interp = false;
+
+    for i in 0..usize::from(e_phnum) {
+        let ph = &ph_buf[i * 56..(i + 1) * 56];
+        let p_type = u32::from_le_bytes([ph[0], ph[1], ph[2], ph[3]]);
+        let p_offset = u64::from_le_bytes([
+            ph[8], ph[9], ph[10], ph[11], ph[12], ph[13], ph[14], ph[15],
+        ]);
+        let p_vaddr = u64::from_le_bytes([
+            ph[16], ph[17], ph[18], ph[19], ph[20], ph[21], ph[22], ph[23],
+        ]);
+        let p_filesz = u64::from_le_bytes([
+            ph[32], ph[33], ph[34], ph[35], ph[36], ph[37], ph[38], ph[39],
+        ]);
+        let p_memsz = u64::from_le_bytes([
+            ph[40], ph[41], ph[42], ph[43], ph[44], ph[45], ph[46], ph[47],
+        ]);
+
+        if p_type == PT_LOAD {
+            if p_filesz > p_memsz {
+                return Err(ENOEXEC);
+            }
+            let Some(end_raw) = p_vaddr.checked_add(p_memsz) else {
+                return Err(ENOEXEC);
+            };
+            let Some(hi_raw) = end_raw.checked_add(0xFFF) else {
+                return Err(ENOEXEC);
+            };
+            let hi = hi_raw & !0xFFF;
+            let lo = p_vaddr & !0xFFF;
+            if hi < lo || p_offset.checked_add(p_filesz).is_none() {
+                return Err(ENOEXEC);
+            }
+            if e_type == ET_EXEC && lo < SELF_IMAGE_HI && hi > SELF_IMAGE_LO {
+                return Err(ENOEXEC);
+            }
+            has_load = true;
+        } else if p_type == PT_INTERP && check_interp {
+            if p_filesz == 0 || (p_filesz as usize) >= interp_path.len() {
+                return Err(ENOEXEC);
+            }
+            let n = p_filesz as usize;
+            if !read_exact_fd(fd, p_offset as i64, &mut interp_path[..n]) {
+                return Err(ENOEXEC);
+            }
+            interp_path[n] = 0;
+            has_interp = true;
+        }
+    }
+
+    if !has_load {
+        return Err(ENOEXEC);
+    }
+
+    if has_interp {
+        // SAFETY: `interp_path` is NUL-terminated.
+        let ifd = unsafe {
+            linux_sys::openat(AT_FDCWD, interp_path.as_ptr(), O_RDONLY | O_CLOEXEC, 0)
+        };
+        if linux_sys::is_err(ifd) {
+            return Err(ifd);
+        }
+        let ifd = ifd as i32;
+        let mut st = Stat::default();
+        // SAFETY: `&mut st` is writable.
+        if linux_sys::is_err(unsafe { linux_sys::fstat(ifd, &raw mut st) })
+            || (st.st_mode & S_IFMT) != S_IFREG
+        {
+            linux_sys::close(ifd);
+            return Err(EACCES);
+        }
+        // SAFETY: `interp_path` is NUL-terminated.
+        let acc = unsafe { linux_sys::faccessat(AT_FDCWD, interp_path.as_ptr(), X_OK) };
+        if linux_sys::is_err(acc) {
+            linux_sys::close(ifd);
+            return Err(acc);
+        }
+        let res = validate_elf_fd_for_exec(ifd, false);
+        linux_sys::close(ifd);
+        res?;
+    }
+
+    Ok(())
+}
+
 /// Intercept guest `execve` / `execveat` to re-launch the target ELF (after resolving
-/// up to 4 levels of `#!` shebangs) under `falsim-swcount --exec`, preserving `argv[0]`
-/// and native Linux kernel `execve` semantics (`vfork`, `O_CLOEXEC`, signal resets).
+/// up to 4 levels of `#!` shebangs) under `falsim-swcount --exec-fd`, preserving
+/// `argv[0]`, `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH` (`memfd`/unlinked files), and
+/// native Linux kernel `execve` error semantics.
 fn handle_execve(
     g: &SwcGlobal,
     dirfd: i32,
@@ -3704,38 +4564,51 @@ fn handle_execve(
     let mut cur_path = [0u8; 512];
     let mut cur_dirfd = dirfd;
     let mut path_len: usize;
+    let mut use_direct_dirfd = false;
 
-    // SAFETY: Non-null `path_ptr` is a NUL-terminated C string from guest `execveat(2)`.
-    let empty_path = path_ptr.is_null() || unsafe { *path_ptr } == 0;
+    let mut first_byte = 0u8;
+    let empty_path = if path_ptr.is_null() {
+        true
+    } else {
+        match safe_copy_from_guest(core::slice::from_mut(&mut first_byte), path_ptr) {
+            Ok(()) => first_byte == 0,
+            Err(e) => return e,
+        }
+    };
+
     if (flags & AT_EMPTY_PATH) != 0 && empty_path {
+        use_direct_dirfd = true;
+        // Best-effort path label for `/proc/self/exe` and `AT_EXECFN`.
         let mut proc_fd = [0u8; 32];
         format_proc_fd_path(dirfd, &mut proc_fd);
         // SAFETY: `proc_fd` is NUL-terminated; `cur_path` is writable.
         let n = unsafe {
             linux_sys::readlinkat(AT_FDCWD, proc_fd.as_ptr(), cur_path.as_mut_ptr(), cur_path.len() - 1)
         };
-        if linux_sys::is_err(n) {
-            return n;
+        if !linux_sys::is_err(n) && n > 0 {
+            path_len = n as usize;
+            cur_path[path_len] = 0;
+        } else {
+            let fallback = b"/proc/self/fd\0";
+            cur_path[..fallback.len()].copy_from_slice(fallback);
+            path_len = fallback.len() - 1;
         }
-        path_len = n as usize;
-        cur_path[path_len] = 0;
         cur_dirfd = AT_FDCWD;
     } else {
         if path_ptr.is_null() {
-            return -14; // EFAULT
+            return EFAULT;
         }
-        // SAFETY: Guest passed NUL-terminated path to `execve`/`execveat`.
-        let pbytes = unsafe { linux_sys::cstr_bytes(path_ptr) };
-        if pbytes == b"/proc/self/exe" && g.exec_path_len > 0 {
-            let n = g.exec_path_len.min(cur_path.len() - 1);
-            cur_path[..n].copy_from_slice(&g.exec_path[..n]);
-            cur_path[n] = 0;
-            path_len = n;
+        let n = match safe_copy_cstr(&mut cur_path, path_ptr) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if &cur_path[..n] == b"/proc/self/exe" && g.exec_path_len > 0 {
+            let en = g.exec_path_len.min(cur_path.len() - 1);
+            cur_path[..en].copy_from_slice(&g.exec_path[..en]);
+            cur_path[en] = 0;
+            path_len = en;
             cur_dirfd = AT_FDCWD;
         } else {
-            let n = pbytes.len().min(cur_path.len() - 1);
-            cur_path[..n].copy_from_slice(&pbytes[..n]);
-            cur_path[n] = 0;
             path_len = n;
         }
     }
@@ -3747,16 +4620,27 @@ fn handle_execve(
     let mut buf_used = 0usize;
     let mut orig_script_path = [0u8; 512];
     let mut has_script_path = false;
+    let mut exec_fd: i32 = -1;
 
-    for _depth in 0..5 {
-        // SAFETY: `cur_path` is NUL-terminated.
-        let fd = unsafe {
-            linux_sys::openat(cur_dirfd, cur_path.as_ptr(), O_RDONLY | O_CLOEXEC, 0)
+    for depth in 0..5 {
+        let fd = if depth == 0 && use_direct_dirfd {
+            let dup = linux_sys::fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
+            if linux_sys::is_err(dup) {
+                return dup;
+            }
+            dup as i32
+        } else {
+            let mut open_flags = O_RDONLY | O_CLOEXEC;
+            if depth == 0 && (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+                open_flags |= O_NOFOLLOW;
+            }
+            // SAFETY: `cur_path` is NUL-terminated.
+            let opened = unsafe { linux_sys::openat(cur_dirfd, cur_path.as_ptr(), open_flags, 0) };
+            if linux_sys::is_err(opened) {
+                return opened;
+            }
+            opened as i32
         };
-        if linux_sys::is_err(fd) {
-            return fd;
-        }
-        let fd = fd as i32;
 
         let mut st = Stat::default();
         // SAFETY: `&mut st` is writable.
@@ -3772,53 +4656,63 @@ fn handle_execve(
             linux_sys::close(fd);
             return EACCES;
         }
-        // Resolve relative `dirfd` paths into absolute paths via `/proc/self/fd/<fd>`.
-        if cur_dirfd != AT_FDCWD && cur_path[0] != b'/' {
-            let mut proc_fd = [0u8; 32];
-            format_proc_fd_path(fd, &mut proc_fd);
-            let mut resolved = [0u8; 512];
-            // SAFETY: `proc_fd` is NUL-terminated; `resolved` is writable.
-            let n = unsafe {
-                linux_sys::readlinkat(
-                    AT_FDCWD,
-                    proc_fd.as_ptr(),
-                    resolved.as_mut_ptr(),
-                    resolved.len() - 1,
-                )
-            };
-            if !linux_sys::is_err(n) && n > 0 {
-                let n = n as usize;
-                cur_path[..n].copy_from_slice(&resolved[..n]);
-                cur_path[n] = 0;
-                path_len = n;
-                cur_dirfd = AT_FDCWD;
+        if depth == 0 && use_direct_dirfd {
+            if (st.st_mode & 0o111) == 0 {
+                linux_sys::close(fd);
+                return EACCES;
             }
-        }
-        // SAFETY: `cur_path` is NUL-terminated.
-        let acc = unsafe { linux_sys::faccessat(cur_dirfd, cur_path.as_ptr(), X_OK) };
-        if linux_sys::is_err(acc) {
-            linux_sys::close(fd);
-            return acc;
+        } else {
+            // Resolve relative `dirfd` paths into absolute paths via `/proc/self/fd/<fd>`.
+            if cur_dirfd != AT_FDCWD && cur_path[0] != b'/' {
+                let mut proc_fd = [0u8; 32];
+                format_proc_fd_path(fd, &mut proc_fd);
+                let mut resolved = [0u8; 512];
+                // SAFETY: `proc_fd` is NUL-terminated; `resolved` is writable.
+                let n = unsafe {
+                    linux_sys::readlinkat(
+                        AT_FDCWD,
+                        proc_fd.as_ptr(),
+                        resolved.as_mut_ptr(),
+                        resolved.len() - 1,
+                    )
+                };
+                if !linux_sys::is_err(n) && n > 0 {
+                    let n = n as usize;
+                    cur_path[..n].copy_from_slice(&resolved[..n]);
+                    cur_path[n] = 0;
+                    path_len = n;
+                    cur_dirfd = AT_FDCWD;
+                }
+            }
+            // SAFETY: `cur_path` is NUL-terminated.
+            let acc = unsafe { linux_sys::faccessat(cur_dirfd, cur_path.as_ptr(), X_OK) };
+            if linux_sys::is_err(acc) {
+                linux_sys::close(fd);
+                return acc;
+            }
         }
 
         let mut hdr = [0u8; 256];
+        let _ = linux_sys::lseek(fd, 0, 0);
         // SAFETY: `hdr` is writable for 256 bytes.
         let nr = unsafe { linux_sys::read(fd, hdr.as_mut_ptr(), hdr.len()) };
-        linux_sys::close(fd);
         if nr <= 0 {
+            linux_sys::close(fd);
             return ENOEXEC;
         }
-        let hdr = &hdr[..nr as usize];
+        let hdr_slice = &hdr[..nr as usize];
 
-        if hdr.len() >= 20 && &hdr[0..4] == b"\x7fELF" {
-            let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
-            if e_machine != 183 {
-                return ENOEXEC;
+        if hdr_slice.len() >= 4 && &hdr_slice[0..4] == b"\x7fELF" {
+            if let Err(err) = validate_elf_fd_for_exec(fd, true) {
+                linux_sys::close(fd);
+                return err;
             }
+            exec_fd = fd;
             break;
         }
 
-        let Some((interp, opt_arg)) = parse_shebang(hdr) else {
+        linux_sys::close(fd);
+        let Some((interp, opt_arg)) = parse_shebang(hdr_slice) else {
             return ENOEXEC;
         };
         if !has_script_path {
@@ -3828,7 +4722,6 @@ fn handle_execve(
         if buf_used + 2 > shebang_bufs.len() || n_shebang + 2 > shebang_ptrs.len() {
             return ENOEXEC;
         }
-        // Push [interp, opt_arg?] for this level; subsequent levels prepend in front.
         let mut level_ptrs = [ptr::null::<u8>(); 2];
         let mut level_n = 0usize;
         let in_len = interp.len().min(255);
@@ -3845,7 +4738,6 @@ fn handle_execve(
             level_n += 1;
             buf_used += 1;
         }
-        // Prepend `level_ptrs[..level_n]` in front of existing `shebang_ptrs[..n_shebang]`.
         for i in (0..n_shebang).rev() {
             shebang_ptrs[i + level_n] = shebang_ptrs[i];
         }
@@ -3858,16 +4750,34 @@ fn handle_execve(
         cur_dirfd = AT_FDCWD;
     }
 
-    // Count guest `argv` entries.
+    if exec_fd < 0 {
+        return ENOEXEC;
+    }
+
+    // Count guest `argv` entries fault-safely.
     let mut orig_argc = 0usize;
     if !argv_ptr.is_null() {
-        // SAFETY: `argv_ptr` is NULL-terminated per `execve(2)`.
-        while !unsafe { *argv_ptr.add(orig_argc) }.is_null() {
+        loop {
+            let mut ptr_bytes = [0u8; size_of::<*const u8>()];
+            // SAFETY: Reading pointer-sized slot from guest `argv` array via fault-safe copy.
+            let slot_ptr = unsafe { argv_ptr.add(orig_argc) }.cast::<u8>();
+            if let Err(e) = safe_copy_from_guest(&mut ptr_bytes, slot_ptr) {
+                linux_sys::close(exec_fd);
+                return e;
+            }
+            let p = usize::from_ne_bytes(ptr_bytes) as *const u8;
+            if p.is_null() {
+                break;
+            }
             orig_argc += 1;
         }
     }
 
-    let extra_prefix = 3 + n_shebang + usize::from(has_script_path);
+    let mut fd_str = [0u8; 16];
+    format_u32_decimal(exec_fd as u32, &mut fd_str);
+
+    let vmm_extra = usize::from(g.require_vmm);
+    let extra_prefix = 4 + vmm_extra + n_shebang + usize::from(has_script_path);
     let tail_start = if has_script_path && orig_argc > 0 { 1 } else { 0 };
     let tail_argc = orig_argc.saturating_sub(tail_start);
     let total_ptrs = extra_prefix + tail_argc + 1 + usize::from(!has_script_path && orig_argc == 0);
@@ -3880,22 +4790,30 @@ fn handle_execve(
         let bytes = (total_ptrs * size_of::<*const u8>()).next_multiple_of(4096);
         // SAFETY: Temporary anonymous mapping for large `argv` array.
         let m = unsafe {
-            linux_sys::mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+            linux_sys::mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
         };
         if linux_sys::is_err(m) {
+            linux_sys::close(exec_fd);
             return m;
         }
         heap_alloc = (m as *mut *const u8, bytes);
         m as *mut *const u8
     };
 
-    const EXEC_FLAG: &[u8] = b"--exec\0";
+    const VMM_FLAG: &[u8] = b"--vmm\0";
+    const EXEC_FD_FLAG: &[u8] = b"--exec-fd\0";
     let mut idx = 0usize;
     // SAFETY: `out_argv` has capacity `>= total_ptrs`.
     unsafe {
         *out_argv.add(idx) = launcher;
         idx += 1;
-        *out_argv.add(idx) = EXEC_FLAG.as_ptr();
+        if g.require_vmm {
+            *out_argv.add(idx) = VMM_FLAG.as_ptr();
+            idx += 1;
+        }
+        *out_argv.add(idx) = EXEC_FD_FLAG.as_ptr();
+        idx += 1;
+        *out_argv.add(idx) = fd_str.as_ptr();
         idx += 1;
         *out_argv.add(idx) = cur_path.as_ptr();
         idx += 1;
@@ -3911,14 +4829,27 @@ fn handle_execve(
             idx += 1;
         }
         for i in tail_start..orig_argc {
-            *out_argv.add(idx) = *argv_ptr.add(i);
+            let mut ptr_bytes = [0u8; size_of::<*const u8>()];
+            let slot_ptr = argv_ptr.add(i).cast::<u8>();
+            if let Err(e) = safe_copy_from_guest(&mut ptr_bytes, slot_ptr) {
+                linux_sys::close(exec_fd);
+                if !heap_alloc.0.is_null() {
+                    let _ = linux_sys::munmap(heap_alloc.0 as u64, heap_alloc.1);
+                }
+                return e;
+            }
+            *out_argv.add(idx) = usize::from_ne_bytes(ptr_bytes) as *const u8;
             idx += 1;
         }
         *out_argv.add(idx) = ptr::null();
     }
 
+    // Keep `exec_fd` open across `execve` so the new `falsim-swcount` image loads
+    // the exact already-validated file descriptor (`--exec-fd`).
+    let _ = linux_sys::fcntl(exec_fd, F_SETFD, 0);
     // SAFETY: `launcher`, `out_argv`, and `envp_ptr` satisfy `execve(2)`.
     let rc = unsafe { linux_sys::execve(launcher, out_argv, envp_ptr) };
+    linux_sys::close(exec_fd);
     if !heap_alloc.0.is_null() {
         // SAFETY: Freeing temporary mapping on failed `execve`.
         let _ = unsafe { linux_sys::munmap(heap_alloc.0 as u64, heap_alloc.1) };
@@ -3940,23 +4871,27 @@ fn exit_exact_for_fast(tls: &mut SwcTls) {
 pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u64 {
     // SAFETY: `tls`, `regs`, and `global` are valid for this syscall trap.
     let tls_ref = unsafe { &mut *tls };
-    // SAFETY: `global` is valid for process lifetime.
-    let g = unsafe { &mut *tls_ref.global };
+    let g_ptr = tls_ref.global;
+    // SAFETY: Shared reference before acquiring `global_lock`.
+    let g_ref = unsafe { &*g_ptr };
     // SAFETY: `regs` points to the active DBI stack frame.
     let r = unsafe { &mut *regs };
     let num = r.x[8] as i64;
-    g.syscalls.fetch_add(1, Ordering::Relaxed);
+    let tid = tls_ref.tid.load(Ordering::Acquire);
+    g_ref.syscalls.fetch_add(1, Ordering::Relaxed);
 
     // Flush this thread's retired conditional branches to the VMM shared page
     // before every guest syscall so clock_gettime / trace events / exit see exact counts.
-    sync_shared_branches(g, tls_ref, None, true);
+    sync_shared_branches(g_ref, tls_ref, None, true);
 
     if num == SYS_EXIT_GROUP {
-        print_stats_summary(g);
+        print_stats_summary(g_ref);
         linux_sys::exit_group(r.x[0] as i32);
     }
 
     if num == SYS_EXIT {
+        g_ref.live_threads.fetch_sub(1, Ordering::AcqRel);
+        tls_ref.exited.store(1, Ordering::Release);
         // SAFETY: Terminating the current thread after flushing its branch count.
         unsafe {
             let _ = linux_sys::syscall6(SYS_EXIT, r.x[0], 0, 0, 0, 0, 0);
@@ -3967,19 +4902,20 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
     // Any syscall returns to a fast-cache shadow block, so convert `in_exact` back to biased budget.
     exit_exact_for_fast(tls_ref);
 
-    // Protect `g.swc_fd` from guest fd-closing loops (`close`, `close_range`, `dup3`).
-    if g.swc_fd >= 0 {
-        if num == SYS_CLOSE && (r.x[0] as i32) == g.swc_fd {
+    // Protect `g_ref.swc_fd` from guest fd-closing loops (`close`, `close_range`, `dup3`).
+    let swc_fd = g_ref.swc_fd.load(Ordering::Acquire);
+    if swc_fd >= 0 {
+        if num == SYS_CLOSE && (r.x[0] as i32) == swc_fd {
             r.x[0] = 0;
-            return lookup_or_translate_next(g, r.pc);
+            return lookup_or_translate_next(g_ptr, tls, r.pc);
         }
         if num == SYS_CLOSE_RANGE {
             let first = r.x[0] as u32;
             let last = r.x[1] as u32;
-            let swc = g.swc_fd as u32;
+            let swc = swc_fd as u32;
             if first <= swc && swc <= last {
                 if first < swc {
-                    // SAFETY: Forwarding range below `g.swc_fd`.
+                    // SAFETY: Forwarding range below `swc_fd`.
                     let _ = unsafe {
                         linux_sys::syscall6(
                             SYS_CLOSE_RANGE,
@@ -3993,7 +4929,7 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
                     };
                 }
                 if swc < last {
-                    // SAFETY: Forwarding range above `g.swc_fd`.
+                    // SAFETY: Forwarding range above `swc_fd`.
                     let _ = unsafe {
                         linux_sys::syscall6(
                             SYS_CLOSE_RANGE,
@@ -4007,22 +4943,43 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
                     };
                 }
                 r.x[0] = 0;
-                return lookup_or_translate_next(g, r.pc);
+                return lookup_or_translate_next(g_ptr, tls, r.pc);
             }
         }
-        if num == SYS_DUP3 && (r.x[1] as i32) == g.swc_fd {
-            let moved = linux_sys::fcntl(g.swc_fd, F_DUPFD_CLOEXEC, (g.swc_fd as u64) + 1);
-            if !linux_sys::is_err(moved) {
-                linux_sys::close(g.swc_fd);
-                g.swc_fd = moved as i32;
+        if num == SYS_DUP3 && (r.x[1] as i32) == swc_fd {
+            // Relocate `swc_fd` before executing `dup3`; fail closed with `-EMFILE`
+            // if the fd table is full so the guest can never overwrite our VMM fd.
+            let mut moved = linux_sys::fcntl(swc_fd, F_DUPFD_CLOEXEC, (swc_fd as u64) + 1);
+            if linux_sys::is_err(moved) {
+                moved = linux_sys::fcntl(swc_fd, F_DUPFD_CLOEXEC, SWC_RESERVED_FD_MIN);
             }
+            if linux_sys::is_err(moved) {
+                moved = linux_sys::fcntl(swc_fd, F_DUPFD_CLOEXEC, 3);
+            }
+            if linux_sys::is_err(moved) {
+                r.x[0] = EMFILE as u64;
+                return lookup_or_translate_next(g_ptr, tls, r.pc);
+            }
+            let moved_fd = moved as i32;
+            // SAFETY: Forwarding guest's `dup3` now that `swc_fd` has a backup descriptor.
+            let res = unsafe {
+                linux_sys::syscall6(num, r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5])
+            };
+            if !linux_sys::is_err(res) {
+                g_ref.swc_fd.store(moved_fd, Ordering::Release);
+            } else {
+                linux_sys::close(moved_fd);
+            }
+            r.x[0] = res as u64;
+            sync_shared_branches(g_ref, tls_ref, None, true);
+            return lookup_or_translate_next(g_ptr, tls, r.pc);
         }
     }
 
-    if g.rewrap_exec && (num == SYS_EXECVE || num == SYS_EXECVEAT) {
+    if g_ref.rewrap_exec && (num == SYS_EXECVE || num == SYS_EXECVEAT) {
         let rc = if num == SYS_EXECVE {
             handle_execve(
-                g,
+                g_ref,
                 AT_FDCWD,
                 r.x[0] as *const u8,
                 r.x[1] as *const *const u8,
@@ -4031,7 +4988,7 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
             )
         } else {
             handle_execve(
-                g,
+                g_ref,
                 r.x[0] as i32,
                 r.x[1] as *const u8,
                 r.x[2] as *const *const u8,
@@ -4040,26 +4997,30 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
             )
         };
         r.x[0] = rc as u64;
-        return lookup_or_translate_next(g, r.pc);
+        sync_shared_branches(g_ref, tls_ref, None, true);
+        return lookup_or_translate_next(g_ptr, tls, r.pc);
     }
 
     if num == SYS_CLONE {
         let flags = r.x[0];
         let guest_child_sp = r.x[1];
         if (flags & CLONE_VM) != 0 {
-            let child_tls = alloc_tls(g);
+            let child_tls = alloc_tls(g_ptr, tls, true);
             // SAFETY: `child_tls` was freshly allocated by `alloc_tls`.
             unsafe {
                 (*child_tls).init_regs = *r;
                 (*child_tls).guest_x18 = r.x[18];
                 (*child_tls).guest_x15 = r.x[15];
             }
-            global_lock(g);
+            g_ref.live_threads.fetch_add(1, Ordering::AcqRel);
+            global_lock_with_tid(g_ref, tid);
+            // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+            let g = unsafe { &mut *g_ptr };
             g.threads_created += 1;
             let next_ent = translate_block_locked(g, r.pc);
             // SAFETY: `next_ent` is valid under `global_lock`.
             let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
-            global_unlock(g);
+            global_unlock_with_tls(g_ref, tls);
 
             // SAFETY: Passes valid `child_tls` and `next_shadow` to `swc_asm_do_clone`.
             let ret = unsafe {
@@ -4071,62 +5032,92 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
                     r.x[4],
                     child_tls,
                     next_shadow,
+                    0,
+                )
+            };
+            if ret < 0 {
+                g_ref.live_threads.fetch_sub(1, Ordering::AcqRel);
+                unlink_and_free_tls(g_ptr, tls, child_tls);
+            }
+            r.x[0] = ret as u64;
+            sync_shared_branches(g_ref, tls_ref, None, true);
+            return next_shadow;
+        }
+        if guest_child_sp != 0 {
+            // Private-VM `clone` with a custom child stack: run child trampoline on
+            // the CoW copy of `tls`'s DBI stack and restore `guest_child_sp` in child.
+            tls_ref.init_regs = *r;
+            tls_ref.guest_x18 = r.x[18];
+            tls_ref.guest_x15 = r.x[15];
+            let next_shadow = lookup_or_translate_next(g_ptr, tls, r.pc);
+            // SAFETY: Private-VM clone gives the child its own address space copy.
+            let ret = unsafe {
+                trampolines::swc_asm_do_clone(
+                    flags,
+                    guest_child_sp,
+                    r.x[2],
+                    r.x[3],
+                    r.x[4],
+                    tls,
+                    next_shadow,
+                    1,
                 )
             };
             r.x[0] = ret as u64;
+            sync_shared_branches(g_ref, tls_ref, None, true);
             return next_shadow;
         }
-        // SAFETY: Forwarding guest `fork()` syscall.
+        // SAFETY: Forwarding guest `fork()` syscall (same stack, private VM).
         let res = unsafe {
             linux_sys::syscall6(num, r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5])
         };
         if res == 0 {
-            g.lock.store(0, Ordering::Relaxed);
+            // SAFETY: Child process initializes its own TID, lock state, and branch budget.
+            unsafe { swc_slow_clone_child_init(tls, 1) };
+        } else {
+            sync_shared_branches(g_ref, tls_ref, None, true);
         }
         r.x[0] = res as u64;
-        global_lock(g);
-        let next_ent = translate_block_locked(g, r.pc);
-        // SAFETY: `next_ent` is valid under `global_lock`.
-        let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
-        global_unlock(g);
-        return next_shadow;
+        return lookup_or_translate_next(g_ptr, tls, r.pc);
     }
 
     if num == SYS_CLONE3 {
         let orig_args = r.x[0] as *const CloneArgs;
         let sz = r.x[1] as usize;
         if !orig_args.is_null() && sz >= 64 {
-            // SAFETY: Guest passed `orig_args` to `clone3(2)` with length `sz`.
-            let flags = unsafe { (*orig_args).flags };
+            let mut copy = CloneArgs::default();
+            let copy_sz = sz.min(size_of::<CloneArgs>());
+            // SAFETY: Fault-safe read of guest `clone_args` into `copy`.
+            let dst_slice = unsafe {
+                core::slice::from_raw_parts_mut((&raw mut copy).cast::<u8>(), copy_sz)
+            };
+            if let Err(e) = safe_copy_from_guest(dst_slice, orig_args.cast::<u8>()) {
+                r.x[0] = e as u64;
+                return lookup_or_translate_next(g_ptr, tls, r.pc);
+            }
+            let flags = copy.flags;
             if (flags & CLONE_VM) != 0 {
-                let child_tls = alloc_tls(g);
+                let child_tls = alloc_tls(g_ptr, tls, true);
                 // SAFETY: `child_tls` was freshly allocated.
                 unsafe {
                     (*child_tls).init_regs = *r;
                     (*child_tls).guest_x18 = r.x[18];
                     (*child_tls).guest_x15 = r.x[15];
                 }
-                let mut copy = CloneArgs::default();
-                let copy_sz = sz.min(size_of::<CloneArgs>());
-                // SAFETY: `copy_sz <= size_of::<CloneArgs>()` and `orig_args` is readable.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        orig_args.cast::<u8>(),
-                        (&raw mut copy).cast::<u8>(),
-                        copy_sz,
-                    );
-                }
                 let guest_child_sp = copy.stack.wrapping_add(copy.stack_size);
                 // SAFETY: `child_tls` is valid.
                 copy.stack = unsafe { (*child_tls).dbi_stack_base as u64 };
                 copy.stack_size = SWC_DBI_STACK_SIZE as u64;
 
-                global_lock(g);
+                g_ref.live_threads.fetch_add(1, Ordering::AcqRel);
+                global_lock_with_tid(g_ref, tid);
+                // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+                let g = unsafe { &mut *g_ptr };
                 g.threads_created += 1;
                 let next_ent = translate_block_locked(g, r.pc);
                 // SAFETY: `next_ent` is valid under `global_lock`.
                 let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
-                global_unlock(g);
+                global_unlock_with_tls(g_ref, tls);
 
                 // SAFETY: Passes valid `copy`, `child_tls`, and `next_shadow` to `swc_asm_do_clone3`.
                 let ret = unsafe {
@@ -4136,11 +5127,54 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
                         guest_child_sp,
                         child_tls,
                         next_shadow,
+                        0,
+                    )
+                };
+                if ret < 0 {
+                    g_ref.live_threads.fetch_sub(1, Ordering::AcqRel);
+                    unlink_and_free_tls(g_ptr, tls, child_tls);
+                }
+                r.x[0] = ret as u64;
+                sync_shared_branches(g_ref, tls_ref, None, true);
+                return next_shadow;
+            }
+            if copy.stack != 0 {
+                // Private-VM `clone3` with a custom child stack.
+                let guest_child_sp = copy.stack.wrapping_add(copy.stack_size);
+                tls_ref.init_regs = *r;
+                tls_ref.guest_x18 = r.x[18];
+                tls_ref.guest_x15 = r.x[15];
+                copy.stack = tls_ref.dbi_stack_base as u64;
+                copy.stack_size = SWC_DBI_STACK_SIZE as u64;
+                let next_shadow = lookup_or_translate_next(g_ptr, tls, r.pc);
+                // SAFETY: Private-VM clone3 gives the child its own address space copy.
+                let ret = unsafe {
+                    trampolines::swc_asm_do_clone3(
+                        &raw const copy,
+                        copy_sz,
+                        guest_child_sp,
+                        tls,
+                        next_shadow,
+                        1,
                     )
                 };
                 r.x[0] = ret as u64;
+                sync_shared_branches(g_ref, tls_ref, None, true);
                 return next_shadow;
             }
+            // Private-VM `clone3` without custom stack (`fork`-like).
+            // SAFETY: Forwarding guest's `clone3(2)` syscall directly.
+            let res = unsafe {
+                linux_sys::syscall6(num, r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5])
+            };
+            if res == 0 {
+                // SAFETY: Child process initializes its own TID, lock state, and branch budget.
+                unsafe { swc_slow_clone_child_init(tls, 1) };
+            } else {
+                sync_shared_branches(g_ref, tls_ref, None, true);
+            }
+            r.x[0] = res as u64;
+            return lookup_or_translate_next(g_ptr, tls, r.pc);
         }
     }
 
@@ -4150,63 +5184,119 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
         let oldact = r.x[2] as *mut KernelSigaction;
         let sigsetsize = r.x[3] as usize;
         if (1..=64).contains(&sig) {
-            if !oldact.is_null() {
-                // SAFETY: Guest provided writable `oldact` for `rt_sigaction(2)`.
-                unsafe {
-                    *oldact = g.guest_sa[sig as usize];
-                }
-            }
+            let mut guest_act = KernelSigaction::default();
+            let mut kernel_act = KernelSigaction::default();
+            let mut has_act = false;
             if !act.is_null() {
-                // SAFETY: Guest provided readable `act` for `rt_sigaction(2)`.
-                let guest_act = unsafe { *act };
-                g.guest_sa[sig as usize] = guest_act;
-                let mut kernel_act = guest_act;
-                if guest_act.sa_handler != SIG_DFL && guest_act.sa_handler != SIG_IGN {
+                // SAFETY: Fault-safe read of guest `KernelSigaction`.
+                let act_slice = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (&raw mut guest_act).cast::<u8>(),
+                        size_of::<KernelSigaction>(),
+                    )
+                };
+                if let Err(e) = safe_copy_from_guest(act_slice, act.cast::<u8>()) {
+                    r.x[0] = e as u64;
+                    return lookup_or_translate_next(g_ptr, tls, r.pc);
+                }
+                has_act = true;
+                kernel_act = guest_act;
+                let keep_fault_tramp = sig == 11 || sig == 7;
+                if keep_fault_tramp
+                    || (guest_act.sa_handler != SIG_DFL && guest_act.sa_handler != SIG_IGN)
+                {
                     kernel_act.sa_handler = swc_signal_handler as *const () as usize as u64;
-                    kernel_act.sa_flags = (guest_act.sa_flags
-                        & (SA_ONSTACK | SA_RESTART | SA_NODEFER | SA_RESETHAND))
-                        | SA_SIGINFO
-                        | SA_RESTORER;
+                    let base_flags = if guest_act.sa_handler != SIG_DFL
+                        && guest_act.sa_handler != SIG_IGN
+                    {
+                        guest_act.sa_flags & (SA_ONSTACK | SA_RESTART | SA_NODEFER | SA_RESETHAND)
+                    } else {
+                        SA_NODEFER
+                    };
+                    kernel_act.sa_flags = base_flags | SA_SIGINFO | SA_RESTORER;
                     kernel_act.sa_restorer =
                         trampolines::swc_asm_sa_restorer as *const () as usize as u64;
                 }
-                // SAFETY: Valid `kernel_act` pointer for `rt_sigaction(2)`.
-                let res = unsafe {
-                    linux_sys::rt_sigaction(sig, &raw const kernel_act, ptr::null_mut(), sigsetsize)
-                };
-                r.x[0] = res as u64;
-            } else {
-                r.x[0] = 0;
             }
-            global_lock(g);
+
+            // Stage `rt_sigaction` with the kernel first so invalid signals (SIGKILL,
+            // SIGSTOP, bad sigsetsize) fail without mutating `guest_sa`.
+            let mut kernel_old = KernelSigaction::default();
+            let k_act_ptr = if has_act {
+                &raw const kernel_act
+            } else {
+                ptr::null()
+            };
+            // SAFETY: Valid kernel pointers for `rt_sigaction(2)`.
+            let res = unsafe {
+                linux_sys::rt_sigaction(sig, k_act_ptr, &raw mut kernel_old, sigsetsize)
+            };
+            if linux_sys::is_err(res) {
+                r.x[0] = res as u64;
+                return lookup_or_translate_next(g_ptr, tls, r.pc);
+            }
+
+            global_lock_with_tid(g_ref, tid);
+            // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+            let g = unsafe { &mut *g_ptr };
+            let prev = if g.guest_sa_init[sig as usize] != 0 {
+                g.guest_sa[sig as usize]
+            } else {
+                kernel_old
+            };
+            let mut write_err = None;
+            if !oldact.is_null() {
+                // SAFETY: `prev` is POD `KernelSigaction`.
+                let prev_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&raw const prev).cast::<u8>(),
+                        size_of::<KernelSigaction>(),
+                    )
+                };
+                if let Err(e) = safe_copy_to_guest(oldact.cast::<u8>(), prev_bytes) {
+                    write_err = Some(e);
+                }
+            }
+            if let Some(e) = write_err {
+                // Restore kernel's previous action on `oldact` EFAULT.
+                if has_act {
+                    // SAFETY: Rolling back kernel disposition on EFAULT.
+                    let _ = unsafe {
+                        linux_sys::rt_sigaction(sig, &raw const kernel_old, ptr::null_mut(), sigsetsize)
+                    };
+                }
+                global_unlock_with_tls(g_ref, tls);
+                r.x[0] = e as u64;
+                return lookup_or_translate_next(g_ptr, tls, r.pc);
+            }
+            if has_act {
+                g.guest_sa[sig as usize] = guest_act;
+                g.guest_sa_init[sig as usize] = 1;
+            }
             let next_ent = translate_block_locked(g, r.pc);
             // SAFETY: `next_ent` is valid under `global_lock`.
             let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
-            global_unlock(g);
+            global_unlock_with_tls(g_ref, tls);
+            r.x[0] = 0;
             return next_shadow;
         }
     }
 
-    if num == SYS_READLINKAT && g.exec_path_len > 0 {
+    if num == SYS_READLINKAT && g_ref.exec_path_len > 0 {
         let path_ptr = r.x[1] as *const u8;
         if !path_ptr.is_null() {
-            // SAFETY: Guest passed NUL-terminated path to `readlinkat(2)`.
-            let path = unsafe { linux_sys::cstr_bytes(path_ptr) };
-            if path == b"/proc/self/exe" {
+            let mut pbuf = [0u8; 64];
+            if let Ok(plen) = safe_copy_cstr(&mut pbuf, path_ptr)
+                && &pbuf[..plen] == b"/proc/self/exe"
+            {
                 let buf = r.x[2] as *mut u8;
                 let bufsiz = r.x[3] as usize;
-                let n = g.exec_path_len.min(bufsiz);
-                // SAFETY: Guest provided writable buffer of `bufsiz` bytes.
-                unsafe {
-                    ptr::copy_nonoverlapping(g.exec_path.as_ptr(), buf, n);
+                let n = g_ref.exec_path_len.min(bufsiz);
+                match safe_copy_to_guest(buf, &g_ref.exec_path[..n]) {
+                    Ok(()) => r.x[0] = n as u64,
+                    Err(e) => r.x[0] = e as u64,
                 }
-                r.x[0] = n as u64;
-                global_lock(g);
-                let next_ent = translate_block_locked(g, r.pc);
-                // SAFETY: `next_ent` is valid under `global_lock`.
-                let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
-                global_unlock(g);
-                return next_shadow;
+                return lookup_or_translate_next(g_ptr, tls, r.pc);
             }
         }
     }
@@ -4219,46 +5309,71 @@ pub unsafe extern "C" fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u
     r.x[0] = res as u64;
 
     if !linux_sys::is_err(res) {
+        let page_align_range = |addr: u64, len: u64| -> (u64, u64) {
+            let start = addr & !0xFFF;
+            let end = addr.saturating_add(len).saturating_add(0xFFF) & !0xFFF;
+            (start, end.saturating_sub(start))
+        };
         if num == SYS_MUNMAP || num == SYS_MPROTECT {
-            global_lock(g);
-            invalidate_range_locked(g, a0, a1);
-            global_unlock(g);
+            let (start, len) = page_align_range(a0, a1);
+            global_lock_with_tid(g_ref, tid);
+            // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+            let g = unsafe { &mut *g_ptr };
+            invalidate_range_locked(g, start, len);
+            global_unlock_with_tls(g_ref, tls);
         } else if num == SYS_MMAP {
             if (a2 & (PROT_EXEC as u64)) != 0 || a0 != 0 {
-                global_lock(g);
-                invalidate_range_locked(g, res as u64, a1);
-                global_unlock(g);
+                let (start, len) = page_align_range(res as u64, a1);
+                global_lock_with_tid(g_ref, tid);
+                // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+                let g = unsafe { &mut *g_ptr };
+                invalidate_range_locked(g, start, len);
+                global_unlock_with_tls(g_ref, tls);
             }
         } else if num == SYS_MREMAP {
-            global_lock(g);
-            invalidate_range_locked(g, a0, a1);
-            invalidate_range_locked(g, res as u64, a2);
-            global_unlock(g);
+            let (old_s, old_l) = page_align_range(a0, a1);
+            let (new_s, new_l) = page_align_range(res as u64, a2);
+            global_lock_with_tid(g_ref, tid);
+            // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+            let g = unsafe { &mut *g_ptr };
+            invalidate_range_locked(g, old_s, old_l);
+            invalidate_range_locked(g, new_s, new_l);
+            global_unlock_with_tls(g_ref, tls);
         }
     }
 
     // Refresh target slice after guest syscall in case the VMM updated `target_branches`
     // (e.g. guest armed a timer or VMM set a new cluster slice horizon).
-    sync_shared_branches(g, tls_ref, None, true);
-    lookup_or_translate_next(g, r.pc)
+    sync_shared_branches(g_ref, tls_ref, None, true);
+    lookup_or_translate_next(g_ptr, tls, r.pc)
 }
 
-fn lookup_or_translate_next(g: &mut SwcGlobal, pc: u64) -> u64 {
-    let seq1 = g.inv_seq.load(Ordering::Acquire);
+fn lookup_or_translate_next(g_ptr: *mut SwcGlobal, tls: *mut SwcTls, pc: u64) -> u64 {
+    // SAFETY: `g_ptr` is valid for process lifetime.
+    let g_ref = unsafe { &*g_ptr };
+    let seq1 = g_ref.inv_seq.load(Ordering::Acquire);
     if (seq1 & 1) == 0
-        && let Some(next_shadow) = block_map_find_lockfree(g, pc)
+        && let Some(next_shadow) = block_map_find_lockfree(g_ref, pc)
     {
         core::sync::atomic::fence(Ordering::Acquire);
-        if g.inv_seq.load(Ordering::Relaxed) == seq1 {
+        if g_ref.inv_seq.load(Ordering::Relaxed) == seq1 {
             return next_shadow;
         }
     }
 
-    global_lock(g);
+    let tid = if tls.is_null() {
+        0
+    } else {
+        // SAFETY: `tls` is valid for the calling thread.
+        unsafe { (*tls).tid.load(Ordering::Acquire) }
+    };
+    global_lock_with_tid(g_ref, tid);
+    // SAFETY: Holding `global_lock` grants exclusive access to `g_ptr`.
+    let g = unsafe { &mut *g_ptr };
     let next_ent = translate_block_locked(g, pc);
     // SAFETY: `next_ent` is valid under `global_lock`.
     let next_shadow = unsafe { (*next_ent).shadow_indirect_pc };
-    global_unlock(g);
+    global_unlock_with_tls(g_ref, tls);
     next_shadow
 }
 
@@ -4296,6 +5411,7 @@ pub unsafe fn start(
     guest_sp: u64,
     envp: *const *const u8,
     exec_path: *const u8,
+    require_vmm: bool,
 ) -> ! {
     let g_ptr = alloc_anon_rw(size_of::<SwcGlobal>()).cast::<SwcGlobal>();
     // SAFETY: `g_ptr` is freshly mmap'd zeroed memory sized for `SwcGlobal`.
@@ -4305,7 +5421,10 @@ pub unsafe fn start(
     g.mode = Mode::EveryCond;
     g.ras_mode = RasMode::Off;
     g.ic_mode = IcMode::All;
-    g.swc_fd = -1;
+    g.require_vmm = require_vmm;
+    g.swc_fd = AtomicI32::new(-1);
+    g.live_threads = AtomicU64::new(1);
+    g.icache_line_size = (4u64 << (read_ctr_el0() & 0xF)).max(16);
 
     // Record our own executable path (`/proc/self/exe`) so `execve` re-wrapping
     // can locate `falsim-swcount` even outside Falsim VMs (`SWC_REWRAP_EXEC=1`).
@@ -4345,7 +5464,7 @@ pub unsafe fn start(
             let flags = unsafe { (*sp).flags.load(Ordering::Acquire) };
             if (flags & SWC_SHARED_FLAG_ACTIVE) != 0 {
                 g.shared_page = sp;
-                g.swc_fd = fd;
+                g.swc_fd.store(fd, Ordering::Release);
                 g.rewrap_exec = true;
             } else {
                 // SAFETY: Unmapping inactive shared page.
@@ -4357,54 +5476,64 @@ pub unsafe fn start(
         }
     }
 
-    // SAFETY: `envp` is valid per caller contract.
-    if let Some(v) = unsafe { find_env(envp, b"SWC_REWRAP_EXEC") }
-        && v.first() == Some(&b'1')
-    {
-        g.rewrap_exec = true;
+    if require_vmm && g.shared_page.is_null() {
+        linux_sys::write_stderr(
+            b"falsim-swcount: --vmm requires active /dev/falsim-swcount shared page\n",
+        );
+        linux_sys::exit_group(126);
     }
 
-    // SAFETY: `envp` is valid per caller contract.
-    if let Some(m) = unsafe { find_env(envp, b"SWC_MODE") } {
-        if m == b"dbi_only" {
-            g.mode = Mode::DbiOnly;
-        } else if m == b"backedge" {
-            g.mode = Mode::Backedge;
-        } else if m == b"cond" {
-            g.mode = Mode::EveryCond;
+    // Only honor standalone/benchmark env overrides outside VMM-managed execution
+    // so guest environment variables cannot disable or spoof VMM branch counting.
+    if !require_vmm && g.shared_page.is_null() {
+        // SAFETY: `envp` is valid per caller contract.
+        if let Some(v) = unsafe { find_env(envp, b"SWC_REWRAP_EXEC") }
+            && v.first() == Some(&b'1')
+        {
+            g.rewrap_exec = true;
         }
-    }
-    // SAFETY: `envp` is valid per caller contract.
-    if let Some(ic) = unsafe { find_env(envp, b"SWC_IC") } {
-        if ic == b"0" || ic == b"off" {
-            g.ic_mode = IcMode::Off;
-        } else if ic == b"1" || ic == b"callbr" {
-            g.ic_mode = IcMode::CallBr;
-        } else if ic == b"2" || ic == b"all" {
-            g.ic_mode = IcMode::All;
+        // SAFETY: `envp` is valid per caller contract.
+        if let Some(m) = unsafe { find_env(envp, b"SWC_MODE") } {
+            if m == b"dbi_only" {
+                g.mode = Mode::DbiOnly;
+            } else if m == b"backedge" {
+                g.mode = Mode::Backedge;
+            } else if m == b"cond" {
+                g.mode = Mode::EveryCond;
+            }
         }
-    }
-    // SAFETY: `envp` is valid per caller contract.
-    if let Some(r) = unsafe { find_env(envp, b"SWC_RAS") } {
-        if r == b"off" {
-            g.ras_mode = RasMode::Off;
-        } else if r == b"sw" {
-            g.ras_mode = RasMode::Sw;
-        } else if r == b"hw" {
-            g.ras_mode = RasMode::Hw;
+        // SAFETY: `envp` is valid per caller contract.
+        if let Some(ic) = unsafe { find_env(envp, b"SWC_IC") } {
+            if ic == b"0" || ic == b"off" {
+                g.ic_mode = IcMode::Off;
+            } else if ic == b"1" || ic == b"callbr" {
+                g.ic_mode = IcMode::CallBr;
+            } else if ic == b"2" || ic == b"all" {
+                g.ic_mode = IcMode::All;
+            }
         }
-    }
-    // SAFETY: `envp` is valid per caller contract.
-    if let Some(p) = unsafe { find_env(envp, b"SWC_PREEMPT_EVERY") } {
-        g.preempt_every = linux_sys::parse_u64(p);
-    }
-    // SAFETY: `envp` is valid per caller contract.
-    if let Some(s) = unsafe { find_env(envp, b"SWC_STATS") } {
-        if s.first() == Some(&b'1') {
-            g.print_stats = true;
-        } else if s.first() == Some(&b'2') {
-            g.print_stats = true;
-            g.stats_detail = true;
+        // SAFETY: `envp` is valid per caller contract.
+        if let Some(r) = unsafe { find_env(envp, b"SWC_RAS") } {
+            if r == b"off" {
+                g.ras_mode = RasMode::Off;
+            } else if r == b"sw" {
+                g.ras_mode = RasMode::Sw;
+            } else if r == b"hw" {
+                g.ras_mode = RasMode::Hw;
+            }
+        }
+        // SAFETY: `envp` is valid per caller contract.
+        if let Some(p) = unsafe { find_env(envp, b"SWC_PREEMPT_EVERY") } {
+            g.preempt_every = linux_sys::parse_u64(p);
+        }
+        // SAFETY: `envp` is valid per caller contract.
+        if let Some(s) = unsafe { find_env(envp, b"SWC_STATS") } {
+            if s.first() == Some(&b'1') {
+                g.print_stats = true;
+            } else if s.first() == Some(&b'2') {
+                g.print_stats = true;
+                g.stats_detail = true;
+            }
         }
     }
 
@@ -4417,13 +5546,32 @@ pub unsafe fn start(
         g.exec_path_len = n;
     }
 
+    // Install SIGSEGV/SIGBUS handler for `swc_asm_safe_copy` fault recovery,
+    // recording each signal's inherited disposition in `g.guest_sa`.
+    let fault_act = KernelSigaction {
+        sa_handler: swc_signal_handler as *const () as usize as u64,
+        sa_flags: SA_SIGINFO | SA_NODEFER | SA_RESTORER,
+        sa_restorer: trampolines::swc_asm_sa_restorer as *const () as usize as u64,
+        sa_mask: 0,
+    };
+    for sig in [7i32, 11i32] {
+        let mut prev = KernelSigaction::default();
+        // SAFETY: Valid `KernelSigaction` pointers for `rt_sigaction(2)`.
+        if !linux_sys::is_err(unsafe {
+            linux_sys::rt_sigaction(sig, &raw const fault_act, &raw mut prev, 8)
+        }) {
+            g.guest_sa[sig as usize] = prev;
+            g.guest_sa_init[sig as usize] = 1;
+        }
+    }
+
     // SAFETY: Anonymous RWX allocation for the shadow code cache.
     let code = unsafe {
         linux_sys::mmap(
             0,
             SWC_CODE_CACHE_SIZE,
             PROT_READ | PROT_WRITE | PROT_EXEC,
-            MAP_PRIVATE | MAP_ANONYMOUS,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
             -1,
             0,
         )
@@ -4448,13 +5596,18 @@ pub unsafe fn start(
     // SAFETY: `sig_idx < SWC_BLOCK_MAP_SIZE`.
     unsafe {
         let ent = g.block_map.add(sig_idx);
-        (*ent).orig_pc = SWC_SIG_RETURN_SENTINEL;
-        (*ent).shadow_indirect_pc = sig_ret;
+        AtomicU64::from_ptr(&raw mut (*ent).shadow_indirect_pc).store(sig_ret, Ordering::Relaxed);
+        AtomicU64::from_ptr(&raw mut (*ent).orig_pc)
+            .store(SWC_SIG_RETURN_SENTINEL, Ordering::Release);
     }
     g.block_count = 1;
     g.start_ts = linux_sys::clock_gettime(CLOCK_MONOTONIC);
 
-    let main_tls = alloc_tls(g);
+    let main_tls = alloc_tls(g_ptr, ptr::null_mut(), true);
+    // SAFETY: `main_tls` was freshly allocated by `alloc_tls`.
+    unsafe {
+        (*main_tls).tid.store(linux_sys::gettid(), Ordering::Release);
+    }
     let entry = translate_block_locked(g, orig_entry_pc);
     // SAFETY: `entry` is freshly translated; enters guest `_start` and never returns.
     let direct = unsafe { (*entry).shadow_direct_pc() };
