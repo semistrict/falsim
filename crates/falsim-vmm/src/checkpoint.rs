@@ -223,6 +223,8 @@ pub(crate) struct InPlaceRollback {
     old_io: Option<falsim_trace::io_records::Encoder>,
     old_switches: Option<falsim_trace::switches::Encoder>,
     old_schedule: falsim_trace::schedule::Schedule,
+    old_sched_fuzz_seed: u64,
+    old_sched_fuzz_ppm: u32,
     old_idle: bool,
     old_net_rx_pending: bool,
     old_virtio_irq_pending: bool,
@@ -251,6 +253,8 @@ pub(crate) struct LocalMachineBackupState {
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     schedule: falsim_trace::schedule::Schedule,
+    sched_fuzz_seed: u64,
+    sched_fuzz_ppm: u32,
     idle: bool,
     net_rx_pending: bool,
     virtio_irq_pending: bool,
@@ -587,6 +591,8 @@ struct Checkpoint {
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     schedule: falsim_trace::schedule::Schedule,
+    sched_fuzz_seed: u64,
+    sched_fuzz_ppm: u32,
     idle: bool,
     net_rx_pending: bool,
     virtio_irq_pending: bool,
@@ -866,9 +872,14 @@ impl Machine {
     }
 
     /// Updates guest kernel scheduler perturbation seed and rate directly in
-    /// `falsim_shared` with zero extra VM exits.
+    /// `falsim_shared` without dedicated fuzz or yield VM exits.
     pub fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
         self.dev.set_sched_fuzz(seed, ppm)
+    }
+
+    /// Stages `(seed, ppm)` only if `PORT_SETUP` has not occurred yet.
+    pub(crate) fn set_sched_fuzz_if_pre_setup(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        self.dev.set_sched_fuzz_if_pre_setup(seed, ppm)
     }
 
     /// Returns cumulative guest scheduler perturbation events recorded in
@@ -1052,6 +1063,7 @@ impl Machine {
                     seed,
                     self.dev.schedule.seed,
                 );
+                self.dev.sched_fuzz_seed = fuzz_seed;
                 self.dev.ram_write(
                     shared + crate::pv::SHARED_SCHED_FUZZ_SEED,
                     &fuzz_seed.to_le_bytes(),
@@ -1348,6 +1360,8 @@ impl Machine {
                 io: self.dev.io.clone(),
                 switches: self.dev.switches.clone(),
                 schedule: self.dev.schedule.clone(),
+                sched_fuzz_seed: self.dev.sched_fuzz_seed,
+                sched_fuzz_ppm: self.dev.sched_fuzz_ppm,
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
                 virtio_irq_pending: self.dev.virtio_irq_pending,
@@ -1728,6 +1742,8 @@ impl Machine {
             io,
             switches,
             schedule,
+            sched_fuzz_seed,
+            sched_fuzz_ppm,
             idle,
             net_rx_pending,
             virtio_irq_pending,
@@ -1741,6 +1757,8 @@ impl Machine {
             checkpoint.io.clone(),
             checkpoint.switches.clone(),
             checkpoint.schedule.clone(),
+            checkpoint.sched_fuzz_seed,
+            checkpoint.sched_fuzz_ppm,
             checkpoint.idle,
             checkpoint.net_rx_pending,
             checkpoint.virtio_irq_pending,
@@ -1916,6 +1934,8 @@ impl Machine {
         self.dev.io = io;
         self.dev.switches = switches;
         self.dev.schedule = schedule;
+        self.dev.sched_fuzz_seed = sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = sched_fuzz_ppm;
         self.dev.idle = idle;
         self.dev.net_rx_pending = net_rx_pending;
         self.dev.virtio_irq_pending = virtio_irq_pending;
@@ -2200,6 +2220,8 @@ impl Machine {
         let old_io = self.dev.io.clone();
         let old_switches = self.dev.switches.clone();
         let old_schedule = self.dev.schedule.clone();
+        let old_sched_fuzz_seed = self.dev.sched_fuzz_seed;
+        let old_sched_fuzz_ppm = self.dev.sched_fuzz_ppm;
         let old_idle = self.dev.idle;
         let old_net_rx_pending = self.dev.net_rx_pending;
         let old_virtio_irq_pending = self.dev.virtio_irq_pending;
@@ -2290,6 +2312,8 @@ impl Machine {
             old_io,
             old_switches,
             old_schedule,
+            old_sched_fuzz_seed,
+            old_sched_fuzz_ppm,
             old_idle,
             old_net_rx_pending,
             old_virtio_irq_pending,
@@ -2358,6 +2382,8 @@ impl Machine {
         self.dev.io = rb.old_io;
         self.dev.switches = rb.old_switches;
         self.dev.schedule = rb.old_schedule;
+        self.dev.sched_fuzz_seed = rb.old_sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = rb.old_sched_fuzz_ppm;
         self.dev.idle = rb.old_idle;
         self.dev.net_rx_pending = rb.old_net_rx_pending;
         self.dev.virtio_irq_pending = rb.old_virtio_irq_pending;
@@ -2390,6 +2416,8 @@ impl Machine {
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
             schedule: self.dev.schedule.clone(),
+            sched_fuzz_seed: self.dev.sched_fuzz_seed,
+            sched_fuzz_ppm: self.dev.sched_fuzz_ppm,
             idle: self.dev.idle,
             net_rx_pending: self.dev.net_rx_pending,
             virtio_irq_pending: self.dev.virtio_irq_pending,
@@ -2420,6 +2448,8 @@ impl Machine {
         self.dev.io = state.io;
         self.dev.switches = state.switches;
         self.dev.schedule = state.schedule;
+        self.dev.sched_fuzz_seed = state.sched_fuzz_seed;
+        self.dev.sched_fuzz_ppm = state.sched_fuzz_ppm;
         self.dev.idle = state.idle;
         self.dev.net_rx_pending = state.net_rx_pending;
         self.dev.virtio_irq_pending = state.virtio_irq_pending;

@@ -9412,4 +9412,87 @@ mod keyframe_file_tests {
         assert!(v6.to_string().contains("IPv6"));
         assert!(parse_extra_host_entry("n1", "bad name:10.0.0.1").is_err());
     }
+
+    #[test]
+    fn sched_fuzz_ppm_restore_and_gc_reject_invalid_rates_identically() {
+        // 1. NetSwitchConfig deserializer (shared by GC, saved-snapshot
+        //    validation, config_from_manifest, and keyframe switch_config)
+        //    rejects sched_fuzz_ppm > 1_000_000 fail-closed.
+        let net = NetSwitchConfig {
+            sched_fuzz_ppm: 1_000_000,
+            ..NetSwitchConfig::default()
+        };
+        let ok_json = serde_json::to_value(&net).unwrap();
+        let decoded: NetSwitchConfig = serde_json::from_value(ok_json).unwrap();
+        assert_eq!(decoded.sched_fuzz_ppm, 1_000_000);
+
+        let mut bad_val = serde_json::to_value(&net).unwrap();
+        bad_val["sched_fuzz_ppm"] = serde_json::json!(1_000_001);
+        let err = serde_json::from_value::<NetSwitchConfig>(bad_val.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("0..=1_000_000"),
+            "unexpected NetSwitchConfig error: {err}"
+        );
+
+        // 2. Both validate_manifest_and_collect_images (GC / saved snapshots)
+        //    and config_from_manifest reject a manifest with invalid
+        //    network.sched_fuzz_ppm.
+        let manifest = ClusterManifest {
+            version: CLUSTER_MANIFEST_VERSION,
+            id: RunId::parse("3000000000000009").unwrap(),
+            name: "bad-fuzz".into(),
+            created: 0,
+            spec_source: "test".into(),
+            seed: 1,
+            schedule: 0,
+            fault_window_from_ns: 0,
+            fault_window_until_ns: u64::MAX,
+            epoch: 1_700_000_000,
+            cpu: CpuModel::Host,
+            clock: ClockSource::Exits,
+            stop_when: "all".into(),
+            max_virtual_ns: Some(1_000_000_000),
+            stop_at_step: None,
+            slice_ns: 50_000,
+            network_json: bad_val,
+            nodes: Vec::new(),
+            parent: None,
+            outcome: None,
+            verdict: ClusterVerdict::Unfinished,
+            trace_hash: None,
+            probes: BTreeMap::new(),
+            buggify_sites: BTreeMap::new(),
+            explore_branch: None,
+            recorded_by: crate::VERSION.to_string(),
+        };
+        let gc_err = validate_manifest_and_collect_images(&manifest).unwrap_err();
+        assert!(
+            format!("{gc_err:#}").contains("0..=1_000_000"),
+            "GC manifest validation must reject sched_fuzz_ppm > 1_000_000: {gc_err:#}"
+        );
+        let home_dir = std::env::temp_dir().join(format!(
+            "falsim-sched-fuzz-invalid-rate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home_dir);
+        let home = Home::at(home_dir.clone()).unwrap();
+        let restore_err = config_from_manifest(&home, &manifest).unwrap_err();
+        let _ = fs::remove_dir_all(&home_dir);
+        assert!(
+            format!("{restore_err:#}").contains("0..=1_000_000"),
+            "config_from_manifest must reject sched_fuzz_ppm > 1_000_000: {restore_err:#}"
+        );
+
+        // 3. ClusterSpecFile deserializer also rejects sched_fuzz_ppm > 1_000_000.
+        let bad_spec = serde_json::json!({
+            "name": "bad-spec",
+            "sched_fuzz_ppm": 1_000_001,
+            "nodes": []
+        });
+        let spec_err = serde_json::from_value::<ClusterSpecFile>(bad_spec).unwrap_err();
+        assert!(
+            spec_err.to_string().contains("0..=1_000_000"),
+            "ClusterSpecFile must reject sched_fuzz_ppm > 1_000_000: {spec_err}"
+        );
+    }
 }

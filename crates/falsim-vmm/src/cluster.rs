@@ -1042,6 +1042,10 @@ enum WorkerReq {
         seed: u64,
         ppm: u32,
     },
+    SetSchedFuzzIfPreSetup {
+        seed: u64,
+        ppm: u32,
+    },
     SchedFuzzEvents,
     RamHash,
     #[cfg(not(target_os = "macos"))]
@@ -2428,6 +2432,13 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::SetSchedFuzzIfPreSetup { seed, ppm } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.set_sched_fuzz_if_pre_setup(seed, ppm),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::SchedFuzzEvents => {
                 let res = match machine.as_ref() {
                     Some(m) => m.sched_fuzz_events(),
@@ -2708,6 +2719,10 @@ mod proc_worker {
             disk_faults: Option<DiskFaultConfig>,
         },
         SetSchedFuzz {
+            seed: u64,
+            ppm: u32,
+        },
+        SetSchedFuzzIfPreSetup {
             seed: u64,
             ppm: u32,
         },
@@ -3138,6 +3153,9 @@ mod proc_worker {
                     disk_faults,
                 },
                 WorkerReq::SetSchedFuzz { seed, ppm } => WireReq::SetSchedFuzz { seed, ppm },
+                WorkerReq::SetSchedFuzzIfPreSetup { seed, ppm } => {
+                    WireReq::SetSchedFuzzIfPreSetup { seed, ppm }
+                }
                 WorkerReq::SchedFuzzEvents => WireReq::SchedFuzzEvents,
                 WorkerReq::RamHash => WireReq::RamHash,
                 WorkerReq::InitPreMountTemplate {
@@ -4050,6 +4068,19 @@ mod proc_worker {
                     };
                     WireResp::ResultUnit(res)
                 }
+                WireReq::SetSchedFuzzIfPreSetup { seed, ppm } => {
+                    let res = if vm_live {
+                        match machine.as_mut() {
+                            Some(m) => m
+                                .set_sched_fuzz_if_pre_setup(seed, ppm)
+                                .map_err(|e| format!("{e:#}")),
+                            None => Ok(()),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    WireResp::ResultUnit(res)
+                }
                 WireReq::SchedFuzzEvents => {
                     let res = if vm_live {
                         match machine.as_ref() {
@@ -4382,6 +4413,8 @@ struct NodeCheckpointState {
     pending_rx: VecDeque<InFlightFrame>,
     pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
     coverage_carry: Option<Box<Coverage>>,
+    sched_fuzz_carry: u64,
+    sched_fuzz_boot_base: u64,
     base_seed: u64,
     active_schedule: falsim_trace::schedule::Schedule,
 }
@@ -4496,6 +4529,13 @@ struct LiveNode {
     /// coverage table is cleared in place, so samplers reset their sampled slot
     /// bitsets even within the same `vm_gen` (#3025).
     syscall_clear_gen: u64,
+    /// Cumulative guest scheduler/wakeup perturbations from earlier crashed or
+    /// restarted boots of this node (carried across crash/restart so campaign
+    /// totals remain monotonic).
+    sched_fuzz_carry: u64,
+    /// Initial `SHARED_SCHED_FUZZ_EVENTS` value of the current live boot
+    /// (zero for cold boots; template counter for fast pre-mount restarts).
+    sched_fuzz_boot_base: u64,
     /// Active schedule currently applied to this node's live VM (initially
     /// `cfg.config.schedule`, updated on `branch_in_place` / `rewind_with_branch`
     /// and reset to `cfg.config.schedule` on reboot).
@@ -4800,6 +4840,7 @@ impl LiveNode {
 
     fn crash(&mut self) -> Result<Option<crate::disk::PowerLossOutcome>> {
         let next_carry = self.coverage()?.map(Box::new);
+        let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let (steps, power_loss) = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let power_loss = if let Some(d) = &self.disk {
@@ -4835,6 +4876,8 @@ impl LiveNode {
         };
         self.coverage_carry = next_carry;
         self.carry_gen = self.carry_gen.wrapping_add(1);
+        self.sched_fuzz_carry = next_sched_fuzz_carry;
+        self.sched_fuzz_boot_base = 0;
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
         self.paused = false;
@@ -5035,7 +5078,8 @@ impl LiveNode {
     }
 
     /// Updates the guest kernel's deterministic scheduler perturbation seed
-    /// and rate directly in `falsim_shared` with zero extra VM exits.
+    /// and rate directly in `falsim_shared` without dedicated fuzz or yield
+    /// VM exits.
     fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
         match &mut self.backend {
             NodeBackend::Local(opt) => match opt.as_deref_mut() {
@@ -5043,6 +5087,9 @@ impl LiveNode {
                 None => Ok(()),
             },
             NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(());
+                }
                 w.send(WorkerReq::SetSchedFuzz { seed, ppm })?;
                 match w.recv()? {
                     WorkerResp::ResultUnit(r) => r.with_context(|| {
@@ -5060,14 +5107,47 @@ impl LiveNode {
         }
     }
 
-    /// Reads cumulative guest scheduler perturbation events from `falsim_shared`.
-    fn sched_fuzz_events(&self) -> Result<u64> {
+    /// Stages `(seed, ppm)` only if `PORT_SETUP` has not occurred yet on the
+    /// node's live VM.
+    fn set_sched_fuzz_if_pre_setup(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref_mut() {
+                Some(m) => m.set_sched_fuzz_if_pre_setup(seed, ppm),
+                None => Ok(()),
+            },
+            NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(());
+                }
+                w.send(WorkerReq::SetSchedFuzzIfPreSetup { seed, ppm })?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!(
+                            "staging pre-setup sched_fuzz on node {}",
+                            self.cfg.name
+                        )
+                    }),
+                    _ => bail!(
+                        "unexpected response to SetSchedFuzzIfPreSetup from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Reads the raw guest scheduler perturbation counter from the node's
+    /// current live VM (`0` when crashed or inactive).
+    fn live_sched_fuzz_events(&self) -> Result<u64> {
         match &self.backend {
             NodeBackend::Local(opt) => match opt.as_deref() {
                 Some(m) => m.sched_fuzz_events(),
                 None => Ok(0),
             },
             NodeBackend::Worker(w) => {
+                if self.meta.is_none() {
+                    return Ok(0);
+                }
                 w.send(WorkerReq::SchedFuzzEvents)?;
                 match w.recv()? {
                     WorkerResp::ResultU64(r) => r.with_context(|| {
@@ -5083,6 +5163,15 @@ impl LiveNode {
                 }
             }
         }
+    }
+
+    /// Returns monotonic cumulative guest scheduler perturbation events across
+    /// all boots of this node (carried crashed/restarted boots plus live boot).
+    fn sched_fuzz_events(&self) -> Result<u64> {
+        let live = self.live_sched_fuzz_events()?;
+        Ok(self
+            .sched_fuzz_carry
+            .saturating_add(live.saturating_sub(self.sched_fuzz_boot_base)))
     }
 
     fn disk_stats(&self) -> Result<Option<crate::disk::DiskStats>> {
@@ -5290,6 +5379,8 @@ impl LiveNode {
         initial_local: u64,
         next_boot_count: u32,
     ) -> Result<()> {
+        let next_sched_fuzz_carry = self.sched_fuzz_events()?;
+        let sched_fuzz_ppm = cfg.sched_fuzz_ppm;
         let booted_schedule = cfg.schedule.clone();
         let new_vm_gen = self.alloc_vm_gen();
         let meta = match &mut self.backend {
@@ -5490,7 +5581,18 @@ impl LiveNode {
             initial_local,
             next_boot_count,
             booted_schedule,
-        )
+        )?;
+        self.sched_fuzz_carry = next_sched_fuzz_carry;
+        self.sched_fuzz_boot_base = 0;
+        if sched_fuzz_ppm > 0 {
+            let fuzz_seed = cluster_node_sched_fuzz_seed(
+                self.cfg.base_seed,
+                next_boot_count,
+                self.active_schedule.seed,
+            );
+            self.set_sched_fuzz_if_pre_setup(fuzz_seed, sched_fuzz_ppm)?;
+        }
+        Ok(())
     }
 
     fn commit_boot_metadata_infallible(
@@ -5837,6 +5939,7 @@ impl LiveNode {
     ) -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         let _ = has_cluster_checkpoints;
+        let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
                 cold_cfg,
@@ -6330,6 +6433,9 @@ impl LiveNode {
                     booted_schedule,
                     updated_carry,
                 );
+                let new_boot_base = self.live_sched_fuzz_events()?;
+                self.sched_fuzz_carry = next_sched_fuzz_carry;
+                self.sched_fuzz_boot_base = new_boot_base;
                 self.fast_restarts += 1;
                 Ok(())
             }
@@ -6667,6 +6773,18 @@ fn compute_lookahead_from(
     (earliest_tx, incoming_bound)
 }
 
+/// Deterministic guest scheduler perturbation seed for a cluster node,
+/// derived from `(base_seed, boot_count, schedule_seed)` so pre-setup
+/// checkpoints and persisted keyframes reconstruct the exact staged seed.
+fn cluster_node_sched_fuzz_seed(base_seed: u64, boot_count: u32, schedule_seed: u64) -> u64 {
+    let boot_mix = if boot_count <= 1 {
+        base_seed
+    } else {
+        mix64(base_seed ^ u64::from(boot_count).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    };
+    crate::pv::derive_sched_fuzz_seed(boot_mix, schedule_seed)
+}
+
 /// Deterministic RNG seed for a node reboot, derived from `(base_seed, boot_count)`.
 fn reboot_seed(base_seed: u64, boot_count: u32) -> [u8; 32] {
     let mut state = base_seed
@@ -6952,6 +7070,8 @@ impl Cluster {
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
+                    sched_fuzz_carry: 0,
+                    sched_fuzz_boot_base: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -7016,6 +7136,8 @@ impl Cluster {
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
+                    sched_fuzz_carry: 0,
+                    sched_fuzz_boot_base: 0,
                     active_schedule: node_cfg.config.schedule.clone(),
                 });
             }
@@ -7036,6 +7158,7 @@ impl Cluster {
         };
         cluster.push_buggify()?;
         cluster.push_edge_pause_ppm()?;
+        cluster.sync_pre_setup_sched_fuzz()?;
         Ok(cluster)
     }
 
@@ -7193,6 +7316,8 @@ impl Cluster {
                     coverage_carry: last_nk.coverage_carry.clone(),
                     carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                     syscall_clear_gen: 0,
+                    sched_fuzz_carry: 0,
+                    sched_fuzz_boot_base: 0,
                     active_schedule,
                 };
                 if last_nk.disk.is_some() {
@@ -7207,7 +7332,7 @@ impl Cluster {
                 .unwrap_or_else(|| config.network.clone());
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
             switch.set_dynamic_faults(last.dynamic_faults.clone());
-            return Ok(Cluster {
+            let mut cluster = Cluster {
                 config,
                 dirty_log,
                 nodes,
@@ -7218,7 +7343,9 @@ impl Cluster {
                 checkpoints: BTreeMap::new(),
                 next_checkpoint_id: 0,
                 poisoned: None,
-            });
+            };
+            cluster.sync_pre_setup_sched_fuzz()?;
+            return Ok(cluster);
         }
 
         // Restore each live node's Machine (in parallel across threads on Linux
@@ -7352,6 +7479,8 @@ impl Cluster {
                 coverage_carry: last_nk.coverage_carry.clone(),
                 carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                 syscall_clear_gen: 0,
+                sched_fuzz_carry: 0,
+                sched_fuzz_boot_base: 0,
                 active_schedule,
             };
             if last_nk.disk.is_some() {
@@ -7366,7 +7495,7 @@ impl Cluster {
             .unwrap_or_else(|| config.network.clone());
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
         switch.set_dynamic_faults(last.dynamic_faults.clone());
-        Ok(Cluster {
+        let mut cluster = Cluster {
             config,
             dirty_log,
             nodes,
@@ -7377,7 +7506,9 @@ impl Cluster {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
-        })
+        };
+        cluster.sync_pre_setup_sched_fuzz()?;
+        Ok(cluster)
     }
 
     /// Transitions a cluster booted with [`DirtyLog::Off`] (huge pages) to
@@ -7695,6 +7826,8 @@ impl Cluster {
                 pending_rx: node.pending_rx.clone(),
                 pending_vsock_responses: node.pending_vsock_responses.clone(),
                 coverage_carry: node.coverage_carry.clone(),
+                sched_fuzz_carry: node.sched_fuzz_carry,
+                sched_fuzz_boot_base: node.sched_fuzz_boot_base,
                 base_seed: node.cfg.base_seed,
                 active_schedule: node.active_schedule.clone(),
             });
@@ -8638,6 +8771,8 @@ impl Cluster {
             node.coverage_carry = ncp.coverage_carry.clone();
             node.carry_gen = node.carry_gen.wrapping_add(1);
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
+            node.sched_fuzz_carry = ncp.sched_fuzz_carry;
+            node.sched_fuzz_boot_base = ncp.sched_fuzz_boot_base;
             node.cfg.base_seed = node_base_seeds[idx];
             node.active_schedule = node_schedules[idx]
                 .clone()
@@ -10068,6 +10203,8 @@ impl Cluster {
             node.coverage_carry = last_nk.coverage_carry.clone();
             node.carry_gen = node.carry_gen.wrapping_add(1);
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
+            node.sched_fuzz_carry = 0;
+            node.sched_fuzz_boot_base = 0;
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -10090,6 +10227,7 @@ impl Cluster {
         self.switch.set_dynamic_faults(last.dynamic_faults.clone());
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
+        self.sync_pre_setup_sched_fuzz()?;
         // Invalidate prior in-RAM checkpoints because restored machines have
         // reset their checkpoint trees (#1163). Monotonic `next_checkpoint_id`
         // ensures old `ClusterCheckpointId`s never alias newly created ones.
@@ -10778,29 +10916,48 @@ impl Cluster {
         Ok(total)
     }
 
+    /// Stages deterministic pre-setup `(sched_fuzz_seed, sched_fuzz_ppm)` on
+    /// every live node that has not yet executed `PORT_SETUP` (no-op after
+    /// `PORT_SETUP` so restored post-setup guest RAM stays untouched).
+    fn sync_pre_setup_sched_fuzz(&mut self) -> Result<()> {
+        let ppm = self.switch.config().sched_fuzz_ppm;
+        for node in &mut self.nodes {
+            let fuzz_seed = if ppm == 0 {
+                0
+            } else {
+                cluster_node_sched_fuzz_seed(
+                    node.cfg.base_seed,
+                    node.boot_count,
+                    node.active_schedule.seed,
+                )
+            };
+            node.set_sched_fuzz_if_pre_setup(fuzz_seed, ppm)?;
+        }
+        Ok(())
+    }
+
     /// Updates each live node's `SHARED_SCHED_FUZZ_SEED` and
-    /// `SHARED_SCHED_FUZZ_PPM` for `branch` when guest kernel scheduler
-    /// perturbation is enabled (`sched_fuzz_ppm > 0`), leaving default runs
-    /// untouched with zero RAM writes.
-    fn push_sched_fuzz_for_branch(&mut self, branch: &BranchConfig) -> Result<()> {
+    /// `SHARED_SCHED_FUZZ_PPM` for the active branch when guest kernel
+    /// scheduler perturbation is enabled (`sched_fuzz_ppm > 0`), leaving
+    /// default runs untouched with zero RAM writes.
+    fn push_sched_fuzz_for_branch(&mut self, _branch: &BranchConfig) -> Result<()> {
         let ppm = self.switch.config().sched_fuzz_ppm;
         if ppm == 0 {
             return Ok(());
         }
-        for (idx, node) in self.nodes.iter_mut().enumerate() {
-            let node_seed = mix64(branch.seed ^ (idx as u64).wrapping_add(1));
-            let node_sched = mix64(
-                branch.schedule
-                    ^ ((idx as u64).wrapping_add(1)).wrapping_mul(0x517c_c1b7_2722_0a95),
+        for node in &mut self.nodes {
+            let fuzz_seed = cluster_node_sched_fuzz_seed(
+                node.cfg.base_seed,
+                node.boot_count,
+                node.active_schedule.seed,
             );
-            let fuzz_seed = crate::pv::derive_sched_fuzz_seed(node_seed, node_sched);
             node.set_sched_fuzz(fuzz_seed, ppm)?;
         }
         Ok(())
     }
 
-    /// Sums cumulative guest kernel scheduler/wakeup perturbations applied
-    /// across all live nodes.
+    /// Sums monotonic cumulative guest kernel scheduler/wakeup perturbations
+    /// applied across all nodes (including crashed/restarted boots).
     pub fn total_sched_fuzz_events(&self) -> Result<u64> {
         let mut total = 0u64;
         for node in &self.nodes {
@@ -12884,6 +13041,8 @@ mod tests {
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
+            sched_fuzz_carry: 0,
+            sched_fuzz_boot_base: 0,
             active_schedule: falsim_trace::schedule::Schedule::default(),
         };
         Cluster {
@@ -13320,6 +13479,8 @@ mod tests {
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
+            sched_fuzz_carry: 0,
+            sched_fuzz_boot_base: 0,
             active_schedule: falsim_trace::schedule::Schedule::default(),
         }
     }
@@ -14644,5 +14805,114 @@ mod tests {
             .get(&entry_store.1, &mut read_back)
             .expect("get stored page");
         assert_eq!(read_back, pattern_store);
+    }
+
+    #[test]
+    fn sched_fuzz_events_carried_across_crash_and_rewound_with_checkpoint() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let a_live = Arc::new(AtomicU64::new(10));
+        let b_live = Arc::new(AtomicU64::new(0));
+        let a_live_c = Arc::clone(&a_live);
+        let b_live_c = Arc::clone(&b_live);
+
+        let meta = NodeMeta {
+            step: 5,
+            now: 500,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: true,
+        };
+        let make_worker = |name: &str, live: Arc<AtomicU64>| {
+            let meta_w = meta.clone();
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    proc_worker::WireReq::SchedFuzzEvents => {
+                        Some(WorkerResp::ResultU64(Ok(live.load(Ordering::SeqCst))))
+                    }
+                    proc_worker::WireReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    proc_worker::WireReq::ReadSyscallCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
+                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(1)),
+                        None,
+                    )))),
+                    proc_worker::WireReq::CanRewind { .. } => Some(WorkerResp::ResultUnit(Ok(()))),
+                    proc_worker::WireReq::Rewind { .. } => Some(WorkerResp::Rewound(Ok((
+                        Some(meta_w.clone()),
+                        0,
+                    )))),
+                    _ => None,
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test(name, move |req| match req {
+                    WorkerReq::SchedFuzzEvents => {
+                        Some(WorkerResp::ResultU64(Ok(live.load(Ordering::SeqCst))))
+                    }
+                    WorkerReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    WorkerReq::ReadSyscallCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    WorkerReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
+                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(1)),
+                        None,
+                    )))),
+                    WorkerReq::CanRewind { .. } => Some(WorkerResp::ResultUnit(Ok(()))),
+                    WorkerReq::Rewind { .. } => Some(WorkerResp::Rewound(Ok((
+                        Some(meta_w.clone()),
+                        0,
+                    )))),
+                    _ => None,
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "a", NodeBackend::Worker(make_worker("a", a_live_c)));
+        let mut n1 = dummy_live_node(1, "b", NodeBackend::Worker(make_worker("b", b_live_c)));
+        n0.meta = Some(meta.clone());
+        n1.meta = Some(meta.clone());
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+
+        // Warm root: A=10, B=0 -> root total = 10.
+        let root_events = cluster.total_sched_fuzz_events().unwrap();
+        assert_eq!(root_events, 10);
+        let cp = cluster.checkpoint().unwrap();
+
+        // On branch: A incurs 3 more events (13), crashes (live -> 0), B incurs 4.
+        a_live.store(13, Ordering::SeqCst);
+        cluster.nodes[0].crash().unwrap();
+        a_live.store(0, Ordering::SeqCst);
+        b_live.store(4, Ordering::SeqCst);
+
+        // Monotonic total preserves A's 13 pre-crash events + B's 4 = 17,
+        // so branch delta = 17 - 10 = 7 (not 0!).
+        let total = cluster.total_sched_fuzz_events().unwrap();
+        assert_eq!(total, 17);
+        assert_eq!(total.saturating_sub(root_events), 7);
+
+        // Simulate a fast restart whose pre-mount template starts with 20 events
+        // and then incurs 2 new events on the restarted boot (live = 22).
+        cluster.nodes[0].meta = Some(meta);
+        cluster.nodes[0].sched_fuzz_boot_base = 20;
+        a_live.store(22, Ordering::SeqCst);
+        assert_eq!(cluster.total_sched_fuzz_events().unwrap(), 19);
+
+        // Rewinding to the warm checkpoint restores A's carry=0 and boot_base=0.
+        a_live.store(10, Ordering::SeqCst);
+        b_live.store(0, Ordering::SeqCst);
+        cluster.rewind(cp).unwrap();
+        assert_eq!(cluster.nodes[0].sched_fuzz_carry, 0);
+        assert_eq!(cluster.nodes[0].sched_fuzz_boot_base, 0);
+        assert_eq!(cluster.total_sched_fuzz_events().unwrap(), 10);
     }
 }

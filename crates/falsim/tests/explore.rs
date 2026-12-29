@@ -597,13 +597,36 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         .as_deref()
         .expect("expected recorded_run_id");
 
-    // 3. Bit-for-bit whole-machine replay (CompareMachine::Every).
+    // 3. Bit-for-bit whole-machine replay (CompareMachine::Every) and strict
+    //    verification that the driver exited specifically with code 1 and
+    //    `RACE_CAUGHT:` (not an unrelated setup/syscall error exit 2).
     let home = Home::at(home_path.clone()).expect("open home");
     let recorded =
         ClusterRun::open(&home.clusters().join(run_id)).expect("open recorded failing run");
+    let driver_status = recorded
+        .manifest
+        .outcome
+        .as_ref()
+        .and_then(|o| o.nodes.first())
+        .and_then(|n| n.status);
+    let mut driver_out = String::new();
+    recorded
+        .node_run("driver")
+        .expect("open driver node run")
+        .output_lines(None, &mut |line| {
+            driver_out.push_str(&line.text);
+            driver_out.push('\n');
+        })
+        .expect("read driver output");
+    // POSIX wait status encodes normal exit code `c` as `c << 8`.
     assert!(
-        !recorded.manifest.verdict.passed(),
-        "recorded failing run must have failing verdict"
+        !recorded.manifest.verdict.passed()
+            && driver_status == Some(1 << 8)
+            && driver_out.contains("RACE_CAUGHT:"),
+        "recorded failing run must fail specifically with exit 1 (wait status 256) and RACE_CAUGHT:, \
+         got verdict={:?} status={:?} output={driver_out:?}",
+        recorded.manifest.verdict,
+        driver_status,
     );
     let replay = recorded
         .replay(&home, falsim_core::run::CompareMachine::Every)

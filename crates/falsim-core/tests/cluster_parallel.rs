@@ -4332,57 +4332,88 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         }],
     };
 
-    // 1. Baseline: sched_fuzz_ppm == 0 passes all four checks deterministically.
-    let base_spec = make_spec("sched-fuzz-base", "all", 0);
-    let base_opts = ClusterRunOptions {
-        seed: 7,
-        schedule: 0,
-        epoch: Some(1_700_000_000),
-        cpu,
-        clock: ClockSource::Exits,
-        keyframes: Keyframes::Take,
-        echo: false,
-        wall_timeout: Some(std::time::Duration::from_secs(60)),
-        ..ClusterRunOptions::default()
+    let collect_driver_output = |run: &ClusterRun| -> String {
+        let mut out = String::new();
+        let node_run = run.node_run("driver").expect("open driver node run");
+        node_run
+            .output_lines(None, &mut |line| {
+                out.push_str(&line.text);
+                out.push('\n');
+            })
+            .expect("read driver output");
+        out
     };
-    let prepared = prepare_cluster(
-        &tmp.home,
-        &guest,
-        &base_spec,
-        &tmp.dir,
-        "sched-fuzz-base.json",
-        &base_opts,
-    )
-    .expect("prepare baseline");
-    let base_run = ClusterRun::record(
-        &tmp.home,
-        &prepared,
-        Keyframes::Take,
-        false,
-        base_opts.wall_timeout,
-    )
-    .expect("record baseline");
-    assert!(
-        base_run.manifest.verdict.passed(),
-        "baseline sched_fuzz_ppm=0 must pass all 4 races: {:?}",
-        base_run.manifest.verdict
-    );
-    let base_rep = base_run
-        .replay(&tmp.home, CompareMachine::Every)
-        .expect("replay baseline");
-    assert!(base_rep.identical, "baseline replay diverged: {base_rep:?}");
 
-    // 2. Perturbed runs catch all four hidden concurrency races and replay
-    //    bit-for-bit identically under CompareMachine::Every.
+    // For every mode, compare identical (mode, seed, schedule) inputs at
+    // sched_fuzz_ppm=0 (must pass cleanly with exit 0) vs sched_fuzz_ppm=500000
+    // (must fail specifically with exit 1 and `RACE_CAUGHT: <mode>`, never an
+    // unrelated setup/syscall exit 2, and replay bit-for-bit under
+    // CompareMachine::Every).
     for (idx, mode) in ["futex-postwake", "futex-order", "epoll-order", "uffd-race"]
         .into_iter()
         .enumerate()
     {
+        let seed = 42 + idx as u64;
+        let schedule = 1;
+
+        // 1. Baseline (sched_fuzz_ppm == 0) with exact same (mode, seed, schedule).
+        let base_home =
+            Home::at(tmp.dir.join(format!("home-base-{mode}"))).expect("create baseline home");
+        let base_spec = make_spec(&format!("sched-fuzz-base-{mode}"), mode, 0);
+        let base_opts = ClusterRunOptions {
+            seed,
+            schedule,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            echo: false,
+            wall_timeout: Some(std::time::Duration::from_secs(60)),
+            ..ClusterRunOptions::default()
+        };
+        let base_prep = prepare_cluster(
+            &base_home,
+            &guest,
+            &base_spec,
+            &tmp.dir,
+            &format!("sched-fuzz-base-{mode}.json"),
+            &base_opts,
+        )
+        .expect("prepare baseline run");
+        let base_run = ClusterRun::record(
+            &base_home,
+            &base_prep,
+            Keyframes::Take,
+            false,
+            base_opts.wall_timeout,
+        )
+        .unwrap_or_else(|e| panic!("record baseline {mode} failed: {e:#}"));
+        let base_status = base_run
+            .manifest
+            .outcome
+            .as_ref()
+            .and_then(|o| o.nodes.first())
+            .and_then(|n| n.status);
+        assert!(
+            base_run.manifest.verdict.passed() && base_status == Some(0),
+            "baseline sched_fuzz_ppm=0 for {mode} must pass with exit 0, got verdict={:?} status={:?} output={}",
+            base_run.manifest.verdict,
+            base_status,
+            collect_driver_output(&base_run)
+        );
+        if idx == 0 {
+            let base_rep = base_run
+                .replay(&base_home, CompareMachine::Every)
+                .expect("replay baseline");
+            assert!(base_rep.identical, "baseline replay diverged: {base_rep:?}");
+        }
+
+        // 2. Perturbed (sched_fuzz_ppm == 500_000) with exact same (mode, seed, schedule).
         let mode_home = Home::at(tmp.dir.join(format!("home-{mode}"))).expect("create mode home");
         let spec = make_spec(&format!("sched-fuzz-{mode}"), mode, 500_000);
         let opts = ClusterRunOptions {
-            seed: 42 + idx as u64,
-            schedule: 1,
+            seed,
+            schedule,
             epoch: Some(1_700_000_000),
             cpu,
             clock: ClockSource::Exits,
@@ -4408,10 +4439,23 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
             opts.wall_timeout,
         )
         .unwrap_or_else(|e| panic!("record perturbed {mode} failed: {e:#}"));
+        // POSIX wait status encodes normal exit code `c` as `c << 8`.
+        let driver_status = run
+            .manifest
+            .outcome
+            .as_ref()
+            .and_then(|o| o.nodes.first())
+            .and_then(|n| n.status);
+        let driver_out = collect_driver_output(&run);
+        let expected_marker = format!("RACE_CAUGHT: {mode}");
         assert!(
-            !run.manifest.verdict.passed(),
-            "expected sched_fuzz_ppm=500000 to catch {mode} race, got verdict {:?}",
-            run.manifest.verdict
+            !run.manifest.verdict.passed()
+                && driver_status == Some(1 << 8)
+                && driver_out.contains(&expected_marker),
+            "expected sched_fuzz_ppm=500000 to catch {mode} with exit 1 (wait status 256) and {expected_marker:?}, \
+             got verdict={:?} status={:?} output={driver_out:?}",
+            run.manifest.verdict,
+            driver_status,
         );
         let rep = run
             .replay(&mode_home, CompareMachine::Every)
@@ -4425,4 +4469,169 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
             "expected >= 1 keyframe compared in perturbed {mode} replay"
         );
     }
+
+    // 3. Pre-setup branch seed preservation across rewind-without-branch AND
+    //    step-0 persisted keyframe restore (no stale branch seed leak and no
+    //    lost step-0 branch seed on reopen).
+    let pre_spec = make_spec("sched-fuzz-presetup", "futex-postwake", 500_000);
+    let pre_opts = ClusterRunOptions {
+        seed: 101,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        echo: false,
+        wall_timeout: Some(std::time::Duration::from_secs(60)),
+        ..ClusterRunOptions::default()
+    };
+    let pre_home = Home::at(tmp.dir.join("home-presetup")).expect("create presetup home");
+    let pre_prep = prepare_cluster(
+        &pre_home,
+        &guest,
+        &pre_spec,
+        &tmp.dir,
+        "sched-fuzz-presetup.json",
+        &pre_opts,
+    )
+    .expect("prepare presetup cluster");
+    let pre_cfg = falsim_core::cluster::config_from_manifest(&pre_home, &pre_prep.manifest)
+        .expect("config_from_manifest");
+
+    // 3a. Checkpoint at step 0 (pre-PORT_SETUP) -> rewind with branch B ->
+    //     rewind same checkpoint WITHOUT branch -> must match a fresh
+    //     unbranched boot bit-for-bit.
+    let mut ref_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot ref cluster");
+    let mut ref_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let ref_outcome = ref_cluster
+        .run(&mut ref_obs, None, None)
+        .expect("run ref cluster");
+    let ref_events = ref_cluster
+        .total_sched_fuzz_events()
+        .expect("ref sched_fuzz_events");
+    let ref_ram = ref_cluster.ram_hashes().expect("ref ram hashes");
+
+    let mut rw_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot rw cluster");
+    let cp0 = rw_cluster.checkpoint().expect("step-0 checkpoint");
+    let branch_b = falsim_vmm::net::BranchConfig {
+        seed: 9999,
+        schedule: 77,
+        ..falsim_vmm::net::BranchConfig::default()
+    };
+    rw_cluster
+        .rewind_with_branch(cp0, &branch_b)
+        .expect("rewind with branch B before PORT_SETUP");
+    rw_cluster
+        .rewind(cp0)
+        .expect("rewind without branch before PORT_SETUP");
+    let mut rw_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let rw_outcome = rw_cluster
+        .run(&mut rw_obs, None, None)
+        .expect("run rewound cluster");
+    let rw_events = rw_cluster
+        .total_sched_fuzz_events()
+        .expect("rw sched_fuzz_events");
+    let rw_ram = rw_cluster.ram_hashes().expect("rw ram hashes");
+    assert_eq!(
+        (rw_outcome.cluster_ns, rw_outcome.cluster_step, rw_outcome.nodes[0].steps),
+        (ref_outcome.cluster_ns, ref_outcome.cluster_step, ref_outcome.nodes[0].steps),
+        "pre-setup rewind without branch must discard earlier branch B's seed"
+    );
+    assert_eq!(rw_events, ref_events, "pre-setup rewind sched_fuzz_events mismatch");
+    assert_eq!(rw_ram, ref_ram, "pre-setup rewind RAM hashes diverged");
+
+    // 3b. Step-0 branch_in_place -> save keyframe immediately (before
+    //     PORT_SETUP) -> Cluster::restore must reconstruct the exact staged
+    //     branch seed and produce identical execution to the uninterrupted run.
+    let mut br_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot br cluster");
+    br_cluster
+        .branch_in_place(&branch_b)
+        .expect("step-0 branch_in_place");
+    let mut mem_pages = InMemPages::default();
+    let kf0 = br_cluster
+        .keyframe(&mut mem_pages, None, &[None])
+        .expect("step-0 keyframe after branch_in_place");
+    let br_pre_ram = br_cluster.ram_hashes().expect("br pre ram");
+    let mut br_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let br_outcome = br_cluster
+        .run(&mut br_obs, None, None)
+        .expect("run uninterrupted branched cluster");
+    let br_events = br_cluster
+        .total_sched_fuzz_events()
+        .expect("br sched_fuzz_events");
+    let br_ram = br_cluster.ram_hashes().expect("br ram hashes");
+
+    let mut restored_cluster = Cluster::restore(pre_cfg, &[kf0], &mem_pages, &[], DirtyLog::On)
+        .expect("restore step-0 branched keyframe");
+    let restored_pre_ram = restored_cluster.ram_hashes().expect("restored pre ram");
+    assert_eq!(
+        restored_pre_ram, br_pre_ram,
+        "pre-run RAM hashes diverged immediately after Cluster::restore"
+    );
+    let mut restored_obs = CaptureObserver {
+        records: vec![Vec::new(); 1],
+        net: Vec::new(),
+    };
+    let restored_outcome = restored_cluster
+        .run(&mut restored_obs, None, None)
+        .expect("run restored branched cluster");
+    let restored_events = restored_cluster
+        .total_sched_fuzz_events()
+        .expect("restored sched_fuzz_events");
+    let restored_ram = restored_cluster.ram_hashes().expect("restored ram hashes");
+    eprintln!(
+        "3b diag: br_events={br_events} restored_events={restored_events} \
+         br_steps={} restored_steps={} records_eq={} br_recs={} rest_recs={}",
+        br_outcome.nodes[0].steps,
+        restored_outcome.nodes[0].steps,
+        br_obs.records == restored_obs.records,
+        br_obs.records[0].len(),
+        restored_obs.records[0].len(),
+    );
+    for (i, (a, b)) in br_obs.records[0]
+        .iter()
+        .zip(restored_obs.records[0].iter())
+        .enumerate()
+    {
+        if a != b {
+            eprintln!(
+                "first differing record at idx={i}: br.0={} rest.0={} br={:?} rest={:?}",
+                a.0,
+                b.0,
+                String::from_utf8_lossy(&a.1[28.min(a.1.len())..]),
+                String::from_utf8_lossy(&b.1[28.min(b.1.len())..]),
+            );
+            break;
+        }
+    }
+    assert_eq!(
+        (
+            restored_outcome.cluster_ns,
+            restored_outcome.cluster_step,
+            restored_outcome.nodes[0].steps,
+        ),
+        (
+            br_outcome.cluster_ns,
+            br_outcome.cluster_step,
+            br_outcome.nodes[0].steps,
+        ),
+        "restoring step-0 branched keyframe must preserve staged branch seed"
+    );
+    assert_eq!(
+        restored_events, br_events,
+        "restored step-0 branched sched_fuzz_events mismatch"
+    );
+    assert_eq!(
+        restored_ram, br_ram,
+        "restored step-0 branched RAM hashes diverged"
+    );
 }

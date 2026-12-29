@@ -4809,6 +4809,12 @@ impl Devices {
                     self.swcount_target_written = u64::MAX;
                     active_flags |= pv::TRACE_FLAG_SWCOUNT;
                 }
+                if self.sched_fuzz_ppm > 1_000_000 {
+                    bail!(
+                        "sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+                        self.sched_fuzz_ppm
+                    );
+                }
                 if self.sched_fuzz_ppm > 0 {
                     if guest_caps & pv::TRACE_CAP_SCHED_FUZZ == 0 {
                         bail!(
@@ -4818,14 +4824,13 @@ impl Devices {
                             self.sched_fuzz_ppm
                         );
                     }
-                    let clamped_ppm = self.sched_fuzz_ppm.min(1_000_000);
                     self.ram_write(
                         shared + pv::SHARED_SCHED_FUZZ_SEED,
                         &self.sched_fuzz_seed.to_le_bytes(),
                     )?;
                     self.ram_write(
                         shared + pv::SHARED_SCHED_FUZZ_PPM,
-                        &clamped_ppm.to_le_bytes(),
+                        &self.sched_fuzz_ppm.to_le_bytes(),
                     )?;
                     self.ram_write(
                         shared + pv::SHARED_SCHED_FUZZ_EVENTS,
@@ -4919,36 +4924,61 @@ impl Devices {
     }
 
     /// Updates `SHARED_SCHED_FUZZ_SEED` and `SHARED_SCHED_FUZZ_PPM` directly in
-    /// guest RAM with zero extra VM exits. Before `PORT_SETUP` (`shared` is
-    /// `None`), stages the values so `PORT_SETUP` negotiates and writes them.
-    /// After `PORT_SETUP`, no-ops when `ppm == 0` and `TRACE_FLAG_SCHED_FUZZ`
-    /// was not negotiated, and fails closed if `ppm > 0` is requested on a
-    /// guest that did not negotiate `TRACE_FLAG_SCHED_FUZZ`.
+    /// guest RAM without dedicated fuzz or yield VM exits. Before `PORT_SETUP`
+    /// (`shared` is `None`), stages the values so `PORT_SETUP` negotiates and
+    /// writes them. After `PORT_SETUP`, no-ops when `ppm == 0` and
+    /// `TRACE_FLAG_SCHED_FUZZ` was not negotiated, and fails closed if
+    /// `ppm > 0` is requested on a guest that did not negotiate
+    /// `TRACE_FLAG_SCHED_FUZZ` or if `ppm > 1_000_000`.
     pub(crate) fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
-        let clamped = ppm.min(1_000_000);
+        if ppm > 1_000_000 {
+            bail!("sched_fuzz_ppm ({ppm}) must be in 0..=1_000_000");
+        }
         let eff_seed = if seed == 0 {
             0x9e37_79b9_7f4a_7c15
         } else {
             seed
         };
         let Some(shared) = self.shared else {
-            self.sched_fuzz_ppm = clamped;
-            self.sched_fuzz_seed = eff_seed;
+            self.sched_fuzz_ppm = ppm;
+            self.sched_fuzz_seed = if ppm == 0 { 0 } else { eff_seed };
             return Ok(());
         };
         if !self.sched_fuzz {
-            if clamped == 0 {
+            if ppm == 0 {
                 return Ok(());
             }
             bail!(
-                "sched_fuzz_ppm ({clamped}) requested on a guest that did not negotiate \
+                "sched_fuzz_ppm ({ppm}) requested on a guest that did not negotiate \
                  TRACE_FLAG_SCHED_FUZZ at boot"
             );
         }
-        self.sched_fuzz_ppm = clamped;
+        self.sched_fuzz_ppm = ppm;
         self.sched_fuzz_seed = eff_seed;
         self.ram_write(shared + pv::SHARED_SCHED_FUZZ_SEED, &eff_seed.to_le_bytes())?;
-        self.ram_write(shared + pv::SHARED_SCHED_FUZZ_PPM, &clamped.to_le_bytes())?;
+        self.ram_write(shared + pv::SHARED_SCHED_FUZZ_PPM, &ppm.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Stages `(seed, ppm)` ONLY when the guest has not executed `PORT_SETUP`
+    /// yet (`shared` is `None`). After `PORT_SETUP`, returns `Ok(())` without
+    /// modifying restored guest RAM (which already holds the snapshotted shared
+    /// page state).
+    pub(crate) fn set_sched_fuzz_if_pre_setup(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        if ppm > 1_000_000 {
+            bail!("sched_fuzz_ppm ({ppm}) must be in 0..=1_000_000");
+        }
+        if self.shared.is_none() {
+            let eff_seed = if ppm == 0 {
+                0
+            } else if seed == 0 {
+                0x9e37_79b9_7f4a_7c15
+            } else {
+                seed
+            };
+            self.sched_fuzz_ppm = ppm;
+            self.sched_fuzz_seed = eff_seed;
+        }
         Ok(())
     }
 
@@ -6177,13 +6207,18 @@ mod tests {
         assert_eq!(u64::from_le_bytes(seed_b), 0xdead_beef);
         assert_eq!(u32::from_le_bytes(ppm_b), 333_000);
 
-        // 4. Capable guest negotiates TRACE_FLAG_SCHED_FUZZ, supports zero-exit
-        //    live seed updates with dirty-page tracking, clamps ppm, and restores
-        //    negotiated state via refresh_negotiated_flags().
+        // 4. Capable guest negotiates TRACE_FLAG_SCHED_FUZZ, supports live seed
+        //    updates with dirty-page tracking, rejects out-of-range ppm, and
+        //    restores negotiated state via refresh_negotiated_flags().
         let mut dev = devices(1000);
+        dev.shared = None;
         dev.dirty_log_enabled = true;
-        dev.sched_fuzz_ppm = 250_000;
-        dev.sched_fuzz_seed = pv::derive_sched_fuzz_seed(99, 3);
+        // Before PORT_SETUP, set_sched_fuzz_if_pre_setup stages values and
+        // rejects out-of-range rates fail-closed.
+        assert!(dev.set_sched_fuzz(0x1234_5678, 1_000_001).is_err());
+        assert!(dev.set_sched_fuzz_if_pre_setup(0x1234_5678, 1_000_001).is_err());
+        dev.set_sched_fuzz_if_pre_setup(pv::derive_sched_fuzz_seed(99, 3), 250_000)
+            .unwrap();
         dev.ram_write(
             RAM_BASE + pv::SHARED_INTERFACE,
             &pv::INTERFACE_VERSION.to_le_bytes(),
@@ -6204,8 +6239,19 @@ mod tests {
         assert_eq!(u64::from_le_bytes(seed_b), pv::derive_sched_fuzz_seed(99, 3));
         assert_eq!(u32::from_le_bytes(ppm_b), 250_000);
 
+        // After PORT_SETUP, set_sched_fuzz_if_pre_setup leaves guest RAM
+        // untouched while set_sched_fuzz updates RAM directly and rejects
+        // values > 1_000_000.
         dev.monitor_dirty_pages.clear();
-        dev.set_sched_fuzz(0x1234_5678, 2_000_000).unwrap();
+        dev.set_sched_fuzz_if_pre_setup(0xdead_beef, 123_456)
+            .unwrap();
+        assert!(!dev.monitor_dirty_pages.contains(&0));
+        dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut seed_b)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(seed_b), pv::derive_sched_fuzz_seed(99, 3));
+
+        assert!(dev.set_sched_fuzz(0x1234_5678, 1_000_001).is_err());
+        dev.set_sched_fuzz(0x1234_5678, 1_000_000).unwrap();
         assert!(dev.monitor_dirty_pages.contains(&0));
         dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut seed_b)
             .unwrap();

@@ -413,7 +413,8 @@ pub(crate) struct ClusterExploreArgs {
     /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
     /// in parts per million (`0..=1_000_000`, `0` falls back to the spec's
     /// `sched_fuzz_ppm`). Perturbs `futex_wake`, `epoll_wait`, and
-    /// `userfaultfd` ordering in guest RAM with zero extra VM exits.
+    /// `userfaultfd` ordering in guest RAM without dedicated fuzz or yield
+    /// VM exits.
     #[arg(long = "sched-fuzz-ppm", default_value_t = 0)]
     pub(crate) sched_fuzz_ppm: u32,
     /// Re-record the first failing branch with full keyframes for replay/inspection.
