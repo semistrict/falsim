@@ -468,6 +468,12 @@ impl RunModuleEdges {
                 self.max_index
             );
         }
+        let mut observed_max = 0u32;
+        let mut multi_batch_seen: Vec<u64> = if self.presence.len() > 1 {
+            vec![0u64; ((self.max_index as usize) >> 6) + 1]
+        } else {
+            Vec::new()
+        };
         for batch in &self.presence {
             let mut pos = 0usize;
             let mut cur = 0u32;
@@ -505,6 +511,19 @@ impl RunModuleEdges {
                         self.module
                     );
                 }
+                if !multi_batch_seen.is_empty() {
+                    let word = (cur as usize) >> 6;
+                    let mask = 1u64 << (cur & 63);
+                    if multi_batch_seen[word] & mask != 0 {
+                        bail!(
+                            "duplicate presence edge index {cur} across batches in module ({}, {:#x})",
+                            self.node,
+                            self.module
+                        );
+                    }
+                    multi_batch_seen[word] |= mask;
+                }
+                observed_max = observed_max.max(cur);
             }
             if pos != batch.delta_indices.len() {
                 bail!(
@@ -591,6 +610,7 @@ impl RunModuleEdges {
                         self.module
                     );
                 }
+                observed_max = observed_max.max(cur);
             }
             if pos != afl.records.len() {
                 bail!(
@@ -600,6 +620,14 @@ impl RunModuleEdges {
                     afl.records.len() - pos
                 );
             }
+        }
+        if observed_max != self.max_index {
+            bail!(
+                "module ({}, {:#x}) declared max_index {} does not match largest decoded index {observed_max}",
+                self.node,
+                self.module,
+                self.max_index
+            );
         }
         Ok(())
     }
@@ -736,7 +764,15 @@ impl RunCoverage {
     /// features before coordinator ingestion or allocation.
     fn validate(&self) -> Result<()> {
         let max_allowed = falsim_vmm::coverage::COUNTERS_LEN;
+        let mut seen_mods: HashSet<(u16, u64)> = HashSet::with_capacity(self.module_edges.len());
         for mod_edges in &self.module_edges {
+            if !seen_mods.insert((mod_edges.node, mod_edges.module)) {
+                bail!(
+                    "duplicate module_edges record for module ({}, {:#x})",
+                    mod_edges.node,
+                    mod_edges.module
+                );
+            }
             mod_edges.validate()?;
         }
         for &(f, _) in &self.features {
@@ -6093,7 +6129,9 @@ struct Search<'a> {
     failure_sig_counts: HashMap<String, usize>,
     aborted_reason: Option<String>,
     #[cfg(test)]
-    last_pick_tier_candidates_scanned: usize,
+    last_pick_agg_visits: usize,
+    #[cfg(test)]
+    last_pick_weight_visits: usize,
 }
 
 impl<'a> Search<'a> {
@@ -6185,7 +6223,9 @@ impl<'a> Search<'a> {
             failure_sig_counts: HashMap::new(),
             aborted_reason: None,
             #[cfg(test)]
-            last_pick_tier_candidates_scanned: 0,
+            last_pick_agg_visits: 0,
+            #[cfg(test)]
+            last_pick_weight_visits: 0,
         }
     }
 
@@ -6857,16 +6897,20 @@ impl<'a> Search<'a> {
                 (false, false, false) => PointTier::Probe,
             }
         };
+        #[cfg(test)]
+        let mut agg_visits = 0usize;
+        #[cfg(test)]
+        let mut weight_visits = 0usize;
         let weights: Vec<(Feature, f64)> = if want_tier == PointTier::Edge {
-            #[cfg(test)]
-            {
-                self.last_pick_tier_candidates_scanned = self.earliest.edge.len();
-            }
             let mut lowest: FxHashMap<(u16, Point), u8> =
                 FxHashMap::with_capacity_and_hasher(self.earliest.edge.len(), Default::default());
             let mut point_picks: FxHashMap<(u16, Point), u32> =
                 FxHashMap::with_capacity_and_hasher(self.earliest.edge.len(), Default::default());
             for (f, ep) in &self.earliest.edge {
+                #[cfg(test)]
+                {
+                    agg_visits += 1;
+                }
                 let key = (f.node, f.point);
                 let b = lowest.entry(key).or_insert(f.bucket);
                 *b = (*b).min(f.bucket);
@@ -6878,6 +6922,10 @@ impl<'a> Search<'a> {
                 .edge
                 .iter()
                 .map(|(f, ep)| {
+                    #[cfg(test)]
+                    {
+                        weight_visits += 1;
+                    }
                     let key = (f.node, f.point);
                     let is_first = lowest[&key] == f.bucket;
                     let (first, rarity) = match f.point {
@@ -6920,14 +6968,14 @@ impl<'a> Search<'a> {
                 .collect()
         } else {
             let tier_map = self.earliest.non_edge_tier(want_tier);
-            #[cfg(test)]
-            {
-                self.last_pick_tier_candidates_scanned = tier_map.len();
-            }
             let mut lowest: FxHashMap<(u16, Point), u8> =
                 FxHashMap::with_capacity_and_hasher(tier_map.len(), Default::default());
             let mut point_picks: FxHashMap<(u16, Point), u32> = FxHashMap::default();
             for f in tier_map.keys() {
+                #[cfg(test)]
+                {
+                    agg_visits += 1;
+                }
                 let key = (f.node, f.point);
                 let b = lowest.entry(key).or_insert(f.bucket);
                 *b = (*b).min(f.bucket);
@@ -6940,6 +6988,10 @@ impl<'a> Search<'a> {
             tier_map
                 .iter()
                 .map(|(f, &(entry_idx, t))| {
+                    #[cfg(test)]
+                    {
+                        weight_visits += 1;
+                    }
                     let key = (f.node, f.point);
                     let is_first = lowest[&key] == f.bucket;
                     let (first, rarity) = if is_first {
@@ -6986,6 +7038,11 @@ impl<'a> Search<'a> {
                 })
                 .collect()
         };
+        #[cfg(test)]
+        {
+            self.last_pick_agg_visits = agg_visits;
+            self.last_pick_weight_visits = weight_visits;
+        }
         let total: f64 = weights.iter().map(|(_, w)| w).sum();
         let mut at = (self.next_u64() as f64 / u64::MAX as f64) * total;
         let mut chosen = weights[weights.len() - 1].0;
@@ -8143,8 +8200,13 @@ impl<'a> Search<'a> {
                 }
             };
 
+            let mut seen_mod_edges: HashSet<(u16, u64)> =
+                HashSet::with_capacity(coverage.module_edges.len());
             for mod_edges in &coverage.module_edges {
-                if mod_edges.is_empty() || mod_edges.validate().is_err() {
+                if mod_edges.is_empty()
+                    || !seen_mod_edges.insert((mod_edges.node, mod_edges.module))
+                    || mod_edges.validate().is_err()
+                {
                     continue;
                 }
                 let min_len = (mod_edges.max_index as usize).saturating_add(1);
@@ -8611,7 +8673,9 @@ impl<'a> Search<'a> {
             }
         }
 
-        if !executed_lineage.is_empty() && (admit_high_signal || edge_only_admitted) {
+        let admitted_to_corpus =
+            !executed_lineage.is_empty() && (admit_high_signal || edge_only_admitted);
+        if admitted_to_corpus {
             if admit_high_signal {
                 self.high_signal_corpus_entries += 1;
             } else {
@@ -8804,6 +8868,8 @@ impl<'a> Search<'a> {
                 novel_feature_hashes,
                 wall_ms: outcome.wall_ms,
             });
+        }
+        if admitted_to_corpus || total_new_features > 0 {
             self.growth.push(GrowthPoint {
                 at_ms,
                 branches: branch + 1,
@@ -20609,15 +20675,18 @@ mod tests {
             match target {
                 Target::Feature(f) => match PointTier::of(f.point) {
                     PointTier::State => {
-                        assert_eq!(s.last_pick_tier_candidates_scanned, 20);
+                        assert_eq!(s.last_pick_agg_visits, 20);
+                        assert_eq!(s.last_pick_weight_visits, 20);
                         state_picks += 1;
                     }
                     PointTier::Probe => {
-                        assert_eq!(s.last_pick_tier_candidates_scanned, 40);
+                        assert_eq!(s.last_pick_agg_visits, 40);
+                        assert_eq!(s.last_pick_weight_visits, 40);
                         probe_picks += 1;
                     }
                     PointTier::Edge => {
-                        assert!(s.last_pick_tier_candidates_scanned <= MAX_EDGE_FRONTIER);
+                        assert!(s.last_pick_agg_visits <= MAX_EDGE_FRONTIER);
+                        assert_eq!(s.last_pick_agg_visits, s.last_pick_weight_visits);
                         edge_picks += 1;
                     }
                     PointTier::Syscall => {}
@@ -20828,6 +20897,29 @@ mod tests {
             "edge-only corpus entries must be capped relative to high-signal entries"
         );
         assert_eq!(s.edge_only_corpus_entries, 4);
+
+        // Ending the campaign with a filtered edge-only branch (new edges below
+        // threshold, refused corpus admission) must still emit a GrowthPoint
+        // so `growth.last()` matches final `features`/`points` and `corpus.len()`.
+        let corpus_before = s.corpus.len();
+        let mut tail_job = s.fork_from(0, 20_000_000, 0);
+        tail_job.op = Some(MutOp::Heal);
+        let mut r_tail = result(&[(feature(1), 10_000_000)], 100_000_000);
+        r_tail.coverage.module_edges = vec![presence_module_edges(
+            0,
+            0xAAAA,
+            next_edge..(next_edge + 5),
+            40_000_000,
+        )];
+        let tail_out = s.take(tail_job, r_tail);
+        assert_eq!(tail_out.corpus_entry, None);
+        assert_eq!(tail_out.new_features, 5);
+        let finished = s.finish();
+        let last_growth = finished.growth.last().expect("growth sample present");
+        assert_eq!(last_growth.features, finished.features);
+        assert_eq!(last_growth.points, finished.points);
+        assert_eq!(last_growth.corpus, corpus_before);
+        assert_eq!(last_growth.branches, finished.outcomes.len());
 
         // Pure-SanCov mode (`!has_high_signal`) retains full edge-driven MOpt
         // learning and single-edge corpus admission.
@@ -21252,6 +21344,41 @@ mod tests {
                 },
             ),
             (
+                "inflated in-range max_index for single AFL edge",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: (falsim_vmm::coverage::COUNTERS_LEN - 1) as u32,
+                    presence: Vec::new(),
+                    afl: Some(RunAflEdges {
+                        timestamps: vec![10],
+                        count: 1,
+                        records: vec![0x00, 0x01, 0, 0],
+                    }),
+                },
+            ),
+            (
+                "duplicate presence edge index across batches",
+                RunModuleEdges {
+                    node: 0,
+                    module: 1,
+                    max_index: 20,
+                    presence: vec![
+                        RunPresenceBatch {
+                            at_ns: 10,
+                            count: 2,
+                            delta_indices: vec![7, 13],
+                        },
+                        RunPresenceBatch {
+                            at_ns: 20,
+                            count: 1,
+                            delta_indices: vec![7],
+                        },
+                    ],
+                    afl: None,
+                },
+            ),
+            (
                 "mixed presence and AFL in same module",
                 RunModuleEdges {
                     node: 0,
@@ -21310,6 +21437,37 @@ mod tests {
                 "malformed edge stream ({label}) must not allocate edge_stats"
             );
         }
+
+        // Duplicate `(node, module)` records in `RunCoverage::module_edges`
+        // must be rejected before ingestion, while distinct out-of-order
+        // presence batches within one module remain valid.
+        let dup_mod_cov = RunCoverage {
+            module_edges: vec![
+                presence_module_edges(0, 0x5555, 0..3, 10),
+                presence_module_edges(0, 0x5555, 3..5, 20),
+            ],
+            ..RunCoverage::default()
+        };
+        assert!(dup_mod_cov.validate().is_err());
+        let distinct_batches = RunModuleEdges {
+            node: 0,
+            module: 0x6666,
+            max_index: 20,
+            presence: vec![
+                RunPresenceBatch {
+                    at_ns: 10,
+                    count: 2,
+                    delta_indices: vec![10, 10], // indices 10, 20
+                },
+                RunPresenceBatch {
+                    at_ns: 20,
+                    count: 2,
+                    delta_indices: vec![5, 10], // indices 5, 15
+                },
+            ],
+            afl: None,
+        };
+        assert!(distinct_batches.validate().is_ok());
 
         // Inline Point::Edge with out-of-bounds index or non-one-hot bucket is
         // also rejected by RunCoverage::validate() and skipped by Search::take().
