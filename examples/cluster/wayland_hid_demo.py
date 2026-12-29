@@ -3,16 +3,13 @@
 Falsim's deterministic paravirtual HID devices (`/dev/input/event0` pointer
 + `/dev/input/event1` keyboard).
 
-Boots a full 3-VM web stack on Apple Silicon HVF or Linux KVM:
-  - `db`      (10.0.0.1): PostgreSQL 18
-  - `app`     (10.0.0.2): Umami 3.5.0 (production Next.js + Prisma server)
-  - `desktop` (10.0.0.3): `seatd` + `labwc` (`WLR_BACKENDS=drm,libinput`,
-                          `WLR_RENDERER=pixman`) + plain raw Chromium
-                          `--ozone-platform=wayland --incognito --kiosk`
-                          (NO Playwright, NO CDP, NO remote debugging port!)
-
-Guest scripts live in `examples/cluster/wayland_hid/` and are injected into
-`/build/` inside each VM.
+Loads the 3-VM web stack from `examples/cluster/wayland_hid/compose.yaml`
+(works on Apple Silicon HVF and Linux KVM with zero Nix or manual EROFS builds):
+  - `db`:      `postgres:18-alpine`
+  - `app`:     `ghcr.io/umami-software/umami:postgresql-latest`
+  - `desktop`: `seatd` + `labwc` (`WLR_BACKENDS=drm,libinput`,
+               `WLR_RENDERER=pixman`) + plain raw Chromium
+               `--ozone-platform=wayland --incognito --kiosk`
 
 Every mouse move, click, and keystroke is recorded as a deterministic cluster
 fault so `falsim cluster replay` reproduces the exact pixel-for-pixel execution
@@ -21,7 +18,6 @@ cursor, click ripples, and keycast HUD overlaid retroactively.
 """
 
 import asyncio
-import os
 import sys
 import time
 from pathlib import Path
@@ -30,89 +26,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
 from falsim import Cluster
 
-GUEST_DIR = Path(__file__).with_name("wayland_hid")
-
-
-def read_guest_file(name: str) -> str:
-    return (GUEST_DIR / name).read_text(encoding="utf-8")
+COMPOSE_PATH = Path(__file__).with_name("wayland_hid") / "compose.yaml"
 
 
 async def main() -> None:
-    pg_erofs = os.environ.get("FALSIM_POSTGRES_EROFS")
-    umami_erofs = os.environ.get("FALSIM_UMAMI_EROFS")
-    pw_erofs = os.environ.get("FALSIM_PLAYWRIGHT_EROFS")
-
     t0 = time.perf_counter()
-    async with Cluster(
-        "umami-wayland-hid-3vm",
-        latency_ms=1,
-        jitter_us=100,
-        mem_mib=512,
-        stop_when="driver",
-        max_virtual_ms=180_000,
-        slice_us=250,
-    ) as c:
-        db_kwargs = (
-            {"root": pg_erofs} if pg_erofs else {"packages": ["nixpkgs#postgresql"]}
-        )
-        db = c.add_node(
-            "db",
-            ["/bin/sh", "/build/db_start.sh"],
-            ip="10.0.0.1",
-            role="service",
-            uid=70,
-            gid=70,
-            mem_mib=512,
-            files={"/build/db_start.sh": read_guest_file("db_start.sh")},
-            **db_kwargs,
-        )
-
-        app_kwargs = (
-            {"root": umami_erofs} if umami_erofs else {"packages": ["nixpkgs#umami"]}
-        )
-        app = c.add_node(
-            "app",
-            ["/bin/sh", "/build/app_start.sh"],
-            ip="10.0.0.2",
-            role="service",
-            mem_mib=1024,
-            env=[
-                "DATABASE_URL=postgresql://umami:umami@10.0.0.1:5432/umami",
-                "APP_SECRET=falsim-deterministic-secret-0123456789",
-                "HOSTNAME=0.0.0.0",
-                "PORT=3000",
-                "HOME=/tmp",
-            ],
-            files={"/build/app_start.sh": read_guest_file("app_start.sh")},
-            **app_kwargs,
-        )
-
-        desktop_pkgs = [
-            "nixpkgs#playwright-driver.browsers-chromium",
-            "nixpkgs#labwc",
-            "nixpkgs#seatd",
-            "nixpkgs#dejavu_fonts",
-            "nixpkgs#fontconfig",
-            "nixpkgs#python3",
-        ]
-        desktop_kwargs = {"root": pw_erofs} if pw_erofs else {"packages": desktop_pkgs}
-        desktop = c.add_node(
-            "desktop",
-            ["/bin/sh", "/build/desktop_start.sh"],
-            ip="10.0.0.3",
-            role="driver",
-            mem_mib=1536,
-            display=True,
-            display_width=1280,
-            display_height=720,
-            files={
-                "/build/desktop_start.sh": read_guest_file("desktop_start.sh"),
-                "/build/cdp_relay.py": read_guest_file("cdp_relay.py"),
-                "/build/labwc-rc.xml": read_guest_file("labwc-rc.xml"),
-                "/build/wait_http.py": read_guest_file("wait_http.py"),
-            },
-            **desktop_kwargs,
-        )
+    async with Cluster() as c:
+        nodes = await c.load_compose(COMPOSE_PATH)
+        db = nodes["db"]
+        app = nodes["app"]
+        desktop = nodes["desktop"]
 
         await c.start()
         try:

@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
-"""In-guest Playwright test runner for the 3-VM PostgreSQL + Umami (Next.js) example.
+"""In-guest Playwright test runner for the 3-VM PostgreSQL + Umami + Playwright example.
 
-Injected into the `browser` VM (`/build/runner.py`) by `umami_playwright.py`.
+Bind-mounted into the `browser` VM at `/build/runner.py` by
+`examples/cluster/umami_playwright/compose.yaml`.
 
 Lifecycle:
-  1. Waits for Umami (`http://10.0.0.2:3000`) to come up.
-  2. Launches headless Chromium, logs in as `admin` / `umami`, and waits for
-     the authenticated dashboard.
-  3. Prints `READY_LOGGED_IN` and blocks reading a test name from
-     `/dev/falsim-console` (so the host can `c.snapshot("logged-in")` once and
-     branch into many isolated Playwright specs via `c.restore` + `send_input`).
+  1. Waits for Umami (`http://app:3000`) to come up.
+  2. Launches Chromium, logs in as `admin` / `umami`, and waits for the
+     authenticated `/websites` page.
+  3. Parks at `http://falsim/barrier/dispatch` so the host can capture one
+     cluster snapshot (`c.snapshot("logged-in")`) and branch into isolated
+     Playwright specs via `c.restore` + `browser.release("dispatch", spec)`.
 """
 
 import json
 import os
 import shutil
 import subprocess
-import sys
 import time
-import urllib.error
 import urllib.request
 
 from playwright.sync_api import sync_playwright
 
-APP_URL = os.environ.get("UMAMI_URL", "http://10.0.0.2:3000")
-CONSOLE_DEV = "/dev/falsim-console"
+APP_URL = os.environ.get("UMAMI_URL", "http://app:3000")
 
 
 def start_wayland_compositor() -> tuple[list[subprocess.Popen], dict[str, str]]:
@@ -46,7 +44,6 @@ def start_wayland_compositor() -> tuple[list[subprocess.Popen], dict[str, str]]:
     os.makedirs(xdg_dir, mode=0o700, exist_ok=True)
     os.chmod(xdg_dir, 0o700)
 
-    # Minimal labwc config: borderless maximized windows so Chromium fills 1280x720.
     cfg_dir = "/tmp/labwc-cfg"
     os.makedirs(cfg_dir, exist_ok=True)
     with open(f"{cfg_dir}/rc.xml", "w", encoding="utf-8") as f:
@@ -181,7 +178,6 @@ def create_website_via_ui(page, name: str, domain: str) -> None:
     add_btn.wait_for(state="visible", timeout=20_000)
     add_btn.click()
 
-    # Fill Name and Domain inputs inside the modal dialog.
     dialog = page.get_by_role("dialog").first
     dialog.wait_for(state="visible", timeout=10_000)
     name_input = dialog.locator('input[name="name"]').first
@@ -194,7 +190,6 @@ def create_website_via_ui(page, name: str, domain: str) -> None:
 
 def test_create_website(page, token: str) -> None:
     create_website_via_ui(page, "Falsim Demo", "falsim.local")
-    # Reload from scratch to verify persistence in PostgreSQL (db VM).
     page.reload(wait_until="networkidle")
     page.get_by_text("Falsim Demo").first.wait_for(state="visible", timeout=15_000)
     sites = list_websites(page, token)
@@ -209,13 +204,12 @@ def test_track_pageview(page, context, token: str) -> None:
     assert site is not None, f"Tracked App not found in {sites}"
     site_id = site["id"]
 
-    # Fire 2 real Umami pageview collection requests from a visitor browser context.
     for path in ["/", "/pricing"]:
         res = context.request.post(
             f"{APP_URL}/api/send",
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/145.0.0.0 Safari/537.36",
             },
             data=json.dumps(
                 {
@@ -235,7 +229,6 @@ def test_track_pageview(page, context, token: str) -> None:
         )
         assert res.ok, f"POST /api/send failed: {res.status} {res.text()}"
 
-    # Verify Umami persisted the pageviews in Postgres and serves them in stats API + UI.
     now_ms = int(time.time() * 1000)
     stats_resp = api_request(
         page,
@@ -250,7 +243,6 @@ def test_track_pageview(page, context, token: str) -> None:
         pageviews = pageviews.get("value", 0)
     assert pageviews >= 2, f"expected >=2 pageviews in Umami stats, got {stats}"
 
-    # Open the website analytics page in Chromium and confirm it renders cleanly.
     page.goto(f"{APP_URL}/websites/{site_id}", wait_until="networkidle")
     page.get_by_text("Tracked App").first.wait_for(state="visible", timeout=15_000)
 
@@ -262,7 +254,6 @@ def test_update_and_delete_website(page, token: str) -> None:
     assert site is not None
     site_id = site["id"]
 
-    # Update name via Umami API and verify UI reflects Postgres update after reload.
     upd = api_request(
         page,
         "post",
@@ -274,7 +265,6 @@ def test_update_and_delete_website(page, token: str) -> None:
     page.goto(f"{APP_URL}/websites", wait_until="networkidle")
     page.get_by_text("Renamed Site").first.wait_for(state="visible", timeout=15_000)
 
-    # Delete website and confirm clean removal.
     dl = api_request(page, "delete", f"/api/websites/{site_id}", token)
     assert dl.ok, f"delete failed: {dl.status} {dl.text()}"
     remaining = [s["name"] for s in list_websites(page, token)]
@@ -282,10 +272,8 @@ def test_update_and_delete_website(page, token: str) -> None:
 
 
 def test_db_partition_and_recover(page, token: str) -> None:
-    # Park at `db_partition` barrier so the host partitions app <-> db cleanly.
     falsim_barrier("db_partition")
 
-    # With app partitioned from PostgreSQL, writes MUST fail (never silently succeed).
     failed = False
     try:
         resp = page.request.post(
@@ -303,10 +291,8 @@ def test_db_partition_and_recover(page, token: str) -> None:
         failed = True
     assert failed, "write succeeded even though app <-> db was partitioned!"
 
-    # Park at `db_heal` barrier until the host heals app <-> db.
     falsim_barrier("db_heal")
 
-    # Retry until Postgres connection pool reconnects after heal.
     last_err = None
     for _ in range(10):
         try:
@@ -324,7 +310,6 @@ def test_db_partition_and_recover(page, token: str) -> None:
 
 
 def test_clean_isolation(page, token: str) -> None:
-    # Verify ZERO state leaked from any prior Playwright branch!
     sites = list_websites(page, token)
     assert len(sites) == 0, f"STATE LEAKED ACROSS RESTORE: expected 0 websites, got {sites}"
     page.goto(f"{APP_URL}/websites", wait_until="networkidle")
@@ -359,14 +344,12 @@ def main() -> None:
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            channel="chromium",
             headless=not bool(wl_env),
             args=chromium_args,
         )
         context = browser.new_context(viewport={"width": 1280, "height": 720})
         page = context.new_page()
 
-        # Perform real UI login once before the cluster snapshot.
         page.goto(f"{APP_URL}/login", wait_until="networkidle", timeout=30_000)
         page.locator('input[name="username"]').fill("admin")
         page.locator('input[name="password"]').fill("umami")
@@ -380,9 +363,6 @@ def main() -> None:
         assert login_resp.ok, f"UI login failed: {login_resp.status} {login_resp.text()}"
         token = login_resp.json()["token"]
 
-        # Wait until authenticated app finishes loading, then complete Umami 3's
-        # one-time "Change password" onboarding modal (if shown) BEFORE snapshotting
-        # so every branched Playwright test starts cleanly on /websites!
         page.wait_for_url(lambda u: "/login" not in u, timeout=20_000)
         page.wait_for_load_state("networkidle", timeout=20_000)
         page.goto(f"{APP_URL}/websites", wait_until="networkidle", timeout=20_000)
@@ -403,8 +383,6 @@ def main() -> None:
         page.get_by_role("button", name="Add website").first.wait_for(
             state="visible", timeout=15_000
         )
-        # Re-read the active bearer token from localStorage in case password
-        # change rotated it (Umami stores a JSON-encoded string in `umami.auth`).
         stored_auth = page.evaluate("window.localStorage.getItem('umami.auth')")
         if stored_auth:
             try:
@@ -413,9 +391,9 @@ def main() -> None:
                     token = parsed
             except Exception:
                 token = stored_auth
-        # Park on `http://falsim/barrier/dispatch` so the host snapshots all 3 VMs
-        # right here (PostgreSQL migrated, Next.js warm, Chromium already logged in)
-        # and dispatches each isolated test spec via `browser.release("dispatch", spec)`.
+
+        # Park at `dispatch` so the host snapshots all 3 VMs while Postgres is
+        # migrated, Next.js is warm, and Chromium is already logged in.
         spec = falsim_barrier("dispatch")
         print(f"RUNNING:{spec}", flush=True)
         if spec == "create_website":

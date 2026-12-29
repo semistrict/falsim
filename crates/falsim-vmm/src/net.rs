@@ -120,6 +120,10 @@ pub enum FaultKind {
     Crash { node: usize },
     /// Cold reboot of a previously crashed `node`.
     Restart { node: usize },
+    /// Permanent host/pod replacement of `node`: kills it if running, wipes its
+    /// persistent virtual disk to a fresh empty disk of the same capacity,
+    /// increments its incarnation counter, and boots a fresh replacement VM.
+    ReplaceNode { node: usize },
     /// Freezes `node`'s vCPU (models GC pauses / hypervisor stalls) while
     /// queueing inbound packets until resumed.
     Pause { node: usize },
@@ -294,6 +298,11 @@ pub struct NemesisConfig {
     pub crash_prob_ppm: u32,
     /// Probability (ppm) on a tick to restart a crashed node.
     pub restart_prob_ppm: u32,
+    /// Probability (ppm) on a tick to permanently replace an eligible node
+    /// (kills if running, wipes persistent disk, increments incarnation, and
+    /// boots a fresh replacement).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub replace_prob_ppm: u32,
     /// Maximum number of simultaneously crashed nodes.
     pub max_crashed: usize,
     /// Node indices the nemesis is allowed to crash/clog/pause (typically
@@ -463,6 +472,39 @@ pub enum FaultAction {
     VsockResponse(usize, u64, Vec<u8>),
 }
 
+impl FaultAction {
+    /// Returns the target node index for actions bound to a specific VM boot
+    /// instance that become stale if that boot is crashed or replaced earlier
+    /// in the same timed fault batch.
+    fn superseded_node(&self) -> Option<usize> {
+        match *self {
+            FaultAction::Pause(n)
+            | FaultAction::Resume(n)
+            | FaultAction::StepClock(n, _)
+            | FaultAction::SetClockDrift(n, _)
+            | FaultAction::SendInput(n, _)
+            | FaultAction::HidEvents(n, _) => Some(n),
+            FaultAction::Buggify | FaultAction::EdgePause | FaultAction::VsockResponse(_, _, _) => {
+                None
+            }
+        }
+    }
+}
+
+fn discard_superseded_actions_for_events(
+    events: &[NetEvent],
+    actions: &mut Vec<(u64, FaultAction)>,
+) {
+    // Scoped strictly to `NodeReplace` (never `NodeCrash`) so legacy recordings
+    // with equal-timestamp `[StepClock, Crash, Restart]` batches preserve exact
+    // replay semantics (#8299, #8330).
+    for ev in events {
+        if let NetEvent::NodeReplace { node, .. } = *ev {
+            actions.retain(|(_, a)| a.superseded_node() != Some(node));
+        }
+    }
+}
+
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
 /// crash, restart, or disk-fault update to switch state.
 pub trait FaultHooks {
@@ -480,6 +522,18 @@ pub trait FaultHooks {
         node: usize,
         buggify: crate::coverage::BuggifyConfig,
     ) -> Result<u32, Self::Error>;
+
+    /// Permanently replaces `node` at `at_ns` (killing it if running, wiping
+    /// its persistent disk to empty, incrementing its incarnation, and booting
+    /// a fresh VM with `buggify`), returning `(boot_count, incarnation)`.
+    fn on_replace_node(
+        &mut self,
+        _at_ns: u64,
+        _node: usize,
+        _buggify: crate::coverage::BuggifyConfig,
+    ) -> Result<(u32, u32), Self::Error> {
+        Ok((0, 0))
+    }
 
     /// Applies `faults` to `node`'s virtual disk in timeline order before
     /// advancing past the scheduled fault (and before any later crash at the
@@ -816,6 +870,9 @@ pub struct NetSwitch {
     /// delta-debugging minimization; never persisted in snapshots).
     record_nemesis_faults: bool,
     recorded_nemesis_faults: Vec<(u64, FaultKind)>,
+    /// Cumulative count of `FaultKind::ReplaceNode` events applied since start
+    /// or restore (kept outside `NetStats` to preserve v3..v14 bincode layout).
+    replacements: u64,
 }
 
 const PURPOSE_DROP: u64 = 1;
@@ -846,6 +903,8 @@ const NEMESIS_CLOCK_STEP_DELTA: u64 = 20;
 const NEMESIS_CLOCK_DRIFT_ROLL: u64 = 21;
 const NEMESIS_CLOCK_DRIFT_PICK: u64 = 22;
 const NEMESIS_CLOCK_DRIFT_PPM: u64 = 23;
+const NEMESIS_REPLACE_ROLL: u64 = 24;
+const NEMESIS_REPLACE_PICK: u64 = 25;
 
 fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -935,6 +994,7 @@ impl NetSwitch {
             cached_topo: None,
             record_nemesis_faults: false,
             recorded_nemesis_faults: Vec::new(),
+            replacements: 0,
         }
     }
 
@@ -984,6 +1044,12 @@ impl NetSwitch {
         };
         let mut src_tx_seq = state.src_tx_seq;
         src_tx_seq.resize(node_count, 0);
+        let replacements: u64 = state
+            .control
+            .node_incarnations()
+            .values()
+            .map(|&inc| u64::from(inc))
+            .sum();
         let control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
@@ -1018,6 +1084,7 @@ impl NetSwitch {
             cached_topo: None,
             record_nemesis_faults: false,
             recorded_nemesis_faults: Vec::new(),
+            replacements,
         }
     }
 
@@ -1116,6 +1183,26 @@ impl NetSwitch {
     /// Number of nodes currently marked crashed on this switch.
     pub fn crashed_count(&self) -> usize {
         self.crashed.len()
+    }
+
+    /// Cumulative `FaultKind::ReplaceNode` events applied on this switch.
+    pub fn replacements(&self) -> u64 {
+        self.replacements
+    }
+
+    /// Sets the cumulative replacement counter (used when rewinding checkpoints).
+    pub fn set_replacements(&mut self, replacements: u64) {
+        self.replacements = replacements;
+    }
+
+    /// Updates a node's permanent replacement incarnation on the control plane.
+    pub fn set_node_incarnation(&mut self, node: usize, incarnation: u32) {
+        self.control.set_node_incarnation(node, incarnation);
+    }
+
+    /// Returns a node's permanent replacement incarnation counter (`0` until replaced).
+    pub fn node_incarnation(&self, node: usize) -> u32 {
+        self.control.node_incarnation(node)
     }
 
     /// Virtual IPv4 address of the switch-resident coordinator / host gateway.
@@ -1843,7 +1930,7 @@ impl NetSwitch {
 
     /// Returns the target node index if the next due step-pinned fault at
     /// `(cluster_ns, cluster_step)` is a [`FaultKind::Restart`] on a currently
-    /// crashed node.
+    /// crashed node or a [`FaultKind::ReplaceNode`] on any valid node.
     pub fn due_pinned_restart_node(&self, cluster_ns: u64, cluster_step: u64) -> Option<usize> {
         let f = self.peek_next_due_pinned_fault(cluster_ns, cluster_step)?;
         match f.kind {
@@ -1852,16 +1939,18 @@ impl NetSwitch {
             {
                 Some(node)
             }
+            FaultKind::ReplaceNode { node } if node < self.config.node_count => Some(node),
             _ => None,
         }
     }
 
     /// Returns the sorted, deduplicated set of node indices that could execute
-    /// [`FaultKind::Restart`] across the entire due timed fault sequence at
-    /// `<= up_to_ns` (including scripted faults, any due timed `ApplyBranch`
-    /// immediate/delayed faults or reconfigured nemesis, dynamic faults, and
-    /// nemesis ticks), so callers can pre-warm reusable pre-mount templates
-    /// before mutating switch state or emitting any batch events.
+    /// [`FaultKind::Restart`] or [`FaultKind::ReplaceNode`] across the entire
+    /// due timed fault sequence at `<= up_to_ns` (including scripted faults,
+    /// any due timed `ApplyBranch` immediate/delayed faults or reconfigured
+    /// nemesis, dynamic faults, and nemesis ticks), so callers can pre-warm
+    /// reusable pre-mount templates before mutating switch state or emitting
+    /// any batch events.
     pub fn due_timed_restart_nodes(&self, up_to_ns: u64) -> Vec<usize> {
         let mut nodes = Vec::new();
         let mut may_crash = false;
@@ -1878,7 +1967,9 @@ impl NetSwitch {
                 FaultKind::ApplyBranch { branch } => {
                     for kind in &branch.faults {
                         match *kind {
-                            FaultKind::Restart { node } if node < self.config.node_count => {
+                            FaultKind::Restart { node } | FaultKind::ReplaceNode { node }
+                                if node < self.config.node_count =>
+                            {
                                 nodes.push(node);
                             }
                             FaultKind::Crash { .. } => may_crash = true,
@@ -1888,7 +1979,9 @@ impl NetSwitch {
                     for &(delay_ns, ref kind) in &branch.delayed_faults {
                         if f.at_ns.saturating_add(delay_ns) <= up_to_ns {
                             match *kind {
-                                FaultKind::Restart { node } if node < self.config.node_count => {
+                                FaultKind::Restart { node } | FaultKind::ReplaceNode { node }
+                                    if node < self.config.node_count =>
+                                {
                                     nodes.push(node);
                                 }
                                 FaultKind::Crash { .. } => may_crash = true,
@@ -1897,7 +1990,7 @@ impl NetSwitch {
                         }
                     }
                     if let Some(nem) = &branch.nemesis
-                        && nem.restart_prob_ppm > 0
+                        && (nem.restart_prob_ppm > 0 || nem.replace_prob_ppm > 0)
                     {
                         branch_enables_nemesis_restart = true;
                         for &n in &nem.eligible_nodes {
@@ -1907,7 +2000,9 @@ impl NetSwitch {
                         }
                     }
                 }
-                FaultKind::Restart { node } if *node < self.config.node_count => {
+                FaultKind::Restart { node } | FaultKind::ReplaceNode { node }
+                    if *node < self.config.node_count =>
+                {
                     nodes.push(*node);
                 }
                 FaultKind::Crash { .. } => {
@@ -1921,7 +2016,9 @@ impl NetSwitch {
                 break;
             }
             match *kind {
-                FaultKind::Restart { node } if node < self.config.node_count => {
+                FaultKind::Restart { node } | FaultKind::ReplaceNode { node }
+                    if node < self.config.node_count =>
+                {
                     nodes.push(node);
                 }
                 FaultKind::Crash { .. } => {
@@ -1932,7 +2029,7 @@ impl NetSwitch {
         }
         if self.nemesis_enabled
             && let Some(nem) = &self.config.nemesis
-            && nem.restart_prob_ppm > 0
+            && (nem.restart_prob_ppm > 0 || nem.replace_prob_ppm > 0)
             && self.next_nemesis_ns <= up_to_ns
             && self.next_nemesis_ns < self.config.fault_window.end
         {
@@ -1940,7 +2037,8 @@ impl NetSwitch {
             let multi_tick = self.next_nemesis_ns.saturating_add(tick) <= up_to_ns;
             for &n in &nem.eligible_nodes {
                 if n < self.config.node_count
-                    && (self.crashed.contains(&n)
+                    && (nem.replace_prob_ppm > 0
+                        || self.crashed.contains(&n)
                         || may_crash
                         || branch_enables_nemesis_restart
                         || (multi_tick && nem.crash_prob_ppm > 0))
@@ -1984,9 +2082,11 @@ impl NetSwitch {
             if matches!(fault.kind, FaultKind::ApplyBranch { .. }) {
                 return Ok(());
             }
+            let ev_start = events.len();
             let mut fault_actions = Vec::new();
             self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
             self.next_timed_fault_idx += 1;
+            discard_superseded_actions_for_events(&events[ev_start..], actions);
             for a in fault_actions {
                 actions.push((fault.at_ns, a));
             }
@@ -1998,15 +2098,23 @@ impl NetSwitch {
             if at_ns > up_to_ns {
                 break;
             }
-            if matches!(kind, FaultKind::Crash { .. })
-                && max_crashed.is_some_and(|cap| self.crashed.len() >= cap)
-            {
+            let exceeds_crash_cap = match kind {
+                FaultKind::Crash { .. } => max_crashed.is_some_and(|cap| self.crashed.len() >= cap),
+                FaultKind::ReplaceNode { node } => {
+                    !self.crashed.contains(&node)
+                        && max_crashed.is_some_and(|cap| self.crashed.len() >= cap)
+                }
+                _ => false,
+            };
+            if exceeds_crash_cap {
                 self.dynamic_faults.remove(0);
                 continue;
             }
+            let ev_start = events.len();
             let mut fault_actions = Vec::new();
             self.apply_fault(at_ns, &kind, events, &mut fault_actions, hooks)?;
             self.dynamic_faults.remove(0);
+            discard_superseded_actions_for_events(&events[ev_start..], actions);
             for a in fault_actions {
                 actions.push((at_ns, a));
             }
@@ -2027,9 +2135,24 @@ impl NetSwitch {
                     self.next_nemesis_ns = t.saturating_add(tick);
                     continue;
                 }
+                let ev_start = events.len();
+                let prev_blocked = self.blocked.clone();
+                let prev_stats = self.stats;
+                let prev_recorded = self.recorded_nemesis_faults.len();
                 let mut tick_actions = Vec::new();
-                self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks)?;
+                if let Err(err) = self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks) {
+                    // Roll back switch-only mutations (e.g. Partition/Heal) and
+                    // emitted events from this tick so a failed ReplaceNode/
+                    // Restart/Crash hook never leaks a partial tick (#8333).
+                    self.blocked = prev_blocked;
+                    self.stats = prev_stats;
+                    self.cached_topo = None;
+                    self.recorded_nemesis_faults.truncate(prev_recorded);
+                    events.truncate(ev_start);
+                    return Err(err);
+                }
                 self.next_nemesis_ns = t.saturating_add(tick);
+                discard_superseded_actions_for_events(&events[ev_start..], actions);
                 for a in tick_actions {
                     actions.push((t, a));
                 }
@@ -2283,6 +2406,7 @@ impl NetSwitch {
                     let power_loss = hooks.on_crash(*node)?;
                     self.crashed.insert(*node);
                     self.paused.remove(node);
+                    actions.retain(|a| a.superseded_node() != Some(*node));
                     self.control.drop_node(*node);
                     self.stats.crashes += 1;
                     events.push(NetEvent::NodeCrash {
@@ -2307,11 +2431,35 @@ impl NetSwitch {
                     let boot_count = hooks.on_restart(at_ns, *node, self.buggify())?;
                     self.crashed.remove(node);
                     self.paused.remove(node);
+                    actions.retain(|a| a.superseded_node() != Some(*node));
                     self.stats.restarts += 1;
                     events.push(NetEvent::NodeRestart {
                         ns: at_ns,
                         node: *node,
                         boot_count,
+                    });
+                }
+            }
+            FaultKind::ReplaceNode { node } => {
+                if *node < self.config.node_count {
+                    let was_crashed = self.crashed.contains(node);
+                    let (boot_count, incarnation) =
+                        hooks.on_replace_node(at_ns, *node, self.buggify())?;
+                    self.crashed.remove(node);
+                    self.paused.remove(node);
+                    actions.retain(|a| a.superseded_node() != Some(*node));
+                    self.control.drop_node(*node);
+                    self.control.set_node_incarnation(*node, incarnation);
+                    if !was_crashed {
+                        self.stats.crashes += 1;
+                    }
+                    self.stats.restarts += 1;
+                    self.replacements += 1;
+                    events.push(NetEvent::NodeReplace {
+                        ns: at_ns,
+                        node: *node,
+                        boot_count,
+                        incarnation,
                     });
                 }
             }
@@ -2570,6 +2718,30 @@ impl NetSwitch {
                         hooks,
                     )?;
                     return Ok(());
+                }
+            }
+
+            if nem.replace_prob_ppm > 0 {
+                let mut replaceable = crashed_eligible.clone();
+                if self.crashed.len() < nem.max_crashed {
+                    replaceable.extend_from_slice(&live_eligible);
+                }
+                if !replaceable.is_empty() {
+                    let draw = (nemesis_draw(seed, at_ns, NEMESIS_REPLACE_ROLL)
+                        % u64::from(PPM_SCALE)) as u32;
+                    if draw < nem.replace_prob_ppm {
+                        let pick = replaceable[(nemesis_draw(seed, at_ns, NEMESIS_REPLACE_PICK)
+                            as usize)
+                            % replaceable.len()];
+                        self.apply_nemesis_fault(
+                            at_ns,
+                            FaultKind::ReplaceNode { node: pick },
+                            events,
+                            actions,
+                            hooks,
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
 
@@ -3892,5 +4064,386 @@ mod tests {
         let restored = NetSwitch::restore(snap_cfg, snap);
         assert_eq!(restored.config().edge_pause_ppm, 1_000_000);
         assert!(restored.config().edge_pause_adaptive);
+    }
+
+    #[test]
+    fn replace_node_fault_nemesis_meta_and_post_error_usability() {
+        struct MockReplaceHooks {
+            boots: Vec<u32>,
+            incarnations: Vec<u32>,
+            fail_next: bool,
+        }
+        impl FaultHooks for MockReplaceHooks {
+            type Error = &'static str;
+            fn on_crash(&mut self, _node: usize) -> Result<Option<crate::disk::PowerLossOutcome>, Self::Error> {
+                Ok(None)
+            }
+            fn on_restart(
+                &mut self,
+                _at_ns: u64,
+                node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<u32, Self::Error> {
+                self.boots[node] += 1;
+                Ok(self.boots[node])
+            }
+            fn on_replace_node(
+                &mut self,
+                _at_ns: u64,
+                node: usize,
+                _buggify: crate::coverage::BuggifyConfig,
+            ) -> Result<(u32, u32), Self::Error> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err("simulated replace error");
+                }
+                self.boots[node] += 1;
+                self.incarnations[node] += 1;
+                Ok((self.boots[node], self.incarnations[node]))
+            }
+        }
+
+        let cfg = NetSwitchConfig {
+            node_count: 3,
+            control_ip: Some([10, 0, 0, 254]),
+            control_nodes: vec![
+                crate::control::ControlNodeMeta {
+                    name: "n0".into(),
+                    ip: "10.0.0.1".into(),
+                    zone: None,
+                    rack: None,
+                    dc: None,
+                },
+                crate::control::ControlNodeMeta {
+                    name: "n1".into(),
+                    ip: "10.0.0.2".into(),
+                    zone: None,
+                    rack: None,
+                    dc: None,
+                },
+                crate::control::ControlNodeMeta {
+                    name: "drv".into(),
+                    ip: "10.0.0.3".into(),
+                    zone: None,
+                    rack: None,
+                    dc: None,
+                },
+            ],
+            seed: 42,
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut hooks = MockReplaceHooks {
+            boots: vec![1, 1, 1],
+            incarnations: vec![0, 0, 0],
+            fail_next: false,
+        };
+        let mut ev = Vec::new();
+        let mut actions = Vec::new();
+
+        // At incarnation 0, GET /meta omits `"incarnation"` to preserve legacy wire bytes.
+        let req = b"GET /meta HTTP/1.1\r\nHost: falsim\r\n\r\n";
+        let (_, resp0) = sw.on_vsock_http(100, 0, 1, req);
+        let body0 = String::from_utf8_lossy(&resp0[0].2);
+        assert!(
+            !body0.contains("\"incarnation\""),
+            "incarnation 0 must be omitted from /meta: {body0}"
+        );
+
+        // Post-error usability: a failed on_replace_node hook must not mutate switch state.
+        hooks.fail_next = true;
+        assert!(
+            sw.apply_fault(200, &FaultKind::ReplaceNode { node: 0 }, &mut ev, &mut actions, &mut hooks)
+                .is_err()
+        );
+        assert_eq!(sw.replacements(), 0);
+        assert_eq!(sw.node_incarnation(0), 0);
+        assert!(ev.is_empty());
+
+        // Succeeding ReplaceNode on running node 0 increments replacements and incarnation.
+        sw.apply_fault(300, &FaultKind::ReplaceNode { node: 0 }, &mut ev, &mut actions, &mut hooks)
+            .expect("replace running node 0");
+        assert_eq!(sw.replacements(), 1);
+        assert_eq!(sw.node_incarnation(0), 1);
+        assert!(!sw.is_crashed(0));
+        assert!(matches!(
+            ev.last(),
+            Some(NetEvent::NodeReplace {
+                ns: 300,
+                node: 0,
+                boot_count: 2,
+                incarnation: 1
+            })
+        ));
+        let (_, resp1) = sw.on_vsock_http(301, 0, 2, req);
+        let body1 = String::from_utf8_lossy(&resp1[0].2);
+        assert!(
+            body1.contains("\"incarnation\":1"),
+            "replaced node must report incarnation:1 in /meta: {body1}"
+        );
+
+        // Crash node 0 then ReplaceNode on crashed node 0 clears crashed set and bumps incarnation to 2.
+        sw.apply_fault(400, &FaultKind::Crash { node: 0 }, &mut ev, &mut actions, &mut hooks)
+            .expect("crash node 0");
+        assert!(sw.is_crashed(0));
+        sw.apply_fault(500, &FaultKind::ReplaceNode { node: 0 }, &mut ev, &mut actions, &mut hooks)
+            .expect("replace crashed node 0");
+        assert!(!sw.is_crashed(0));
+        assert_eq!(sw.replacements(), 2);
+        assert_eq!(sw.node_incarnation(0), 2);
+
+        // Legacy PRNG draw parity (#8306): with replace_prob_ppm == 0, the event
+        // stream must match the exact pre-ReplaceNode golden sequence for seed 99
+        // across ticks 10ms..=100ms (no extra draws consumed, no NodeReplace).
+        let base_nem = NemesisConfig {
+            tick_ns: 10_000_000,
+            partition_prob_ppm: 200_000,
+            heal_prob_ppm: 300_000,
+            crash_prob_ppm: 200_000,
+            restart_prob_ppm: 300_000,
+            replace_prob_ppm: 0,
+            max_crashed: 1,
+            eligible_nodes: vec![0, 1],
+            ..NemesisConfig::default()
+        };
+        let mut sw_legacy = NetSwitch::new(NetSwitchConfig {
+            node_count: 3,
+            seed: 99,
+            nemesis: Some(base_nem),
+            ..NetSwitchConfig::default()
+        });
+        let mut ev_legacy = Vec::new();
+        let mut act_legacy = Vec::new();
+        let mut noop = NoopFaultHooks;
+        sw_legacy
+            .fire_due_timed_faults_with(100_000_000, &mut ev_legacy, &mut act_legacy, &mut noop)
+            .unwrap();
+        let expected_legacy = vec![
+            NetEvent::Partition {
+                ns: 10_000_000,
+                blocked_pairs: 4,
+                asymmetric: false,
+            },
+            NetEvent::Heal { ns: 30_000_000 },
+            NetEvent::NodeCrash {
+                ns: 40_000_000,
+                node: 0,
+            },
+            NetEvent::NodeRestart {
+                ns: 50_000_000,
+                node: 0,
+                boot_count: 0,
+            },
+            NetEvent::Partition {
+                ns: 80_000_000,
+                blocked_pairs: 4,
+                asymmetric: false,
+            },
+            NetEvent::NodeCrash {
+                ns: 80_000_000,
+                node: 0,
+            },
+            NetEvent::Heal { ns: 100_000_000 },
+            NetEvent::NodeRestart {
+                ns: 100_000_000,
+                node: 0,
+                boot_count: 0,
+            },
+        ];
+        assert_eq!(
+            ev_legacy, expected_legacy,
+            "replace_prob_ppm == 0 must preserve exact legacy nemesis draws"
+        );
+
+        // Nemesis with replace_prob_ppm = 1_000_000 respects eligible_nodes and max_crashed.
+        let rep_cfg = NetSwitchConfig {
+            node_count: 3,
+            seed: 7,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                replace_prob_ppm: 1_000_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw_r = NetSwitch::new(rep_cfg);
+        let mut h_r = MockReplaceHooks {
+            boots: vec![1, 1, 1],
+            incarnations: vec![0, 0, 0],
+            fail_next: false,
+        };
+        let mut ev_r = Vec::new();
+        let mut act_single = Vec::new();
+        let mut act_r = Vec::new();
+        // Crash node 0 first so crashed.len() == max_crashed (1): nemesis must replace node 0
+        // rather than killing live node 1.
+        sw_r.apply_fault(5_000_000, &FaultKind::Crash { node: 0 }, &mut ev_r, &mut act_single, &mut h_r)
+            .unwrap();
+        sw_r.fire_due_timed_faults_with(10_000_000, &mut ev_r, &mut act_r, &mut h_r)
+            .unwrap();
+        assert!(
+            ev_r.iter().any(|e| matches!(e, NetEvent::NodeReplace { node: 0, incarnation: 1, .. })),
+            "when crashed.len() == max_crashed, nemesis must replace crashed node 0: {ev_r:?}"
+        );
+        assert_eq!(h_r.incarnations[1], 0);
+        // Subsequent ticks with 0 crashed nodes replace eligible nodes [0, 1], never protected node 2.
+        sw_r.fire_due_timed_faults_with(50_000_000, &mut ev_r, &mut act_r, &mut h_r)
+            .unwrap();
+        assert!(h_r.incarnations[0] + h_r.incarnations[1] >= 4);
+        assert_eq!(h_r.incarnations[2], 0, "protected node 2 must never be replaced");
+
+        // Regression test (#8299): Pause(0) followed by ReplaceNode(0) in the same
+        // timed batch must discard the stale FaultAction::Pause(0) so the new VM
+        // is never stranded paused while the switch considers it unpaused.
+        let mut sw_order = NetSwitch::new(NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Pause { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::ReplaceNode { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Pause { node: 1 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        });
+        let mut h_order = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: false,
+        };
+        let mut ev_o = Vec::new();
+        let mut act_o = Vec::new();
+        sw_order
+            .fire_due_timed_faults_with(10_000_000, &mut ev_o, &mut act_o, &mut h_order)
+            .unwrap();
+        assert!(
+            !act_o.iter().any(|(_, a)| matches!(a, FaultAction::Pause(0))),
+            "stale Pause(0) must be discarded when ReplaceNode(0) supersedes boot: {act_o:?}"
+        );
+        assert!(
+            act_o.iter().any(|(_, a)| matches!(a, FaultAction::Pause(1))),
+            "Pause(1) on unaffected node 1 must still be emitted: {act_o:?}"
+        );
+
+        // Regression test (#8330): legacy `[StepClock(0), Crash(0), Restart(0)]`
+        // at the same timestamp must preserve `StepClock(0)` (filtering applies
+        // strictly to `ReplaceNode`, never legacy `Crash`).
+        let mut sw_legacy_batch = NetSwitch::new(NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StepClock {
+                        node: 0,
+                        delta_ns: 5_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Restart { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        });
+        let mut h_legacy_batch = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: false,
+        };
+        let mut ev_lb = Vec::new();
+        let mut act_lb = Vec::new();
+        sw_legacy_batch
+            .fire_due_timed_faults_with(10_000_000, &mut ev_lb, &mut act_lb, &mut h_legacy_batch)
+            .unwrap();
+        assert!(
+            act_lb
+                .iter()
+                .any(|(_, a)| matches!(a, FaultAction::StepClock(0, 5_000_000))),
+            "legacy Crash/Restart batch must preserve StepClock(0): {act_lb:?}"
+        );
+
+        // Regression test (#8332): NetSwitch::restore derives replacements from
+        // control node incarnations so branch rollback preserves the count.
+        let snap_cfg = sw.config().clone();
+        let snap_state = sw.snapshot();
+        let restored_sw = NetSwitch::restore(snap_cfg, snap_state);
+        assert_eq!(restored_sw.replacements(), sw.replacements());
+        assert_eq!(restored_sw.node_incarnation(0), 2);
+
+        // Regression test (#8333): a failed nemesis ReplaceNode after Partition
+        // in the same tick rolls back blocked state and events completely so
+        // retrying the same tick emits `[Partition, NodeReplace]`, never `Heal`.
+        let atomic_nem_cfg = NetSwitchConfig {
+            node_count: 2,
+            seed: 123,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 1_000_000,
+                heal_prob_ppm: 1_000_000,
+                replace_prob_ppm: 1_000_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw_atomic = NetSwitch::new(atomic_nem_cfg.clone());
+        sw_atomic.set_record_nemesis_faults(true);
+        let mut h_atomic = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: true,
+        };
+        let mut ev_atomic = Vec::new();
+        let mut act_atomic = Vec::new();
+        assert!(
+            sw_atomic
+                .fire_due_timed_faults_with(10_000_000, &mut ev_atomic, &mut act_atomic, &mut h_atomic)
+                .is_err()
+        );
+        assert!(ev_atomic.is_empty(), "failed tick must emit zero events: {ev_atomic:?}");
+        assert!(act_atomic.is_empty(), "failed tick must emit zero actions: {act_atomic:?}");
+        assert_eq!(sw_atomic.stats().partitions, 0, "failed tick must roll back partition stats");
+        assert!(sw_atomic.take_recorded_nemesis_faults().is_empty());
+
+        // Retry at the exact same timestamp: must match a clean run identically.
+        sw_atomic.set_record_nemesis_faults(true);
+        sw_atomic
+            .fire_due_timed_faults_with(10_000_000, &mut ev_atomic, &mut act_atomic, &mut h_atomic)
+            .unwrap();
+        let mut sw_clean = NetSwitch::new(atomic_nem_cfg);
+        let mut h_clean = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: false,
+        };
+        let mut ev_clean = Vec::new();
+        let mut act_clean = Vec::new();
+        sw_clean
+            .fire_due_timed_faults_with(10_000_000, &mut ev_clean, &mut act_clean, &mut h_clean)
+            .unwrap();
+        assert_eq!(ev_atomic, ev_clean, "retried tick must match clean replay identically");
+        assert!(ev_atomic.iter().any(|e| matches!(e, NetEvent::Partition { .. })));
+        assert!(ev_atomic.iter().any(|e| matches!(e, NetEvent::NodeReplace { .. })));
+        assert!(!ev_atomic.iter().any(|e| matches!(e, NetEvent::Heal { .. })));
     }
 }

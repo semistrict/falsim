@@ -37,17 +37,12 @@ video pixel-comparison and motion-compensated temporal analysis.
 
 ## Running
 
-On Linux KVM with Nix:
+The cluster topology lives in [`compose.yaml`](compose.yaml), reusing the
+multi-arch Playwright and Wayland browser Dockerfile (works on Linux KVM and
+macOS Apple Silicon HVF with no Nix or manual EROFS builds):
 
 ```sh
 uv run examples/cluster/scroll_jank_video.py
-```
-
-On macOS Apple Silicon HVF (or with a prebuilt Playwright EROFS root image):
-
-```sh
-FALSIM_PLAYWRIGHT_EROFS=/path/to/playwright.erofs \
-  uv run examples/cluster/scroll_jank_video.py
 ```
 
 Useful flags:

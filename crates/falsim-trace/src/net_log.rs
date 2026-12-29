@@ -33,6 +33,7 @@ const TAG_CLOCK_DRIFT: u8 = 15;
 const TAG_NEMESIS_TOGGLED: u8 = 16;
 const TAG_BUGGIFY_TOGGLED: u8 = 17;
 const TAG_DISK_POWER_LOSS: u8 = 18;
+const TAG_NODE_REPLACE: u8 = 19;
 
 /// Direction for node-level network clogging (`FaultKind::ClogNode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +162,12 @@ pub enum NetEvent {
         partial_flushed: u64,
         torn_sectors: u64,
     },
+    NodeReplace {
+        ns: u64,
+        node: usize,
+        boot_count: u32,
+        incarnation: u32,
+    },
 }
 
 impl NetEvent {
@@ -184,7 +191,8 @@ impl NetEvent {
             | NetEvent::ClockDrift { ns, .. }
             | NetEvent::NemesisToggled { ns, .. }
             | NetEvent::BuggifyToggled { ns, .. }
-            | NetEvent::DiskPowerLoss { ns, .. } => ns,
+            | NetEvent::DiskPowerLoss { ns, .. }
+            | NetEvent::NodeReplace { ns, .. } => ns,
         }
     }
 
@@ -483,6 +491,18 @@ fn encode_event_body(ev: &NetEvent, prev_ns: &mut u64, out: &mut Vec<u8>) {
             put_varint(out, *partial_flushed);
             put_varint(out, *torn_sectors);
         }
+        NetEvent::NodeReplace {
+            node,
+            boot_count,
+            incarnation,
+            ..
+        } => {
+            out.push(TAG_NODE_REPLACE);
+            put_varint(out, zigzag_encode(delta));
+            put_varint(out, *node as u64);
+            put_varint(out, u64::from(*boot_count));
+            put_varint(out, u64::from(*incarnation));
+        }
     }
 }
 
@@ -645,6 +665,12 @@ fn decode_event_body(mut s: &[u8], prev_ns: &mut u64) -> io::Result<NetEvent> {
             partial_flushed: get_varint(&mut s)?,
             torn_sectors: get_varint(&mut s)?,
         },
+        TAG_NODE_REPLACE => NetEvent::NodeReplace {
+            ns,
+            node: get_varint(&mut s)? as usize,
+            boot_count: get_varint(&mut s)? as u32,
+            incarnation: get_varint(&mut s)? as u32,
+        },
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -787,5 +813,53 @@ impl<R: Read> Iterator for NetLogReader<R> {
         let res = self.read_one();
         self.ended = !matches!(res, Ok(Some(_)));
         res.transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_log_roundtrips_node_replace_and_rejects_trailing_bytes() {
+        let events = vec![
+            NetEvent::NodeCrash {
+                ns: 100_000,
+                node: 1,
+            },
+            NetEvent::NodeReplace {
+                ns: 500_000,
+                node: 1,
+                boot_count: 2,
+                incarnation: 1,
+            },
+            NetEvent::NodeReplace {
+                ns: 900_000,
+                node: 0,
+                boot_count: 3,
+                incarnation: 2,
+            },
+        ];
+        assert!(events[1].is_fault());
+        assert_eq!(events[1].ns(), 500_000);
+
+        let mut writer = NetLogWriter::new(Vec::new());
+        for ev in &events {
+            writer.record(ev).expect("record event");
+        }
+        let bytes = writer.finish().expect("finish net log");
+        let decoded: Vec<NetEvent> = NetLogReader::new(&bytes[..])
+            .expect("open net log")
+            .collect::<io::Result<Vec<_>>>()
+            .expect("read events");
+        assert_eq!(decoded, events);
+
+        // Trailing byte inside a NodeReplace record must fail closed.
+        let mut prev_ns = 0u64;
+        let mut body = Vec::new();
+        encode_event_body(&events[1], &mut prev_ns, &mut body);
+        body.push(0xAA);
+        let mut bad_prev = 0u64;
+        assert!(decode_event_body(&body, &mut bad_prev).is_err());
     }
 }

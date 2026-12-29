@@ -232,6 +232,7 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_COV_MODULES_FULL 68
 #define FALSIM_COV_NOW_NS 72
 #define FALSIM_COV_EVENTS_USED 80
+#define FALSIM_COV_NODE_INCARNATION 116
 #define FALSIM_COV_STATE_SLOTS 32u
 #define FALSIM_COV_STATE_ACTIVE 128u
 #define FALSIM_COV_STATE_SLOTS_OFFSET 160u
@@ -574,6 +575,20 @@ static inline int falsim_buggify_at(unsigned char **cached, const char *name, ui
 		ppm = (long)__atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_BUGGIFY_FIRE_PPM),
 					    __ATOMIC_RELAXED);
 	return falsim_draw(seed, hash, call) % 1000000 < (uint64_t)ppm;
+}
+
+/*
+ * Returns this node's permanent replacement incarnation counter from
+ * /dev/falsim-cov (0 outside Falsim, on initial boot, or after ordinary
+ * crash-restarts; incremented by 1 on each ReplaceNode). No exit.
+ */
+static inline uint32_t falsim_node_incarnation(void)
+{
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return 0;
+	return __atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_NODE_INCARNATION), __ATOMIC_RELAXED);
 }
 
 /*

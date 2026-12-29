@@ -38,6 +38,7 @@ def _import_cluster():
         pb2.MinimizeReproducerRequest = _Msg
         pb2.OpenInspectionRequest = _Msg
         pb2.ForwardSpecMsg = _Msg
+        pb2.NodeRequest = _Msg
         proto_pkg.cluster_pb2 = pb2
 
         class _StubGrpc:
@@ -439,6 +440,133 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.add_node("bad_empty", build="")
 
+    def test_load_compose_rebases_paths_and_is_transactional(self) -> None:
+        cwd = os.getcwd()
+        spec_to_return = {
+            "name": "compose-demo",
+            "mem_mib": 512,
+            "cores": 2,
+            "stop_when": "driver",
+            "max_virtual_ms": 120000,
+            "slice_us": 250,
+            "packages": [],
+            "network": {
+                "subnet": "10.9.0.0/24",
+                "latency_us": 500,
+                "jitter_us": 100,
+                "links": [{"from": "app", "to": "db", "latency_ms": 2}],
+            },
+            "faults": [],
+            "nodes": [
+                {
+                    "name": "db",
+                    "image": "postgres:18-alpine",
+                    "role": "service",
+                    "disk_image": "./db.ext4",
+                },
+                {
+                    "name": "app",
+                    "image": "oci-archive:./app.tar",
+                    "build": {"context": "./ctx", "dockerfile": "Dockerfile"},
+                    "root": "./rootfs.erofs",
+                    "role": "driver",
+                },
+            ],
+        }
+
+        class _FakeStub:
+            def __init__(self, payload):
+                self._payload = payload
+
+            async def FromCompose(self, req):
+                return SimpleNamespace(json=json.dumps(self._payload))
+
+        class _FakeGrpc:
+            def __init__(self, local: bool, payload) -> None:
+                self.is_local_target = local
+                self._payload = payload
+
+            async def invoke(self, fn):
+                return await fn(_FakeStub(self._payload))
+
+        for is_local in (True, False):
+            c = self.cluster_mod.Cluster("initial")
+            c._grpc = _FakeGrpc(is_local, {"spec": spec_to_return, "out_path": None})
+            nodes = asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+            self.assertEqual(set(nodes.keys()), {"db", "app"})
+            self.assertEqual(c.name, "compose-demo")
+            self.assertEqual(c._mem_mib, 512)
+            self.assertEqual(c._cores, 2)
+            self.assertEqual(c._max_virtual_ms, 120000)
+            self.assertEqual(c._slice_us, 250)
+            self.assertEqual(c._network["subnet"], "10.9.0.0/24")
+            self.assertEqual(c._network["latency_us"], 500)
+            self.assertNotIn("latency_ms", c._network)
+            self.assertEqual(c._links, [{"from": "app", "to": "db", "latency_ms": 2}])
+
+            expected_base = (
+                os.path.join(cwd, "examples/stack") if is_local else "examples/stack"
+            )
+            self.assertEqual(c._nodes[0]["image"], "postgres:18-alpine")
+            self.assertEqual(
+                c._nodes[0]["disk_image"], os.path.join(expected_base, "db.ext4")
+            )
+            self.assertEqual(
+                c._nodes[1]["image"],
+                f"oci-archive:{os.path.join(expected_base, 'app.tar')}",
+            )
+            self.assertEqual(
+                c._nodes[1]["build"]["context"], os.path.join(expected_base, "ctx")
+            )
+            self.assertEqual(
+                c._nodes[1]["root"], os.path.join(expected_base, "rootfs.erofs")
+            )
+
+            # Transactional failure: invalid spec leaves live cluster state untouched.
+            c._grpc = _FakeGrpc(
+                is_local,
+                {"spec": {"name": "corrupt", "nodes": [{"name": ""}]}, "out_path": None},
+            )
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+            self.assertEqual(c.name, "compose-demo")
+            self.assertEqual(len(c._nodes), 2)
+
+            # Pre-start node & network overrides.
+            c.configure_node(
+                "app",
+                command=["python3", "-u", "/build/alt.py"],
+                env={"FOO": "1", "BAR": "2"},
+                display=True,
+                display_width=800,
+                display_height=600,
+            )
+            c.configure_node("app", env={"FOO": "updated"})
+            self.assertEqual(c._nodes[1]["command"], ["python3", "-u", "/build/alt.py"])
+            self.assertEqual(c._nodes[1]["env"], ["BAR=2", "FOO=updated"])
+            self.assertTrue(c._nodes[1]["display"])
+            self.assertEqual(c._nodes[1]["display_width"], 800)
+            c.configure_node("app", display=False)
+            self.assertFalse(c._nodes[1]["display"])
+            self.assertNotIn("display_width", c._nodes[1])
+
+            c.set_network(latency_ms=42, jitter_us=250)
+            self.assertEqual(c._network["latency_ms"], 42)
+            self.assertNotIn("latency_us", c._network)
+            self.assertEqual(c._network["jitter_us"], 250)
+
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                c.configure_node("missing", mem_mib=128)
+
+            # Refuses load_compose / configure_node / set_network after start().
+            c._started = True
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                c.configure_node("app", mem_mib=256)
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                c.set_network(latency_ms=10)
+
     def test_hotbed_backend_rejects_corpus_options_and_spec_defaults(self) -> None:
         import tempfile
 
@@ -477,6 +605,83 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             )
             with self.assertRaises(self.cluster_mod.ClusterError):
                 asyncio.run(c.explore(spec_path=spec_path, backend="hotbed"))
+
+    def test_replace_node_rpc_and_nemesis_replace_prob_ppm(self) -> None:
+        from falsim.types import Nemesis
+
+        # Legacy positional signature must keep max_crashed at index 5 and replace_prob_ppm at 0.
+        nem_pos = Nemesis(100, 0, 0, 0, 0, 0)
+        self.assertEqual(nem_pos.max_crashed, 0)
+        self.assertEqual(nem_pos.replace_prob_ppm, 0)
+
+        # Default Nemesis omits replace_prob_ppm so legacy specs remain unchanged.
+        nem_default = Nemesis(crash_prob_ppm=50_000).to_dict()
+        self.assertNotIn("replace_prob_ppm", nem_default)
+
+        nem_replace = Nemesis(replace_prob_ppm=25_000, max_crashed=1).to_dict()
+        self.assertEqual(nem_replace["replace_prob_ppm"], 25_000)
+
+        seen: list[str] = []
+
+        class _FakeStub:
+            async def ReplaceNode(self, req):
+                seen.append(req.node)
+                return SimpleNamespace(
+                    boot_count=2,
+                    incarnation=1,
+                    cluster_ns=123_000,
+                    cluster_step=45,
+                )
+
+        class _FakeGrpc:
+            is_local_target = True
+
+            async def invoke(self, fn):
+                return await fn(_FakeStub())
+
+        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+        c._grpc = _FakeGrpc()
+        c._started = True
+
+        res = asyncio.run(c.replace_node("host-a"))
+        self.assertEqual(
+            res,
+            {
+                "boot_count": 2,
+                "incarnation": 1,
+                "cluster_ns": 123_000,
+                "cluster_step": 45,
+            },
+        )
+        self.assertEqual(seen, ["host-a"])
+
+        from falsim.node import NodeHandle
+
+        h = NodeHandle(c, "host-b")
+        res_h = asyncio.run(h.replace_node())
+        self.assertEqual(res_h["incarnation"], 1)
+        self.assertEqual(res_h["boot_count"], 2)
+        self.assertEqual(seen, ["host-a", "host-b"])
+
+    def test_heterogeneous_per_node_roots_preserve_uris_and_resolve_local_erofs(self) -> None:
+        cwd = os.getcwd()
+
+        class _FakeGrpc:
+            is_local_target = True
+
+        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+        c._grpc = _FakeGrpc()
+        c._nodes = []
+        c._started = False
+
+        c.add_node("host-a", ["/app/srv"], root="cladefs-snap://fsnap-v1", root_hash="h1")
+        c.add_node("host-b", ["/app/srv"], root="./builds/v2.erofs")
+        c.add_node("host-c", ["/app/srv"], root="nbd+unix:///run/hotbed/v3.nbd")
+
+        self.assertEqual(c._nodes[0]["root"], "cladefs-snap://fsnap-v1")
+        self.assertEqual(c._nodes[0]["root_hash"], "h1")
+        self.assertEqual(c._nodes[1]["root"], os.path.join(cwd, "./builds/v2.erofs"))
+        self.assertEqual(c._nodes[2]["root"], "nbd+unix:///run/hotbed/v3.nbd")
 
 
 if __name__ == "__main__":

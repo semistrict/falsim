@@ -9,7 +9,8 @@ printf 'E:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_SEAT=seat0\n' > /run/udev/data/c1
 printf 'E:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_SEAT=seat0\n' > /run/udev/data/c13:65
 
 # 2. Wait until Umami HTTP server is answering.
-python3 /build/wait_http.py "http://10.0.0.2:3000/api/heartbeat" 120
+UMAMI_URL="${UMAMI_URL:-http://app:3000}"
+python3 /build/wait_http.py "${UMAMI_URL}/api/heartbeat" 120
 echo APP_REACHABLE
 
 # 3. Start seatd + labwc on /dev/dri/card0 (simpledrm) + /dev/input/event{0,1}.
@@ -61,6 +62,8 @@ echo "WAYLAND_READY:$WL_SOCK"
 # 4. Find plain Chromium binary (NO Playwright, NO CDP!).
 CHROME=""
 for cand in \
+  /ms-playwright/chromium-*/chrome-linux/chrome \
+  /ms-playwright/chromium-*/chrome-linux64/chrome \
   /opt/pw-browsers/chromium-*/chrome-linux/chrome \
   /opt/pw-browsers/chromium-*/chrome-linux64/chrome \
   /nix/store/*-playwright-browsers*/chromium-*/chrome-linux*/chrome \
@@ -101,7 +104,7 @@ fi
   --window-size=1280,720 \
   --user-data-dir=/tmp/chrome-profile \
   $CDP_ARGS \
-  "http://10.0.0.2:3000/login" >/tmp/chrome.log 2>&1 &
+  "${UMAMI_URL}/login" >/tmp/chrome.log 2>&1 &
 CHROME_PID=$!
 python3 -c 'import urllib.request; urllib.request.urlopen("http://falsim/signal/chrome_launched")'
 

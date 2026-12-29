@@ -54,6 +54,7 @@ const MODULE_READY: u32 = 1;
 const MODULE_NO_ROOM: u32 = 2;
 const NOW_NS: usize = 72;
 const EVENTS_USED: usize = 80;
+const NODE_INCARNATION: usize = 116;
 /// Number of zero-exit semantic state slots in the coverage region header.
 pub const STATE_SLOTS: usize = 32;
 const STATE_ACTIVE_OFFSET: usize = 128;
@@ -505,6 +506,16 @@ fn store_name(r: Region, e: usize, name: &str) {
     r.u8(e + SITE_NAME_LEN + 1)
         .store((len16 >> 8) as u8, Ordering::Relaxed);
     r.u32(e + SITE_NAME_OFF).store(off, Ordering::Release);
+}
+
+/// Returns this node's permanent replacement incarnation counter from
+/// `/dev/falsim-cov` (`0` outside Falsim, on initial boot, or after ordinary
+/// crash-restarts; incremented by 1 on each `ReplaceNode`). No exit.
+pub fn node_incarnation() -> u32 {
+    let Some(r) = region() else {
+        return 0;
+    };
+    r.u32(NODE_INCARNATION).load(Ordering::Relaxed)
 }
 
 /// `probe!("id")`: counts a hit of the probe named `id`, a string literal.

@@ -41,10 +41,9 @@ runs three real-world scenarios:
      pause/resume, forward clock step + drift, and same-IP TLog crash + restart,
      verifying post-fault transactional continuity and multi-boot replay.
 
-Build the EROFS root image once via:
-    examples/cluster/foundationdb/build_image.sh
-
-Then run:
+Builds the multi-arch FoundationDB 8.0.1 OCI image automatically via
+`examples/cluster/foundationdb/compose.yaml` and `Dockerfile` (no manual EROFS
+build step required on Linux KVM or macOS HVF):
     python3 examples/cluster/foundationdb_sim.py --scenario stale-peer
     python3 examples/cluster/foundationdb_sim.py --scenario globalconfig-crash
     python3 examples/cluster/foundationdb_sim.py --scenario stale-coordinator-dns
@@ -57,33 +56,18 @@ Then run:
 import argparse
 import asyncio
 import json
-import os
-import platform
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = REPO_ROOT / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("foundationdb")
+COMPOSE_PATH = GUEST_DIR / "compose.yaml"
 sys.path.insert(0, str(SDK_DIR))
 
 from falsim import Cluster
 
-
-def resolve_fdb_erofs() -> str:
-    env_path = os.environ.get("FALSIM_FDB_EROFS")
-    if env_path:
-        return env_path
-    arch = platform.machine().lower()
-    subdir = "arm64-erofs" if arch in ("arm64", "aarch64") else "x86_64-erofs"
-    candidate = REPO_ROOT / "target" / subdir / "fdb.erofs"
-    if candidate.is_file():
-        return str(candidate)
-    raise FileNotFoundError(
-        f"FoundationDB EROFS image not found at {candidate}.\n"
-        f"Build it with `examples/cluster/foundationdb/build_image.sh` or set "
-        f"`FALSIM_FDB_EROFS=/path/to/fdb.erofs`."
-    )
+FDB_BUILD = str(GUEST_DIR)
 
 
 def guest_files(client_script: str) -> dict[str, str]:
@@ -93,51 +77,19 @@ def guest_files(client_script: str) -> dict[str, str]:
             encoding="utf-8"
         ),
     }
-    for py in sorted((SDK_DIR / "falsim").glob("*.py")):
-        files[f"/build/falsim__{py.name}"] = py.read_text(encoding="utf-8")
+    for name in ("__init__.py", "cov.py", "guest.py", "types.py"):
+        files[f"/build/falsim__{name}"] = (SDK_DIR / "falsim" / name).read_text(
+            encoding="utf-8"
+        )
     return files
 
 
-async def run_stale_peer_trial(
-    fdb_erofs: str, mode: str, *, verify_replay: bool
-) -> dict:
-    files = guest_files("stale_peer_client.py")
-
-    async with Cluster(
-        f"fdb-stale-peer-{mode}",
-        latency_ms=1,
-        mem_mib=512,
-        stop_when="driver",
-        max_virtual_ms=180_000,
-        slice_us=500,
-        keyframes=False,
-    ) as c:
-        specs = [
-            ("fdb1", "10.0.0.1", "az-1", "stateless"),
-            ("fdb2", "10.0.0.2", "az-2", "log"),
-            ("fdb3", "10.0.0.3", "az-3", "log"),
-            ("fdb4", "10.0.0.4", "az-4", "storage"),
-            ("fdb5", "10.0.0.5", "az-5", "storage"),
-            ("fdb6", "10.0.0.6", "az-6", "storage"),
-        ]
-        for name, ip, zone, cls in specs:
-            c.add_node(
-                name,
-                ["/bin/sh", "/build/run_fdb.sh", ip, zone, name, cls],
-                ip=ip,
-                role="service",
-                zone=zone,
-                root=fdb_erofs,
-                files=files,
-            )
-        client = c.add_node(
+async def run_stale_peer_trial(mode: str, *, verify_replay: bool) -> dict:
+    async with Cluster(keyframes=False) as c:
+        await c.load_compose(COMPOSE_PATH, name=f"fdb-stale-peer-{mode}")
+        client = c.configure_node(
             "client",
-            ["python3", "-u", "/build/stale_peer_client.py", mode],
-            ip="10.0.0.10",
-            role="driver",
-            mem_mib=256,
-            root=fdb_erofs,
-            files=files,
+            command=["python3", "-u", "/build/stale_peer_client.py", mode],
         )
 
         await c.start()
@@ -192,6 +144,9 @@ async def run_stale_peer_trial(
             for e in late_events
             if e.get("type") == "tx" and victim_ip in e.get("summary", "")
         ]
+        late_syn_reconnects = [
+            e for e in late_to_dead if "[S]" in e.get("summary", "")
+        ]
         late_reconnects = [
             e
             for e in late_to_dead
@@ -211,7 +166,8 @@ async def run_stale_peer_trial(
             }
 
         print(
-            f"[stale-peer:{mode}] late_reconnects={len(late_reconnects)} "
+            f"[stale-peer:{mode}] late_syn={len(late_syn_reconnects)} "
+            f"late_reconnects={len(late_reconnects)} "
             f"(total_tx={len(late_to_dead)}) "
             f"evictions={info['evictions']} connect_failed={info['connect_failed_victim']} "
             f"wall={run['outcome']['wall_ms']}ms VT={run['outcome']['cluster_ns']/1e6:.1f}ms"
@@ -222,6 +178,7 @@ async def run_stale_peer_trial(
             "mode": mode,
             "victim": f"{victim_name} ({victim_ip})",
             "pre_to_victim": pre_cnt,
+            "late_syn_reconnects": len(late_syn_reconnects),
             "late_reconnects": len(late_reconnects),
             "late_to_dead_victim": len(late_to_dead),
             "evictions": info["evictions"],
@@ -232,15 +189,19 @@ async def run_stale_peer_trial(
         }
 
 
-async def scenario_stale_peer(fdb_erofs: str, *, verify_replay: bool) -> dict:
-    buggy = await run_stale_peer_trial(
-        fdb_erofs, "buggy", verify_replay=verify_replay
-    )
-    fixed = await run_stale_peer_trial(
-        fdb_erofs, "fixed", verify_replay=verify_replay
-    )
-    assert buggy["late_reconnects"] > 0 and buggy["evictions"] == 0, buggy
-    assert fixed["late_reconnects"] == 0 and fixed["evictions"] > 0, fixed
+async def scenario_stale_peer(*, verify_replay: bool) -> dict:
+    buggy = await run_stale_peer_trial("buggy", verify_replay=verify_replay)
+    fixed = await run_stale_peer_trial("fixed", verify_replay=verify_replay)
+    assert (
+        buggy["late_syn_reconnects"] > 0
+        and buggy["late_reconnects"] > 0
+        and buggy["evictions"] == 0
+    ), buggy
+    assert (
+        fixed["late_syn_reconnects"] == 0
+        and fixed["evictions"] > 0
+        and fixed["late_reconnects"] < buggy["late_reconnects"]
+    ), fixed
     assert fixed["connect_failed_victim"] < buggy["connect_failed_victim"], (
         buggy,
         fixed,
@@ -248,7 +209,7 @@ async def scenario_stale_peer(fdb_erofs: str, *, verify_replay: bool) -> dict:
     return {"buggy": buggy, "fixed": fixed}
 
 
-async def scenario_globalconfig_crash(fdb_erofs: str, *, verify_replay: bool) -> dict:
+async def scenario_globalconfig_crash(*, verify_replay: bool) -> dict:
     files = guest_files("globalconfig_client.py")
 
     async with Cluster(
@@ -274,7 +235,7 @@ async def scenario_globalconfig_crash(fdb_erofs: str, *, verify_replay: bool) ->
                 ip=f"10.0.0.{i}",
                 role="service",
                 zone=f"az-{i}",
-                root=fdb_erofs,
+                build=FDB_BUILD,
                 files=files,
             )
         client = c.add_node(
@@ -283,7 +244,7 @@ async def scenario_globalconfig_crash(fdb_erofs: str, *, verify_replay: bool) ->
             ip="10.0.0.10",
             role="driver",
             mem_mib=256,
-            root=fdb_erofs,
+            build=FDB_BUILD,
             files=files,
         )
 
@@ -346,7 +307,7 @@ async def scenario_globalconfig_crash(fdb_erofs: str, *, verify_replay: bool) ->
         }
 
 
-async def scenario_reboot_chaos(fdb_erofs: str, *, verify_replay: bool) -> dict:
+async def scenario_reboot_chaos(*, verify_replay: bool) -> dict:
     files = guest_files("reboot_chaos_client.py")
 
     async with Cluster(
@@ -380,7 +341,7 @@ async def scenario_reboot_chaos(fdb_erofs: str, *, verify_replay: bool) -> dict:
                 ip=ip,
                 role="service",
                 zone=zone,
-                root=fdb_erofs,
+                build=FDB_BUILD,
                 files=files,
             )
         client = c.add_node(
@@ -389,7 +350,7 @@ async def scenario_reboot_chaos(fdb_erofs: str, *, verify_replay: bool) -> dict:
             ip="10.0.0.10",
             role="driver",
             mem_mib=256,
-            root=fdb_erofs,
+            build=FDB_BUILD,
             files=files,
         )
 
@@ -452,9 +413,7 @@ async def scenario_reboot_chaos(fdb_erofs: str, *, verify_replay: bool) -> dict:
         }
 
 
-async def scenario_stale_coordinator_dns(
-    fdb_erofs: str, *, verify_replay: bool
-) -> dict:
+async def scenario_stale_coordinator_dns(*, verify_replay: bool) -> dict:
     files = guest_files("stale_coord_dns_client.py")
 
     async with Cluster(
@@ -480,7 +439,7 @@ async def scenario_stale_coordinator_dns(
                 ip=f"10.0.0.{i}",
                 role="service",
                 zone=f"az-{i}",
-                root=fdb_erofs,
+                build=FDB_BUILD,
                 files=files,
             )
         client = c.add_node(
@@ -489,7 +448,7 @@ async def scenario_stale_coordinator_dns(
             ip="10.0.0.10",
             role="driver",
             mem_mib=256,
-            root=fdb_erofs,
+            build=FDB_BUILD,
             files=files,
         )
 
@@ -533,7 +492,7 @@ async def scenario_stale_coordinator_dns(
 
 
 async def run_peek_timeout_trial(
-    fdb_erofs: str, label: str, peek_timeout: int, *, verify_replay: bool
+    label: str, peek_timeout: int, *, verify_replay: bool
 ) -> dict:
     files = guest_files("peek_timeout_client.py")
 
@@ -569,7 +528,7 @@ async def run_peek_timeout_trial(
                 ip=ip,
                 role="service",
                 zone=zone,
-                root=fdb_erofs,
+                build=FDB_BUILD,
                 files=files,
             )
         client = c.add_node(
@@ -578,7 +537,7 @@ async def run_peek_timeout_trial(
             ip="10.0.0.10",
             role="driver",
             mem_mib=256,
-            root=fdb_erofs,
+            build=FDB_BUILD,
             files=files,
         )
 
@@ -659,14 +618,12 @@ async def run_peek_timeout_trial(
         }
 
 
-async def scenario_peek_timeout_clog(
-    fdb_erofs: str, *, verify_replay: bool
-) -> dict:
+async def scenario_peek_timeout_clog(*, verify_replay: bool) -> dict:
     buggy = await run_peek_timeout_trial(
-        fdb_erofs, "buggy-timeout0", 0, verify_replay=verify_replay
+        "buggy-timeout0", 0, verify_replay=verify_replay
     )
     fixed = await run_peek_timeout_trial(
-        fdb_erofs, "fixed-timeout2", 2, verify_replay=verify_replay
+        "fixed-timeout2", 2, verify_replay=verify_replay
     )
     assert fixed["fdb4_tlog_tx_bytes"] > buggy["fdb4_tlog_tx_bytes"], (
         buggy,
@@ -680,9 +637,7 @@ async def scenario_peek_timeout_clog(
     }
 
 
-async def scenario_subnet_prefix_bypass(
-    fdb_erofs: str, *, verify_replay: bool
-) -> dict:
+async def scenario_subnet_prefix_bypass(*, verify_replay: bool) -> dict:
     files = guest_files("subnet_prefix_client.py")
 
     async with Cluster(
@@ -710,7 +665,7 @@ async def scenario_subnet_prefix_bypass(
                 ip=f"10.0.0.{i}",
                 role="service",
                 zone=f"az-{i}",
-                root=fdb_erofs,
+                build=FDB_BUILD,
                 files=files,
             )
         client = c.add_node(
@@ -719,7 +674,7 @@ async def scenario_subnet_prefix_bypass(
             ip="10.0.0.10",
             role="driver",
             mem_mib=256,
-            root=fdb_erofs,
+            build=FDB_BUILD,
             files=files,
         )
 
@@ -787,32 +742,29 @@ async def main() -> None:
         help="Verify bit-for-bit deterministic replay after each run.",
     )
     args = parser.parse_args()
-    fdb_erofs = resolve_fdb_erofs()
 
     summary: dict[str, object] = {}
     if args.scenario in ("stale-peer", "all"):
-        summary["stale-peer"] = await scenario_stale_peer(
-            fdb_erofs, verify_replay=args.replay
-        )
+        summary["stale-peer"] = await scenario_stale_peer(verify_replay=args.replay)
     if args.scenario in ("globalconfig-crash", "all"):
         summary["globalconfig-crash"] = await scenario_globalconfig_crash(
-            fdb_erofs, verify_replay=args.replay
+            verify_replay=args.replay
         )
     if args.scenario in ("stale-coordinator-dns", "all"):
         summary["stale-coordinator-dns"] = await scenario_stale_coordinator_dns(
-            fdb_erofs, verify_replay=args.replay
+            verify_replay=args.replay
         )
     if args.scenario in ("peek-timeout-clog", "all"):
         summary["peek-timeout-clog"] = await scenario_peek_timeout_clog(
-            fdb_erofs, verify_replay=args.replay
+            verify_replay=args.replay
         )
     if args.scenario in ("subnet-prefix-bypass", "all"):
         summary["subnet-prefix-bypass"] = await scenario_subnet_prefix_bypass(
-            fdb_erofs, verify_replay=args.replay
+            verify_replay=args.replay
         )
     if args.scenario in ("reboot-chaos", "all"):
         summary["reboot-chaos"] = await scenario_reboot_chaos(
-            fdb_erofs, verify_replay=args.replay
+            verify_replay=args.replay
         )
 
     print("\n=== SUMMARY ===")

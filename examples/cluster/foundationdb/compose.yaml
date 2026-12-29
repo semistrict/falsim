@@ -1,0 +1,94 @@
+name: fdb-stale-peer
+
+x-falsim:
+  mem_mib: 512
+  stop_when: driver
+  max_virtual_ms: 180000
+  slice_us: 500
+  network:
+    subnet: 10.0.0.0/24
+    latency_ms: 1
+
+x-fdb-volumes: &fdb-volumes
+  - ./run_fdb.sh:/build/run_fdb.sh:ro
+  - ./stale_peer_client.py:/build/stale_peer_client.py:ro
+  - ../../../sdk/python/falsim/__init__.py:/build/falsim____init__.py:ro
+  - ../../../sdk/python/falsim/cov.py:/build/falsim__cov.py:ro
+  - ../../../sdk/python/falsim/guest.py:/build/falsim__guest.py:ro
+  - ../../../sdk/python/falsim/types.py:/build/falsim__types.py:ro
+
+x-fdb-node: &fdb-node
+  build: .
+  volumes: *fdb-volumes
+  mem_limit: 512m
+
+services:
+  fdb1:
+    <<: *fdb-node
+    command: ["/bin/sh", "/build/run_fdb.sh", "10.0.0.1", "az-1", "fdb1", "stateless"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.1
+    x-falsim:
+      role: service
+      zone: az-1
+
+  fdb2:
+    <<: *fdb-node
+    command: ["/bin/sh", "/build/run_fdb.sh", "10.0.0.2", "az-2", "fdb2", "log"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.2
+    x-falsim:
+      role: service
+      zone: az-2
+
+  fdb3:
+    <<: *fdb-node
+    command: ["/bin/sh", "/build/run_fdb.sh", "10.0.0.3", "az-3", "fdb3", "log"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.3
+    x-falsim:
+      role: service
+      zone: az-3
+
+  fdb4:
+    <<: *fdb-node
+    command: ["/bin/sh", "/build/run_fdb.sh", "10.0.0.4", "az-4", "fdb4", "storage"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.4
+    x-falsim:
+      role: service
+      zone: az-4
+
+  fdb5:
+    <<: *fdb-node
+    command: ["/bin/sh", "/build/run_fdb.sh", "10.0.0.5", "az-5", "fdb5", "storage"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.5
+    x-falsim:
+      role: service
+      zone: az-5
+
+  fdb6:
+    <<: *fdb-node
+    command: ["/bin/sh", "/build/run_fdb.sh", "10.0.0.6", "az-6", "fdb6", "storage"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.6
+    x-falsim:
+      role: service
+      zone: az-6
+
+  client:
+    <<: *fdb-node
+    command: ["python3", "-u", "/build/stale_peer_client.py", "buggy"]
+    networks:
+      default:
+        ipv4_address: 10.0.0.10
+    mem_limit: 256m
+    x-falsim:
+      role: driver

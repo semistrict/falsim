@@ -40,7 +40,9 @@ Workflow:
      inputs, verifying scroll-sync convergence and artifact elimination before
      recording a passing cluster verdict.
 
-Run on Linux KVM (with Nix) or macOS Apple Silicon HVF (with `FALSIM_PLAYWRIGHT_EROFS`):
+Loads both VMs from `examples/cluster/scroll_jank/compose.yaml` (reusing the
+multi-arch Playwright + Wayland Chromium Dockerfile, with zero Nix or manual
+EROFS builds required):
     uv run examples/cluster/scroll_jank_video.py
 """
 
@@ -61,6 +63,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = REPO_ROOT / "sdk" / "python"
 GUEST_DIR = Path(__file__).with_name("scroll_jank")
+COMPOSE_PATH = GUEST_DIR / "compose.yaml"
 
 sys.path.insert(0, str(SDK_DIR))
 sys.path.insert(0, str(GUEST_DIR))
@@ -72,28 +75,6 @@ from video_metrics import (
     emit_comparison_outputs,
     load_rgb,
 )
-
-GUEST_ASSETS = [
-    "styles.css",
-    "markdown_page.html",
-    "reference_helper.js",
-    "client_viewer.html",
-    "client_viewer.js",
-    "labwc-rc.xml",
-    "guest_common.py",
-    "server.py",
-    "client_runner.py",
-]
-
-
-def read_guest_files() -> dict[str, str]:
-    files = {
-        f"/build/{name}": (GUEST_DIR / name).read_text(encoding="utf-8")
-        for name in GUEST_ASSETS
-    }
-    for py in sorted((SDK_DIR / "falsim").glob("*.py")):
-        files[f"/build/falsim__{py.name}"] = py.read_text(encoding="utf-8")
-    return files
 
 
 def extract_tar(tar_path: Path, dst_dir: Path) -> None:
@@ -470,11 +451,6 @@ def parse_args() -> argparse.Namespace:
         help="Run client Chromium headless instead of headed on Wayland /dev/fb0.",
     )
     p.add_argument(
-        "--playwright-erofs",
-        default=os.environ.get("FALSIM_PLAYWRIGHT_EROFS"),
-        help="Prebuilt Playwright+Chromium EROFS root image (defaults to Nix packages).",
-    )
-    p.add_argument(
         "--skip-assertions",
         action="store_true",
         help="Do not fail if buggy/fixed fidelity, sync, or cadence gate checks fail.",
@@ -505,84 +481,30 @@ async def main() -> None:
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    pw_pkgs = [
-        "nixpkgs#python3",
-        "nixpkgs#python3Packages.playwright",
-        "nixpkgs#playwright-driver.browsers-chromium",
-        "nixpkgs#dejavu_fonts",
-        "nixpkgs#fontconfig",
-    ]
-    client_pkgs = list(pw_pkgs)
-    if display:
-        client_pkgs.extend(["nixpkgs#labwc", "nixpkgs#seatd"])
-
-    server_root = (
-        {"root": args.playwright_erofs}
-        if args.playwright_erofs
-        else {"packages": pw_pkgs}
-    )
-    client_root = (
-        {"root": args.playwright_erofs}
-        if args.playwright_erofs
-        else {"packages": client_pkgs}
-    )
-
-    browsers_path = os.environ.get(
-        "FALSIM_PLAYWRIGHT_BROWSERS_PATH",
-        "/opt/pw-browsers" if args.playwright_erofs else "",
-    )
-    common_env = [
-        "HOME=/tmp",
-        "XDG_CACHE_HOME=/tmp/cache",
-        "XDG_CONFIG_HOME=/tmp/config",
-        f"VIEWPORT_W={args.width}",
-        f"VIEWPORT_H={args.height}",
-    ]
-    if browsers_path:
-        common_env.append(f"PLAYWRIGHT_BROWSERS_PATH={browsers_path}")
-
-    files = read_guest_files()
     t0 = time.perf_counter()
 
-    async with Cluster(
-        "markdown-scroll-jank-video-2vm",
-        latency_ms=args.latency_ms,
-        jitter_us=args.jitter_us,
-        mem_mib=1024,
-        stop_when="all",
-        max_virtual_ms=300_000,
-        slice_us=250,
-    ) as c:
-        server = c.add_node(
+    async with Cluster() as c:
+        nodes = await c.load_compose(COMPOSE_PATH)
+        c.set_network(latency_ms=args.latency_ms, jitter_us=args.jitter_us)
+        server = c.configure_node(
             "server",
-            ["python3", "-u", "/build/server.py"],
-            ip="10.0.0.1",
-            role="service",
-            mem_mib=1536,
-            env=[
-                *common_env,
-                "SERVER_PORT=8000",
-                f"SERVER_RENDER_DELAY_MS={args.server_render_delay_ms}",
-            ],
-            files=files,
-            **server_root,
+            env={
+                "VIEWPORT_W": str(args.width),
+                "VIEWPORT_H": str(args.height),
+                "SERVER_RENDER_DELAY_MS": str(args.server_render_delay_ms),
+            },
         )
-        client = c.add_node(
+        client = c.configure_node(
             "client",
-            ["python3", "-u", "/build/client_runner.py"],
-            ip="10.0.0.2",
-            role="driver",
-            mem_mib=1536,
+            env={
+                "VIEWPORT_W": str(args.width),
+                "VIEWPORT_H": str(args.height),
+            },
             display=display,
             display_width=args.width if display else None,
             display_height=args.height if display else None,
-            env=[
-                *common_env,
-                "SERVER_URL=http://10.0.0.1:8000",
-            ],
-            files=files,
-            **client_root,
         )
+        assert set(nodes.keys()) == {"server", "client"}
 
         await c.start()
         try:

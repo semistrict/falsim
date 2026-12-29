@@ -42,6 +42,7 @@ service ClusterService {
   // Node lifecycle, clock, input, and live/historical inspection.
   rpc Crash(NodeRequest) returns (BootCountResponse);
   rpc Restart(NodeRequest) returns (BootCountResponse);
+  rpc ReplaceNode(NodeRequest) returns (ReplaceNodeResponse);
   rpc Pause(NodeRequest) returns (ClusterTimeResponse);
   rpc Resume(NodeRequest) returns (ClusterTimeResponse);
   rpc StepClock(StepClockRequest) returns (ClusterTimeResponse);
@@ -130,6 +131,13 @@ message BootCountResponse {
   uint64 cluster_ns = 1;
   uint64 cluster_step = 2;
   uint32 boot_count = 3;
+}
+
+message ReplaceNodeResponse {
+  uint64 cluster_ns = 1;
+  uint64 cluster_step = 2;
+  uint32 boot_count = 3;
+  uint32 incarnation = 4;
 }
 
 message StartRequest {

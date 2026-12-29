@@ -45,6 +45,7 @@ class Nemesis:
     clock_drift_prob_ppm: int = 0
     max_clock_drift_ppm: int = 0
     protect_nodes: List[str] = field(default_factory=list)
+    replace_prob_ppm: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -58,6 +59,8 @@ class Nemesis:
             "pause_prob_ppm": self.pause_prob_ppm,
             "protect_nodes": list(self.protect_nodes),
         }
+        if self.replace_prob_ppm:
+            d["replace_prob_ppm"] = int(self.replace_prob_ppm)
         if self.asymmetric_partition_prob_ppm:
             d["asymmetric_partition_prob_ppm"] = int(self.asymmetric_partition_prob_ppm)
         if self.clock_step_prob_ppm:

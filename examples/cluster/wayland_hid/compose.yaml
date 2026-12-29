@@ -1,0 +1,73 @@
+name: umami-wayland-hid-3vm
+
+x-falsim:
+  stop_when: driver
+  max_virtual_ms: 180000
+  slice_us: 250
+  network:
+    subnet: 10.0.0.0/24
+    latency_ms: 1
+    jitter_us: 100
+
+services:
+  db:
+    image: postgres:18-alpine
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+    environment:
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: umami
+      POSTGRES_DB: umami
+      PGDATA: /tmp/pgdata
+    networks:
+      default:
+        ipv4_address: 10.0.0.1
+    mem_limit: 512m
+    x-falsim:
+      role: service
+
+  app:
+    image: ghcr.io/umami-software/umami:postgresql-latest
+    command:
+      - /bin/sh
+      - /build/app_start.sh
+    environment:
+      DATABASE_URL: postgresql://umami:umami@db:5432/umami
+      APP_SECRET: falsim-deterministic-secret-0123456789
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      HOME: /tmp
+    volumes:
+      - ./app_start.sh:/build/app_start.sh:ro
+    networks:
+      default:
+        ipv4_address: 10.0.0.2
+    mem_limit: 1024m
+    x-falsim:
+      role: service
+
+  desktop:
+    build: ../umami_playwright/browser
+    command:
+      - /bin/sh
+      - /build/desktop_start.sh
+    environment:
+      UMAMI_URL: http://app:3000
+    volumes:
+      - ./desktop_start.sh:/build/desktop_start.sh:ro
+      - ./cdp_relay.py:/build/cdp_relay.py:ro
+      - ./labwc-rc.xml:/build/labwc-rc.xml:ro
+      - ./wait_http.py:/build/wait_http.py:ro
+    networks:
+      default:
+        ipv4_address: 10.0.0.3
+    mem_limit: 1536m
+    x-falsim:
+      role: driver
+      display: true
+      display_width: 1280
+      display_height: 720

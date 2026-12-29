@@ -55,6 +55,7 @@ SITES_FULL = 36
 NAMES_FULL = 40
 NOW_NS = 72
 EVENTS_USED = 80
+NODE_INCARNATION = 116
 STATE_SLOTS = 32
 STATE_ACTIVE_OFFSET = 128
 STATE_SLOTS_OFFSET = 160
@@ -331,6 +332,16 @@ def probe_max(name: str, value: int) -> None:
             r.set_u64(e + SITE_HITS, val)
             r.set_u64(e + SITE_CALLS, r.u64(NOW_NS))
             r.m[e + SITE_STATE] = 1
+
+
+def node_incarnation() -> int:
+    """Returns this node's permanent replacement incarnation counter from
+    ``/dev/falsim-cov`` (``0`` outside Falsim, on initial boot, or after
+    ordinary crash-restarts; incremented by 1 on each ``replace_node``). No exit."""
+    r = _get()
+    if r is None:
+        return 0
+    return r.u32(NODE_INCARNATION)
 
 
 def probe_min(name: str, value: int) -> None:
