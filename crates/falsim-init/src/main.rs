@@ -166,6 +166,7 @@ fn run() -> Result<()> {
     mkdir("/dev/shm")?;
     mount("tmpfs", "/dev/shm", "tmpfs", 0, "mode=1777")?;
     dev_links()?;
+    let swcount_active = setup_swcount()?;
     share_tun()?;
     mount_cov_fs()?;
     // Keep the returned handle alive until `run()` exits so HVC's
@@ -298,8 +299,6 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
-    let swcount_active = setup_swcount()?;
-
     if let Some(program) = &job.boot {
         return boot(program, &job, root, swcount_active);
     }
@@ -337,6 +336,8 @@ fn setup_swcount() -> Result<bool> {
     fs::copy(SWCOUNT_SRC, SWCOUNT_DEV_BIN)
         .map_err(|e| format!("staging {SWCOUNT_DEV_BIN}: {e}"))?;
     chmod(SWCOUNT_DEV_BIN, 0o555)?;
+    fs::write(SWCOUNT_DEVICE, [1u8])
+        .map_err(|e| format!("acknowledging swcount readiness on {SWCOUNT_DEVICE}: {e}"))?;
     Ok(true)
 }
 

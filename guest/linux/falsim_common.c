@@ -3114,10 +3114,31 @@ static ssize_t falsim_swcount_write(struct file *file, const char __user *buf,
 {
 	u64 pc = 0;
 
+	/* 1-byte write of 1 from falsim-init acknowledges swcount staging. */
+	if (count == 1) {
+		u8 cmd = 0;
+
+		if (copy_from_user(&cmd, buf, 1))
+			return -EFAULT;
+		if (cmd == 1) {
+			WRITE_ONCE(falsim_swcount_page.flags,
+				   READ_ONCE(falsim_swcount_page.flags) |
+				   FALSIM_SWCOUNT_FLAG_INIT_READY);
+			return 1;
+		}
+		return -EINVAL;
+	}
 	if (count >= sizeof(pc) && copy_from_user(&pc, buf, sizeof(pc)))
 		return -EFAULT;
 	falsim_arch_swcount_preempt(pc);
 	return count;
+}
+
+static int falsim_swcount_fsync(struct file *file, loff_t start, loff_t end,
+				int datasync)
+{
+	falsim_arch_swcount_preempt(READ_ONCE(falsim_swcount_page.last_preempt_pc));
+	return 0;
 }
 
 static int falsim_swcount_mmap(struct file *file, struct vm_area_struct *vma)
@@ -3134,6 +3155,7 @@ static const struct file_operations falsim_swcount_fops = {
 	.owner		= THIS_MODULE,
 	.read		= falsim_swcount_read,
 	.write		= falsim_swcount_write,
+	.fsync		= falsim_swcount_fsync,
 	.mmap		= falsim_swcount_mmap,
 	.llseek		= noop_llseek,
 };

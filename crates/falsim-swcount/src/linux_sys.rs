@@ -2,7 +2,6 @@
 
 use core::arch::asm;
 
-pub const SYS_DUP3: i64 = 24;
 pub const SYS_FCNTL: i64 = 25;
 pub const SYS_FACCESSAT: i64 = 48;
 pub const SYS_OPENAT: i64 = 56;
@@ -10,6 +9,7 @@ pub const SYS_CLOSE: i64 = 57;
 pub const SYS_LSEEK: i64 = 62;
 pub const SYS_READ: i64 = 63;
 pub const SYS_WRITE: i64 = 64;
+pub const SYS_PREAD64: i64 = 67;
 pub const SYS_READLINKAT: i64 = 78;
 pub const SYS_FSTAT: i64 = 80;
 pub const SYS_EXIT: i64 = 93;
@@ -18,6 +18,7 @@ pub const SYS_CLOCK_GETTIME: i64 = 113;
 pub const SYS_SCHED_YIELD: i64 = 124;
 pub const SYS_TGKILL: i64 = 131;
 pub const SYS_RT_SIGACTION: i64 = 134;
+pub const SYS_RT_SIGPROCMASK: i64 = 135;
 pub const SYS_PRCTL: i64 = 167;
 pub const SYS_GETPID: i64 = 172;
 pub const SYS_GETTID: i64 = 178;
@@ -27,9 +28,11 @@ pub const SYS_CLONE: i64 = 220;
 pub const SYS_EXECVE: i64 = 221;
 pub const SYS_MMAP: i64 = 222;
 pub const SYS_MPROTECT: i64 = 226;
+pub const SYS_MSYNC: i64 = 227;
+pub const SYS_PROCESS_VM_READV: i64 = 270;
+pub const SYS_PROCESS_VM_WRITEV: i64 = 271;
 pub const SYS_EXECVEAT: i64 = 281;
 pub const SYS_CLONE3: i64 = 435;
-pub const SYS_CLOSE_RANGE: i64 = 436;
 
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
@@ -38,20 +41,22 @@ pub const O_RDONLY: i32 = 0;
 pub const O_RDWR: i32 = 2;
 pub const O_NOFOLLOW: i32 = 0o100000;
 pub const O_CLOEXEC: i32 = 0x80000;
-pub const F_DUPFD: i32 = 0;
 pub const F_SETFD: i32 = 2;
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const X_OK: i32 = 1;
 pub const PR_SET_NAME: u64 = 15;
+pub const MS_SYNC: i32 = 4;
+pub const PATH_MAX: usize = 4096;
 
 pub const ENOENT: i64 = -2;
 pub const ESRCH: i64 = -3;
+pub const E2BIG: i64 = -7;
 pub const ENOEXEC: i64 = -8;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
 pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
-pub const EMFILE: i64 = -24;
+pub const ENAMETOOLONG: i64 = -36;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -69,7 +74,10 @@ pub const MAP_ANONYMOUS: i32 = 0x20;
 pub const MAP_NORESERVE: i32 = 0x4000;
 
 pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
 
+pub const SA_NOCLDSTOP: u64 = 0x0000_0001;
+pub const SA_NOCLDWAIT: u64 = 0x0000_0002;
 pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
@@ -77,8 +85,17 @@ pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
 pub const SA_RESETHAND: u64 = 0x8000_0000;
 
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_SETMASK: i32 = 2;
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct IoVec {
+    pub iov_base: u64,
+    pub iov_len: usize,
+}
 
 pub const CLOCK_MONOTONIC: i32 = 1;
 
@@ -226,6 +243,48 @@ pub struct Stat {
     pub st_ctime: i64,
     pub st_ctime_nsec: i64,
     pub _unused: [u32; 2],
+}
+
+/// # Safety
+/// `buf` must be writable for `len` bytes.
+#[inline]
+pub unsafe fn pread64(fd: i32, buf: *mut u8, len: usize, off: i64) -> i64 {
+    // SAFETY: Forwarded directly to `pread64(2)`.
+    unsafe { syscall6(SYS_PREAD64, fd as u64, buf as u64, len as u64, off as u64, 0, 0) }
+}
+
+/// # Safety
+/// `addr..addr+len` must be a valid mapped range.
+#[inline]
+pub unsafe fn msync(addr: u64, len: usize, flags: i32) -> i64 {
+    // SAFETY: Forwarded directly to `msync(2)`.
+    unsafe { syscall6(SYS_MSYNC, addr, len as u64, flags as u64, 0, 0, 0) }
+}
+
+/// # Safety
+/// `set` and `oldset` must be valid 8-byte pointers or null.
+#[inline]
+pub unsafe fn rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64) -> i64 {
+    // SAFETY: Forwarded directly to `rt_sigprocmask(2)` with 8-byte kernel sigset.
+    unsafe { syscall6(SYS_RT_SIGPROCMASK, how as u64, set as u64, oldset as u64, 8, 0, 0) }
+}
+
+/// # Safety
+/// `local` must be valid for `local.iov_len`; `remote` is validated by the kernel
+/// (`-EFAULT` on unreadable guest addresses even with fault signals blocked).
+#[inline]
+pub unsafe fn process_vm_readv(pid: i32, local: *const IoVec, remote: *const IoVec) -> i64 {
+    // SAFETY: Forwarded directly to `process_vm_readv(2)`.
+    unsafe { syscall6(SYS_PROCESS_VM_READV, pid as u64, local as u64, 1, remote as u64, 1, 0) }
+}
+
+/// # Safety
+/// `local` must be valid for `local.iov_len`; `remote` is validated by the kernel
+/// (`-EFAULT` on unwritable guest addresses even with fault signals blocked).
+#[inline]
+pub unsafe fn process_vm_writev(pid: i32, local: *const IoVec, remote: *const IoVec) -> i64 {
+    // SAFETY: Forwarded directly to `process_vm_writev(2)`.
+    unsafe { syscall6(SYS_PROCESS_VM_WRITEV, pid as u64, local as u64, 1, remote as u64, 1, 0) }
 }
 
 /// # Safety

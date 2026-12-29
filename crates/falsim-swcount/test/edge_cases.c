@@ -47,6 +47,37 @@ static void test_efault_syscalls(void) {
 
     r = syscall(SYS_clone3, (void *)0x1234, 88);
     if (r != -1 || errno != EFAULT) die("clone3 bad args must return EFAULT");
+
+    /* Block SIGSEGV and SIGBUS; bad syscall pointers must still return EFAULT. */
+    sigset_t blk, prev;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGSEGV);
+    sigaddset(&blk, SIGBUS);
+    if (sigprocmask(SIG_BLOCK, &blk, &prev) != 0) die("sigprocmask block SIGSEGV/SIGBUS");
+
+    r = syscall(SYS_rt_sigaction, SIGUSR1, (void *)0x1234, NULL, 8);
+    if (r != -1 || errno != EFAULT) die("blocked-SIGSEGV rt_sigaction bad act must return EFAULT");
+
+    r = syscall(SYS_execve, (void *)0x1234, argv, envp);
+    if (r != -1 || errno != EFAULT) die("blocked-SIGSEGV execve bad path must return EFAULT");
+
+    r = syscall(SYS_clone3, (void *)0x1234, 88);
+    if (r != -1 || errno != EFAULT) die("blocked-SIGSEGV clone3 bad args must return EFAULT");
+
+    if (sigprocmask(SIG_SETMASK, &prev, NULL) != 0) die("sigprocmask restore");
+
+    /* clone3 validation: mismatched stack/stack_size -> EINVAL; non-zero trailing ext -> E2BIG. */
+    uint8_t c3_buf[128];
+    memset(c3_buf, 0, sizeof(c3_buf));
+    uint64_t bad_stack = 0x10000;
+    memcpy(c3_buf + 40, &bad_stack, 8); /* stack != 0, stack_size == 0 */
+    r = syscall(SYS_clone3, c3_buf, 88);
+    if (r != -1 || errno != EINVAL) die("clone3 stack!=0 stack_size==0 must return EINVAL");
+
+    memset(c3_buf, 0, sizeof(c3_buf));
+    c3_buf[100] = 1; /* non-zero byte past struct clone_args (88 bytes) */
+    r = syscall(SYS_clone3, c3_buf, sizeof(c3_buf));
+    if (r != -1 || errno != E2BIG) die("clone3 non-zero trailing extension must return E2BIG");
 }
 
 /* 2. execveat AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH on memfd, and missing PT_INTERP. */
@@ -135,6 +166,56 @@ static void test_execve_semantics(void) {
         fprintf(stderr, "FAIL: memfd execveat child status=%d\n", status);
         exit(1);
     }
+
+    /* execveat unknown flag must return EINVAL. */
+    r = syscall(SYS_execveat, AT_FDCWD, "/bin/true", argv, envp, 0x2000);
+    if (r != -1 || errno != EINVAL) die("execveat unknown flag must return EINVAL");
+
+    /* Overlong execve path (> PATH_MAX) must return ENAMETOOLONG instead of truncating. */
+    char long_path[4200];
+    memset(long_path, 'a', sizeof(long_path) - 1);
+    long_path[0] = '/';
+    long_path[sizeof(long_path) - 1] = '\0';
+    r = syscall(SYS_execve, long_path, argv, envp);
+    if (r != -1 || errno != ENAMETOOLONG) die("execve overlong path must return ENAMETOOLONG");
+
+    /* Failed execveat(AT_EMPTY_PATH) on a readable non-exec file must not advance caller offset. */
+    const char *nonexec = "/tmp/swc_test_nonexec";
+    int nfd = open(nonexec, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (nfd < 0) die("create nonexec");
+    if (write(nfd, "0123456789abcdef", 16) != 16) die("write nonexec");
+    if (lseek(nfd, 7, SEEK_SET) != 7) die("lseek nonexec");
+    r = syscall(SYS_execveat, nfd, "", argv, envp, AT_EMPTY_PATH);
+    saved_errno = errno;
+    off_t cur_off = lseek(nfd, 0, SEEK_CUR);
+    close(nfd);
+    unlink(nonexec);
+    if (r != -1 || saved_errno != EACCES) {
+        errno = saved_errno;
+        die("execveat non-exec fd must return EACCES");
+    }
+    if (cur_off != 7) {
+        fprintf(stderr, "FAIL: failed execveat moved caller file offset to %lld (expected 7)\n",
+                (long long)cur_off);
+        exit(1);
+    }
+
+    /* execveat(O_PATH fd, "", AT_EMPTY_PATH) must execute cleanly. */
+    int pfd = open("/bin/true", O_PATH | O_CLOEXEC);
+    if (pfd < 0) die("open /bin/true O_PATH");
+    pid = fork();
+    if (pid < 0) die("fork for O_PATH execveat");
+    if (pid == 0) {
+        syscall(SYS_execveat, pfd, "", argv, envp, AT_EMPTY_PATH);
+        _exit(98);
+    }
+    close(pfd);
+    status = 0;
+    if (waitpid(pid, &status, 0) != pid) die("waitpid O_PATH execveat");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: O_PATH execveat child status=%d\n", status);
+        exit(1);
+    }
 }
 
 /* 3. SA_ONSTACK signal delivery during syscall and tight loop + lock-owner deferral. */
@@ -181,6 +262,30 @@ static void test_sa_onstack_and_lock_deferral(void) {
     memset(&old, 0, sizeof(old));
     if (sigaction(SIGUSR1, NULL, &old) != 0) die("sigaction query oldact");
     if (old.sa_handler != onstack_handler) die("oldact did not preserve guest handler");
+
+    /* Verify SA_RESETHAND resets cached guest disposition on delivery. */
+    struct sigaction oneshot;
+    memset(&oneshot, 0, sizeof(oneshot));
+    oneshot.sa_handler = onstack_handler;
+    oneshot.sa_flags = SA_RESETHAND;
+    if (sigaction(SIGUSR2, &oneshot, NULL) != 0) die("sigaction SIGUSR2 SA_RESETHAND");
+    int before = g_usr1_count;
+    if (kill(getpid(), SIGUSR2) != 0) die("kill SIGUSR2");
+    if (g_usr1_count != before + 1) die("SA_RESETHAND handler did not run");
+    memset(&old, 0, sizeof(old));
+    if (sigaction(SIGUSR2, NULL, &old) != 0) die("sigaction query SIGUSR2 after delivery");
+    if (old.sa_handler != SIG_DFL) die("SA_RESETHAND did not reset guest_sa to SIG_DFL");
+
+    /* Verify SA_NOCLDSTOP is preserved for guest SIGCHLD handlers. */
+    struct sigaction chld_sa, chld_old;
+    memset(&chld_sa, 0, sizeof(chld_sa));
+    chld_sa.sa_handler = onstack_handler;
+    chld_sa.sa_flags = SA_NOCLDSTOP;
+    if (sigaction(SIGCHLD, &chld_sa, &chld_old) != 0) die("sigaction SIGCHLD SA_NOCLDSTOP");
+    memset(&old, 0, sizeof(old));
+    if (sigaction(SIGCHLD, NULL, &old) != 0) die("sigaction query SIGCHLD");
+    if ((old.sa_flags & SA_NOCLDSTOP) == 0) die("SA_NOCLDSTOP was lost");
+    if (sigaction(SIGCHLD, &chld_old, NULL) != 0) die("restore SIGCHLD");
 
     stack_t dis = {.ss_flags = SS_DISABLE};
     sigaltstack(&dis, NULL);

@@ -4511,6 +4511,27 @@ impl Devices {
                 self.record_buffer.resize(len, 0);
                 self.ram.read_gpa(value, &mut self.record_buffer)?;
                 let record = &self.record_buffer;
+                if self.swcount_enabled && record.len() >= 6 {
+                    let kind = u16::from_le_bytes([record[4], record[5]]);
+                    let is_workload_exec = kind == 3
+                        && !record
+                            .get(pv::RECORD_HEADER..)
+                            .is_some_and(|p| p.starts_with(b"/init\0"));
+                    if kind == 10 || is_workload_exec {
+                        let buf = self.swcount_buf.context(
+                            "software branch counting is enabled, but swcount_buf was not published",
+                        )?;
+                        let mut flags_b = [0u8; 8];
+                        self.ram_read(buf + pv::SWCOUNT_FLAGS, &mut flags_b)?;
+                        if u64::from_le_bytes(flags_b) & pv::SWCOUNT_FLAG_INIT_READY == 0 {
+                            bail!(
+                                "software branch counting is enabled, but guest init did not \
+                                 acknowledge falsim-swcount readiness before launching workload \
+                                 (check initrd)"
+                            );
+                        }
+                    }
+                }
                 if profile_stats::enabled() && record.len() >= 6 {
                     let kind = u16::from_le_bytes([record[4], record[5]]) as usize;
                     let idx = kind.min(profile_stats::EV_KINDS - 1);

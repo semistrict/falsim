@@ -217,6 +217,9 @@ static_assert(offsetof(struct falsim_shared, swcount_buf) == 3752);
 #define FALSIM_VIRTIO_MAX_SLOTS			16U
 #define FALSIM_VIRTIO_NOTIFY_SYNC		BIT(31)
 
+#define FALSIM_SWCOUNT_FLAG_ACTIVE		BIT_ULL(0)
+#define FALSIM_SWCOUNT_FLAG_INIT_READY		BIT_ULL(1)
+
 /*
  * Single-page memory shared between EL0 falsim-swcount and the Falsim VMM
  * (mapped via /dev/falsim-swcount).
@@ -225,7 +228,7 @@ struct falsim_swcount_page {
 	u64 retired_branches;	/* +0: monotonic branch count from EL0 */
 	u64 target_branches;	/* +8: monitor-armed preemption target */
 	u64 last_preempt_pc;	/* +16: guest user PC at exact preemption */
-	u64 flags;		/* +24: bit 0 = active */
+	u64 flags;		/* +24: bit 0 = active, bit 1 = init ready */
 	u8 reserved[PAGE_SIZE - 32];
 };
 static_assert(sizeof(struct falsim_swcount_page) == PAGE_SIZE);

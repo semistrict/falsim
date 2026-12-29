@@ -441,27 +441,6 @@ swc_asm_do_clone3:
     ldp  x19, x20, [sp], #64
     ret
 
-/* Fault-aware byte copy `swc_asm_safe_copy(dst, src, len) -> 0 | -EFAULT`.
- * If SIGSEGV/SIGBUS fires on load or store, `swc_signal_handler` redirects
- * PC to `swc_safe_copy_fault` which returns -14 (`EFAULT`). */
-.globl swc_asm_safe_copy
-.globl swc_safe_copy_start
-.globl swc_safe_copy_end
-.globl swc_safe_copy_fault
-swc_asm_safe_copy:
-    cbz  x2, .L_safe_copy_ok
-swc_safe_copy_start:
-    ldrb w3, [x1], #1
-    strb w3, [x0], #1
-swc_safe_copy_end:
-    subs x2, x2, #1
-    b.ne swc_safe_copy_start
-.L_safe_copy_ok:
-    mov  w0, #0
-    ret
-swc_safe_copy_fault:
-    mov  w0, #-14
-    ret
 
 .globl swc_asm_enter_sig_handler
 swc_asm_enter_sig_handler:
@@ -544,10 +523,6 @@ unsafe extern "C" {
         shadow_resume_pc: u64,
         is_private_vm: u64,
     ) -> i64;
-    pub(crate) fn swc_asm_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> i32;
-    pub(crate) static swc_safe_copy_start: u8;
-    pub(crate) static swc_safe_copy_end: u8;
-    pub(crate) static swc_safe_copy_fault: u8;
     // Reference SwcRegs so clippy sees it used across the FFI boundary.
     #[allow(dead_code, reason = "exported from runtime.rs and called by swc_asm_svc")]
     pub(crate) fn swc_slow_svc(tls: *mut SwcTls, regs: *mut SwcRegs) -> u64;

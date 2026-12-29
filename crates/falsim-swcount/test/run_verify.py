@@ -213,34 +213,50 @@ def check_llsc_retry_determinism(tmp_path):
     bin_path = tmp_path / "llsc_det"
     run_cmd(["gcc", "-O2", str(TEST_DIR / "llsc_det.c"), "-o", str(bin_path)])
     baseline = None
-    for retries in (0, 5):
-        env = {
-            **os.environ,
-            "SWC_MODE": "cond",
-            "SWC_PREEMPT_EVERY": "0",
-            "SWC_STATS": "1",
-        }
-        out, err = run_cmd([str(SWC_BIN), str(bin_path), str(retries)], env=env)
-        text = out.decode(errors="replace").strip()
-        if text != "LLSC_DET_OK 2000 2000":
-            raise AssertionError(f"llsc_det unexpected output for retries={retries}: {text!r}")
-        st = parse_stats(err)
-        if baseline is None:
-            baseline = st
-        else:
-            if st["branches"] != baseline["branches"]:
+    for interval in (0, 1):
+        for retries in (0, 5):
+            env = {
+                **os.environ,
+                "SWC_MODE": "cond",
+                "SWC_PREEMPT_EVERY": str(interval),
+                "SWC_STATS": "1",
+            }
+            out, err = run_cmd([str(SWC_BIN), str(bin_path), str(retries)], env=env)
+            text = out.decode(errors="replace").strip()
+            if text != "LLSC_DET_OK 2000 2000 200 1":
                 raise AssertionError(
-                    f"llsc_det branch drift across retries=0 vs {retries}: "
-                    f"{baseline['branches']} vs {st['branches']}"
+                    f"llsc_det unexpected output for interval={interval} retries={retries}: {text!r}"
                 )
-            if st["blocks"] != baseline["blocks"]:
+            st = parse_stats(err)
+            if baseline is None:
+                baseline = st
+            else:
+                if st["branches"] != baseline["branches"]:
+                    raise AssertionError(
+                        f"llsc_det branch drift (interval={interval}, retries={retries}): "
+                        f"{baseline['branches']} vs {st['branches']}"
+                    )
+                if interval == 0 and st["blocks"] != baseline["blocks"]:
+                    raise AssertionError(
+                        f"llsc_det block-count drift across retries=0 vs {retries}: "
+                        f"{baseline['blocks']} vs {st['blocks']}"
+                    )
+            if interval == 1 and st["preempts"] != st["branches"]:
                 raise AssertionError(
-                    f"llsc_det block-count drift across retries=0 vs {retries}: "
-                    f"{baseline['blocks']} vs {st['blocks']}"
+                    f"llsc_det exact-mode preempt drift (retries={retries}): "
+                    f"preempts={st['preempts']} vs branches={st['branches']}"
                 )
+    # Verify genuine spin-before-STXR backward branch IS counted and preemptible.
+    env = {**os.environ, "SWC_MODE": "cond", "SWC_PREEMPT_EVERY": "1", "SWC_STATS": "1"}
+    _, err_s10 = run_cmd([str(SWC_BIN), str(bin_path), "0", "10"], env=env)
+    _, err_s500 = run_cmd([str(SWC_BIN), str(bin_path), "0", "500"], env=env)
+    st10 = parse_stats(err_s10)
+    st500 = parse_stats(err_s500)
+    if st500["branches"] - st10["branches"] < 400 or st500["preempts"] != st500["branches"]:
+        raise AssertionError(f"genuine LL/SC spin loop was not counted/preempted: {st10} vs {st500}")
     print(
-        f"PASS: llsc_det retry determinism (branches={baseline['branches']}, "
-        f"blocks={baseline['blocks']}, retries=0 vs 5)"
+        f"PASS: llsc_det retry determinism + exact interval=1 + page-crossing + spin-before-STXR "
+        f"(branches={baseline['branches']}, blocks={baseline['blocks']}, retries=0 vs 5)"
     )
 
 

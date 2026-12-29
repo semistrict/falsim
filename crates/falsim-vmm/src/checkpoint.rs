@@ -1996,6 +1996,7 @@ impl Machine {
         }
         self.dev.keyframe_dirty_pages.extend_pages(&mut written);
         written.extend(self.shared_page());
+        written.extend(self.swcount_page());
         written.extend(
             page_of(last.devices.shared),
         );
@@ -2048,6 +2049,7 @@ impl Machine {
         }
         self.dev.keyframe_dirty_pages.extend_pages(&mut written);
         written.extend(self.shared_page());
+        written.extend(self.swcount_page());
         written.extend(
             page_of(last.devices.shared),
         );
@@ -2076,11 +2078,13 @@ impl Machine {
         if !read_work.is_empty() {
             crate::snapshot::read_pages(&mut staged_bytes, &read_work, pages)?;
         }
-        // Validate the guest PV interface version against the staged RAM view
-        // BEFORE Phase 3 commit so incompatible snapshots fail in Phase 1b (#1151).
+        // Validate the guest PV interface version and software branch counter
+        // page against the staged RAM view BEFORE Phase 3 commit so incompatible
+        // snapshots fail in Phase 1b (#1151).
         if let Some(shared) = last.devices.shared {
             self.validate_staged_shared_interface(
                 shared,
+                last.devices.branches,
                 &read_pages_list,
                 &staged_bytes,
                 &zero_pages,
@@ -2104,35 +2108,51 @@ impl Machine {
     fn validate_staged_shared_interface(
         &self,
         shared: u64,
+        target_branches: u64,
         read_pages: &[Page],
         staged_bytes: &[u8],
         zero_pages: &[Page],
     ) -> Result<()> {
-        let base_off = shared
-            .checked_sub(RAM_BASE)
-            .and_then(|o| o.checked_add(crate::pv::SHARED_INTERFACE))
-            .context("keyframe shared page address is outside guest RAM")?;
         let ram = self.dev.ram.as_slice();
-        let end_off = base_off
-            .checked_add(4)
-            .context("keyframe shared interface offset overflow")?;
-        if end_off as usize > ram.len() {
-            bail!("keyframe shared interface offset {base_off:#x} exceeds guest RAM");
-        }
-        let mut ver = [0u8; 4];
-        for (i, byte) in ver.iter_mut().enumerate() {
-            let off = base_off as usize + i;
-            let page = (off / PAGE_SIZE) as Page;
-            let in_page = off % PAGE_SIZE;
-            if let Ok(slot) = read_pages.binary_search(&page) {
-                *byte = staged_bytes[slot * PAGE_SIZE + in_page];
-            } else if zero_pages.binary_search(&page).is_ok() {
-                *byte = 0;
-            } else {
-                *byte = ram[off];
+        let mut read_staged = |gpa: u64, dst: &mut [u8]| -> Result<()> {
+            let base_off = gpa
+                .checked_sub(RAM_BASE)
+                .context("keyframe shared page address is outside guest RAM")?;
+            let end_off = base_off
+                .checked_add(dst.len() as u64)
+                .context("keyframe shared offset overflow")?;
+            if end_off as usize > ram.len() {
+                bail!("keyframe shared offset {base_off:#x} exceeds guest RAM");
             }
-        }
-        crate::pv::check_interface(u32::from_le_bytes(ver))
+            for (i, byte) in dst.iter_mut().enumerate() {
+                let off = base_off as usize + i;
+                let page = (off / PAGE_SIZE) as Page;
+                let in_page = off % PAGE_SIZE;
+                if let Ok(slot) = read_pages.binary_search(&page) {
+                    *byte = staged_bytes[slot * PAGE_SIZE + in_page];
+                } else if zero_pages.binary_search(&page).is_ok() {
+                    *byte = 0;
+                } else {
+                    *byte = ram[off];
+                }
+            }
+            Ok(())
+        };
+        let mut ver = [0u8; 4];
+        read_staged(shared + crate::pv::SHARED_INTERFACE, &mut ver)?;
+        crate::pv::check_interface(u32::from_le_bytes(ver))?;
+        let mut trace_flags_b = [0u8; 4];
+        read_staged(shared + crate::pv::SHARED_TRACE_FLAGS, &mut trace_flags_b)?;
+        let trace_flags = u32::from_le_bytes(trace_flags_b);
+        let _ = crate::Devices::validate_swcount_in_ram(
+            self.dev.swcount_enabled,
+            ram.len(),
+            shared,
+            trace_flags,
+            target_branches,
+            &mut read_staged,
+        )?;
+        Ok(())
     }
 
     /// Commits a [`StagedInPlaceRestore`] prepared by

@@ -9,9 +9,8 @@ use core::panic::PanicInfo;
 use core::ptr;
 
 use falsim_swcount::linux_sys::{
-    self, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, O_RDONLY, PROT_EXEC,
-    PROT_NONE,
-    PROT_READ, PROT_WRITE, S_IFMT, S_IFREG, Stat, X_OK,
+    self, AT_FDCWD, MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, O_RDONLY, PATH_MAX,
+    PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, S_IFMT, S_IFREG, Stat, X_OK,
 };
 use falsim_swcount::runtime;
 
@@ -94,13 +93,18 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 }
 
 fn read_exact(fd: i32, off: i64, buf: &mut [u8]) -> bool {
-    if linux_sys::lseek(fd, off, 0) < 0 {
-        return false;
-    }
     let mut got = 0usize;
     while got < buf.len() {
-        // SAFETY: `buf[got..]` is writable for `buf.len() - got` bytes.
-        let r = unsafe { linux_sys::read(fd, buf.as_mut_ptr().add(got), buf.len() - got) };
+        // SAFETY: `buf[got..]` is writable for `buf.len() - got` bytes;
+        // `pread64` never mutates the file descriptor offset.
+        let r = unsafe {
+            linux_sys::pread64(
+                fd,
+                buf.as_mut_ptr().add(got),
+                buf.len() - got,
+                off.saturating_add(got as i64),
+            )
+        };
         if r <= 0 {
             return false;
         }
@@ -419,12 +423,15 @@ pub unsafe extern "C" fn swc_exec_main(init_sp: *const u64) -> ! {
 
     // Resolve `#!` shebang scripts directly when launched by path (supports
     // up to 4 nested shebang levels, matching Linux `binfmt_script`).
-    let mut cur_path = [0u8; 512];
+    let mut cur_path = [0u8; PATH_MAX];
     // SAFETY: `target_path` is a NUL-terminated C string.
     let tp_bytes = unsafe { linux_sys::cstr_bytes(target_path) };
-    let cur_len = tp_bytes.len().min(cur_path.len() - 1);
-    cur_path[..cur_len].copy_from_slice(&tp_bytes[..cur_len]);
-    cur_path[cur_len] = 0;
+    if tp_bytes.len() >= cur_path.len() {
+        linux_sys::write_stderr(b"falsim-swcount: target path exceeds PATH_MAX\n");
+        linux_sys::exit_group(126);
+    }
+    cur_path[..tp_bytes.len()].copy_from_slice(tp_bytes);
+    cur_path[tp_bytes.len()] = 0;
 
     let mut sb_bufs = [[0u8; 256]; 8];
     let mut sb_ptrs = [ptr::null::<u8>(); 12];

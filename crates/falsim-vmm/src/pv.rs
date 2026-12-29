@@ -436,6 +436,9 @@ pub const SWCOUNT_LAST_PC: u64 = 16;
 pub const SWCOUNT_FLAGS: u64 = 24;
 /// Bit 0 in `SWCOUNT_FLAGS`: software branch counting is active for this run.
 pub const SWCOUNT_FLAG_ACTIVE: u64 = 1;
+/// Bit 1 in `SWCOUNT_FLAGS`: guest `falsim-init` staged `/dev/.falsim-swcount`
+/// and is ready to launch wrapped workloads.
+pub const SWCOUNT_FLAG_INIT_READY: u64 = 1 << 1;
 
 const _: () = assert!(SHARED_CLOCK_STRIDE == 3664);
 const _: () = assert!(SHARED_TRACE_FLAGS == 3668);
