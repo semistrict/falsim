@@ -5,8 +5,17 @@ on:
     branches: ["main"]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  # Line tables keep file:line backtraces on test panics while cutting DWARF
+  # size, link time, and rust-cache archive size across dev builds.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   lint-and-test:
@@ -16,7 +25,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install system packages
-        run: sudo apt-get update && sudo apt-get install -y erofs-utils
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends erofs-utils
 
       - name: Open /dev/kvm to the build user
         run: |
@@ -30,6 +41,13 @@ jobs:
         with:
           components: clippy
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint-and-test
+          workspaces: |
+            . -> target
+            crates/falsim-init -> crates/falsim-init/target
+
       - name: Prose lint
         run: python3 tools/check-prose.py
 
@@ -42,24 +60,25 @@ jobs:
       - name: Unit tests
         run: cargo test --locked --workspace --lib --bins
 
+      # Keep --workspace so Cargo reuses the unified workspace feature set
+      # instead of recompiling falsim-init through falsim-core for formats.
       - name: Format parity test
-        run: cargo test --locked -p falsim-core --test formats -- --nocapture
+        run: cargo test --locked --workspace --test formats -- --nocapture
 
-  # End-to-end KVM integration suites (standalone VirtIO, parallel clusters,
-  # coverage, Go GC, explore) and Python SDK e2e tests against the guest
-  # kernel and initramfs from the Cachix cache.
-  vm-tests:
+  # End-to-end KVM integration suites (standalone VirtIO, coverage, Go GC)
+  # against the guest kernel and initramfs from the Cachix cache.
+  vm-tests-core:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Install system packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang erofs-utils
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends clang erofs-utils
           if ! command -v go >/dev/null 2>&1; then
-            sudo apt-get install -y golang-go
+            sudo apt-get install -y --no-install-recommends golang-go
           fi
 
       - name: Open /dev/kvm to the build user
@@ -83,18 +102,158 @@ jobs:
 
       - name: Build the guest kernel and initramfs
         run: |
-          nix build -L .#kernel -o guest-kernel
-          nix build -L .#initrd -o guest-initrd
+          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
+          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
+          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: falsim-core-dev
+
+      - name: Build core VM test binaries
+        run: |
+          cargo test --locked --no-run -p falsim-core \
+            --test standalone_virtio --test coverage --test go_gc
+
+      - name: Check test prerequisites
+        run: |
+          test -r /dev/kvm && test -w /dev/kvm
+          test -f "$PWD/guest-kernel/vmlinux"
+          test -f "$PWD/guest-initrd/initrd"
+          clang --version
+          go version
+          mkfs.erofs --version
+
+      - name: Standalone VirtIO tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test standalone_virtio -- --nocapture
+
+      - name: Coverage tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test coverage -- --nocapture
+
+      - name: Go GC determinism tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test go_gc -- --nocapture
+
+  # Parallel multi-node cluster KVM integration suite.
+  vm-tests-cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends erofs-utils
+
+      - name: Open /dev/kvm to the build user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          skipPush: true
+
+      - name: Build the guest kernel and initramfs
+        run: |
+          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
+          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
+          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: falsim-core-dev
+
+      - name: Check test prerequisites
+        run: |
+          test -r /dev/kvm && test -w /dev/kvm
+          test -f "$PWD/guest-kernel/vmlinux"
+          test -f "$PWD/guest-initrd/initrd"
+          mkfs.erofs --version
+
+      - name: Cluster parallel tests
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          cargo test --locked --no-fail-fast -p falsim-core --test cluster_parallel -- --nocapture
+
+  # CLI explore integration tests and Python SDK end-to-end tests against the
+  # compiled falsim binary.
+  vm-tests-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends clang erofs-utils
+          if ! command -v go >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends golang-go
+          fi
+
+      - name: Open /dev/kvm to the build user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          skipPush: true
+
+      - name: Build the guest kernel and initramfs
+        run: |
+          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
+          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
+          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vm-tests-sdk
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: sdk/python/pyproject.toml
 
       - name: Install Python SDK and pytest
-        run: pip install ./sdk/python pytest
+        run: pip install ./sdk/python pytest pytest-xdist
 
       - name: Build falsim binary
         run: cargo build --locked --bin falsim
@@ -109,30 +268,6 @@ jobs:
           go version
           mkfs.erofs --version
 
-      - name: Standalone VirtIO tests
-        run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test standalone_virtio -- --nocapture
-
-      - name: Cluster parallel tests
-        run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test cluster_parallel -- --nocapture
-
-      - name: Coverage tests
-        run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test coverage -- --nocapture
-
-      - name: Go GC determinism tests
-        run: |
-          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
-          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
-          cargo test --locked --no-fail-fast -p falsim-core --test go_gc -- --nocapture
-
       - name: Explore integration tests
         run: |
           export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
@@ -144,7 +279,7 @@ jobs:
           export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
           export FALSIM_INITRD="$PWD/guest-initrd/initrd"
           export FALSIM_BIN="$PWD/target/debug/falsim"
-          python -m pytest -v sdk/python/tests
+          python -m pytest -n auto -v sdk/python/tests
 
   # A Falsim node that runs KVM guests of its own, on this runner's KVM. Every
   # other job skips these tests, since they need the guest kernel. Here a
@@ -153,12 +288,14 @@ jobs:
   # the two that write their own VMCB on AMD only; the job warns without it.
   nested-kvm:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Install system packages
-        run: sudo apt-get update && sudo apt-get install -y cpio erofs-utils musl-tools
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends cpio erofs-utils musl-tools
 
       - name: Open /dev/kvm to the build user
         run: |
@@ -189,16 +326,27 @@ jobs:
 
       - name: Build the guest kernel and initramfs
         run: |
-          nix build -L .#kernel -o guest-kernel
-          nix build -L .#initrd -o guest-initrd
-          nix build -L .#stock-vm -o stock-vm
+          nix build -L --no-link --json .#kernel .#initrd > guest-outputs.json
+          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
+          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nested-kvm
+
+      # Skip LTO and debuginfo for the inner test binary: opt-level=1 keeps the
+      # static binary small and fast while cutting build time from ~3m to ~15s.
       - name: Build the static falsim that runs inside the node
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo build --locked --release -p falsim --target x86_64-unknown-linux-musl
 
       - name: Nested KVM tests
@@ -208,9 +356,69 @@ jobs:
           export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
           export FALSIM_INITRD="$PWD/guest-initrd/initrd"
           export FALSIM_LINUX_BIN="$PWD/target/x86_64-unknown-linux-musl/release/falsim"
-          export FALSIM_STOCK_VM="$PWD/stock-vm"
           cargo test --locked --no-fail-fast -p falsim-vmm -p falsim-core \
-            --lib --test nested_kvm_x86 -- --nocapture nested_
+            --lib --test nested_kvm_x86 -- --nocapture nested_ \
+            --skip nested_kvm_x86_stock_linux_uses_the_nodes_sdk
+
+  # Runs the stock Firecracker + Linux nested KVM test in its own job so it
+  # starts without waiting for the static musl build or sharing vCPUs with the
+  # other nested KVM suites.
+  nested-kvm-stock-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends cpio erofs-utils
+
+      - name: Open /dev/kvm to the build user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Show the host's CPU and nested virtualization
+        run: |
+          lscpu | grep -E 'Model name|Virtualization|Hypervisor'
+          grep -H . /sys/module/kvm_*/parameters/nested
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          skipPush: true
+
+      - name: Build the guest kernel, initramfs, and stock VM
+        run: |
+          nix build -L --no-link --json .#kernel .#initrd .#stock-vm > guest-outputs.json
+          ln -s "$(jq -r '.[0].outputs.out' guest-outputs.json)" guest-kernel
+          ln -s "$(jq -r '.[1].outputs.out' guest-outputs.json)" guest-initrd
+          ln -s "$(jq -r '.[2].outputs.out' guest-outputs.json)" stock-vm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: falsim-core-dev
+
+      - name: Nested KVM stock Linux test
+        env:
+          FALSIM_REQUIRE_NESTED_KVM: "1"
+        run: |
+          export FALSIM_KERNEL="$PWD/guest-kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/guest-initrd/initrd"
+          export FALSIM_STOCK_VM="$PWD/stock-vm"
+          cargo test --locked -p falsim-core --test nested_kvm_x86 \
+            -- --nocapture --exact nested_kvm_x86_stock_linux_uses_the_nodes_sdk
 
   macos-clippy:
     runs-on: macos-15
@@ -222,6 +430,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-clippy
 
       - name: Workspace clippy (macOS)
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
@@ -273,6 +485,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: sdk/python/pyproject.toml
 
       - name: Install
         run: pip install ./sdk/python pytest

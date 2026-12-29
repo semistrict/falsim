@@ -118,6 +118,16 @@ BANNED_PHRASES = [
 # An em dash. The style allows them rarely; this repository does without.
 EM_DASH = "—"
 
+# Precompiled matchers for the fast path: almost every line is clean, so one
+# regex scan per line avoids compiling and running dozens of patterns.
+BANNED_PHRASE_RE = re.compile("|".join(re.escape(p) for p in BANNED_PHRASES))
+BANNED_WORD_PATTERNS = [
+    (word, re.compile(rf"\b{re.escape(word)}\b")) for word in BANNED_WORDS
+]
+BANNED_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(w) for w in BANNED_WORDS) + r")\b"
+)
+
 # Not prose, but checked here too because nothing else reads the scripts:
 # a pipe into a reader that stops early. `grep -q`, `grep -m` and `head`
 # exit once they have seen enough, the writer's next line then dies of
@@ -150,22 +160,26 @@ def offenders(path):
     """Every (line number, rule, line) this file breaks."""
     found = []
     pipes_checked = path.suffix in SCRIPT_SUFFIXES and not is_exempt(path)
+    is_rust = path.suffix == ".rs"
     for n, line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
         if EM_DASH in line:
             found.append((n, "em dash", line.strip()))
 
         # Skip Rust's file lock method and macOS security's keychain subcommand,
         # while still checking the rest of the line.
-        text = line.replace(".unlock()", " ") if path.suffix == ".rs" else line
-        text = text.replace("unlock-keychain", " ")
+        text = line.replace(".unlock()", " ") if is_rust else line
+        if "unlock-keychain" in text:
+            text = text.replace("unlock-keychain", " ")
         lowered = text.lower()
-        for phrase in BANNED_PHRASES:
-            if phrase in lowered:
-                found.append((n, f"phrase {phrase!r}", line.strip()))
+        if BANNED_PHRASE_RE.search(lowered):
+            for phrase in BANNED_PHRASES:
+                if phrase in lowered:
+                    found.append((n, f"phrase {phrase!r}", line.strip()))
 
-        for word in BANNED_WORDS:
-            if re.search(rf"\b{re.escape(word)}\b", lowered):
-                found.append((n, f"word {word!r}", line.strip()))
+        if BANNED_WORD_RE.search(lowered):
+            for word, pattern in BANNED_WORD_PATTERNS:
+                if pattern.search(lowered):
+                    found.append((n, f"word {word!r}", line.strip()))
 
         if pipes_checked and EARLY_EXIT_PIPE.search(line):
             found.append((n, "pipe into a reader that exits early", line.strip()))
