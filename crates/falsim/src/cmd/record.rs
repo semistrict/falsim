@@ -2663,7 +2663,7 @@ fn prepare_image(
         Some(raw) => parse_user_arg(raw)?,
         None => (0, 0),
     };
-    let image = root_image(home, root)?;
+    let (image, root_blk) = root_image(home, root)?;
     let job = Job {
         program: None,
         boot: None,
@@ -2685,6 +2685,7 @@ fn prepare_image(
         layers: 0,
         net: None,
         disk_mount: None,
+        root_blk,
     };
     let source = Source::Image {
         root: root.display().to_string(),
@@ -2764,6 +2765,7 @@ fn prepare_oci_workload(
         layers: 0,
         net: None,
         disk_mount: None,
+        root_blk: false,
     };
     let source = Source::Image {
         root: resolved.image_path.display().to_string(),
@@ -2929,6 +2931,7 @@ fn prepare_store_command(
         layers: u32::try_from(layers.len()).context("too many store layers")?,
         net: None,
         disk_mount: None,
+        root_blk: false,
     };
     let source = Source::Store {
         paths: paths.iter().map(|p| p.display().to_string()).collect(),
@@ -3452,10 +3455,25 @@ enum RootKind {
     Tar,
 }
 
-/// Builds or reuses the erofs image for a root filesystem argument.
-fn root_image(home: &Home, root: &Path) -> Result<PathBuf> {
+/// Builds or reuses the root image for a root filesystem argument.
+/// Accepts EROFS images, ext4 images (detected via superblock magic), block
+/// devices, `nbd+unix://` URIs, directories, and tarballs.
+fn root_image(home: &Home, root: &Path) -> Result<(PathBuf, bool)> {
+    if falsim_vmm::ro_block::is_nbd_unix_uri(root) {
+        let raw = root
+            .to_str()
+            .with_context(|| format!("non-UTF-8 NBD root URI {}", root.display()))?;
+        let _ = falsim_vmm::ro_block::parse_nbd_unix_uri(raw)?;
+        return Ok((root.to_path_buf(), true));
+    }
+    if falsim_vmm::ro_block::is_block_device(root) {
+        return Ok((root.to_path_buf(), true));
+    }
     if root.extension().is_some_and(|e| e == "erofs") {
-        return Ok(root.to_path_buf());
+        return Ok((root.to_path_buf(), false));
+    }
+    if root.is_file() && falsim_vmm::ro_block::detect_file_fs_magic(root)?.is_some() {
+        return Ok((root.to_path_buf(), false));
     }
 
     // A tarball's image is named after the tarball's hash, and a
@@ -3473,7 +3491,7 @@ fn root_image(home: &Home, root: &Path) -> Result<PathBuf> {
         bail!("{} is neither a directory nor a file", root.display());
     };
     if path.exists() {
-        return Ok(path);
+        return Ok((path, false));
     }
 
     let tmp = image::temp_beside(&path);
@@ -3482,7 +3500,7 @@ fn root_image(home: &Home, root: &Path) -> Result<PathBuf> {
         RootKind::Tar => image::from_tar(root, &tmp)?,
     }
     image::place(&tmp, &path)?;
-    Ok(path)
+    Ok((path, false))
 }
 
 /// A command's environment: a PATH of `default_path`, then each KEY=VALUE
@@ -3712,14 +3730,15 @@ mod tests {
         fs::create_dir_all(tree.join("bin")).unwrap();
         fs::write(tree.join("bin/hello"), b"hello").unwrap();
 
-        let first = root_image(&home, &tree).unwrap();
+        let (first, first_blk) = root_image(&home, &tree).unwrap();
+        assert!(!first_blk);
         let first_inode = fs::metadata(&first).unwrap().ino();
-        let again = root_image(&home, &tree).unwrap();
+        let (again, _) = root_image(&home, &tree).unwrap();
         assert_eq!(again, first);
         assert_eq!(fs::metadata(&again).unwrap().ino(), first_inode);
 
         fs::write(tree.join("bin/hello"), b"hello, world").unwrap();
-        let changed = root_image(&home, &tree).unwrap();
+        let (changed, _) = root_image(&home, &tree).unwrap();
         assert_ne!(changed, first);
         fs::remove_dir_all(&dir).unwrap();
     }

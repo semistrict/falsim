@@ -429,6 +429,7 @@ class CampaignManager {
       if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
         try {
           const ev = JSON.parse(cleaned) as {
+            type?: string;
             event?: string;
             completed?: number;
             total?: number | null;
@@ -441,6 +442,9 @@ class CampaignManager {
             cluster_ns?: number;
             reason?: string | null;
           };
+          if (ev.type === "progress") {
+            return;
+          }
           if (ev.event === "branch" && job.liveProgress) {
             const done = Number(ev.completed ?? job.liveProgress.completed + 1);
             const total = ev.total === undefined ? job.liveProgress.total : ev.total;

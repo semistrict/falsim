@@ -442,6 +442,15 @@ pub struct Job {
     /// crash-consistent block device (`/dev/rwd0`, formatted as ext4 on first boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
+    /// When `true`, the read-only input root filesystem is attached on the
+    /// dedicated read-only `virtio-blk` device (serial `"falsim-root"`)
+    /// instead of `/dev/pmem0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub root_blk: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Network interface and peer hostname configuration for a node in a cluster.
@@ -1272,6 +1281,7 @@ mod tests {
             boot: None,
             net: None,
             disk_mount: None,
+            root_blk: false,
         }
     }
 

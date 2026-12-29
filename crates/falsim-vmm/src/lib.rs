@@ -52,6 +52,7 @@ pub mod pmu;
 mod preempt;
 pub mod profile_stats;
 pub mod pv;
+pub mod ro_block;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod shadow;
 mod skid;
@@ -893,6 +894,18 @@ pub struct Config {
     /// legacy recordings replay with their original feature negotiation.
     #[serde(default)]
     pub virtio_fast_path: bool,
+    /// Optional read-only block-backed root filesystem path or `nbd+unix://`
+    /// URI exposed via the dedicated read-only root `virtio-blk` device
+    /// (`VIRTIO_BLK_F_RO`, serial `"falsim-root"`). Mutually exclusive with
+    /// `image` (`/dev/pmem0`).
+    #[serde(default)]
+    pub root_blk: Option<PathBuf>,
+    /// Optional immutable content identity (e.g. CladeFS snapshot digest or
+    /// `"sha256:..."`) pinned for `root_blk` so cluster IDs, warm-root cache
+    /// keys, and reproducers verify identity without scanning every byte of a
+    /// lazily-paged backing.
+    #[serde(default)]
+    pub root_blk_hash: Option<String>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1254,6 +1267,8 @@ pub struct Machine {
     pub(crate) virtio_input_ptr: Option<virtio_input::VirtioInput>,
     pub(crate) virtio_input_kbd: Option<virtio_input::VirtioInput>,
     pub(crate) virtio_blk: Option<virtio_blk::VirtioBlk>,
+    pub(crate) virtio_root_blk: Option<virtio_blk::VirtioBlk>,
+    pub(crate) root_blk_backing: Option<std::sync::Arc<dyn ro_block::ReadOnlyBlock>>,
     pub(crate) virtio_console: Option<virtio_console::VirtioConsole>,
     pub(crate) virtio_rng: Option<virtio_rng::VirtioRng>,
     pub(crate) static_ram_slots: Vec<(u32, u64, u64)>,
@@ -1679,6 +1694,16 @@ impl Machine {
         } else {
             None
         };
+        let (root_blk_backing, virtio_root_blk) = if let Some(ref root_path) = config.root_blk {
+            if !virtio_v2 {
+                bail!("read-only block root requires VirtIO v2 devices");
+            }
+            let backing = ro_block::open_read_only_block(root_path)?;
+            let blk = virtio_blk::VirtioBlk::new_read_only(backing.len(), config.virtio_fast_path);
+            (Some(backing), Some(blk))
+        } else {
+            (None, None)
+        };
         let virtio_console = virtio_v2.then(virtio_console::VirtioConsole::new);
         let virtio_rng = virtio_v2.then(|| virtio_rng::VirtioRng::new(config.seed));
         let virtio_blk_enabled = virtio_blk.is_some();
@@ -1755,6 +1780,8 @@ impl Machine {
             virtio_input_ptr,
             virtio_input_kbd,
             virtio_blk,
+            virtio_root_blk,
+            root_blk_backing,
             virtio_console,
             virtio_rng,
             static_ram_slots,
@@ -1821,6 +1848,7 @@ impl Machine {
             coverage: config.coverage,
             net: config.net.is_some(),
             disk: config.disk_mib.is_some() || config.disk_image.is_some() || config.disk_attached,
+            root_blk: config.root_blk.is_some(),
             virtio_devices: config.virtio_devices,
             virtio_devices_v2: config.virtio_devices_v2,
         }
@@ -3053,6 +3081,9 @@ impl Machine {
                             } else if (VIRTIO_BLK_MMIO_BASE
                                 ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
                                 .contains(&addr)
+                                || (VIRTIO_ROOT_BLK_MMIO_BASE
+                                    ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                                    .contains(&addr)
                             {
                                 &profile_stats::STATS.exit_virtio_blk
                             } else if (VIRTIO_CONSOLE_MMIO_BASE
@@ -3146,6 +3177,19 @@ impl Machine {
                             let n = data.len().min(bytes.len());
                             data[..n].copy_from_slice(&bytes[..n]);
                             None
+                        } else if (VIRTIO_ROOT_BLK_MMIO_BASE
+                            ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(blk) = self.virtio_root_blk.as_ref()
+                        {
+                            let val = blk.read_mmio(
+                                (addr - VIRTIO_ROOT_BLK_MMIO_BASE) as u16,
+                                data.len(),
+                            );
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
                         } else if (VIRTIO_CONSOLE_MMIO_BASE
                             ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
                             .contains(&addr)
@@ -3195,6 +3239,9 @@ impl Machine {
                             } else if (VIRTIO_BLK_MMIO_BASE
                                 ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
                                 .contains(&addr)
+                                || (VIRTIO_ROOT_BLK_MMIO_BASE
+                                    ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                                    .contains(&addr)
                             {
                                 &profile_stats::STATS.exit_virtio_blk
                             } else if (VIRTIO_CONSOLE_MMIO_BASE
@@ -3395,6 +3442,32 @@ impl Machine {
                             } else {
                                 None
                             }
+                        } else if (VIRTIO_ROOT_BLK_MMIO_BASE
+                            ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let (Some(blk), Some(backing)) = (
+                                self.virtio_root_blk.as_mut(),
+                                self.root_blk_backing.as_deref(),
+                            )
+                        {
+                            let mut buf = [0u8; 4];
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            let val = u32::from_le_bytes(buf);
+                            let outcome = blk.write_mmio_ro(
+                                (addr - VIRTIO_ROOT_BLK_MMIO_BASE) as u16,
+                                val,
+                                backing,
+                                0,
+                                &mut self.dev.ram,
+                            )?;
+                            if self.dev.dirty_log_enabled {
+                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                            }
+                            self.vm
+                                .set_irq_line(VIRTIO_ROOT_BLK_IRQ, outcome.irq_level)
+                                .context("setting virtio-root-blk IRQ line")?;
+                            None
                         } else if (VIRTIO_CONSOLE_MMIO_BASE
                             ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
                             .contains(&addr)
@@ -5325,6 +5398,8 @@ mod machine_tests {
             virtio_devices_v2: false,
             fast_cluster_exits: false,
             virtio_fast_path: false,
+            root_blk: None,
+            root_blk_hash: None,
         }
     }
 
