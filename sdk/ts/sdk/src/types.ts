@@ -872,6 +872,7 @@ export interface NodeSpecFile {
   files?: NodeFileSpec[];
   aliases?: string[];
   extra_hosts?: string[];
+  ebpf?: import("./ebpf.js").EbpfSpec[];
 }
 
 /** Declarative cluster specification (`ClusterSpecFile`). */
@@ -890,6 +891,7 @@ export interface ClusterSpecFile {
   corpus_in?: string;
   corpus_out?: string;
   trigger_probes?: string[];
+  ebpf?: import("./ebpf.js").EbpfSpec[];
   nodes: NodeSpecFile[];
 }
 
