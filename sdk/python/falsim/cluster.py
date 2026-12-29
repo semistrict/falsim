@@ -270,6 +270,33 @@ def _prefix_cwd(path: str) -> str:
     return os.path.join(os.getcwd(), path)
 
 
+def _rebase_relative_path(raw: str, base_dir: str) -> str:
+    """Rebases a relative path against ``base_dir`` without collapsing ``..``."""
+    if (
+        not base_dir
+        or not raw
+        or _is_uri_ref(raw)
+        or os.path.isabs(raw)
+        or raw.startswith("~")
+    ):
+        return raw
+    if raw == ".":
+        return base_dir
+    if raw.startswith("./"):
+        return os.path.join(base_dir, raw[2:])
+    return os.path.join(base_dir, raw)
+
+
+def _rebase_oci_image_ref(ref: str, base_dir: str) -> str:
+    for prefix in ("oci-archive:", "docker-archive:", "oci-dir:"):
+        if ref.startswith(prefix):
+            rest = ref[len(prefix) :]
+            if rest:
+                return f"{prefix}{_rebase_relative_path(rest, base_dir)}"
+            return ref
+    return ref
+
+
 def _resolve_local_cluster_selector(selector: str, is_local: bool) -> str:
     """Resolves filesystem-path cluster selectors against caller cwd for local
     daemons while preserving symbolic run IDs and names (including names
@@ -2150,6 +2177,150 @@ class Cluster:
             req.out_path = self._host_path(output)
         resp = await self._grpc.invoke(lambda s: s.FromCompose(req))
         return json.loads(resp.json)
+
+    def _apply_spec(
+        self,
+        spec: Dict[str, Any],
+        *,
+        base_dir: str = "",
+    ) -> Dict[str, NodeHandle]:
+        """Validates and stages a parsed ``ClusterSpecFile`` dict before committing."""
+        if self._started:
+            raise ClusterError("cannot load a cluster spec after cluster has started")
+        if not isinstance(spec, dict):
+            raise ClusterError("cluster spec must be a JSON object")
+        raw_nodes = spec.get("nodes")
+        if not isinstance(raw_nodes, list) or not raw_nodes:
+            raise ClusterError("cluster spec defines no nodes")
+
+        staged_nodes: List[Dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for raw_node in raw_nodes:
+            if not isinstance(raw_node, dict):
+                raise ClusterError("each cluster spec node must be an object")
+            node_name = raw_node.get("name")
+            if not isinstance(node_name, str) or not node_name.strip():
+                raise ClusterError("each cluster spec node must have a non-empty name")
+            if node_name in seen_names:
+                raise ClusterError(f"duplicate node name {node_name!r} in cluster spec")
+            seen_names.add(node_name)
+
+            node = {k: v for k, v in raw_node.items() if v is not None}
+            if base_dir:
+                if isinstance(node.get("image"), str):
+                    node["image"] = _rebase_oci_image_ref(node["image"], base_dir)
+                if isinstance(node.get("build"), dict):
+                    build_copy = dict(node["build"])
+                    if isinstance(build_copy.get("context"), str):
+                        build_copy["context"] = _rebase_relative_path(
+                            build_copy["context"], base_dir
+                        )
+                    node["build"] = build_copy
+                if isinstance(node.get("root"), str):
+                    node["root"] = _rebase_relative_path(node["root"], base_dir)
+                if isinstance(node.get("disk_image"), str):
+                    node["disk_image"] = _rebase_relative_path(
+                        node["disk_image"], base_dir
+                    )
+            staged_nodes.append(node)
+
+        staged_name = (
+            spec["name"]
+            if isinstance(spec.get("name"), str) and spec["name"].strip()
+            else self.name
+        )
+        staged_mem_mib = (
+            int(spec["mem_mib"]) if spec.get("mem_mib") is not None else self._mem_mib
+        )
+        staged_cores = (
+            int(spec["cores"]) if spec.get("cores") is not None else self._cores
+        )
+        staged_stop_when = (
+            str(spec["stop_when"])
+            if spec.get("stop_when") is not None
+            else self._stop_when
+        )
+        staged_max_virtual_ms = (
+            int(spec["max_virtual_ms"])
+            if spec.get("max_virtual_ms") is not None
+            else self._max_virtual_ms
+        )
+        staged_slice_us = (
+            int(spec["slice_us"])
+            if spec.get("slice_us") is not None
+            else self._slice_us
+        )
+        staged_packages = (
+            list(spec["packages"])
+            if isinstance(spec.get("packages"), list)
+            else list(self._packages)
+        )
+        staged_faults = (
+            list(spec["faults"])
+            if isinstance(spec.get("faults"), list)
+            else list(self._faults)
+        )
+        staged_nemesis = (
+            spec["nemesis"] if spec.get("nemesis") is not None else self._nemesis
+        )
+
+        staged_network = dict(self._network)
+        staged_links = list(self._links)
+        raw_network = spec.get("network")
+        if isinstance(raw_network, dict):
+            if raw_network.get("subnet") is not None:
+                staged_network["subnet"] = raw_network["subnet"]
+            if raw_network.get("latency_us") is not None:
+                staged_network.pop("latency_ms", None)
+                staged_network["latency_us"] = int(raw_network["latency_us"])
+            elif raw_network.get("latency_ms") is not None:
+                staged_network.pop("latency_us", None)
+                staged_network["latency_ms"] = int(raw_network["latency_ms"])
+            if raw_network.get("jitter_us") is not None:
+                staged_network.pop("jitter_ms", None)
+                staged_network["jitter_us"] = int(raw_network["jitter_us"])
+            elif raw_network.get("jitter_ms") is not None:
+                staged_network.pop("jitter_us", None)
+                staged_network["jitter_ms"] = int(raw_network["jitter_ms"])
+            if raw_network.get("drop_ppm") is not None:
+                staged_network["drop_ppm"] = int(raw_network["drop_ppm"])
+            if raw_network.get("duplicate_ppm") is not None:
+                staged_network["duplicate_ppm"] = int(raw_network["duplicate_ppm"])
+            if isinstance(raw_network.get("links"), list):
+                staged_links = [dict(link) for link in raw_network["links"]]
+
+        # Infallible commit after all validation and path rebasing succeed.
+        self.name = staged_name
+        self._mem_mib = staged_mem_mib
+        self._cores = staged_cores
+        self._stop_when = staged_stop_when
+        self._max_virtual_ms = staged_max_virtual_ms
+        self._slice_us = staged_slice_us
+        self._packages = staged_packages
+        self._faults = staged_faults
+        self._nemesis = staged_nemesis
+        self._network = staged_network
+        self._links = staged_links
+        self._nodes = staged_nodes
+        return {node["name"]: NodeHandle(self, node["name"]) for node in staged_nodes}
+
+    async def load_compose(
+        self,
+        path: Union[str, os.PathLike[str]],
+    ) -> Dict[str, NodeHandle]:
+        """Loads a `docker-compose.yml` / `compose.yaml` topology into this
+        unstarted cluster using the server's authoritative Compose parser.
+
+        Returns a ``{service_name: NodeHandle}`` mapping for all loaded nodes.
+        """
+        if self._started:
+            raise ClusterError("cannot load_compose() after cluster has started")
+        host_path = self._host_path(path)
+        conv = await self.from_compose(path)
+        return self._apply_spec(
+            conv.get("spec"),
+            base_dir=os.path.dirname(host_path),
+        )
 
     async def ls(self) -> List[Dict[str, Any]]:
         resp = await self._grpc.invoke(

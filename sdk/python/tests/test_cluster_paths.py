@@ -372,6 +372,103 @@ class ExploreSitesFromPathTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.add_node("bad_empty", build="")
 
+    def test_load_compose_rebases_paths_and_is_transactional(self) -> None:
+        cwd = os.getcwd()
+        spec_to_return = {
+            "name": "compose-demo",
+            "mem_mib": 512,
+            "cores": 2,
+            "stop_when": "driver",
+            "max_virtual_ms": 120000,
+            "slice_us": 250,
+            "packages": [],
+            "network": {
+                "subnet": "10.9.0.0/24",
+                "latency_us": 500,
+                "jitter_us": 100,
+                "links": [{"from": "app", "to": "db", "latency_ms": 2}],
+            },
+            "faults": [],
+            "nodes": [
+                {
+                    "name": "db",
+                    "image": "postgres:18-alpine",
+                    "role": "service",
+                    "disk_image": "./db.ext4",
+                },
+                {
+                    "name": "app",
+                    "image": "oci-archive:./app.tar",
+                    "build": {"context": "./ctx", "dockerfile": "Dockerfile"},
+                    "root": "./rootfs.erofs",
+                    "role": "driver",
+                },
+            ],
+        }
+
+        class _FakeStub:
+            def __init__(self, payload):
+                self._payload = payload
+
+            async def FromCompose(self, req):
+                return SimpleNamespace(json=json.dumps(self._payload))
+
+        class _FakeGrpc:
+            def __init__(self, local: bool, payload) -> None:
+                self.is_local_target = local
+                self._payload = payload
+
+            async def invoke(self, fn):
+                return await fn(_FakeStub(self._payload))
+
+        for is_local in (True, False):
+            c = self.cluster_mod.Cluster("initial")
+            c._grpc = _FakeGrpc(is_local, {"spec": spec_to_return, "out_path": None})
+            nodes = asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+            self.assertEqual(set(nodes.keys()), {"db", "app"})
+            self.assertEqual(c.name, "compose-demo")
+            self.assertEqual(c._mem_mib, 512)
+            self.assertEqual(c._cores, 2)
+            self.assertEqual(c._max_virtual_ms, 120000)
+            self.assertEqual(c._slice_us, 250)
+            self.assertEqual(c._network["subnet"], "10.9.0.0/24")
+            self.assertEqual(c._network["latency_us"], 500)
+            self.assertNotIn("latency_ms", c._network)
+            self.assertEqual(c._links, [{"from": "app", "to": "db", "latency_ms": 2}])
+
+            expected_base = (
+                os.path.join(cwd, "examples/stack") if is_local else "examples/stack"
+            )
+            self.assertEqual(c._nodes[0]["image"], "postgres:18-alpine")
+            self.assertEqual(
+                c._nodes[0]["disk_image"], os.path.join(expected_base, "db.ext4")
+            )
+            self.assertEqual(
+                c._nodes[1]["image"],
+                f"oci-archive:{os.path.join(expected_base, 'app.tar')}",
+            )
+            self.assertEqual(
+                c._nodes[1]["build"]["context"], os.path.join(expected_base, "ctx")
+            )
+            self.assertEqual(
+                c._nodes[1]["root"], os.path.join(expected_base, "rootfs.erofs")
+            )
+
+            # Transactional failure: invalid spec leaves live cluster state untouched.
+            c._grpc = _FakeGrpc(
+                is_local,
+                {"spec": {"name": "corrupt", "nodes": [{"name": ""}]}, "out_path": None},
+            )
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+            self.assertEqual(c.name, "compose-demo")
+            self.assertEqual(len(c._nodes), 2)
+
+            # Refuses load_compose after start().
+            c._started = True
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                asyncio.run(c.load_compose("examples/stack/compose.yaml"))
+
 
 if __name__ == "__main__":
     unittest.main()

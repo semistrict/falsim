@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """3-VM PostgreSQL + Umami (Next.js + Prisma) + Playwright snapshot-after-login demo.
 
-Demonstrates booting a real 3-tier web stack across 3 separate Falsims:
-  - `db`      (10.0.0.1): PostgreSQL 18
-  - `app`     (10.0.0.2): Umami 3.5.0 (production Next.js + Prisma 7 standalone server)
-  - `browser` (10.0.0.3): Playwright + headless Chromium
+Loads the 3-tier web stack directly from
+`examples/cluster/umami_playwright/compose.yaml` using official multi-arch OCI
+images (no Nix or manual EROFS builds required on Linux KVM or macOS HVF):
+  - `db`:      `postgres:18-alpine`
+  - `app`:     `ghcr.io/umami-software/umami:postgresql-latest`
+  - `browser`: built from `examples/cluster/umami_playwright/browser/Dockerfile`
+               (`mcr.microsoft.com/playwright/python:v1.58.0-noble` +
+               `playwright==1.58.0` + `labwc` + `seatd` for Wayland capture)
 
 Workflow:
-  1. Boots Postgres, runs Prisma migrations + boots Next.js, launches Chromium,
-     and performs a real UI login (`admin` / `umami`).
+  1. Boots Postgres, runs Umami's Prisma migrations + Next.js server, launches
+     Chromium, and performs a real UI login (`admin` / `umami`).
   2. Captures ONE whole-cluster snapshot (`c.snapshot("logged-in")`) across all
      3 VMs + the virtual L2 switch while Chromium is already logged in on the
      authenticated dashboard.
-  3. Runs 5 completely isolated Playwright E2E tests from that exact same snapshot
-     using in-place dirty-page rollback (`c.restore("logged-in")`) + deterministic
-     console input dispatch (`browser.send_input("<test>\n")`), including a live
-     `app <-> db` network partition + recovery test - with zero DB truncation
-     scripts, zero re-login, and zero Chromium restarts!
+  3. Runs 5 isolated Playwright E2E tests from that exact same snapshot using
+     in-place dirty-page rollback (`c.restore("logged-in")`) + barrier dispatch
+     (`browser.release("dispatch", spec)`), including a live `app <-> db`
+     network partition + recovery test - with zero DB truncation scripts, zero
+     re-login, and zero Chromium restarts.
 
-Supports either Nix (`nixpkgs#postgresql`, `nixpkgs#umami`, etc.) or prebuilt
-EROFS images via `FALSIM_POSTGRES_EROFS`, `FALSIM_UMAMI_EROFS`, and
-`FALSIM_PLAYWRIGHT_EROFS` (for non-Nix macOS Apple Silicon HVF runs).
+Pass `--parallel` (or `FALSIM_PARALLEL_SPECS=1`) to save the logged-in snapshot
+and fan out all 5 tests across parallel 3-VM clusters via `Cluster.fan_out`.
 """
 
 import asyncio
@@ -34,38 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk" / "python"))
 
 from falsim import Cluster
 
-RUNNER_SCRIPT = Path(__file__).with_name("umami_playwright_runner.py").read_text(
-    encoding="utf-8"
-)
-
-DB_START_CMD = """\
-set -eu
-for d in /nix/store/*-postgresql-*/bin; do
-  if [ -x "$d/initdb" ]; then
-    PATH="$d:$PATH"
-    break
-  fi
-done
-mkdir -p /tmp/pgdata /tmp/pgrun
-initdb -D /tmp/pgdata -U postgres --auth=trust >/dev/null
-printf "listen_addresses = '0.0.0.0'\nport = 5432\nunix_socket_directories = '/tmp/pgrun'\nfsync = off\nsynchronous_commit = off\n" >> /tmp/pgdata/postgresql.conf
-printf "host all all 0.0.0.0/0 trust\n" >> /tmp/pgdata/pg_hba.conf
-pg_ctl -D /tmp/pgdata -l /tmp/pg.log -o "-k /tmp/pgrun" start
-psql -h /tmp/pgrun -U postgres -c "CREATE USER umami WITH PASSWORD 'umami' SUPERUSER;"
-psql -h /tmp/pgrun -U postgres -c "CREATE DATABASE umami OWNER umami;"
-echo PG_READY
-pg_ctl -D /tmp/pgdata stop >/dev/null
-exec postgres -D /tmp/pgdata -k /tmp/pgrun
-"""
-
-APP_START_CMD = """\
-set -eu
-until (nc -z 10.0.0.1 5432 2>/dev/null || bash -c 'exec 3<>/dev/tcp/10.0.0.1/5432' 2>/dev/null); do
-  sleep 0.25
-done
-echo DB_PORT_OPEN
-exec umami-server
-"""
+COMPOSE_PATH = Path(__file__).with_name("umami_playwright") / "compose.yaml"
 
 SPECS = [
     "create_website",
@@ -103,99 +75,22 @@ async def run_one_spec(cluster: Cluster, spec: str) -> dict:
 
 
 async def main() -> None:
-    pg_erofs = os.environ.get("FALSIM_POSTGRES_EROFS")
-    umami_erofs = os.environ.get("FALSIM_UMAMI_EROFS")
-    pw_erofs = os.environ.get("FALSIM_PLAYWRIGHT_EROFS")
-    display = os.environ.get("FALSIM_DISPLAY", "1") not in ("0", "false", "no", "off")
     parallel_specs = "--parallel" in sys.argv or os.environ.get(
         "FALSIM_PARALLEL_SPECS", "0"
     ) in ("1", "true", "yes", "on")
 
     t0 = time.perf_counter()
-    async with Cluster(
-        "umami-nextjs-playwright-3vm",
-        latency_ms=1,
-        jitter_us=100,
-        mem_mib=512,
-        stop_when="driver",
-        max_virtual_ms=300_000,
-        slice_us=250,
-    ) as c:
-        db_kwargs = (
-            {"root": pg_erofs} if pg_erofs else {"packages": ["nixpkgs#postgresql"]}
-        )
-        db = c.add_node(
-            "db",
-            ["/bin/sh", "-c", DB_START_CMD],
-            ip="10.0.0.1",
-            role="service",
-            uid=70,
-            gid=70,
-            mem_mib=512,
-            **db_kwargs,
-        )
-
-        app_kwargs = (
-            {"root": umami_erofs} if umami_erofs else {"packages": ["nixpkgs#umami"]}
-        )
-        app = c.add_node(
-            "app",
-            ["/bin/sh", "-c", APP_START_CMD],
-            ip="10.0.0.2",
-            role="service",
-            mem_mib=1024,
-            env=[
-                "DATABASE_URL=postgresql://umami:umami@10.0.0.1:5432/umami",
-                "APP_SECRET=falsim-deterministic-secret-0123456789",
-                "HOSTNAME=0.0.0.0",
-                "PORT=3000",
-                "HOME=/tmp",
-            ],
-            **app_kwargs,
-        )
-
-        pw_pkgs = [
-            "nixpkgs#python3Packages.playwright",
-            "nixpkgs#playwright-driver.browsers-chromium",
-        ]
-        if display:
-            pw_pkgs.extend(
-                [
-                    "nixpkgs#labwc",
-                    "nixpkgs#seatd",
-                    "nixpkgs#dejavu_fonts",
-                    "nixpkgs#fontconfig",
-                ]
-            )
-        pw_kwargs = {"root": pw_erofs} if pw_erofs else {"packages": pw_pkgs}
-        pw_env = [
-            "UMAMI_URL=http://10.0.0.2:3000",
-            "HOME=/tmp",
-            "XDG_CACHE_HOME=/tmp/cache",
-            "XDG_CONFIG_HOME=/tmp/config",
-        ]
-        if pw_erofs:
-            pw_env.append("PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers")
-        browser = c.add_node(
-            "browser",
-            ["python3", "-u", "/build/runner.py"],
-            ip="10.0.0.3",
-            role="driver",
-            mem_mib=1536,
-            display=display,
-            display_width=1280 if display else None,
-            display_height=720 if display else None,
-            env=pw_env,
-            files={"/build/runner.py": RUNNER_SCRIPT},
-            **pw_kwargs,
-        )
+    async with Cluster() as c:
+        nodes = await c.load_compose(COMPOSE_PATH)
+        db = nodes["db"]
+        app = nodes["app"]
+        browser = nodes["browser"]
 
         await c.start()
         try:
             await browser.wait_signal("dispatch", barrier=True, timeout_ms=180_000)
             t_boot = time.perf_counter()
 
-            # Snapshot the entire 3-VM stack once while Chromium is already logged in!
             t_snap0 = time.perf_counter()
             snap = await c.snapshot("logged-in")
             t_snap = time.perf_counter() - t_snap0
@@ -211,8 +106,6 @@ async def main() -> None:
                     t_save0 = time.perf_counter()
                     await c.save_snapshot(snap_path, name=snap)
                     t_save = time.perf_counter() - t_save0
-                    # Close the setup cluster before fanning out N parallel clusters so
-                    # all host cores and memory go directly to the parallel workers.
                     await c.close()
 
                     t_fan0 = time.perf_counter()
