@@ -894,6 +894,11 @@ pub struct Config {
     /// legacy recordings replay with their original feature negotiation.
     #[serde(default)]
     pub virtio_fast_path: bool,
+    /// Reuse a per-node post-boot pre-mount snapshot on `FaultKind::Restart`
+    /// instead of cold-booting Linux from entry point 0. Defaults to `false`
+    /// so legacy recordings replay with their original cold-boot restarts.
+    #[serde(default)]
+    pub fast_restart: bool,
     /// Optional read-only block-backed root filesystem path or `nbd+unix://`
     /// URI exposed via the dedicated read-only root `virtio-blk` device
     /// (`VIRTIO_BLK_F_RO`, serial `"falsim-root"`). Mutually exclusive with
@@ -2105,6 +2110,7 @@ impl Machine {
             self.checkpoints.since.insert(p as u32);
             self.dev.keyframe_dirty_pages.insert(p);
         }
+        self.checkpoints.dirty_log_synced = false;
         self.dirty_log = DirtyLog::On;
         self.dev.dirty_log_enabled = true;
         Ok(true)
@@ -2208,9 +2214,12 @@ impl Machine {
     fn read_kvm_dirty_log(&mut self, clear_after_read: bool) -> Result<Vec<usize>> {
         let manual = self.manual_dirty_log.enabled;
         let do_clear = clear_after_read && manual;
-        let mut staged: Vec<(u32, usize, Vec<u64>, Vec<usize>)> =
-            Vec::with_capacity(self.static_ram_slots.len() + self.dax_slots.len());
-        let mut non_manual_consumed: Vec<usize> = Vec::new();
+        let mut staged: Vec<(u32, usize, Vec<u64>, Vec<usize>)> = if do_clear {
+            Vec::with_capacity(self.static_ram_slots.len() + self.dax_slots.len())
+        } else {
+            Vec::new()
+        };
+        let mut pages: Vec<usize> = Vec::new();
         let mut non_manual_read_any = false;
 
         // Phase 1: read every slot's dirty bitmap before clearing any slot in
@@ -2225,15 +2234,17 @@ impl Machine {
             {
                 Ok(dirty) => {
                     let first = (start / PAGE_SIZE as u64) as usize;
-                    let slot_pages: Vec<usize> = (0..len as usize / PAGE_SIZE)
-                        .filter(|&i| dirty[i / 64] & (1 << (i % 64)) != 0)
-                        .map(|i| first + i)
-                        .collect();
-                    if !manual {
-                        non_manual_read_any = true;
-                        non_manual_consumed.extend(&slot_pages);
+                    let num_pages = len as usize / PAGE_SIZE;
+                    if do_clear {
+                        let mut slot_pages = Vec::new();
+                        kvm_dirty::collect_dirty_pages_4k(&dirty, num_pages, first, &mut slot_pages);
+                        staged.push((slot, len as usize, dirty, slot_pages));
+                    } else {
+                        kvm_dirty::collect_dirty_pages_4k(&dirty, num_pages, first, &mut pages);
+                        if !manual {
+                            non_manual_read_any = true;
+                        }
                     }
-                    staged.push((slot, len as usize, dirty, slot_pages));
                 }
                 Err(err) => {
                     phase1_err = Some(err);
@@ -2256,15 +2267,22 @@ impl Machine {
                 {
                     Ok(dirty) => {
                         let first = ((cov.addr + ds.foffset) / PAGE_SIZE as u64) as usize;
-                        let slot_pages: Vec<usize> = (0..ds.len as usize / PAGE_SIZE)
-                            .filter(|&i| dirty[i / 64] & (1 << (i % 64)) != 0)
-                            .map(|i| first + i)
-                            .collect();
-                        if !manual {
-                            non_manual_read_any = true;
-                            non_manual_consumed.extend(&slot_pages);
+                        let num_pages = ds.len as usize / PAGE_SIZE;
+                        if do_clear {
+                            let mut slot_pages = Vec::new();
+                            kvm_dirty::collect_dirty_pages_4k(
+                                &dirty,
+                                num_pages,
+                                first,
+                                &mut slot_pages,
+                            );
+                            staged.push((ds.slot, ds.len as usize, dirty, slot_pages));
+                        } else {
+                            kvm_dirty::collect_dirty_pages_4k(&dirty, num_pages, first, &mut pages);
+                            if !manual {
+                                non_manual_read_any = true;
+                            }
                         }
-                        staged.push((ds.slot, ds.len as usize, dirty, slot_pages));
                     }
                     Err(err) => {
                         phase1_err = Some(err);
@@ -2275,7 +2293,7 @@ impl Machine {
         }
         if let Some(err) = phase1_err {
             if !manual && non_manual_read_any {
-                self.retain_drained_dirty_pages(&non_manual_consumed);
+                self.retain_drained_dirty_pages(&pages);
                 if let Some(shadow) = &self.shadow
                     && let Err(shadow_err) = shadow.dirty_log_read(&self.vm, &self.dev.ram)
                 {
@@ -2316,7 +2334,7 @@ impl Machine {
             && let Err(shadow_err) = shadow.dirty_log_read(&self.vm, &self.dev.ram)
         {
             if !manual {
-                self.retain_drained_dirty_pages(&non_manual_consumed);
+                self.retain_drained_dirty_pages(&pages);
             } else {
                 self.retain_drained_dirty_pages(&cleared_pages);
             }
@@ -2335,10 +2353,12 @@ impl Machine {
             return Err(err);
         }
 
-        let total: usize = staged.iter().map(|(_, _, _, p)| p.len()).sum();
-        let mut pages = Vec::with_capacity(total);
-        for (_, _, _, slot_pages) in staged {
-            pages.extend(slot_pages);
+        if do_clear {
+            let total: usize = staged.iter().map(|(_, _, _, p)| p.len()).sum();
+            pages.reserve(total);
+            for (_, _, _, slot_pages) in staged {
+                pages.extend(slot_pages);
+            }
         }
         Ok(pages)
     }
@@ -4179,7 +4199,7 @@ impl Machine {
     /// Records why in the shared page and sends the monitor's interrupt as
     /// an MSI to the one local APIC. False when the guest has no shared page
     /// yet or its APIC is not accepting interrupts.
-    fn inject(&mut self, reasons: u32) -> Result<bool> {
+    pub(crate) fn inject(&mut self, reasons: u32) -> Result<bool> {
         let Some(shared) = self.dev.shared else {
             return Ok(false);
         };
@@ -5954,6 +5974,7 @@ mod machine_tests {
             virtio_devices_v2: false,
             fast_cluster_exits: false,
             virtio_fast_path: false,
+            fast_restart: false,
             root_blk: None,
             root_blk_hash: None,
         }

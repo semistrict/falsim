@@ -376,6 +376,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         echo: false,
         wall_timeout: Some(Duration::from_secs(60)),
         parent: None,
+        fast_restart: None,
     };
     let prepared_pmem =
         prepare_cluster(&home_pmem, &guest, &spec_pmem, &tmp.0, &spec_pmem_json, &opts)

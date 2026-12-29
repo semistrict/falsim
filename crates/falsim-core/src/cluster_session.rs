@@ -4158,6 +4158,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
             virtio_devices_v2: true,
             fast_cluster_exits: false,
             virtio_fast_path: false,
+            fast_restart: false,
             root_blk: false,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),

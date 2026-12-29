@@ -194,6 +194,7 @@ impl SpecExt for Spec {
             virtio_devices_v2: self.virtio_devices,
             fast_cluster_exits: false,
             virtio_fast_path: false,
+            fast_restart: false,
             root_blk,
             root_blk_hash,
         })

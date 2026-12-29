@@ -1178,6 +1178,7 @@ fn handle_worker_op(
                 echo: p.echo,
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
                 parent: None,
+                fast_restart: None,
             };
 
             if session.is_some() {
@@ -1971,6 +1972,7 @@ fn handle_worker_op(
                 echo: p.echo,
                 wall_timeout: p.wall_timeout_ms.map(Duration::from_millis),
                 parent: None,
+                fast_restart: None,
             };
             let prepared = prepare_cluster(
                 &defaults.home,
