@@ -79,6 +79,7 @@ the site's name, and an active site fires on a quarter of its calls, or on
 | Rust     | `falsim_sdk::probe!("id")`  | `falsim_sdk::buggify!("id")`, `buggify!("id", p)`       |
 | Go       | `falsim.Probe("id")`        | `falsim.Buggify("id")`, `falsim.BuggifyWithProb("id", p)` |
 | Python   | `falsim.guest.probe("id")`  | `falsim.guest.buggify("id", p=None)`                    |
+| TypeScript | `probe("id")` (`falsim/guest`) | `buggify("id")`, `buggify("id", p)` (`falsim/guest`) |
 
 C and Rust also keep each site's kind and name in the binary's
 `falsim_sites` section, so a host can list a program's sites, the ones no
@@ -138,7 +139,7 @@ bit-for-bit deterministic under `CompareMachine::Every` replay.
 
 For a complete runnable example that attaches `fentry` hooks to detect an
 `O_DIRECT` page-cache violation under `falsim cluster explore`, see
-[`examples/cluster/ebpf_direct_io`](../examples/cluster/ebpf_direct_io/README.md).
+[`examples/ebpf-direct-io`](../examples/ebpf-direct-io/README.md).
 
 ### Edge coverage
 
@@ -361,6 +362,7 @@ license. Install it from this repository, or copy the file into your own.
 | Rust     | `falsim-sdk = { git = "https://github.com/semistrict/falsim" }`                  | `falsim_sdk::always!(cond, "id", "fmt", ...)`                      |
 | Go       | `go get github.com/semistrict/falsim/sdk/go`                                     | `falsim.Always(cond, "id", "fmt", ...)`, `falsim.Track(t)`         |
 | Python   | `pip install "git+https://github.com/semistrict/falsim#subdirectory=sdk/python"` | `falsim_sdk.always(cond, "id")`; the pytest plugin loads by itself |
+| TypeScript | `npm install falsim` (in-guest: `falsim/guest`, host: `falsim`)                | `always(cond, "id")`, `probe("id")`, `defineWorkload(...)`         |
 | Java     | copy [`java/dev/falsim/sdk`](java/dev/falsim/sdk)                            | `Falsim.always(cond, "id")`, `@ExtendWith(FalsimExtension.class)`  |
 | Shell    | copy [`sh/falsim.sh`](sh/falsim.sh)                                              | `falsim_always id "message" test "$x" -eq 3`                       |
 
@@ -381,3 +383,52 @@ falsim-sdk 1 test-end pass|fail|skip <name>
 
 A message and a test's name are the rest of the line. The device keeps a
 write of up to 4096 bytes as one line.
+
+## TypeScript SDK and Declarative Workloads
+
+The `falsim` npm package (built from the pnpm monorepo packages under `sdk/ts/guest`
+and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
+
+- **`falsim/guest`** (zero third-party runtime dependencies): `/dev/falsim`
+  assertions and schedule points (`always`, `sometimes`, `unreachable`, `point`,
+  `testBegin`, `testEnd`, `guestTest`), `/dev/falsim-cov` probes and BUGGIFY
+  (`probe`, `probeMax`, `probeMin`, `stateTag`, `stateClear`, `buggify`,
+  `nodeIncarnation`), `http://falsim` control-plane calls (`meta`, `signal`,
+  `barrier`, `GuestClient`), and privileged driver-node cluster control +
+  whole-cluster Unix-`fork()`-style CoW branching (`sim.network.*`,
+  `sim.node(...)`, `sim.status()`, `sim.report(...)`, `sim.fork(branches)`).
+  All device calls no-op safely outside Falsim, and `/sim/*` + `/fork` return
+  `403 Forbidden` for `role = "service"` nodes.
+- **`falsim`** (host orchestrator and declarative workload DSL): `defineWorkload`,
+  `defineNode`, `defineCompose`, `defineNemesis`, `defineDiskFaults`,
+  `defineBranch`, `Cluster` / `Simulation` (including `runForkTree`),
+  `NodeHandle`, `SnapshotHandle`, `CheckpointHandle`, zero-port `inspect`
+  (`TunnelConnection` + `LocalTcpProxy`), `runs`, `hid`, and `HotbedBackend`.
+- **`falsim/vitest`**, **`falsim/vite`**, and **`falsim/playwright`**:
+  first-principles Vitest test fixtures with file-scoped `ready()` warmup and
+  VM snapshotting, `runFalsimForkSuite(...)` for guest-driven `sim.fork(...)`
+  suites (such as vanilla `@playwright/test` running inside the cluster with
+  zero CDP tunneling), opt-in persistent on-disk snapshot caching (`cache: true`),
+  automatic in-place `restore()` for sequential tests and CoW `fork()` for
+  `test.concurrent(...)`, hierarchical `.snapshot(name, setup)` derivation,
+  snapshot-backed `fast-check` property testing (`test.prop(...)`),
+  coverage-guided exploration (`test.explore(...)`), direct `.yaml` Compose
+  imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port historical
+  inspection CDP connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).
+
+Declare single-node, multi-node, or Docker Compose workloads and run them
+directly via the CLI or Vitest:
+
+```sh
+# Generate a typed .d.yaml.ts declaration for direct `import compose from "./compose.yaml"`
+npx falsim codegen examples/umami-playwright/compose.yaml
+
+# Run a declarative TypeScript workload
+npx falsim run examples/umami-playwright/index.ts
+
+# Run snapshot-backed Vitest suites (sequential restores, parallel forks, and fast-check properties)
+vp test run examples/seeded-users/index.test.ts
+
+# Run coverage-guided exploration on a declarative workload
+npx falsim explore examples/probe-maze/index.ts --mode guided --branches 2000
+```

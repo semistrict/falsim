@@ -280,17 +280,28 @@ export function listWorkspaceSpecs(): WorkspaceSpecEntry[] {
     }
   }
 
-  // 3. Examples in examples/cluster/
-  const examplesDir = path.join(paths.repoRoot, "examples", "cluster");
+  // 3. Examples in examples/
+  const examplesDir = path.join(paths.repoRoot, "examples");
   if (fs.existsSync(examplesDir)) {
     for (const file of fs.readdirSync(examplesDir).sort()) {
+      const full = path.join(examplesDir, file);
       if (file.endsWith(".json") || file.endsWith(".yml") || file.endsWith(".yaml")) {
         entries.push({
           name: file,
-          path: path.join(examplesDir, file),
+          path: full,
           kind: file.endsWith(".json") ? "json" : "compose",
           source: "example",
         });
+      } else if (fs.statSync(full).isDirectory()) {
+        const compose = path.join(full, "compose.yaml");
+        if (fs.existsSync(compose)) {
+          entries.push({
+            name: `${file}/compose.yaml`,
+            path: compose,
+            kind: "compose",
+            source: "example",
+          });
+        }
       }
     }
   }

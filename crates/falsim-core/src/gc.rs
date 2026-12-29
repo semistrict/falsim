@@ -1694,6 +1694,8 @@ mod tests {
             consumed_signals: BTreeSet::new(),
             cluster_ns: 2000,
             cluster_step: 20,
+            guest_reports_json: None,
+            pending_guest_fork: Vec::new(),
         };
         let encode_v4 = |snap: &crate::cluster_session::SavedClusterSnapshot| {
             let mut out = crate::cluster_session::SAVED_SNAP_MAGIC.to_vec();

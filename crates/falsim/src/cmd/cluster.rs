@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use falsim_core::cluster::{
     ClusterPruneFilter, ClusterRun, ClusterRunOptions, ClusterVerdictFilter, VideoExportOptions,
-    format_net_event, node_index_map, parse_prune_duration, parse_spec_file, prepare_cluster,
+    format_net_event, node_index_map, parse_prune_duration, parse_spec_file,
     prune_clusters, pull_targets,
 };
 use falsim_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
@@ -197,9 +197,18 @@ pub(crate) struct ClusterRunArgs {
     /// Suppress live node stdout/stderr echo.
     #[arg(long, short)]
     pub(crate) quiet: bool,
-    /// Print the cluster manifest as JSON on stdout.
+    /// Print the cluster manifest (or fork report) as JSON on stdout.
     #[arg(long)]
     pub(crate) json: bool,
+    /// Optional host directory for opt-in pre-fork `.rwcsnap` disk caching.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) fork_cache_dir: Option<PathBuf>,
+    /// Optional content-addressed cache key for `--fork-cache-dir`.
+    #[arg(long, value_name = "KEY")]
+    pub(crate) fork_cache_key: Option<String>,
+    /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
+    #[arg(long, value_name = "N")]
+    pub(crate) fork_workers: Option<usize>,
     #[command(flatten)]
     pub(crate) common: ClusterCommonArgs,
 }
@@ -2287,7 +2296,6 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let spec_source = std::fs::read_to_string(&args.spec)?;
     let keyframes = if args.no_keyframes {
         Keyframes::Skip
     } else {
@@ -2295,15 +2303,73 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     };
     let echo = !args.quiet && !args.json;
     let opts = build_options(home, &guest, &args.common, keyframes, echo)?;
-    let prepared = prepare_cluster(home, &guest, &spec_file, &spec_dir, &spec_source, &opts)?;
-    let run = ClusterRun::record(home, &prepared, keyframes, echo, opts.wall_timeout)?;
+    let fork_opts = falsim_core::guest_control::ForkRunOptions {
+        cache_dir: args.fork_cache_dir.clone(),
+        cache_key: args.fork_cache_key.clone(),
+        branches_override: None,
+        max_workers: args.fork_workers,
+        max_depth: falsim_core::guest_control::DEFAULT_MAX_FORK_DEPTH,
+        timeout_ns: None,
+        wall_timeout: opts.wall_timeout,
+        keyframes,
+        echo,
+    };
+
+    let report = if let Some(cached) =
+        falsim_core::guest_control::try_run_fork_tree_from_cache(home, &fork_opts)?
+    {
+        cached
+    } else {
+        let session = falsim_core::cluster_session::ClusterSession::start(
+            home.clone(),
+            &guest,
+            &spec_file,
+            &spec_dir,
+            &opts,
+        )?;
+        falsim_core::guest_control::run_fork_tree(session, &fork_opts)?
+    };
+
+    if report.branches.is_empty()
+        && let Some(run) = report.root_run
+    {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&run.manifest)?);
+        } else {
+            print_cluster_summary(home, &run);
+        }
+        if run.manifest.verdict.failed() {
+            return Ok(ExitCode::from(exit::DIFFERS));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&run.manifest)?);
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        print_cluster_summary(home, &run);
+        println!(
+            "fork run {} ({}/{} passed, cache_hit={}, {:.2}s)",
+            report.verdict,
+            report.passed_leaves,
+            report.total_leaves,
+            report.cache_hit,
+            report.wall_ms as f64 / 1000.0,
+        );
+        for b in &report.branches {
+            println!(
+                "  [{}] {} -> {} ({:.2}s){}",
+                b.index,
+                b.branch,
+                b.verdict,
+                b.wall_ms as f64 / 1000.0,
+                b.error
+                    .as_deref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default(),
+            );
+        }
     }
-    if run.manifest.verdict.failed() {
+    if report.verdict != "passed" {
         return Ok(ExitCode::from(exit::DIFFERS));
     }
     Ok(ExitCode::SUCCESS)

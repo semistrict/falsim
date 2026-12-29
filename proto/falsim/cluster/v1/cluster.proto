@@ -20,6 +20,7 @@ service ClusterService {
   rpc Release(ReleaseRequest) returns (ReleaseResponse);
   rpc Signals(SignalsRequest) returns (JsonResponse);
   rpc WaitExit(WaitExitRequest) returns (JsonResponse);
+  rpc RunForkTree(RunForkTreeRequest) returns (JsonResponse);
   rpc Finish(FinishRequest) returns (JsonResponse);
 
   // Network topology & fault injection.
@@ -211,6 +212,24 @@ message WaitExitRequest {
   optional uint64 timeout_ms = 2;
   optional uint64 wall_timeout_ms = 3;
   bool detect_deadlock = 4;
+}
+
+message RunForkTreeRequest {
+  // Optional JSON-encoded StartRequest params when starting a fresh cluster
+  // directly inside RunForkTree (enables skipping root boot on disk cache hit).
+  optional string start_params_json = 1;
+  // Optional host directory for opt-in pre-fork `.rwcsnap` disk caching.
+  optional string cache_dir = 2;
+  // Optional content-addressed cache key computed by the host caller.
+  optional string cache_key = 3;
+  // Optional JSON array overriding which branches to run from a cached fork.
+  optional string branches_override_json = 4;
+  optional uint32 max_workers = 5;
+  optional uint32 max_depth = 6;
+  optional uint64 timeout_ms = 7;
+  optional uint64 wall_timeout_ms = 8;
+  optional bool keyframes = 9;
+  optional bool echo = 10;
 }
 
 message PartitionRequest {
@@ -429,6 +448,9 @@ message RunSpecRequest {
   optional bool keyframes = 10;
   bool echo = 11;
   optional uint64 wall_timeout_ms = 12;
+  optional string fork_cache_dir = 13;
+  optional string fork_cache_key = 14;
+  optional uint32 fork_workers = 15;
 }
 
 message RemoveClustersRequest {

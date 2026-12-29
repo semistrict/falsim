@@ -17,7 +17,6 @@
     "ui/src/server/pcap-parser.ts"
   ],
   "no-embedded-source": {
-    "examples/cluster/disk_power_loss.py": 1,
     "sdk/python/tests/test_cluster_paths.py": 1,
     "sdk/python/tests/test_hotbed_backend.py": 1,
     "tests/preempt-bench.sh": 1,

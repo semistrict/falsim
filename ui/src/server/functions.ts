@@ -188,6 +188,9 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
       buggify?: boolean;
       keyframes?: boolean;
       wallTimeoutSecs?: number | null;
+      forkWorkers?: number | null;
+      forkCacheDir?: string | null;
+      forkCacheKey?: string | null;
     }) => d,
   )
   .handler(async ({ data }) => {
@@ -235,6 +238,15 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
     if (data.cores && data.cores > 0) req.cores = data.cores;
     if (data.wallTimeoutSecs && data.wallTimeoutSecs > 0) {
       req.wall_timeout_ms = data.wallTimeoutSecs * 1000;
+    }
+    if (data.forkWorkers && data.forkWorkers > 0) {
+      req.fork_workers = Math.trunc(data.forkWorkers);
+    }
+    if (data.forkCacheDir && data.forkCacheDir.trim()) {
+      req.fork_cache_dir = data.forkCacheDir.trim();
+    }
+    if (data.forkCacheKey && data.forkCacheKey.trim()) {
+      req.fork_cache_key = data.forkCacheKey.trim();
     }
 
     const bridge = getGrpcBridge();

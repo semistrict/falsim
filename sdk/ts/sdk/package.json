@@ -1,0 +1,85 @@
+{
+  "name": "falsim-sdk",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Async TypeScript host orchestrator SDK, declarative workload DSL, and Docker Compose codegen for Falsim",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "proto"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./runner": {
+      "types": "./dist/runner.d.ts",
+      "import": "./dist/runner.js"
+    },
+    "./register": {
+      "types": "./dist/register.d.ts",
+      "import": "./dist/register.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.js"
+    },
+    "./vitest": {
+      "types": "./dist/vitest.d.ts",
+      "import": "./dist/vitest.js"
+    },
+    "./playwright": {
+      "types": "./dist/playwright.d.ts",
+      "import": "./dist/playwright.js"
+    }
+  },
+  "scripts": {
+    "sync-proto": "node -e \"const fs=require('node:fs'),p=require('node:path');const s=p.resolve('../../../proto/falsim/cluster/v1/cluster.proto');if(fs.existsSync(s)){fs.mkdirSync(p.resolve('proto/falsim/cluster/v1'),{recursive:true});fs.copyFileSync(s,p.resolve('proto/falsim/cluster/v1/cluster.proto'));}\"",
+    "build": "pnpm run sync-proto && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/sdk.test.ts test/e2e.test.ts"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "catalog:",
+    "@grpc/proto-loader": "catalog:",
+    "yaml": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "fast-check": "catalog:",
+    "playwright-core": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "peerDependencies": {
+    "fast-check": ">=3.0.0",
+    "playwright": ">=1.40.0",
+    "playwright-core": ">=1.40.0",
+    "vite-plus": ">=1.0.0",
+    "vitest": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "fast-check": {
+      "optional": true
+    },
+    "playwright": {
+      "optional": true
+    },
+    "playwright-core": {
+      "optional": true
+    },
+    "vite-plus": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

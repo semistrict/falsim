@@ -1,0 +1,23 @@
+{
+  "name": "falsim-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:sdk": "pnpm --filter falsim-guest --filter falsim-sdk build && node tools/stage-ts-sdk.mjs",
+    "typecheck:sdk": "pnpm --filter falsim-guest --filter falsim-sdk --filter falsim-examples typecheck",
+    "test:sdk": "pnpm --filter falsim-guest --filter falsim-sdk test && vp test run sdk/ts/sdk/test/vitest.test.ts",
+    "test:npm": "node --test npm/falsim/bin/falsim.test.js",
+    "build:ui": "pnpm --filter falsim-ui build",
+    "typecheck:ui": "pnpm --filter falsim-ui typecheck",
+    "test:ui": "pnpm --filter falsim-ui test",
+    "fmt": "vp fmt",
+    "fmt:check": "vp fmt --check",
+    "lint": "vp lint",
+    "check": "vp fmt --check && vp lint && pnpm run typecheck:sdk && pnpm run typecheck:ui"
+  },
+  "devDependencies": {
+    "fast-check": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "packageManager": "pnpm@10.34.10"
+}

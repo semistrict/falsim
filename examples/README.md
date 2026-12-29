@@ -172,7 +172,7 @@ $ nix build github:semistrict/falsim#stamp  # as a derivation
 The [deterministic derivations tutorial](../docs/tutorial-derivations.md)
 builds it the same on every machine.
 
-## cluster/ebpf_direct_io
+## ebpf-direct-io
 
 A kernel-level `O_DIRECT` invariant checker built with Rust (`libbpf-rs` and
 `libbpf-cargo`), CO-RE eBPF, and Falsim's `/dev/falsim-cov` BPF kfunc bridge
@@ -185,9 +185,9 @@ tracks fsync progress (`bpf_falsim_probe`, `bpf_falsim_probe_max`,
 `generic_perform_write` fires for the guarded worker.
 
 ```console
-$ python3 cluster/ebpf_direct_io.py --mode bug              # catches the O_DIRECT violation
-$ python3 cluster/ebpf_direct_io.py --mode buggify --branches 16
-$ python3 cluster/ebpf_direct_io.py --mode fix --branches 4
+$ python3 ebpf-direct-io/run.py --mode bug              # catches the O_DIRECT violation
+$ python3 ebpf-direct-io/run.py --mode buggify --branches 16
+$ python3 ebpf-direct-io/run.py --mode fix --branches 4
 ```
 
-See [`cluster/ebpf_direct_io/README.md`](cluster/ebpf_direct_io/README.md).
+See [`ebpf-direct-io/README.md`](ebpf-direct-io/README.md).

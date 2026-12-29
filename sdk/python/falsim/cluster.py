@@ -1017,8 +1017,7 @@ class Cluster:
             "override": override_payload,
         }
 
-    async def start(self) -> Dict[str, Any]:
-        """Boots all configured VMs and begins deterministic recording."""
+    def _build_start_params(self) -> Dict[str, Any]:
         if not self._nodes:
             raise ClusterError("add at least one node before calling start()")
         params: Dict[str, Any] = {
@@ -1059,7 +1058,11 @@ class Cluster:
             params["keyframes"] = self._keyframes
         if self._wall_timeout_ms is not None:
             params["wall_timeout_ms"] = self._wall_timeout_ms
+        return params
 
+    async def start(self) -> Dict[str, Any]:
+        """Boots all configured VMs and begins deterministic recording."""
+        params = self._build_start_params()
         resp = await self._grpc.invoke(
             lambda s: s.Start(cluster_pb2.StartRequest(params_json=json.dumps(params)))
         )
@@ -1067,6 +1070,83 @@ class Cluster:
         self._finished = False
         self.result = None
         return json.loads(resp.json)
+
+    async def run_fork_tree(
+        self,
+        *,
+        cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
+        cache_key: Optional[str] = None,
+        branches_override: Optional[Sequence[Any]] = None,
+        max_workers: Optional[int] = None,
+        max_depth: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        wall_timeout_ms: Optional[int] = None,
+        keyframes: Optional[bool] = None,
+        echo: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Runs this cluster while servicing in-guest ``/sim/*`` control calls
+        and expanding any guest ``POST /fork`` calls into parallel CoW children."""
+        if not self._started:
+            effective_backend = resolve_backend(getattr(self, "_backend", None))
+            if effective_backend == "hotbed":
+                if (
+                    cache_dir is not None
+                    or cache_key is not None
+                    or branches_override is not None
+                    or max_workers is not None
+                    or max_depth is not None
+                    or timeout_ms is not None
+                ):
+                    raise ClusterError(
+                        "run_fork_tree with fork cache, branch override, depth, timeout, "
+                        "or worker options is not yet supported with backend='hotbed'; "
+                        "use backend='local'"
+                    )
+                return await self.run_spec(
+                    None,
+                    seed=self._seed,
+                    schedule=self._schedule,
+                    epoch=self._epoch,
+                    mem_mib=self._mem_mib,
+                    cores=self._cores,
+                    max_virtual_ms=self._max_virtual_ms,
+                    nemesis_enabled=self._nemesis_enabled,
+                    buggify=self._buggify,
+                    keyframes=keyframes if keyframes is not None else self._keyframes,
+                    wall_timeout_ms=(
+                        wall_timeout_ms if wall_timeout_ms is not None else self._wall_timeout_ms
+                    ),
+                    backend="hotbed",
+                )
+        req = cluster_pb2.RunForkTreeRequest()
+        if not self._started:
+            req.start_params_json = json.dumps(self._build_start_params())
+        if cache_dir is not None:
+            req.cache_dir = self._host_path(cache_dir)
+        if cache_key is not None:
+            req.cache_key = cache_key
+        if branches_override is not None:
+            req.branches_override_json = json.dumps(list(branches_override))
+        if max_workers is not None:
+            req.max_workers = int(max_workers)
+        if max_depth is not None:
+            req.max_depth = int(max_depth)
+        if timeout_ms is not None:
+            req.timeout_ms = int(timeout_ms)
+        if wall_timeout_ms is not None:
+            req.wall_timeout_ms = int(wall_timeout_ms)
+        if keyframes is not None:
+            req.keyframes = bool(keyframes)
+        if echo is not None:
+            req.echo = bool(echo)
+        resp = await self._grpc.invoke(lambda s: s.RunForkTree(req))
+        report = json.loads(resp.json)
+        if isinstance(report, dict) and report.get("root_cluster_id") and "id" not in report:
+            report["id"] = report["root_cluster_id"]
+        self._started = False
+        self._finished = True
+        self.result = report
+        return report
 
     async def status(self) -> Dict[str, Any]:
         resp = await self._grpc.invoke(lambda s: s.Status(cluster_pb2.Empty()))
@@ -2201,6 +2281,9 @@ class Cluster:
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
+        fork_cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
+        fork_cache_key: Optional[str] = None,
+        fork_workers: Optional[int] = None,
         backend: Optional[str] = None,
         hotbed_url: Optional[str] = None,
         hotbed_override: Optional[Dict[str, Optional[str]]] = None,
@@ -2210,6 +2293,15 @@ class Cluster:
             backend if backend is not None else getattr(self, "_backend", None)
         )
         if effective_backend == "hotbed":
+            if (
+                fork_cache_dir is not None
+                or fork_cache_key is not None
+                or fork_workers is not None
+            ):
+                raise ClusterError(
+                    "fork_cache_dir, fork_cache_key, and fork_workers are not yet "
+                    "supported with backend='hotbed'; use backend='local'"
+                )
             if path is not None:
                 with open(path, "r", encoding="utf-8") as fh:
                     spec_dict = json.load(fh)
@@ -2274,6 +2366,12 @@ class Cluster:
             req.keyframes = bool(keyframes)
         if wall_timeout_ms is not None:
             req.wall_timeout_ms = int(wall_timeout_ms)
+        if fork_cache_dir is not None:
+            req.fork_cache_dir = self._host_path(fork_cache_dir)
+        if fork_cache_key is not None:
+            req.fork_cache_key = fork_cache_key
+        if fork_workers is not None:
+            req.fork_workers = int(fork_workers)
         resp = await self._grpc.invoke(lambda s: s.RunSpec(req))
         res = json.loads(resp.json)
         self._finished = True

@@ -13,6 +13,7 @@ recordings/
 .ci-artifacts/
 .ci-bins/
 .ci-guest/
+.falsim-cache/
 result
 result-*
 target/
@@ -21,8 +22,14 @@ __pycache__/
 npm/falsim-*/bin/
 npm/falsim-*/share/
 npm/falsim/ui/
+npm/falsim/sdk/
 npm/falsim/*.tgz
+node_modules/
 npm/*/node_modules/
+sdk/ts/*/node_modules/
+sdk/ts/*/dist/
+sdk/ts/sdk/proto/
+examples/node_modules/
 ui/node_modules/
 ui/.tanstack/
 ui/dist/

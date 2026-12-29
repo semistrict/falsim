@@ -1,5 +1,5 @@
-# quorum (examples/cluster/quorum), the replicated key-value store with
-# bugs planted in it that examples/cluster/quorum_explore.py and
+# quorum (examples/quorum), the replicated key-value store with
+# bugs planted in it that examples/quorum/index.ts and
 # tools/explore_bench.py explore. `quorum` counts every edge of the
 # program and of its crates (not the standard library's, which comes
 # built) in Falsim's coverage region, with rustc's inline 8-bit sanitizer
@@ -16,16 +16,16 @@ let
       src = lib.fileset.toSource {
         root = ../.;
         fileset = lib.fileset.unions [
-          ../examples/cluster/quorum/Cargo.toml
-          ../examples/cluster/quorum/Cargo.lock
-          ../examples/cluster/quorum/src
+          ../examples/quorum/Cargo.toml
+          ../examples/quorum/Cargo.lock
+          ../examples/quorum/src
           ../sdk/rust/Cargo.toml
           ../sdk/rust/src
         ];
       };
-      buildAndTestSubdir = "examples/cluster/quorum";
-      cargoRoot = "examples/cluster/quorum";
-      cargoLock.lockFile = ../examples/cluster/quorum/Cargo.lock;
+      buildAndTestSubdir = "examples/quorum";
+      cargoRoot = "examples/quorum";
+      cargoLock.lockFile = ../examples/quorum/Cargo.lock;
       buildFeatures = lib.optional sancov "sancov";
       # The target's crates only: with an explicit --target, which the
       # nixpkgs build passes, RUSTFLAGS leaves build scripts and proc

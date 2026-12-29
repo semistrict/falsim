@@ -1,0 +1,558 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, test } from "node:test";
+
+import {
+  FAIL,
+  PASS,
+  SKIP,
+  _setMarkDevicesForTest,
+  always,
+  guestTest,
+  point,
+  sometimes,
+  testBegin,
+  testEnd,
+  unreachable,
+} from "../dist/marks.js";
+import {
+  CONTROL_LEN,
+  CoverageRegion,
+  EVENTS_OFFSET,
+  EVENT_SIZE,
+  EV_BUCKET,
+  EV_HASH,
+  EV_TIME,
+  FdRegionBacking,
+  HDR_BUGGIFY_ACTIVATE_PPM,
+  HDR_BUGGIFY_ENABLED,
+  HDR_BUGGIFY_FIRE_PPM,
+  HDR_BUGGIFY_SEED,
+  HDR_EVENTS_USED,
+  HDR_MAGIC,
+  HDR_NAMES_USED,
+  HDR_NODE_INCARNATION,
+  HDR_NOW_NS,
+  HDR_STATE_ACTIVE,
+  HDR_STATE_SLOTS,
+  HDR_VERSION,
+  KIND_BUGGIFY,
+  KIND_MAX,
+  KIND_PROBE,
+  MAGIC,
+  NAMES_OFFSET,
+  SITES,
+  SITES_OFFSET,
+  SITE_CALLS,
+  SITE_HITS,
+  SITE_KIND,
+  SITE_NAME_LEN,
+  SITE_NAME_OFF,
+  SITE_SIZE,
+  SITE_STATE,
+  STATE_ACTIVE,
+  STATE_INACTIVE,
+  VERSION,
+  _setCoverageRegionForTest,
+  bucket,
+  buggify,
+  buggifyDraw,
+  maxHash,
+  nameHash,
+  nodeIncarnation,
+  probe,
+  probeMax,
+  probeMin,
+  stateClear,
+  stateTag,
+} from "../dist/cov.js";
+import { GuestClient, GuestError, GuestSimClient, barrier, meta, signal } from "../dist/control.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeInitializedCovBuffer(opts?: {
+  buggifyEnabled?: boolean;
+  activatePpm?: number;
+  firePpm?: number;
+  seed?: bigint;
+  nowNs?: bigint;
+}): Uint8Array {
+  const buf = new Uint8Array(CONTROL_LEN);
+  const view = new DataView(buf.buffer);
+  view.setUint32(HDR_MAGIC, MAGIC, true);
+  view.setUint32(HDR_VERSION, VERSION, true);
+  view.setUint32(HDR_BUGGIFY_ENABLED, opts?.buggifyEnabled ? 1 : 0, true);
+  view.setUint32(HDR_BUGGIFY_ACTIVATE_PPM, opts?.activatePpm ?? 250_000, true);
+  view.setUint32(HDR_BUGGIFY_FIRE_PPM, opts?.firePpm ?? 250_000, true);
+  view.setBigUint64(HDR_BUGGIFY_SEED, opts?.seed ?? 42n, true);
+  view.setBigUint64(HDR_NOW_NS, opts?.nowNs ?? 123_456_789n, true);
+  return buf;
+}
+
+afterEach(() => {
+  _setMarkDevicesForTest(null);
+  _setCoverageRegionForTest(null, null);
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("in-guest /dev/falsim marks", () => {
+  test("no-ops safely outside Falsim when devices do not exist", () => {
+    const dir = makeTempDir("falsim-marks-absent-");
+    _setMarkDevicesForTest([path.join(dir, "nope1"), path.join(dir, "nope2")]);
+
+    assert.equal(always(true, "inv"), true);
+    assert.equal(always(false, "inv", "failed"), false);
+    assert.equal(sometimes(true, "rare"), true);
+    assert.equal(sometimes(false, "rare"), false);
+    unreachable("dead", "msg");
+    point();
+    testBegin("t1");
+    testEnd("t1", PASS);
+  });
+
+  test("formats lines accurately, deduplicates pass/fail/hit/miss, and sanitizes newlines", async () => {
+    const dir = makeTempDir("falsim-marks-");
+    const devPath = path.join(dir, "mark");
+    fs.writeFileSync(devPath, "");
+    _setMarkDevicesForTest([path.join(dir, "missing"), devPath]);
+
+    assert.equal(always(true, "bal"), true);
+    assert.equal(always(true, "bal"), true); // deduped
+    assert.equal(always(false, "bal", "line1\nline2"), false);
+    assert.equal(always(false, "bal", "second-fail"), false); // deduped
+
+    assert.equal(sometimes(false, "race"), false);
+    assert.equal(sometimes(false, "race"), false); // deduped
+    assert.equal(sometimes(true, "race"), true);
+    assert.equal(sometimes(true, "race"), true); // deduped
+
+    unreachable("bad-branch", "got\r\nboom");
+    unreachable("bad-branch", "ignored-second");
+
+    point(); // zero-byte write, produces no text line
+
+    testBegin("suite one");
+    testEnd("suite one", PASS);
+    testEnd("suite one", SKIP);
+
+    await guestTest("wrapped ok", () => 42);
+    await assert.rejects(
+      guestTest("wrapped fail", () => {
+        throw new Error("boom");
+      }),
+      /boom/,
+    );
+
+    const lines = fs.readFileSync(devPath, "utf8").trim().split("\n");
+    assert.deepEqual(lines, [
+      "falsim-sdk 1 always pass bal",
+      "falsim-sdk 1 always fail bal line1 line2",
+      "falsim-sdk 1 sometimes miss race",
+      "falsim-sdk 1 sometimes hit race",
+      "falsim-sdk 1 unreachable bad-branch got  boom",
+      "falsim-sdk 1 test-begin suite one",
+      `falsim-sdk 1 test-end ${PASS} suite one`,
+      `falsim-sdk 1 test-end ${SKIP} suite one`,
+      "falsim-sdk 1 test-begin wrapped ok",
+      `falsim-sdk 1 test-end ${PASS} wrapped ok`,
+      "falsim-sdk 1 test-begin wrapped fail",
+      `falsim-sdk 1 test-end ${FAIL} wrapped fail`,
+    ]);
+  });
+
+  test("caps lines at MARK_LINE_MAX without splitting UTF-8 characters", () => {
+    const dir = makeTempDir("falsim-marks-cap-");
+    const devPath = path.join(dir, "mark");
+    fs.writeFileSync(devPath, "");
+    _setMarkDevicesForTest([devPath]);
+
+    // 2000 4-byte emoji characters exceed 4000 bytes.
+    always(false, "utf8-cap", "🚀".repeat(2000));
+    const raw = fs.readFileSync(devPath);
+    assert.ok(raw.length <= 4001);
+    assert.equal(raw[raw.length - 1], 0x0a);
+    // Must decode cleanly with no replacement characters.
+    const text = raw.toString("utf8");
+    assert.ok(!text.includes("\uFFFD"));
+  });
+});
+
+describe("in-guest /dev/falsim-cov region", () => {
+  test("nameHash, maxHash, bucket, and buggifyDraw match Rust/Python bit-for-bit", () => {
+    // Exact bit-for-bit parity with `sdk/python/falsim/cov.py` and Rust.
+    assert.equal(nameHash(""), 0xcbf29ce484222325n);
+    assert.equal(nameHash("a"), 0xaf63dc4c8601ec8cn);
+    assert.equal(nameHash("boot-ok"), 0x2c039fa973096fcan);
+    assert.equal(maxHash("boot-ok"), 0x6142c7f6235b2088n);
+    assert.equal(buggifyDraw(42n, nameHash("site-a"), 0n), 0xcb633aae0606f2bdn);
+
+    assert.equal(bucket(0), 0);
+    assert.equal(bucket(1), 1);
+    assert.equal(bucket(2), 2);
+    assert.equal(bucket(3), 4);
+    assert.equal(bucket(4), 8);
+    assert.equal(bucket(7), 8);
+    assert.equal(bucket(8), 16);
+    assert.equal(bucket(16), 32);
+    assert.equal(bucket(32), 64);
+    assert.equal(bucket(127), 64);
+    assert.equal(bucket(128), 128);
+    assert.equal(bucket(99999), 128);
+
+    // Deterministic SplitMix64 parity check.
+    const d1 = buggifyDraw(42n, nameHash("site-a"), 0n);
+    const d2 = buggifyDraw(42n, nameHash("site-a"), 0n);
+    assert.equal(d1, d2);
+    assert.notEqual(d1, buggifyDraw(42n, nameHash("site-a"), 1n));
+  });
+
+  test("no-ops safely when coverage device is absent", () => {
+    const dir = makeTempDir("falsim-cov-absent-");
+    _setCoverageRegionForTest(null, [path.join(dir, "no-cov")]);
+
+    probe("boot-ok");
+    probeMax("depth", 10);
+    probeMin("latency", 5);
+    stateTag(0, 123);
+    stateClear(0);
+    assert.equal(nodeIncarnation(), 0);
+    assert.equal(buggify("drop-msg"), false);
+  });
+
+  test("writes probes, events, probeMax/probeMin, stateTag, and BUGGIFY into binary layout", () => {
+    const buf = makeInitializedCovBuffer({
+      buggifyEnabled: true,
+      activatePpm: 500_000,
+      firePpm: 250_000,
+      seed: 777n,
+      nowNs: 55_000_000n,
+    });
+    const view = new DataView(buf.buffer);
+    const region = CoverageRegion.fromBuffer(buf);
+    _setCoverageRegionForTest(region);
+
+    // Probe hits and bucket transitions.
+    probe("recovery-done");
+    probe("recovery-done");
+    probe("recovery-done");
+    probe("recovery-done"); // hits=4 -> buckets 1, 2, 3, 4-7 => 4 events
+    probe("recovery-done"); // hits=5 -> still bucket 4-7 => no new event
+
+    const h = nameHash("recovery-done");
+    const slot = Number(h % BigInt(SITES));
+    const entryOff = SITES_OFFSET + slot * SITE_SIZE;
+    assert.equal(view.getBigUint64(entryOff, true), h);
+    assert.equal(buf[entryOff + SITE_KIND], KIND_PROBE);
+    assert.equal(view.getBigUint64(entryOff + SITE_HITS, true), 5n);
+
+    const nameOff = view.getUint32(entryOff + SITE_NAME_OFF, true);
+    const nameLen = view.getUint16(entryOff + SITE_NAME_LEN, true);
+    assert.equal(
+      Buffer.from(buf.subarray(NAMES_OFFSET + nameOff, NAMES_OFFSET + nameOff + nameLen)).toString(
+        "utf8",
+      ),
+      "recovery-done",
+    );
+    assert.equal(view.getUint32(HDR_NAMES_USED, true), "recovery-done".length);
+    assert.equal(view.getUint32(HDR_EVENTS_USED, true), 4);
+    assert.equal(view.getBigUint64(EVENTS_OFFSET + EV_HASH, true), h);
+    assert.equal(view.getBigUint64(EVENTS_OFFSET + EV_TIME, true), 55_000_000n);
+    assert.equal(buf[EVENTS_OFFSET + EV_BUCKET], 1);
+    assert.equal(buf[EVENTS_OFFSET + 3 * EVENT_SIZE + EV_BUCKET], 8);
+
+    // Continuous progress probes (probeMax & probeMin).
+    probeMax("streak", 3);
+    probeMax("streak", 1); // smaller, ignored
+    probeMax("streak", 7);
+    const mh = maxHash("streak");
+    const maxEntry = SITES_OFFSET + Number(mh % BigInt(SITES)) * SITE_SIZE;
+    assert.equal(buf[maxEntry + SITE_KIND], KIND_MAX);
+    assert.equal(view.getBigUint64(maxEntry + SITE_HITS, true), 7n);
+    assert.equal(view.getBigUint64(maxEntry + SITE_CALLS, true), 55_000_000n);
+    assert.equal(buf[maxEntry + SITE_STATE], 1);
+
+    probeMin("min-gap", 100);
+    probeMin("min-gap", 40);
+    probeMin("min-gap", 80);
+    const minEntry = SITES_OFFSET + Number(maxHash("min-gap") % BigInt(SITES)) * SITE_SIZE;
+    assert.equal(view.getBigUint64(minEntry + SITE_HITS, true), (1n << 64n) - 1n - 40n);
+
+    // Semantic state tags (slot payload + active byte).
+    stateTag(3, 0x123456789abcdef0n);
+    assert.equal(buf[HDR_STATE_ACTIVE + 3], 1);
+    assert.equal(view.getBigUint64(HDR_STATE_SLOTS + 3 * 8, true), 0x123456789abcdef0n);
+    stateClear(3);
+    assert.equal(buf[HDR_STATE_ACTIVE + 3], 0);
+    // Out-of-range slots are safely ignored.
+    stateTag(-1, 1);
+    stateTag(99, 1);
+
+    // Two-stage BUGGIFY activation & firing (resolving linear probing slots).
+    const findSiteOffset = (hash: bigint): number => {
+      const start = Number(hash % BigInt(SITES));
+      for (let i = 0; i < SITES; i += 1) {
+        const off = SITES_OFFSET + ((start + i) % SITES) * SITE_SIZE;
+        if (view.getBigUint64(off, true) === hash) return off;
+      }
+      throw new Error(`site hash ${hash} not found`);
+    };
+    let activeCount = 0;
+    let inactiveCount = 0;
+    for (let i = 0; i < 24; i += 1) {
+      const name = `site-${i}`;
+      buggify(name, 1.0);
+      const be = findSiteOffset(nameHash(name));
+      assert.ok((buf[be + SITE_KIND] & KIND_BUGGIFY) !== 0);
+      if (buf[be + SITE_STATE] === STATE_ACTIVE) activeCount += 1;
+      else if (buf[be + SITE_STATE] === STATE_INACTIVE) inactiveCount += 1;
+    }
+    assert.ok(activeCount > 0 && inactiveCount > 0);
+
+    // Disabling BUGGIFY in header immediately stops firing.
+    view.setUint32(HDR_BUGGIFY_ENABLED, 0, true);
+    for (let i = 0; i < 24; i += 1) {
+      assert.equal(buggify(`site-${i}`, 1.0), false);
+    }
+
+    // Node replacement incarnation counter in header.
+    assert.equal(nodeIncarnation(), 0);
+    view.setUint32(HDR_NODE_INCARNATION, 3, true);
+    assert.equal(nodeIncarnation(), 3);
+  });
+
+  test("FdRegionBacking works against a real file on disk (DAX path)", () => {
+    const dir = makeTempDir("falsim-cov-fd-");
+    const covPath = path.join(dir, "cov");
+    const init = makeInitializedCovBuffer({
+      buggifyEnabled: true,
+      activatePpm: 1_000_000,
+      firePpm: 1_000_000,
+    });
+    fs.writeFileSync(covPath, init);
+
+    _setCoverageRegionForTest(null, [covPath]);
+    probe("fd-probe");
+    assert.equal(buggify("fd-bug"), true);
+    stateTag(0, 999);
+    _setCoverageRegionForTest(null, null);
+
+    const disk = fs.readFileSync(covPath);
+    const view = new DataView(disk.buffer, disk.byteOffset, disk.byteLength);
+    const slot = Number(nameHash("fd-probe") % BigInt(SITES));
+    assert.equal(view.getBigUint64(SITES_OFFSET + slot * SITE_SIZE + SITE_HITS, true), 1n);
+    assert.equal(disk[HDR_STATE_ACTIVE], 1);
+    assert.equal(view.getBigUint64(HDR_STATE_SLOTS, true), 999n);
+
+    // Also verify FdRegionBacking directly.
+    const fd = fs.openSync(covPath, fs.constants.O_RDWR);
+    const backing = new FdRegionBacking(fd);
+    assert.equal(backing.readU32(HDR_MAGIC), MAGIC);
+    assert.equal(backing.readU32(HDR_VERSION), VERSION);
+    backing.close();
+  });
+});
+
+describe("in-guest http://falsim control-plane client", () => {
+  test("meta, signal, and barrier encode/decode JSON, text, binary, and empty responses", async () => {
+    const received: Array<{ method: string; url: string; contentType: string; body: string }> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const bodyBuf = Buffer.concat(chunks);
+        received.push({
+          method: req.method ?? "",
+          url: req.url ?? "",
+          contentType: String(req.headers["content-type"] ?? ""),
+          body: bodyBuf.toString("utf8"),
+        });
+
+        if (req.url === "/meta") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ node: "n1", ip: "10.0.0.1", role: "driver" }));
+          return;
+        }
+        if (req.url?.startsWith("/signal/")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, seq: 1 }));
+          return;
+        }
+        if (req.url === "/barrier/json-cmd") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ cmd: "alpha", ops: 10 }));
+          return;
+        }
+        if (req.url === "/barrier/empty") {
+          res.writeHead(200, { "Content-Type": "application/x-falsim-empty" });
+          res.end();
+          return;
+        }
+        if (req.url === "/barrier/raw-bytes") {
+          res.writeHead(200, { "Content-Type": "application/octet-stream" });
+          res.end(Buffer.from([1, 2, 3, 4]));
+          return;
+        }
+        if (req.url === "/barrier/fail") {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end("boom");
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const m = await meta({ baseUrl });
+      assert.equal(m.node, "n1");
+      assert.equal(m.ip, "10.0.0.1");
+
+      const s = await signal("ready", { count: 3 }, { baseUrl });
+      assert.equal(s.ok, true);
+
+      const bJson = await barrier<{ cmd: string; ops: number }>("json-cmd", "ping", { baseUrl });
+      assert.deepEqual(bJson, { cmd: "alpha", ops: 10 });
+
+      const bEmpty = await barrier("empty", undefined, { baseUrl });
+      assert.equal(bEmpty, null);
+
+      const client = new GuestClient(baseUrl);
+      const bBytes = await client.barrier<Buffer>("raw-bytes");
+      assert.ok(Buffer.isBuffer(bBytes));
+      assert.deepEqual(Array.from(bBytes), [1, 2, 3, 4]);
+
+      await assert.rejects(client.barrier("fail"), GuestError);
+
+      // Verify POST was used when barrier has payload and GET when empty.
+      const jsonReq = received.find((r) => r.url === "/barrier/json-cmd");
+      const emptyReq = received.find((r) => r.url === "/barrier/empty");
+      assert.equal(jsonReq?.method, "POST");
+      assert.equal(jsonReq?.body, "ping");
+      assert.equal(emptyReq?.method, "GET");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("GuestSimClient encodes /sim/* control calls, /fork, and preserves 403 status", async () => {
+    const received: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        received.push({ url: req.url ?? "", body: parsed });
+
+        if (req.url === "/sim/partition") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, blocked_links: 2 }));
+          return;
+        }
+        if (req.url === "/sim/heal") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === "/sim/set-disk-faults") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, node: parsed.node }));
+          return;
+        }
+        if (req.url === "/sim/crash") {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: "guest cluster control requires node role=driver",
+            }),
+          );
+          return;
+        }
+        if (req.url === "/fork") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          const branches = (parsed.branches as unknown[]) ?? [];
+          res.end(
+            JSON.stringify({
+              ok: true,
+              index: 0,
+              total: branches.length,
+              branch: branches[0],
+              depth: 1,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/sim/report") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "not found" }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
+
+    try {
+      const part = await sim.network.partition(["db"], ["app", "browser"]);
+      assert.equal(part.blocked_links, 2);
+
+      const healed = await sim.network.heal();
+      assert.equal(healed.ok, true);
+
+      await sim.node("db").setDiskFaults({ readErrorPpm: 1000, dropUnflushedOnCrash: true });
+      const diskReq = received.find((r) => r.url === "/sim/set-disk-faults");
+      assert.deepEqual(diskReq?.body, {
+        node: "db",
+        faults: { read_error_ppm: 1000, drop_unflushed_on_crash: true },
+      });
+
+      await assert.rejects(
+        () => sim.crash("db"),
+        (err: unknown) =>
+          err instanceof GuestError && err.status === 403 && err.message.includes("role=driver"),
+      );
+
+      await assert.rejects(() => sim.fork([]), GuestError);
+
+      const forked = await sim.fork(["spec-a", "spec-b"], {
+        name: "warm",
+        maxWorkers: 2,
+      });
+      assert.deepEqual(forked, {
+        ok: true,
+        index: 0,
+        total: 2,
+        branch: "spec-a",
+        depth: 1,
+      });
+
+      const rep = await sim.report({ passed: 1 });
+      assert.equal(rep.ok, true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

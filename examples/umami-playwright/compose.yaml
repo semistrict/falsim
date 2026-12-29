@@ -1,0 +1,72 @@
+name: umami-nextjs-playwright-3vm
+
+x-falsim:
+  stop_when: driver
+  max_virtual_ms: 300000
+  slice_us: 2000
+  network:
+    latency_ms: 1
+    jitter_us: 100
+
+services:
+  db:
+    image: postgres:18-alpine
+    command:
+      - postgres
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+    environment:
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: umami
+      POSTGRES_DB: umami
+      PGDATA: /tmp/pgdata
+    mem_limit: 512m
+    x-falsim:
+      role: service
+
+  app:
+    image: ghcr.io/umami-software/umami:postgresql-latest
+    command:
+      - /bin/sh
+      - /build/app_start.sh
+    environment:
+      DATABASE_URL: postgresql://umami:umami@db:5432/umami
+      APP_SECRET: falsim-deterministic-secret-0123456789
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      HOME: /tmp
+    volumes:
+      - ./app_start.sh:/build/app_start.sh:ro
+    mem_limit: 1024m
+    x-falsim:
+      role: service
+
+  browser:
+    build: ./browser
+    command:
+      - node
+      - /build/entrypoint.ts
+    environment:
+      WAIT_URL: http://app:3000/api/heartbeat
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/cache
+      XDG_CONFIG_HOME: /tmp/config
+    volumes:
+      - ./entrypoint.ts:/build/entrypoint.ts:ro
+      - ./playwright.config.ts:/build/playwright.config.ts:ro
+      - ./tests/fixtures.ts:/build/tests/fixtures.ts:ro
+      - ./tests/umami.spec.ts:/build/tests/umami.spec.ts:ro
+      - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+      - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+    mem_limit: 1536m
+    x-falsim:
+      role: driver
+      display: true
+      display_width: 1280
+      display_height: 720

@@ -2,32 +2,30 @@
   "name": "falsim",
   "version": "0.2.0",
   "description": "Deterministic Linux VMs and multi-node clusters for simulation testing, replay, and branching exploration",
-  "license": "MIT",
+  "keywords": [
+    "determinism",
+    "distributed-systems",
+    "hvf",
+    "kvm",
+    "simulation",
+    "testing",
+    "vm"
+  ],
   "homepage": "https://github.com/semistrict/falsim",
+  "bugs": {
+    "url": "https://github.com/semistrict/falsim/issues"
+  },
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/semistrict/falsim.git"
   },
-  "bugs": {
-    "url": "https://github.com/semistrict/falsim/issues"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
-  "keywords": [
-    "vm",
-    "determinism",
-    "simulation",
-    "testing",
-    "kvm",
-    "hvf",
-    "distributed-systems"
-  ],
   "bin": {
     "falsim": "bin/falsim.js"
   },
   "files": [
     "bin/falsim.js",
+    "sdk",
     "checksums.json",
     "ui/dist",
     "ui/presets",
@@ -35,6 +33,52 @@
     "README.md",
     "LICENSE"
   ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "main": "./sdk/host/index.js",
+  "types": "./sdk/host/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./sdk/host/index.d.ts",
+      "import": "./sdk/host/index.js"
+    },
+    "./guest": {
+      "types": "./sdk/guest/index.d.ts",
+      "import": "./sdk/guest/index.js"
+    },
+    "./runner": {
+      "types": "./sdk/host/runner.d.ts",
+      "import": "./sdk/host/runner.js"
+    },
+    "./register": {
+      "types": "./sdk/host/register.d.ts",
+      "import": "./sdk/host/register.js"
+    },
+    "./vite": {
+      "types": "./sdk/host/vite.d.ts",
+      "import": "./sdk/host/vite.js"
+    },
+    "./vitest": {
+      "types": "./sdk/host/vitest.d.ts",
+      "import": "./sdk/host/vitest.js"
+    },
+    "./playwright": {
+      "types": "./sdk/host/playwright.d.ts",
+      "import": "./sdk/host/playwright.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "stage-sdk": "node ../../tools/stage-ts-sdk.mjs"
+  },
   "dependencies": {
     "@base-ui/react": "^1.3.0",
     "@grpc/grpc-js": "^1.14.0",
@@ -47,17 +91,34 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "srvx": "^1.0.11",
-    "tailwind-merge": "^3.3.0"
+    "tailwind-merge": "^3.3.0",
+    "yaml": "^2.7.0"
+  },
+  "peerDependencies": {
+    "fast-check": ">=3.0.0",
+    "playwright": ">=1.40.0",
+    "playwright-core": ">=1.40.0",
+    "vite-plus": ">=1.0.0",
+    "vitest": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "fast-check": {
+      "optional": true
+    },
+    "playwright": {
+      "optional": true
+    },
+    "playwright-core": {
+      "optional": true
+    },
+    "vite-plus": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
   },
   "engines": {
     "node": ">=20"
-  },
-  "os": [
-    "darwin",
-    "linux"
-  ],
-  "cpu": [
-    "arm64",
-    "x64"
-  ]
+  }
 }

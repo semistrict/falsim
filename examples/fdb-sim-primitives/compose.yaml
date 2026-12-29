@@ -1,0 +1,56 @@
+name: fdb-sim-primitives
+
+x-falsim:
+  mem_mib: 256
+  stop_when: all
+  max_virtual_ms: 60000
+  slice_us: 250
+  network:
+    subnet: 10.0.0.0/24
+    latency_ms: 1
+  nemesis:
+    tick_ms: 200
+    partition_prob_ppm: 0
+    heal_prob_ppm: 0
+    crash_prob_ppm: 0
+    restart_prob_ppm: 0
+    max_crashed: 0
+    protect_nodes:
+      - n1
+
+x-node-common: &node-common
+  image: node:22-alpine
+  command:
+    - node
+    - /build/guest.ts
+  volumes:
+    - ./guest.ts:/build/guest.ts:ro
+    - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+    - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+    - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+    - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+    - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+    - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+
+services:
+  n1:
+    <<: *node-common
+    networks:
+      default:
+        ipv4_address: 10.0.0.1
+    x-falsim:
+      role: driver
+      zone: az-a
+      rack: r1
+      dc: us-east
+
+  n2:
+    <<: *node-common
+    networks:
+      default:
+        ipv4_address: 10.0.0.2
+    x-falsim:
+      role: driver
+      zone: az-b
+      rack: r2
+      dc: us-east
