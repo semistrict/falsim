@@ -190,6 +190,13 @@ fn parse_compose_str_with_profiles(
         );
     }
 
+    if x_cluster.sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "x-falsim.sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+            x_cluster.sched_fuzz_ppm
+        );
+    }
+
     Ok(ClusterSpecFile {
         name: cluster_name,
         mem_mib: x_cluster.mem_mib,
@@ -197,14 +204,14 @@ fn parse_compose_str_with_profiles(
         stop_when: x_cluster.stop_when,
         max_virtual_ms: x_cluster.max_virtual_ms,
         slice_us: x_cluster.slice_us,
-        sched_fuzz_ppm: 0,
+        sched_fuzz_ppm: x_cluster.sched_fuzz_ppm,
         packages: x_cluster.packages,
         network,
         faults: x_cluster.faults,
         nemesis: x_cluster.nemesis,
         corpus_in: x_cluster.corpus_in,
         corpus_out: x_cluster.corpus_out,
-        trigger_probes: Vec::new(),
+        trigger_probes: x_cluster.trigger_probes,
         nodes,
     })
 }
@@ -307,6 +314,8 @@ struct ComposeClusterFalsim {
     #[serde(default)]
     slice_us: Option<u64>,
     #[serde(default)]
+    sched_fuzz_ppm: u32,
+    #[serde(default)]
     packages: Vec<String>,
     #[serde(default)]
     network: Option<NetworkSpecFile>,
@@ -318,6 +327,8 @@ struct ComposeClusterFalsim {
     corpus_in: Option<PathBuf>,
     #[serde(default)]
     corpus_out: Option<PathBuf>,
+    #[serde(default)]
+    trigger_probes: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -392,6 +403,8 @@ struct ComposeNodeFalsim {
     dc: Option<String>,
     #[serde(default)]
     root: Option<PathBuf>,
+    #[serde(default)]
+    root_hash: Option<String>,
     #[serde(default)]
     packages: Vec<String>,
     #[serde(default)]
@@ -773,7 +786,7 @@ fn convert_service(
         rack,
         dc,
         root,
-        root_hash: None,
+        root_hash: x.and_then(|xr| xr.root_hash.clone()),
         image,
         build,
         packages,

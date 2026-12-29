@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sync_upstream  # noqa: E402
+import sync_upstream  # noqa: E402 -- imported after sys.path setup for standalone tool test
 
 
 def _git(cwd: Path, *args: str) -> str:

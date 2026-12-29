@@ -50,10 +50,10 @@ class _MockHotbedHandler(BaseHTTPRequestHandler):
     received_requests: list[tuple[str, dict]] = []
     mode: str = "ok"
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 -- BaseHTTPRequestHandler signature uses built-in name format
         return
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler dispatch requires uppercase HTTP verb method name
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length) if length else b"{}"
         payload = json.loads(raw.decode("utf-8"))
@@ -143,7 +143,7 @@ class _MockHotbedHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler dispatch requires uppercase HTTP verb method name
         if self.path == "/runs/fsim-99/artifacts/report.html":
             body = b"<html>hotbed-scorecard</html>"
         elif self.path == "/runs/fsim-99/artifacts/repro.json":

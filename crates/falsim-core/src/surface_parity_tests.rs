@@ -1,0 +1,416 @@
+//! Fast surface-parity contract tests (no KVM required).
+//!
+//! Ensures every field of [`ClusterSpecFile`], [`NodeSpecFile`],
+//! [`NemesisSpecFile`], [`NetworkSpecFile`], and [`FaultSpecFile`] round-trips
+//! cleanly across gRPC (`StartParams` / `ExploreParams`), Docker Compose
+//! (`compose::parse_compose_str`), and the Hotbed remote request payload
+//! (`HotbedExploreRequest`) without silent field drops.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use falsim_trace::cluster::{
+    ClusterSpecFile, DockerBuildSpec, FaultSpecFile, LinkSpecFile, NemesisSpecFile,
+    NetworkSpecFile, NodeFileSpec, NodeSpecFile,
+};
+use falsim_vmm::{ClockSource, CpuModel};
+
+use crate::cluster_grpc::{ServeDefaults, decode_explore_params_spec, decode_start_params_spec};
+use crate::compose::parse_compose_str;
+use crate::home::{Guest, Home};
+use crate::hotbed_backend::{HotbedExploreRequest, HotbedOverrides};
+
+fn test_defaults() -> ServeDefaults {
+    ServeDefaults {
+        home: Home::at(PathBuf::from("/tmp/falsim-parity-home"))
+            .expect("construct parity test Home"),
+        guest: Guest {
+            kernel: PathBuf::from("/tmp/vmlinux"),
+            initrd: PathBuf::from("/tmp/initrd"),
+            kernel_debug: None,
+        },
+        cpu: CpuModel::V3,
+        clock: ClockSource::Exits,
+        workdir: PathBuf::from("/workspace"),
+    }
+}
+
+/// Builds a [`ClusterSpecFile`] with every single field populated to a
+/// non-default sentinel value. Adding a field to `ClusterSpecFile`,
+/// `NodeSpecFile`, `NemesisSpecFile`, `NetworkSpecFile`, or `FaultSpecFile`
+/// without updating this literal fails to compile, forcing parity tests to
+/// cover the new field.
+fn full_cluster_spec() -> ClusterSpecFile {
+    let mut build_args = BTreeMap::new();
+    build_args.insert("MODE".to_string(), "test".to_string());
+
+    ClusterSpecFile {
+        name: "parity-cluster".to_string(),
+        mem_mib: Some(256),
+        cores: Some(2),
+        stop_when: Some("driver".to_string()),
+        max_virtual_ms: Some(45_000),
+        slice_us: Some(75),
+        sched_fuzz_ppm: 12_500,
+        packages: vec!["nixpkgs#busybox".to_string()],
+        network: NetworkSpecFile {
+            subnet: Some("10.42.0.0/24".to_string()),
+            latency_ms: Some(3),
+            latency_us: Some(3_500),
+            jitter_ms: Some(1),
+            jitter_us: Some(250),
+            drop_ppm: Some(500),
+            duplicate_ppm: Some(250),
+            links: vec![LinkSpecFile {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+                latency_ms: Some(5),
+                latency_us: Some(5_100),
+                jitter_ms: Some(2),
+                jitter_us: Some(300),
+                drop_ppm: Some(1_000),
+            }],
+        },
+        faults: vec![FaultSpecFile {
+            at_ms: 1_200,
+            kind: "set_disk_error".to_string(),
+            groups: vec![vec!["n1".to_string()], vec!["n2".to_string()]],
+            blocked: vec![("n1".to_string(), "n2".to_string())],
+            node: Some("n1".to_string()),
+            until_ms: Some(2_400),
+            io_error_ppm: Some(50_000),
+        }],
+        nemesis: Some(NemesisSpecFile {
+            tick_ms: 80,
+            partition_prob_ppm: 100_000,
+            heal_prob_ppm: 200_000,
+            crash_prob_ppm: 75_000,
+            restart_prob_ppm: 250_000,
+            replace_prob_ppm: 15_000,
+            max_crashed: 2,
+            clog_prob_ppm: 25_000,
+            pause_prob_ppm: 30_000,
+            asymmetric_partition_prob_ppm: 10_000,
+            clock_step_prob_ppm: 5_000,
+            max_clock_step_ms: 500,
+            clock_drift_prob_ppm: 4_000,
+            max_clock_drift_ppm: 1_500,
+            disk_stall_prob_ppm: 8_000,
+            max_disk_stall_ms: 400,
+            disk_error_prob_ppm: 9_000,
+            max_disk_error_ms: 600,
+            disk_error_io_ppm: 80_000,
+            protect_nodes: vec!["n2".to_string()],
+        }),
+        corpus_in: Some(PathBuf::from("/workspace/corpus-in.json")),
+        corpus_out: Some(PathBuf::from("/workspace/corpus-out.json")),
+        trigger_probes: vec!["raft.append_entries".to_string(), "syscall:fsync".to_string()],
+        nodes: vec![
+            NodeSpecFile {
+                name: "n1".to_string(),
+                ip: Some("10.42.0.10".to_string()),
+                root: Some(PathBuf::from("/workspace/roots/n1.erofs")),
+                root_hash: Some("sha256:deadbeef".to_string()),
+                packages: vec!["nixpkgs#coreutils".to_string()],
+                image: Some("alpine:3.20".to_string()),
+                build: Some(DockerBuildSpec {
+                    context: PathBuf::from("/workspace/docker"),
+                    dockerfile: Some(PathBuf::from("Dockerfile.test")),
+                    target: Some("runtime".to_string()),
+                    args: build_args,
+                }),
+                entrypoint: Some(vec!["/bin/entrypoint".to_string()]),
+                cwd: Some("/srv/app".to_string()),
+                command: vec!["/bin/app".to_string(), "--serve".to_string()],
+                env: vec!["APP_ENV=sim".to_string()],
+                uid: Some(1000),
+                gid: Some(1000),
+                mem_mib: Some(512),
+                cores: Some(2),
+                clock_skew_ms: -25,
+                clock_drift_ppm: 400,
+                role: Some("service".to_string()),
+                zone: Some("us-east-1a".to_string()),
+                rack: Some("rack-1".to_string()),
+                dc: Some("dc-east".to_string()),
+                display: true,
+                display_width: Some(1024),
+                display_height: Some(768),
+                disk_mib: Some(128),
+                disk_image: Some(PathBuf::from("/workspace/disks/base.img")),
+                disk_mount: Some("/var/lib/data".to_string()),
+                nested_kvm: true,
+                files: vec![NodeFileSpec {
+                    path: "/etc/app.conf".to_string(),
+                    contents: "mode=deterministic\n".to_string(),
+                    mode: Some(0o644),
+                }],
+                aliases: vec!["primary".to_string()],
+                extra_hosts: vec!["peer.local:10.42.0.11".to_string()],
+            },
+            NodeSpecFile {
+                name: "n2".to_string(),
+                ip: Some("10.42.0.11".to_string()),
+                root: Some(PathBuf::from("nbd+unix:///tmp/n2.sock")),
+                root_hash: Some("cladefs:t/c@1:abcd".to_string()),
+                packages: Vec::new(),
+                image: None,
+                build: None,
+                entrypoint: None,
+                cwd: None,
+                command: vec!["/bin/driver".to_string()],
+                env: Vec::new(),
+                uid: None,
+                gid: None,
+                mem_mib: None,
+                cores: None,
+                clock_skew_ms: 0,
+                clock_drift_ppm: 0,
+                role: Some("driver".to_string()),
+                zone: None,
+                rack: None,
+                dc: None,
+                display: false,
+                display_width: None,
+                display_height: None,
+                disk_mib: None,
+                disk_image: None,
+                disk_mount: None,
+                nested_kvm: false,
+                files: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn grpc_start_params_preserves_cluster_and_node_spec_fields() {
+    let original = full_cluster_spec();
+    let json = serde_json::to_string(&original).expect("serialize full ClusterSpecFile");
+    let decoded = decode_start_params_spec(&json, &test_defaults())
+        .expect("decode ClusterSpecFile into StartParams");
+
+    // Interactive Start does not consume explore-only fields (corpus_in,
+    // corpus_out, trigger_probes). Every other ClusterSpecFile and NodeSpecFile
+    // field must survive verbatim.
+    let mut expected = original;
+    expected.corpus_in = None;
+    expected.corpus_out = None;
+    expected.trigger_probes.clear();
+
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn grpc_explore_params_preserves_cluster_and_node_spec_fields() {
+    let original = full_cluster_spec();
+    let mut val = serde_json::to_value(&original).expect("serialize full ClusterSpecFile");
+    // Inline Explore carries spec-level triggers in `spec_trigger_probes` and
+    // call-level overrides in `trigger_probes`.
+    val["spec_trigger_probes"] = val["trigger_probes"].clone();
+    let json = serde_json::to_string(&val).expect("serialize ExploreParams payload");
+
+    let decoded = decode_explore_params_spec(&json, &test_defaults())
+        .expect("decode ClusterSpecFile into ExploreParams");
+
+    assert_eq!(decoded.corpus_in, original.corpus_in);
+    assert_eq!(decoded.corpus_out, original.corpus_out);
+    assert_eq!(decoded.trigger_probes, original.trigger_probes);
+
+    let mut expected = original;
+    expected.corpus_in = None;
+    expected.corpus_out = None;
+    assert_eq!(decoded.spec, expected);
+}
+
+#[test]
+fn compose_parser_preserves_x_falsim_cluster_and_node_fields() {
+    let yaml = r#"
+name: compose-parity
+x-falsim:
+  mem_mib: 256
+  cores: 2
+  stop_when: driver
+  max_virtual_ms: 45000
+  slice_us: 75
+  sched_fuzz_ppm: 12500
+  packages:
+    - nixpkgs#busybox
+  network:
+    subnet: 10.42.0.0/24
+    latency_ms: 3
+    jitter_us: 250
+    drop_ppm: 500
+    duplicate_ppm: 250
+    links:
+      - from: n1
+        to: n2
+        latency_us: 5100
+        drop_ppm: 1000
+  faults:
+    - at_ms: 1200
+      kind: set_disk_error
+      node: n1
+      until_ms: 2400
+      io_error_ppm: 50000
+  nemesis:
+    tick_ms: 80
+    partition_prob_ppm: 100000
+    heal_prob_ppm: 200000
+    crash_prob_ppm: 75000
+    restart_prob_ppm: 250000
+    replace_prob_ppm: 15000
+    max_crashed: 2
+    clog_prob_ppm: 25000
+    pause_prob_ppm: 30000
+    asymmetric_partition_prob_ppm: 10000
+    clock_step_prob_ppm: 5000
+    max_clock_step_ms: 500
+    clock_drift_prob_ppm: 4000
+    max_clock_drift_ppm: 1500
+    disk_stall_prob_ppm: 8000
+    max_disk_stall_ms: 400
+    disk_error_prob_ppm: 9000
+    max_disk_error_ms: 600
+    disk_error_io_ppm: 80000
+    protect_nodes:
+      - n2
+  corpus_in: /workspace/corpus-in.json
+  corpus_out: /workspace/corpus-out.json
+  trigger_probes:
+    - raft.append_entries
+    - syscall:fsync
+services:
+  n1:
+    command: ["/bin/app", "--serve"]
+    working_dir: /srv/app
+    user: "1000:1000"
+    environment:
+      APP_ENV: sim
+    hostname: primary
+    extra_hosts:
+      - "peer.local:10.42.0.11"
+    x-falsim:
+      ip: 10.42.0.10
+      role: service
+      zone: us-east-1a
+      rack: rack-1
+      dc: dc-east
+      root: /workspace/roots/n1.erofs
+      root_hash: sha256:deadbeef
+      mem_mib: 512
+      cores: 2
+      clock_skew_ms: -25
+      clock_drift_ppm: 400
+      display: true
+      display_width: 1024
+      display_height: 768
+      disk_mib: 128
+      disk_image: /workspace/disks/base.img
+      disk_mount: /var/lib/data
+      nested_kvm: true
+      files:
+        - path: /etc/app.conf
+          contents: "mode=deterministic\n"
+          mode: 420
+  n2:
+    image: alpine:3.20
+    entrypoint: ["/bin/entrypoint"]
+    command: ["/bin/driver"]
+    x-falsim:
+      ip: 10.42.0.11
+      role: driver
+"#;
+
+    let spec = parse_compose_str(yaml, Path::new("/workspace"), "fallback")
+        .expect("parse full parity Compose file");
+
+    assert_eq!(spec.name, "compose-parity");
+    assert_eq!(spec.mem_mib, Some(256));
+    assert_eq!(spec.cores, Some(2));
+    assert_eq!(spec.stop_when.as_deref(), Some("driver"));
+    assert_eq!(spec.max_virtual_ms, Some(45_000));
+    assert_eq!(spec.slice_us, Some(75));
+    assert_eq!(spec.sched_fuzz_ppm, 12_500);
+    assert_eq!(spec.packages, vec!["nixpkgs#busybox"]);
+    assert_eq!(spec.corpus_in, Some(PathBuf::from("/workspace/corpus-in.json")));
+    assert_eq!(spec.corpus_out, Some(PathBuf::from("/workspace/corpus-out.json")));
+    assert_eq!(
+        spec.trigger_probes,
+        vec!["raft.append_entries", "syscall:fsync"]
+    );
+    assert_eq!(spec.network.subnet.as_deref(), Some("10.42.0.0/24"));
+    assert_eq!(spec.network.links.len(), 1);
+    assert_eq!(spec.faults.len(), 1);
+    assert_eq!(spec.faults[0].until_ms, Some(2_400));
+    assert_eq!(spec.faults[0].io_error_ppm, Some(50_000));
+
+    let nem = spec.nemesis.as_ref().expect("nemesis preserved");
+    assert_eq!(nem.replace_prob_ppm, 15_000);
+    assert_eq!(nem.disk_stall_prob_ppm, 8_000);
+    assert_eq!(nem.disk_error_io_ppm, 80_000);
+    assert_eq!(nem.protect_nodes, vec!["n2"]);
+
+    let n1 = &spec.nodes[0];
+    assert_eq!(n1.name, "n1");
+    assert_eq!(n1.root, Some(PathBuf::from("/workspace/roots/n1.erofs")));
+    assert_eq!(n1.root_hash.as_deref(), Some("sha256:deadbeef"));
+    assert_eq!(n1.zone.as_deref(), Some("us-east-1a"));
+    assert_eq!(n1.rack.as_deref(), Some("rack-1"));
+    assert_eq!(n1.dc.as_deref(), Some("dc-east"));
+    assert_eq!(n1.clock_skew_ms, -25);
+    assert_eq!(n1.clock_drift_ppm, 400);
+    assert!(n1.display);
+    assert_eq!(n1.display_width, Some(1024));
+    assert_eq!(n1.display_height, Some(768));
+    assert_eq!(n1.disk_mib, Some(128));
+    assert_eq!(n1.disk_image, Some(PathBuf::from("/workspace/disks/base.img")));
+    assert_eq!(n1.disk_mount.as_deref(), Some("/var/lib/data"));
+    assert!(n1.nested_kvm);
+    assert_eq!(n1.aliases, vec!["primary"]);
+    assert_eq!(n1.extra_hosts, vec!["peer.local:10.42.0.11"]);
+}
+
+#[test]
+fn compose_rejects_out_of_range_sched_fuzz_ppm() {
+    let yaml = r#"
+x-falsim:
+  sched_fuzz_ppm: 1000001
+services:
+  n1:
+    image: alpine:3.20
+    command: ["/bin/true"]
+"#;
+    let err = parse_compose_str(yaml, Path::new("/workspace"), "bad")
+        .expect_err("sched_fuzz_ppm > 1_000_000 must be rejected");
+    assert!(
+        err.to_string().contains("sched_fuzz_ppm"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn hotbed_explore_request_preserves_full_cluster_spec() {
+    let original = full_cluster_spec();
+    let req = HotbedExploreRequest {
+        spec: original.clone(),
+        options: serde_json::json!({
+            "mode": "guided",
+            "branches": 16,
+            "sched_fuzz_ppm": 12_500,
+        }),
+        known_probes: vec!["raft.append_entries".to_string()],
+        shards: 2,
+        override_spec: Some(HotbedOverrides {
+            falsim: Some("sha-abc123".to_string()),
+            kernel: None,
+            initrd: None,
+        }),
+    };
+    let serialized = serde_json::to_value(&req).expect("serialize HotbedExploreRequest");
+    let round_tripped: ClusterSpecFile =
+        serde_json::from_value(serialized["spec"].clone()).expect("round-trip Hotbed spec");
+    assert_eq!(round_tripped, original);
+}

@@ -33,6 +33,8 @@ CHECKED_SUFFIXES = {
     ".html",
     ".css",
     ".txt",
+    ".ts",
+    ".tsx",
 }
 
 # Directories of generated or third-party files: vendored crates are
@@ -40,6 +42,7 @@ CHECKED_SUFFIXES = {
 SKIP_DIRS = {
     ".git",
     ".jj",
+    ".t3",
     "target",
     "vendor",
     "result",

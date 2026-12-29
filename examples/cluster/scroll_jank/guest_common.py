@@ -30,7 +30,7 @@ def _ensure_rewind_guest_sdk() -> Any:
         importlib.invalidate_caches()
     if str(_BUILD_DIR) not in sys.path:
         sys.path.insert(0, str(_BUILD_DIR))
-    from falsim import guest  # type: ignore[import-not-found]
+    from falsim import guest  # type: ignore[import-not-found] -- guest package is mounted at runtime in /build
 
     return guest
 
@@ -61,7 +61,7 @@ def _run_coro_sync(coro: Any) -> Any:
 def bootstrap_playwright_env() -> None:
     """Adds Nix site-packages and auto-discovers Playwright browsers when needed."""
     try:
-        import playwright  # noqa: F401
+        import playwright  # noqa: F401 -- probe whether playwright is already importable before scanning Nix store
     except ImportError:
         for sp in sorted(glob.glob("/nix/store/*/lib/python*/site-packages")):
             if os.path.isdir(sp):

@@ -581,22 +581,22 @@ class Cluster:
         self, build: Union[str, os.PathLike[str], Dict[str, Any]]
     ) -> Dict[str, Any]:
         if isinstance(build, (str, os.PathLike)):
-            raw_ctx = os.fspath(build)
-            if not raw_ctx.strip():
+            if not str(build).strip():
                 raise ValueError("build context must not be empty")
-            return {"context": self._host_path(raw_ctx)}
+            return {"context": self._host_path(build)}
         if not isinstance(build, dict):
             raise TypeError(
                 "build must be a path string/PathLike or dict with context/dockerfile/target/args"
             )
         ctx = build.get("context", ".")
-        raw_ctx = os.fspath(ctx)
-        if not raw_ctx.strip():
+        if not isinstance(ctx, (str, os.PathLike)):
+            raise TypeError("build.context must be a string or PathLike")
+        if not str(ctx).strip():
             raise ValueError("build.context must not be empty")
-        out: Dict[str, Any] = {"context": self._host_path(raw_ctx)}
+        out: Dict[str, Any] = {"context": self._host_path(ctx)}
         dockerfile = build.get("dockerfile")
         if dockerfile is not None:
-            raw_df = os.fspath(dockerfile)
+            raw_df = dockerfile if isinstance(dockerfile, str) else str(Path(dockerfile))
             if not raw_df.strip():
                 raise ValueError("build.dockerfile must not be empty")
             out["dockerfile"] = raw_df
@@ -900,7 +900,7 @@ class Cluster:
         Hotbed's L0 bare-metal Falsim bridge (including client-side ELF probe
         extraction from ``sites_from``)."""
         if spec_path is not None:
-            with open(os.fspath(spec_path), "r", encoding="utf-8") as fh:
+            with open(spec_path, "r", encoding="utf-8") as fh:
                 spec_dict = json.load(fh)
         else:
             spec_dict = self.to_spec(
@@ -2195,7 +2195,7 @@ class Cluster:
         )
         if effective_backend == "hotbed":
             if path is not None:
-                with open(os.fspath(path), "r", encoding="utf-8") as fh:
+                with open(path, "r", encoding="utf-8") as fh:
                     spec_dict = json.load(fh)
             else:
                 spec_dict = self.to_spec(
@@ -2366,6 +2366,14 @@ class Cluster:
             if spec.get("slice_us") is not None
             else self._slice_us
         )
+        if spec.get("sched_fuzz_ppm") is not None:
+            staged_sched_fuzz_ppm = int(spec["sched_fuzz_ppm"])
+            if not (0 <= staged_sched_fuzz_ppm <= 1_000_000):
+                raise ClusterError(
+                    f"sched_fuzz_ppm ({staged_sched_fuzz_ppm}) must be in 0..=1_000_000"
+                )
+        else:
+            staged_sched_fuzz_ppm = self._sched_fuzz_ppm
         staged_packages = (
             list(spec["packages"])
             if isinstance(spec.get("packages"), list)
@@ -2378,6 +2386,11 @@ class Cluster:
         )
         staged_nemesis = (
             spec["nemesis"] if spec.get("nemesis") is not None else self._nemesis
+        )
+        staged_trigger_probes = (
+            [str(p) for p in spec["trigger_probes"]]
+            if isinstance(spec.get("trigger_probes"), list)
+            else list(self._trigger_probes)
         )
 
         staged_network = dict(self._network)
@@ -2412,9 +2425,11 @@ class Cluster:
         self._stop_when = staged_stop_when
         self._max_virtual_ms = staged_max_virtual_ms
         self._slice_us = staged_slice_us
+        self._sched_fuzz_ppm = staged_sched_fuzz_ppm
         self._packages = staged_packages
         self._faults = staged_faults
         self._nemesis = staged_nemesis
+        self._trigger_probes = staged_trigger_probes
         self._network = staged_network
         self._links = staged_links
         self._nodes = staged_nodes

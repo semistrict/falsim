@@ -89,6 +89,12 @@ jobs:
       - name: Prose lint
         run: python3 tools/check-prose.py
 
+      - name: Convention rules
+        run: python3 tools/check-rules.py
+
+      - name: Rule checker unit tests
+        run: python3 -m unittest -v tools/test_check_rules.py
+
   release-tools:
     needs: [changes]
     if: needs.changes.outputs.release_tools == 'true'

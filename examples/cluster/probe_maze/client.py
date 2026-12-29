@@ -23,7 +23,7 @@ for src in sorted(Path("/build").glob("falsim__*.py")):
     dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
 sys.path.insert(0, "/tmp/falsim_pkg")
 
-from falsim.guest import probe  # noqa: E402
+from falsim.guest import probe  # noqa: E402 -- imported after sys.path setup inside guest VM
 
 ROUNDS = 40
 # The streak that fails the client: 12 unless the command line says.
