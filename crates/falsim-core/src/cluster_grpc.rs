@@ -20,6 +20,7 @@ use falsim_trace::cluster::{
     ClusterSpecFile, DockerBuildSpec, FaultSpecFile, LinkSpecFile, NemesisSpecFile,
     NetworkSpecFile, NodeFileSpec, NodeSpecFile,
 };
+use falsim_trace::ebpf::EbpfSpec;
 use falsim_vmm::cluster::BranchConfig;
 use falsim_vmm::disk::DiskFaultConfig;
 use falsim_vmm::net::{ClogMode, HidEvent, LinkOverride, NetEvent};
@@ -901,6 +902,8 @@ struct StartParams {
     #[serde(default)]
     faults: Vec<FaultSpecFile>,
     nemesis: Option<NemesisSpecFile>,
+    #[serde(default)]
+    ebpf: Vec<EbpfSpec>,
     nodes: Vec<NodeStartParams>,
 }
 
@@ -947,6 +950,8 @@ struct NodeStartParams {
     aliases: Vec<String>,
     #[serde(default)]
     extra_hosts: Vec<String>,
+    #[serde(default)]
+    ebpf: Vec<EbpfSpec>,
 }
 
 fn default_cluster_name() -> String {
@@ -990,6 +995,8 @@ struct ExploreParams {
     #[serde(default)]
     faults: Vec<FaultSpecFile>,
     nemesis: Option<NemesisSpecFile>,
+    #[serde(default)]
+    ebpf: Vec<EbpfSpec>,
     #[serde(default)]
     nodes: Vec<NodeStartParams>,
 
@@ -1108,6 +1115,7 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         files: n.files,
         aliases: n.aliases,
         extra_hosts: n.extra_hosts,
+        ebpf: n.ebpf,
     }
 }
 
@@ -1144,6 +1152,7 @@ fn start_params_into_spec(
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        ebpf: p.ebpf,
         nodes: p
             .nodes
             .into_iter()
@@ -1268,6 +1277,7 @@ fn explore_inline_spec(params: &mut ExploreParams, defaults: &ServeDefaults) -> 
             .take()
             .map(|p| resolve_path(p, defaults)),
         trigger_probes: std::mem::take(&mut params.spec_trigger_probes),
+        ebpf: std::mem::take(&mut params.ebpf),
         nodes: std::mem::take(&mut params.nodes)
             .into_iter()
             .map(|n| node_start_to_spec(n, defaults))

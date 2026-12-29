@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use falsim_init::Job;
 use serde::{Deserialize, Serialize};
 
+use crate::ebpf::CompiledEbpfObject;
 use crate::machine::{ClockSource, CpuModel, Extras, Preemption};
 use crate::schedule::StallMax;
 use crate::stop::Stop;
@@ -236,6 +237,11 @@ pub struct Spec {
     pub virtio_devices: bool,
     pub cmdline: String,
     pub job: Job,
+    /// Deterministic compiled eBPF ELF64 objects staged into the initramfs
+    /// alongside `/falsum/job.json`. Omitted when empty so legacy specs and
+    /// run IDs stay byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ebpf_objects: Vec<CompiledEbpfObject>,
 }
 
 fn is_false(value: &bool) -> bool {

@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import type { Cluster, ClusterOptions, ExploreOptions } from "./cluster.js";
 import type { Duration } from "./duration.js";
+import type { EbpfInput } from "./ebpf.js";
 import type { NodeHandle } from "./node.js";
 import { toPathString } from "./paths.js";
 import {
@@ -119,6 +120,8 @@ export interface WorkloadBaseOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  /** Cluster-wide declarative eBPF programs attached by `falsim-init` on every node. */
+  ebpf?: EbpfInput;
   keyframes?: boolean;
   echo?: boolean;
   wallTimeout?: Duration;
@@ -353,6 +356,7 @@ export function workloadToClusterOptions(def: WorkloadBaseOptions): ClusterOptio
     nemesisEnabled: def.nemesisEnabled,
     buggify: def.buggify,
     triggerProbes: def.triggerProbes,
+    ebpf: def.ebpf,
     keyframes: def.keyframes,
     echo: def.echo,
     wallTimeout: def.wallTimeout,
