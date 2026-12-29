@@ -95,6 +95,18 @@ pub struct DaxSegment {
     pub foffset: u64,
 }
 
+/// Contiguous DAX memslot segment partitioned at the control/counter boundary
+/// (`COUNTERS_OFFSET`, rounded up to host page alignment `align`). Segments
+/// with `dirty_log == false` back the write-only SanCov edge counter arena and
+/// are mapped without dirty-page tracking (`flags = 0` on KVM, `RWX` on HVF).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaxSlotSegment {
+    pub moffset: u64,
+    pub len: u64,
+    pub foffset: u64,
+    pub dirty_log: bool,
+}
+
 /// Outcome of handling a `VirtIO-MMIO` register write.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MmioWriteOutcome {
@@ -780,6 +792,11 @@ pub fn validate_dax_mappings(
     Ok(())
 }
 
+/// Maximum number of [`DaxSlotSegment`]s [`dax_slot_segments_for`] can emit:
+/// at most `2 * MAX_DAX_MAPPINGS + 1` base segments, plus at most one split
+/// per non-identity mapping and one across the identity gap.
+pub const MAX_DAX_SLOT_SEGMENTS: usize = 3 * MAX_DAX_MAPPINGS + 2;
+
 /// Partitions `[0, cov_size)` into contiguous [`DaxSegment`]s from a map of
 /// active non-identity remappings. Callers must validate `mappings` with
 /// [`validate_dax_mappings`] first.
@@ -809,6 +826,53 @@ pub fn dax_segments_for(cov_size: u64, mappings: &BTreeMap<u64, DaxMapping>) -> 
         });
     }
     segs
+}
+
+/// Partitions `[0, cov_size)` into contiguous [`DaxSlotSegment`]s split at the
+/// control/counter boundary (`COUNTERS_OFFSET`, rounded up to `align`) in
+/// backing `foffset` space so the write-only SanCov counter arena stays out of
+/// hypervisor dirty-page tracking on KVM and HVF.
+pub fn dax_slot_segments_for(
+    cov_size: u64,
+    mappings: &BTreeMap<u64, DaxMapping>,
+    align: u64,
+) -> Vec<DaxSlotSegment> {
+    let split = (crate::coverage::COUNTERS_OFFSET as u64).next_multiple_of(align.max(1));
+    let base = dax_segments_for(cov_size, mappings);
+    let mut out = Vec::with_capacity(base.len() + 2);
+    for seg in base {
+        let f_end = seg.foffset.saturating_add(seg.len);
+        if f_end <= split {
+            out.push(DaxSlotSegment {
+                moffset: seg.moffset,
+                len: seg.len,
+                foffset: seg.foffset,
+                dirty_log: true,
+            });
+        } else if seg.foffset >= split {
+            out.push(DaxSlotSegment {
+                moffset: seg.moffset,
+                len: seg.len,
+                foffset: seg.foffset,
+                dirty_log: false,
+            });
+        } else {
+            let ctrl_len = split - seg.foffset;
+            out.push(DaxSlotSegment {
+                moffset: seg.moffset,
+                len: ctrl_len,
+                foffset: seg.foffset,
+                dirty_log: true,
+            });
+            out.push(DaxSlotSegment {
+                moffset: seg.moffset + ctrl_len,
+                len: seg.len - ctrl_len,
+                foffset: split,
+                dirty_log: false,
+            });
+        }
+    }
+    out
 }
 
 fn fuse_ok(unique: u64, payload: &[u8]) -> Vec<u8> {
@@ -1156,5 +1220,73 @@ mod tests {
             },
         );
         assert!(vfs.validate(4096).is_err());
+    }
+
+    #[test]
+    fn dax_slot_segments_split_control_and_counters() {
+        let cov_size = 4u64 << 20;
+        let empty = BTreeMap::new();
+
+        // 4 KiB and 16 KiB hosts split at exact COUNTERS_OFFSET (0x28000).
+        for align in [4096u64, 16384u64] {
+            let segs = dax_slot_segments_for(cov_size, &empty, align);
+            assert_eq!(
+                segs,
+                vec![
+                    DaxSlotSegment {
+                        moffset: 0,
+                        len: 0x28000,
+                        foffset: 0,
+                        dirty_log: true,
+                    },
+                    DaxSlotSegment {
+                        moffset: 0x28000,
+                        len: cov_size - 0x28000,
+                        foffset: 0x28000,
+                        dirty_log: false,
+                    },
+                ]
+            );
+        }
+
+        // 64 KiB hosts align the split up to 0x30000 so memslots remain host-page aligned.
+        let segs_64k = dax_slot_segments_for(cov_size, &empty, 65536);
+        assert_eq!(segs_64k.len(), 2);
+        assert_eq!((segs_64k[0].len, segs_64k[0].dirty_log), (0x30000, true));
+        assert_eq!(
+            (segs_64k[1].moffset, segs_64k[1].foffset, segs_64k[1].dirty_log),
+            (0x30000, 0x30000, false)
+        );
+
+        // Non-identity remap straddling 0x28000 splits cleanly at backing 0x28000.
+        let mut mappings = BTreeMap::new();
+        mappings.insert(
+            0x10_0000,
+            DaxMapping {
+                foffset: 0x20000,
+                len: 0x20000,
+            },
+        );
+        let segs = dax_slot_segments_for(cov_size, &mappings, 4096);
+        let total: u64 = segs.iter().map(|s| s.len).sum();
+        assert_eq!(total, cov_size);
+        let mut cursor = 0u64;
+        for s in &segs {
+            assert_eq!(s.moffset, cursor);
+            cursor += s.len;
+            if s.dirty_log {
+                assert!(s.foffset + s.len <= 0x28000);
+            } else {
+                assert!(s.foffset >= 0x28000);
+            }
+        }
+        assert!(
+            segs.iter()
+                .any(|s| s.moffset == 0x10_0000 && s.len == 0x8000 && s.dirty_log)
+        );
+        assert!(
+            segs.iter()
+                .any(|s| s.moffset == 0x10_8000 && s.len == 0x18000 && !s.dirty_log)
+        );
     }
 }

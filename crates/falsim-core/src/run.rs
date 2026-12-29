@@ -2083,12 +2083,16 @@ impl Run {
         let store = Store::open(&home.store()).ok();
         let system_map =
             fs::read_to_string(self.manifest.spec.kernel.with_file_name(SYSTEM_MAP)).ok();
+        let excluded_counter_pages = machine
+            .coverage_region()
+            .and_then(|c| c.counter_page_range(falsim_vmm::layout::RAM_BASE));
         let mut watch = crate::state::Watch::new(
             &layers,
             store.as_ref(),
             system_map,
             start,
             machine.ram_pages(),
+            excluded_counter_pages,
         )?;
         let after: Vec<u64> = steps
             .iter()

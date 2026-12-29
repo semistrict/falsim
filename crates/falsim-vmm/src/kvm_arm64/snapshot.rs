@@ -770,6 +770,7 @@ impl Machine {
         {
             indices.push(off as usize / PAGE_SIZE);
         }
+        self.dev.exclude_cov_counter_pages(&mut indices);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -815,6 +816,7 @@ impl Machine {
         {
             indices.push(off as usize / PAGE_SIZE);
         }
+        self.dev.exclude_cov_counter_pages(&mut indices);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -848,8 +850,12 @@ impl Machine {
 
         let ram = self.dev.ram.as_slice();
         let page_count = ram.len() / PAGE_SIZE;
+        let skip = self.dev.cov_counter_page_range();
         let mut indices = Vec::new();
         for i in 0..page_count {
+            if skip.as_ref().is_some_and(|r| r.contains(&i)) {
+                continue;
+            }
             let chunk = &ram[i * PAGE_SIZE..(i + 1) * PAGE_SIZE];
             if chunk.iter().any(|&b| b != 0) {
                 indices.push(i);
@@ -992,7 +998,9 @@ impl Machine {
         debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
 
         for (page, _) in &restored {
-            m.dev.ram.mark_page(*page as usize);
+            if !m.dev.is_cov_counter_page(*page as usize) {
+                m.dev.ram.mark_page(*page as usize);
+            }
         }
         read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());

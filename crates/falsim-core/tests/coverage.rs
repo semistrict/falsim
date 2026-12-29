@@ -1956,3 +1956,154 @@ fn wait_probe_aims_fault_injection_across_reboot_and_replays_deterministically()
         "aimed-fault wait_probe session must replay bit-for-bit: {replayed:?}"
     );
 }
+
+/// SanCov edge counter pages (`COUNTERS_OFFSET..REGION_SIZE`) live in a
+/// non-dirty-logged memslot, are omitted from keyframes, checkpoints, and
+/// `ram_hash`, and are zeroed on rewind while preserving control-header probes,
+/// module registrations, and bit-for-bit replay determinism.
+#[test]
+fn sancov_counters_excluded_from_dirty_log_keyframes_and_zeroed_on_rewind() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
+    if Command::new(&clang).arg("--version").output().is_err() {
+        eprintln!("skipped: {clang} unavailable");
+        return;
+    }
+
+    let dir = TempDir::new("sancov-split");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let sdk = repo().join("sdk/c");
+    let ld = sdk.join("falsim-cov.ld");
+    let ld_arg = format!("-Wl,-T,{}", ld.display());
+    let status = Command::new(&clang)
+        .args([
+            "-static",
+            "-O2",
+            "-fsanitize-coverage=inline-8bit-counters,pc-table",
+            "-fno-sanitize-link-runtime",
+            &ld_arg,
+            "-I",
+        ])
+        .arg(&sdk)
+        .arg(repo().join("crates/falsim-core/tests/guest/sancov_bench_guest.c"))
+        .arg(sdk.join("falsim-cov.c"))
+        .arg("-o")
+        .arg(root.join("sancov_bench_guest"))
+        .status()
+        .expect("compile sancov_bench_guest");
+    assert!(status.success(), "sancov_bench_guest compile failed: {status}");
+
+    let home = Home::at(dir.0.join("home")).expect("home");
+    let spec_file: ClusterSpecFile = serde_json::from_value(serde_json::json!({
+        "name": "sancov-split-test",
+        "mem_mib": 128,
+        "cores": 1,
+        "stop_when": "all",
+        "max_virtual_ms": 5000,
+        "nodes": [{
+            "name": "n0",
+            "root": root.to_string_lossy(),
+            "command": ["/sancov_bench_guest", "300"],
+            "role": "service",
+        }]
+    }))
+    .expect("valid spec");
+    let spec_src = serde_json::to_string(&spec_file).unwrap();
+    let opts = ClusterRunOptions {
+        seed: 7,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let mut prep =
+        prepare_cluster(&home, &guest, &spec_file, Path::new("."), &spec_src, &opts)
+            .expect("prepare");
+    prep.cluster_config.parallel = false;
+    let counter_range = falsim_vmm::coverage_counter_page_range_for_config(
+        &prep.cluster_config.nodes[0].config,
+    )
+    .expect("counter page range")
+    .expect("coverage enabled");
+
+    // 1. Keyframes (full + delta) and checkpoints must contain zero SanCov counter pages.
+    let mut c = Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot");
+    assert_eq!(
+        c.run(&mut Noop, Some(40_000_000), None)
+            .expect("warm run")
+            .stop,
+        ClusterStop::Paused
+    );
+    let warm_cov = node_coverage(&c);
+    assert_eq!(warm_cov.stats.sancov_modules, 1);
+    assert!(warm_cov.edges_reached() >= 64, "warm-up must touch >= 64 edges");
+    assert_eq!(warm_cov.probes().get("sancov_bench_warm"), Some(&1));
+
+    let mut hash_pages = falsim_core::state::HashPages;
+    let kf_warm = c.keyframe(&mut hash_pages, None, &[None]).expect("warm kf");
+    let warm_kf_pages = &kf_warm.nodes[0].keyframe.as_ref().unwrap().pages;
+    assert!(
+        warm_kf_pages
+            .iter()
+            .all(|&(p, _)| !counter_range.contains(&(p as usize))),
+        "full warm keyframe must omit all SanCov counter pages ({counter_range:?})"
+    );
+
+    let root_cp = c.checkpoint().expect("warm checkpoint");
+    let root_ram = c.ram_hashes().expect("root ram hash");
+
+    let end = run_to_end(&mut c);
+    assert_eq!(end.stop, ClusterStop::Completed);
+    let post_cov = node_coverage(&c);
+    assert!(
+        post_cov.edges_reached() >= 300,
+        "post-warm run must record >= 300 edges, got {}",
+        post_cov.edges_reached()
+    );
+    assert_eq!(post_cov.probes().get("sancov_bench_done"), Some(&1));
+
+    let warm_step = kf_warm.nodes[0].keyframe.as_ref().unwrap().step;
+    let kf_delta = c
+        .keyframe(&mut hash_pages, Some(kf_warm.cluster_step), &[Some(warm_step)])
+        .expect("delta kf");
+    let delta_kf_pages = &kf_delta.nodes[0].keyframe.as_ref().unwrap().pages;
+    assert!(
+        delta_kf_pages
+            .iter()
+            .all(|&(p, _)| !counter_range.contains(&(p as usize))),
+        "delta keyframe must omit all SanCov counter pages ({counter_range:?})"
+    );
+
+    // Rewinding must keep ram_hash identical, preserve warm probes/module table,
+    // and zero all claimed SanCov counters.
+    let st = c.rewind(root_cp).expect("rewind to warm root");
+    assert_eq!(c.ram_hashes().expect("post-rewind ram hash"), root_ram);
+    let after_rw = node_coverage(&c);
+    assert_eq!(after_rw.probes().get("sancov_bench_warm"), Some(&1));
+    assert_eq!(after_rw.probes().get("sancov_bench_done"), None);
+    assert_eq!(after_rw.stats.sancov_modules, 1);
+    assert_eq!(
+        after_rw.edges_reached(),
+        0,
+        "rewind must zero claimed SanCov counters for write-only SanCov workloads"
+    );
+    assert!(
+        st.pages_rewritten < 500,
+        "expected pages_rewritten ({}) to exclude the ~300 SanCov counter pages",
+        st.pages_rewritten
+    );
+
+    // 2. Recorded run with keyframes must replay identically with CompareMachine::Every.
+    let recorded = ClusterRun::record(&home, &prep, Keyframes::Take, false, None).expect("record");
+    let replayed = recorded
+        .replay(&home, CompareMachine::Every)
+        .expect("replay");
+    assert!(
+        replayed.identical,
+        "SanCov recording must replay bit-for-bit with CompareMachine::Every: {replayed:?}"
+    );
+}
