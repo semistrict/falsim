@@ -2,9 +2,9 @@
 /**
  * Worktree bootstrap script for Falsim (invoked by t3.json on worktree create).
  *
- * - Writes `.t3/setup-running` (PID) while running and replaces it with
- *   `.t3/setup-done` or `.t3/setup-failed` on exit or signal cancellation so
- *   agents never race a concurrent pnpm install.
+ * - Exclusively acquires `.t3/setup-running` (PID) before touching terminal
+ *   markers, and replaces it with `.t3/setup-done` or `.t3/setup-failed` on
+ *   exit or signal cancellation so concurrent runs never clobber each other.
  * - Supports both the current `ui/` standalone pnpm lockfile layout and a
  *   root pnpm workspace layout (`pnpm-workspace.yaml` + root `pnpm-lock.yaml`).
  * - Warns when the pnpm store resides on a different filesystem than the
@@ -64,10 +64,9 @@ export function parseStoreDirFromModulesYaml(text) {
     const match = /^\s*storeDir:\s*(.+?)\s*$/.exec(line);
     if (!match) continue;
     let raw = match[1].trim();
-    if (
-      (raw.startsWith("'") && raw.endsWith("'")) ||
-      (raw.startsWith('"') && raw.endsWith('"'))
-    ) {
+    const isQuoted =
+      (raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"'));
+    if (isQuoted) {
       raw = raw.slice(1, -1);
     }
     return raw || null;
@@ -129,6 +128,45 @@ export function warnIfCrossFilesystemStore(modulesDir, worktree, stderr = proces
   return true;
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
+ * Exclusively acquires `runningMarker` with `wx`. Returns `{ acquired: true }`
+ * when this process owns the lock, or `{ acquired: false, ownerPid }` when
+ * another live setup process owns it. Stale markers from dead PIDs are cleared.
+ */
+export function acquireRunningMarker(runningMarker, pid = process.pid) {
+  NodeFS.mkdirSync(NodePath.dirname(runningMarker), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      NodeFS.writeFileSync(runningMarker, `${pid}\n`, { flag: "wx" });
+      return { acquired: true, ownerPid: pid };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let existingPid = Number.NaN;
+      try {
+        existingPid = Number.parseInt(NodeFS.readFileSync(runningMarker, "utf8").trim(), 10);
+      } catch {
+        // Marker vanished between EEXIST and read; retry acquisition.
+        continue;
+      }
+      if (isPidAlive(existingPid)) {
+        return { acquired: false, ownerPid: existingPid };
+      }
+      NodeFS.rmSync(runningMarker, { force: true });
+    }
+  }
+  return { acquired: false, ownerPid: null };
+}
+
 async function runSetup(argv = process.argv.slice(2)) {
   const skipInstall = argv.includes("--skip-install");
   const scriptDir = NodePath.dirname(fileURLToPath(import.meta.url));
@@ -138,22 +176,39 @@ async function runSetup(argv = process.argv.slice(2)) {
   const runningMarker = NodePath.join(markerDir, "setup-running");
   const doneMarker = NodePath.join(markerDir, "setup-done");
   const failedMarker = NodePath.join(markerDir, "setup-failed");
+
+  const lock = acquireRunningMarker(runningMarker, process.pid);
+  if (!lock.acquired) {
+    process.stderr.write(
+      `Another setup-worktree process (PID ${lock.ownerPid ?? "unknown"}) is already running for ${worktree}.\n`,
+    );
+    process.exit(1);
+  }
+
+  let ownsMarker = true;
   NodeFS.rmSync(doneMarker, { force: true });
   NodeFS.rmSync(failedMarker, { force: true });
-  NodeFS.mkdirSync(markerDir, { recursive: true });
-  NodeFS.writeFileSync(runningMarker, `${process.pid}\n`);
 
   let failureDetail = "";
   process.on("uncaughtExceptionMonitor", (error) => {
     failureDetail = error?.stack ?? String(error);
   });
   process.on("exit", (code) => {
+    if (!ownsMarker) return;
+    ownsMarker = false;
     if (code === 0) {
       NodeFS.writeFileSync(doneMarker, "");
     } else {
       NodeFS.writeFileSync(failedMarker, `Setup exited with code ${code}.\n${failureDetail}\n`);
     }
-    NodeFS.rmSync(runningMarker, { force: true });
+    try {
+      const recorded = Number.parseInt(NodeFS.readFileSync(runningMarker, "utf8").trim(), 10);
+      if (recorded === process.pid) {
+        NodeFS.rmSync(runningMarker, { force: true });
+      }
+    } catch {
+      // Marker already removed.
+    }
   });
 
   let cancelSignal;

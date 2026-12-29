@@ -8,6 +8,8 @@ recordings/
 
 # Build outputs and caches.
 .t3/
+/.env
+/ui/.env
 .ci-artifacts/
 .ci-bins/
 .ci-guest/

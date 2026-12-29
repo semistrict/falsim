@@ -17,7 +17,9 @@ SPEC.loader.exec_module(test_weakening)
 
 
 class TestWeakeningTests(unittest.TestCase):
-    def test_flags_ignoring_existing_test_but_allows_new_should_panic_test(self) -> None:
+    def test_flags_ignoring_existing_rust_and_js_tests_while_allowing_new_should_panic(
+        self,
+    ) -> None:
         ignore_existing = "\n".join(
             [
                 "diff --git a/crates/falsim-core/tests/foo.rs b/crates/falsim-core/tests/foo.rs",
@@ -30,12 +32,27 @@ class TestWeakeningTests(unittest.TestCase):
         flags = test_weakening.analyze_diff(ignore_existing)
         self.assertEqual([f.rule for f in flags], ["test-ignored"])
 
+        # Replacing `it("ok", f)` with `it.skip("ok", f)` must be caught!
+        js_skip_existing = "\n".join(
+            [
+                "diff --git a/ui/src/server/local-only.test.ts b/ui/src/server/local-only.test.ts",
+                "--- a/ui/src/server/local-only.test.ts",
+                "+++ b/ui/src/server/local-only.test.ts",
+                "@@ -10,1 +10,1 @@",
+                '-it("ok", f);',
+                '+it.skip("ok", f);',
+            ]
+        )
+        js_rules = {f.rule for f in test_weakening.analyze_diff(js_skip_existing)}
+        self.assertIn("test-ignored", js_rules)
+        self.assertIn("test-removed", js_rules)
+
         new_panic_test = "\n".join(
             [
                 "diff --git a/crates/falsim-core/tests/foo.rs b/crates/falsim-core/tests/foo.rs",
                 "--- a/crates/falsim-core/tests/foo.rs",
                 "+++ b/crates/falsim-core/tests/foo.rs",
-                "@@ -10,0 +11,4 @@",
+                "@@ -10,0 +11,5 @@",
                 "+#[test]",
                 "+#[should_panic]",
                 "+fn rejects_bad_input() {",
@@ -74,18 +91,47 @@ class TestWeakeningTests(unittest.TestCase):
         )
         self.assertEqual(test_weakening.analyze_diff(moved), [])
 
-    def test_flags_removing_checked_suffix_from_prose_linter(self) -> None:
-        drop_ts = "\n".join(
+    def test_scope_checks_catch_skip_dirs_additions_and_suffix_drops_without_false_positives(
+        self,
+    ) -> None:
+        diff_prose = "\n".join(
             [
                 "diff --git a/tools/check-prose.py b/tools/check-prose.py",
                 "--- a/tools/check-prose.py",
                 "+++ b/tools/check-prose.py",
-                "@@ -35,1 +35,0 @@",
+                "@@ -10,1 +10,1 @@",
                 '-    ".ts",',
+                '+    "crates",',
             ]
         )
-        flags = test_weakening.analyze_diff(drop_ts)
-        self.assertEqual([f.rule for f in flags], ["scope-reduced"])
+        old_src = 'CHECKED_SUFFIXES = {".md", ".ts"}\nSKIP_DIRS = {".git", ".venv"}\n'
+        # Adding "crates" to SKIP_DIRS and dropping ".ts" from CHECKED_SUFFIXES -> 2 flags.
+        bad_new = 'CHECKED_SUFFIXES = {".md"}\nSKIP_DIRS = {".git", ".venv", "crates"}\n'
+        flags = test_weakening.analyze_diff(
+            diff_prose,
+            old_file=lambda _p: old_src,
+            new_file=lambda _p: bad_new,
+        )
+        self.assertEqual(len(flags), 2)
+        self.assertTrue(all(f.rule == "scope-reduced" for f in flags))
+
+        # Removing ".venv" from SKIP_DIRS expands coverage and must NOT be flagged.
+        expanded_new = 'CHECKED_SUFFIXES = {".md", ".ts"}\nSKIP_DIRS = {".git"}\n'
+        self.assertEqual(
+            test_weakening.analyze_diff(
+                diff_prose,
+                old_file=lambda _p: old_src,
+                new_file=lambda _p: expanded_new,
+            ),
+            [],
+        )
+
+    def test_trailer_requires_nonblank_reason_on_same_line(self) -> None:
+        self.assertIsNotNone(
+            test_weakening.TRAILER_RE.search("Weakens-tests: replaced redundant smoke test\n")
+        )
+        self.assertIsNone(test_weakening.TRAILER_RE.search("Weakens-tests:\n\n# Heading\n"))
+        self.assertIsNone(test_weakening.TRAILER_RE.search("Weakens-tests:   \nNext line\n"))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  acquireRunningMarker,
   detectPnpmLayout,
   linkEnvFiles,
   parseStoreDirFromModulesYaml,
@@ -44,13 +45,12 @@ describe("setup-worktree", () => {
 
   it("parses storeDir from YAML and JSON .modules.yaml formats", () => {
     assert.equal(
-      parseStoreDirFromModulesYaml("hoistPattern:\n  - '*'\nstoreDir: '/Users/dev/.pnpm-store/v10'\n"),
+      parseStoreDirFromModulesYaml(
+        "hoistPattern:\n  - '*'\nstoreDir: '/Users/dev/.pnpm-store/v10'\n",
+      ),
       "/Users/dev/.pnpm-store/v10",
     );
-    assert.equal(
-      parseStoreDirFromModulesYaml("storeDir: /tmp/store\n"),
-      "/tmp/store",
-    );
+    assert.equal(parseStoreDirFromModulesYaml("storeDir: /tmp/store\n"), "/tmp/store");
     assert.equal(
       parseStoreDirFromModulesYaml('{"storeDir": "/var/pnpm/store"}'),
       "/var/pnpm/store",
@@ -75,13 +75,16 @@ describe("setup-worktree", () => {
       assert.ok(NodeFS.lstatSync(NodePath.join(wt, ".env")).isSymbolicLink());
       assert.equal(NodeFS.readFileSync(NodePath.join(wt, ".env"), "utf8"), "ROOT_VAR=1\n");
       assert.equal(NodeFS.lstatSync(NodePath.join(wt, "ui", ".env")).isSymbolicLink(), false);
-      assert.equal(NodeFS.readFileSync(NodePath.join(wt, "ui", ".env"), "utf8"), "LOCAL_OVERRIDE=3\n");
+      assert.equal(
+        NodeFS.readFileSync(NodePath.join(wt, "ui", ".env"), "utf8"),
+        "LOCAL_OVERRIDE=3\n",
+      );
     } finally {
       NodeFS.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it("writes setup-done marker on success and setup-failed when T3CODE_PROJECT_ROOT is missing", () => {
+  it("writes setup-done on success, setup-failed on error, and refuses to clobber active setup-running", () => {
     const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "falsim-wt-markers-"));
     try {
       const root = NodePath.join(tmp, "root");
@@ -90,13 +93,29 @@ describe("setup-worktree", () => {
       NodeFS.mkdirSync(wt, { recursive: true });
       NodeFS.writeFileSync(NodePath.join(root, ".env"), "A=1\n");
 
+      // Active PID holding setup-running must not be clobbered by a second invocation.
+      const runningPath = NodePath.join(wt, ".t3", "setup-running");
+      assert.deepEqual(acquireRunningMarker(runningPath, process.pid), {
+        acquired: true,
+        ownerPid: process.pid,
+      });
+      const busy = NodeChildProcess.spawnSync(process.execPath, [SCRIPT_PATH, "--skip-install"], {
+        env: { ...process.env, T3CODE_PROJECT_ROOT: root, FALSIM_WORKTREE_DIR: wt },
+        encoding: "utf8",
+      });
+      assert.notEqual(busy.status, 0);
+      assert.equal(NodeFS.readFileSync(runningPath, "utf8").trim(), String(process.pid));
+      assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-done")), false);
+      assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-failed")), false);
+      NodeFS.rmSync(runningPath, { force: true });
+
       const ok = NodeChildProcess.spawnSync(process.execPath, [SCRIPT_PATH, "--skip-install"], {
         env: { ...process.env, T3CODE_PROJECT_ROOT: root, FALSIM_WORKTREE_DIR: wt },
         encoding: "utf8",
       });
       assert.equal(ok.status, 0, ok.stderr);
       assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-done")), true);
-      assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-running")), false);
+      assert.equal(NodeFS.existsSync(runningPath), false);
       assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-failed")), false);
 
       const envWithoutRoot = { ...process.env, FALSIM_WORKTREE_DIR: wt };
@@ -108,7 +127,7 @@ describe("setup-worktree", () => {
       assert.notEqual(fail.status, 0);
       assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-failed")), true);
       assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-done")), false);
-      assert.equal(NodeFS.existsSync(NodePath.join(wt, ".t3", "setup-running")), false);
+      assert.equal(NodeFS.existsSync(runningPath), false);
     } finally {
       NodeFS.rmSync(tmp, { recursive: true, force: true });
     }

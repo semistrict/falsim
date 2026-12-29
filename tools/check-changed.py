@@ -303,7 +303,10 @@ def plan_steps(
         for f in changed_files
     ) and (root / "tools" / "format-freeze.py").is_file():
         steps.append(
-            Step("format-freeze", (sys.executable, "tools/format-freeze.py", "--base", base))
+            Step(
+                "format-freeze",
+                (sys.executable, "tools/format-freeze.py", "--base", base, "--worktree"),
+            )
         )
 
     # 2. Tool & guardrail self-tests when their files change.
@@ -390,11 +393,20 @@ def plan_steps(
             steps.append(Step("python-sdk (unit)", cmd, env_extra=env_extra))
 
     # 5. Web UI + npm launcher checks.
+    skipped_notes: list[str] = []
     if matched_filters.get("web_ui"):
         ui_dir = root / "ui"
         if (ui_dir / "node_modules").is_dir() or (root / "node_modules").is_dir():
+            # Fresh worktrees do not have the gitignored TanStack routeTree.gen.ts
+            # until Vite build generates it (mirroring CI's web-ui job).
+            if not (ui_dir / "src" / "routeTree.gen.ts").is_file():
+                steps.append(Step("ui build", ("pnpm", "--dir", "ui", "build")))
             steps.append(Step("ui typecheck", ("pnpm", "--dir", "ui", "typecheck")))
             steps.append(Step("ui test", ("pnpm", "--dir", "ui", "test")))
+        else:
+            skipped_notes.append(
+                "ui checks skipped: node_modules not installed (run `node tools/setup-worktree.mjs`)"
+            )
         if any(f.startswith("npm/") for f in changed_files) and (
             root / "npm" / "falsim" / "bin" / "falsim.test.js"
         ).is_file():
@@ -408,7 +420,7 @@ def plan_steps(
         ci_also.append("vm-tests-sdk")
     if matched_filters.get("arm64_initrd"):
         ci_also.append("arm64-initrd")
-    return steps, ci_also
+    return steps, ci_also, skipped_notes
 
 
 def run_step(step: Step, timeout_seconds: int) -> StepResult:
@@ -484,7 +496,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     filters = parse_ci_path_filters()
     matched = evaluate_filters(changed_files, filters)
-    steps, ci_also = plan_steps(changed_files, base, matched)
+    steps, ci_also, skipped_notes = plan_steps(changed_files, base, matched)
 
     active_filters = [k for k, v in matched.items() if v]
     print(
@@ -495,6 +507,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         for step in steps:
             print(f"  would run [{step.name}]: {' '.join(step.cmd)}")
+        for note in skipped_notes:
+            print(f"  {note}")
         if ci_also:
             print(f"  CI also runs: {', '.join(ci_also)}")
         return 0
@@ -522,6 +536,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else f"{res.elapsed_s:.1f}s"
         )
         print(f"  {res.outcome:7s}  {res.name}  {timing}")
+    for note in skipped_notes:
+        print(f"  {note}")
     if ci_also:
         print(f"  CI also runs: {', '.join(ci_also)}")
 

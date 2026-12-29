@@ -1,7 +1,7 @@
 // Counts test cases added and removed by a pull request from a zero-context
 // unified diff (`git diff -U0 base...head`), covering Rust, Python, JS/TS, and
 // Go tests across Falsim.
-const MARKER = "<!-- test-delta -->";
+const MARKER = "<!-- falsim-pr-size-test-delta -->";
 const NET_CASES_TO_REPORT = 8;
 const NET_LINES_TO_REPORT = 150;
 

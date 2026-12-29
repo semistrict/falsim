@@ -50,13 +50,38 @@ class CheckChangedTests(unittest.TestCase):
         filters = check_changed.parse_ci_path_filters()
         changed = ["docs/internals/surface-parity.md"]
         matched = check_changed.evaluate_filters(changed, filters)
-        steps, ci_also = check_changed.plan_steps(changed, "HEAD", matched)
+        steps, ci_also, skipped_notes = check_changed.plan_steps(changed, "HEAD", matched)
         names = [s.name for s in steps]
         self.assertIn("prose", names)
         self.assertIn("rules", names)
         self.assertNotIn("cargo clippy", names)
         self.assertNotIn("python-sdk (unit)", names)
         self.assertEqual(ci_also, [])
+        self.assertEqual(skipped_notes, [])
+
+    def test_plan_steps_ui_builds_route_tree_or_surfaces_missing_install(self) -> None:
+        import tempfile
+
+        filters = check_changed.parse_ci_path_filters()
+        changed = ["ui/src/lib/handoff.ts"]
+        matched = check_changed.evaluate_filters(changed, filters)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ui" / "src" / "lib").mkdir(parents=True)
+            (root / "ui" / "src" / "lib" / "handoff.ts").write_text("export const x = 1;\n")
+
+            # Without node_modules, an explicit skip note is returned.
+            steps_no_nm, _, skips_no_nm = check_changed.plan_steps(changed, "HEAD", matched, root=root)
+            self.assertNotIn("ui typecheck", [s.name for s in steps_no_nm])
+            self.assertTrue(any("node_modules not installed" in n for n in skips_no_nm))
+
+            # With node_modules but no routeTree.gen.ts, ui build runs before ui typecheck.
+            (root / "ui" / "node_modules").mkdir()
+            steps_fresh, _, skips_fresh = check_changed.plan_steps(changed, "HEAD", matched, root=root)
+            names = [s.name for s in steps_fresh]
+            self.assertEqual(skips_fresh, [])
+            self.assertIn("ui build", names)
+            self.assertLess(names.index("ui build"), names.index("ui typecheck"))
 
     def test_compact_step_output_extracts_window_around_primary_diagnostic(self) -> None:
         preamble = [f"compiling crate-{i} v0.1.0" for i in range(60)]
