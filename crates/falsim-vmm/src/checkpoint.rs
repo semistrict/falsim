@@ -685,7 +685,7 @@ impl std::error::Error for TemplateBootTimedOut {}
 
 /// Outcome of attempting to boot a reusable pre-mount template VM.
 pub(crate) enum TemplateBootOutcome {
-    Ready(Machine, CheckpointId, u64),
+    Ready(Box<Machine>, CheckpointId, u64),
     Unsupported,
     TimedOut,
 }
@@ -886,10 +886,9 @@ impl Machine {
         }
 
         let mut tpl_cfg = config.clone();
-        tpl_cfg.disk_attached = disk_capacity_bytes.is_some()
-            || config.disk_mib.is_some()
-            || config.disk_image.is_some()
-            || config.disk_attached;
+        // Trust only the authoritative live disk presence passed by the caller
+        // (so a diskless snapshot restore never re-exposes a boot-time disk).
+        tpl_cfg.disk_attached = disk_capacity_bytes.is_some();
         tpl_cfg.disk_mib = None;
         tpl_cfg.disk_image = None;
         tpl_cfg.disk_image_hash = None;
@@ -999,7 +998,7 @@ impl Machine {
         let template_now = m.now();
         let cp = m.checkpoint()?;
         m.detach_disk_keep_virtio_blk();
-        Ok(TemplateBootOutcome::Ready(m, cp, template_now))
+        Ok(TemplateBootOutcome::Ready(Box::new(m), cp, template_now))
     }
 
     /// Resets boot-local monitor counters and trace encoders, advances the

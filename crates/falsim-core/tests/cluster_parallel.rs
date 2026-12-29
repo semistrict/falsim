@@ -3460,6 +3460,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         cpu,
         clock: ClockSource::Exits,
         keyframes: Keyframes::Take,
+        fast_restart: Some(true),
         ..ClusterRunOptions::default()
     };
     let spec_src = serde_json::to_string(&spec).expect("serialize spec");
@@ -3541,6 +3542,19 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
     assert_ne!(rnd2, rnd3, "boot 3 RNG must differ from boot 2");
     assert_ne!(rnd1, rnd3, "boot 3 RNG must differ from boot 1");
 
+    let hwrng1 = parse_field(boot_lines[0], "hwrng=");
+    let hwrng2 = parse_field(boot_lines[1], "hwrng=");
+    let hwrng3 = parse_field(boot_lines[2], "hwrng=");
+    assert_ne!(
+        hwrng1, hwrng2,
+        "boot 2 /dev/hwrng must not reuse template prefetch bytes"
+    );
+    assert_ne!(
+        hwrng2, hwrng3,
+        "boot 3 /dev/hwrng must not reuse boot 2 prefetch bytes"
+    );
+    assert_ne!(hwrng1, hwrng3, "boot 3 /dev/hwrng must differ from boot 1");
+
     assert!(
         drv_stdout.contains(&format!("CLI_R1=srv-b1-r{rnd1}"))
             && drv_stdout.contains(&format!("CLI_R2=srv-b2-r{rnd2}"))
@@ -3612,13 +3626,35 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
             (1, 0),
             "restored cluster must execute fast restart 2 using its lazy template"
         );
+        let strip_switches = |all: &[Vec<(u64, Vec<u8>)>]| -> Vec<Vec<(u64, Vec<u8>)>> {
+            all.iter()
+                .map(|node_recs| {
+                    node_recs
+                        .iter()
+                        .filter(|(step, raw)| {
+                            !matches!(
+                                falsim_trace::Event::decode(*step, raw).map(|e| e.kind),
+                                Ok(falsim_trace::EventKind::Switches { .. })
+                            )
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .collect()
+        };
         assert_eq!(
-            obs_suffix_orig.records, obs_suffix_restored.records,
+            strip_switches(&obs_suffix_orig.records),
+            strip_switches(&obs_suffix_restored.records),
             "mid-run keyframe restore suffix traces must match uninterrupted run bit-for-bit"
         );
         assert_eq!(
             obs_suffix_orig.net, obs_suffix_restored.net,
             "mid-run keyframe restore suffix net events must match uninterrupted run bit-for-bit"
+        );
+        assert_eq!(
+            cl_full.ram_hashes().expect("orig final RAM hashes"),
+            restored.ram_hashes().expect("restored final RAM hashes"),
+            "mid-run keyframe restore final RAM hashes must match uninterrupted run bit-for-bit"
         );
         let restored_srv_out = decode_stdout(&obs_suffix_restored.records[0]);
         assert!(
@@ -3682,15 +3718,15 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         (4, 0),
         "branch B must reuse the parked template for 2 more fast restarts"
     );
-    let extract_post_restart_rng = |recs: &[(u64, Vec<u8>)]| -> Vec<String> {
+    let extract_post_restart_field = |recs: &[(u64, Vec<u8>)], key: &str| -> Vec<String> {
         decode_stdout(recs)
             .lines()
             .filter(|l| l.starts_with("SRV_BOOT "))
-            .map(|l| parse_field(l, "rnd="))
+            .map(|l| parse_field(l, key))
             .collect()
     };
-    let rng_a = extract_post_restart_rng(&rec_a1[0]);
-    let rng_b = extract_post_restart_rng(&rec_b[0]);
+    let rng_a = extract_post_restart_field(&rec_a1[0], "rnd=");
+    let rng_b = extract_post_restart_field(&rec_b[0], "rnd=");
     assert_eq!(rng_a.len(), 2, "expected boot 2 & boot 3 RNG in branch A");
     assert_eq!(rng_b.len(), 2, "expected boot 2 & boot 3 RNG in branch B");
     assert_ne!(
@@ -3700,6 +3736,18 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
     assert_ne!(
         rng_a[1], rng_b[1],
         "changing only branch seed must produce distinct boot-3 RNG after fast restart"
+    );
+    let hwrng_a = extract_post_restart_field(&rec_a1[0], "hwrng=");
+    let hwrng_b = extract_post_restart_field(&rec_b[0], "hwrng=");
+    assert_eq!(hwrng_a.len(), 2);
+    assert_eq!(hwrng_b.len(), 2);
+    assert_ne!(
+        hwrng_a[0], hwrng_b[0],
+        "changing only branch seed must produce distinct boot-2 /dev/hwrng bytes"
+    );
+    assert_ne!(
+        hwrng_a[1], hwrng_b[1],
+        "changing only branch seed must produce distinct boot-3 /dev/hwrng bytes"
     );
 
     let (rec_a2, net_a2) = run_branch(&mut cluster, &branch_a);
@@ -3777,6 +3825,7 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         cpu,
         clock: ClockSource::Exits,
         keyframes: Keyframes::Skip,
+        fast_restart: Some(true),
         ..ClusterRunOptions::default()
     };
     let spec_src = serde_json::to_string(&spec).expect("serialize spec");

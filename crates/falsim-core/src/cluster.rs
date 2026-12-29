@@ -2489,6 +2489,8 @@ pub fn prepare_cluster(
         };
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
         let x86_nested_kvm = cfg!(target_arch = "x86_64") && n.nested_kvm;
+        let has_raw_unmounted_disk =
+            (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() == Some("");
         node_manifests.push(ClusterNodeManifest {
             name: n.name.clone(),
             ip: resolved_ips[idx].clone(),
@@ -2517,7 +2519,8 @@ pub fn prepare_cluster(
             virtio_devices_v2: true,
             fast_cluster_exits: opts.clock == ClockSource::Exits,
             virtio_fast_path: true,
-            fast_restart: opts.fast_restart.unwrap_or_else(fast_restart_enabled),
+            fast_restart: opts.fast_restart.unwrap_or_else(fast_restart_enabled)
+                && !has_raw_unmounted_disk,
             spec,
         });
         let cfg = node_machine_config(
@@ -7145,6 +7148,7 @@ mod pcap_tests {
         .unwrap();
         let opts = ClusterRunOptions {
             epoch: Some(1_700_000_000),
+            fast_restart: Some(true),
             ..ClusterRunOptions::default()
         };
         let mut prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
@@ -7996,6 +8000,7 @@ mod keyframe_file_tests {
         .unwrap();
         let opts = ClusterRunOptions {
             epoch: Some(1_700_000_000),
+            fast_restart: Some(true),
             ..ClusterRunOptions::default()
         };
         let prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();

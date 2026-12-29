@@ -1796,6 +1796,87 @@ impl NetSwitch {
             })
     }
 
+    /// Returns the target node index if the next due step-pinned fault at
+    /// `(cluster_ns, cluster_step)` is a [`FaultKind::Restart`] on a currently
+    /// crashed node.
+    pub fn due_pinned_restart_node(&self, cluster_ns: u64, cluster_step: u64) -> Option<usize> {
+        let f = self.peek_next_due_pinned_fault(cluster_ns, cluster_step)?;
+        match f.kind {
+            FaultKind::Restart { node }
+                if node < self.config.node_count && self.crashed.contains(&node) =>
+            {
+                Some(node)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the sorted, deduplicated set of node indices that could execute
+    /// [`FaultKind::Restart`] during the next `fire_due_timed_faults_with(up_to_ns)`
+    /// batch (before any `ApplyBranch` stop point), so callers can pre-warm
+    /// reusable pre-mount templates before mutating switch state or emitting
+    /// batch events.
+    pub fn due_timed_restart_nodes(&self, up_to_ns: u64) -> Vec<usize> {
+        let mut nodes = Vec::new();
+        let mut stopped_at_branch = false;
+        let mut may_crash = false;
+        for f in &self.timed_faults[self.next_timed_fault_idx..] {
+            if f.at_ns > up_to_ns {
+                break;
+            }
+            match f.kind {
+                FaultKind::ApplyBranch { .. } => {
+                    stopped_at_branch = true;
+                    break;
+                }
+                FaultKind::Restart { node } if node < self.config.node_count => {
+                    nodes.push(node);
+                }
+                FaultKind::Crash { .. } => {
+                    may_crash = true;
+                }
+                _ => {}
+            }
+        }
+        if !stopped_at_branch {
+            for (at_ns, kind) in &self.dynamic_faults {
+                if *at_ns > up_to_ns {
+                    break;
+                }
+                match *kind {
+                    FaultKind::Restart { node } if node < self.config.node_count => {
+                        nodes.push(node);
+                    }
+                    FaultKind::Crash { .. } => {
+                        may_crash = true;
+                    }
+                    _ => {}
+                }
+            }
+            if self.nemesis_enabled
+                && let Some(nem) = &self.config.nemesis
+                && nem.restart_prob_ppm > 0
+                && self.next_nemesis_ns <= up_to_ns
+                && self.next_nemesis_ns < self.config.fault_window.end
+            {
+                let tick = nem.tick_ns.max(1);
+                let multi_tick = self.next_nemesis_ns.saturating_add(tick) <= up_to_ns;
+                for &n in &nem.eligible_nodes {
+                    if n < self.config.node_count
+                        && (self.crashed.contains(&n)
+                            || may_crash
+                            || (multi_tick && nem.crash_prob_ppm > 0))
+                    {
+                        nodes.push(n);
+                    }
+                }
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
     /// Marks the currently peeked scripted timed fault as consumed.
     pub fn consume_next_timed_fault(&mut self) {
         if self.next_timed_fault_idx < self.timed_faults.len() {

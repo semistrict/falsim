@@ -218,9 +218,18 @@ fn run() -> Result<()> {
         } else {
             None
         };
-        mark(&Mark::PreMount);
-        if let Some(disk_dev) = resolved {
-            flush_block_cache(disk_dev)?;
+        // Raw unmounted disks (`disk_mount == None` with `/dev/vda` present)
+        // may carry partition tables probed by the kernel at boot; skip
+        // `Mark::PreMount` so they fall back cleanly to cold boot instead of
+        // inheriting an empty scratch-disk partition map.
+        let raw_disk_present = resolved.is_none()
+            && (Path::new(VIRTIO_DISK_DEVICE).exists() || Path::new(DISK_DEVICE).exists());
+        if !raw_disk_present {
+            mark(&Mark::PreMount);
+            if let Some(disk_dev) = resolved {
+                flush_block_cache(disk_dev)?;
+            }
+            drain_hwrng_prefetch()?;
         }
         resolved
     } else {
@@ -2297,6 +2306,24 @@ fn flush_block_cache(dev_path: &str) -> Result<()> {
             std::io::Error::last_os_error()
         ));
     }
+    Ok(())
+}
+
+/// Consumes any prefetched bytes buffered by Linux's `virtio-rng` driver
+/// during template boot so the first workload `/dev/hwrng` read after a fast
+/// restart draws from the newly reseeded host RNG device.
+fn drain_hwrng_prefetch() -> Result<()> {
+    use std::io::Read;
+
+    const HWRNG_DEVICE: &str = "/dev/hwrng";
+    if !Path::new(HWRNG_DEVICE).exists() {
+        return Ok(());
+    }
+    let mut f = File::open(HWRNG_DEVICE)
+        .map_err(|e| format!("opening {HWRNG_DEVICE} to drain prefetch: {e}"))?;
+    let mut buf = [0u8; 256];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("draining prefetched bytes from {HWRNG_DEVICE}: {e}"))?;
     Ok(())
 }
 

@@ -113,7 +113,7 @@ impl Mark {
             (HELPER_MARK, Some(pid)) => Some(Mark::Helper {
                 pid: pid.parse().ok()?,
             }),
-            (PRE_MOUNT_MARK, None) => Some(Mark::PreMount),
+            (PRE_MOUNT_MARK, None) if text.starts_with(MARK_PREFIX) => Some(Mark::PreMount),
             _ => None,
         }
     }
@@ -1422,5 +1422,14 @@ mod tests {
         let mut answer = section_header("maps", 10).into_bytes();
         answer.extend(b"short");
         assert_eq!(sections(&answer), None);
+    }
+
+    #[test]
+    fn pre_mount_mark_accepts_only_falsim_prefix() {
+        assert_eq!(Mark::parse("falsim-pre-mount"), Some(Mark::PreMount));
+        assert_eq!(Mark::parse("falsum-pre-mount"), None);
+        // Historical marks still accept the legacy prefix for replay.
+        assert_eq!(Mark::parse("falsum-start"), Some(Mark::Start));
+        assert_eq!(Mark::parse("falsum-exit 0"), Some(Mark::Exit { status: 0 }));
     }
 }

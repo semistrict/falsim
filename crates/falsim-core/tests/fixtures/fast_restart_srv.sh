@@ -12,7 +12,8 @@ sync
 echo "dirty-$n" > /data/unflushed
 now_s=$(date +%s)
 rnd=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
-echo "SRV_BOOT n=$n now=$now_s prev_unflushed=$prev_unflushed rnd=$rnd"
+hwrng=$(od -An -N8 -tx8 /dev/hwrng | tr -d ' ')
+echo "SRV_BOOT n=$n now=$now_s prev_unflushed=$prev_unflushed rnd=$rnd hwrng=$hwrng"
 while true; do
     printf 'srv-b%s-r%s\n' "$n" "$rnd" | /falsim/tools/bin/nc -l -p 7100 >/dev/null 2>&1
 done

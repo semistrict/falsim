@@ -1785,8 +1785,16 @@ impl WarmCluster {
             }
             // Deliver committed immediate and zero-delay branch fault events to
             // `observer` so both lifecycle tracking (#1560) and divergence
-            // diffing (#1552) observe the exact branching fault.
-            self.cluster.branch_in_place_observed(branch, &mut observer)?;
+            // diffing (#1552) observe the exact branching fault, enforcing the
+            // effective trial/budget wall deadline on any lazy restart template
+            // boot before mutating cluster state.
+            if let Some(timed_out) = self
+                .cluster
+                .branch_in_place_observed_with_deadline(branch, &mut observer, deadline)?
+            {
+                outcome = Some(timed_out);
+                break;
+            }
         }
         let outcome = match outcome {
             Some(o) => o,
