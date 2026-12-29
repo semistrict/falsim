@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::arm64::layout::{
     PAGE_SIZE, RAM_BASE, VIRTIO_BLK_SPI_INTID, VIRTIO_CONSOLE_SPI_INTID, VIRTIO_FS_SPI_INTID,
     VIRTIO_GPU_SPI_INTID, VIRTIO_INPUT_KBD_SPI_INTID, VIRTIO_INPUT_PTR_SPI_INTID,
-    VIRTIO_NET_SPI_INTID, VIRTIO_RNG_SPI_INTID, VIRTIO_VSOCK_SPI_INTID,
+    VIRTIO_NET_SPI_INTID, VIRTIO_RNG_SPI_INTID, VIRTIO_ROOT_BLK_SPI_INTID, VIRTIO_VSOCK_SPI_INTID,
 };
 use crate::kvm_arm64::state::{is_host_timer_reg, is_id_sysreg, reg_name};
 use crate::pv::Clock;
@@ -81,6 +81,11 @@ impl Keyframe {
     /// versioned envelope.
     pub fn set_virtio_state(&mut self, virtio: crate::virtio_mmio::VirtioDevicesSnapshot) {
         self.devices.virtio = virtio;
+    }
+
+    /// Guest physical address of `falsim_shared` if setup completed before capture.
+    pub fn shared_gpa(&self) -> Option<u64> {
+        self.devices.shared
     }
 
     /// Returns a zeroed keyframe whose architecture-specific CPU state is valid
@@ -770,6 +775,7 @@ impl Machine {
         {
             indices.push(off as usize / PAGE_SIZE);
         }
+        self.dev.exclude_cov_counter_pages(&mut indices);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -815,6 +821,7 @@ impl Machine {
         {
             indices.push(off as usize / PAGE_SIZE);
         }
+        self.dev.exclude_cov_counter_pages(&mut indices);
         if !indices.is_empty() {
             indices.sort_unstable();
             indices.dedup();
@@ -848,8 +855,12 @@ impl Machine {
 
         let ram = self.dev.ram.as_slice();
         let page_count = ram.len() / PAGE_SIZE;
+        let skip = self.dev.cov_counter_page_range();
         let mut indices = Vec::new();
         for i in 0..page_count {
+            if skip.as_ref().is_some_and(|r| r.contains(&i)) {
+                continue;
+            }
             let chunk = &ram[i * PAGE_SIZE..(i + 1) * PAGE_SIZE];
             if chunk.iter().any(|&b| b != 0) {
                 indices.push(i);
@@ -922,6 +933,10 @@ impl Machine {
                     .virtio_blk
                     .as_ref()
                     .map(crate::virtio_blk::VirtioBlk::snapshot),
+                root_blk: self
+                    .virtio_root_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
                 console: self
                     .virtio_console
                     .as_ref()
@@ -992,7 +1007,9 @@ impl Machine {
         debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
 
         for (page, _) in &restored {
-            m.dev.ram.mark_page(*page as usize);
+            if !m.dev.is_cov_counter_page(*page as usize) {
+                m.dev.ram.mark_page(*page as usize);
+            }
         }
         read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());
@@ -1048,6 +1065,9 @@ impl Machine {
             bail!("cannot restore x86 nested KVM state onto an ARM64 KVM machine");
         }
         devices.virtio.validate()?;
+        devices
+            .virtio
+            .validate_features(self.config.virtio_fast_path)?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(
@@ -1173,12 +1193,15 @@ impl Machine {
         self.dev.shared = d.shared;
         self.dev.net_rx_ring = None;
         self.dev.net_rx_slots = 0;
+        let mut trace_flags = 0u32;
         if let Some(shared) = self.dev.shared {
             if let Some(vs) = validated_shared {
                 self.dev.net_rx_ring = vs.net_rx_ring;
                 self.dev.net_rx_slots = vs.net_rx_slots;
+                trace_flags = vs.trace_flags;
             } else {
                 crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
+                trace_flags = self.dev.guest_trace_flags(shared)?;
                 if self.config.net.is_some() {
                     let mut ring_b = [0u8; 8];
                     let mut slots_b = [0u8; 4];
@@ -1199,13 +1222,9 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.idle = d.idle;
-        self.dev.deferred_irq = match self.dev.shared {
-            Some(shared) => {
-                self.dev.guest_trace_flags(shared)? & crate::pv::TRACE_FLAG_DEFERRED_IRQ != 0
-            }
-            None => false,
-        };
+        self.dev.apply_negotiated_flags(trace_flags);
         self.dev.net_rx_pending = false;
+        self.dev.virtio_irq_pending = false;
         self.dev.tx_queue.clear();
         self.dev.tx_pending = None;
         self.dev.monitor_dirty_pages.clear();
@@ -1241,6 +1260,7 @@ impl Machine {
                 &self.vm,
                 &mut self.dax_slots,
                 self.dirty_log,
+                self.manual_dirty_log.initially_set,
                 &mut self.dev.monitor_dirty_pages,
                 &mut self.checkpoints.since,
                 cov,
@@ -1249,6 +1269,7 @@ impl Machine {
                 &prev_dax,
                 &next_dax,
             )?;
+            self.checkpoints.dirty_log_synced = false;
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
@@ -1300,9 +1321,10 @@ impl Machine {
                 bail!("cannot restore virtio-blk snapshot onto a diskless VM");
             }
             let blk = self.virtio_blk.get_or_insert_with(|| {
-                crate::virtio_blk::VirtioBlk::new(
+                crate::virtio_blk::VirtioBlk::with_fast_path(
                     snap.capacity_sectors
                         .saturating_mul(crate::disk::SECTOR_SIZE as u64),
+                    self.config.virtio_fast_path,
                 )
             });
             blk.restore(snap);
@@ -1312,6 +1334,14 @@ impl Machine {
             self.dev.virtio_blk_enabled = false;
             self.virtio_blk.take().is_some()
         };
+        if let Some(snap) = d.virtio.root_blk.as_ref() {
+            let Some(blk) = self.virtio_root_blk.as_mut() else {
+                bail!("cannot restore virtio-root-blk snapshot onto a VM without root_blk");
+            };
+            blk.restore(snap);
+        } else if let Some(blk) = self.virtio_root_blk.as_mut() {
+            blk.reset();
+        }
         if let Some(con) = self.virtio_console.as_mut() {
             if let Some(snap) = d.virtio.console.as_ref() {
                 con.restore(snap);
@@ -1333,13 +1363,14 @@ impl Machine {
         if self.gic.is_some() {
             let defer_all = self.dev.deferred_irq && self.guest_irqs_masked()?;
             let mut one_asserted = self.dev.deferred_irq && self.irq_pending;
+            let fast_virtio = self.dev.fast_virtio;
             let mut sync_spi = |vm: &kvm_ioctls::VmFd,
                                 asserted: &mut u16,
                                 intid: u32,
                                 pending: bool,
                                 apply: bool|
              -> Result<()> {
-                let assert = if !pending || defer_all {
+                let assert = if fast_virtio || !pending || defer_all {
                     false
                 } else if self.dev.deferred_irq {
                     if one_asserted {
@@ -1430,6 +1461,15 @@ impl Machine {
                     VIRTIO_BLK_SPI_INTID,
                     false,
                     true,
+                )?;
+            }
+            if let Some(blk) = self.virtio_root_blk.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    VIRTIO_ROOT_BLK_SPI_INTID,
+                    blk.irq_pending(),
+                    !restored_gic || d.virtio.root_blk.is_none(),
                 )?;
             }
             if let Some(con) = self.virtio_console.as_ref() {

@@ -49,7 +49,16 @@ pub enum Mark {
     /// writes init's marks after this one, because the system takes PID 1.
     /// Only PID 1 can name it, and only once.
     Helper { pid: u32 },
+    /// Kernel boot, devices, network, and rootfs are ready, right before
+    /// mounting the persistent block disk and starting the job. Emitted only
+    /// when booted with [`PRE_MOUNT_CMDLINE_FLAG`] for fast crash-restarts.
+    PreMount,
 }
+
+/// Kernel command-line token asking `falsim-init` to emit [`Mark::PreMount`]
+/// right before mounting the persistent block disk and flushing its kernel
+/// page cache (`BLKFLSBUF`) on wakeup.
+pub const PRE_MOUNT_CMDLINE_FLAG: &str = "falsim.pre_mount=1";
 
 /// What every mark starts with, so that no other line a program writes is
 /// taken for one.
@@ -74,6 +83,7 @@ const INSPECT_BEGIN_MARK: &str = "inspect-begin";
 const INSPECT_END_MARK: &str = "inspect-end";
 const PROBE_MARK: &str = "probe";
 const HELPER_MARK: &str = "helper";
+const PRE_MOUNT_MARK: &str = "pre-mount";
 
 impl Mark {
     /// The mark a write to /dev/falsim holds, if it is one of these.
@@ -103,6 +113,7 @@ impl Mark {
             (HELPER_MARK, Some(pid)) => Some(Mark::Helper {
                 pid: pid.parse().ok()?,
             }),
+            (PRE_MOUNT_MARK, None) if text.starts_with(MARK_PREFIX) => Some(Mark::PreMount),
             _ => None,
         }
     }
@@ -120,6 +131,7 @@ impl std::fmt::Display for Mark {
             }
             Mark::Probe(probe) => write!(f, "{MARK_PREFIX}{PROBE_MARK} {}", probe.name()),
             Mark::Helper { pid } => write!(f, "{MARK_PREFIX}{HELPER_MARK} {pid}"),
+            Mark::PreMount => write!(f, "{MARK_PREFIX}{PRE_MOUNT_MARK}"),
         }
     }
 }
@@ -442,6 +454,15 @@ pub struct Job {
     /// crash-consistent block device (`/dev/rwd0`, formatted as ext4 on first boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mount: Option<String>,
+    /// When `true`, the read-only input root filesystem is attached on the
+    /// dedicated read-only `virtio-blk` device (serial `"falsim-root"`)
+    /// instead of `/dev/pmem0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub root_blk: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Network interface and peer hostname configuration for a node in a cluster.
@@ -1046,6 +1067,7 @@ mod tests {
             Mark::InspectBegin,
             Mark::InspectEnd(InspectStatus::NotFound),
             Mark::Helper { pid: 34 },
+            Mark::PreMount,
         ]
         .into_iter()
         .chain(Probe::ALL.map(Mark::Probe));
@@ -1065,6 +1087,7 @@ mod tests {
             "falsim-probe loads",
             "falsim-helper",
             "falsim-helper -1",
+            "falsim-pre-mount extra",
             "build",
             "",
         ] {
@@ -1272,6 +1295,7 @@ mod tests {
             boot: None,
             net: None,
             disk_mount: None,
+            root_blk: false,
         }
     }
 
@@ -1408,5 +1432,14 @@ mod tests {
         let mut answer = section_header("maps", 10).into_bytes();
         answer.extend(b"short");
         assert_eq!(sections(&answer), None);
+    }
+
+    #[test]
+    fn pre_mount_mark_accepts_only_falsim_prefix() {
+        assert_eq!(Mark::parse("falsim-pre-mount"), Some(Mark::PreMount));
+        assert_eq!(Mark::parse("falsum-pre-mount"), None);
+        // Historical marks still accept the legacy prefix for replay.
+        assert_eq!(Mark::parse("falsum-start"), Some(Mark::Start));
+        assert_eq!(Mark::parse("falsum-exit 0"), Some(Mark::Exit { status: 0 }));
     }
 }

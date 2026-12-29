@@ -1,3 +1,100 @@
+diff --git a/drivers/block/virtio_blk.c b/drivers/block/virtio_blk.c
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -16,6 +16,9 @@
+ #include <linux/numa.h>
+ #include <linux/vmalloc.h>
+ #include <uapi/linux/virtio_ring.h>
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ 
+ #define PART_BITS 4
+ #define VQ_NAME_LEN 16
+@@ -381,6 +384,56 @@ static void virtblk_done(struct virtqueue *vq)
+ 	spin_unlock_irqrestore(&vblk->vqs[qid].lock, flags);
+ }
+ 
++#ifdef CONFIG_FALSIM_GUEST
++static void virtblk_falsim_sync_done(struct virtio_blk *vblk, int qid)
++{
++	struct virtio_blk_vq *bvq = &vblk->vqs[qid];
++	struct virtqueue *vq = bvq->vq;
++	struct rq_list done = {};
++	struct virtblk_req *vbr;
++	struct request *req;
++	unsigned long flags;
++	unsigned int len;
++	bool req_done = false;
++
++	spin_lock_irqsave(&bvq->lock, flags);
++	while ((vbr = virtqueue_get_buf(vq, &len)) != NULL) {
++		req = blk_mq_rq_from_pdu(vbr);
++		if (likely(!blk_should_fake_timeout(req->q)))
++			rq_list_add_tail(&done, req);
++		req_done = true;
++	}
++	if (req_done) {
++		virtqueue_enable_cb_prepare(vq);
++		if (vblk->disk)
++			blk_mq_start_stopped_hw_queues(vblk->disk->queue, true);
++	}
++	spin_unlock_irqrestore(&bvq->lock, flags);
++
++	while ((req = rq_list_pop(&done)) != NULL)
++		blk_mq_complete_request(req);
++}
++
++static void virtblk_falsim_notify(struct virtio_blk *vblk, int qid)
++{
++	struct virtqueue *vq = vblk->vqs[qid].vq;
++
++	if (falsim_virtio_fast_enabled()) {
++		falsim_virtio_notify_sync_begin();
++		virtqueue_notify(vq);
++		falsim_virtio_notify_sync_end();
++		virtblk_falsim_sync_done(vblk, qid);
++		return;
++	}
++	virtqueue_notify(vq);
++}
++#else
++static inline void virtblk_falsim_notify(struct virtio_blk *vblk, int qid)
++{
++	virtqueue_notify(vblk->vqs[qid].vq);
++}
++#endif
++
+ static void virtio_commit_rqs(struct blk_mq_hw_ctx *hctx)
+ {
+ 	struct virtio_blk *vblk = hctx->queue->queuedata;
+@@ -392,7 +445,7 @@ static void virtio_commit_rqs(struct blk_mq_hw_ctx *hctx)
+ 	spin_unlock_irq(&vq->lock);
+ 
+ 	if (kick)
+-		virtqueue_notify(vq->vq);
++		virtblk_falsim_notify(vblk, hctx->queue_num);
+ }
+ 
+ static blk_status_t virtblk_fail_to_queue(struct request *req, int rc)
+@@ -465,7 +518,7 @@ static blk_status_t virtio_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 	spin_unlock_irqrestore(&vblk->vqs[qid].lock, flags);
+ 
+ 	if (notify)
+-		virtqueue_notify(vblk->vqs[qid].vq);
++		virtblk_falsim_notify(vblk, qid);
+ 	return BLK_STS_OK;
+ }
+ 
+@@ -502,7 +555,7 @@ static void virtblk_add_req_batch(struct virtio_blk_vq *vq,
+ 	spin_unlock_irqrestore(&vq->lock, flags);
+ 
+ 	if (kick)
+-		virtqueue_notify(vq->vq);
++		virtblk_falsim_notify(vq->vq->vdev->priv, vq->vq->index);
+ }
+ 
+ static void virtio_queue_rqs(struct rq_list *rqlist)
 diff --git a/drivers/char/random.c b/drivers/char/random.c
 index b4da1fb976c1..66f911acf8a1 100644
 --- a/drivers/char/random.c
@@ -106,6 +203,122 @@ index 852a5937b2ca..6b5c326efd35 100644
  		pmem->pgmap.range.start = res->start;
  		pmem->pgmap.range.end = res->end;
  		pmem->pgmap.nr_range = 1;
+diff --git a/drivers/virtio/virtio_mmio.c b/drivers/virtio/virtio_mmio.c
+--- a/drivers/virtio/virtio_mmio.c
++++ b/drivers/virtio/virtio_mmio.c
+@@ -66,8 +66,12 @@
+ #include <linux/slab.h>
+ #include <linux/virtio.h>
+ #include <linux/virtio_config.h>
++#include <linux/virtio_ids.h>
+ #include <uapi/linux/virtio_mmio.h>
+ #include <linux/virtio_ring.h>
++#ifdef CONFIG_FALSIM_GUEST
++#include <asm/hypervisor.h>
++#endif
+ 
+ 
+ 
+@@ -87,6 +91,10 @@ struct virtio_mmio_device {
+ 
+ 	/* True if enable_irq_wake() succeeded for the shared IRQ. */
+ 	bool wake_irq_enabled;
++#ifdef CONFIG_FALSIM_GUEST
++	int falsim_slot;
++	int falsim_irq;
++#endif
+ };
+ 
+ /* Configuration interface */
+@@ -257,6 +265,11 @@ static void vm_reset(struct virtio_device *vdev)
+ {
+ 	struct virtio_mmio_device *vm_dev = to_virtio_mmio_device(vdev);
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	if (vm_dev->falsim_slot >= 0)
++		falsim_virtio_clear_isr(vm_dev->falsim_slot);
++#endif
++
+ 	/* 0 status means a reset. */
+ 	writel(0, vm_dev->base + VIRTIO_MMIO_STATUS);
+ 
+@@ -275,6 +288,15 @@ static bool vm_notify(struct virtqueue *vq)
+ {
+ 	struct virtio_mmio_device *vm_dev = to_virtio_mmio_device(vq->vdev);
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	if (vm_dev->falsim_slot >= 0) {
++		bool sync = vq->vdev->id.device == VIRTIO_ID_BLOCK &&
++			    falsim_virtio_sync_active();
++
++		falsim_virtio_notify(vm_dev->falsim_slot, vq->index, sync);
++		return true;
++	}
++#endif
+ 	/* We write the queue's selector into the notification register to
+ 	 * signal the other end */
+ 	writel(vq->index, vm_dev->base + VIRTIO_MMIO_QUEUE_NOTIFY);
+@@ -312,6 +334,21 @@ static irqreturn_t vm_interrupt(int irq, void *opaque)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_FALSIM_GUEST
++static void vm_interrupt_fast(void *opaque, u32 status)
++{
++	struct virtio_mmio_device *vm_dev = opaque;
++	struct virtqueue *vq;
++
++	if (unlikely(status & VIRTIO_MMIO_INT_CONFIG))
++		virtio_config_changed(&vm_dev->vdev);
++
++	if (likely(status & VIRTIO_MMIO_INT_VRING)) {
++		virtio_device_for_each_vq(&vm_dev->vdev, vq)
++			vring_interrupt(vm_dev->falsim_irq, vq);
++	}
++}
++#endif
+ 
+ 
+ static void vm_del_vq(struct virtqueue *vq)
+@@ -336,6 +373,11 @@ static void vm_del_vqs(struct virtio_device *vdev)
+ 	struct virtqueue *vq, *n;
+ 	int irq = platform_get_irq(vm_dev->pdev, 0);
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	if (vm_dev->falsim_slot >= 0)
++		falsim_virtio_unregister_irq(vm_dev->falsim_slot);
++#endif
++
+ 	list_for_each_entry_safe(vq, n, &vdev->vqs, list)
+ 		vm_del_vq(vq);
+ 
+@@ -466,6 +508,12 @@ static int vm_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
+ 	if (err)
+ 		return err;
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	vm_dev->falsim_irq = irq;
++	if (vm_dev->falsim_slot >= 0)
++		falsim_virtio_register_irq(vm_dev->falsim_slot,
++					   vm_interrupt_fast, vm_dev);
++#endif
+ 	if (of_property_read_bool(vm_dev->pdev->dev.of_node, "wakeup-source") &&
+ 	    !enable_irq_wake(irq))
+ 		vm_dev->wake_irq_enabled = true;
+@@ -608,6 +656,13 @@ static int virtio_mmio_probe(struct platform_device *pdev)
+ 		goto free_vm_dev;
+ 	}
+ 
++#ifdef CONFIG_FALSIM_GUEST
++	{
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++		vm_dev->falsim_slot = res ? falsim_virtio_mmio_slot(res->start) : -1;
++	}
++#endif
+ 	/* Check magic value */
+ 	magic = readl(vm_dev->base + VIRTIO_MMIO_MAGIC_VALUE);
+ 	if (magic != ('v' | 'i' << 8 | 'r' << 16 | 't' << 24)) {
 diff --git a/fs/ext4/Makefile b/fs/ext4/Makefile
 index a427f6f361e5..48723ebea704 100644
 --- a/fs/ext4/Makefile

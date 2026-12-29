@@ -15,7 +15,13 @@ use falsim_core::cluster::{
     prune_clusters, pull_targets,
 };
 use falsim_core::cluster_grpc::{GrpcBind, ServeDefaults, serve_grpc};
-use falsim_core::explore::{EdgePauseMode, ExploreSpecOptions, explore_cluster_spec};
+use falsim_core::explore::{
+    EdgePauseMode, ExploreShard, ExploreSpecOptions, explore_cluster_spec, load_known_probes_file,
+    merge_explore_report_files, write_explore_report_atomic,
+};
+use falsim_core::hotbed_backend::{
+    ExecutionBackend, explore_via_hotbed, resolve_hotbed_url,
+};
 use falsim_core::{Guest, Home, Keyframes};
 use falsim_trace::cluster::ClusterVerdict;
 use falsim_vmm::disk::DiskFaultConfig;
@@ -42,6 +48,9 @@ pub(crate) enum ClusterAction {
     Check(ClusterCheckArgs),
     /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
     Explore(Box<ClusterExploreArgs>),
+    /// Merge sharded `cluster explore` reports (and optional coverage digests / reproducers) into one authoritative report.
+    #[command(name = "merge-reports")]
+    MergeReports(ClusterMergeReportsArgs),
     /// Boot and run a cluster from a JSON spec or Docker Compose YAML file.
     Run(ClusterRunArgs),
     /// Convert a `docker-compose.yml` / `compose.yaml` file into a Falsim JSON cluster spec.
@@ -310,6 +319,30 @@ pub(crate) struct ClusterExploreArgs {
     /// ones no run reached (repeatable).
     #[arg(long = "sites-from", value_name = "BINARY")]
     pub(crate) sites_from: Vec<PathBuf>,
+    /// Path to a JSON array of known probe names (alternative to `--sites-from`
+    /// when guest ELFs are not present on the exploration worker).
+    #[arg(long = "known-probes-file", value_name = "PATH")]
+    pub(crate) known_probes_file: Option<PathBuf>,
+    /// Deterministic shard specifier `INDEX/COUNT` (0-indexed) for multi-node
+    /// exploration fan-out.
+    #[arg(long = "shard", value_name = "INDEX/COUNT")]
+    pub(crate) shard: Option<ExploreShard>,
+    /// Write the final `ExploreReport` JSON atomically to this path.
+    #[arg(long = "report-out", value_name = "PATH")]
+    pub(crate) report_out: Option<PathBuf>,
+    /// Write a compact merged-ready coverage digest JSON atomically to this
+    /// path (used with `falsim cluster merge-reports --coverage`).
+    #[arg(long = "coverage-out", value_name = "PATH")]
+    pub(crate) coverage_out: Option<PathBuf>,
+    /// Execution backend (`local` or `hotbed`; defaults to `FALSIM_BACKEND` or `local`).
+    #[arg(long = "backend", value_name = "BACKEND")]
+    pub(crate) backend: Option<String>,
+    /// Number of parallel bare-metal shards when `--backend hotbed` is used.
+    #[arg(long = "shards", default_value_t = 1, value_name = "N")]
+    pub(crate) shards: usize,
+    /// Override `$HOTBED_FALSIM_URL` when `--backend hotbed` is used.
+    #[arg(long = "hotbed-url", value_name = "URL")]
+    pub(crate) hotbed_url: Option<String>,
     /// Base RNG seed for deterministic branch generation.
     #[arg(long, default_value_t = 0)]
     pub(crate) seed: u64,
@@ -432,6 +465,31 @@ pub(crate) struct ClusterExploreArgs {
     #[arg(long = "max-virtual-ms")]
     pub(crate) max_virtual_ms: Option<u64>,
     /// Print the exploration report as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterMergeReportsArgs {
+    /// Input shard `ExploreReport` JSON files to merge.
+    #[arg(required = true, value_name = "REPORT")]
+    pub(crate) reports: Vec<PathBuf>,
+    /// Optional per-shard coverage digest files produced by `explore --coverage-out`.
+    #[arg(long = "coverage", value_name = "PATH", num_args = 1..)]
+    pub(crate) coverage: Vec<PathBuf>,
+    /// Optional per-shard reproducer files produced by `explore --repro-out`.
+    #[arg(long = "repro", value_name = "PATH", num_args = 1..)]
+    pub(crate) repro: Vec<PathBuf>,
+    /// Write the merged `ExploreReport` JSON atomically to this path.
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub(crate) output: Option<PathBuf>,
+    /// Write a self-contained HTML campaign property scorecard for the merged report.
+    #[arg(long = "report-html", value_name = "PATH")]
+    pub(crate) report_html: Option<PathBuf>,
+    /// Copy the first available shard reproducer atomically to this path.
+    #[arg(long = "repro-out", value_name = "PATH")]
+    pub(crate) repro_out: Option<PathBuf>,
+    /// Print the merged exploration report as JSON on stdout.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -738,6 +796,7 @@ pub(crate) fn dispatch(
         ClusterAction::Serve(a) => cmd_serve(home, a),
         ClusterAction::Check(a) => cmd_check(home, a),
         ClusterAction::Explore(a) => cmd_explore(home, *a, progress),
+        ClusterAction::MergeReports(a) => cmd_merge_reports(a),
         ClusterAction::Run(a) => cmd_run(home, a),
         ClusterAction::FromCompose(a) => cmd_from_compose(a),
         ClusterAction::Pull(a) => cmd_pull(home, a),
@@ -1279,6 +1338,7 @@ fn build_options(
         echo,
         wall_timeout: common.timeout.map(Duration::from_secs),
         parent: None,
+        fast_restart: None,
     })
 }
 
@@ -1287,9 +1347,206 @@ fn cmd_explore(
     args: ClusterExploreArgs,
     progress: crate::progress::Format,
 ) -> Result<ExitCode> {
+    let backend = ExecutionBackend::resolve(args.backend.as_deref())?;
+    let spec_file = parse_spec_file(&args.spec)?;
+
+    let mut known_probes: Vec<String> = match args.known_probes_file.as_deref() {
+        Some(path) => load_known_probes_file(path)?,
+        None => Vec::new(),
+    };
+
+    if backend == ExecutionBackend::Hotbed {
+        // Extract probe names from any local --sites-from binaries client-side
+        // so guest ELFs never need to be shipped to remote L0 workers.
+        for bin in &args.sites_from {
+            let bytes = std::fs::read(bin)
+                .with_context(|| format!("reading --sites-from {}", bin.display()))?;
+            let sites = falsim_core::coverage::sites_in_elf(&bytes)
+                .with_context(|| format!("parsing falsim_sites from {}", bin.display()))?;
+            for (kind, name) in sites {
+                if kind & falsim_vmm::coverage::KIND_PROBE != 0 {
+                    known_probes.push(name);
+                }
+            }
+        }
+        known_probes.sort();
+        known_probes.dedup();
+
+        let disk_cfg = DiskFaultConfig {
+            seed: args.seed,
+            read_latency_us: args.disk_read_latency_us,
+            write_latency_us: args.disk_write_latency_us,
+            flush_latency_us: args.disk_flush_latency_us,
+            jitter_us: args.disk_jitter_us,
+            partial_flush_on_crash_ppm: args.disk_partial_flush_ppm,
+            torn_write_on_crash_ppm: args.disk_torn_write_ppm,
+            io_error_ppm: args.disk_io_error_ppm,
+        };
+        let mut options = serde_json::Map::new();
+        options.insert(
+            "mode".into(),
+            serde_json::json!(match args.mode {
+                falsim_core::explore::ExploreMode::Guided => "guided",
+                falsim_core::explore::ExploreMode::Flat => "flat",
+            }),
+        );
+        if let Some(b) = args.branches {
+            options.insert("branches".into(), serde_json::json!(b));
+        }
+        if let Some(tb) = args.time_budget {
+            options.insert(
+                "time_budget_ms".into(),
+                serde_json::json!(tb.saturating_mul(1000)),
+            );
+        }
+        options.insert("sample_ms".into(), serde_json::json!(args.sample_ms));
+        options.insert(
+            "edge_buckets".into(),
+            serde_json::json!(args.edge_buckets.as_str()),
+        );
+        if let Some(ref sc) = args.sancov {
+            options.insert("sancov".into(), serde_json::json!(sc));
+        }
+        if !args.sancov_node.is_empty() {
+            options.insert("sancov_nodes".into(), serde_json::json!(args.sancov_node));
+        }
+        options.insert("warm_ms".into(), serde_json::json!(args.warm_ms));
+        if let Some(ref sig) = args.warm_until_signal {
+            options.insert("warm_until_signal".into(), serde_json::json!(sig));
+        }
+        options.insert("quiesce_ms".into(), serde_json::json!(args.quiesce_ms));
+        options.insert("warm_cache".into(), serde_json::json!(!args.no_warm_cache));
+        options.insert("seed".into(), serde_json::json!(args.seed));
+        if let Some(j) = args.jobs {
+            options.insert("jobs".into(), serde_json::json!(j));
+        }
+        if let Some(ep) = args.epoch {
+            options.insert("epoch".into(), serde_json::json!(ep));
+        }
+        if let Some(m) = args.mem {
+            options.insert("mem_mib".into(), serde_json::json!(m));
+        }
+        if let Some(c) = args.cores {
+            options.insert("cores".into(), serde_json::json!(c));
+        }
+        if let Some(mv) = args.max_virtual_ms {
+            options.insert("max_virtual_ms".into(), serde_json::json!(mv));
+        }
+        options.insert("nemesis_enabled".into(), serde_json::json!(args.nemesis));
+        options.insert("buggify".into(), serde_json::json!(args.buggify));
+        if let Some(jm) = args.jitter_ms {
+            options.insert("jitter_ms".into(), serde_json::json!(jm));
+        }
+        if let Some(ju) = args.jitter_us {
+            options.insert("jitter_us".into(), serde_json::json!(ju));
+        }
+        if disk_cfg.is_active() {
+            options.insert("disk_faults".into(), serde_json::json!(disk_cfg));
+        }
+        options.insert("all".into(), serde_json::json!(args.all));
+        if let Some(mfg) = args.max_failure_groups {
+            options.insert("max_failure_groups".into(), serde_json::json!(mfg));
+        }
+        options.insert(
+            "abort_on_systematic_failure".into(),
+            serde_json::json!(!args.no_abort_systematic),
+        );
+        options.insert(
+            "strict_properties".into(),
+            serde_json::json!(args.strict_properties),
+        );
+        options.insert(
+            "edge_pause_ppm".into(),
+            serde_json::json!(args.edge_pause_ppm),
+        );
+        options.insert(
+            "edge_pause_mode".into(),
+            serde_json::json!(args.edge_pause_mode.as_str()),
+        );
+        options.insert(
+            "record_failure".into(),
+            serde_json::json!(args.record_failure),
+        );
+        if let Some(rmg) = args.record_max_groups {
+            options.insert("record_max_groups".into(), serde_json::json!(rmg));
+        }
+        options.insert("minimize".into(), serde_json::json!(args.minimize));
+        if let Some(mt) = args.minimize_max_trials {
+            options.insert("minimize_max_trials".into(), serde_json::json!(mt));
+        }
+        if let Some(mb) = args.minimize_budget {
+            options.insert(
+                "minimize_budget_ms".into(),
+                serde_json::json!(mb.saturating_mul(1000)),
+            );
+        }
+        if let Some(wt) = args.timeout {
+            options.insert(
+                "wall_timeout_ms".into(),
+                serde_json::json!(wt.saturating_mul(1000)),
+            );
+        }
+        let want_repro = args.repro_out.is_some() || args.minimize_out.is_some();
+        options.insert(
+            "want_report_html".into(),
+            serde_json::json!(args.report_html.is_some()),
+        );
+        options.insert("want_repro".into(), serde_json::json!(want_repro));
+
+        let url = resolve_hotbed_url(args.hotbed_url.as_deref())?;
+        let repro_dest = args.repro_out.as_deref().or(args.minimize_out.as_deref());
+        let json_progress = progress == crate::progress::Format::Json;
+        let report = explore_via_hotbed(
+            &url,
+            &spec_file,
+            serde_json::Value::Object(options),
+            &known_probes,
+            args.shards,
+            None,
+            args.report_out.as_deref(),
+            args.report_html.as_deref(),
+            repro_dest,
+            |ev| {
+                if json_progress {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "progress",
+                            "branches": ev.branches,
+                            "passed": ev.passed,
+                            "failed": ev.failed,
+                            "branches_per_sec": ev.branches_per_sec,
+                            "features": ev.features,
+                            "elapsed_ms": ev.elapsed_ms,
+                            "status": ev.status,
+                        })
+                    );
+                } else if !args.json {
+                    eprintln!(
+                        "  [hotbed {:.1}s] branches={} passed={} failed={} ({:.1} br/s, {} features)",
+                        ev.elapsed_ms as f64 / 1000.0,
+                        ev.branches,
+                        ev.passed,
+                        ev.failed,
+                        ev.branches_per_sec,
+                        ev.features,
+                    );
+                }
+            },
+        )?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_explore_summary(home, &report, args.buggify, args.edge_pause_ppm, None);
+        }
+        return Ok(explore_exit_code(
+            report.failed + usize::from(report.properties_failed),
+            report.errors,
+        ));
+    }
+
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
-    let spec_file = parse_spec_file(&args.spec)?;
     let spec_dir = args
         .spec
         .parent()
@@ -1380,14 +1637,21 @@ fn cmd_explore(
         report_html: args.report_html.clone(),
         wall_timeout: args.timeout.map(Duration::from_secs),
         sites_from: args.sites_from.clone(),
+        known_probes,
+        shard: args.shard,
+        report_out: args.report_out.clone(),
+        coverage_out: args.coverage_out.clone(),
     };
 
     let print_progress = !args.json;
     let progress_started = Instant::now();
     let mut last_progress = progress_started;
+    let mut last_json_progress = progress_started;
     let mut progress_done = 0usize;
+    let mut progress_passed = 0usize;
     let mut progress_failed = 0usize;
     let mut progress_errors = 0usize;
+    let mut progress_features = 0usize;
     let json_progress = progress == crate::progress::Format::Json;
     let total = ui::branch_total(&opts);
     let mut campaign = ui::Campaign::start(home, &spec_file.name, &args.spec, &opts);
@@ -1404,12 +1668,36 @@ fn cmd_explore(
                 progress_errors += 1;
             } else if !o.passed {
                 progress_failed += 1;
+            } else {
+                progress_passed += 1;
             }
+            progress_features = progress_features.max(o.features);
             if let Some(campaign) = campaign.as_mut() {
                 campaign.branch(progress_done, o);
             }
             if json_progress {
                 eprintln!("{}", ui::branch_event(progress_done, total, o));
+                if progress_done == 1 || last_json_progress.elapsed() >= Duration::from_secs(1) {
+                    let elapsed_ms = progress_started.elapsed().as_millis() as u64;
+                    let bps = if elapsed_ms > 0 {
+                        progress_done as f64 / (elapsed_ms as f64 / 1000.0)
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "progress",
+                            "branches": progress_done,
+                            "passed": progress_passed,
+                            "failed": progress_failed,
+                            "branches_per_sec": bps,
+                            "features": progress_features,
+                            "elapsed_ms": elapsed_ms,
+                        })
+                    );
+                    last_json_progress = Instant::now();
+                }
             } else if print_progress && !o.passed {
                 let reason = o
                     .failure_reasons
@@ -1443,10 +1731,100 @@ fn cmd_explore(
         campaign.finish(&explore_result);
     }
     let report = explore_result?;
+    if json_progress {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "type": "progress",
+                "branches": report.total_branches,
+                "passed": report.passed,
+                "failed": report.failed,
+                "branches_per_sec": report.branches_per_sec,
+                "features": report.features,
+                "elapsed_ms": report.elapsed_ms,
+            })
+        );
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        print_explore_summary(
+            home,
+            &report,
+            args.buggify,
+            args.edge_pause_ppm,
+            campaign.as_ref().map(ui::Campaign::id),
+        );
+    }
+
+    Ok(explore_exit_code(
+        report.failed + usize::from(report.properties_failed),
+        report.errors,
+    ))
+}
+
+fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCode> {
+    let report = merge_explore_report_files(
+        &args.reports,
+        &args.coverage,
+        args.report_html.as_deref(),
+        args.repro_out.as_deref(),
+        &args.repro,
+    )?;
+    if let Some(out) = args.output.as_deref() {
+        write_explore_report_atomic(out, &report)?;
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "merged {} shard report(s) for {} ({} mode, {} workers):",
+            args.reports.len(),
+            report.name,
+            report.mode,
+            report.workers,
+        );
+        println!(
+            "  {} branches in {}ms ({:.1} br/s, avg branch {:.1}ms, avg rewind {:.2}ms): {} passed, {} failed",
+            report.total_branches,
+            report.elapsed_ms,
+            report.branches_per_sec,
+            report.avg_branch_ms,
+            report.avg_rewind_ms,
+            report.passed,
+            report.failed
+        );
+        println!(
+            "  coverage: {} features at {} points, {} probes reached, {} syscall targets",
+            report.features,
+            report.points,
+            report.probes.len(),
+            report.syscall_features
+        );
+        if let Some(ref out) = args.output {
+            println!("  merged report: {}", out.display());
+        }
+        if let Some(ref path) = report.report_html_path {
+            println!("  scorecard: {path}");
+        }
+        if let Some(ref path) = report.reproducer_path {
+            println!("  reproducer: {path}");
+        }
+    }
+    Ok(explore_exit_code(
+        report.failed + usize::from(report.properties_failed),
+        report.errors,
+    ))
+}
+
+fn print_explore_summary(
+    home: &Home,
+    report: &falsim_core::explore::ExploreReport,
+    buggify_enabled: bool,
+    edge_pause_ppm: u32,
+    campaign_id: Option<&str>,
+) {
         let warm_str = match &report.warm_until_signal {
             Some(sig) => format!("warm signal {sig:?} ({}ms)", report.warm_ms),
             None => format!("warm {}ms", report.warm_ms),
@@ -1512,17 +1890,17 @@ fn cmd_explore(
                 report.sancov.modules_full
             );
         }
-        if args.buggify && report.buggify_sites == 0 && report.total_branches > 0 {
+        if buggify_enabled && report.buggify_sites == 0 && report.total_branches > 0 {
             println!(
                 "  warning: --buggify was enabled, but no guest registered any BUGGIFY site \
                  (build guests with the Falsim C/Rust/Go BUGGIFY macros to inject fault sites)"
             );
         }
-        if args.edge_pause_ppm > 0 && report.edge_pauses == 0 && report.total_branches > 0 {
+        if edge_pause_ppm > 0 && report.edge_pauses == 0 && report.total_branches > 0 {
             println!(
                 "  warning: --edge-pause-ppm={} was set, but 0 edge pauses fired \
                  (edge pauses require coverage-instrumented binaries using libvoidstar.so)",
-                args.edge_pause_ppm
+                edge_pause_ppm
             );
         }
         if !report.probes.is_empty() {
@@ -1689,19 +2067,13 @@ fn cmd_explore(
             eprintln!("  warning: failed to write HTML scorecard: {err}");
         }
         if let Some(ui_url) = ui::active_url(home) {
-            if let Some(ref campaign) = campaign {
-                println!("  ui: {ui_url}/explore?campaign={}", campaign.id());
+            if let Some(cid) = campaign_id {
+                println!("  ui: {ui_url}/explore?campaign={cid}");
             }
             if let Some(ref run_id) = report.recorded_run_id {
                 println!("  ui run: {ui_url}/forensics/{run_id}");
             }
         }
-    }
-
-    Ok(explore_exit_code(
-        report.failed + usize::from(report.properties_failed),
-        report.errors,
-    ))
 }
 
 fn print_divergence_diff(diff: &falsim_core::explore::DivergenceDiff) {

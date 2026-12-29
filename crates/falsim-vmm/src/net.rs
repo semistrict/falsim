@@ -916,6 +916,29 @@ impl NetSwitch {
         }
     }
 
+    /// Validates that a serialized [`NetSwitchState`]'s fault cursors are
+    /// within the split timed/pinned fault schedule bounds of `config`.
+    pub fn validate_restore_cursors(
+        config: &NetSwitchConfig,
+        state: &NetSwitchState,
+    ) -> anyhow::Result<()> {
+        let timed_len = config.faults.iter().filter(|f| f.at_step.is_none()).count();
+        let pinned_len = config.faults.iter().filter(|f| f.at_step.is_some()).count();
+        if state.next_timed_fault_idx > timed_len {
+            anyhow::bail!(
+                "invalid cluster keyframe: next_timed_fault_idx {} exceeds timed schedule length {timed_len}",
+                state.next_timed_fault_idx
+            );
+        }
+        if state.next_pinned_fault_idx > pinned_len {
+            anyhow::bail!(
+                "invalid cluster keyframe: next_pinned_fault_idx {} exceeds pinned schedule length {pinned_len}",
+                state.next_pinned_fault_idx
+            );
+        }
+        Ok(())
+    }
+
     /// Restores a switch from a keyframe snapshot.
     pub fn restore(config: NetSwitchConfig, state: NetSwitchState) -> NetSwitch {
         let (timed_faults, pinned_faults) = split_faults(&config.faults);
@@ -1794,6 +1817,119 @@ impl NetSwitch {
                 FaultKind::ApplyBranch { branch } => Some(branch.clone()),
                 _ => None,
             })
+    }
+
+    /// Returns the target node index if the next due step-pinned fault at
+    /// `(cluster_ns, cluster_step)` is a [`FaultKind::Restart`] on a currently
+    /// crashed node.
+    pub fn due_pinned_restart_node(&self, cluster_ns: u64, cluster_step: u64) -> Option<usize> {
+        let f = self.peek_next_due_pinned_fault(cluster_ns, cluster_step)?;
+        match f.kind {
+            FaultKind::Restart { node }
+                if node < self.config.node_count && self.crashed.contains(&node) =>
+            {
+                Some(node)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the sorted, deduplicated set of node indices that could execute
+    /// [`FaultKind::Restart`] across the entire due timed fault sequence at
+    /// `<= up_to_ns` (including scripted faults, any due timed `ApplyBranch`
+    /// immediate/delayed faults or reconfigured nemesis, dynamic faults, and
+    /// nemesis ticks), so callers can pre-warm reusable pre-mount templates
+    /// before mutating switch state or emitting any batch events.
+    pub fn due_timed_restart_nodes(&self, up_to_ns: u64) -> Vec<usize> {
+        let mut nodes = Vec::new();
+        let mut may_crash = false;
+        let mut branch_enables_nemesis_restart = false;
+        let slice = self
+            .timed_faults
+            .get(self.next_timed_fault_idx..)
+            .unwrap_or(&[]);
+        for f in slice {
+            if f.at_ns > up_to_ns {
+                break;
+            }
+            match &f.kind {
+                FaultKind::ApplyBranch { branch } => {
+                    for kind in &branch.faults {
+                        match *kind {
+                            FaultKind::Restart { node } if node < self.config.node_count => {
+                                nodes.push(node);
+                            }
+                            FaultKind::Crash { .. } => may_crash = true,
+                            _ => {}
+                        }
+                    }
+                    for &(delay_ns, ref kind) in &branch.delayed_faults {
+                        if f.at_ns.saturating_add(delay_ns) <= up_to_ns {
+                            match *kind {
+                                FaultKind::Restart { node } if node < self.config.node_count => {
+                                    nodes.push(node);
+                                }
+                                FaultKind::Crash { .. } => may_crash = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(nem) = &branch.nemesis
+                        && nem.restart_prob_ppm > 0
+                    {
+                        branch_enables_nemesis_restart = true;
+                        for &n in &nem.eligible_nodes {
+                            if n < self.config.node_count {
+                                nodes.push(n);
+                            }
+                        }
+                    }
+                }
+                FaultKind::Restart { node } if *node < self.config.node_count => {
+                    nodes.push(*node);
+                }
+                FaultKind::Crash { .. } => {
+                    may_crash = true;
+                }
+                _ => {}
+            }
+        }
+        for (at_ns, kind) in &self.dynamic_faults {
+            if *at_ns > up_to_ns {
+                break;
+            }
+            match *kind {
+                FaultKind::Restart { node } if node < self.config.node_count => {
+                    nodes.push(node);
+                }
+                FaultKind::Crash { .. } => {
+                    may_crash = true;
+                }
+                _ => {}
+            }
+        }
+        if self.nemesis_enabled
+            && let Some(nem) = &self.config.nemesis
+            && nem.restart_prob_ppm > 0
+            && self.next_nemesis_ns <= up_to_ns
+            && self.next_nemesis_ns < self.config.fault_window.end
+        {
+            let tick = nem.tick_ns.max(1);
+            let multi_tick = self.next_nemesis_ns.saturating_add(tick) <= up_to_ns;
+            for &n in &nem.eligible_nodes {
+                if n < self.config.node_count
+                    && (self.crashed.contains(&n)
+                        || may_crash
+                        || branch_enables_nemesis_restart
+                        || (multi_tick && nem.crash_prob_ppm > 0))
+                {
+                    nodes.push(n);
+                }
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
     }
 
     /// Marks the currently peeked scripted timed fault as consumed.

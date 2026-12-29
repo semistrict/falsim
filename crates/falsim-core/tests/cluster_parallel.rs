@@ -66,6 +66,7 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         name: name.into(),
         ip: Some(ip.into()),
         root: None,
+        root_hash: None,
         image: None,
         build: None,
         packages: Vec::new(),
@@ -2853,4 +2854,1377 @@ fn non_zero_schedule_keyframe_replay_determinism() {
             "2-node net schedule=1 replay attempt {attempt}/5 diverged: {rep:?}"
         );
     }
+}
+
+/// End-to-end verification of `virtio_fast_path` (TSO4, CSUM, MRG_RXBUF,
+/// INDIRECT_DESC, and EVENT_IDX on `virtio-net` and `virtio-blk`):
+/// 1. Transfers 2 × 2 MiB over TCP with virtio-blk writes + `sync` and verifies
+///    bit-for-bit SHA-256 integrity.
+/// 2. Confirms the guest actually emits >1514-byte TSO4 super-frames over the
+///    virtual switch.
+/// 3. Verifies bit-for-bit determinism across two independent runs, mid-run
+///    snapshot/restore equivalence, and `replay(CompareMachine::Every)`.
+/// 4. Verifies `.pcap` export segments all TSO4 super-frames into standard
+///    <= 1514-byte Ethernet frames.
+#[test]
+fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const SERVER_SCRIPT: &str = include_str!("guest/tso4_bulk_server.sh");
+    const CLIENT_SCRIPT: &str = include_str!("guest/tso4_bulk_client.sh");
+
+    let mut srv = node_spec("srv", "10.0.0.1", "service", "true", 0, 0);
+    srv.disk_mib = Some(16);
+    srv.command = vec!["/bin/sh".into(), "/tmp/tso4_bulk_server.sh".into()];
+    srv.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/tso4_bulk_server.sh".into(),
+        contents: SERVER_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let mut cli = node_spec("cli", "10.0.0.2", "driver", "true", 0, 0);
+    cli.disk_mib = Some(16);
+    cli.command = vec!["/bin/sh".into(), "/tmp/tso4_bulk_client.sh".into()];
+    cli.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/tso4_bulk_client.sh".into(),
+        contents: CLIENT_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let spec = ClusterSpecFile {
+        name: "virtio-fast-path-tso4".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(15_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: None,
+            latency_us: Some(500),
+            jitter_ms: None,
+            jitter_us: Some(100),
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![srv, cli],
+    };
+    let spec_src = serde_json::to_string(&spec).unwrap();
+    let opts = ClusterRunOptions {
+        seed: 7,
+        schedule: 3,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+
+    // 1. Two independent recorded runs must be bit-for-bit identical and use TSO4 super-frames.
+    let tmp_a = TempHome::new("tso4-a");
+    let tmp_b = TempHome::new("tso4-b");
+    let prep_a = prepare_cluster(&tmp_a.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts).unwrap();
+    let prep_b = prepare_cluster(&tmp_b.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts).unwrap();
+    assert!(prep_a.manifest.nodes.iter().all(|n| n.virtio_fast_path));
+    let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None).unwrap();
+    let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None).unwrap();
+    assert!(run_a.manifest.verdict.passed(), "run_a failed: {:?}", run_a.manifest.verdict);
+    assert_runs_bit_for_bit_equal(&run_a, &run_b);
+
+    let net_events = run_a.net_events().unwrap();
+    let max_tx_len = net_events
+        .iter()
+        .filter_map(|e| match e {
+            NetEvent::Tx { len, .. } => Some(*len),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_tx_len > 1514,
+        "expected TSO4 super-frames > 1514 bytes on wire, max_tx_len={max_tx_len}"
+    );
+
+    // 2. Full replay with whole-machine keyframe comparison.
+    let rep = run_a
+        .replay(&tmp_a.home, CompareMachine::Every)
+        .expect("replay tso4 run");
+    assert!(rep.identical, "tso4 replay diverged: {rep:?}");
+
+    // 3. Pcap export must segment every TSO4 super-frame down to <= 1514 bytes.
+    let mut pcap_bytes = Vec::new();
+    let pcap_stats = run_a
+        .export_pcap(&tmp_a.home, &mut pcap_bytes, None, None, None)
+        .expect("export pcap");
+    assert!(pcap_stats.packets > 0);
+    assert!(pcap_bytes.len() >= 24);
+    let mut pos = 24usize;
+    let mut parsed_pkts = 0u64;
+    while pos < pcap_bytes.len() {
+        assert!(pos + 16 <= pcap_bytes.len(), "truncated pcap record header");
+        let incl_len = u32::from_le_bytes(pcap_bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let orig_len = u32::from_le_bytes(pcap_bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        assert_eq!(incl_len, orig_len);
+        assert!(
+            orig_len <= 1514,
+            "pcap packet {parsed_pkts} exceeded 1514 bytes ({orig_len}); TSO4 segmentation missed"
+        );
+        pos += 16 + incl_len;
+        parsed_pkts += 1;
+    }
+    assert_eq!(parsed_pkts, pcap_stats.packets);
+
+    // 4. Mid-run snapshot + restore during bulk transfer must reproduce identical output.
+    let tmp_s = TempHome::new("tso4-snap");
+    let mut session = ClusterSession::start(
+        tmp_s.home.clone(),
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start tso4 session");
+    session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance before snapshot");
+    let snap = session
+        .snapshot(Some("mid-tso4".into()))
+        .expect("snapshot mid-tso4");
+    let exit1 = session
+        .wait_exit(Some("cli"), Some(15_000_000_000), None)
+        .expect("wait cli exit 1");
+    assert!(exit1.exited && exit1.exit_code == Some(0), "{exit1:?}");
+    let (logs1, _) = session
+        .logs("cli", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("logs1");
+    assert!(
+        logs1.iter().any(|l| l.contains("TSO4_BULK_OK")),
+        "missing TSO4_BULK_OK in logs1: {logs1:?}"
+    );
+    session.restore(&snap.0).expect("restore mid-tso4");
+    let exit2 = session
+        .wait_exit(Some("cli"), Some(15_000_000_000), None)
+        .expect("wait cli exit 2");
+    assert!(exit2.exited && exit2.exit_code == Some(0), "{exit2:?}");
+    let (logs2, _) = session
+        .logs("cli", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("logs2");
+    assert_eq!(logs1, logs2, "mid-tso4 snapshot restore diverged");
+}
+
+/// Verifies that booting a cluster with `DirtyLog::Off` (2 MiB huge pages),
+/// rejecting checkpoint/keyframe before enabling dirty logging, transitioning
+/// via `Cluster::enable_dirty_log()`, and running repeated rewinds across the
+/// manual-protect cold-page re-protection threshold produces bit-for-bit
+/// identical RAM hashes and execution traces to booting directly with
+/// `DirtyLog::On`.
+#[test]
+fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("hugepage-boot-sticky-rewinds");
+    let spec = ClusterSpecFile {
+        name: "hugepage-boot-sticky".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![
+            node_spec(
+                "n0",
+                "10.0.0.1",
+                "driver",
+                "dd if=/dev/zero of=/tmp/b bs=1M count=8 2>/dev/null; sleep 0.08; \
+                 dd if=/dev/urandom of=/tmp/b bs=1M count=2 conv=notrunc 2>/dev/null; \
+                 od -An -N8 -tx8 /dev/urandom; echo DONE0",
+                0,
+                0,
+            ),
+            node_spec(
+                "n1",
+                "10.0.0.2",
+                "driver",
+                "dd if=/dev/zero of=/tmp/b bs=1M count=8 2>/dev/null; sleep 0.08; \
+                 dd if=/dev/urandom of=/tmp/b bs=1M count=2 conv=notrunc 2>/dev/null; \
+                 od -An -N8 -tx8 /dev/urandom; echo DONE1",
+                0,
+                0,
+            ),
+        ],
+    };
+    let opts = ClusterRunOptions {
+        seed: 77,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare cluster");
+    let mut cfg = prep.cluster_config.clone();
+    cfg.parallel = false;
+
+    let warm_ns = 60_000_000u64;
+
+    // 1. Reference: boot with DirtyLog::On.
+    let mut ref_cluster = Cluster::boot(cfg.clone(), DirtyLog::On).expect("boot ref DirtyLog::On");
+    let mut ref_warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = ref_cluster
+        .run(&mut ref_warm_obs, Some(warm_ns), None)
+        .expect("run ref warm");
+    let ref_root_hashes = ref_cluster.ram_hashes().expect("ref root hashes");
+
+    // 2. Candidate: boot with DirtyLog::Off, verify fail-closed before enable, then enable.
+    let mut cand = Cluster::boot(cfg, DirtyLog::Off).expect("boot cand DirtyLog::Off");
+    let mut cand_warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cand
+        .run(&mut cand_warm_obs, Some(warm_ns), None)
+        .expect("run cand warm");
+    assert!(
+        cand.checkpoint().is_err(),
+        "checkpoint before enable_dirty_log must fail closed"
+    );
+    let mut dummy_pages = InMemPages::default();
+    assert!(
+        cand.keyframe(&mut dummy_pages, None, &[None, None]).is_err(),
+        "keyframe before enable_dirty_log must fail closed"
+    );
+    assert!(!cand.is_poisoned(), "rejected calls must not poison cluster");
+
+    cand.enable_dirty_log().expect("enable_dirty_log");
+    assert_eq!(
+        cand.ram_hashes().expect("cand root hashes"),
+        ref_root_hashes,
+        "DirtyLog::Off boot + enable_dirty_log must match DirtyLog::On RAM bit-for-bit"
+    );
+    assert_eq!(
+        cand_warm_obs.records, ref_warm_obs.records,
+        "warm-up trace records must be bit-for-bit identical"
+    );
+
+    let root = cand.checkpoint().expect("root checkpoint");
+    let branch_a = falsim_vmm::cluster::BranchConfig {
+        seed: 1001,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let branch_b = falsim_vmm::cluster::BranchConfig {
+        seed: 2002,
+        schedule: 1,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+
+    // Run 10 branches across `root` (crossing HOT_COLD_REPROTECT_THRESHOLD=8)
+    // plus a mid-branch child fork checkpoint `fork_cp` to verify both
+    // backward and forward rewinds under sticky-writable manual dirty logging.
+    type NodeTraces = Vec<Vec<(u64, Vec<u8>)>>;
+    let mut first_a_records: Option<NodeTraces> = None;
+    let mut first_b_records: Option<NodeTraces> = None;
+    let mut fork_cp = None;
+    let mut fork_hashes = None;
+
+    for iter in 0..10usize {
+        let branch = if iter % 2 == 0 { &branch_a } else { &branch_b };
+        let _ = cand.rewind(root).expect("plain rewind to root");
+        assert_eq!(
+            cand.ram_hashes().expect("hashes at root"),
+            ref_root_hashes,
+            "iter {iter}: RAM after rewind to root must match bit-for-bit"
+        );
+        let _ = cand
+            .rewind_with_branch(root, branch)
+            .expect("rewind with branch");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        if iter == 2 {
+            let _ = cand
+                .run(&mut obs, Some(warm_ns + 40_000_000), None)
+                .expect("run to fork point");
+            fork_cp = Some(cand.checkpoint().expect("capture child fork checkpoint"));
+            fork_hashes = Some(cand.ram_hashes().expect("hashes at fork"));
+        }
+        let _ = cand.run(&mut obs, None, None).expect("run branch to exit");
+        if iter % 2 == 0 {
+            if let Some(prev) = &first_a_records {
+                assert_eq!(
+                    &obs.records, prev,
+                    "iter {iter}: branch A diverged across sticky rewinds"
+                );
+            } else {
+                first_a_records = Some(obs.records);
+            }
+        } else if let Some(prev) = &first_b_records {
+            assert_eq!(
+                &obs.records, prev,
+                "iter {iter}: branch B diverged across sticky rewinds"
+            );
+        } else {
+            first_b_records = Some(obs.records);
+        }
+    }
+    assert_ne!(
+        first_a_records, first_b_records,
+        "distinct branch seeds must diverge"
+    );
+
+    // Rewind to the child fork checkpoint and confirm exact RAM restoration.
+    let fcp = fork_cp.expect("fork checkpoint captured");
+    let _ = cand.rewind(fcp).expect("rewind to child fork checkpoint");
+    assert_eq!(
+        cand.ram_hashes().expect("hashes after fork rewind"),
+        fork_hashes.expect("fork hashes"),
+        "child fork checkpoint rewind must restore RAM bit-for-bit"
+    );
+}
+
+/// Verifies that nemesis/scheduled `Crash` + `Restart` (which boots restarted
+/// VMs lazily in `DirtyLog::Off` huge-page mode) preserves deterministic ext4
+/// recovery, replays identically under `CompareMachine::Every`, and supports
+/// taking both `Cluster::checkpoint()` and `Cluster::keyframe()` AFTER restart
+/// by enabling dirty logging lazily on demand.
+#[test]
+fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_keyframe() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("fast-restart-lazy-dirty-log");
+    let mut svc = node_spec(
+        "svc",
+        "10.0.0.1",
+        "service",
+        "echo boot >> /data/boots; sync; \
+         dd if=/dev/zero of=/tmp/buf bs=1M count=8 2>/dev/null; \
+         cat /data/boots | wc -l; \
+         while true; do sleep 0.05; done",
+        0,
+        0,
+    );
+    svc.disk_mib = Some(32);
+    svc.disk_mount = Some("/data".into());
+    let drv = node_spec("drv", "10.0.0.2", "driver", "sleep 0.6; echo DRV_DONE", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "fast-restart-lazy-dirty".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 150,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("svc".into()),
+            },
+            FaultSpecFile {
+                at_ms: 200,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("svc".into()),
+            },
+        ],
+        nemesis: None,
+        nodes: vec![svc, drv],
+    };
+    let opts = ClusterRunOptions {
+        seed: 55,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        fast_restart: Some(false),
+        ..ClusterRunOptions::default()
+    };
+
+    // 1. Record & replay with CompareMachine::Every to verify full determinism
+    //    across Crash + Restart + ext4 mount + keyframe capture.
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare cluster");
+    let recorded = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record crash-restart cluster");
+    let rep = recorded
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay crash-restart cluster");
+    assert!(
+        rep.identical,
+        "crash-restart cluster replay must match whole-machine state bit-for-bit: {rep:?}"
+    );
+
+    // 2. Take a Cluster::checkpoint() and Cluster::keyframe() AFTER restart
+    //    (exercising lazy enable_dirty_log on the restarted node), advance,
+    //    rewind back to the post-restart checkpoint, and verify exact RAM hash.
+    let mut cfg = prep.cluster_config;
+    cfg.parallel = false;
+    let mut cluster = Cluster::boot(cfg, DirtyLog::On).expect("boot cluster");
+    let mut obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    // Advance past crash (150ms) and restart (200ms) so svc is on boot 2.
+    let _ = cluster
+        .run(&mut obs, Some(320_000_000), None)
+        .expect("run past restart");
+    assert_eq!(cluster.node_boot_count(0), 2, "svc must have restarted");
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (0, 1),
+        "cold-restart regression test must stay on the cold AtExits boot path"
+    );
+
+    // Review #2042 finding #7992: accessing a restarted local AtExits node
+    // via `node_machine_mut` on a `DirtyLog::On` cluster must promote it
+    // before handing back `&mut Machine`.
+    {
+        let m0 = cluster
+            .node_machine_mut(0)
+            .expect("node_machine_mut on restarted local AtExits node");
+        let _ = m0
+            .checkpoint()
+            .expect("checkpoint on restarted local node promoted by node_machine_mut");
+    }
+
+    let post_restart_cp = cluster
+        .checkpoint()
+        .expect("checkpoint after lazy DirtyLog::Off restart must succeed");
+    let expected_hashes = cluster.ram_hashes().expect("hashes at post-restart cp");
+
+    // Also capture a keyframe on the restarted node (full + delta).
+    let mut mem_pages = InMemPages::default();
+    let kf_full = cluster
+        .keyframe(&mut mem_pages, None, &[None, None])
+        .expect("full keyframe after restart");
+    assert!(kf_full.nodes[0].keyframe.is_some());
+
+    // Advance further, mutate RAM, then rewind back to post_restart_cp.
+    let _ = cluster
+        .run(&mut obs, Some(480_000_000), None)
+        .expect("advance after post-restart cp");
+    assert_ne!(
+        cluster.ram_hashes().expect("mutated hashes"),
+        expected_hashes
+    );
+    let _ = cluster
+        .rewind(post_restart_cp)
+        .expect("rewind to post-restart checkpoint");
+    assert_eq!(
+        cluster.ram_hashes().expect("rewound hashes"),
+        expected_hashes,
+        "post-restart checkpoint rewind must restore RAM bit-for-bit"
+    );
+}
+
+/// End-to-end verification of fast pre-mount snapshot crash-restarts:
+/// - Reuses a per-node post-boot pre-mount template VM across multiple
+///   crash-restarts and across multiple branch rewinds (zero cold fallback).
+/// - Preserves real ext4 persistent disk state (fsynced files survive,
+///   un-fsynced writes drop on power loss, real ext4 mount & journal replay).
+/// - Preserves cluster virtual time across restart (wall clock advances,
+///   never rewinds) and keeps `eth0` networking functional with zero stale
+///   packets.
+/// - Reseeds guest RNG deterministically per `(base_seed, boot_count)` across
+///   both reboots and distinct branch seeds, while matching bit-for-bit across
+///   `record`, `replay(CompareMachine::Every)`, and mid-run keyframe restore.
+#[test]
+fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("fast-pre-mount-restart");
+    let srv_script = include_str!("fixtures/fast_restart_srv.sh");
+    let drv_script = include_str!("fixtures/fast_restart_drv.sh");
+    let mut srv = node_spec("srv", "10.0.0.1", "service", srv_script, 0, 0);
+    srv.disk_mib = Some(32);
+    srv.disk_mount = Some("/data".into());
+
+    let drv = node_spec("drv", "10.0.0.2", "driver", drv_script, 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "fast-pre-mount-restart".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(8_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: vec![
+            FaultSpecFile {
+                at_ms: 250,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+            FaultSpecFile {
+                at_ms: 1_350,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+            FaultSpecFile {
+                at_ms: 1_600,
+                kind: "crash".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+            FaultSpecFile {
+                at_ms: 2_700,
+                kind: "restart".into(),
+                groups: Vec::new(),
+                blocked: Vec::new(),
+                node: Some("srv".into()),
+            },
+        ],
+        nemesis: None,
+        nodes: vec![srv, drv],
+    };
+
+    let base_epoch = 1_700_000_000u64;
+    let opts = ClusterRunOptions {
+        seed: 77,
+        schedule: 0,
+        epoch: Some(base_epoch),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        fast_restart: Some(true),
+        ..ClusterRunOptions::default()
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare cluster");
+    assert!(
+        prep.manifest.nodes.iter().all(|n| n.fast_restart),
+        "prepared cluster must enable fast_restart by default"
+    );
+
+    // 1. Record and replay with CompareMachine::Every across 2 fast restarts.
+    let recorded = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None)
+        .expect("record cluster with 2 fast restarts");
+    let replayed = recorded
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay cluster with CompareMachine::Every");
+    assert!(
+        replayed.identical,
+        "fast pre-mount restart replay must match bit-for-bit: {replayed:?}"
+    );
+
+    // Inspect decoded guest output from both nodes to verify ext4 persistence,
+    // advancing wall clock, unique per-boot RNG, and live TCP across restarts.
+    let srv_stdout = node_stdout_text(&recorded, "srv");
+    let drv_stdout = node_stdout_text(&recorded, "drv");
+    let boot_lines: Vec<&str> = srv_stdout
+        .lines()
+        .filter(|l| l.starts_with("SRV_BOOT "))
+        .collect();
+    assert_eq!(
+        boot_lines.len(),
+        3,
+        "expected 3 boots (initial + 2 fast restarts), got: {srv_stdout}"
+    );
+    let parse_field = |line: &str, key: &str| -> String {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {line:?}"))
+            .to_string()
+    };
+    assert_eq!(parse_field(boot_lines[0], "n="), "1");
+    assert_eq!(parse_field(boot_lines[1], "n="), "2");
+    assert_eq!(parse_field(boot_lines[2], "n="), "3");
+    assert_eq!(
+        parse_field(boot_lines[0], "prev_unflushed="),
+        "absent",
+        "boot 1 starts with clean ext4 filesystem"
+    );
+    assert_eq!(
+        parse_field(boot_lines[1], "prev_unflushed="),
+        "absent",
+        "un-fsynced /data/unflushed from boot 1 must drop on power loss"
+    );
+    assert_eq!(
+        parse_field(boot_lines[2], "prev_unflushed="),
+        "absent",
+        "un-fsynced /data/unflushed from boot 2 must drop on power loss"
+    );
+
+    let t1: u64 = parse_field(boot_lines[0], "now=").parse().unwrap();
+    let t2: u64 = parse_field(boot_lines[1], "now=").parse().unwrap();
+    let t3: u64 = parse_field(boot_lines[2], "now=").parse().unwrap();
+    assert!(
+        t1 >= base_epoch && t2 > t1 && t3 > t2,
+        "wall clock must strictly advance across 1.1s fast-restart crash windows: t1={t1} t2={t2} t3={t3}"
+    );
+
+    let rnd1 = parse_field(boot_lines[0], "rnd=");
+    let rnd2 = parse_field(boot_lines[1], "rnd=");
+    let rnd3 = parse_field(boot_lines[2], "rnd=");
+    assert_ne!(rnd1, rnd2, "boot 2 RNG must differ from boot 1");
+    assert_ne!(rnd2, rnd3, "boot 3 RNG must differ from boot 2");
+    assert_ne!(rnd1, rnd3, "boot 3 RNG must differ from boot 1");
+
+    let hwrng1 = parse_field(boot_lines[0], "hwrng=");
+    let hwrng2 = parse_field(boot_lines[1], "hwrng=");
+    let hwrng3 = parse_field(boot_lines[2], "hwrng=");
+    assert_ne!(
+        hwrng1, hwrng2,
+        "boot 2 /dev/hwrng must not reuse template prefetch bytes"
+    );
+    assert_ne!(
+        hwrng2, hwrng3,
+        "boot 3 /dev/hwrng must not reuse boot 2 prefetch bytes"
+    );
+    assert_ne!(hwrng1, hwrng3, "boot 3 /dev/hwrng must differ from boot 1");
+
+    assert!(
+        drv_stdout.contains(&format!("CLI_R1=srv-b1-r{rnd1}"))
+            && drv_stdout.contains(&format!("CLI_R2=srv-b2-r{rnd2}"))
+            && drv_stdout.contains(&format!("CLI_R3=srv-b3-r{rnd3}")),
+        "TCP replies across fast restarts must reflect live boots 1, 2, 3: {drv_stdout}"
+    );
+
+    let decode_stdout = |recs: &[(u64, Vec<u8>)]| -> String {
+        let mut out = Vec::new();
+        for (step, raw) in recs {
+            if let Ok(ev) = falsim_trace::Event::decode(*step, raw)
+                && let falsim_trace::EventKind::Output { bytes, .. } = ev.kind
+            {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    // 2. Verify mid-run keyframe restore after fast restart 1 matches the
+    //    uninterrupted run's suffix (including fast restart 2) bit-for-bit.
+    {
+        let mut cfg_kf = prep.cluster_config.clone();
+        cfg_kf.parallel = false;
+        let mut cl_full = Cluster::boot(cfg_kf.clone(), DirtyLog::On).expect("boot kf source");
+        let mut obs_prefix = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = cl_full
+            .run(&mut obs_prefix, Some(1_550_000_000), None)
+            .expect("run past fast restart 1");
+        assert_eq!(cl_full.node_boot_count(0), 2);
+        assert_eq!(cl_full.node_restart_counts(0), (1, 0));
+
+        let mut kf_pages = InMemPages::default();
+        let kf_mid = cl_full
+            .keyframe(&mut kf_pages, None, &[None, None])
+            .expect("capture mid-run keyframe after fast restart 1");
+        let drv_cut_ns = kf_mid.nodes[1].cluster_ns;
+        let drv_cut_step = kf_mid.nodes[1].step_base
+            + kf_mid.nodes[1]
+                .keyframe
+                .as_ref()
+                .expect("drv keyframe at mid-run")
+                .step;
+
+        let mut obs_suffix_orig = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let out_orig = cl_full
+            .run(&mut obs_suffix_orig, None, None)
+            .expect("finish original run from mid-run");
+        assert_eq!(out_orig.stop, ClusterStop::Completed);
+        assert_eq!(cl_full.node_restart_counts(0), (2, 0));
+
+        let mut restored = Cluster::restore(
+            cfg_kf,
+            &[kf_mid],
+            &kf_pages,
+            &obs_prefix.records,
+            DirtyLog::On,
+        )
+        .expect("restore fresh cluster from mid-run keyframe after fast restart 1");
+        let mut obs_suffix_restored = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let out_restored = restored
+            .run(&mut obs_suffix_restored, None, None)
+            .expect("run restored cluster across fast restart 2");
+        assert_eq!(out_restored.stop, ClusterStop::Completed);
+        assert_eq!(
+            restored.node_restart_counts(0),
+            (1, 0),
+            "restored cluster must execute fast restart 2 using its lazy template"
+        );
+        // Node 0 (`srv`) fast-restarts after `kf_mid` with a fresh switches
+        // encoder, so its entire suffix trace (including `Switches` batches)
+        // must match byte-for-byte.
+        assert_eq!(
+            obs_suffix_orig.records[0], obs_suffix_restored.records[0],
+            "mid-run keyframe restore node 0 suffix traces (including switches) must match bit-for-bit"
+        );
+        // Node 1 (`drv`) stays live across `kf_mid`: `cl_full` flushes its
+        // pre-keyframe + post-keyframe context switches together at shutdown,
+        // while `Cluster::restore` starts `drv` with an empty switches buffer
+        // and emits only entries after the keyframe cut (`drv_cut_ns`). Assert
+        // byte-for-byte equality on all non-Switches records AND exact equality
+        // of the entire post-cut decoded switch and wake sequences derived
+        // independently from `kf_mid` (so dropping even the first post-cut
+        // switch or wake fails).
+        let non_switch_records = |recs: &[(u64, Vec<u8>)]| -> Vec<(u64, Vec<u8>)> {
+            recs.iter()
+                .filter(|(_, raw)| !falsim_trace::switches::is_batch(raw))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            non_switch_records(&obs_suffix_orig.records[1]),
+            non_switch_records(&obs_suffix_restored.records[1]),
+            "mid-run keyframe restore node 1 non-switch suffix traces must match bit-for-bit"
+        );
+        let decode_switches = |recs: &[(u64, Vec<u8>)]| {
+            let mut dec = falsim_trace::switches::Decoder::default();
+            let mut switches = Vec::new();
+            let mut wakes = Vec::new();
+            for (step, raw) in recs {
+                if falsim_trace::switches::is_batch(raw) {
+                    dec.decode(*step, raw, &mut switches, &mut wakes)
+                        .expect("decode switches batch");
+                }
+            }
+            (switches, wakes)
+        };
+        let (orig_sw, orig_wakes) = decode_switches(&obs_suffix_orig.records[1]);
+        let (rest_sw, rest_wakes) = decode_switches(&obs_suffix_restored.records[1]);
+        let orig_sw_post: Vec<_> = orig_sw
+            .into_iter()
+            .filter(|s| s.ns > drv_cut_ns)
+            .collect();
+        let orig_wakes_post: Vec<_> = orig_wakes
+            .into_iter()
+            .filter(|w| w.ns > drv_cut_ns)
+            .collect();
+        assert!(
+            !orig_sw_post.is_empty(),
+            "expected post-keyframe switches on node 1 after {drv_cut_ns} ns"
+        );
+        assert!(
+            !orig_wakes_post.is_empty(),
+            "expected post-keyframe wakes on node 1 after {drv_cut_ns} ns"
+        );
+        assert!(
+            orig_sw_post.iter().all(|s| s.step >= drv_cut_step)
+                && orig_wakes_post.iter().all(|w| w.step >= drv_cut_step),
+            "post-cut entries must all lie at or after keyframe step {drv_cut_step}"
+        );
+        assert_eq!(
+            orig_sw_post, rest_sw,
+            "entire post-keyframe switch sequence on node 1 must match from keyframe cut {drv_cut_ns} ns"
+        );
+        assert_eq!(
+            orig_wakes_post, rest_wakes,
+            "entire post-keyframe wake sequence on node 1 must match from keyframe cut {drv_cut_ns} ns"
+        );
+        assert_eq!(
+            obs_suffix_orig.net, obs_suffix_restored.net,
+            "mid-run keyframe restore suffix net events must match uninterrupted run bit-for-bit"
+        );
+        assert_eq!(
+            cl_full.ram_hashes().expect("orig final RAM hashes"),
+            restored.ram_hashes().expect("restored final RAM hashes"),
+            "mid-run keyframe restore final RAM hashes must match uninterrupted run bit-for-bit"
+        );
+        let restored_srv_out = decode_stdout(&obs_suffix_restored.records[0]);
+        assert!(
+            restored_srv_out.contains("SRV_BOOT n=3 "),
+            "restored suffix must run boot 3 after fast restart 2: {restored_srv_out}"
+        );
+    }
+
+    // 3. Verify warm-root branch exploration: rewind -> branch A (2 fast restarts)
+    //    -> rewind -> branch B (identical schedule, different seed) -> rewind ->
+    //    branch A again. Confirm zero cold fallback, bit-for-bit branch A replay,
+    //    and distinct post-restart RNG samples when only `seed` changes.
+    let mut cfg = prep.cluster_config.clone();
+    cfg.parallel = false;
+    let mut cluster = Cluster::boot(cfg, DirtyLog::Off).expect("boot explore-like cluster");
+    let mut warm_obs = CaptureObserver {
+        records: vec![Vec::new(); 2],
+        net: Vec::new(),
+    };
+    let _ = cluster
+        .run(&mut warm_obs, Some(100_000_000), None)
+        .expect("warm up to 100ms");
+    cluster.enable_dirty_log().expect("enable dirty log");
+    let root = cluster.checkpoint().expect("root checkpoint");
+    let root_hashes = cluster.ram_hashes().expect("root RAM hashes");
+
+    let branch_a = falsim_vmm::cluster::BranchConfig {
+        seed: 1001,
+        schedule: 11,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let branch_b = falsim_vmm::cluster::BranchConfig {
+        seed: 2002,
+        schedule: 11,
+        fault_window: 0..u64::MAX,
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+
+    let run_branch = |cl: &mut Cluster, b: &falsim_vmm::cluster::BranchConfig| {
+        let _ = cl.rewind_with_branch(root, b).expect("rewind with branch");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let out = cl.run(&mut obs, None, None).expect("run branch");
+        assert_eq!(out.stop, ClusterStop::Completed);
+        (obs.records, obs.net)
+    };
+
+    let (rec_a1, net_a1) = run_branch(&mut cluster, &branch_a);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (2, 0),
+        "branch A must use 2 fast restarts and 0 cold fallbacks"
+    );
+
+    let (rec_b, _net_b) = run_branch(&mut cluster, &branch_b);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (4, 0),
+        "branch B must reuse the parked template for 2 more fast restarts"
+    );
+    let extract_post_restart_field = |recs: &[(u64, Vec<u8>)], key: &str| -> Vec<String> {
+        decode_stdout(recs)
+            .lines()
+            .filter(|l| l.starts_with("SRV_BOOT "))
+            .map(|l| parse_field(l, key))
+            .collect()
+    };
+    let rng_a = extract_post_restart_field(&rec_a1[0], "rnd=");
+    let rng_b = extract_post_restart_field(&rec_b[0], "rnd=");
+    assert_eq!(rng_a.len(), 2, "expected boot 2 & boot 3 RNG in branch A");
+    assert_eq!(rng_b.len(), 2, "expected boot 2 & boot 3 RNG in branch B");
+    assert_ne!(
+        rng_a[0], rng_b[0],
+        "changing only branch seed must produce distinct boot-2 RNG after fast restart"
+    );
+    assert_ne!(
+        rng_a[1], rng_b[1],
+        "changing only branch seed must produce distinct boot-3 RNG after fast restart"
+    );
+    let hwrng_a = extract_post_restart_field(&rec_a1[0], "hwrng=");
+    let hwrng_b = extract_post_restart_field(&rec_b[0], "hwrng=");
+    assert_eq!(hwrng_a.len(), 2);
+    assert_eq!(hwrng_b.len(), 2);
+    assert_ne!(
+        hwrng_a[0], hwrng_b[0],
+        "changing only branch seed must produce distinct boot-2 /dev/hwrng bytes"
+    );
+    assert_ne!(
+        hwrng_a[1], hwrng_b[1],
+        "changing only branch seed must produce distinct boot-3 /dev/hwrng bytes"
+    );
+
+    let (rec_a2, net_a2) = run_branch(&mut cluster, &branch_a);
+    assert_eq!(
+        cluster.node_restart_counts(0),
+        (6, 0),
+        "second branch A run must reuse the parked template again"
+    );
+    assert_eq!(
+        rec_a1, rec_a2,
+        "re-running branch A across fast restarts must match bit-for-bit"
+    );
+    assert_eq!(net_a1, net_a2, "branch A net events must match bit-for-bit");
+
+    // Plain rewind back to root restores boot-1 RAM bit-for-bit.
+    let _ = cluster.rewind(root).expect("plain rewind to root");
+    assert_eq!(
+        cluster.ram_hashes().expect("root hashes after fast restarts"),
+        root_hashes
+    );
+}
+
+/// Verifies boundary conditions for fast pre-mount restart:
+/// - `io_error_ppm = 1_000_000` on `/dev/vda` during post-restart mount fails
+///   `mount_disk` cleanly (proving `BLKFLSBUF` drops cached template sectors
+///   and mount reads the real attached disk through `virtio-blk`).
+/// - Disabling `fast_restart = false` cleanly uses cold boot (`cold_restarts == 1`).
+/// - Taking a `Cluster::checkpoint()` AFTER fast restart, crashing again,
+///   restarting again, and releasing the post-restart checkpoint preserves all
+///   restarts and leaves no leaked parked VMs.
+#[test]
+fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_release() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("fast-restart-boundaries");
+    let mut svc = node_spec(
+        "svc",
+        "10.0.0.1",
+        "service",
+        "echo ok >> /data/log; sync; while true; do sleep 0.05; done",
+        0,
+        0,
+    );
+    svc.disk_mib = Some(32);
+    svc.disk_mount = Some("/data".into());
+    let drv = node_spec("drv", "10.0.0.2", "driver", "sleep 1.2", 0, 0);
+
+    let spec = ClusterSpecFile {
+        name: "fast-restart-boundaries".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![svc, drv],
+    };
+    let opts = ClusterRunOptions {
+        seed: 88,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        fast_restart: Some(true),
+        ..ClusterRunOptions::default()
+    };
+    let spec_src = serde_json::to_string(&spec).expect("serialize spec");
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        PathBuf::from(".").as_path(),
+        &spec_src,
+        &opts,
+    )
+    .expect("prepare");
+
+    // 1. Cold fallback when `fast_restart = false`.
+    {
+        let mut cfg = prep.cluster_config.clone();
+        cfg.parallel = false;
+        for n in &mut cfg.nodes {
+            n.config.fast_restart = false;
+        }
+        let mut cl = Cluster::boot(cfg, DirtyLog::Off).expect("boot cold fallback");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = cl.run(&mut obs, Some(150_000_000), None).expect("run");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("cold restart");
+        assert_eq!(cl.node_restart_counts(0), (0, 1));
+    }
+
+    // 2. Post-restart checkpoint + second crash-restart + release + io_error_ppm
+    //    on mount after fast restart.
+    {
+        let mut cfg = prep.cluster_config;
+        cfg.parallel = false;
+        let mut cl = Cluster::boot(cfg, DirtyLog::On).expect("boot fast restart");
+        let mut obs = CaptureObserver {
+            records: vec![Vec::new(); 2],
+            net: Vec::new(),
+        };
+        let _ = cl.run(&mut obs, Some(150_000_000), None).expect("boot 1");
+        let cp_root = cl.checkpoint().expect("root checkpoint on boot 1");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash 1");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("fast restart 1");
+        assert_eq!(cl.node_restart_counts(0), (1, 0));
+        let _ = cl.run(&mut obs, Some(250_000_000), None).expect("boot 2");
+        assert!(!cl.node_exited(0), "svc must stay alive on boot 2");
+
+        // Take a cluster checkpoint on the fast-restarted boot 2, then crash
+        // and restart into boot 3 (which parks boot 2's VM to preserve cp_b2).
+        let cp_b2 = cl.checkpoint().expect("checkpoint on boot 2");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash 2");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("fast restart 2");
+        assert_eq!(cl.node_restart_counts(0), (2, 0));
+
+        // Rewind to cp_root so cp_b2 is no longer drv's anchor, then release
+        // cp_b2 to confirm the parked boot-2 template VM is cleanly released.
+        let _ = cl.rewind(cp_root).expect("rewind to cp_root");
+        cl.release_checkpoint(cp_b2)
+            .expect("release post-restart checkpoint");
+
+        // Now inject 100% disk I/O errors before a fast restart:
+        // BLKFLSBUF drops clean cached sectors, so mount_disk hits real
+        // virtio-blk errors and svc exits with status 127<<8.
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
+            .expect("crash 3");
+        cl.set_disk_faults(
+            0,
+            falsim_vmm::disk::DiskFaultConfig {
+                io_error_ppm: 1_000_000,
+                ..falsim_vmm::disk::DiskFaultConfig::default()
+            },
+        )
+        .expect("set 100% disk io_error_ppm");
+        cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)
+            .expect("fast restart 3 with io_error_ppm");
+        assert_eq!(cl.node_restart_counts(0), (3, 0));
+        let _ = cl
+            .run(&mut obs, Some(500_000_000), None)
+            .expect("run boot 4 with failing disk");
+        assert!(
+            cl.node_exited(0),
+            "svc must exit when mount_disk hits 100% disk I/O errors after fast restart"
+        );
+    }
+}
+
+fn node_stdout_text(run: &ClusterRun, node_name: &str) -> String {
+    let trace_path = run
+        .dir
+        .join(CLUSTER_NODES_DIR)
+        .join(node_name)
+        .join(falsim_trace::manifest::TRACE);
+    let bytes = fs::read(&trace_path).expect("read node trace");
+    let records = falsim_trace::Records::new(std::io::Cursor::new(&bytes))
+        .expect("records")
+        .collect::<std::io::Result<Vec<_>>>()
+        .expect("collect records");
+    let trace = falsim_trace::Trace::decode(&records).expect("decode trace");
+    let mut out = Vec::new();
+    for ev in &trace.events {
+        if let falsim_trace::EventKind::Output { fd: 1, bytes } = &ev.kind {
+            out.extend_from_slice(bytes);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// End-to-end verification of Wave 2 exit-reduction paths
+/// (`TRACE_FLAG_FAST_VIRTIO`, `TRACE_FLAG_SHARED_TIMER`,
+/// `TRACE_FLAG_BUFFER_EVENTS`):
+/// 1. Confirms buffered file and process events (`Open`, `Close`, `Rename`,
+///    `Unlink`, `Fork`, `Exit`) are reconstructed intact in recorded traces.
+/// 2. Verifies multi-run bit-for-bit determinism and `CompareMachine::Every`
+///    replay equivalence under fast VirtIO, shared timer, and buffered events.
+#[test]
+fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    const GUEST_SCRIPT: &str = include_str!("guest/wave2_exit_killers.sh");
+
+    let mut n0 = node_spec("n0", "10.0.0.1", "driver", "true", 0, 0);
+    n0.disk_mib = Some(16);
+    n0.command = vec!["/bin/sh".into(), "/tmp/wave2_exit_killers.sh".into()];
+    n0.files = vec![falsim_trace::cluster::NodeFileSpec {
+        path: "/tmp/wave2_exit_killers.sh".into(),
+        contents: GUEST_SCRIPT.into(),
+        mode: Some(0o755),
+    }];
+
+    let spec = ClusterSpecFile {
+        name: "wave2-exit-killers".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            latency_us: None,
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: Some(0),
+            duplicate_ppm: Some(0),
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![n0],
+    };
+    let spec_src = serde_json::to_string(&spec).unwrap();
+    let opts = ClusterRunOptions {
+        seed: 19,
+        schedule: 2,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..ClusterRunOptions::default()
+    };
+
+    let tmp_a = TempHome::new("wave2-e2e-a");
+    let tmp_b = TempHome::new("wave2-e2e-b");
+    let prep_a =
+        prepare_cluster(&tmp_a.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts)
+            .unwrap();
+    let prep_b =
+        prepare_cluster(&tmp_b.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts)
+            .unwrap();
+    let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None).unwrap();
+    let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None).unwrap();
+    assert!(
+        run_a.manifest.verdict.passed(),
+        "wave2 run_a failed: {:?}",
+        run_a.manifest.verdict
+    );
+    assert_runs_bit_for_bit_equal(&run_a, &run_b);
+
+    // Confirm buffered events were reconstructed into standard trace records,
+    // actually batched onto shared drain steps (impossible on legacy PORT_EMIT),
+    // and EXEC remained an immediate direct exit.
+    let n0_run = run_a.node_run("n0").expect("open n0 run");
+    let raw_records = n0_run.records().expect("read n0 trace");
+    let mut saw_open = false;
+    let mut saw_close = false;
+    let mut saw_rename = false;
+    let mut saw_unlink = false;
+    let mut saw_fork = false;
+    let mut saw_exit = false;
+    let mut saw_exec = false;
+    let mut saw_output = false;
+    let mut events_by_step: std::collections::BTreeMap<u64, Vec<falsim_trace::Event>> =
+        std::collections::BTreeMap::new();
+    for (step, raw) in raw_records {
+        let Ok(ev) = falsim_trace::Event::decode(*step, raw) else {
+            continue;
+        };
+        match &ev.kind {
+            falsim_trace::EventKind::Open { path, .. } if path.contains("/data/w2_") => {
+                saw_open = true;
+            }
+            falsim_trace::EventKind::Close { path } if path.contains("/data/w2_") => {
+                saw_close = true;
+            }
+            falsim_trace::EventKind::Rename { from, to }
+                if from.contains("/data/w2_") && to.contains("/data/w2_") =>
+            {
+                saw_rename = true;
+            }
+            falsim_trace::EventKind::Unlink { path } if path.contains("/data/w2_") => {
+                saw_unlink = true;
+            }
+            falsim_trace::EventKind::Fork { .. } => saw_fork = true,
+            falsim_trace::EventKind::Exit { .. } => saw_exit = true,
+            falsim_trace::EventKind::Exec { .. } => saw_exec = true,
+            falsim_trace::EventKind::Output { bytes, .. }
+                if String::from_utf8_lossy(bytes).contains("WAVE2_FILES_OK count=8") =>
+            {
+                saw_output = true;
+            }
+            _ => {}
+        }
+        events_by_step.entry(*step).or_default().push(ev);
+    }
+    assert!(saw_open, "missing buffered Open event for /data/w2_*");
+    assert!(saw_close, "missing buffered Close event for /data/w2_*");
+    assert!(saw_rename, "missing buffered Rename event for /data/w2_*");
+    assert!(saw_unlink, "missing buffered Unlink event for /data/w2_*");
+    assert!(saw_fork, "missing buffered Fork event");
+    assert!(saw_exit, "missing buffered Exit event");
+    assert!(saw_exec, "missing immediate Exec event");
+    assert!(saw_output, "missing WAVE2_FILES_OK count=8 output");
+
+    // Multiple buffered events sharing one drain step proves BUFFER_EVENTS ran.
+    let shared_drain_step = events_by_step.values().any(|evs| {
+        evs.iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    falsim_trace::EventKind::Open { .. }
+                        | falsim_trace::EventKind::Close { .. }
+                        | falsim_trace::EventKind::Rename { .. }
+                        | falsim_trace::EventKind::Unlink { .. }
+                        | falsim_trace::EventKind::Fork { .. }
+                        | falsim_trace::EventKind::Exit { .. }
+                )
+            })
+            .count()
+            >= 2
+    });
+    assert!(
+        shared_drain_step,
+        "expected >=2 buffered events sharing a drain step (proving TRACE_FLAG_BUFFER_EVENTS active)"
+    );
+    // EXEC must stay unbuffered: never followed by another event on the same step.
+    for (step, evs) in &events_by_step {
+        if let Some(pos) = evs
+            .iter()
+            .position(|e| matches!(e.kind, falsim_trace::EventKind::Exec { .. }))
+        {
+            assert_eq!(
+                pos,
+                evs.len() - 1,
+                "Exec at step {step} must be the direct (last) event on its step"
+            );
+        }
+    }
+
+    // Verify all Wave 2 trace_flags were actually negotiated in falsim_shared
+    // by inspecting n0's cluster keyframe chain under `run_a.dir/keyframes/*.ckf`.
+    let kf_dir = run_a.dir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR);
+    let mut ckf_files: Vec<PathBuf> = fs::read_dir(&kf_dir)
+        .expect("read cluster keyframes dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e == falsim_trace::cluster::CLUSTER_KEYFRAME_EXT)
+        })
+        .collect();
+    ckf_files.sort();
+    assert!(!ckf_files.is_empty(), "expected at least one cluster .ckf");
+    let mut chain = Vec::new();
+    for path in &ckf_files {
+        let bytes = fs::read(path).expect("read .ckf");
+        let ckf = falsim_core::cluster::decode_keyframe(&bytes).expect("decode .ckf");
+        if let Some(kf) = ckf.nodes.into_iter().next().and_then(|n| n.keyframe) {
+            chain.push(kf);
+        }
+    }
+    let shared_gpa = chain
+        .last()
+        .and_then(falsim_vmm::snapshot::Keyframe::shared_gpa)
+        .expect("post-setup keyframe has shared_gpa");
+    let ram_pages = (n0_run.manifest.spec.mem_mib as usize) * 256;
+    let mem = falsim_core::keyframes::Memory::of(&chain, ram_pages).expect("reconstruct memory");
+    let page_idx = ((shared_gpa - falsim_vmm::layout::RAM_BASE)
+        / (falsim_vmm::layout::PAGE_SIZE as u64)) as u32;
+    let page_off = ((shared_gpa - falsim_vmm::layout::RAM_BASE)
+        % (falsim_vmm::layout::PAGE_SIZE as u64)) as usize;
+    let mut page_bytes = vec![0u8; falsim_vmm::layout::PAGE_SIZE];
+    let hash = mem.hash_of(page_idx);
+    if hash != falsim_vmm::snapshot::ZERO_PAGE {
+        let store = falsim_store::Store::open(&tmp_a.home.store()).expect("open page store");
+        store.get(&hash, &mut page_bytes).expect("read shared page");
+    }
+    let flags_at = page_off + (falsim_vmm::pv::SHARED_TRACE_FLAGS as usize);
+    let negotiated = u32::from_le_bytes(page_bytes[flags_at..flags_at + 4].try_into().unwrap());
+    let expected_flags = falsim_vmm::pv::TRACE_FLAG_BUFFER_SWITCH
+        | falsim_vmm::pv::TRACE_FLAG_FAST_VIRTIO
+        | falsim_vmm::pv::TRACE_FLAG_SHARED_TIMER
+        | falsim_vmm::pv::TRACE_FLAG_BUFFER_EVENTS;
+    assert_eq!(
+        negotiated & expected_flags,
+        expected_flags,
+        "expected all Wave 2 flags negotiated in falsim_shared.trace_flags, got {negotiated:#x}"
+    );
+
+    // Critical-path graph must still resolve init's start/exit marks cleanly
+    // even when buffered events share a step with direct marks.
+    let trace = n0_run.trace().expect("decode n0 trace");
+    let end_ns = trace
+        .switches
+        .last()
+        .map(|s| s.ns)
+        .into_iter()
+        .chain(trace.events.last().map(|e| e.ns))
+        .max()
+        .unwrap_or(0);
+    falsim_trace::critical::Graph::new(trace, end_ns)
+        .expect("build critical-path graph on Wave 2 trace");
+
+    let rep = run_a
+        .replay(&tmp_a.home, CompareMachine::Every)
+        .expect("replay wave2 run");
+    assert!(rep.identical, "wave2 replay diverged: {rep:?}");
 }

@@ -49,6 +49,8 @@ pub const VIRTIO_CONSOLE_MMIO_BASE: u64 = 0x0908_0000;
 pub const VIRTIO_CONSOLE_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 pub const VIRTIO_RNG_MMIO_BASE: u64 = 0x0909_0000;
 pub const VIRTIO_RNG_MMIO_SIZE: u64 = PAGE_SIZE as u64;
+pub const VIRTIO_ROOT_BLK_MMIO_BASE: u64 = 0x090a_0000;
+pub const VIRTIO_ROOT_BLK_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
 /// Monitor-private read-only page holding architectural AArch64 `TLBI`
 /// trampolines executed during in-place restore/rewind to invalidate stale
@@ -127,6 +129,8 @@ pub const VIRTIO_CONSOLE_SPI: u32 = 9;
 pub const VIRTIO_CONSOLE_SPI_INTID: u32 = 32 + VIRTIO_CONSOLE_SPI;
 pub const VIRTIO_RNG_SPI: u32 = 10;
 pub const VIRTIO_RNG_SPI_INTID: u32 = 32 + VIRTIO_RNG_SPI;
+pub const VIRTIO_ROOT_BLK_SPI: u32 = 11;
+pub const VIRTIO_ROOT_BLK_SPI_INTID: u32 = 32 + VIRTIO_ROOT_BLK_SPI;
 
 /// 8-byte aligned paravirtual MMIO register offsets inside `FALSIM_MMIO_BASE`.
 pub const MMIO_EMIT: u16 = 0x00;
@@ -140,7 +144,8 @@ pub const MMIO_SERIAL: u16 = 0x38;
 pub const MMIO_NET_TX: u16 = 0x40;
 pub const MMIO_BLK_REQ: u16 = 0x48;
 pub const MMIO_IRQ_POLL: u16 = 0x50;
-pub const MMIO_SWC_PREEMPT: u16 = 0x58;
+pub const MMIO_VIRTIO_NOTIFY: u16 = 0x58;
+pub const MMIO_SWC_PREEMPT: u16 = 0x60;
 
 /// Maps an ARM64 Falsim MMIO register offset to the shared `pv::PORT_*` /
 /// `pv::HVC_IRQ_*` constant.
@@ -158,6 +163,7 @@ pub const fn mmio_offset_to_port(offset: u16) -> Option<u16> {
         MMIO_NET_TX => Some(pv::PORT_NET_TX),
         MMIO_BLK_REQ => Some(pv::PORT_BLK_REQ),
         MMIO_IRQ_POLL => Some(pv::HVC_IRQ_POLL),
+        MMIO_VIRTIO_NOTIFY => Some(pv::PORT_VIRTIO_NOTIFY),
         MMIO_SWC_PREEMPT => Some(pv::HVC_SWC_PREEMPT),
         _ => None,
     }

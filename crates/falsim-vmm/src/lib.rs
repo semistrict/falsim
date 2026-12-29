@@ -36,6 +36,8 @@ pub mod hvf;
 pub mod interrupt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod kvm;
+#[cfg(target_os = "linux")]
+mod kvm_dirty;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod kvm_arm64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -50,6 +52,7 @@ pub mod pmu;
 mod preempt;
 pub mod profile_stats;
 pub mod pv;
+pub mod ro_block;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod shadow;
 mod skid;
@@ -225,11 +228,19 @@ const SLOT_DAX_BASE: u32 = 8;
 /// A slot that exists only while [`shadow::ShadowPages::forget`] runs.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_SCRATCH: u32 = 5;
+/// Non-dirty-logged slot for the write-only SanCov edge counter arena in
+/// legacy (non-`virtio-fs`) runs with `config.coverage == true`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SLOT_COV_COUNTERS: u32 = 6;
 /// The slot of the first store layer; layer `i` is in slot `SLOT_LAYERS + i`.
 /// Placed above the maximum number of dynamic `virtio-fs` DAX memslots
-/// (`SLOT_DAX_BASE + 2 * MAX_DAX_MAPPINGS + 1`).
+/// (`SLOT_DAX_BASE + virtio_fs::MAX_DAX_SLOT_SEGMENTS`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SLOT_LAYERS: u32 = 256;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const _: () =
+    assert!((SLOT_DAX_BASE as usize) + virtio_fs::MAX_DAX_SLOT_SEGMENTS <= SLOT_LAYERS as usize);
 
 /// One active KVM memslot mapping a contiguous segment of the `virtio-fs` DAX
 /// coverage window `[gpa, gpa + len)` to canonical backing offset `foffset`
@@ -241,6 +252,9 @@ pub(crate) struct KvmDaxSlot {
     pub gpa: u64,
     pub foffset: u64,
     pub len: u64,
+    /// True for control-header segments (`foffset < COUNTERS_OFFSET`), false
+    /// for write-only SanCov counter segments mapped without dirty logging.
+    pub dirty_log: bool,
 }
 
 /// The KVM slots of guest RAM of span `span` ([`ram_span`]), as (slot,
@@ -253,25 +267,24 @@ fn ram_slots(span: usize) -> impl Iterator<Item = (u32, (u64, u64))> {
         .filter(|&(_, (_, len))| len > 0)
 }
 
-/// Builds the static KVM RAM slots for `span`, carving out `dax_cov` when
-/// `virtio-fs` DAX manages the coverage window in dynamic memslots.
+/// Builds the static dirty-logged KVM RAM slots for `span`, carving out
+/// `carve_out` (either the full `virtio-fs` DAX coverage window or, in
+/// non-VirtIO runs, the non-dirty-logged SanCov counter range).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_static_ram_slots(
     span: usize,
-    dax_cov: Option<coverage::CoverageInfo>,
+    carve_out: Option<std::ops::Range<u64>>,
 ) -> Vec<(u32, u64, u64)> {
     let mut out = Vec::new();
     for (slot, (start, len)) in ram_slots(span) {
-        if let Some(cov) = dax_cov {
-            let cov_start = cov.addr;
-            let cov_end = cov.addr + u64::from(cov.size);
+        if let Some(ref hole) = carve_out {
             let span_end = start + len;
-            if cov_start >= start && cov_end <= span_end {
-                if cov_start > start {
-                    out.push((slot, start, cov_start - start));
+            if hole.start >= start && hole.end <= span_end && hole.start < hole.end {
+                if hole.start > start {
+                    out.push((slot, start, hole.start - start));
                 }
-                if cov_end < span_end {
-                    out.push((SLOT_RAM_TAIL, cov_end, span_end - cov_end));
+                if hole.end < span_end {
+                    out.push((SLOT_RAM_TAIL, hole.end, span_end - hole.end));
                 }
                 continue;
             }
@@ -279,29 +292,6 @@ fn build_static_ram_slots(
         out.push((slot, start, len));
     }
     out
-}
-
-/// Drains KVM's dirty log for all active `dax_slots`, returning canonical 4 KiB
-/// backing RAM page indices.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn read_dax_dirty_log(
-    vm: &VmFd,
-    cov_addr: u64,
-    dax_slots: &[KvmDaxSlot],
-) -> Result<Vec<usize>> {
-    let mut pages = Vec::new();
-    for ds in dax_slots {
-        let dirty = vm
-            .get_dirty_log(ds.slot, ds.len as usize)
-            .context("reading the virtio-fs DAX dirty log")?;
-        let first = ((cov_addr + ds.foffset) / PAGE_SIZE as u64) as usize;
-        pages.extend(
-            (0..ds.len as usize / PAGE_SIZE)
-                .filter(|&i| dirty[i / 64] & (1 << (i % 64)) != 0)
-                .map(|i| first + i),
-        );
-    }
-    Ok(pages)
 }
 
 /// Validates and applies a complete set of `virtio-fs` DAX window mappings to
@@ -316,6 +306,7 @@ pub(crate) fn apply_kvm_dax_mappings(
     vm: &VmFd,
     dax_slots: &mut Vec<KvmDaxSlot>,
     dirty_log: DirtyLog,
+    initially_set: bool,
     monitor_dirty_pages: &mut std::collections::BTreeSet<usize>,
     checkpoints_since: &mut std::collections::BTreeSet<u32>,
     cov: coverage::CoverageInfo,
@@ -341,12 +332,24 @@ pub(crate) fn apply_kvm_dax_mappings(
     virtio_fs::validate_dax_mappings(cov_size, mappings, align)?;
     virtio_fs::validate_dax_mappings(cov_size, prev_mappings, align)?;
 
-    // Preserve dirty bits on all current DAX slots before tearing them down.
+    // Preserve dirty bits on each current DAX slot immediately after reading
+    // so a failure on a later slot never discards an earlier slot's bits (#8004).
     if dirty_log == DirtyLog::On && !dax_slots.is_empty() {
-        let drained = read_dax_dirty_log(vm, cov.addr, dax_slots)?;
-        for p in drained {
-            monitor_dirty_pages.insert(p);
-            checkpoints_since.insert(p as u32);
+        for ds in dax_slots.iter() {
+            if !ds.dirty_log {
+                continue;
+            }
+            let dirty = vm
+                .get_dirty_log(ds.slot, ds.len as usize)
+                .context("reading the virtio-fs DAX dirty log")?;
+            let first = ((cov.addr + ds.foffset) / PAGE_SIZE as u64) as usize;
+            for i in 0..ds.len as usize / PAGE_SIZE {
+                if dirty[i / 64] & (1 << (i % 64)) != 0 {
+                    let p = first + i;
+                    monitor_dirty_pages.insert(p);
+                    checkpoints_since.insert(p as u32);
+                }
+            }
         }
     }
 
@@ -365,7 +368,7 @@ pub(crate) fn apply_kvm_dax_mappings(
         }
     };
 
-    let install_segs = |segs: &[virtio_fs::DaxSegment]| -> Result<Vec<KvmDaxSlot>> {
+    let install_segs = |segs: &[virtio_fs::DaxSlotSegment]| -> Result<Vec<KvmDaxSlot>> {
         let mut installed = Vec::with_capacity(segs.len());
         for (i, seg) in segs.iter().enumerate() {
             let slot = SLOT_DAX_BASE + i as u32;
@@ -374,12 +377,17 @@ pub(crate) fn apply_kvm_dax_mappings(
             let userspace_addr = ram_host_addr
                 .checked_add(host_off)
                 .ok_or_else(|| anyhow::anyhow!("DAX host address overflow"))?;
+            let flags = if seg.dirty_log {
+                dirty_log.slot_flags()
+            } else {
+                0
+            };
             // SAFETY: `dev.ram` outlives `vm`, and `host_off + seg.len <= ram_len`
             // was verified above.
             if let Err(err) = unsafe {
                 vm.set_user_memory_region(kvm_userspace_memory_region {
                     slot,
-                    flags: dirty_log.slot_flags(),
+                    flags,
                     guest_phys_addr: gpa,
                     memory_size: seg.len,
                     userspace_addr,
@@ -388,25 +396,32 @@ pub(crate) fn apply_kvm_dax_mappings(
                 delete_slots(&installed);
                 return Err(err).context("installing KVM virtio-fs DAX memslot");
             }
+            if dirty_log == DirtyLog::On && seg.dirty_log && initially_set {
+                // Best-effort clear of INITIALLY_SET bits on a freshly installed
+                // DAX slot; leaving it conservatively dirty on error is sound
+                // and never tears down live or rolled-back DAX slots (#8003).
+                let _ = kvm_dirty::clear_slot_all_dirty(vm, slot, seg.len as usize, PAGE_SIZE);
+            }
             installed.push(KvmDaxSlot {
                 slot,
                 gpa,
                 foffset: seg.foffset,
                 len: seg.len,
+                dirty_log: seg.dirty_log,
             });
         }
         Ok(installed)
     };
 
     delete_slots(dax_slots);
-    let new_segs = virtio_fs::dax_segments_for(cov_size, mappings);
+    let new_segs = virtio_fs::dax_slot_segments_for(cov_size, mappings, align);
     match install_segs(&new_segs) {
         Ok(installed) => {
             *dax_slots = installed;
             Ok(())
         }
         Err(err) => {
-            let prev_segs = virtio_fs::dax_segments_for(cov_size, prev_mappings);
+            let prev_segs = virtio_fs::dax_slot_segments_for(cov_size, prev_mappings, align);
             if let Ok(restored) = install_segs(&prev_segs) {
                 *dax_slots = restored;
             } else {
@@ -753,6 +768,35 @@ pub(crate) fn top_of_ram(
     })
 }
 
+/// Returns the 4 KiB guest page index range (relative to `RAM_BASE`) of the
+/// write-only SanCov edge counter arena for `config`, or `None` when
+/// `config.coverage` is disabled. Shares [`top_of_ram`] as single authority
+/// with [`Machine::create`] so replay comparisons ignore legacy stored counter
+/// pages without drifting from the VMM layout.
+pub fn coverage_counter_page_range_for_config(
+    config: &Config,
+) -> Result<Option<std::ops::Range<usize>>> {
+    if !config.coverage {
+        return Ok(None);
+    }
+    let ram_pages = ram_pages_for_mem_bytes(config.mem_bytes)?;
+    let ram_len = (ram_pages as u64) * (PAGE_SIZE as u64);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let top_limit = ram_len.min(RAM_MAX);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let top_limit = ram_len;
+    let top = top_of_ram(
+        RAM_BASE,
+        top_limit,
+        config.fb,
+        config.coverage,
+        config.virtio_devices,
+    )?;
+    Ok(top
+        .coverage
+        .and_then(|(info, _)| info.counter_page_range(RAM_BASE)))
+}
+
 /// The physical address bits a fixed x86 CPU model shows a new `nested_kvm`
 /// guest. An inner VM's memory map has to fit in them, and a VMM puts device
 /// memory past its RAM: Firecracker from 512 GiB, which takes 40. Every AMD
@@ -844,6 +888,29 @@ pub struct Config {
     /// page layout and exit sequence on replay.
     #[serde(default)]
     pub fast_cluster_exits: bool,
+    /// Advertise VirtIO fast-path offloads and ring features (`EVENT_IDX`,
+    /// `INDIRECT_DESC`, `CSUM`/`GUEST_CSUM`, `HOST_TSO4`/`GUEST_TSO4`,
+    /// `MRG_RXBUF`) on `virtio-net` and `virtio-blk`. Defaults to `false` so
+    /// legacy recordings replay with their original feature negotiation.
+    #[serde(default)]
+    pub virtio_fast_path: bool,
+    /// Reuse a per-node post-boot pre-mount snapshot on `FaultKind::Restart`
+    /// instead of cold-booting Linux from entry point 0. Defaults to `false`
+    /// so legacy recordings replay with their original cold-boot restarts.
+    #[serde(default)]
+    pub fast_restart: bool,
+    /// Optional read-only block-backed root filesystem path or `nbd+unix://`
+    /// URI exposed via the dedicated read-only root `virtio-blk` device
+    /// (`VIRTIO_BLK_F_RO`, serial `"falsim-root"`). Mutually exclusive with
+    /// `image` (`/dev/pmem0`).
+    #[serde(default)]
+    pub root_blk: Option<PathBuf>,
+    /// Optional immutable content identity (e.g. CladeFS snapshot digest or
+    /// `"sha256:..."`) pinned for `root_blk` so cluster IDs, warm-root cache
+    /// keys, and reproducers verify identity without scanning every byte of a
+    /// lazily-paged backing.
+    #[serde(default)]
+    pub root_blk_hash: Option<String>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1127,13 +1194,26 @@ pub(crate) struct Devices {
     /// deterministic clock striding and buffered switch records in `falsim_shared`.
     pub clock_is_exits: bool,
     /// True when this recording/config opts into negotiated cluster exit
-    /// fast-path hints (`clock_stride` and buffered `FALSIM_IO_SWITCH`).
+    /// fast-path hints (`clock_stride`, buffered `FALSIM_IO_SWITCH`,
+    /// shared-page timer arming, and buffered trace events).
     pub fast_cluster_exits: bool,
+    /// True when this recording/config opts into VirtIO fast paths
+    /// (`TRACE_FLAG_FAST_VIRTIO` PIO notify + shared-page VirtIO ISR).
+    pub virtio_fast_path: bool,
     /// True when ARM64 deferred IRQ polling (`TRACE_FLAG_DEFERRED_IRQ`) was
     /// negotiated with the guest during `PORT_SETUP` (or restored from a
     /// keyframe). When true, the monitor defers asserting IRQ lines while
     /// `DAIF.I == 1` and raises them synchronously on `HVC_IRQ_POLL`.
     pub deferred_irq: bool,
+    /// True when `TRACE_FLAG_FAST_VIRTIO` was negotiated with the guest during
+    /// `PORT_SETUP` (or restored from a keyframe).
+    pub fast_virtio: bool,
+    /// True when `TRACE_FLAG_SHARED_TIMER` was negotiated with the guest during
+    /// `PORT_SETUP` (or restored from a keyframe).
+    pub shared_timer: bool,
+    /// A fast VirtIO shared-page interrupt was written whose callback IRQ was
+    /// not yet accepted; retried in `after_step`.
+    pub virtio_irq_pending: bool,
     /// True when software conditional-branch counting (`falsim-swcount`) drives
     /// virtual time (`ClockSource::Branches(SoftwareConditionalBranches)`).
     pub swcount_enabled: bool,
@@ -1161,6 +1241,8 @@ pub struct Machine {
     pub(crate) config: Config,
     /// Whether KVM logs the guest's writes; see [`DirtyLog`].
     pub(crate) dirty_log: DirtyLog,
+    /// Negotiated `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` capabilities on `vm`.
+    pub(crate) manual_dirty_log: kvm_dirty::ManualDirtyLogCaps,
     /// Exits counted by port and guest instruction pointer, when profiling.
     pub profile: Option<std::collections::HashMap<(u16, u64), u64>>,
     /// An experiment: a guest-mode performance counter read at every exit,
@@ -1212,6 +1294,8 @@ pub struct Machine {
     pub(crate) virtio_input_ptr: Option<virtio_input::VirtioInput>,
     pub(crate) virtio_input_kbd: Option<virtio_input::VirtioInput>,
     pub(crate) virtio_blk: Option<virtio_blk::VirtioBlk>,
+    pub(crate) virtio_root_blk: Option<virtio_blk::VirtioBlk>,
+    pub(crate) root_blk_backing: Option<std::sync::Arc<dyn ro_block::ReadOnlyBlock>>,
     pub(crate) virtio_console: Option<virtio_console::VirtioConsole>,
     pub(crate) virtio_rng: Option<virtio_rng::VirtioRng>,
     pub(crate) static_ram_slots: Vec<(u32, u64, u64)>,
@@ -1412,6 +1496,7 @@ impl Machine {
         if config.nested_kvm {
             kvm::turn_off_pause_exits(&vm)?;
         }
+        let manual_dirty_log = kvm_dirty::enable_manual_dirty_log_protect(&vm);
 
         // The mapping is indexed by guest physical address, so it spans the
         // MMIO hole too when the RAM goes above it (`ram_span`). The guest
@@ -1436,7 +1521,15 @@ impl Machine {
         } else {
             None
         };
-        let static_ram_slots = build_static_ram_slots(ram.len(), dax_cov);
+        let static_cov_counters = if dax_cov.is_none() {
+            top.coverage.and_then(|(info, _)| info.counter_gpa_range())
+        } else {
+            None
+        };
+        let carve_out = dax_cov
+            .map(|c| c.addr..c.addr + u64::from(c.size))
+            .or_else(|| static_cov_counters.clone());
+        let static_ram_slots = build_static_ram_slots(ram.len(), carve_out);
         for &(slot, start, len) in &static_ram_slots {
             // SAFETY: the mapping outlives the VM (both live in Machine, and
             // the VM is dropped first), nothing else maps this range, and
@@ -1450,6 +1543,22 @@ impl Machine {
                     userspace_addr: ram.host_addr() + start,
                 })?;
             }
+            if dirty_log == DirtyLog::On && manual_dirty_log.initially_set {
+                kvm_dirty::clear_slot_all_dirty(&vm, slot, len as usize, PAGE_SIZE)?;
+            }
+        }
+        if let Some(counters) = static_cov_counters {
+            // SAFETY: `ram` outlives `vm`, and `counters` was carved out of
+            // `static_ram_slots` above so nothing else maps this GPA range.
+            unsafe {
+                vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot: SLOT_COV_COUNTERS,
+                    flags: 0,
+                    guest_phys_addr: counters.start,
+                    memory_size: counters.end - counters.start,
+                    userspace_addr: ram.host_addr() + counters.start,
+                })?;
+            }
         }
         let mut dax_slots = Vec::new();
         if let Some(cov) = dax_cov {
@@ -1460,6 +1569,7 @@ impl Machine {
                 &vm,
                 &mut dax_slots,
                 dirty_log,
+                manual_dirty_log.initially_set,
                 &mut scratch_dirty,
                 &mut scratch_since,
                 cov,
@@ -1583,7 +1693,7 @@ impl Machine {
             .virtio_devices
             .then_some(())
             .and(config.net)
-            .map(|n| virtio_net::VirtioNet::new(n.mac));
+            .map(|n| virtio_net::VirtioNet::with_fast_path(n.mac, config.virtio_fast_path));
         let virtio_gpu = config
             .virtio_devices
             .then_some(())
@@ -1607,9 +1717,22 @@ impl Machine {
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
                 .unwrap_or(0);
-            Some(virtio_blk::VirtioBlk::new(cap))
+            Some(virtio_blk::VirtioBlk::with_fast_path(
+                cap,
+                config.virtio_fast_path,
+            ))
         } else {
             None
+        };
+        let (root_blk_backing, virtio_root_blk) = if let Some(ref root_path) = config.root_blk {
+            if !virtio_v2 {
+                bail!("read-only block root requires VirtIO v2 devices");
+            }
+            let backing = ro_block::open_read_only_block(root_path)?;
+            let blk = virtio_blk::VirtioBlk::new_read_only(backing.len(), config.virtio_fast_path);
+            (Some(backing), Some(blk))
+        } else {
+            (None, None)
         };
         let virtio_console = virtio_v2.then(virtio_console::VirtioConsole::new);
         let virtio_rng = virtio_v2.then(|| virtio_rng::VirtioRng::new(config.seed));
@@ -1655,7 +1778,11 @@ impl Machine {
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
+                virtio_fast_path: config.virtio_fast_path,
                 deferred_irq: false,
+                fast_virtio: false,
+                shared_timer: false,
+                virtio_irq_pending: false,
                 swcount_enabled: config.clock
                     == ClockSource::Branches(CounterEvent::SoftwareConditionalBranches),
                 swcount_buf: None,
@@ -1666,6 +1793,7 @@ impl Machine {
             extras,
             config: config.clone(),
             dirty_log,
+            manual_dirty_log,
             profile: None,
             pmu: None,
             work: None,
@@ -1690,6 +1818,8 @@ impl Machine {
             virtio_input_ptr,
             virtio_input_kbd,
             virtio_blk,
+            virtio_root_blk,
+            root_blk_backing,
             virtio_console,
             virtio_rng,
             static_ram_slots,
@@ -1756,6 +1886,7 @@ impl Machine {
             coverage: config.coverage,
             net: config.net.is_some(),
             disk: config.disk_mib.is_some() || config.disk_image.is_some() || config.disk_attached,
+            root_blk: config.root_blk.is_some(),
             virtio_devices: config.virtio_devices,
             virtio_devices_v2: config.virtio_devices_v2,
         }
@@ -1773,32 +1904,551 @@ impl Machine {
         Ok(())
     }
 
+    /// Transitions a machine booted with [`DirtyLog::Off`] to [`DirtyLog::On`],
+    /// scanning guest RAM so every non-zero or boot-written page is accounted
+    /// for by subsequent checkpoints and keyframes. When KVM supports
+    /// `KVM_DIRTY_LOG_INITIALLY_SET`, untouched 2 MiB chunks are cleared
+    /// immediately while touched 2 MiB boot huge pages stay unsplit and
+    /// writable across the first branch.
+    pub fn enable_dirty_log(&mut self) -> Result<()> {
+        let _ = self.enable_dirty_log_transition()?;
+        Ok(())
+    }
+
+    /// Like [`Machine::enable_dirty_log`], returning `Ok(true)` when this call
+    /// transitioned the machine from `DirtyLog::Off` to `DirtyLog::On` and
+    /// `Ok(false)` when dirty logging was already enabled.
+    pub(crate) fn enable_dirty_log_transition(&mut self) -> Result<bool> {
+        if self.dirty_log == DirtyLog::On {
+            return Ok(false);
+        }
+        self.check_not_poisoned()?;
+        self.complete_pending_exit()?;
+
+        let cov_counter_range = self.dev.cov_counter_page_range();
+        let touched = self.dev.ram.scan_written_or_nonzero_pages(cov_counter_range);
+
+        let ram_host_addr = self.dev.ram.host_addr();
+        let mut updated_static: Vec<(u32, u64, u64)> = Vec::with_capacity(self.static_ram_slots.len());
+        let mut updated_dax: Vec<KvmDaxSlot> = Vec::with_capacity(self.dax_slots.len());
+
+        let rollback_slots = |vm: &VmFd,
+                              static_done: &[(u32, u64, u64)],
+                              dax_done: &[KvmDaxSlot],
+                              cov_addr: Option<u64>,
+                              shadow: Option<&shadow::ShadowPages>,
+                              force_poison: bool|
+         -> Result<()> {
+            let mut first_rb_err: Option<anyhow::Error> = None;
+            for &(slot, start, len) in static_done {
+                // SAFETY: `self.dev.ram` outlives `vm`, and `(slot, start, len)`
+                // matches a live memslot registered at `Machine::create`.
+                if let Err(err) = unsafe {
+                    vm.set_user_memory_region(kvm_userspace_memory_region {
+                        slot,
+                        flags: 0,
+                        guest_phys_addr: start,
+                        memory_size: len,
+                        userspace_addr: ram_host_addr + start,
+                    })
+                } && first_rb_err.is_none()
+                {
+                    first_rb_err =
+                        Some(anyhow::Error::from(err).context("reverting KVM RAM slot dirty log"));
+                }
+            }
+            if let Some(ca) = cov_addr {
+                for ds in dax_done {
+                    // SAFETY: `self.dev.ram` outlives `vm`, and `ds` matches a
+                    // live DAX memslot registered by `apply_kvm_dax_mappings`.
+                    if let Err(err) = unsafe {
+                        vm.set_user_memory_region(kvm_userspace_memory_region {
+                            slot: ds.slot,
+                            flags: 0,
+                            guest_phys_addr: ds.gpa,
+                            memory_size: ds.len,
+                            userspace_addr: ram_host_addr + ca + ds.foffset,
+                        })
+                    } && first_rb_err.is_none()
+                    {
+                        first_rb_err = Some(
+                            anyhow::Error::from(err).context("reverting KVM DAX slot dirty log"),
+                        );
+                    }
+                }
+            }
+            if !force_poison
+                && (!static_done.is_empty() || !dax_done.is_empty())
+                && let Some(sh) = shadow
+                && let Err(err) = sh.slots_changed()
+                && first_rb_err.is_none()
+            {
+                first_rb_err = Some(err);
+            }
+            match first_rb_err {
+                None => Ok(()),
+                Some(err) => Err(err),
+            }
+        };
+
+        for &(slot, start, len) in &self.static_ram_slots {
+            // SAFETY: `self.dev.ram` outlives `self.vm`, and `(slot, start, len)`
+            // matches the live memslot registered at `Machine::create`.
+            if let Err(err) = unsafe {
+                self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: KVM_MEM_LOG_DIRTY_PAGES,
+                    guest_phys_addr: start,
+                    memory_size: len,
+                    userspace_addr: ram_host_addr + start,
+                })
+            } {
+                let cause = anyhow::Error::from(err).context("enabling KVM dirty logging on RAM slot");
+                if let Err(rb_err) = rollback_slots(
+                    &self.vm,
+                    &updated_static,
+                    &updated_dax,
+                    None,
+                    self.shadow.as_ref(),
+                    false,
+                ) {
+                    let msg = format!("KVM dirty-log promotion rollback failed: {rb_err:#}");
+                    self.dev.poisoned = Some(msg.clone());
+                    return Err(cause.context(msg));
+                }
+                return Err(cause);
+            }
+            updated_static.push((slot, start, len));
+        }
+
+        let cov_addr = self.dev.cov_region.map(|c| c.addr);
+        if let Some(ca) = cov_addr {
+            for &ds in &self.dax_slots {
+                if !ds.dirty_log {
+                    continue;
+                }
+                // SAFETY: `self.dev.ram` outlives `self.vm`, and `ds` matches the
+                // live DAX memslot.
+                if let Err(err) = unsafe {
+                    self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                        slot: ds.slot,
+                        flags: KVM_MEM_LOG_DIRTY_PAGES,
+                        guest_phys_addr: ds.gpa,
+                        memory_size: ds.len,
+                        userspace_addr: ram_host_addr + ca + ds.foffset,
+                    })
+                } {
+                    let cause = anyhow::Error::from(err).context("enabling KVM dirty logging on DAX slot");
+                    if let Err(rb_err) = rollback_slots(
+                        &self.vm,
+                        &updated_static,
+                        &updated_dax,
+                        Some(ca),
+                        self.shadow.as_ref(),
+                        false,
+                    ) {
+                        let msg = format!("KVM dirty-log promotion rollback failed: {rb_err:#}");
+                        self.dev.poisoned = Some(msg.clone());
+                        return Err(cause.context(msg));
+                    }
+                    return Err(cause);
+                }
+                updated_dax.push(ds);
+            }
+        }
+
+        if self.manual_dirty_log.initially_set {
+            let ram_pages = self.dev.ram.len() / PAGE_SIZE;
+            let mut touched_mask = vec![false; ram_pages];
+            for &p in &touched {
+                if p < ram_pages {
+                    touched_mask[p] = true;
+                }
+            }
+            for &(slot, start, len) in &self.static_ram_slots {
+                if let Err(err) = kvm_dirty::clear_slot_untouched_huge_chunks(
+                    &self.vm,
+                    slot,
+                    start,
+                    len as usize,
+                    RAM_BASE,
+                    PAGE_SIZE,
+                    &touched_mask,
+                ) {
+                    if let Err(rb_err) = rollback_slots(
+                        &self.vm,
+                        &updated_static,
+                        &updated_dax,
+                        cov_addr,
+                        self.shadow.as_ref(),
+                        false,
+                    ) {
+                        let msg = format!("KVM dirty-log promotion rollback failed: {rb_err:#}");
+                        self.dev.poisoned = Some(msg.clone());
+                        return Err(err.context(msg));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some(shadow) = &self.shadow
+            && let Err(err) = shadow.dirty_log_read(&self.vm, &self.dev.ram)
+        {
+            let rb = rollback_slots(
+                &self.vm,
+                &updated_static,
+                &updated_dax,
+                cov_addr,
+                self.shadow.as_ref(),
+                true,
+            );
+            let msg = match rb {
+                Ok(()) => format!(
+                    "Hyper-V shadow synchronization failed ({}): {err:#}",
+                    checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER
+                ),
+                Err(rb_err) => format!(
+                    "Hyper-V shadow synchronization and {}: {rb_err:#}",
+                    checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER
+                ),
+            };
+            self.dev.poisoned = Some(msg.clone());
+            return Err(err.context(msg));
+        }
+
+        // Clear `VM_HUGEPAGE` (`MADV_NOHUGEPAGE`) so newly faulted pages under
+        // 4 KiB dirty logging allocate directly as 4 KiB without synchronous
+        // THP compaction, while already-allocated boot huge pages stay intact.
+        self.dev.ram.advise_no_huge_pages();
+
+        for p in touched {
+            self.checkpoints.since.insert(p as u32);
+            self.dev.keyframe_dirty_pages.insert(p);
+        }
+        self.checkpoints.dirty_log_synced = false;
+        self.dirty_log = DirtyLog::On;
+        self.dev.dirty_log_enabled = true;
+        Ok(true)
+    }
+
+    /// Reverts a freshly promoted [`DirtyLog::On`] machine (with no live
+    /// checkpoints) back to [`DirtyLog::Off`] if a sibling node fails cluster
+    /// dirty-log promotion.
+    pub(crate) fn disable_dirty_log(&mut self) -> Result<()> {
+        if self.dirty_log == DirtyLog::Off {
+            return Ok(());
+        }
+        if self.has_checkpoints() {
+            bail!("cannot disable dirty logging while checkpoints are live");
+        }
+        let ram_host_addr = self.dev.ram.host_addr();
+        let mut first_err: Option<anyhow::Error> = None;
+        for &(slot, start, len) in &self.static_ram_slots {
+            // SAFETY: `self.dev.ram` outlives `self.vm`, and `(slot, start, len)`
+            // matches a live memslot registered at `Machine::create`.
+            if let Err(err) = unsafe {
+                self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: 0,
+                    guest_phys_addr: start,
+                    memory_size: len,
+                    userspace_addr: ram_host_addr + start,
+                })
+            } && first_err.is_none()
+            {
+                first_err =
+                    Some(anyhow::Error::from(err).context("disabling KVM RAM slot dirty log"));
+            }
+        }
+        if let Some(cov) = self.dev.cov_region {
+            for ds in &self.dax_slots {
+                if !ds.dirty_log {
+                    continue;
+                }
+                // SAFETY: `self.dev.ram` outlives `self.vm`, and `ds` matches a
+                // live DAX memslot registered by `apply_kvm_dax_mappings`.
+                if let Err(err) = unsafe {
+                    self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                        slot: ds.slot,
+                        flags: 0,
+                        guest_phys_addr: ds.gpa,
+                        memory_size: ds.len,
+                        userspace_addr: ram_host_addr + cov.addr + ds.foffset,
+                    })
+                } && first_err.is_none()
+                {
+                    first_err =
+                        Some(anyhow::Error::from(err).context("disabling KVM DAX slot dirty log"));
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            let msg = format!("KVM dirty-log disable rollback failed: {err:#}");
+            self.dev.poisoned = Some(msg.clone());
+            return Err(err.context(msg));
+        }
+        if let Some(shadow) = &self.shadow
+            && let Err(err) = shadow.slots_changed()
+        {
+            let msg = format!("Hyper-V shadow sync failed during dirty-log disable: {err:#}");
+            self.dev.poisoned = Some(msg.clone());
+            return Err(err.context(msg));
+        }
+        let _ = self.dev.ram.prefer_huge_pages();
+        self.checkpoints.since.clear();
+        self.dev.keyframe_dirty_pages.clear();
+        self.dev.monitor_dirty_pages.clear();
+        self.dirty_log = DirtyLog::Off;
+        self.dev.dirty_log_enabled = false;
+        Ok(())
+    }
+
+    /// Whether this machine supports reading dirty pages without immediately
+    /// write-protecting them (`KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2`).
+    pub(crate) fn supports_manual_dirty_log(&self) -> bool {
+        self.manual_dirty_log.enabled
+    }
+
+    /// Retains already-cleared dirty pages in retryable machine state if a
+    /// multi-slot dirty-log drain or Hyper-V shadow flush fails mid-way so a
+    /// subsequent retry never loses cleared pages.
+    fn retain_drained_dirty_pages(&mut self, pages: &[usize]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut retained = pages.to_vec();
+        self.dev.exclude_cov_counter_pages(&mut retained);
+        for p in retained {
+            self.checkpoints.pending.insert(p);
+            self.checkpoints.since.insert(p as u32);
+            self.dev.keyframe_dirty_pages.insert(p);
+            self.dev.ram.mark_page(p);
+        }
+    }
+
+    fn read_kvm_dirty_log(&mut self, clear_after_read: bool) -> Result<Vec<usize>> {
+        let manual = self.manual_dirty_log.enabled;
+        let do_clear = clear_after_read && manual;
+        let mut staged: Vec<(u32, usize, Vec<u64>, Vec<usize>)> = if do_clear {
+            Vec::with_capacity(self.static_ram_slots.len() + self.dax_slots.len())
+        } else {
+            Vec::new()
+        };
+        let mut pages: Vec<usize> = Vec::new();
+        let mut non_manual_read_any = false;
+
+        // Phase 1: read every slot's dirty bitmap before clearing any slot in
+        // manual-protect mode. When manual-protect is off, `get_dirty_log`
+        // itself consumes each slot, so retain earlier slots' pages on error.
+        let mut phase1_err: Option<anyhow::Error> = None;
+        for &(slot, start, len) in &self.static_ram_slots {
+            match self
+                .vm
+                .get_dirty_log(slot, len as usize)
+                .context("reading the dirty log")
+            {
+                Ok(dirty) => {
+                    let first = (start / PAGE_SIZE as u64) as usize;
+                    let num_pages = len as usize / PAGE_SIZE;
+                    if do_clear {
+                        let mut slot_pages = Vec::new();
+                        kvm_dirty::collect_dirty_pages_4k(&dirty, num_pages, first, &mut slot_pages);
+                        staged.push((slot, len as usize, dirty, slot_pages));
+                    } else {
+                        kvm_dirty::collect_dirty_pages_4k(&dirty, num_pages, first, &mut pages);
+                        if !manual {
+                            non_manual_read_any = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    phase1_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if phase1_err.is_none()
+            && !self.dax_slots.is_empty()
+            && let Some(cov) = self.dev.cov_region
+        {
+            for ds in &self.dax_slots {
+                if !ds.dirty_log {
+                    continue;
+                }
+                match self
+                    .vm
+                    .get_dirty_log(ds.slot, ds.len as usize)
+                    .context("reading the virtio-fs DAX dirty log")
+                {
+                    Ok(dirty) => {
+                        let first = ((cov.addr + ds.foffset) / PAGE_SIZE as u64) as usize;
+                        let num_pages = ds.len as usize / PAGE_SIZE;
+                        if do_clear {
+                            let mut slot_pages = Vec::new();
+                            kvm_dirty::collect_dirty_pages_4k(
+                                &dirty,
+                                num_pages,
+                                first,
+                                &mut slot_pages,
+                            );
+                            staged.push((ds.slot, ds.len as usize, dirty, slot_pages));
+                        } else {
+                            kvm_dirty::collect_dirty_pages_4k(&dirty, num_pages, first, &mut pages);
+                            if !manual {
+                                non_manual_read_any = true;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        phase1_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = phase1_err {
+            if !manual && non_manual_read_any {
+                self.retain_drained_dirty_pages(&pages);
+                if let Some(shadow) = &self.shadow
+                    && let Err(shadow_err) = shadow.dirty_log_read(&self.vm, &self.dev.ram)
+                {
+                    let msg = format!(
+                        "Hyper-V shadow synchronization failed after partial dirty-log read: {shadow_err:#}"
+                    );
+                    self.dev.poisoned = Some(msg.clone());
+                    return Err(err.context(msg));
+                }
+            }
+            return Err(err);
+        }
+
+        // Phase 2: clear slots (manual-protect drain only), retaining every
+        // already-cleared slot's pages if a later slot clear fails.
+        let mut cleared_any = false;
+        let mut cleared_pages: Vec<usize> = Vec::new();
+        let mut clear_err: Option<anyhow::Error> = None;
+        if do_clear {
+            for (slot, len, dirty, slot_pages) in &staged {
+                match kvm_dirty::clear_slot_dirty_bitmap(&self.vm, *slot, *len, PAGE_SIZE, dirty) {
+                    Ok(did_clear) => {
+                        cleared_any |= did_clear;
+                        cleared_pages.extend(slot_pages);
+                    }
+                    Err(err) => {
+                        clear_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Without manual protect, KVM_GET_DIRTY_LOG itself write-protects.
+        // With manual protect, write-protection happens only when we cleared bits.
+        if (!manual || cleared_any)
+            && let Some(shadow) = &self.shadow
+            && let Err(shadow_err) = shadow.dirty_log_read(&self.vm, &self.dev.ram)
+        {
+            if !manual {
+                self.retain_drained_dirty_pages(&pages);
+            } else {
+                self.retain_drained_dirty_pages(&cleared_pages);
+            }
+            let msg = format!(
+                "Hyper-V shadow synchronization failed after dirty-log clear: {shadow_err:#}"
+            );
+            self.dev.poisoned = Some(msg.clone());
+            return Err(match clear_err {
+                Some(err) => err.context(msg),
+                None => shadow_err.context(msg),
+            });
+        }
+
+        if let Some(err) = clear_err {
+            self.retain_drained_dirty_pages(&cleared_pages);
+            return Err(err);
+        }
+
+        if do_clear {
+            let total: usize = staged.iter().map(|(_, _, _, p)| p.len()).sum();
+            pages.reserve(total);
+            for (_, _, _, slot_pages) in staged {
+                pages.extend(slot_pages);
+            }
+        }
+        Ok(pages)
+    }
+
     /// Reads and clears KVM's dirty log for guest RAM and any active
     /// `virtio-fs` DAX memslots, translating aliased DAX pages back to their
     /// canonical backing RAM page indices.
     pub(crate) fn drain_dirty_log(&mut self) -> Result<Vec<usize>> {
-        let mut pages = Vec::new();
+        self.read_kvm_dirty_log(true)
+    }
+
+    /// Reads KVM's dirty log WITHOUT clearing or write-protecting dirty pages
+    /// when `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` is active (falling back to
+    /// [`Machine::drain_dirty_log`] otherwise).
+    pub(crate) fn peek_dirty_log(&mut self) -> Result<Vec<usize>> {
+        self.read_kvm_dirty_log(false)
+    }
+
+    /// Selectively clears and write-protects cold `pages` in KVM's dirty log
+    /// when `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` is active, leaving hot working-set
+    /// pages writable so subsequent branches avoid NPT write-protection faults.
+    pub(crate) fn clear_dirty_pages(&mut self, pages: &[usize]) -> Result<()> {
+        if !self.manual_dirty_log.enabled || pages.is_empty() {
+            return Ok(());
+        }
+        let mut cleared_any = false;
+        let mut first_err: Option<anyhow::Error> = None;
         for &(slot, start, len) in &self.static_ram_slots {
-            let dirty = self
-                .vm
-                .get_dirty_log(slot, len as usize)
-                .context("reading the dirty log")?;
-            let first = (start / PAGE_SIZE as u64) as usize;
-            pages.extend(
-                (0..len as usize / PAGE_SIZE)
-                    .filter(|&i| dirty[i / 64] & (1 << (i % 64)) != 0)
-                    .map(|i| first + i),
-            );
+            let slot_first_page = (start / PAGE_SIZE as u64) as usize;
+            let slot_pages = len as usize / PAGE_SIZE;
+            let slot_end_page = slot_first_page + slot_pages;
+            let mut bitmap = Vec::new();
+            for &p in pages {
+                if p >= slot_first_page && p < slot_end_page {
+                    if bitmap.is_empty() {
+                        bitmap.resize(slot_pages.div_ceil(64), 0u64);
+                    }
+                    let rel = p - slot_first_page;
+                    bitmap[rel / 64] |= 1u64 << (rel % 64);
+                }
+            }
+            if !bitmap.is_empty() {
+                match kvm_dirty::clear_slot_dirty_bitmap(
+                    &self.vm,
+                    slot,
+                    len as usize,
+                    PAGE_SIZE,
+                    &bitmap,
+                ) {
+                    Ok(did_clear) => cleared_any |= did_clear,
+                    Err(err) => {
+                        first_err = Some(err);
+                        break;
+                    }
+                }
+            }
         }
-        if !self.dax_slots.is_empty()
-            && let Some(cov) = self.dev.cov_region
+        if cleared_any
+            && let Some(shadow) = &self.shadow
+            && let Err(shadow_err) = shadow.dirty_log_read(&self.vm, &self.dev.ram)
         {
-            pages.extend(read_dax_dirty_log(&self.vm, cov.addr, &self.dax_slots)?);
+            let msg = format!(
+                "Hyper-V shadow synchronization failed after clearing cold dirty pages: {shadow_err:#}"
+            );
+            self.dev.poisoned = Some(msg.clone());
+            return Err(match first_err {
+                Some(err) => err.context(msg),
+                None => shadow_err.context(msg),
+            });
         }
-        if let Some(shadow) = &self.shadow {
-            shadow.dirty_log_read(&self.vm, &self.dev.ram)?;
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
-        Ok(pages)
     }
 
     /// The number of exits so far.
@@ -2009,18 +2659,467 @@ impl Machine {
             .map_or_else(Vec::new, virtio_vsock::VirtioVsock::take_closed_conns)
     }
 
+    /// Delivers a VirtIO device interrupt: when `TRACE_FLAG_FAST_VIRTIO` is
+    /// active, writes `status` into `falsim_shared.virtio_isr[slot]` and
+    /// raises `PENDING_VIRTIO_FAST` (zero MMIO status/ack and zero 8259 PIC
+    /// exits); otherwise updates the legacy PIC IRQ line.
+    fn deliver_virtio_irq(
+        &mut self,
+        slot: u32,
+        legacy_irq: u32,
+        status: u32,
+        level: bool,
+        wake_idle: bool,
+    ) -> Result<()> {
+        if self.dev.fast_virtio {
+            if status != 0 && self.dev.publish_fast_virtio_isr(slot, status)? {
+                if !self.inject(pv::PENDING_VIRTIO_FAST)? {
+                    self.dev.virtio_irq_pending = true;
+                }
+                if wake_idle {
+                    self.dev.idle = false;
+                }
+            }
+            return Ok(());
+        }
+        self.vm
+            .set_irq_line(legacy_irq, level)
+            .with_context(|| format!("setting virtio slot {slot} IRQ line {legacy_irq}"))?;
+        if wake_idle && level {
+            self.dev.idle = false;
+        }
+        Ok(())
+    }
+
+    /// Maps a VirtIO-MMIO guest physical address to `(slot, register_offset)`
+    /// when that device is attached to this machine.
+    fn virtio_mmio_slot(&self, addr: u64) -> Option<(u32, u16)> {
+        if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE).contains(&addr)
+            && self.virtio_fs.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_FS, (addr - VIRTIO_FS_MMIO_BASE) as u16))
+        } else if (VIRTIO_VSOCK_MMIO_BASE..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_vsock.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_VSOCK, (addr - VIRTIO_VSOCK_MMIO_BASE) as u16))
+        } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_net.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_NET, (addr - VIRTIO_NET_MMIO_BASE) as u16))
+        } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_gpu.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_GPU, (addr - VIRTIO_GPU_MMIO_BASE) as u16))
+        } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+            ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_input_ptr.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_INPUT_PTR,
+                (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16,
+            ))
+        } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+            ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_input_kbd.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_INPUT_KBD,
+                (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16,
+            ))
+        } else if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_blk.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_BLK, (addr - VIRTIO_BLK_MMIO_BASE) as u16))
+        } else if (VIRTIO_CONSOLE_MMIO_BASE..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_console.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_CONSOLE,
+                (addr - VIRTIO_CONSOLE_MMIO_BASE) as u16,
+            ))
+        } else if (VIRTIO_RNG_MMIO_BASE..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_rng.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_RNG, (addr - VIRTIO_RNG_MMIO_BASE) as u16))
+        } else if (VIRTIO_ROOT_BLK_MMIO_BASE
+            ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_root_blk.is_some()
+            && self.root_blk_backing.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_ROOT_BLK,
+                (addr - VIRTIO_ROOT_BLK_MMIO_BASE) as u16,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Dispatches a VirtIO register write (from either MMIO or fast-path
+    /// `PORT_VIRTIO_NOTIFY`). Returns `Some(PORT_BLK_REQ)` only when a block
+    /// I/O latency fault advanced virtual time.
+    fn write_virtio_slot(
+        &mut self,
+        slot: u32,
+        offset: u16,
+        val: u64,
+        sync: bool,
+        obs: &mut dyn Observer,
+    ) -> Result<Option<u16>> {
+        match slot {
+            pv::VIRTIO_SLOT_FS if self.virtio_fs.is_some() => {
+                let cov_region = self.dev.cov_region;
+                let ram_host_addr = self.dev.ram.host_addr();
+                let ram_len = self.dev.ram.len();
+                let dirty_log = self.dirty_log;
+                let initially_set = self.manual_dirty_log.initially_set;
+                let vm = &self.vm;
+                let dax_slots = &mut self.dax_slots;
+                let monitor_dirty_pages = &mut self.dev.monitor_dirty_pages;
+                let checkpoints_since = &mut self.checkpoints.since;
+                let Some(vfs) = self.virtio_fs.as_mut() else {
+                    unreachable!()
+                };
+                let outcome = vfs.write_with_dax(
+                    offset,
+                    val,
+                    0,
+                    &mut self.dev.ram,
+                    PAGE_SIZE as u64,
+                    |prev_mappings, staged_mappings| {
+                        let Some(cov) = cov_region else {
+                            bail!("virtio-fs DAX remap requested without coverage region");
+                        };
+                        apply_kvm_dax_mappings(
+                            vm,
+                            dax_slots,
+                            dirty_log,
+                            initially_set,
+                            monitor_dirty_pages,
+                            checkpoints_since,
+                            cov,
+                            ram_host_addr,
+                            ram_len,
+                            prev_mappings,
+                            staged_mappings,
+                        )
+                    },
+                )?;
+                let status = if self.dev.fast_virtio {
+                    vfs.take_interrupt_status()
+                } else {
+                    0
+                };
+                if let Some(shadow) = &self.shadow {
+                    shadow.slots_changed()?;
+                }
+                if self.dev.dirty_log_enabled {
+                    self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                }
+                if self.dev.fast_virtio {
+                    self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_IRQ, status, false, false)?;
+                } else if let Some(level) = outcome.irq_level {
+                    self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_IRQ, 0, level, false)?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_VSOCK => {
+                if let Some(vsock) = self.virtio_vsock.as_mut() {
+                    let now_ns = self.dev.clock.now;
+                    let outcome = vsock.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        vsock.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_VSOCK,
+                        VIRTIO_VSOCK_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_NET => {
+                if let Some(net) = self.virtio_net.as_mut() {
+                    let now_ns = self.dev.clock.now;
+                    let outcome = net.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        net.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_NET,
+                        VIRTIO_NET_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_GPU => {
+                if let Some(gpu) = self.virtio_gpu.as_mut() {
+                    let outcome = gpu.write(offset, val, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        gpu.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_GPU,
+                        VIRTIO_GPU_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_INPUT_PTR => {
+                if let Some(ptr) = self.virtio_input_ptr.as_mut() {
+                    let outcome = ptr.write(offset, val, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        ptr.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_INPUT_PTR,
+                        VIRTIO_INPUT_PTR_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_INPUT_KBD => {
+                if let Some(kbd) = self.virtio_input_kbd.as_mut() {
+                    let outcome = kbd.write(offset, val, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        kbd.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_INPUT_KBD,
+                        VIRTIO_INPUT_KBD_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_BLK => {
+                if let Some(blk) = self.virtio_blk.as_mut() {
+                    let outcome = if offset == virtio_mmio::REG_QUEUE_NOTIFY {
+                        blk.notify_queue(
+                            val as u32,
+                            sync && self.dev.fast_virtio,
+                            self.dev.disk.as_ref(),
+                            0,
+                            &mut self.dev.ram,
+                        )?
+                    } else {
+                        blk.write_mmio(
+                            offset,
+                            val as u32,
+                            self.dev.disk.as_ref(),
+                            0,
+                            &mut self.dev.ram,
+                        )?
+                    };
+                    let status = if self.dev.fast_virtio {
+                        blk.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_BLK,
+                        VIRTIO_BLK_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                    if outcome.delay_ns > 0 {
+                        self.dev.complete_delayed_block(outcome.delay_ns, obs)?;
+                        return Ok(Some(pv::PORT_BLK_REQ));
+                    }
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_CONSOLE => {
+                if let Some(con) = self.virtio_console.as_mut() {
+                    let outcome = con.write_mmio(offset, val as u32, 0, &mut self.dev.ram)?;
+                    for chunk in &outcome.tx_chunks {
+                        virtio_console::emit_console_output(
+                            self.dev.step,
+                            self.dev.clock.now,
+                            chunk,
+                            obs,
+                        );
+                    }
+                    let status = if self.dev.fast_virtio {
+                        con.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    let con_pending = con.irq_pending();
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_CONSOLE,
+                        VIRTIO_CONSOLE_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                    self.dev.virtio_console_pending = con_pending;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_RNG => {
+                if let Some(rng) = self.virtio_rng.as_mut() {
+                    let outcome = rng.write_mmio(offset, val as u32, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        rng.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_RNG,
+                        VIRTIO_RNG_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            pv::VIRTIO_SLOT_ROOT_BLK => {
+                if let (Some(blk), Some(backing)) = (
+                    self.virtio_root_blk.as_mut(),
+                    self.root_blk_backing.as_deref(),
+                ) {
+                    let outcome = if offset == virtio_mmio::REG_QUEUE_NOTIFY {
+                        blk.notify_queue_ro(
+                            val as u32,
+                            sync && self.dev.fast_virtio,
+                            backing,
+                            0,
+                            &mut self.dev.ram,
+                        )?
+                    } else {
+                        blk.write_mmio_ro(offset, val as u32, backing, 0, &mut self.dev.ram)?
+                    };
+                    let status = if self.dev.fast_virtio {
+                        blk.take_interrupt_status()
+                    } else {
+                        0
+                    };
+                    if self.dev.dirty_log_enabled {
+                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
+                    }
+                    self.deliver_virtio_irq(
+                        pv::VIRTIO_SLOT_ROOT_BLK,
+                        VIRTIO_ROOT_BLK_IRQ,
+                        status,
+                        outcome.irq_level,
+                        false,
+                    )?;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Handles a fast-path `PORT_VIRTIO_NOTIFY` PIO write (`(slot << 16) |
+    /// queue_idx | sync_bit`).
+    fn handle_virtio_notify(&mut self, raw: u32, obs: &mut dyn Observer) -> Result<Option<u16>> {
+        let sync = (raw & pv::VIRTIO_NOTIFY_SYNC) != 0;
+        let slot = (raw >> 16) & 0xff;
+        let qidx = u64::from(raw & 0xffff);
+        if profile_stats::enabled() {
+            let c = match slot {
+                pv::VIRTIO_SLOT_FS => &profile_stats::STATS.exit_virtio_fs,
+                pv::VIRTIO_SLOT_VSOCK => &profile_stats::STATS.exit_virtio_vsock,
+                pv::VIRTIO_SLOT_NET => &profile_stats::STATS.exit_virtio_net,
+                pv::VIRTIO_SLOT_BLK | pv::VIRTIO_SLOT_ROOT_BLK => &profile_stats::STATS.exit_virtio_blk,
+                pv::VIRTIO_SLOT_CONSOLE => &profile_stats::STATS.exit_virtio_console,
+                pv::VIRTIO_SLOT_RNG => &profile_stats::STATS.exit_virtio_rng,
+                _ => &profile_stats::STATS.exit_port_other_io,
+            };
+            profile_stats::add(c, 1);
+        }
+        self.write_virtio_slot(slot, virtio_mmio::REG_QUEUE_NOTIFY, qidx, sync, obs)
+    }
+
     pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
         let Some(vsock) = self.virtio_vsock.as_mut() else {
             return Ok(());
         };
         let outcome = vsock.push_http_response(conn_id, resp_bytes, 0, &mut self.dev.ram)?;
+        let status = if self.dev.fast_virtio {
+            vsock.take_interrupt_status()
+        } else {
+            0
+        };
         if self.dev.dirty_log_enabled {
             self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
         }
-        if outcome.irq_level {
-            self.vm
-                .set_irq_line(VIRTIO_VSOCK_IRQ, true)
-                .context("setting virtio-vsock IRQ line")?;
+        if self.dev.fast_virtio {
+            self.deliver_virtio_irq(
+                pv::VIRTIO_SLOT_VSOCK,
+                VIRTIO_VSOCK_IRQ,
+                status,
+                false,
+                outcome.woke,
+            )?;
+        } else if outcome.irq_level {
+            self.deliver_virtio_irq(
+                pv::VIRTIO_SLOT_VSOCK,
+                VIRTIO_VSOCK_IRQ,
+                0,
+                true,
+                false,
+            )?;
         }
         if outcome.woke {
             self.dev.idle = false;
@@ -2034,14 +3133,18 @@ impl Machine {
     pub fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
         if let Some(vnet) = self.virtio_net.as_mut() {
             let (delivered, outcome) = vnet.push_rx_frame(frame, 0, &mut self.dev.ram)?;
+            let status = if self.dev.fast_virtio {
+                vnet.take_interrupt_status()
+            } else {
+                0
+            };
             if self.dev.dirty_log_enabled {
                 self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
             }
-            if outcome.irq_level {
-                self.vm
-                    .set_irq_line(VIRTIO_NET_IRQ, true)
-                    .context("setting virtio-net IRQ line")?;
-                self.dev.idle = false;
+            if self.dev.fast_virtio {
+                self.deliver_virtio_irq(pv::VIRTIO_SLOT_NET, VIRTIO_NET_IRQ, status, false, true)?;
+            } else if outcome.irq_level {
+                self.deliver_virtio_irq(pv::VIRTIO_SLOT_NET, VIRTIO_NET_IRQ, 0, true, true)?;
             }
             return Ok(delivered);
         }
@@ -2113,13 +3216,30 @@ impl Machine {
                 let ptr_evs = ptr.filter_batch(events);
                 if !ptr_evs.is_empty() {
                     let outcome = ptr.push_events(&ptr_evs, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        ptr.take_interrupt_status()
+                    } else {
+                        0
+                    };
                     if self.dev.dirty_log_enabled {
                         self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                     }
-                    if outcome.irq_level {
-                        self.vm
-                            .set_irq_line(VIRTIO_INPUT_PTR_IRQ, true)
-                            .context("setting virtio-input pointer IRQ line")?;
+                    if self.dev.fast_virtio {
+                        self.deliver_virtio_irq(
+                            pv::VIRTIO_SLOT_INPUT_PTR,
+                            VIRTIO_INPUT_PTR_IRQ,
+                            status,
+                            false,
+                            false,
+                        )?;
+                    } else if outcome.irq_level {
+                        self.deliver_virtio_irq(
+                            pv::VIRTIO_SLOT_INPUT_PTR,
+                            VIRTIO_INPUT_PTR_IRQ,
+                            0,
+                            true,
+                            false,
+                        )?;
                     }
                 }
             }
@@ -2127,13 +3247,30 @@ impl Machine {
                 let kbd_evs = kbd.filter_batch(events);
                 if !kbd_evs.is_empty() {
                     let outcome = kbd.push_events(&kbd_evs, 0, &mut self.dev.ram)?;
+                    let status = if self.dev.fast_virtio {
+                        kbd.take_interrupt_status()
+                    } else {
+                        0
+                    };
                     if self.dev.dirty_log_enabled {
                         self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
                     }
-                    if outcome.irq_level {
-                        self.vm
-                            .set_irq_line(VIRTIO_INPUT_KBD_IRQ, true)
-                            .context("setting virtio-input keyboard IRQ line")?;
+                    if self.dev.fast_virtio {
+                        self.deliver_virtio_irq(
+                            pv::VIRTIO_SLOT_INPUT_KBD,
+                            VIRTIO_INPUT_KBD_IRQ,
+                            status,
+                            false,
+                            false,
+                        )?;
+                    } else if outcome.irq_level {
+                        self.deliver_virtio_irq(
+                            pv::VIRTIO_SLOT_INPUT_KBD,
+                            VIRTIO_INPUT_KBD_IRQ,
+                            0,
+                            true,
+                            false,
+                        )?;
                     }
                 }
             }
@@ -2162,18 +3299,36 @@ impl Machine {
         }
         if let Some(con) = self.virtio_console.as_mut() {
             let outcome = con.push_input(data, 0, &mut self.dev.ram)?;
+            let status = if self.dev.fast_virtio {
+                con.take_interrupt_status()
+            } else {
+                0
+            };
+            let con_pending = con.irq_pending();
             if self.dirty_log == DirtyLog::On {
                 for &page in &outcome.dirty_pages {
                     self.dev.monitor_dirty_pages.insert(page);
                     self.checkpoints.since.insert(page as u32);
                 }
             }
-            if outcome.irq_level {
-                self.vm
-                    .set_irq_line(VIRTIO_CONSOLE_IRQ, true)
-                    .context("setting virtio-console IRQ line")?;
+            if self.dev.fast_virtio {
+                self.deliver_virtio_irq(
+                    pv::VIRTIO_SLOT_CONSOLE,
+                    VIRTIO_CONSOLE_IRQ,
+                    status,
+                    false,
+                    false,
+                )?;
+            } else if outcome.irq_level {
+                self.deliver_virtio_irq(
+                    pv::VIRTIO_SLOT_CONSOLE,
+                    VIRTIO_CONSOLE_IRQ,
+                    0,
+                    true,
+                    false,
+                )?;
             }
-            self.dev.virtio_console_pending = con.irq_pending();
+            self.dev.virtio_console_pending = con_pending;
             self.dev.idle = false;
             return Ok(());
         }
@@ -2236,6 +3391,20 @@ impl Machine {
     /// Whether an RX interrupt is pending re-delivery.
     pub(crate) fn net_rx_pending(&self) -> bool {
         self.dev.net_rx_pending
+    }
+
+    pub(crate) fn net_rx_ready(&self) -> bool {
+        if let Some(vnet) = self.virtio_net.as_ref() {
+            vnet.rx_ready()
+        } else {
+            self.dev.net_rx_slots > 0
+        }
+    }
+
+    pub(crate) fn net_accepts_tso4(&self) -> bool {
+        self.virtio_net
+            .as_ref()
+            .is_some_and(virtio_net::VirtioNet::accepts_tso4_rx)
     }
 
     /// The armed local timer deadline in guest virtual nanoseconds, if any.
@@ -2363,6 +3532,7 @@ impl Machine {
             let mut debug_stop = None;
             let prof = profile_stats::enabled();
             let t_vcpu = prof.then(std::time::Instant::now);
+            self.checkpoints.guest_ran_since_sync = true;
             let run_res = self.vcpu.run();
             if let Some(t) = t_vcpu {
                 profile_stats::add(&profile_stats::STATS.vcpu_run_calls, 1);
@@ -2398,33 +3568,41 @@ impl Machine {
                 // records.
                 Ok(exit) => match exit {
                     VcpuExit::IoOut(port, data) => {
-                        if prof {
-                            match port {
-                                pv::PORT_EMIT => {
-                                    profile_stats::add(&profile_stats::STATS.exit_port_emit, 1)
-                                }
-                                pv::PORT_TIMER => {
-                                    profile_stats::add(&profile_stats::STATS.exit_port_timer, 1)
-                                }
-                                pv::PORT_IDLE => {
-                                    profile_stats::add(&profile_stats::STATS.exit_port_idle, 1)
-                                }
-                                _ => {
-                                    profile_stats::add(&profile_stats::STATS.exit_port_other_io, 1)
+                        if port == pv::PORT_VIRTIO_NOTIFY {
+                            let raw = port_value(data);
+                            self.handle_virtio_notify(raw, obs)?
+                        } else {
+                            if prof {
+                                match port {
+                                    pv::PORT_EMIT => {
+                                        profile_stats::add(&profile_stats::STATS.exit_port_emit, 1)
+                                    }
+                                    pv::PORT_TIMER => {
+                                        profile_stats::add(&profile_stats::STATS.exit_port_timer, 1)
+                                    }
+                                    pv::PORT_IDLE => {
+                                        profile_stats::add(&profile_stats::STATS.exit_port_idle, 1)
+                                    }
+                                    _ => {
+                                        profile_stats::add(
+                                            &profile_stats::STATS.exit_port_other_io,
+                                            1,
+                                        )
+                                    }
                                 }
                             }
+                            self.dev.step += 1;
+                            self.dev.drain_io(obs)?;
+                            let t_hdl = prof.then(std::time::Instant::now);
+                            self.dev.io_out(port, data, obs)?;
+                            if let Some(t) = t_hdl {
+                                profile_stats::add(
+                                    &profile_stats::STATS.io_handler_ns,
+                                    t.elapsed().as_nanos() as u64,
+                                );
+                            }
+                            Some(port)
                         }
-                        self.dev.step += 1;
-                        self.dev.drain_io(obs)?;
-                        let t_hdl = prof.then(std::time::Instant::now);
-                        self.dev.io_out(port, data, obs)?;
-                        if let Some(t) = t_hdl {
-                            profile_stats::add(
-                                &profile_stats::STATS.io_handler_ns,
-                                t.elapsed().as_nanos() as u64,
-                            );
-                        }
-                        Some(port)
                     }
                     VcpuExit::IoIn(port, data) => {
                         if prof {
@@ -2469,6 +3647,9 @@ impl Machine {
                             } else if (VIRTIO_BLK_MMIO_BASE
                                 ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
                                 .contains(&addr)
+                                || (VIRTIO_ROOT_BLK_MMIO_BASE
+                                    ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                                    .contains(&addr)
                             {
                                 &profile_stats::STATS.exit_virtio_blk
                             } else if (VIRTIO_CONSOLE_MMIO_BASE
@@ -2562,6 +3743,19 @@ impl Machine {
                             let n = data.len().min(bytes.len());
                             data[..n].copy_from_slice(&bytes[..n]);
                             None
+                        } else if (VIRTIO_ROOT_BLK_MMIO_BASE
+                            ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                            .contains(&addr)
+                            && let Some(blk) = self.virtio_root_blk.as_ref()
+                        {
+                            let val = blk.read_mmio(
+                                (addr - VIRTIO_ROOT_BLK_MMIO_BASE) as u16,
+                                data.len(),
+                            );
+                            let bytes = val.to_le_bytes();
+                            let n = data.len().min(bytes.len());
+                            data[..n].copy_from_slice(&bytes[..n]);
+                            None
                         } else if (VIRTIO_CONSOLE_MMIO_BASE
                             ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
                             .contains(&addr)
@@ -2611,6 +3805,9 @@ impl Machine {
                             } else if (VIRTIO_BLK_MMIO_BASE
                                 ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
                                 .contains(&addr)
+                                || (VIRTIO_ROOT_BLK_MMIO_BASE
+                                    ..VIRTIO_ROOT_BLK_MMIO_BASE + VIRTIO_ROOT_BLK_MMIO_SIZE)
+                                    .contains(&addr)
                             {
                                 &profile_stats::STATS.exit_virtio_blk
                             } else if (VIRTIO_CONSOLE_MMIO_BASE
@@ -2628,240 +3825,12 @@ impl Machine {
                             };
                             profile_stats::add(c, 1);
                         }
-                        if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
-                            .contains(&addr)
-                            && self.virtio_fs.is_some()
-                        {
-                            let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
-                            let mut buf = [0u8; 8];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u64::from_le_bytes(buf);
-                            let cov_region = self.dev.cov_region;
-                            let ram_host_addr = self.dev.ram.host_addr();
-                            let ram_len = self.dev.ram.len();
-                            let dirty_log = self.dirty_log;
-                            let vm = &self.vm;
-                            let dax_slots = &mut self.dax_slots;
-                            let monitor_dirty_pages = &mut self.dev.monitor_dirty_pages;
-                            let checkpoints_since = &mut self.checkpoints.since;
-                            let Some(vfs) = self.virtio_fs.as_mut() else {
-                                unreachable!()
-                            };
-                            let outcome = vfs.write_with_dax(
-                                offset,
-                                val,
-                                0,
-                                &mut self.dev.ram,
-                                PAGE_SIZE as u64,
-                                |prev_mappings, staged_mappings| {
-                                    let Some(cov) = cov_region else {
-                                        bail!("virtio-fs DAX remap requested without coverage region");
-                                    };
-                                    apply_kvm_dax_mappings(
-                                        vm,
-                                        dax_slots,
-                                        dirty_log,
-                                        monitor_dirty_pages,
-                                        checkpoints_since,
-                                        cov,
-                                        ram_host_addr,
-                                        ram_len,
-                                        prev_mappings,
-                                        staged_mappings,
-                                    )
-                                },
-                            )?;
-                            if let Some(shadow) = &self.shadow {
-                                shadow.slots_changed()?;
-                            }
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            if let Some(level) = outcome.irq_level {
-                                self.vm
-                                    .set_irq_line(VIRTIO_FS_IRQ, level)
-                                    .context("setting virtio-fs IRQ line")?;
-                            }
-                            None
-                        } else if (VIRTIO_VSOCK_MMIO_BASE
-                            ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(vsock) = self.virtio_vsock.as_mut()
-                        {
-                            let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
-                            let mut buf = [0u8; 8];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u64::from_le_bytes(buf);
-                            let now_ns = self.dev.clock.now;
-                            let outcome =
-                                vsock.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_VSOCK_IRQ, outcome.irq_level)
-                                .context("setting virtio-vsock IRQ line")?;
-                            None
-                        } else if (VIRTIO_NET_MMIO_BASE
-                            ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(net) = self.virtio_net.as_mut()
-                        {
-                            let offset = (addr - VIRTIO_NET_MMIO_BASE) as u16;
-                            let mut buf = [0u8; 8];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u64::from_le_bytes(buf);
-                            let now_ns = self.dev.clock.now;
-                            let outcome =
-                                net.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_NET_IRQ, outcome.irq_level)
-                                .context("setting virtio-net IRQ line")?;
-                            None
-                        } else if (VIRTIO_GPU_MMIO_BASE
-                            ..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(gpu) = self.virtio_gpu.as_mut()
-                        {
-                            let offset = (addr - VIRTIO_GPU_MMIO_BASE) as u16;
-                            let mut buf = [0u8; 8];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u64::from_le_bytes(buf);
-                            let outcome = gpu.write(offset, val, 0, &mut self.dev.ram)?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_GPU_IRQ, outcome.irq_level)
-                                .context("setting virtio-gpu IRQ line")?;
-                            None
-                        } else if (VIRTIO_INPUT_PTR_MMIO_BASE
-                            ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(ptr) = self.virtio_input_ptr.as_mut()
-                        {
-                            let offset = (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16;
-                            let mut buf = [0u8; 8];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u64::from_le_bytes(buf);
-                            let outcome = ptr.write(offset, val, 0, &mut self.dev.ram)?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_INPUT_PTR_IRQ, outcome.irq_level)
-                                .context("setting virtio-input-ptr IRQ line")?;
-                            None
-                        } else if (VIRTIO_INPUT_KBD_MMIO_BASE
-                            ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(kbd) = self.virtio_input_kbd.as_mut()
-                        {
-                            let offset = (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16;
-                            let mut buf = [0u8; 8];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u64::from_le_bytes(buf);
-                            let outcome = kbd.write(offset, val, 0, &mut self.dev.ram)?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_INPUT_KBD_IRQ, outcome.irq_level)
-                                .context("setting virtio-input-kbd IRQ line")?;
-                            None
-                        } else if (VIRTIO_BLK_MMIO_BASE
-                            ..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(blk) = self.virtio_blk.as_mut()
-                        {
-                            let mut buf = [0u8; 4];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u32::from_le_bytes(buf);
-                            let outcome = blk.write_mmio(
-                                (addr - VIRTIO_BLK_MMIO_BASE) as u16,
-                                val,
-                                self.dev.disk.as_ref(),
-                                0,
-                                &mut self.dev.ram,
-                            )?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_BLK_IRQ, outcome.irq_level)
-                                .context("setting virtio-blk IRQ line")?;
-                            if outcome.delay_ns > 0 {
-                                self.dev.clock.now =
-                                    self.dev.clock.now.saturating_add(outcome.delay_ns);
-                                self.dev.step += 1;
-                                self.dev.drain_io(obs)?;
-                                Some(pv::PORT_BLK_REQ)
-                            } else {
-                                None
-                            }
-                        } else if (VIRTIO_CONSOLE_MMIO_BASE
-                            ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(con) = self.virtio_console.as_mut()
-                        {
-                            let mut buf = [0u8; 4];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u32::from_le_bytes(buf);
-                            let outcome = con.write_mmio(
-                                (addr - VIRTIO_CONSOLE_MMIO_BASE) as u16,
-                                val,
-                                0,
-                                &mut self.dev.ram,
-                            )?;
-                            for chunk in &outcome.tx_chunks {
-                                virtio_console::emit_console_output(
-                                    self.dev.step,
-                                    self.dev.clock.now,
-                                    chunk,
-                                    obs,
-                                );
-                            }
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_CONSOLE_IRQ, outcome.irq_level)
-                                .context("setting virtio-console IRQ line")?;
-                            self.dev.virtio_console_pending = con.irq_pending();
-                            None
-                        } else if (VIRTIO_RNG_MMIO_BASE
-                            ..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(rng) = self.virtio_rng.as_mut()
-                        {
-                            let mut buf = [0u8; 4];
-                            let n = data.len().min(buf.len());
-                            buf[..n].copy_from_slice(&data[..n]);
-                            let val = u32::from_le_bytes(buf);
-                            let outcome = rng.write_mmio(
-                                (addr - VIRTIO_RNG_MMIO_BASE) as u16,
-                                val,
-                                0,
-                                &mut self.dev.ram,
-                            )?;
-                            if self.dev.dirty_log_enabled {
-                                self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                            }
-                            self.vm
-                                .set_irq_line(VIRTIO_RNG_IRQ, outcome.irq_level)
-                                .context("setting virtio-rng IRQ line")?;
-                            None
+                        let mut buf = [0u8; 8];
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        let val = u64::from_le_bytes(buf);
+                        if let Some((slot, offset)) = self.virtio_mmio_slot(addr) {
+                            self.write_virtio_slot(slot, offset, val, false, obs)?
                         } else {
                             self.dev.step += 1;
                             self.dev.drain_io(obs)?;
@@ -3068,6 +4037,9 @@ impl Machine {
         if self.dev.net_rx_pending {
             reasons |= pv::PENDING_NET;
         }
+        if self.dev.virtio_irq_pending {
+            reasons |= pv::PENDING_VIRTIO_FAST;
+        }
         if reasons != 0 && self.inject(reasons)? {
             // A timer or a request counts as delivered once the APIC takes
             // it; until then it stays pending and goes again at the next
@@ -3078,9 +4050,15 @@ impl Machine {
             self.dev.inspect = false;
             self.dev.input_sent = false;
             self.dev.net_rx_pending = false;
+            self.dev.virtio_irq_pending = false;
         }
         if self.dev.cluster_mode
-            && (reasons & (pv::PENDING_TIMER | pv::PENDING_NET | pv::PENDING_PREEMPT) != 0)
+            && (reasons
+                & (pv::PENDING_TIMER
+                    | pv::PENDING_NET
+                    | pv::PENDING_PREEMPT
+                    | pv::PENDING_VIRTIO_FAST)
+                != 0)
         {
             self.dev.idle = false;
         }
@@ -3153,18 +4131,36 @@ impl Machine {
             let n = self.dev.typed.len().min(room);
             let chunk: Vec<u8> = self.dev.typed.drain(..n).collect();
             let outcome = con.push_input(&chunk, 0, &mut self.dev.ram)?;
+            let status = if self.dev.fast_virtio {
+                con.take_interrupt_status()
+            } else {
+                0
+            };
+            let con_pending = con.irq_pending();
             if self.dirty_log == DirtyLog::On {
                 for &page in &outcome.dirty_pages {
                     self.dev.monitor_dirty_pages.insert(page);
                     self.checkpoints.since.insert(page as u32);
                 }
             }
-            if outcome.irq_level {
-                self.vm
-                    .set_irq_line(VIRTIO_CONSOLE_IRQ, true)
-                    .context("setting virtio-console IRQ line")?;
+            if self.dev.fast_virtio {
+                self.deliver_virtio_irq(
+                    pv::VIRTIO_SLOT_CONSOLE,
+                    VIRTIO_CONSOLE_IRQ,
+                    status,
+                    false,
+                    false,
+                )?;
+            } else if outcome.irq_level {
+                self.deliver_virtio_irq(
+                    pv::VIRTIO_SLOT_CONSOLE,
+                    VIRTIO_CONSOLE_IRQ,
+                    0,
+                    true,
+                    false,
+                )?;
             }
-            self.dev.virtio_console_pending = con.irq_pending();
+            self.dev.virtio_console_pending = con_pending;
             return Ok(false);
         }
         if self.dev.input_sent {
@@ -3219,15 +4215,15 @@ impl Machine {
     /// Records why in the shared page and sends the monitor's interrupt as
     /// an MSI to the one local APIC. False when the guest has no shared page
     /// yet or its APIC is not accepting interrupts.
-    fn inject(&mut self, reasons: u32) -> Result<bool> {
+    pub(crate) fn inject(&mut self, reasons: u32) -> Result<bool> {
         let Some(shared) = self.dev.shared else {
             return Ok(false);
         };
         let at = shared + pv::SHARED_PENDING;
         let mut pending = [0u8; 4];
-        self.dev.ram.read(at, &mut pending)?;
+        self.dev.ram_read(at, &mut pending)?;
         let pending = u32::from_le_bytes(pending) | reasons;
-        self.dev.ram.write(at, &pending.to_le_bytes())?;
+        self.dev.ram_write(at, &pending.to_le_bytes())?;
 
         let msi = kvm_msi {
             address_lo: APIC_BASE as u32,
@@ -3396,6 +4392,22 @@ impl Devices {
     /// Writes guest RAM at guest physical address `gpa`, recording touched
     /// pages in `monitor_dirty_pages` so checkpoints and in-place restores
     /// never miss monitor DMA / RX / shared-page writes.
+    pub(crate) fn cov_counter_page_range(&self) -> Option<std::ops::Range<usize>> {
+        self.cov_region
+            .and_then(|c| c.counter_page_range(RAM_BASE))
+    }
+
+    pub(crate) fn is_cov_counter_page(&self, page: usize) -> bool {
+        self.cov_counter_page_range()
+            .is_some_and(|r| r.contains(&page))
+    }
+
+    pub(crate) fn exclude_cov_counter_pages(&self, pages: &mut Vec<usize>) {
+        if let Some(range) = self.cov_counter_page_range() {
+            pages.retain(|p| !range.contains(p));
+        }
+    }
+
     pub(crate) fn ram_write(&mut self, gpa: u64, buf: &[u8]) -> Result<()> {
         let Some(off) = gpa.checked_sub(RAM_BASE) else {
             bail!("guest physical address {gpa:#x} is below RAM_BASE");
@@ -3588,8 +4600,10 @@ impl Devices {
                 // With a person typing, idle time passes in real time: wait
                 // for input until the next timer is due, and only jump to
                 // the timer when none came.
+                let console_pending =
+                    self.virtio_console_pending || self.fast_virtio_slot_pending(pv::VIRTIO_SLOT_CONSOLE);
                 if let Some(input) = &mut self.input {
-                    if !self.typed.is_empty() || self.input_sent || self.virtio_console_pending {
+                    if !self.typed.is_empty() || self.input_sent || console_pending {
                         return Ok(());
                     }
                     let timeout = self.clock.deadline.map(|deadline| {
@@ -3604,7 +4618,7 @@ impl Devices {
                 // A pending request wakes the VM like a timer would.
                 // With neither, the guest is idle for good unless an
                 // interrupt is sent before it runs again (stall_if_idle).
-                if !self.clock.idle() && !self.inspect && !self.virtio_console_pending {
+                if !self.clock.idle() && !self.inspect && !console_pending {
                     self.idle = true;
                 }
             }
@@ -3669,13 +4683,20 @@ impl Devices {
                 let guest_caps = self.guest_trace_flags(shared)?;
                 let mut active_flags = 0u32;
                 let mut clock_stride = 0u32;
-                if self.fast_cluster_exits
-                    && self.cluster_mode
-                    && self.clock_is_exits
-                    && (guest_caps & pv::TRACE_CAP_BUFFER_SWITCH != 0)
-                {
-                    clock_stride = pv::CLUSTER_EXITS_CLOCK_STRIDE;
-                    active_flags |= pv::TRACE_FLAG_BUFFER_SWITCH;
+                if self.fast_cluster_exits && self.cluster_mode && self.clock_is_exits {
+                    if guest_caps & pv::TRACE_CAP_BUFFER_SWITCH != 0 {
+                        clock_stride = pv::CLUSTER_EXITS_CLOCK_STRIDE;
+                        active_flags |= pv::TRACE_FLAG_BUFFER_SWITCH;
+                    }
+                    if guest_caps & pv::TRACE_CAP_SHARED_TIMER != 0 {
+                        active_flags |= pv::TRACE_FLAG_SHARED_TIMER;
+                    }
+                    if guest_caps & pv::TRACE_CAP_BUFFER_EVENTS != 0 {
+                        active_flags |= pv::TRACE_FLAG_BUFFER_EVENTS;
+                    }
+                }
+                if self.virtio_fast_path && (guest_caps & pv::TRACE_CAP_FAST_VIRTIO != 0) {
+                    active_flags |= pv::TRACE_FLAG_FAST_VIRTIO;
                 }
                 #[cfg(target_arch = "aarch64")]
                 if guest_caps & pv::TRACE_CAP_DEFERRED_IRQ != 0 {
@@ -3702,6 +4723,8 @@ impl Devices {
                     active_flags |= pv::TRACE_FLAG_SWCOUNT;
                 }
                 self.deferred_irq = active_flags & pv::TRACE_FLAG_DEFERRED_IRQ != 0;
+                self.fast_virtio = active_flags & pv::TRACE_FLAG_FAST_VIRTIO != 0;
+                self.shared_timer = active_flags & pv::TRACE_FLAG_SHARED_TIMER != 0;
                 if active_flags != 0 || guest_caps != 0 {
                     // Always write both knobs when the guest advertised any
                     // capability bits so unused capability bits are cleared
@@ -3775,6 +4798,108 @@ impl Devices {
         Ok(())
     }
 
+    /// Applies decoded `falsim_shared.trace_flags` bits to cached monitor flags.
+    pub(crate) fn apply_negotiated_flags(&mut self, flags: u32) {
+        self.deferred_irq = flags & pv::TRACE_FLAG_DEFERRED_IRQ != 0;
+        self.fast_virtio = flags & pv::TRACE_FLAG_FAST_VIRTIO != 0;
+        self.shared_timer = flags & pv::TRACE_FLAG_SHARED_TIMER != 0;
+    }
+
+    /// Refreshes cached negotiated feature flags (`deferred_irq`, `fast_virtio`,
+    /// `shared_timer`) from `falsim_shared.trace_flags` after snapshot restore.
+    #[cfg(test)]
+    pub(crate) fn refresh_negotiated_flags(&mut self) -> Result<()> {
+        let flags = match self.shared {
+            Some(shared) => self.guest_trace_flags(shared)?,
+            None => 0,
+        };
+        self.apply_negotiated_flags(flags);
+        Ok(())
+    }
+
+    /// Completes a delayed `virtio-blk` notification as a counted step:
+    /// increments `step` first (so `timer_armed_at` and `schedule.slack_at`
+    /// match normal counted exits), consumes any pending shared timer against
+    /// the pre-delay clock, advances `clock.now` by `delay_ns`, and drains I/O.
+    pub(crate) fn complete_delayed_block(
+        &mut self,
+        delay_ns: u64,
+        obs: &mut dyn Observer,
+    ) -> Result<()> {
+        self.step += 1;
+        self.sync_shared_timer()?;
+        self.clock.now = self.clock.now.saturating_add(delay_ns);
+        self.drain_io(obs)?;
+        Ok(())
+    }
+
+    /// Consumes a pending shared-page timer update written by the guest when
+    /// `TRACE_FLAG_SHARED_TIMER` is active, arming or disarming `self.clock`
+    /// before any exit handler or deadline check runs.
+    pub(crate) fn sync_shared_timer(&mut self) -> Result<()> {
+        if !self.shared_timer {
+            return Ok(());
+        }
+        let Some(shared) = self.shared else {
+            return Ok(());
+        };
+        let mut dirty_b = [0u8; 4];
+        self.ram_read(shared + pv::SHARED_TIMER_PENDING_DIRTY, &mut dirty_b)?;
+        if u32::from_le_bytes(dirty_b) == 0 {
+            return Ok(());
+        }
+        let mut delta_b = [0u8; 8];
+        self.ram_read(shared + pv::SHARED_TIMER_PENDING_DELTA, &mut delta_b)?;
+        self.ram_write(shared + pv::SHARED_TIMER_PENDING_DIRTY, &0u32.to_le_bytes())?;
+        let delta = u64::from_le_bytes(delta_b);
+        let slack = if delta == 0 {
+            0
+        } else {
+            self.timer_armed_at = Some(self.step);
+            self.schedule.slack_at(self.step)
+        };
+        self.clock.arm(delta.saturating_add(slack));
+        Ok(())
+    }
+
+    /// Writes `status` into `falsim_shared.virtio_isr[slot]` and sets bit
+    /// `slot` in `falsim_shared.virtio_isr_mask`. Returns `Ok(true)` when
+    /// written (shared page exists and `slot < VIRTIO_MAX_SLOTS`).
+    pub(crate) fn publish_fast_virtio_isr(&mut self, slot: u32, status: u32) -> Result<bool> {
+        let Some(shared) = self.shared else {
+            return Ok(false);
+        };
+        if status == 0 || (slot as usize) >= pv::VIRTIO_MAX_SLOTS {
+            return Ok(false);
+        }
+        let slot_at = shared + pv::SHARED_VIRTIO_ISR + u64::from(slot) * 4;
+        let mut cur_b = [0u8; 4];
+        self.ram_read(slot_at, &mut cur_b)?;
+        let next = u32::from_le_bytes(cur_b) | status;
+        self.ram_write(slot_at, &next.to_le_bytes())?;
+
+        let mask_at = shared + pv::SHARED_VIRTIO_ISR_MASK;
+        let mut mask_b = [0u8; 4];
+        self.ram_read(mask_at, &mut mask_b)?;
+        let next_mask = u32::from_le_bytes(mask_b) | (1u32 << slot);
+        self.ram_write(mask_at, &next_mask.to_le_bytes())?;
+        Ok(true)
+    }
+
+    /// Returns true if `fast_virtio` is active and `virtio_isr[slot]` is non-zero.
+    fn fast_virtio_slot_pending(&self, slot: u32) -> bool {
+        if !self.fast_virtio || (slot as usize) >= pv::VIRTIO_MAX_SLOTS {
+            return false;
+        }
+        let Some(shared) = self.shared else {
+            return false;
+        };
+        let mut b = [0u8; 4];
+        self.ram_read(shared + pv::SHARED_VIRTIO_ISR + u64::from(slot) * 4, &mut b)
+            .is_ok()
+            && u32::from_le_bytes(b) != 0
+    }
+
     /// Takes the read and write records the guest buffered since the step
     /// before, with how many it had no room for, into the trace at this
     /// step, and sets both back to 0 for the guest to go on from, after
@@ -3786,6 +4911,7 @@ impl Devices {
         if prof {
             profile_stats::add(&profile_stats::STATS.drain_io_calls, 1);
         }
+        self.sync_shared_timer()?;
         let wants_trace = obs.wants_trace_records();
         if wants_trace {
             self.flush_switches(obs);
@@ -3856,8 +4982,14 @@ impl Devices {
             .write_gpa(shared + pv::SHARED_IO_LOST, &0u32.to_le_bytes())?;
 
         let mut sched = Vec::new();
-        for record in encoder.encode_with_sched(self.step, &buffered, lost, &mut sched) {
+        let mut events = Vec::new();
+        for record in
+            encoder.encode_with_sched_and_events(self.step, &buffered, lost, &mut sched, &mut events)
+        {
             obs.record(self.step, &record);
+        }
+        for event in events {
+            obs.record(self.step, &event);
         }
 
         // The wakes and buffered switches join the switches' pending batch in
@@ -4161,7 +5293,11 @@ mod tests {
             virtio_blk_enabled: false,
             clock_is_exits: false,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
             deferred_irq: false,
+            fast_virtio: false,
+            shared_timer: false,
+            virtio_irq_pending: false,
             swcount_enabled: false,
             swcount_buf: None,
             swcount_target_written: 0,
@@ -4669,6 +5805,137 @@ mod tests {
     }
 
     #[test]
+    fn wave2_capability_negotiation_shared_timer_and_fast_virtio_isr() {
+        let all_caps = pv::TRACE_CAP_BUFFER_SWITCH
+            | pv::TRACE_CAP_FAST_VIRTIO
+            | pv::TRACE_CAP_SHARED_TIMER
+            | pv::TRACE_CAP_BUFFER_EVENTS;
+
+        // 1. Legacy guest (caps == 0): none negotiated even on fast exits cluster.
+        let mut legacy = devices(1000);
+        legacy.cluster_mode = true;
+        legacy.clock_is_exits = true;
+        legacy.fast_cluster_exits = true;
+        legacy.virtio_fast_path = true;
+        legacy
+            .ram_write(RAM_BASE + pv::SHARED_INTERFACE, &pv::INTERFACE_VERSION.to_le_bytes())
+            .unwrap();
+        legacy.io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore).unwrap();
+        assert!(!legacy.fast_virtio);
+        assert!(!legacy.shared_timer);
+        assert_eq!(legacy.guest_trace_flags(RAM_BASE).unwrap(), 0);
+
+        // 2. Capable guest in branches-clock cluster: FAST_VIRTIO only, NOT SHARED_TIMER/BUFFER_EVENTS.
+        let mut branches = devices(1000);
+        branches.cluster_mode = true;
+        branches.clock_is_exits = false;
+        branches.fast_cluster_exits = true;
+        branches.virtio_fast_path = true;
+        branches
+            .ram_write(RAM_BASE + pv::SHARED_INTERFACE, &pv::INTERFACE_VERSION.to_le_bytes())
+            .unwrap();
+        branches
+            .ram_write(RAM_BASE + pv::SHARED_TRACE_FLAGS, &all_caps.to_le_bytes())
+            .unwrap();
+        branches.io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore).unwrap();
+        assert!(branches.fast_virtio);
+        assert!(!branches.shared_timer);
+        let br_flags = branches.guest_trace_flags(RAM_BASE).unwrap();
+        assert_eq!(br_flags, pv::TRACE_FLAG_FAST_VIRTIO);
+
+        // 3. Capable guest in exits-clock cluster: all Wave 2 flags negotiated.
+        let mut dev = devices(1000);
+        dev.dirty_log_enabled = true;
+        dev.cluster_mode = true;
+        dev.clock_is_exits = true;
+        dev.fast_cluster_exits = true;
+        dev.virtio_fast_path = true;
+        dev.ram_write(RAM_BASE + pv::SHARED_INTERFACE, &pv::INTERFACE_VERSION.to_le_bytes())
+            .unwrap();
+        dev.ram_write(RAM_BASE + pv::SHARED_TRACE_FLAGS, &all_caps.to_le_bytes())
+            .unwrap();
+        dev.io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore).unwrap();
+        assert!(dev.fast_virtio);
+        assert!(dev.shared_timer);
+        let flags = dev.guest_trace_flags(RAM_BASE).unwrap();
+        assert_eq!(
+            flags,
+            pv::TRACE_FLAG_BUFFER_SWITCH
+                | pv::TRACE_FLAG_FAST_VIRTIO
+                | pv::TRACE_FLAG_SHARED_TIMER
+                | pv::TRACE_FLAG_BUFFER_EVENTS
+        );
+
+        // Shared timer arm + disarm via drain_io().
+        dev.step = 5;
+        dev.clock.now = 10_000;
+        dev.ram_write(RAM_BASE + pv::SHARED_TIMER_PENDING_DELTA, &25_000u64.to_le_bytes())
+            .unwrap();
+        dev.ram_write(RAM_BASE + pv::SHARED_TIMER_PENDING_DIRTY, &1u32.to_le_bytes())
+            .unwrap();
+        dev.drain_io(&mut Ignore).unwrap();
+        assert_eq!(dev.clock.deadline, Some(35_000));
+        assert_eq!(dev.timer_armed_at, Some(5));
+        let mut dirty_b = [0u8; 4];
+        dev.ram_read(RAM_BASE + pv::SHARED_TIMER_PENDING_DIRTY, &mut dirty_b)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(dirty_b), 0);
+
+        // Disarm (delta = 0).
+        dev.ram_write(RAM_BASE + pv::SHARED_TIMER_PENDING_DELTA, &0u64.to_le_bytes())
+            .unwrap();
+        dev.ram_write(RAM_BASE + pv::SHARED_TIMER_PENDING_DIRTY, &1u32.to_le_bytes())
+            .unwrap();
+        dev.drain_io(&mut Ignore).unwrap();
+        assert_eq!(dev.clock.deadline, None);
+
+        // Fast VirtIO ISR bitmask & slot ORing + OOB rejection.
+        assert!(dev.publish_fast_virtio_isr(pv::VIRTIO_SLOT_NET, 1).unwrap());
+        assert!(dev.publish_fast_virtio_isr(pv::VIRTIO_SLOT_NET, 2).unwrap());
+        assert!(dev.publish_fast_virtio_isr(pv::VIRTIO_SLOT_CONSOLE, 1).unwrap());
+        assert!(!dev.publish_fast_virtio_isr(pv::VIRTIO_MAX_SLOTS as u32, 1).unwrap());
+        assert!(dev.fast_virtio_slot_pending(pv::VIRTIO_SLOT_CONSOLE));
+        let mut mask_b = [0u8; 4];
+        dev.ram_read(RAM_BASE + pv::SHARED_VIRTIO_ISR_MASK, &mut mask_b)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(mask_b),
+            (1u32 << pv::VIRTIO_SLOT_NET) | (1u32 << pv::VIRTIO_SLOT_CONSOLE)
+        );
+        let mut net_isr_b = [0u8; 4];
+        dev.ram_read(
+            RAM_BASE + pv::SHARED_VIRTIO_ISR + u64::from(pv::VIRTIO_SLOT_NET) * 4,
+            &mut net_isr_b,
+        )
+        .unwrap();
+        assert_eq!(u32::from_le_bytes(net_isr_b), 3);
+
+        // refresh_negotiated_flags restores cached booleans from shared page.
+        dev.fast_virtio = false;
+        dev.shared_timer = false;
+        dev.refresh_negotiated_flags().unwrap();
+        assert!(dev.fast_virtio);
+        assert!(dev.shared_timer);
+
+        // complete_delayed_block increments step BEFORE syncing shared timer
+        // (matching normal counted exits for timer_armed_at and slack_at) while
+        // still using pre-delay clock.now as the deadline base.
+        dev.step = 10;
+        dev.clock.now = 50_000;
+        dev.clock.deadline = None;
+        dev.timer_armed_at = None;
+        dev.ram_write(RAM_BASE + pv::SHARED_TIMER_PENDING_DELTA, &5_000u64.to_le_bytes())
+            .unwrap();
+        dev.ram_write(RAM_BASE + pv::SHARED_TIMER_PENDING_DIRTY, &1u32.to_le_bytes())
+            .unwrap();
+        dev.complete_delayed_block(20_000, &mut Ignore).unwrap();
+        assert_eq!(dev.step, 11);
+        assert_eq!(dev.timer_armed_at, Some(11));
+        assert_eq!(dev.clock.now, 70_000);
+        assert_eq!(dev.clock.deadline, Some(55_000));
+    }
+
+    #[test]
     fn pv_blk_req_propagates_host_io_errors_and_preserves_guest_and_fault_ioerr() {
         let dir = std::env::temp_dir().join(format!(
             "falsim-pv-blk-host-err-{}",
@@ -4832,6 +6099,10 @@ mod machine_tests {
             virtio_devices: false,
             virtio_devices_v2: false,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
+            fast_restart: false,
+            root_blk: None,
+            root_blk_hash: None,
         }
     }
 
@@ -4917,6 +6188,290 @@ mod machine_tests {
             on.set_coverage_now(i * 1_000).unwrap();
         }
         assert_eq!(on.dev.monitor_dirty_pages.len(), 1);
+    }
+
+    #[test]
+    fn enable_dirty_log_captures_zeroed_boot_pages_and_sticky_rewinds_match_exact_ram() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let mut cfg = config(cpu::default_model(&kvm).unwrap());
+        cfg.coverage = true;
+        cfg.virtio_devices = true;
+        let mut m = Machine::create(&cfg, DirtyLog::Off).expect("create DirtyLog::Off machine");
+
+        // Simulate boot writing page 4 and marking boot_written.
+        let boot_page: usize = 4;
+        m.dev
+            .ram
+            .write(boot_page as u64 * PAGE_SIZE as u64, &[0xAB; 64])
+            .unwrap();
+        m.checkpoints.boot_written = Some(m.dev.ram.clone_written_bitmap());
+
+        // Simulate DirtyLog::Off guest execution: zero out the boot-written page,
+        // and write non-zero bytes into page 10 and page 12 without marking `ram.written`.
+        m.dev.ram.as_mut_slice()[boot_page * PAGE_SIZE..(boot_page + 1) * PAGE_SIZE].fill(0);
+        m.dev.ram.as_mut_slice()[10 * PAGE_SIZE..10 * PAGE_SIZE + 32].fill(0x33);
+        m.dev.ram.as_mut_slice()[12 * PAGE_SIZE..12 * PAGE_SIZE + 32].fill(0x44);
+
+        // Transition DirtyLog::Off -> DirtyLog::On (and verify idempotency).
+        m.enable_dirty_log().expect("enable_dirty_log");
+        m.enable_dirty_log()
+            .expect("second enable_dirty_log is a no-op");
+        assert_eq!(m.dirty_log, DirtyLog::On);
+        assert!(m.dev.dirty_log_enabled);
+
+        let root = m.checkpoint().expect("root checkpoint after enable_dirty_log");
+        let root_hash = m.ram_hash();
+
+        // Mutate boot_page (non-zero again) and page 10, take child checkpoint F1.
+        m.dev
+            .ram_write(RAM_BASE + boot_page as u64 * PAGE_SIZE as u64, &[0xEF; 16])
+            .unwrap();
+        m.dev
+            .ram_write(RAM_BASE + 10 * PAGE_SIZE as u64, &[0x77; 16])
+            .unwrap();
+        m.checkpoints.guest_ran_since_sync = true;
+        let f1 = m.checkpoint().expect("child checkpoint F1");
+        let f1_hash = m.ram_hash();
+        assert_ne!(f1_hash, root_hash);
+
+        // Mutate page 12, then rewind back to F1, then back to root, then forward to F1,
+        // repeating past HOT_COLD_REPROTECT_THRESHOLD to exercise selective re-protection.
+        for cycle in 0..10u8 {
+            m.dev
+                .ram_write(
+                    RAM_BASE + 12 * PAGE_SIZE as u64,
+                    &[cycle.wrapping_add(1); 16],
+                )
+                .unwrap();
+            m.checkpoints.guest_ran_since_sync = true;
+            m.rewind_local(f1).expect("rewind to F1");
+            assert_eq!(m.ram_hash(), f1_hash, "cycle {cycle}: F1 RAM hash mismatch");
+
+            m.checkpoints.guest_ran_since_sync = true;
+            m.rewind_local(root).expect("rewind to root");
+            assert_eq!(
+                m.ram_hash(),
+                root_hash,
+                "cycle {cycle}: root RAM hash mismatch"
+            );
+            // Verify zeroed boot_page stayed zero (not reverted to stale 0xAB boot bytes).
+            assert!(
+                memory::page_is_zero(
+                    &m.dev.ram.as_slice()[boot_page * PAGE_SIZE..(boot_page + 1) * PAGE_SIZE]
+                ),
+                "cycle {cycle}: zeroed boot page must remain zero after rewind to root"
+            );
+
+            m.checkpoints.guest_ran_since_sync = true;
+            m.rewind_local(f1).expect("forward rewind to F1");
+            assert_eq!(
+                m.ram_hash(),
+                f1_hash,
+                "cycle {cycle}: forward F1 hash mismatch"
+            );
+        }
+    }
+
+    /// Review #2042 finding #7986: clearing a cold sticky dirty bit on rewind
+    /// must retain both `ram.written` (for full keyframes after
+    /// `checkpoint_forked`) and `keyframe_dirty_pages` (for zero-override delta
+    /// keyframes when the guest re-zeroed a page before rewinding).
+    #[test]
+    fn cold_reprotect_preserves_forked_full_keyframe_and_zero_delta_override() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let cfg = config(cpu::default_model(&kvm).unwrap());
+        let [timer_lo, timer_hi] = pv::PORT_TIMER.to_le_bytes();
+        const CODE_AT: u64 = 0x1000;
+        const RFLAGS_RESERVED: u64 = 0x2;
+
+        // Scenario 1: guest writes 0x55 to previously untouched page 5 (0x5000),
+        // takes `checkpoint_forked`, runs a no-op exit without touching page 5,
+        // rewinds to the fork (cold_streaks[5] == 0 triggers re-protect), then
+        // captures a full keyframe and restores it.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+            // mov byte ptr [0x5000], 0x55; mov dx, PORT_TIMER; out dx, al; out dx, al; jmp $
+            let code: [u8; 13] = [
+                0xc6, 0x06, 0x00, 0x50, 0x55, // mov byte ptr [0x5000], 0x55
+                0xba, timer_lo, timer_hi, // mov dx, PORT_TIMER
+                0xee, // out dx, al (step 1)
+                0xee, // out dx, al (step 2, page 5 untouched)
+                0xeb, 0xfe, // jmp $
+                0x90,
+            ];
+            m.dev.ram.write(CODE_AT, &code).unwrap();
+            let mut sregs = m.vcpu.get_sregs().unwrap();
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            sregs.ds.base = 0;
+            sregs.ds.selector = 0;
+            m.vcpu.set_sregs(&sregs).unwrap();
+            m.vcpu
+                .set_regs(&kvm_bindings::kvm_regs {
+                    rip: CODE_AT,
+                    rflags: RFLAGS_RESERVED,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            assert_eq!(m.run(Some(1), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x5000], 0x55);
+            let (cp_fork, _held) = m.checkpoint_forked().unwrap();
+            assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+            m.rewind_local(cp_fork).unwrap();
+
+            let mut pages = PagesInMemory::default();
+            let kf_full = m.keyframe(&mut pages, None).unwrap();
+            let restored = Machine::restore(&cfg, &[kf_full], &pages, &[], DirtyLog::Off).unwrap();
+            assert_eq!(
+                restored.dev.ram.as_slice()[0x5000],
+                0x55,
+                "full keyframe after cold re-protect of checkpoint_forked page must retain 0x55"
+            );
+        }
+
+        // Scenario 2: cp0 has zero page 6 (0x6000); guest writes 1 -> full kf1;
+        // guest writes 0 -> rewind to cp0 (equal zero page triggers cold
+        // re-protect); delta kf2 over kf1 must still record the zero override.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+            let code: [u8; 18] = [
+                0xba, timer_lo, timer_hi, // mov dx, PORT_TIMER
+                0xc6, 0x06, 0x00, 0x60, 0x01, // mov byte ptr [0x6000], 0x01
+                0xee, // out dx, al (step 1: page 6 == 1)
+                0xc6, 0x06, 0x00, 0x60, 0x00, // mov byte ptr [0x6000], 0x00
+                0xee, // out dx, al (step 2: page 6 == 0)
+                0xeb, 0xfe, // jmp $
+                0x90,
+            ];
+            m.dev.ram.write(CODE_AT, &code).unwrap();
+            let mut sregs = m.vcpu.get_sregs().unwrap();
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            sregs.ds.base = 0;
+            sregs.ds.selector = 0;
+            m.vcpu.set_sregs(&sregs).unwrap();
+            m.vcpu
+                .set_regs(&kvm_bindings::kvm_regs {
+                    rip: CODE_AT,
+                    rflags: RFLAGS_RESERVED,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let cp0 = m.checkpoint().unwrap();
+            assert_eq!(m.run(Some(1), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x6000], 0x01);
+
+            let mut pages = PagesInMemory::default();
+            let kf1 = m.keyframe(&mut pages, None).unwrap();
+
+            assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x6000], 0x00);
+
+            m.rewind_local(cp0).unwrap();
+            let kf2 = m.keyframe(&mut pages, Some(kf1.step)).unwrap();
+
+            let restored =
+                Machine::restore(&cfg, &[kf1, kf2], &pages, &[], DirtyLog::Off).unwrap();
+            assert_eq!(
+                restored.dev.ram.as_slice()[0x6000],
+                0x00,
+                "delta keyframe after cold re-protect of re-zeroed page must override 0x01 back to 0x00"
+            );
+        }
+
+        // Scenario 3 (review #2043 finding #7997): checkpoint A has P=0; guest
+        // writes P=1 -> K1; guest writes P=0 -> copied checkpoint B (P matches
+        // ancestor A so bytes are not copied, yet B must still record P in
+        // `B.keyframe_dirty_pages`); advance and capture K2 (draining KVM and
+        // clearing live `keyframe_dirty_pages`); rewind to B and capture K3
+        // over K1 -> K3 must still override P=1 back to P=0.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+            let code: [u8; 18] = [
+                0xba, timer_lo, timer_hi, // mov dx, PORT_TIMER
+                0xc6, 0x06, 0x00, 0x70, 0x01, // mov byte ptr [0x7000], 0x01
+                0xee, // out dx, al (step 1: page 7 == 1)
+                0xc6, 0x06, 0x00, 0x70, 0x00, // mov byte ptr [0x7000], 0x00
+                0xee, // out dx, al (step 2: page 7 == 0)
+                0xee, // out dx, al (step 3: page 7 still 0)
+                0xeb, 0xfe, // jmp $
+            ];
+            m.dev.ram.write(CODE_AT, &code).unwrap();
+            let mut sregs = m.vcpu.get_sregs().unwrap();
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            sregs.ds.base = 0;
+            sregs.ds.selector = 0;
+            m.vcpu.set_sregs(&sregs).unwrap();
+            m.vcpu
+                .set_regs(&kvm_bindings::kvm_regs {
+                    rip: CODE_AT,
+                    rflags: RFLAGS_RESERVED,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let _cp_a = m.checkpoint().unwrap();
+            assert_eq!(m.run(Some(1), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x7000], 0x01);
+
+            let mut pages = PagesInMemory::default();
+            let kf1 = m.keyframe(&mut pages, None).unwrap();
+
+            assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x7000], 0x00);
+            let cp_b = m.checkpoint().unwrap();
+
+            assert_eq!(m.run(Some(3), &mut Ignore).unwrap(), Outcome::Paused);
+            let _kf2 = m.keyframe(&mut pages, Some(kf1.step)).unwrap();
+
+            m.rewind_local(cp_b).unwrap();
+            let kf3 = m.keyframe(&mut pages, Some(kf1.step)).unwrap();
+            let restored =
+                Machine::restore(&cfg, &[kf1, kf3], &pages, &[], DirtyLog::Off).unwrap();
+            assert_eq!(
+                restored.dev.ram.as_slice()[0x7000],
+                0x00,
+                "copied checkpoint B matching ancestor A must still retain P in keyframe_dirty_pages over K1"
+            );
+        }
+    }
+
+    /// Review #2042 finding #7996: `enable_dirty_log_transition` + `disable_dirty_log`
+    /// cleanly rolls back a freshly promoted machine and refuses disabling once
+    /// checkpoints are live.
+    #[test]
+    fn disable_dirty_log_reverts_promoted_machine_and_rejects_live_checkpoints() {
+        let Ok(kvm) = kvm::open() else {
+            eprintln!("skipped: /dev/kvm does not open");
+            return;
+        };
+        let cfg = config(cpu::default_model(&kvm).unwrap());
+        let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+
+        assert!(m.enable_dirty_log_transition().unwrap());
+        assert!(!m.enable_dirty_log_transition().unwrap());
+        assert_eq!(m.dirty_log, DirtyLog::On);
+
+        m.disable_dirty_log().unwrap();
+        assert_eq!(m.dirty_log, DirtyLog::Off);
+        assert!(!m.dev.dirty_log_enabled);
+        assert!(m.dirty_pages().is_err());
+
+        assert!(m.enable_dirty_log_transition().unwrap());
+        let _cp = m.checkpoint().unwrap();
+        assert!(
+            m.disable_dirty_log().is_err(),
+            "disable_dirty_log must fail closed while checkpoints are live"
+        );
     }
 
     /// Finding #1417: if `Pages::get` fails while staging `Source::Origin`
@@ -5667,15 +7222,14 @@ mod machine_tests {
     }
 
     /// A rewind's own writes into memory are not the guest's, so the
-    /// dirty log does not name them: the log is empty once a rewind has
-    /// written a page back, and no page counts as written since the
-    /// checkpoint. A rewind reads the log once, before it writes pages
-    /// back, and relies on this to leave the log clear for the run that
-    /// follows. The idle guest runs its timer step, the scratch page is
-    /// written and a checkpoint taken, and the page is written again. A
-    /// rewind to the checkpoint must put the checkpoint's byte back and
-    /// leave the dirty log with no page to name. Needs /dev/kvm; without
-    /// one the test says so and passes.
+    /// dirty log does not name them: no page counts as written since the
+    /// checkpoint right after a rewind, and `SCRATCH_PAGE` (rewritten by
+    /// the monitor during rewind) is never reported by KVM's dirty log.
+    /// Under `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2`, previously guest-written
+    /// pages may intentionally remain sticky-writable across the rewind to
+    /// avoid NPT write-protection fault storms, while hosts without manual
+    /// protect leave the dirty log completely empty. Needs /dev/kvm;
+    /// without one the test says so and passes.
     #[test]
     fn a_rewind_leaves_the_dirty_log_empty() {
         let Ok(kvm) = kvm::open() else {
@@ -5693,8 +7247,18 @@ mod machine_tests {
         m.rewind(kept, &NoPages).unwrap();
         assert_eq!(scratch(&m), KEPT_BYTE);
         assert!(m.checkpoints.since.is_empty());
-        assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
-        assert!(m.checkpoints.since.is_empty());
+        let dirty = m.dirty_pages().unwrap();
+        assert!(
+            !dirty.contains(&(SCRATCH_PAGE as usize)),
+            "rewind's host RAM write to SCRATCH_PAGE must never appear in KVM's dirty log: {dirty:?}"
+        );
+        if !m.supports_manual_dirty_log() {
+            assert_eq!(dirty, Vec::<usize>::new());
+            assert!(m.checkpoints.since.is_empty());
+        } else {
+            // Draining via `dirty_pages()` clears any sticky-writable guest pages.
+            assert_eq!(m.dirty_pages().unwrap(), Vec::<usize>::new());
+        }
     }
 
     /// A restore in place writes pages as a rewind does, and leaves the

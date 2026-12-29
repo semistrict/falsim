@@ -165,10 +165,15 @@ impl SpecExt for Spec {
         let mut initrd =
             fs::read(&self.initrd).with_context(|| format!("reading {}", self.initrd.display()))?;
         initrd.extend_from_slice(&job_archive(&self.job)?);
+        let (image, root_blk, root_blk_hash) = if self.job.root_blk {
+            (None, self.image.clone(), self.image_hash.clone())
+        } else {
+            (self.image.clone(), None, None)
+        };
         Ok(Config {
             kernel: self.kernel.clone(),
             initrd,
-            image: self.image.clone(),
+            image,
             layers: self.layers.iter().map(|l| l.path.clone()).collect(),
             mem_bytes: self.mem_mib << 20,
             cmdline: self.boot_cmdline(),
@@ -193,6 +198,10 @@ impl SpecExt for Spec {
             virtio_devices: self.virtio_devices,
             virtio_devices_v2: self.virtio_devices,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
+            fast_restart: false,
+            root_blk,
+            root_blk_hash,
         })
     }
 }
@@ -2088,12 +2097,16 @@ impl Run {
         let store = Store::open(&home.store()).ok();
         let system_map =
             fs::read_to_string(self.manifest.spec.kernel.with_file_name(SYSTEM_MAP)).ok();
+        let excluded_counter_pages = machine
+            .coverage_region()
+            .and_then(|c| c.counter_page_range(falsim_vmm::layout::RAM_BASE));
         let mut watch = crate::state::Watch::new(
             &layers,
             store.as_ref(),
             system_map,
             start,
             machine.ram_pages(),
+            excluded_counter_pages,
         )?;
         let after: Vec<u64> = steps
             .iter()
@@ -3334,6 +3347,7 @@ pub(crate) mod tests {
                 boot: None,
                 net: None,
                 disk_mount: None,
+                root_blk: false,
             },
         }
     }

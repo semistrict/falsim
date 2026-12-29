@@ -65,6 +65,7 @@ const CKF_VERSION_V9: u32 = 9;
 const CKF_VERSION_V10: u32 = 10;
 const CKF_VERSION_V11: u32 = 11;
 const CKF_VERSION_V12: u32 = 12;
+const CKF_VERSION_V13: u32 = 13;
 /// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
 /// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
 /// each node's coverage carried from earlier boots in the v3 coverage layout
@@ -80,9 +81,11 @@ const CKF_VERSION_V12: u32 = 12;
 /// 12: v11 with [`Coverage`] carries including presence-only guest syscall
 /// coverage (`syscalls`); v7..v11 decode pre-syscall [`LegacyCoverageV11`]
 /// carries explicitly. 13: v12 followed by [`ClusterNestedStateExtension`]
-/// carrying optional per-node x86_64 `kvm_nested_state` blobs. Unshipped dev
-/// versions 5 and 6 are rejected fail-closed.
-const CKF_VERSION: u32 = 13;
+/// carrying optional per-node x86_64 `kvm_nested_state` blobs. 14: v13
+/// followed by [`ClusterRootBlkExtension`] carrying optional per-node
+/// read-only root `virtio-blk` snapshots. Unshipped dev versions 5 and 6 are
+/// rejected fail-closed.
+const CKF_VERSION: u32 = 14;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -367,12 +370,86 @@ pub(crate) fn restore_nested_state_ext(
     Ok(())
 }
 
+/// Out-of-band read-only root `virtio-blk` snapshots appended in `.ckf` v14
+/// and saved cluster snapshot v14 so v3..v13 files keep their exact bincode layout.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterRootBlkExtension {
+    pub(crate) node_root_blk: Vec<Option<falsim_vmm::virtio_blk::VirtioBlkSnapshot>>,
+}
+
+pub(crate) fn extract_root_blk_ext(ckf: &ClusterKeyframe) -> ClusterRootBlkExtension {
+    ClusterRootBlkExtension {
+        node_root_blk: ckf
+            .nodes
+            .iter()
+            .map(|n| {
+                n.keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().root_blk.clone())
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn restore_root_blk_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterRootBlkExtension,
+) -> Result<()> {
+    if ext.node_root_blk.len() != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe root-blk extension has {} nodes, expected {}",
+            ext.node_root_blk.len(),
+            ckf.nodes.len()
+        );
+    }
+    for (i, (node, root_blk)) in ckf
+        .nodes
+        .iter_mut()
+        .zip(ext.node_root_blk)
+        .enumerate()
+    {
+        match (node.keyframe.as_mut(), root_blk) {
+            (Some(kf), Some(snap)) => {
+                snap.validate().with_context(|| {
+                    format!("cluster keyframe node {i} invalid virtio-root-blk state")
+                })?;
+                let mut virtio = kf.virtio_state().clone();
+                virtio.root_blk = Some(snap);
+                kf.set_virtio_state(virtio);
+            }
+            (Some(kf), None) => {
+                let mut virtio = kf.virtio_state().clone();
+                virtio.root_blk = None;
+                kf.set_virtio_state(virtio);
+            }
+            (None, None) => {}
+            (None, Some(_)) => {
+                bail!(
+                    "cluster keyframe node {i} carries virtio-root-blk state without a VM keyframe"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether multi-node parallel execution across host threads is enabled
 /// (defaults to `true`; set `FALSIM_CLUSTER_PARALLEL=0` to run the exact same
 /// deterministic lookahead schedule sequentially on one thread).
 pub fn cluster_parallel_enabled() -> bool {
     !matches!(
         std::env::var("FALSIM_CLUSTER_PARALLEL").as_deref(),
+        Ok("0" | "false" | "no" | "off")
+    )
+}
+
+/// Whether fast pre-mount checkpoint restarts are enabled for newly prepared
+/// clusters (defaults to `true`; set `FALSIM_FAST_RESTART=0` to force cold
+/// Linux boot on `FaultKind::Restart`). Persisted into the cluster manifest so
+/// replay always matches the recorded setting regardless of environment.
+pub fn fast_restart_enabled() -> bool {
+    !matches!(
+        std::env::var("FALSIM_FAST_RESTART").as_deref(),
         Ok("0" | "false" | "no" | "off")
     )
 }
@@ -398,6 +475,10 @@ pub struct ClusterRunOptions {
     pub echo: bool,
     pub wall_timeout: Option<Duration>,
     pub parent: Option<ClusterParent>,
+    /// Explicit override for fast pre-mount checkpoint restarts (`None` uses
+    /// [`fast_restart_enabled()`]). Used by reproducers and cold-restart tests
+    /// so preparation is independent of `FALSIM_FAST_RESTART`.
+    pub fast_restart: Option<bool>,
 }
 
 impl Default for ClusterRunOptions {
@@ -424,6 +505,7 @@ impl Default for ClusterRunOptions {
             echo: false,
             wall_timeout: None,
             parent: None,
+            fast_restart: None,
         }
     }
 }
@@ -551,6 +633,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&bincode::serialize(&extract_virtio_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_branch_ext(ckf)?)?);
     out.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(ckf))?);
+    out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(ckf))?);
     Ok(out)
 }
 
@@ -635,7 +718,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION | CKF_VERSION_V12 | CKF_VERSION_V11 => {
+        CKF_VERSION | CKF_VERSION_V13 | CKF_VERSION_V12 | CKF_VERSION_V11 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = if version >= CKF_VERSION_V12 {
@@ -647,13 +730,19 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             };
             let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
             let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
-            let (branch_ext, nested_ext) = if version == CKF_VERSION {
+            let (branch_ext, nested_ext, root_blk_ext) = if version == CKF_VERSION {
+                let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
+                let nested_ext: ClusterNestedStateExtension =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_ext: ClusterRootBlkExtension = bincode_deserialize_exact(rest)?;
+                (branch_ext, Some(nested_ext), Some(root_blk_ext))
+            } else if version == CKF_VERSION_V13 {
                 let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
                 let nested_ext: ClusterNestedStateExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, Some(nested_ext))
+                (branch_ext, Some(nested_ext), None)
             } else {
                 let branch_ext: ClusterBranchExtension = bincode_deserialize_exact(rest)?;
-                (branch_ext, None)
+                (branch_ext, None, None)
             };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
@@ -666,6 +755,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             restore_branch_ext(&mut ckf, branch_ext)?;
             if let Some(nested_ext) = nested_ext {
                 restore_nested_state_ext(&mut ckf, nested_ext)?;
+            }
+            if let Some(root_blk_ext) = root_blk_ext {
+                restore_root_blk_ext(&mut ckf, root_blk_ext)?;
             }
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
@@ -1274,6 +1366,14 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                 (false, None) => {}
             }
             let v = vkf.virtio_state();
+            v.validate_features(node_m.virtio_fast_path)
+                .with_context(|| {
+                    format!(
+                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) VirtIO features \
+                         disagree with manifest virtio_fast_path={}",
+                        node_m.name, node_m.virtio_fast_path
+                    )
+                })?;
             let v2_expected = node_m.virtio_devices && node_m.virtio_devices_v2;
             if !v2_expected {
                 if v.has_v2_devices() {
@@ -1299,6 +1399,15 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                     node_m.name,
                     v.blk.is_some(),
                     node_kf.disk.is_some()
+                );
+            }
+            if v.root_blk.is_some() != node_m.root_blk {
+                bail!(
+                    "cluster keyframe {kf_idx} node {node_idx} ({:?}) virtio-root-blk presence ({}) \
+                     disagrees with manifest root_blk ({})",
+                    node_m.name,
+                    v.root_blk.is_some(),
+                    node_m.root_blk
                 );
             }
         }
@@ -1816,9 +1925,57 @@ fn stop_when_str(s: StopWhen) -> &'static str {
     }
 }
 
-/// Resolves a node root path (directory, `.erofs`, or `.tar`) into a cached
-/// EROFS image in `home`, identical to `falsim run --root`.
-fn resolve_root_image(home: &Home, root: &Path) -> Result<(PathBuf, String)> {
+/// Resolves a node root path (directory, `.erofs`, `.ext4`/`.img`, `.tar`,
+/// block device, or `nbd+unix://` URI) into `(image_path, identity_hash, use_root_blk)`.
+///
+/// When `pinned_root_hash` is provided on an immutable image, block device, or
+/// `nbd+unix://` URI, Falsim uses that identity directly instead of reading
+/// every byte upfront so lazily-paged CladeFS snapshots never trigger a full
+/// download before boot.
+fn resolve_root_image(
+    home: &Home,
+    root: &Path,
+    pinned_root_hash: Option<&str>,
+) -> Result<(PathBuf, String, bool)> {
+    let pinned = pinned_root_hash
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if falsim_vmm::ro_block::is_nbd_unix_uri(root) {
+        let raw = root
+            .to_str()
+            .with_context(|| format!("non-UTF-8 NBD root URI {}", root.display()))?;
+        let _ = falsim_vmm::ro_block::parse_nbd_unix_uri(raw)?;
+        let hash = if let Some(h) = pinned {
+            h
+        } else {
+            let blk = falsim_vmm::ro_block::open_read_only_block(root)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"falsim-nbd-root-v1:");
+            hasher.update(raw.as_bytes());
+            hasher.update(b":");
+            hasher.update(&blk.len().to_le_bytes());
+            format!("nbd:{}", hasher.finalize().to_hex())
+        };
+        return Ok((root.to_path_buf(), hash, true));
+    }
+
+    if falsim_vmm::ro_block::is_block_device(root) {
+        let hash = if let Some(h) = pinned {
+            h
+        } else {
+            let blk = falsim_vmm::ro_block::open_read_only_block(root)?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"falsim-blk-root-v1:");
+            hasher.update(root.to_string_lossy().as_bytes());
+            hasher.update(b":");
+            hasher.update(&blk.len().to_le_bytes());
+            format!("blk:{}", hasher.finalize().to_hex())
+        };
+        return Ok((root.to_path_buf(), hash, true));
+    }
+
     if root.is_dir() {
         let key = crate::image::dir_key(root)?;
         let out = home.images().join(format!("dir-{}.erofs", &key[..32]));
@@ -1828,12 +1985,23 @@ fn resolve_root_image(home: &Home, root: &Path) -> Result<(PathBuf, String)> {
             crate::image::place(&tmp, &out)?;
         }
         let hash = crate::image::hash_file(&out)?;
-        return Ok((out, hash));
+        return Ok((out, hash, false));
     }
-    if root.extension().is_some_and(|e| e == "erofs") {
-        let hash = crate::image::hash_file(root)?;
-        return Ok((root.to_path_buf(), hash));
+
+    let is_erofs_ext = root.extension().is_some_and(|e| e == "erofs");
+    let detected = if is_erofs_ext {
+        Some(falsim_vmm::ro_block::RootFsKind::Erofs)
+    } else {
+        falsim_vmm::ro_block::detect_file_fs_magic(root)?
+    };
+    if detected.is_some() {
+        let hash = match pinned {
+            Some(h) => h,
+            None => crate::image::hash_file(root)?,
+        };
+        return Ok((root.to_path_buf(), hash, false));
     }
+
     let key = crate::image::hash_file(root)?;
     let out = home.images().join(format!("tar-{}.erofs", &key[..32]));
     if !out.exists() {
@@ -1842,7 +2010,7 @@ fn resolve_root_image(home: &Home, root: &Path) -> Result<(PathBuf, String)> {
         crate::image::place(&tmp, &out)?;
     }
     let hash = crate::image::hash_file(&out)?;
-    Ok((out, hash))
+    Ok((out, hash, false))
 }
 
 /// Resolves Nix installables or `/nix/store/...` paths into a cached EROFS
@@ -2266,7 +2434,7 @@ pub fn prepare_cluster(
             );
         }
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
-        let (image, image_hash, root_kind, nix_bins) = if has_oci {
+        let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
             let resolved = if let Some(cached) = oci_cache.get(&cache_key) {
                 cached.clone()
@@ -2299,20 +2467,22 @@ pub fn prepare_cluster(
                 Some(resolved.image_hash),
                 Root::Image,
                 Vec::new(),
+                false,
             )
         } else if !merged_pkgs.is_empty() {
             let (img, hash, bins) = resolve_nix_packages(home, &merged_pkgs, &mut nix_cache)?;
-            (Some(img), Some(hash), Root::Store, bins)
+            (Some(img), Some(hash), Root::Store, bins, false)
         } else if let Some(p) = &n.root {
-            let resolved = if p.is_absolute() {
+            let resolved = if falsim_vmm::ro_block::is_nbd_unix_uri(p) || p.is_absolute() {
                 p.clone()
             } else {
                 spec_dir.join(p)
             };
-            let (img, hash) = resolve_root_image(home, &resolved)?;
-            (Some(img), Some(hash), Root::Image, Vec::new())
+            let (img, hash, use_root_blk) =
+                resolve_root_image(home, &resolved, n.root_hash.as_deref())?;
+            (Some(img), Some(hash), Root::Image, Vec::new(), use_root_blk)
         } else {
-            (None, None, Root::Initramfs, Vec::new())
+            (None, None, Root::Initramfs, Vec::new(), false)
         };
         let user_env = parse_env_list(&n.env)?;
         let (argv, mut env, cwd, uid, gid) = if let Some(oci_cfg) = &oci_config {
@@ -2401,6 +2571,7 @@ pub fn prepare_cluster(
             } else {
                 None
             },
+            root_blk,
         };
 
         let (resolved_disk_image, disk_image_hash_bytes, disk_image_hash) = match &n.disk_image {
@@ -2465,6 +2636,8 @@ pub fn prepare_cluster(
         };
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
         let x86_nested_kvm = cfg!(target_arch = "x86_64") && n.nested_kvm;
+        let has_raw_unmounted_disk =
+            (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() == Some("");
         node_manifests.push(ClusterNodeManifest {
             name: n.name.clone(),
             ip: resolved_ips[idx].clone(),
@@ -2492,6 +2665,10 @@ pub fn prepare_cluster(
             virtio_devices: true,
             virtio_devices_v2: true,
             fast_cluster_exits: opts.clock == ClockSource::Exits,
+            virtio_fast_path: true,
+            fast_restart: opts.fast_restart.unwrap_or_else(fast_restart_enabled)
+                && !has_raw_unmounted_disk,
+            root_blk,
             spec,
         });
         let cfg = node_machine_config(
@@ -2633,6 +2810,15 @@ pub(crate) fn compute_cluster_id(
         if n.fast_cluster_exits {
             hasher.update(b"fast_cluster_exits=1");
         }
+        if n.virtio_fast_path {
+            hasher.update(b"virtio_fast_path=1");
+        }
+        if n.fast_restart {
+            hasher.update(b"fast_restart=1");
+        }
+        if n.root_blk {
+            hasher.update(b"root_blk=1");
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -2717,6 +2903,8 @@ fn node_machine_config(
     cfg.virtio_devices = n.virtio_devices;
     cfg.virtio_devices_v2 = n.virtio_devices_v2;
     cfg.fast_cluster_exits = n.fast_cluster_exits;
+    cfg.virtio_fast_path = n.virtio_fast_path;
+    cfg.fast_restart = n.fast_restart;
     Ok(cfg)
 }
 
@@ -3131,12 +3319,14 @@ impl ClusterRun {
         let mut cluster = self.open_cluster_at(home, from_ns)?;
 
         write_pcap_header(out)?;
+        let segment_tso4 = self.manifest.nodes.iter().any(|n| n.virtio_fast_path);
         let mut observer = PcapObserver {
             out,
             epoch_secs,
             from_ns,
             to_ns,
             filter,
+            segment_tso4,
             packets: 0,
             bytes: 0,
             error: None,
@@ -3801,6 +3991,11 @@ impl ClusterRun {
         } else {
             DirtyLog::On
         };
+        let excluded_counter_pages: Vec<Option<Range<usize>>> = cfg
+            .nodes
+            .iter()
+            .map(|n| falsim_vmm::coverage_counter_page_range_for_config(&n.config))
+            .collect::<Result<_>>()?;
         let mut cluster = Cluster::boot(cfg, dirty_log)?;
 
         let mut observer = ReplayObserver {
@@ -3844,6 +4039,7 @@ impl ClusterRun {
                     &mut recorded_mem,
                     &mut recorded_boots,
                     &ram_pages,
+                    &excluded_counter_pages,
                     ckf,
                 )?;
                 let should_compare = match compare {
@@ -3894,6 +4090,7 @@ impl ClusterRun {
                     &mut replayed_mem,
                     &mut replayed_boots,
                     &ram_pages,
+                    &excluded_counter_pages,
                     &actual,
                 )?;
                 if compare == CompareMachine::Every {
@@ -4736,6 +4933,7 @@ fn apply_cluster_keyframe_memory(
     memories: &mut [crate::keyframes::Memory],
     boots: &mut [u32],
     ram_pages: &[usize],
+    excluded_pages: &[Option<Range<usize>>],
     ckf: &ClusterKeyframe,
 ) -> Result<()> {
     for (i, nk) in ckf.nodes.iter().enumerate() {
@@ -4749,6 +4947,9 @@ fn apply_cluster_keyframe_memory(
                     boots[i] = nk.boot_count;
                 }
                 memories[i].apply(kf.parent, &kf.pages)?;
+                if let Some(Some(range)) = excluded_pages.get(i) {
+                    memories[i].clear_range(range.clone());
+                }
             }
             None => {
                 memories[i] = crate::keyframes::Memory::new(ram_pages[i]);
@@ -6621,6 +6822,7 @@ struct PcapObserver<'a> {
     from_ns: u64,
     to_ns: Option<u64>,
     filter: Option<(usize, [u8; 6])>,
+    segment_tso4: bool,
     packets: u64,
     bytes: u64,
     error: Option<anyhow::Error>,
@@ -6641,7 +6843,18 @@ impl ClusterObserver for PcapObserver<'_> {
                 return;
             }
         }
-        if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, frame) {
+        if self.segment_tso4
+            && let Some(segments) = falsim_vmm::virtio_net::segment_tso4_frame(frame)
+        {
+            for seg in segments {
+                if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, &seg) {
+                    self.error = Some(e.into());
+                    return;
+                }
+                self.packets += 1;
+                self.bytes += seg.len() as u64;
+            }
+        } else if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, frame) {
             self.error = Some(e.into());
         } else {
             self.packets += 1;
@@ -7086,6 +7299,7 @@ mod pcap_tests {
         .unwrap();
         let opts = ClusterRunOptions {
             epoch: Some(1_700_000_000),
+            fast_restart: Some(true),
             ..ClusterRunOptions::default()
         };
         let mut prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
@@ -7531,8 +7745,8 @@ mod keyframe_file_tests {
             .as_mut()
             .unwrap()
             .set_nested_state(Some(svm_blob.clone()));
-        let v13_bytes = encode_keyframe(&v13_kf).expect("encode v13");
-        let back_v13 = decode_keyframe(&v13_bytes).expect("decode v13");
+        let v13_bytes = encode_keyframe(&v13_kf).expect("encode v14 with nested");
+        let back_v13 = decode_keyframe(&v13_bytes).expect("decode v14 with nested");
         assert_eq!(
             back_v13.nodes[0]
                 .keyframe
@@ -7541,7 +7755,91 @@ mod keyframe_file_tests {
                 .nested_state(),
             Some(svm_blob.as_slice())
         );
-        decode_keyframe_live_assets(&v13_bytes).expect("gc accepts valid v13");
+        decode_keyframe_live_assets(&v13_bytes).expect("gc accepts valid v14");
+
+        // Legacy v13 file (without ClusterRootBlkExtension) still decodes in restore and GC.
+        let mut v13_legacy = CKF_MAGIC.to_vec();
+        v13_legacy.extend_from_slice(&CKF_VERSION_V13.to_le_bytes());
+        v13_legacy.extend_from_slice(&bincode::serialize(&v13_kf).expect("v13 body"));
+        v13_legacy.extend_from_slice(
+            &bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v13 carries"),
+        );
+        v13_legacy.extend_from_slice(&bincode::serialize(&None::<String>).expect("v13 sc"));
+        v13_legacy.extend_from_slice(
+            &bincode::serialize(&extract_virtio_ext(&v13_kf)).expect("v13 virtio"),
+        );
+        v13_legacy.extend_from_slice(
+            &bincode::serialize(&extract_branch_ext(&v13_kf).expect("v13 branch"))
+                .expect("v13 branch enc"),
+        );
+        v13_legacy.extend_from_slice(
+            &bincode::serialize(&extract_nested_state_ext(&v13_kf)).expect("v13 nested"),
+        );
+        let back_v13_legacy = decode_keyframe(&v13_legacy).expect("decode legacy v13");
+        assert!(
+            back_v13_legacy.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .virtio_state()
+                .root_blk
+                .is_none()
+        );
+        decode_keyframe_live_assets(&v13_legacy).expect("gc accepts valid legacy v13");
+
+        // Current v14 round-trips read-only root virtio-blk state and rejects
+        // writable-feature root_blk payloads in both restore and GC.
+        let mut v14_kf = v11_kf.clone();
+        let mut v14_virtio = v14_kf.nodes[0]
+            .keyframe
+            .as_ref()
+            .unwrap()
+            .virtio_state()
+            .clone();
+        v14_virtio.root_blk =
+            Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot());
+        v14_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .set_virtio_state(v14_virtio);
+        let v14_bytes = encode_keyframe(&v14_kf).expect("encode v14 root_blk");
+        let back_v14 = decode_keyframe(&v14_bytes).expect("decode v14 root_blk");
+        assert!(
+            back_v14.nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .virtio_state()
+                .root_blk
+                .is_some()
+        );
+        decode_keyframe_live_assets(&v14_bytes).expect("gc accepts valid v14 root_blk");
+
+        let mut bad_ro_snap =
+            falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot();
+        bad_ro_snap.status = 0x0f; // ACKNOWLEDGE | DRIVER | DRIVER_OK | FEATURES_OK
+        bad_ro_snap.driver_features = (1u64 << 32) | (1u64 << 9); // VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH
+        assert!(bad_ro_snap.validate_features_for(false, true).is_err());
+
+        // Structural root_blk corruption fails both decode_keyframe and GC.
+        bad_ro_snap.interrupt_status = 0x8000;
+        let mut bad_ro_kf = v14_kf.clone();
+        let mut bad_ro_virtio = bad_ro_kf.nodes[0]
+            .keyframe
+            .as_ref()
+            .unwrap()
+            .virtio_state()
+            .clone();
+        bad_ro_virtio.root_blk = Some(bad_ro_snap);
+        bad_ro_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .set_virtio_state(bad_ro_virtio);
+        let bad_ro_bytes = encode_keyframe(&bad_ro_kf).expect("encode bad root_blk");
+        assert!(decode_keyframe(&bad_ro_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&bad_ro_bytes).is_err());
 
         // Corrupt nested_state payloads fail both restore and GC: header size
         // mismatch, SVM > 4224, intermediate length, unknown flags, GUEST_MODE
@@ -7937,6 +8235,7 @@ mod keyframe_file_tests {
         .unwrap();
         let opts = ClusterRunOptions {
             epoch: Some(1_700_000_000),
+            fast_restart: Some(true),
             ..ClusterRunOptions::default()
         };
         let prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
@@ -7945,23 +8244,35 @@ mod keyframe_file_tests {
         legacy_nodes[0].virtio_devices = false;
         legacy_nodes[0].virtio_devices_v2 = false;
         legacy_nodes[0].fast_cluster_exits = false;
+        legacy_nodes[0].virtio_fast_path = false;
+        legacy_nodes[0].fast_restart = false;
         let mut cov_nodes = prepared.manifest.nodes.clone();
         cov_nodes[0].coverage = true;
         cov_nodes[0].virtio_devices = false;
         cov_nodes[0].virtio_devices_v2 = false;
         cov_nodes[0].fast_cluster_exits = false;
+        cov_nodes[0].virtio_fast_path = false;
+        cov_nodes[0].fast_restart = false;
         let mut virtio_v1_nodes = prepared.manifest.nodes.clone();
         virtio_v1_nodes[0].coverage = true;
         virtio_v1_nodes[0].virtio_devices = true;
         virtio_v1_nodes[0].virtio_devices_v2 = false;
         virtio_v1_nodes[0].fast_cluster_exits = false;
+        virtio_v1_nodes[0].virtio_fast_path = false;
+        virtio_v1_nodes[0].fast_restart = false;
         let mut virtio_nodes = prepared.manifest.nodes.clone();
         virtio_nodes[0].coverage = true;
         virtio_nodes[0].virtio_devices = true;
         virtio_nodes[0].virtio_devices_v2 = true;
         virtio_nodes[0].fast_cluster_exits = false;
+        virtio_nodes[0].virtio_fast_path = false;
+        virtio_nodes[0].fast_restart = false;
         let mut fast_exits_nodes = virtio_nodes.clone();
         fast_exits_nodes[0].fast_cluster_exits = true;
+        let mut virtio_fast_nodes = fast_exits_nodes.clone();
+        virtio_fast_nodes[0].virtio_fast_path = true;
+        let mut fast_restart_nodes = virtio_fast_nodes.clone();
+        fast_restart_nodes[0].fast_restart = true;
 
         let id_legacy = compute_cluster_id(
             &legacy_nodes,
@@ -7998,7 +8309,21 @@ mod keyframe_file_tests {
             prepared.manifest.max_virtual_ns,
             prepared.manifest.slice_ns,
         );
-        let mut nested_nodes = fast_exits_nodes.clone();
+        let id_virtio_fast = compute_cluster_id(
+            &virtio_fast_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let id_fast_restart = compute_cluster_id(
+            &fast_restart_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let mut nested_nodes = virtio_fast_nodes.clone();
         nested_nodes[0].nested_kvm = true;
         let id_legacy_nested = compute_cluster_id(
             &nested_nodes,
@@ -8027,7 +8352,25 @@ mod keyframe_file_tests {
             "fast_cluster_exits cluster must have distinct ID"
         );
         assert_ne!(
-            id_fast_exits, id_legacy_nested,
+            id_fast_exits, id_virtio_fast,
+            "virtio_fast_path cluster must have distinct ID"
+        );
+        assert_ne!(
+            id_virtio_fast, id_fast_restart,
+            "fast_restart cluster must have distinct ID"
+        );
+        assert_eq!(
+            falsim_vmm::checkpoint::PRE_MOUNT_CMDLINE_FLAG,
+            falsim_init::PRE_MOUNT_CMDLINE_FLAG,
+            "VMM and guest init must agree on pre-mount cmdline flag"
+        );
+        assert_eq!(
+            falsim_init::Mark::PreMount.to_string(),
+            "falsim-pre-mount",
+            "VMM pre-mount mark parser must match falsim-init Display"
+        );
+        assert_ne!(
+            id_virtio_fast, id_legacy_nested,
             "nested_kvm cluster must have distinct ID"
         );
         assert_ne!(
@@ -8067,7 +8410,17 @@ mod keyframe_file_tests {
                 .x86_nested_phys_bits,
             Some(falsim_vmm::X86_NESTED_PHYS_BITS)
         );
-        assert_eq!(id_fast_exits, prepared.id);
+        assert_eq!(id_fast_restart, prepared.id);
+        let cold_opts = ClusterRunOptions {
+            fast_restart: Some(false),
+            ..opts
+        };
+        let prepared_cold =
+            prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &cold_opts).unwrap();
+        assert_eq!(
+            id_virtio_fast, prepared_cold.id,
+            "cold-restart mode must preserve the legacy virtio_fast_path cluster ID"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8606,15 +8959,20 @@ mod keyframe_file_tests {
         let mut rec_boots = vec![0u32; 2];
         let mut act_boots = vec![0u32; 2];
 
-        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &rec_kf0).unwrap();
-        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &rec_kf0).unwrap();
+        let no_excl: Vec<Option<Range<usize>>> = vec![None, None];
+        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &no_excl, &rec_kf0)
+            .unwrap();
+        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &no_excl, &rec_kf0)
+            .unwrap();
         assert_eq!(
             compare_cluster_keyframe(&names, &rec_kf0, &rec_kf0, &rec_mem, &act_mem).unwrap(),
             None
         );
 
-        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &rec_kf1).unwrap();
-        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &rec_kf1).unwrap();
+        apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &no_excl, &rec_kf1)
+            .unwrap();
+        apply_cluster_keyframe_memory(&mut act_mem, &mut act_boots, &ram_pages, &no_excl, &rec_kf1)
+            .unwrap();
         assert_eq!(
             compare_cluster_keyframe(&names, &rec_kf1, &rec_kf1, &rec_mem, &act_mem).unwrap(),
             None
@@ -8625,12 +8983,19 @@ mod keyframe_file_tests {
         let mut bad_ram_boots = vec![0u32; 2];
         let mut bad_ram_kf = rec_kf1.clone();
         bad_ram_kf.nodes[0].keyframe.as_mut().unwrap().pages = vec![(2, h_a)];
-        apply_cluster_keyframe_memory(&mut bad_ram_mem, &mut bad_ram_boots, &ram_pages, &rec_kf0)
-            .unwrap();
         apply_cluster_keyframe_memory(
             &mut bad_ram_mem,
             &mut bad_ram_boots,
             &ram_pages,
+            &no_excl,
+            &rec_kf0,
+        )
+        .unwrap();
+        apply_cluster_keyframe_memory(
+            &mut bad_ram_mem,
+            &mut bad_ram_boots,
+            &ram_pages,
+            &no_excl,
             &bad_ram_kf,
         )
         .unwrap();
@@ -8639,6 +9004,68 @@ mod keyframe_file_tests {
                 .unwrap()
                 .expect("RAM diff must be detected");
         assert!(ram_diff.contains("node n0 guest RAM differs"), "{ram_diff}");
+
+        // 2b. Legacy recordings that stored SanCov counter pages must match new
+        // replays that omit them when the counter page range is excluded, while
+        // control pages right below the boundary still trigger diffs.
+        let mut legacy_rec_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut new_act_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut legacy_boots = vec![0u32; 2];
+        let mut new_boots = vec![0u32; 2];
+        let excl = vec![Some(32..64), None];
+        let mut legacy_kf = rec_kf0.clone();
+        legacy_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .pages
+            .push((40, h_c));
+        apply_cluster_keyframe_memory(
+            &mut legacy_rec_mem,
+            &mut legacy_boots,
+            &ram_pages,
+            &excl,
+            &legacy_kf,
+        )
+        .unwrap();
+        apply_cluster_keyframe_memory(
+            &mut new_act_mem,
+            &mut new_boots,
+            &ram_pages,
+            &excl,
+            &rec_kf0,
+        )
+        .unwrap();
+        assert_eq!(
+            compare_cluster_keyframe(&names, &legacy_kf, &rec_kf0, &legacy_rec_mem, &new_act_mem)
+                .unwrap(),
+            None,
+            "legacy stored SanCov counter pages must not cause replay diff"
+        );
+        // Page 31 (immediately below the excluded counter boundary) must still diff.
+        let mut ctrl_diff_kf = rec_kf0.clone();
+        ctrl_diff_kf.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .pages
+            .push((31, h_c));
+        let mut ctrl_mem = vec![Memory::new(64), Memory::new(64)];
+        let mut ctrl_boots = vec![0u32; 2];
+        apply_cluster_keyframe_memory(
+            &mut ctrl_mem,
+            &mut ctrl_boots,
+            &ram_pages,
+            &excl,
+            &ctrl_diff_kf,
+        )
+        .unwrap();
+        assert!(
+            compare_cluster_keyframe(&names, &ctrl_diff_kf, &rec_kf0, &ctrl_mem, &new_act_mem)
+                .unwrap()
+                .is_some(),
+            "coverage control pages below the counter split must remain compared"
+        );
 
         // 3. Negative control: virtual disk block hash difference on node 0 must fail.
         let mut bad_disk_kf = rec_kf1.clone();

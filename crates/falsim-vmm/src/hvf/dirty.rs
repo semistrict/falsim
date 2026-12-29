@@ -31,17 +31,32 @@ pub(crate) struct DirtyTracker {
     bits: Vec<u64>,
     /// Guest IPA host pages currently mapped `RWX` that must be re-protected to `RX`.
     unprotected: Vec<u64>,
+    /// Contiguous range of 16 KiB host pages excluded from write-protection
+    /// (the write-only SanCov edge counter arena), kept permanently `RWX`.
+    untracked: Option<std::ops::Range<usize>>,
     enabled: bool,
 }
 
 impl DirtyTracker {
-    pub(crate) fn new(ram_len: usize, enabled: bool) -> Self {
+    pub(crate) fn new(
+        ram_len: usize,
+        enabled: bool,
+        untracked_ipa: Option<std::ops::Range<u64>>,
+    ) -> Self {
         let host_pages = ram_len.div_ceil(HOST_PAGE_SIZE);
         let words = host_pages.div_ceil(WORD_BITS);
+        let untracked = untracked_ipa.and_then(|r| {
+            let start = r.start.checked_sub(RAM_BASE)? as usize;
+            let end = r.end.checked_sub(RAM_BASE)? as usize;
+            let first = start.div_ceil(HOST_PAGE_SIZE).min(host_pages);
+            let last = (end / HOST_PAGE_SIZE).min(host_pages);
+            (first < last).then_some(first..last)
+        });
         DirtyTracker {
             host_pages,
             bits: vec![0; words],
             unprotected: vec![0; words],
+            untracked,
             enabled,
         }
     }
@@ -50,17 +65,105 @@ impl DirtyTracker {
         self.enabled
     }
 
-    /// Write-protects all of guest RAM and clears the dirty bitmaps only after
+    /// Enables stage-2 write-protection dirty tracking on a VM that booted with
+    /// `DirtyLog::Off`. On partial `hv_vm_protect` failure, restores every
+    /// already-protected sub-range back to `RWX` and returns
+    /// `Err((cause, rollback_err))` so the caller can poison the machine if
+    /// rollback fails.
+    pub(crate) fn enable_and_arm_all(
+        &mut self,
+        vm: &HvfVm,
+    ) -> std::result::Result<(), (anyhow::Error, Option<anyhow::Error>)> {
+        if self.enabled {
+            return Ok(());
+        }
+        let rx = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        let mut protected: Vec<(u64, usize)> = Vec::with_capacity(2);
+        let apply_result: Result<()> = (|| {
+            if let Some(ref skip) = self.untracked {
+                if skip.start > 0 {
+                    let len = skip.start * HOST_PAGE_SIZE;
+                    vm.protect(RAM_BASE, len, rx)?;
+                    protected.push((RAM_BASE, len));
+                }
+                vm.protect(
+                    RAM_BASE + (skip.start * HOST_PAGE_SIZE) as u64,
+                    (skip.end - skip.start) * HOST_PAGE_SIZE,
+                    rwx,
+                )?;
+                if skip.end < self.host_pages {
+                    let ipa = RAM_BASE + (skip.end * HOST_PAGE_SIZE) as u64;
+                    let len = (self.host_pages - skip.end) * HOST_PAGE_SIZE;
+                    vm.protect(ipa, len, rx)?;
+                    protected.push((ipa, len));
+                }
+            } else {
+                let len = self.host_pages * HOST_PAGE_SIZE;
+                vm.protect(RAM_BASE, len, rx)?;
+                protected.push((RAM_BASE, len));
+            }
+            Ok(())
+        })();
+        if let Err(err) = apply_result {
+            let mut rollback_err: Option<anyhow::Error> = None;
+            for (ipa, len) in protected {
+                if let Err(re) = vm.protect(ipa, len, rwx)
+                    && rollback_err.is_none()
+                {
+                    rollback_err = Some(re);
+                }
+            }
+            return Err((err, rollback_err));
+        }
+        self.bits.fill(0);
+        self.unprotected.fill(0);
+        self.enabled = true;
+        Ok(())
+    }
+
+    /// Disables stage-2 write-protection dirty tracking and restores all guest
+    /// RAM (including any DAX alias window) to `RWX`.
+    pub(crate) fn disable_and_unprotect_all(&mut self, vm: &HvfVm) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        vm.protect(RAM_BASE, self.host_pages * HOST_PAGE_SIZE, rwx)?;
+        self.bits.fill(0);
+        self.unprotected.fill(0);
+        self.enabled = false;
+        Ok(())
+    }
+
+    /// Write-protects all tracked guest RAM (leaving any `untracked` SanCov
+    /// counter arena mapped `RWX`) and clears the dirty bitmaps only after
     /// `hv_vm_protect` succeeds.
     pub(crate) fn arm_all(&mut self, vm: &HvfVm) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        vm.protect(
-            RAM_BASE,
-            self.host_pages * HOST_PAGE_SIZE,
-            HV_MEMORY_READ | HV_MEMORY_EXEC,
-        )?;
+        let rx = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        if let Some(ref skip) = self.untracked {
+            if skip.start > 0 {
+                vm.protect(RAM_BASE, skip.start * HOST_PAGE_SIZE, rx)?;
+            }
+            vm.protect(
+                RAM_BASE + (skip.start * HOST_PAGE_SIZE) as u64,
+                (skip.end - skip.start) * HOST_PAGE_SIZE,
+                rwx,
+            )?;
+            if skip.end < self.host_pages {
+                vm.protect(
+                    RAM_BASE + (skip.end * HOST_PAGE_SIZE) as u64,
+                    (self.host_pages - skip.end) * HOST_PAGE_SIZE,
+                    rx,
+                )?;
+            }
+        } else {
+            vm.protect(RAM_BASE, self.host_pages * HOST_PAGE_SIZE, rx)?;
+        }
         self.bits.fill(0);
         self.unprotected.fill(0);
         Ok(())
@@ -99,9 +202,21 @@ impl DirtyTracker {
         if fault_page >= self.host_pages || backing_page >= self.host_pages {
             return Ok(false);
         }
+        let page_ipa = RAM_BASE + (fault_page * HOST_PAGE_SIZE) as u64;
+        if self
+            .untracked
+            .as_ref()
+            .is_some_and(|r| r.contains(&backing_page))
+        {
+            vm.protect(
+                page_ipa,
+                HOST_PAGE_SIZE,
+                HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
+            )?;
+            return Ok(true);
+        }
         self.bits[backing_page / WORD_BITS] |= 1 << (backing_page % WORD_BITS);
         self.unprotected[fault_page / WORD_BITS] |= 1 << (fault_page % WORD_BITS);
-        let page_ipa = RAM_BASE + (fault_page * HOST_PAGE_SIZE) as u64;
         vm.protect(
             page_ipa,
             HOST_PAGE_SIZE,
@@ -172,5 +287,77 @@ impl DirtyTracker {
             guest_pages.extend(first..last);
         }
         Ok(guest_pages)
+    }
+
+    /// Reads all currently dirty canonical backing pages (as 4 KiB guest page
+    /// numbers relative to `RAM_BASE`) WITHOUT re-protecting writable IPA pages
+    /// back to `RX` or clearing `bits`, so hot working-set pages do not fault
+    /// again on subsequent branches.
+    pub(crate) fn peek_dirty(&self, ram_len: usize) -> Vec<usize> {
+        let max_guest_pages = ram_len / PAGE_SIZE;
+        let mut guest_pages = Vec::new();
+        for (word_idx, &word) in self.bits.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let h = word_idx * WORD_BITS + bits.trailing_zeros() as usize;
+                if h < self.host_pages {
+                    let first = h * GUEST_PAGES_PER_HOST;
+                    let last = (first + GUEST_PAGES_PER_HOST).min(max_guest_pages);
+                    guest_pages.extend(first..last);
+                }
+                bits &= bits - 1;
+            }
+        }
+        guest_pages
+    }
+
+    /// Re-protects ONLY host pages whose 4 KiB guest pages are all contained in
+    /// `cold_guest_pages` back to `RX` and clears their dirty/unprotected bits.
+    /// Leaves hot host pages writable.
+    pub(crate) fn reprotect_cold_guest_pages(
+        &mut self,
+        vm: &HvfVm,
+        cold_guest_pages: &[usize],
+    ) -> Result<()> {
+        if !self.enabled || cold_guest_pages.is_empty() {
+            return Ok(());
+        }
+        // Count how many 4 KiB sub-pages of each 16 KiB host page are cold.
+        let mut counts: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+        for &g in cold_guest_pages {
+            let h = g / GUEST_PAGES_PER_HOST;
+            if h >= self.host_pages
+                || self.untracked.as_ref().is_some_and(|r| r.contains(&h))
+            {
+                continue;
+            }
+            *counts.entry(h).or_insert(0) += 1;
+        }
+        let cold_hosts: Vec<usize> = counts
+            .into_iter()
+            .filter_map(|(h, c)| {
+                let expected = GUEST_PAGES_PER_HOST as u8;
+                (c >= expected && (self.unprotected[h / WORD_BITS] & (1u64 << (h % WORD_BITS))) != 0)
+                    .then_some(h)
+            })
+            .collect();
+        let mut i = 0;
+        while i < cold_hosts.len() {
+            let start = cold_hosts[i];
+            let mut end = start + 1;
+            while i + 1 < cold_hosts.len() && cold_hosts[i + 1] == end {
+                i += 1;
+                end += 1;
+            }
+            let ipa = RAM_BASE + (start * HOST_PAGE_SIZE) as u64;
+            let len = (end - start) * HOST_PAGE_SIZE;
+            vm.protect(ipa, len, HV_MEMORY_READ | HV_MEMORY_EXEC)?;
+            for h in start..end {
+                self.unprotected[h / WORD_BITS] &= !(1u64 << (h % WORD_BITS));
+                self.bits[h / WORD_BITS] &= !(1u64 << (h % WORD_BITS));
+            }
+            i += 1;
+        }
+        Ok(())
     }
 }

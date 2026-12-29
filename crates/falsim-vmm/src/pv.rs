@@ -2,6 +2,8 @@
 //! arch/x86/kernel/cpu/falsim.c in guest/linux/falsim-guest.patch, and the
 //! two must agree on every constant here.
 
+/// outl: fast VirtIO queue notification (`(slot << 16) | queue_idx | sync_bit`).
+pub const PORT_VIRTIO_NOTIFY: u16 = 0x5d8;
 /// outl: guest physical address of a `falsim_blk_req` block I/O request.
 pub const PORT_BLK_REQ: u16 = 0x5dc;
 /// outl: guest physical address of a record.
@@ -340,9 +342,26 @@ pub const TRACE_FLAG_BUFFER_SWITCH: u32 = 1 << 0;
 /// after the guest unmasks IRQs, eliminating ARM64 `MSR DAIF` delivery jitter.
 pub const TRACE_FLAG_DEFERRED_IRQ: u32 = 1 << 1;
 
+/// Monitor-activated flag: route VirtIO queue kicks through
+/// [`PORT_VIRTIO_NOTIFY`] (or ARM64 `MMIO_VIRTIO_NOTIFY`), deliver VirtIO
+/// interrupts via `falsim_shared.virtio_isr[]` + [`PENDING_VIRTIO_FAST`] with
+/// zero MMIO status/ack exits, and allow synchronous IRQ-free `virtio-blk`
+/// completions.
+pub const TRACE_FLAG_FAST_VIRTIO: u32 = 1 << 2;
+
+/// Monitor-activated flag (exits-clock cluster mode): write clockevent deltas
+/// into `falsim_shared.timer_pending_delta/dirty` without taking `PORT_TIMER`
+/// VM exits; the monitor applies them on the next exit before advancing time.
+pub const TRACE_FLAG_SHARED_TIMER: u32 = 1 << 3;
+
+/// Monitor-activated flag (exits-clock cluster mode): buffer trace-only events
+/// (`FORK`, `EXIT`, `SIGNAL`, `OPEN`, `UNLINK`, `RENAME`, `READ_OPEN`,
+/// `CLOSE`) into `falsim_io_buf` (`FALSIM_IO_EVENT`) without `PORT_EMIT` exits.
+pub const TRACE_FLAG_BUFFER_EVENTS: u32 = 1 << 4;
+
 /// Monitor-activated flag (ARM64): enable software conditional-branch counting
 /// (`falsim-swcount`) for guest user-space processes.
-pub const TRACE_FLAG_SWCOUNT: u32 = 1 << 2;
+pub const TRACE_FLAG_SWCOUNT: u32 = 1 << 5;
 
 /// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
 /// understands `SHARED_CLOCK_STRIDE` and `TRACE_FLAG_BUFFER_SWITCH` (#3019).
@@ -352,14 +371,53 @@ pub const TRACE_CAP_BUFFER_SWITCH: u32 = 1 << 16;
 /// polls `HVC_IRQ_POLL` on IRQ unmask when `falsim_shared.pending != 0`.
 pub const TRACE_CAP_DEFERRED_IRQ: u32 = 1 << 17;
 
+/// Guest-advertised capability bit for [`TRACE_FLAG_FAST_VIRTIO`].
+pub const TRACE_CAP_FAST_VIRTIO: u32 = 1 << 18;
+
+/// Guest-advertised capability bit for [`TRACE_FLAG_SHARED_TIMER`].
+pub const TRACE_CAP_SHARED_TIMER: u32 = 1 << 19;
+
+/// Guest-advertised capability bit for [`TRACE_FLAG_BUFFER_EVENTS`].
+pub const TRACE_CAP_BUFFER_EVENTS: u32 = 1 << 20;
+
 /// Guest-advertised capability bit set before `PORT_SETUP` indicating the guest
 /// exposes `/dev/falsim-swcount` and `SHARED_SWCOUNT_BUF`.
-pub const TRACE_CAP_SWCOUNT: u32 = 1 << 18;
+pub const TRACE_CAP_SWCOUNT: u32 = 1 << 21;
 
 /// Bit set in `falsim_shared.pending` when one or more VirtIO GIC SPIs were
 /// deferred because the guest had `DAIF.I == 1`. Cleared by the monitor on
 /// `HVC_IRQ_POLL` right before asserting the pending VirtIO SPIs.
 pub const PENDING_VIRTIO: u32 = 1 << 8;
+
+/// Bit set in `falsim_shared.pending` when one or more slots in
+/// `falsim_shared.virtio_isr[]` have pending interrupt status bits.
+pub const PENDING_VIRTIO_FAST: u32 = 1 << 9;
+
+/// Wave 2 shared-page timer and fast VirtIO ISR offsets.
+pub const SHARED_TIMER_PENDING_DELTA: u64 = SHARED_TRACE_FLAGS + 4;
+pub const SHARED_TIMER_PENDING_DIRTY: u64 = SHARED_TIMER_PENDING_DELTA + 8;
+pub const SHARED_VIRTIO_ISR_MASK: u64 = SHARED_TIMER_PENDING_DIRTY + 4;
+pub const SHARED_VIRTIO_ISR: u64 = SHARED_VIRTIO_ISR_MASK + 4;
+
+/// Number of VirtIO fast-path slots in `falsim_shared.virtio_isr`.
+pub const VIRTIO_MAX_SLOTS: usize = 16;
+
+/// Canonical VirtIO-MMIO slot numbers shared across x86_64 and ARM64.
+pub const VIRTIO_SLOT_FS: u32 = 0;
+pub const VIRTIO_SLOT_VSOCK: u32 = 1;
+pub const VIRTIO_SLOT_NET: u32 = 2;
+pub const VIRTIO_SLOT_GPU: u32 = 3;
+pub const VIRTIO_SLOT_INPUT_PTR: u32 = 4;
+pub const VIRTIO_SLOT_INPUT_KBD: u32 = 5;
+pub const VIRTIO_SLOT_BLK: u32 = 6;
+pub const VIRTIO_SLOT_CONSOLE: u32 = 7;
+pub const VIRTIO_SLOT_RNG: u32 = 8;
+pub const VIRTIO_SLOT_ROOT_BLK: u32 = 9;
+
+/// Flag bit in [`PORT_VIRTIO_NOTIFY`] indicating the guest will poll and
+/// complete the used ring synchronously right after the notify returns, so
+/// the device should suppress `INT_VRING` / IRQ delivery for this kick.
+pub const VIRTIO_NOTIFY_SYNC: u32 = 1 << 31;
 
 /// Consecutive identical `clock_gettime()` / `RDTSC` reads allowed without a
 /// `PORT_CLOCK` VM exit in exits-clock cluster mode. Guarantees monotonic
@@ -369,7 +427,7 @@ pub const CLUSTER_EXITS_CLOCK_STRIDE: u32 = 64;
 /// Guest physical address of the 4 KiB `struct falsim_swcount_page` shared
 /// between `falsim-swcount` (EL0) and the VMM, written by the guest kernel
 /// before `PORT_SETUP` (0 on kernels without swcount support).
-pub const SHARED_SWCOUNT_BUF: u64 = SHARED_TRACE_FLAGS + 4;
+pub const SHARED_SWCOUNT_BUF: u64 = SHARED_VIRTIO_ISR + (VIRTIO_MAX_SLOTS as u64) * 4;
 
 /// Field offsets inside the 4 KiB `falsim_swcount_page`.
 pub const SWCOUNT_RETIRED: u64 = 0;
@@ -381,7 +439,11 @@ pub const SWCOUNT_FLAG_ACTIVE: u64 = 1;
 
 const _: () = assert!(SHARED_CLOCK_STRIDE == 3664);
 const _: () = assert!(SHARED_TRACE_FLAGS == 3668);
-const _: () = assert!(SHARED_SWCOUNT_BUF == 3672 && SHARED_SWCOUNT_BUF.is_multiple_of(8));
+const _: () = assert!(SHARED_TIMER_PENDING_DELTA == 3672 && SHARED_TIMER_PENDING_DELTA.is_multiple_of(8));
+const _: () = assert!(SHARED_TIMER_PENDING_DIRTY == 3680);
+const _: () = assert!(SHARED_VIRTIO_ISR_MASK == 3684);
+const _: () = assert!(SHARED_VIRTIO_ISR == 3688 && SHARED_VIRTIO_ISR.is_multiple_of(8));
+const _: () = assert!(SHARED_SWCOUNT_BUF == 3752 && SHARED_SWCOUNT_BUF.is_multiple_of(8));
 const _: () = assert!(SHARED_SWCOUNT_BUF + 8 <= crate::layout::PAGE_SIZE as u64);
 
 /// Whether a guest kernel that names interface `version` is one this

@@ -23,7 +23,7 @@
 //! - Cluster keyframes capturing all nodes + the virtual switch state for
 //!   causally-exact seeking, node inspection, and cluster forking.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc::SyncSender;
@@ -337,6 +337,8 @@ struct NodeMeta {
     now: u64,
     is_idle: bool,
     net_rx_pending: bool,
+    net_rx_ready: bool,
+    net_accepts_tso4: bool,
     timer_deadline: Option<u64>,
     stopped: Option<Stop>,
     can_restore_in_place: bool,
@@ -349,6 +351,8 @@ impl NodeMeta {
             now: m.now(),
             is_idle: m.is_idle(),
             net_rx_pending: m.net_rx_pending(),
+            net_rx_ready: m.net_rx_ready(),
+            net_accepts_tso4: m.net_accepts_tso4(),
             timer_deadline: m.timer_deadline(),
             stopped: m.stopped(),
             can_restore_in_place: m.can_restore_in_place(),
@@ -995,6 +999,8 @@ enum WorkerReq {
     CommitStagedDisk,
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
+    EnableDirtyLog,
+    DisableDirtyLog,
     Checkpoint,
     RollbackCheckpoint {
         id: Option<CheckpointId>,
@@ -1035,6 +1041,45 @@ enum WorkerReq {
     RamHash,
     #[cfg(not(target_os = "macos"))]
     TakeMachine,
+    #[cfg(not(target_os = "macos"))]
+    PrewarmRestartTemplate {
+        template_config: Box<Config>,
+        deadline: Option<Instant>,
+    },
+    #[cfg(not(target_os = "macos"))]
+    FastRestart {
+        template_config: Box<Config>,
+        boot_ns: u64,
+        initial_local: u64,
+        reboot_seed: [u8; 32],
+        schedule: falsim_trace::schedule::Schedule,
+        buggify: BuggifyConfig,
+        edge_pause_ppm: u32,
+        edge_pause_adaptive: bool,
+        coverage_carry: Option<Box<Coverage>>,
+        deadline: Option<Instant>,
+        vm_gen: u64,
+    },
+    #[cfg(target_os = "macos")]
+    InitPreMountTemplate {
+        config: Box<Config>,
+        disk_capacity_bytes: Option<u64>,
+        wall_timeout_ms: Option<u64>,
+    },
+    #[cfg(target_os = "macos")]
+    FastRestart {
+        cp: CheckpointId,
+        target_local_now: u64,
+        seed: [u8; 32],
+        schedule: falsim_trace::schedule::Schedule,
+        coverage_enabled: bool,
+        buggify: BuggifyConfig,
+        edge_pause_ppm: u32,
+        edge_pause_adaptive: bool,
+        coverage_carry: Option<Box<Coverage>>,
+        clear_disk: bool,
+        vm_gen: u64,
+    },
     Crash,
     /// Drops the live/parked VM without triggering `disk.on_power_loss()` (used
     /// during Phase 3 of snapshot restore when transitioning to a crashed target).
@@ -1044,6 +1089,10 @@ enum WorkerReq {
 }
 
 type FramebufferFrame = (crate::FramebufferInfo, Vec<u8>);
+#[cfg(not(target_os = "macos"))]
+type TakenMachine = (Machine, BTreeMap<u64, DiskCheckpoint>, Option<ActiveTemplateMeta>);
+type FastRestartedNode = (NodeMeta, u64, Option<Box<Coverage>>);
+type CheckedOutTemplate = (Box<Machine>, u64, Option<Box<Coverage>>);
 
 enum WorkerResp {
     Meta(Result<NodeMeta>),
@@ -1071,7 +1120,13 @@ enum WorkerResp {
     ResultUnit(Result<()>),
     ResultBool(Result<bool>),
     #[cfg(not(target_os = "macos"))]
-    Machine(Option<Box<(Machine, BTreeMap<u64, DiskCheckpoint>)>>),
+    Machine(Option<Box<TakenMachine>>),
+    #[cfg(not(target_os = "macos"))]
+    FastRestarted(Result<Option<FastRestartedNode>>),
+    #[cfg(target_os = "macos")]
+    PreMountTemplate(Result<TemplateBootWire>),
+    #[cfg(target_os = "macos")]
+    FastRestarted(Result<(NodeMeta, Option<Box<Coverage>>)>),
     Crashed(Result<(u64, Option<crate::disk::PowerLossOutcome>)>),
 }
 
@@ -1185,6 +1240,374 @@ impl NodeWorker {
     }
 }
 
+/// Metadata identifying a pre-mount template VM's private checkpoint, captured
+/// local virtual clock, and probed disk geometry (`None` = no disk attached).
+#[derive(Clone, Copy, Debug)]
+struct ActiveTemplateMeta {
+    cp: CheckpointId,
+    template_now: u64,
+    disk_cap: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum TemplateBootWire {
+    Ready(CheckpointId, u64),
+    Unsupported,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimedFaultStep {
+    None,
+    Fired,
+    TimedOut,
+}
+
+fn is_template_boot_timeout(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<crate::checkpoint::TemplateBootTimedOut>())
+}
+
+/// Applies BUGGIFY settings, edge-pause controls, and carried coverage probe
+/// sites onto a candidate fast-restarted `Machine` BEFORE the candidate VM is
+/// published as live, keeping fast crash-restart strictly stage-then-commit.
+fn apply_post_restart_coverage_state(
+    m: &mut Machine,
+    coverage_enabled: bool,
+    buggify: &BuggifyConfig,
+    edge_pause_ppm: u32,
+    edge_pause_adaptive: bool,
+    coverage_carry: Option<&Coverage>,
+) -> Result<Option<Box<Coverage>>> {
+    if coverage_enabled {
+        m.write_coverage_region(crate::coverage::HDR_BUGGIFY_ENABLED, &buggify.encode())?;
+        if edge_pause_ppm > 0 || edge_pause_adaptive {
+            let clamped = edge_pause_ppm.min(1_000_000);
+            let mode: u32 = u32::from(edge_pause_adaptive);
+            m.write_coverage_region(
+                crate::coverage::HDR_EDGE_PAUSE_PPM,
+                &clamped.to_le_bytes(),
+            )?;
+            m.write_coverage_region(
+                crate::coverage::HDR_EDGE_PAUSE_MODE,
+                &mode.to_le_bytes(),
+            )?;
+        }
+    }
+    let mut updated_carry = None;
+    if let Some(carry) = coverage_carry
+        && let Some(mut region) = m.read_coverage_region()?
+    {
+        let mut next_carry = carry.clone();
+        if crate::coverage::seed_probe_sites(&mut region, &mut next_carry) {
+            let names_used = u32::from_le_bytes(
+                region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4]
+                    .try_into()
+                    .expect("four bytes"),
+            ) as usize;
+            let sites_end = (crate::coverage::NAMES_OFFSET + names_used)
+                .min(crate::coverage::EVENTS_OFFSET);
+            if coverage_enabled {
+                m.write_coverage_region(
+                    crate::coverage::HDR_NAMES_USED,
+                    &region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4],
+                )?;
+                m.write_coverage_region(
+                    crate::coverage::SITES_OFFSET,
+                    &region[crate::coverage::SITES_OFFSET..sites_end],
+                )?;
+            }
+            updated_carry = Some(Box::new(next_carry));
+        }
+    }
+    Ok(updated_carry)
+}
+
+/// Reusable per-node post-boot pre-mount checkpointed VM for fast
+/// crash-restarts (`FaultKind::Restart`). Built lazily on the first restart
+/// from immutable boot-1 [`Config`] and parked back here on crash or rewind so
+/// subsequent restarts reuse the same KVM VM and guest RAM mapping in place
+/// without `mmap`/`munmap` or cold Linux boot.
+enum RestartTemplate {
+    Uninit,
+    Ready {
+        parked: Option<Box<Machine>>,
+        cp: CheckpointId,
+        template_now: u64,
+        disk_cap: Option<u64>,
+        active_vm_gen: Option<u64>,
+    },
+    Unsupported,
+}
+
+impl RestartTemplate {
+    fn new(enabled: bool) -> Self {
+        if enabled {
+            Self::Uninit
+        } else {
+            Self::Unsupported
+        }
+    }
+
+    fn clear_active(&mut self, vm_gen: u64) {
+        if let Self::Ready { active_vm_gen, .. } = self
+            && *active_vm_gen == Some(vm_gen)
+        {
+            *active_vm_gen = None;
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn take_active_meta(&mut self, vm_gen: u64) -> Option<ActiveTemplateMeta> {
+        if let Self::Ready {
+            cp,
+            template_now,
+            disk_cap,
+            active_vm_gen,
+            ..
+        } = self
+            && *active_vm_gen == Some(vm_gen)
+        {
+            *active_vm_gen = None;
+            return Some(ActiveTemplateMeta {
+                cp: *cp,
+                template_now: *template_now,
+                disk_cap: *disk_cap,
+            });
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drop_parked(&mut self) {
+        if let Self::Ready { parked, .. } = self {
+            drop(parked.take());
+        }
+    }
+
+    /// Reclaims `m` into the reusable template slot when it is our active
+    /// template VM with no external checkpoints; otherwise parks it into
+    /// `parked_machines` if it still holds checkpoints, or drops it.
+    fn reclaim_or_park(
+        &mut self,
+        vm_gen: u64,
+        mut m: Box<Machine>,
+        parked_machines: &mut BTreeMap<u64, Box<Machine>>,
+        parked_restart_gens: &mut HashSet<u64>,
+    ) {
+        if let Self::Ready {
+            parked,
+            active_vm_gen,
+            ..
+        } = self
+            && *active_vm_gen == Some(vm_gen)
+        {
+            *active_vm_gen = None;
+            if m.live_checkpoint_count().0 <= 1 {
+                m.detach_disk_keep_virtio_blk();
+                *parked = Some(m);
+            } else {
+                parked_restart_gens.insert(vm_gen);
+                parked_machines.insert(vm_gen, m);
+            }
+            return;
+        }
+        if m.has_checkpoints() {
+            parked_machines.insert(vm_gen, m);
+        }
+    }
+
+    /// Reclaims a parked template VM once its last external checkpoint is
+    /// released (if the parked template slot is currently empty).
+    fn reclaim_released_parked(&mut self, mut m: Box<Machine>) {
+        if let Self::Ready {
+            parked: slot @ None,
+            ..
+        } = self
+        {
+            m.detach_disk_keep_virtio_blk();
+            *slot = Some(m);
+        }
+    }
+
+    /// Pre-warms a reusable parked pre-mount template VM if one is not already
+    /// parked for `disk_cap`, without mutating any live VM, disk, or switch
+    /// state. Returns `Ok(true)` when ready (or disabled/unsupported), or
+    /// `Ok(false)` when `deadline` expired before the template finished booting.
+    fn prewarm(
+        &mut self,
+        template_cfg: &Config,
+        disk_cap: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        if !template_cfg.fast_restart {
+            *self = Self::Unsupported;
+            return Ok(true);
+        }
+        if matches!(self, Self::Unsupported) {
+            return Ok(true);
+        }
+        if let Self::Ready {
+            disk_cap: cached_cap,
+            ..
+        } = self
+            && *cached_cap != disk_cap
+        {
+            *self = Self::Uninit;
+        }
+        if matches!(self, Self::Ready { parked: Some(_), .. }) {
+            return Ok(true);
+        }
+        match Machine::boot_pre_mount_template(template_cfg, disk_cap, deadline)? {
+            crate::checkpoint::TemplateBootOutcome::Ready(m, cp, template_now) => {
+                let prev_active = match self {
+                    Self::Ready { active_vm_gen, .. } => *active_vm_gen,
+                    _ => None,
+                };
+                *self = Self::Ready {
+                    parked: Some(m),
+                    cp,
+                    template_now,
+                    disk_cap,
+                    active_vm_gen: prev_active,
+                };
+                Ok(true)
+            }
+            crate::checkpoint::TemplateBootOutcome::Unsupported => {
+                *self = Self::Unsupported;
+                Ok(true)
+            }
+            crate::checkpoint::TemplateBootOutcome::TimedOut => Ok(false),
+        }
+    }
+
+    /// Checks out the pre-mount template VM (building it lazily on first use),
+    /// rewinds it in place to its pre-mount checkpoint, attaches `disk`,
+    /// advances virtual time to `template_now + boot_ns + initial_local`,
+    /// reseeds RNG from `reboot_seed`, and stages BUGGIFY/edge-pause/coverage
+    /// state before publishing. Returns `Ok(None)` when fast restart is
+    /// disabled or unsupported by the guest `initrd`.
+    #[allow(clippy::too_many_arguments, reason = "fast-restart staging parameters")]
+    fn checkout_and_rewind(
+        &mut self,
+        template_cfg: &Config,
+        disk: &Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
+        boot_ns: u64,
+        initial_local: u64,
+        reboot_seed: &[u8; 32],
+        schedule: falsim_trace::schedule::Schedule,
+        buggify: &BuggifyConfig,
+        edge_pause_ppm: u32,
+        edge_pause_adaptive: bool,
+        coverage_carry: Option<&Coverage>,
+        deadline: Option<Instant>,
+        new_vm_gen: u64,
+    ) -> Result<Option<CheckedOutTemplate>> {
+        if !template_cfg.fast_restart {
+            *self = Self::Unsupported;
+            return Ok(None);
+        }
+        if matches!(self, Self::Unsupported) {
+            return Ok(None);
+        }
+        let disk_cap = disk
+            .as_ref()
+            .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+        if let Self::Ready {
+            disk_cap: cached_cap,
+            ..
+        } = self
+            && *cached_cap != disk_cap
+        {
+            // Restored or changed disk presence/geometry invalidates the cached
+            // template so the guest kernel probes the new geometry cleanly.
+            *self = Self::Uninit;
+        }
+        if matches!(self, Self::Uninit) {
+            match Machine::boot_pre_mount_template(template_cfg, disk_cap, deadline)? {
+                crate::checkpoint::TemplateBootOutcome::Ready(m, cp, template_now) => {
+                    *self = Self::Ready {
+                        parked: Some(m),
+                        cp,
+                        template_now,
+                        disk_cap,
+                        active_vm_gen: None,
+                    };
+                }
+                crate::checkpoint::TemplateBootOutcome::Unsupported => {
+                    *self = Self::Unsupported;
+                    return Ok(None);
+                }
+                crate::checkpoint::TemplateBootOutcome::TimedOut => {
+                    return Err(anyhow::Error::new(crate::checkpoint::TemplateBootTimedOut));
+                }
+            }
+        }
+        let Self::Ready {
+            parked,
+            cp,
+            template_now,
+            disk_cap: cached_cap,
+            active_vm_gen,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut m = match parked.take() {
+            Some(m) => m,
+            None => match Machine::boot_pre_mount_template(template_cfg, disk_cap, deadline)? {
+                crate::checkpoint::TemplateBootOutcome::Ready(new_m, new_cp, new_now) => {
+                    *cp = new_cp;
+                    *template_now = new_now;
+                    *cached_cap = disk_cap;
+                    new_m
+                }
+                crate::checkpoint::TemplateBootOutcome::Unsupported => {
+                    *self = Self::Unsupported;
+                    return Ok(None);
+                }
+                crate::checkpoint::TemplateBootOutcome::TimedOut => {
+                    return Err(anyhow::Error::new(crate::checkpoint::TemplateBootTimedOut));
+                }
+            },
+        };
+        let cp_id = *cp;
+        let target_local = template_now
+            .saturating_add(boot_ns)
+            .saturating_add(initial_local);
+        let prep_res: Result<Option<Box<Coverage>>> = (|| {
+            let _ = m.rewind_local(cp_id)?;
+            if let Some(d) = disk {
+                m.set_disk(d.clone());
+            } else {
+                m.detach_disk_keep_virtio_blk();
+            }
+            m.prepare_fast_restart(target_local, reboot_seed, schedule)?;
+            apply_post_restart_coverage_state(
+                &mut m,
+                template_cfg.coverage,
+                buggify,
+                edge_pause_ppm,
+                edge_pause_adaptive,
+                coverage_carry,
+            )
+        })();
+        let updated_carry = match prep_res {
+            Ok(c) => c,
+            Err(err) => {
+                if m.check_not_poisoned().is_ok() {
+                    m.detach_disk_keep_virtio_blk();
+                    *parked = Some(m);
+                }
+                return Err(err);
+            }
+        };
+        *active_vm_gen = Some(new_vm_gen);
+        Ok(Some((m, target_local, updated_carry)))
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn worker_loop(
     req_rx: Receiver<WorkerReq>,
@@ -1193,7 +1616,9 @@ fn worker_loop(
 ) {
     let mut machine: Option<Machine> = None;
     let mut current_vm_gen: u64 = 0;
-    let mut parked_machines: BTreeMap<u64, Machine> = BTreeMap::new();
+    let mut parked_machines: BTreeMap<u64, Box<Machine>> = BTreeMap::new();
+    let mut parked_restart_gens: HashSet<u64> = HashSet::new();
+    let mut restart_template = RestartTemplate::Uninit;
     let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
     let mut disk_checkpoints: BTreeMap<u64, DiskCheckpoint> = BTreeMap::new();
     let mut next_disk_cp_id: u64 = 0;
@@ -1239,16 +1664,79 @@ fn worker_loop(
                     if let Ok(mut g) = shared_intr.lock() {
                         g.set_interrupter(Some(m.interrupter()));
                     }
-                    if let Some(prev) = machine.take()
-                        && prev.has_checkpoints()
-                    {
-                        parked_machines.insert(current_vm_gen, prev);
+                    if let Some(prev) = machine.take() {
+                        restart_template.reclaim_or_park(
+                            current_vm_gen,
+                            Box::new(prev),
+                            &mut parked_machines,
+                            &mut parked_restart_gens,
+                        );
                     }
                     machine = Some(m);
                     current_vm_gen = vm_gen;
                     Ok(meta)
                 })();
                 WorkerResp::Meta(res)
+            }
+            WorkerReq::PrewarmRestartTemplate {
+                template_config,
+                deadline,
+            } => {
+                let disk_cap = disk
+                    .as_ref()
+                    .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+                let res = restart_template.prewarm(&template_config, disk_cap, deadline);
+                WorkerResp::ResultBool(res)
+            }
+            WorkerReq::FastRestart {
+                template_config,
+                boot_ns,
+                initial_local,
+                reboot_seed,
+                schedule,
+                buggify,
+                edge_pause_ppm,
+                edge_pause_adaptive,
+                coverage_carry,
+                deadline,
+                vm_gen,
+            } => {
+                let res = (|| -> Result<Option<FastRestartedNode>> {
+                    let Some((m, restart_local, updated_carry)) = restart_template
+                        .checkout_and_rewind(
+                            &template_config,
+                            &disk,
+                            boot_ns,
+                            initial_local,
+                            &reboot_seed,
+                            schedule,
+                            &buggify,
+                            edge_pause_ppm,
+                            edge_pause_adaptive,
+                            coverage_carry.as_deref(),
+                            deadline,
+                            vm_gen,
+                        )?
+                    else {
+                        return Ok(None);
+                    };
+                    let meta = NodeMeta::from_machine(&m);
+                    if let Ok(mut g) = shared_intr.lock() {
+                        g.set_interrupter(Some(m.interrupter()));
+                    }
+                    if let Some(prev) = machine.take() {
+                        restart_template.reclaim_or_park(
+                            current_vm_gen,
+                            Box::new(prev),
+                            &mut parked_machines,
+                            &mut parked_restart_gens,
+                        );
+                    }
+                    machine = Some(*m);
+                    current_vm_gen = vm_gen;
+                    Ok(Some((meta, restart_local, updated_carry)))
+                })();
+                WorkerResp::FastRestarted(res)
             }
             WorkerReq::Attach {
                 machine: m,
@@ -1305,7 +1793,16 @@ fn worker_loop(
                             g.set_interrupter(Some(m.interrupter()));
                         }
                         let meta = NodeMeta::from_machine(&m);
+                        if let Some(prev) = machine.take() {
+                            restart_template.reclaim_or_park(
+                                current_vm_gen,
+                                Box::new(prev),
+                                &mut parked_machines,
+                                &mut parked_restart_gens,
+                            );
+                        }
                         parked_machines.clear();
+                        parked_restart_gens.clear();
                         machine = Some(m);
                         current_vm_gen = vm_gen;
                         Ok(meta)
@@ -1382,6 +1879,7 @@ fn worker_loop(
             WorkerReq::ClearInPlaceRollback => {
                 in_place_rollback = None;
                 parked_machines.clear();
+                parked_restart_gens.clear();
                 WorkerResp::Unit
             }
             WorkerReq::RunSlice {
@@ -1525,19 +2023,26 @@ fn worker_loop(
             }
             WorkerReq::KeyframeDirect { parent, store_path } => {
                 let res = match machine.as_mut() {
-                    Some(m) => store_cache.open(&store_path).and_then(|store| {
-                        let mut sp = StoreMutPages(store);
-                        let kf = m.stage_keyframe(&mut sp, parent)?;
-                        sp.0.sync()?;
-                        Ok(Some(kf))
-                    }),
+                    Some(m) => {
+                        m.enable_dirty_log().and_then(|()| {
+                            store_cache.open(&store_path).and_then(|store| {
+                                let mut sp = StoreMutPages(store);
+                                let kf = m.stage_keyframe(&mut sp, parent)?;
+                                sp.0.sync()?;
+                                Ok(Some(kf))
+                            })
+                        })
+                    }
                     None => Ok(None),
                 };
                 WorkerResp::Keyframe(Box::new(res))
             }
             WorkerReq::PrepareKeyframe { parent } => {
                 let res = match machine.as_mut() {
-                    Some(m) => m.prepare_keyframe(parent).map(Some),
+                    Some(m) => m
+                        .enable_dirty_log()
+                        .and_then(|()| m.prepare_keyframe(parent))
+                        .map(Some),
                     None => Ok(None),
                 };
                 WorkerResp::PreparedKeyframe(Box::new(res))
@@ -1626,10 +2131,27 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::EnableDirtyLog => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.enable_dirty_log_transition(),
+                    None => Ok(false),
+                };
+                WorkerResp::ResultBool(res)
+            }
+            WorkerReq::DisableDirtyLog => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.disable_dirty_log(),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::Checkpoint => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
-                        Some(m) => Some(m.checkpoint()?),
+                        Some(m) => {
+                            m.enable_dirty_log()?;
+                            Some(m.checkpoint()?)
+                        }
                         None => None,
                     };
                     let dcp = match &disk {
@@ -1699,8 +2221,16 @@ fn worker_loop(
                             m.release_checkpoint(cp_id)?;
                         } else if let Some(parked) = parked_machines.get_mut(&vm_gen) {
                             parked.release_parked_checkpoint(cp_id)?;
-                            if !parked.has_checkpoints() {
-                                parked_machines.remove(&vm_gen);
+                            let is_restart_vm = parked_restart_gens.contains(&vm_gen);
+                            if (is_restart_vm && parked.live_checkpoint_count().0 <= 1)
+                                || !parked.has_checkpoints()
+                            {
+                                parked_restart_gens.remove(&vm_gen);
+                                if let Some(removed) = parked_machines.remove(&vm_gen)
+                                    && is_restart_vm
+                                {
+                                    restart_template.reclaim_released_parked(removed);
+                                }
                             }
                         }
                     }
@@ -1809,12 +2339,15 @@ fn worker_loop(
                                 if let Ok(mut g) = shared_intr.lock() {
                                     g.set_interrupter(None);
                                 }
-                                if let Some(prev) = machine.take()
-                                    && prev.has_checkpoints()
-                                {
-                                    parked_machines.insert(current_vm_gen, prev);
+                                if let Some(prev) = machine.take() {
+                                    restart_template.reclaim_or_park(
+                                        current_vm_gen,
+                                        Box::new(prev),
+                                        &mut parked_machines,
+                                        &mut parked_restart_gens,
+                                    );
                                 }
-                                machine = Some(parked);
+                                machine = Some(*parked);
                                 current_vm_gen = vm_gen;
                             }
                             let m = machine.as_mut().expect("active machine installed");
@@ -1833,10 +2366,13 @@ fn worker_loop(
                             if let Ok(mut g) = shared_intr.lock() {
                                 g.set_interrupter(None);
                             }
-                            if let Some(m) = machine.take()
-                                && m.has_checkpoints()
-                            {
-                                parked_machines.insert(current_vm_gen, m);
+                            if let Some(m) = machine.take() {
+                                restart_template.reclaim_or_park(
+                                    current_vm_gen,
+                                    Box::new(m),
+                                    &mut parked_machines,
+                                    &mut parked_restart_gens,
+                                );
                             }
                             current_vm_gen = vm_gen;
                             (None, 0)
@@ -1884,11 +2420,13 @@ fn worker_loop(
                 if let Ok(mut g) = shared_intr.lock() {
                     g.set_interrupter(None);
                 }
+                let active_tpl = restart_template.take_active_meta(current_vm_gen);
                 parked_machines.clear();
+                parked_restart_gens.clear();
                 let cps = std::mem::take(&mut disk_checkpoints);
                 let taken = machine.take().map(|mut m| {
                     m.release_counters();
-                    Box::new((m, cps))
+                    Box::new((m, cps, active_tpl))
                 });
                 WorkerResp::Machine(taken)
             }
@@ -1908,9 +2446,12 @@ fn worker_loop(
                     let steps = match machine.take() {
                         Some(m) => {
                             let s = m.step();
-                            if m.has_checkpoints() {
-                                parked_machines.insert(current_vm_gen, m);
-                            }
+                            restart_template.reclaim_or_park(
+                                current_vm_gen,
+                                Box::new(m),
+                                &mut parked_machines,
+                                &mut parked_restart_gens,
+                            );
                             s
                         }
                         None => 0,
@@ -1923,8 +2464,16 @@ fn worker_loop(
                 if let Ok(mut g) = shared_intr.lock() {
                     g.set_interrupter(None);
                 }
-                drop(machine.take());
+                if let Some(m) = machine.take() {
+                    restart_template.reclaim_or_park(
+                        current_vm_gen,
+                        Box::new(m),
+                        &mut parked_machines,
+                        &mut parked_restart_gens,
+                    );
+                }
                 parked_machines.clear();
+                parked_restart_gens.clear();
                 WorkerResp::Unit
             }
             WorkerReq::Shutdown => {
@@ -1960,17 +2509,24 @@ mod proc_worker {
     /// monitor idle state across `bincode` serialization while keeping
     /// [`Keyframe`]'s v1 bincode body frozen.
     #[derive(Serialize, Deserialize)]
-    pub(super) struct IpcKeyframe(Keyframe, crate::virtio_mmio::VirtioDevicesSnapshot, bool);
+    pub(super) struct IpcKeyframe(
+        Keyframe,
+        crate::virtio_mmio::VirtioDevicesSnapshot,
+        Option<crate::virtio_blk::VirtioBlkSnapshot>,
+        bool,
+    );
 
     impl IpcKeyframe {
         fn pack(kf: Keyframe) -> Self {
             let virtio = kf.virtio_state().clone();
+            let root_blk = virtio.root_blk.clone();
             let idle = kf.monitor_idle();
-            Self(kf, virtio, idle)
+            Self(kf, virtio, root_blk, idle)
         }
         fn unpack(mut self) -> Keyframe {
+            self.1.root_blk = self.2;
             self.0.set_virtio_state(self.1);
-            self.0.set_monitor_idle(self.2);
+            self.0.set_monitor_idle(self.3);
             self.0
         }
     }
@@ -1979,18 +2535,21 @@ mod proc_worker {
     pub(super) struct IpcPreparedKeyframe(
         PreparedKeyframe,
         crate::virtio_mmio::VirtioDevicesSnapshot,
+        Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
     );
 
     impl IpcPreparedKeyframe {
         fn pack(pkf: PreparedKeyframe) -> Self {
             let virtio = pkf.virtio_state().clone();
+            let root_blk = virtio.root_blk.clone();
             let idle = pkf.monitor_idle();
-            Self(pkf, virtio, idle)
+            Self(pkf, virtio, root_blk, idle)
         }
         fn unpack(mut self) -> PreparedKeyframe {
+            self.1.root_blk = self.2;
             self.0.set_virtio_state(self.1);
-            self.0.set_monitor_idle(self.2);
+            self.0.set_monitor_idle(self.3);
             self.0
         }
     }
@@ -2092,6 +2651,8 @@ mod proc_worker {
         CommitStagedDisk,
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
+        EnableDirtyLog,
+        DisableDirtyLog,
         Checkpoint,
         RollbackCheckpoint {
             id: Option<CheckpointId>,
@@ -2127,6 +2688,24 @@ mod proc_worker {
             disk_faults: Option<DiskFaultConfig>,
         },
         RamHash,
+        InitPreMountTemplate {
+            config: Box<Config>,
+            disk_capacity_bytes: Option<u64>,
+            wall_timeout_ms: Option<u64>,
+        },
+        FastRestart {
+            cp: CheckpointId,
+            target_local_now: u64,
+            seed: [u8; 32],
+            schedule: falsim_trace::schedule::Schedule,
+            coverage_enabled: bool,
+            buggify: BuggifyConfig,
+            edge_pause_ppm: u32,
+            edge_pause_adaptive: bool,
+            coverage_carry: Option<Box<Coverage>>,
+            clear_disk: bool,
+            vm_gen: u64,
+        },
         Crash,
         DropMachine,
         Interrupt {
@@ -2159,6 +2738,8 @@ mod proc_worker {
         Unit,
         ResultUnit(std::result::Result<(), String>),
         ResultBool(std::result::Result<bool, String>),
+        PreMountTemplate(std::result::Result<TemplateBootWire, String>),
+        FastRestarted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
         Crashed(std::result::Result<(u64, Option<crate::disk::PowerLossOutcome>), String>),
     }
 
@@ -2317,6 +2898,12 @@ mod proc_worker {
                                     WireResp::ResultBool(r) => {
                                         WorkerResp::ResultBool(r.map_err(|e| anyhow!(e)))
                                     }
+                                    WireResp::PreMountTemplate(r) => {
+                                        WorkerResp::PreMountTemplate(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::FastRestarted(r) => {
+                                        WorkerResp::FastRestarted(r.map_err(|e| anyhow!(e)))
+                                    }
                                     WireResp::Crashed(r) => {
                                         WorkerResp::Crashed(r.map_err(|e| anyhow!(e)))
                                     }
@@ -2465,6 +3052,8 @@ mod proc_worker {
                 WorkerReq::CommitStagedDisk => WireReq::CommitStagedDisk,
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
+                WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
+                WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
                 WorkerReq::RollbackCheckpoint {
                     id,
@@ -2520,6 +3109,40 @@ mod proc_worker {
                     disk_faults,
                 },
                 WorkerReq::RamHash => WireReq::RamHash,
+                WorkerReq::InitPreMountTemplate {
+                    config,
+                    disk_capacity_bytes,
+                    wall_timeout_ms,
+                } => WireReq::InitPreMountTemplate {
+                    config,
+                    disk_capacity_bytes,
+                    wall_timeout_ms,
+                },
+                WorkerReq::FastRestart {
+                    cp,
+                    target_local_now,
+                    seed,
+                    schedule,
+                    coverage_enabled,
+                    buggify,
+                    edge_pause_ppm,
+                    edge_pause_adaptive,
+                    coverage_carry,
+                    clear_disk,
+                    vm_gen,
+                } => WireReq::FastRestart {
+                    cp,
+                    target_local_now,
+                    seed,
+                    schedule,
+                    coverage_enabled,
+                    buggify,
+                    edge_pause_ppm,
+                    edge_pause_adaptive,
+                    coverage_carry,
+                    clear_disk,
+                    vm_gen,
+                },
                 WorkerReq::Crash => WireReq::Crash,
                 WorkerReq::DropMachine => WireReq::DropMachine,
             };
@@ -2673,6 +3296,7 @@ mod proc_worker {
         let mut machine: Option<Machine> = None;
         let mut vm_live = false;
         let mut current_vm_gen: u64 = 0;
+        let mut restart_cp: Option<CheckpointId> = None;
         let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
         let mut disk_checkpoints: BTreeMap<u64, DiskCheckpoint> = BTreeMap::new();
         let mut next_disk_cp_id: u64 = 0;
@@ -2696,6 +3320,7 @@ mod proc_worker {
                     }
                     drop(machine.take());
                     vm_live = false;
+                    restart_cp = None;
                     let res = (|| -> Result<NodeMeta> {
                         if disk.is_none()
                             && (config.disk_mib.is_some() || config.disk_image.is_some())
@@ -2755,6 +3380,7 @@ mod proc_worker {
                     );
                     if res.is_ok() {
                         current_vm_gen = vm_gen;
+                        restart_cp = None;
                     }
                     WireResp::Meta(res.map_err(|e| format!("{e:#}")))
                 }
@@ -2817,6 +3443,9 @@ mod proc_worker {
                         staged_in_place = None;
                         Err(anyhow!("worker has no live machine to commit in-place restore"))
                     };
+                    if res.is_ok() {
+                        restart_cp = None;
+                    }
                     WireResp::RestoredInPlace(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::DiscardStagedRestoreInPlace => {
@@ -2978,11 +3607,13 @@ mod proc_worker {
                 }
                 WireReq::KeyframeDirect { parent, store_path } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
-                        Some(m) => store_cache.open(&store_path).and_then(|store| {
-                            let mut sp = StoreMutPages(store);
-                            let kf = m.stage_keyframe(&mut sp, parent)?;
-                            sp.0.sync()?;
-                            Ok(Some(IpcKeyframe::pack(kf)))
+                        Some(m) => m.enable_dirty_log().and_then(|()| {
+                            store_cache.open(&store_path).and_then(|store| {
+                                let mut sp = StoreMutPages(store);
+                                let kf = m.stage_keyframe(&mut sp, parent)?;
+                                sp.0.sync()?;
+                                Ok(Some(IpcKeyframe::pack(kf)))
+                            })
                         }),
                         None => Ok(None),
                     };
@@ -2991,7 +3622,8 @@ mod proc_worker {
                 WireReq::PrepareKeyframe { parent } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => m
-                            .prepare_keyframe(parent)
+                            .enable_dirty_log()
+                            .and_then(|()| m.prepare_keyframe(parent))
                             .map(|pkf| Some(IpcPreparedKeyframe::pack(pkf))),
                         None => Ok(None),
                     };
@@ -3115,11 +3747,26 @@ mod proc_worker {
                     };
                     WireResp::ResultUnit(res)
                 }
+                WireReq::EnableDirtyLog => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.enable_dirty_log_transition(),
+                        None => Ok(false),
+                    };
+                    WireResp::ResultBool(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::DisableDirtyLog => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.disable_dirty_log(),
+                        None => Ok(()),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
                 WireReq::Checkpoint => {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                         let cp_id = if vm_live
                             && let Some(m) = machine.as_mut()
                         {
+                            m.enable_dirty_log()?;
                             Some(m.checkpoint()?)
                         } else {
                             None
@@ -3169,8 +3816,9 @@ mod proc_worker {
                     WireResp::Unit
                 }
                 WireReq::HasCheckpoints => {
-                    let has_cps = machine.as_ref().is_some_and(Machine::has_checkpoints)
-                        || !disk_checkpoints.is_empty();
+                    let has_cps = machine.as_ref().is_some_and(|m| {
+                        m.live_checkpoint_count().0 > usize::from(restart_cp.is_some())
+                    }) || !disk_checkpoints.is_empty();
                     WireResp::ResultBool(Ok(has_cps))
                 }
                 WireReq::CanReleaseCheckpoint { id, vm_gen, parked } => {
@@ -3200,7 +3848,9 @@ mod proc_worker {
                         {
                             if parked || !vm_live {
                                 m.release_parked_checkpoint(cp_id)?;
-                                if !vm_live && !m.has_checkpoints() {
+                                let has_ext = m.live_checkpoint_count().0
+                                    > usize::from(restart_cp.is_some());
+                                if !vm_live && !has_ext && restart_cp.is_none() {
                                     drop(machine.take());
                                 }
                             } else {
@@ -3210,8 +3860,10 @@ mod proc_worker {
                         if let Some(dcp_id) = disk_cp {
                             disk_checkpoints.remove(&dcp_id);
                         }
-                        Ok(machine.as_ref().is_some_and(Machine::has_checkpoints)
-                            || !disk_checkpoints.is_empty())
+                        let has_ext = machine.as_ref().is_some_and(|m| {
+                            m.live_checkpoint_count().0 > usize::from(restart_cp.is_some())
+                        });
+                        Ok(has_ext || !disk_checkpoints.is_empty())
                     })()
                     .map_err(|e| format!("{e:#}"));
                     WireResp::Released(res)
@@ -3364,6 +4016,102 @@ mod proc_worker {
                     };
                     WireResp::RamHash(h)
                 }
+                WireReq::InitPreMountTemplate {
+                    config,
+                    disk_capacity_bytes,
+                    wall_timeout_ms,
+                } => {
+                    if let Ok(mut g) = shared_intr.lock() {
+                        g.set_interrupter(None);
+                    }
+                    drop(machine.take());
+                    vm_live = false;
+                    restart_cp = None;
+                    let deadline =
+                        wall_timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+                    let res =
+                        Machine::boot_pre_mount_template(&config, disk_capacity_bytes, deadline)
+                            .map(|outcome| match outcome {
+                                crate::checkpoint::TemplateBootOutcome::Ready(
+                                    m,
+                                    cp,
+                                    template_now,
+                                ) => {
+                                    machine = Some(*m);
+                                    restart_cp = Some(cp);
+                                    TemplateBootWire::Ready(cp, template_now)
+                                }
+                                crate::checkpoint::TemplateBootOutcome::Unsupported => {
+                                    TemplateBootWire::Unsupported
+                                }
+                                crate::checkpoint::TemplateBootOutcome::TimedOut => {
+                                    TemplateBootWire::TimedOut
+                                }
+                            });
+                    WireResp::PreMountTemplate(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::FastRestart {
+                    cp,
+                    target_local_now,
+                    seed,
+                    schedule,
+                    coverage_enabled,
+                    buggify,
+                    edge_pause_ppm,
+                    edge_pause_adaptive,
+                    coverage_carry,
+                    clear_disk,
+                    vm_gen,
+                } => {
+                    if clear_disk {
+                        disk = None;
+                    }
+                    let res = (|| -> Result<(NodeMeta, Option<Box<Coverage>>)> {
+                        let m = machine
+                            .as_mut()
+                            .context("worker has no pre-mount template VM for FastRestart")?;
+                        let prep: Result<(NodeMeta, Option<Box<Coverage>>)> = (|| {
+                            let _ = m.rewind_local(cp)?;
+                            if let Some(d) = &disk {
+                                m.set_disk(d.clone());
+                            } else {
+                                m.detach_disk_keep_virtio_blk();
+                            }
+                            m.prepare_fast_restart(target_local_now, &seed, schedule)?;
+                            let updated_carry = apply_post_restart_coverage_state(
+                                m,
+                                coverage_enabled,
+                                &buggify,
+                                edge_pause_ppm,
+                                edge_pause_adaptive,
+                                coverage_carry.as_deref(),
+                            )?;
+                            let meta = NodeMeta::from_machine(m);
+                            Ok((meta, updated_carry))
+                        })();
+                        match prep {
+                            Ok((meta, updated_carry)) => {
+                                if let Ok(mut g) = shared_intr.lock() {
+                                    g.set_interrupter(Some(m.interrupter()));
+                                }
+                                vm_live = true;
+                                current_vm_gen = vm_gen;
+                                Ok((meta, updated_carry))
+                            }
+                            Err(e) => {
+                                if m.check_not_poisoned().is_err() {
+                                    drop(machine.take());
+                                    restart_cp = None;
+                                } else {
+                                    m.detach_disk_keep_virtio_blk();
+                                }
+                                vm_live = false;
+                                Err(e)
+                            }
+                        }
+                    })();
+                    WireResp::FastRestarted(res.map_err(|e| format!("{e:#}")))
+                }
                 WireReq::Crash => {
                     let res = (|| -> Result<(u64, Option<crate::disk::PowerLossOutcome>)> {
                         let power_loss = if let Some(d) = &disk {
@@ -3379,10 +4127,16 @@ mod proc_worker {
                         }
                         let steps = if vm_live {
                             vm_live = false;
-                            match machine.as_ref() {
+                            match machine.as_mut() {
                                 Some(m) => {
                                     let s = m.step();
-                                    if !m.has_checkpoints() {
+                                    let has_ext = m.live_checkpoint_count().0
+                                        > usize::from(restart_cp.is_some());
+                                    if restart_cp.is_some() {
+                                        if !has_ext {
+                                            m.detach_disk_keep_virtio_blk();
+                                        }
+                                    } else if !has_ext {
                                         drop(machine.take());
                                     }
                                     s
@@ -3402,6 +4156,7 @@ mod proc_worker {
                     }
                     drop(machine.take());
                     vm_live = false;
+                    restart_cp = None;
                     WireResp::Unit
                 }
                 WireReq::Interrupt { .. } => continue,
@@ -3614,11 +4369,28 @@ struct LiveNode {
     /// `crash()` / `restart()` / `rewind()` so [`Cluster::rewind`] restores
     /// each VM instance in place without a cold reboot.
     parked_machines: BTreeMap<u64, Box<Machine>>,
+    /// `vm_gen`s in `parked_machines` that belong to a reusable pre-mount
+    /// template VM (carrying one internal template checkpoint in addition to
+    /// external cluster checkpoints).
+    parked_restart_gens: HashSet<u64>,
+    /// Reusable pre-mount post-boot checkpointed VM for `NodeBackend::Local`.
+    restart_template: RestartTemplate,
     /// Checkpointed macOS child worker processes keyed by `vm_gen`, kept alive
     /// across restarts so each process obeys HVF's 1-VM-per-process limit while
     /// preserving earlier checkpointed VMs and their disk checkpoints (#1349).
     #[cfg(target_os = "macos")]
     parked_workers: BTreeMap<u64, NodeWorker>,
+    /// Parked macOS pre-mount template child worker process ready for fast
+    /// crash-restart reuse without respawning or cold booting.
+    #[cfg(target_os = "macos")]
+    restart_worker: Option<(NodeWorker, ActiveTemplateMeta)>,
+    /// Pre-mount template metadata while the template worker is active in
+    /// `self.backend` on macOS.
+    #[cfg(target_os = "macos")]
+    restart_worker_meta: Option<ActiveTemplateMeta>,
+    /// Set on macOS when the guest `initrd` does not emit `falsim-pre-mount`.
+    #[cfg(target_os = "macos")]
+    restart_unsupported: bool,
     /// Persistent disk owned inline for `NodeBackend::Local` (for `Worker`, the
     /// worker thread/process owns the disk directly across reboots).
     disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
@@ -3638,6 +4410,10 @@ struct LiveNode {
     clock_drift_ppm: i32,
     /// Number of times this node has booted (1 = initial boot).
     boot_count: u32,
+    /// Cumulative fast pre-mount checkpoint restarts executed on this node.
+    fast_restarts: u64,
+    /// Cumulative cold-boot restarts executed on this node.
+    cold_restarts: u64,
     /// Total steps accumulated in prior boots before a crash/restart.
     step_base: u64,
     /// Whether this node's VM exited cleanly or faulted (distinct from nemesis crash).
@@ -3984,9 +4760,12 @@ impl LiveNode {
                 let steps = match opt.take() {
                     Some(m) => {
                         let s = m.step();
-                        if m.has_checkpoints() {
-                            self.parked_machines.insert(self.vm_gen, m);
-                        }
+                        self.restart_template.reclaim_or_park(
+                            self.vm_gen,
+                            m,
+                            &mut self.parked_machines,
+                            &mut self.parked_restart_gens,
+                        );
                         s
                     }
                     None => 0,
@@ -4437,10 +5216,13 @@ impl LiveNode {
                     m.set_initial_now(initial_local)?;
                 }
                 let meta = NodeMeta::from_machine(&m);
-                if let Some(prev) = opt.take()
-                    && prev.has_checkpoints()
-                {
-                    self.parked_machines.insert(self.vm_gen, prev);
+                if let Some(prev) = opt.take() {
+                    self.restart_template.reclaim_or_park(
+                        self.vm_gen,
+                        prev,
+                        &mut self.parked_machines,
+                        &mut self.parked_restart_gens,
+                    );
                 }
                 *opt = Some(Box::new(m));
                 self.vm_gen = new_vm_gen;
@@ -4507,6 +5289,7 @@ impl LiveNode {
                             })?,
                             _ => bail!("unexpected response to Boot from node {}", self.cfg.name),
                         };
+                        self.restart_worker_meta = None;
                         self.vm_gen = new_vm_gen;
                         meta
                     } else {
@@ -4590,17 +5373,36 @@ impl LiveNode {
                             unreachable!();
                         };
                         self.parked_workers.insert(old_vm_gen, old_worker);
+                        self.restart_worker_meta = None;
                         self.vm_gen = new_vm_gen;
                         meta
                     }
                 }
             }
         };
+        self.finish_boot_metadata(
+            meta,
+            boot_cluster_ns,
+            initial_local,
+            next_boot_count,
+            booted_schedule,
+        )
+    }
+
+    fn commit_boot_metadata_infallible(
+        &mut self,
+        meta: NodeMeta,
+        boot_cluster_ns: u64,
+        local_base_ns: u64,
+        next_boot_count: u32,
+        booted_schedule: falsim_trace::schedule::Schedule,
+        updated_carry: Option<Box<Coverage>>,
+    ) {
         self.boot_count = next_boot_count;
         self.meta = Some(meta);
         self.cluster_ns = boot_cluster_ns;
         self.boot_cluster_ns = boot_cluster_ns;
-        self.local_base_ns = initial_local;
+        self.local_base_ns = local_base_ns;
         self.clock_drift_ppm = self.cfg.clock_drift_ppm;
         self.exited = false;
         self.paused = false;
@@ -4610,6 +5412,28 @@ impl LiveNode {
         self.last_stop = None;
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
+        if let Some(next_carry) = updated_carry {
+            self.coverage_carry = Some(next_carry);
+            self.carry_gen = self.carry_gen.wrapping_add(1);
+        }
+    }
+
+    fn finish_boot_metadata(
+        &mut self,
+        meta: NodeMeta,
+        boot_cluster_ns: u64,
+        local_base_ns: u64,
+        next_boot_count: u32,
+        booted_schedule: falsim_trace::schedule::Schedule,
+    ) -> Result<()> {
+        self.commit_boot_metadata_infallible(
+            meta,
+            boot_cluster_ns,
+            local_base_ns,
+            next_boot_count,
+            booted_schedule,
+            None,
+        );
         // Seed carried probe sites into the freshly booted VM's coverage
         // region so subsequent guest increments cross cumulative AFL buckets
         // at their exact slice timestamps (#1358). Stage into a clone first
@@ -4641,32 +5465,844 @@ impl LiveNode {
         Ok(())
     }
 
-    fn take_machine(&mut self, dirty_log: DirtyLog) -> Result<Machine> {
+    /// Pre-warms this node's reusable pre-mount template VM without mutating
+    /// any live VM, disk, or switch state. Returns `Ok(true)` when ready (or
+    /// disabled/unsupported), or `Ok(false)` when `deadline` expired before the
+    /// template finished booting.
+    fn prewarm_restart_template(
+        &mut self,
+        deadline: Option<Instant>,
+        has_cluster_checkpoints: bool,
+    ) -> Result<bool> {
         #[cfg(not(target_os = "macos"))]
-        let _ = dirty_log;
+        let _ = has_cluster_checkpoints;
+        if !self.cfg.config.fast_restart {
+            return Ok(true);
+        }
+        let template_cfg = self.cfg.config.clone();
+        match &mut self.backend {
+            NodeBackend::Local(opt) => {
+                let disk_cap = self
+                    .disk
+                    .as_ref()
+                    .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+                #[cfg(target_os = "macos")]
+                if opt.is_some() {
+                    // If this local HVF VM or cluster holds checkpoints,
+                    // crashing it would park the local VM (occupying this
+                    // process's sole HVF VM slot) and promoting to a child
+                    // worker would detach local disk checkpoints (#8161, #8162).
+                    // Reject before Crash mutates any state so the cluster
+                    // stays unpoisoned and existing checkpoints remain usable.
+                    if has_cluster_checkpoints
+                        || !self.parked_machines.is_empty()
+                        || !self.disk_checkpoints.is_empty()
+                        || opt.as_ref().is_some_and(|m| m.has_checkpoints())
+                    {
+                        bail!(
+                            "cannot restart checkpointed local macOS HVF node {} \
+                             (Hypervisor.framework allows only one VM per process; \
+                             release checkpoints or use the worker backend)",
+                            self.cfg.name
+                        );
+                    }
+                    // macOS HVF allows only one VM per process, so stage the
+                    // pre-mount template in a dedicated child worker process
+                    // while the local VM stays live. This enforces `deadline`
+                    // before any crash commits and avoids poisoning on timeout.
+                    if self.restart_unsupported {
+                        return Ok(true);
+                    }
+                    if self
+                        .restart_worker
+                        .as_ref()
+                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
+                    {
+                        return Ok(true);
+                    }
+                    self.restart_worker = None;
+                    let wall_timeout_ms = if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Ok(false);
+                        }
+                        Some(rem.as_millis().clamp(1, u128::from(u64::MAX)) as u64)
+                    } else {
+                        None
+                    };
+                    let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
+                    w.send(WorkerReq::InitPreMountTemplate {
+                        config: Box::new(template_cfg),
+                        disk_capacity_bytes: disk_cap,
+                        wall_timeout_ms,
+                    })?;
+                    let resp = if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        match w.recv_timeout(rem) {
+                            Ok(r) => r,
+                            Err(RecvTimeoutError::Timeout) => {
+                                drop(w);
+                                return Ok(false);
+                            }
+                            Err(RecvTimeoutError::Disconnected) => {
+                                bail!(
+                                    "HVF worker process for node {} disconnected during InitPreMountTemplate",
+                                    self.cfg.name
+                                );
+                            }
+                        }
+                    } else {
+                        w.recv()?
+                    };
+                    return match resp {
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Ready(cp, t_now))) => {
+                            self.restart_worker = Some((
+                                w,
+                                ActiveTemplateMeta {
+                                    cp,
+                                    template_now: t_now,
+                                    disk_cap,
+                                },
+                            ));
+                            Ok(true)
+                        }
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Unsupported)) => {
+                            self.restart_unsupported = true;
+                            Ok(true)
+                        }
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::TimedOut)) => {
+                            drop(w);
+                            Ok(false)
+                        }
+                        WorkerResp::PreMountTemplate(Err(e)) => Err(e),
+                        _ => bail!(
+                            "unexpected response to InitPreMountTemplate from node {}",
+                            self.cfg.name
+                        ),
+                    };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = opt;
+                self.restart_template
+                    .prewarm(&template_cfg, disk_cap, deadline)
+            }
+            NodeBackend::Worker(_) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let NodeBackend::Worker(w) = &self.backend else {
+                        unreachable!();
+                    };
+                    w.send(WorkerReq::PrewarmRestartTemplate {
+                        template_config: Box::new(template_cfg),
+                        deadline,
+                    })?;
+                    match w.recv()? {
+                        WorkerResp::ResultBool(r) => r,
+                        _ => bail!(
+                            "unexpected response to PrewarmRestartTemplate from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if self.restart_unsupported {
+                        return Ok(true);
+                    }
+                    let (has_cps, disk_cap) = {
+                        let NodeBackend::Worker(w) = &self.backend else {
+                            unreachable!();
+                        };
+                        w.send(WorkerReq::HasCheckpoints)?;
+                        let has_cps = match w.recv()? {
+                            WorkerResp::ResultBool(r) => r?,
+                            _ => bail!(
+                                "unexpected response to HasCheckpoints from node {}",
+                                self.cfg.name
+                            ),
+                        };
+                        w.send(WorkerReq::DiskStats)?;
+                        let disk_cap = match w.recv()? {
+                            WorkerResp::DiskStats(opt) => opt.map(|s| s.capacity_bytes),
+                            _ => bail!(
+                                "unexpected response to DiskStats from node {}",
+                                self.cfg.name
+                            ),
+                        };
+                        (has_cps, disk_cap)
+                    };
+                    if self
+                        .restart_worker_meta
+                        .is_some_and(|m| !has_cps && m.disk_cap == disk_cap)
+                    {
+                        return Ok(true);
+                    }
+                    if self
+                        .restart_worker
+                        .as_ref()
+                        .is_some_and(|(_, m)| m.disk_cap == disk_cap)
+                    {
+                        return Ok(true);
+                    }
+                    self.restart_worker = None;
+                    let wall_timeout_ms = if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Ok(false);
+                        }
+                        Some(rem.as_millis().clamp(1, u128::from(u64::MAX)) as u64)
+                    } else {
+                        None
+                    };
+                    let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
+                    w.send(WorkerReq::InitPreMountTemplate {
+                        config: Box::new(template_cfg),
+                        disk_capacity_bytes: disk_cap,
+                        wall_timeout_ms,
+                    })?;
+                    let resp = if let Some(d) = deadline {
+                        let rem = d.saturating_duration_since(Instant::now());
+                        match w.recv_timeout(rem) {
+                            Ok(r) => r,
+                            Err(RecvTimeoutError::Timeout) => {
+                                drop(w);
+                                return Ok(false);
+                            }
+                            Err(RecvTimeoutError::Disconnected) => {
+                                bail!(
+                                    "HVF worker process for node {} disconnected during InitPreMountTemplate",
+                                    self.cfg.name
+                                );
+                            }
+                        }
+                    } else {
+                        w.recv()?
+                    };
+                    match resp {
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Ready(cp, t_now))) => {
+                            self.restart_worker = Some((
+                                w,
+                                ActiveTemplateMeta {
+                                    cp,
+                                    template_now: t_now,
+                                    disk_cap,
+                                },
+                            ));
+                            Ok(true)
+                        }
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Unsupported)) => {
+                            self.restart_unsupported = true;
+                            Ok(true)
+                        }
+                        WorkerResp::PreMountTemplate(Ok(TemplateBootWire::TimedOut)) => {
+                            drop(w);
+                            Ok(false)
+                        }
+                        WorkerResp::PreMountTemplate(Err(e)) => Err(e),
+                        _ => bail!(
+                            "unexpected response to InitPreMountTemplate from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attempts a fast crash-restart from this node's reusable pre-mount
+    /// post-boot checkpointed VM, falling back cleanly to [`LiveNode::boot_fresh`]
+    /// if `fast_restart` is disabled or unsupported by the guest `initrd`.
+    ///
+    /// All fallible operations (rewind, disk attach, clock/RNG reseed, BUGGIFY,
+    /// edge-pause, and carried coverage probe seeding) complete on the candidate
+    /// VM before `LiveNode` publishes the new generation or bumps `boot_count`.
+    #[allow(clippy::too_many_arguments, reason = "restart orchestration helper")]
+    fn restart_fast_or_boot(
+        &mut self,
+        cold_cfg: Config,
+        reboot_seed_bytes: [u8; 32],
+        dirty_log: DirtyLog,
+        boot_cluster_ns: u64,
+        initial_local: u64,
+        next_boot_count: u32,
+        buggify: &BuggifyConfig,
+        edge_pause_ppm: u32,
+        edge_pause_adaptive: bool,
+        deadline: Option<Instant>,
+        has_cluster_checkpoints: bool,
+    ) -> Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = has_cluster_checkpoints;
+        if !self.cfg.config.fast_restart {
+            self.boot_fresh(
+                cold_cfg,
+                dirty_log,
+                boot_cluster_ns,
+                initial_local,
+                next_boot_count,
+            )?;
+            self.set_buggify(buggify)?;
+            if edge_pause_ppm > 0 || edge_pause_adaptive {
+                self.set_edge_pause(edge_pause_ppm, edge_pause_adaptive)?;
+            }
+            self.cold_restarts += 1;
+            return Ok(());
+        }
+        let booted_schedule = self.cfg.config.schedule.clone();
+        let template_cfg = self.cfg.config.clone();
+        let new_vm_gen = self.alloc_vm_gen();
+        #[cfg(target_os = "macos")]
+        let macos_promoted_local: Option<FastRestartedNode> = if matches!(
+            self.backend,
+            NodeBackend::Local(None)
+        ) && !has_cluster_checkpoints
+            && self.parked_machines.is_empty()
+            && self.disk_checkpoints.is_empty()
+        {
+            let disk_cap = self
+                .disk
+                .as_ref()
+                .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
+            if let Some((rw, tpl_meta)) = self
+                .restart_worker
+                .take()
+                .filter(|(_, m)| m.disk_cap == disk_cap)
+            {
+                let clear_disk = if let Some(d) = &self.disk {
+                    let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
+                    {
+                        let g = d
+                            .lock()
+                            .map_err(|_| anyhow!("virtual disk lock poisoned during restart"))?;
+                        g.export_transfer_file(&tmp.0)?;
+                    }
+                    rw.send(WorkerReq::ImportDisk {
+                        path: tmp.0.clone(),
+                        spill_dir: self.cfg.config.disk_dir.clone(),
+                    })?;
+                    match rw.recv()? {
+                        WorkerResp::ResultUnit(r) => r.with_context(|| {
+                            format!(
+                                "importing post-crash disk into fast-restarted node {}",
+                                self.cfg.name
+                            )
+                        })?,
+                        _ => bail!(
+                            "unexpected response to ImportDisk from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                    drop(tmp);
+                    false
+                } else {
+                    true
+                };
+                let restart_local = tpl_meta
+                    .template_now
+                    .saturating_add(boot_cluster_ns)
+                    .saturating_add(initial_local);
+                rw.send(WorkerReq::FastRestart {
+                    cp: tpl_meta.cp,
+                    target_local_now: restart_local,
+                    seed: reboot_seed_bytes,
+                    schedule: booted_schedule.clone(),
+                    coverage_enabled: template_cfg.coverage,
+                    buggify: *buggify,
+                    edge_pause_ppm,
+                    edge_pause_adaptive,
+                    coverage_carry: self.coverage_carry.clone(),
+                    clear_disk,
+                    vm_gen: new_vm_gen,
+                })?;
+                let (meta, updated_carry) = match rw.recv()? {
+                    WorkerResp::FastRestarted(r) => r.with_context(|| {
+                        format!(
+                            "fast-restarting cluster node {} (boot {})",
+                            self.cfg.name, next_boot_count
+                        )
+                    })?,
+                    _ => bail!(
+                        "unexpected response to FastRestart from node {}",
+                        self.cfg.name
+                    ),
+                };
+                self.backend = NodeBackend::Worker(rw);
+                self.disk = None;
+                self.restart_worker_meta = Some(tpl_meta);
+                self.vm_gen = new_vm_gen;
+                Some((meta, restart_local, updated_carry))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let macos_promoted_local: Option<FastRestartedNode> = None;
+
+        let fast_outcome: Option<FastRestartedNode> = if let Some(out) = macos_promoted_local {
+            Some(out)
+        } else {
+            match &mut self.backend {
+                NodeBackend::Local(opt) => {
+                    #[cfg(target_os = "macos")]
+                    if self.restart_unsupported {
+                        None
+                    } else {
+                        match self
+                            .restart_template
+                            .checkout_and_rewind(
+                                &template_cfg,
+                                &self.disk,
+                                boot_cluster_ns,
+                                initial_local,
+                                &reboot_seed_bytes,
+                                booted_schedule.clone(),
+                                buggify,
+                                edge_pause_ppm,
+                                edge_pause_adaptive,
+                                self.coverage_carry.as_deref(),
+                                deadline,
+                                new_vm_gen,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "fast-restarting cluster node {} (boot {})",
+                                    self.cfg.name, next_boot_count
+                                )
+                            })? {
+                            Some((m, restart_local, updated_carry)) => {
+                                let meta = NodeMeta::from_machine(&m);
+                                if let Some(prev) = opt.take() {
+                                    self.restart_template.reclaim_or_park(
+                                        self.vm_gen,
+                                        prev,
+                                        &mut self.parked_machines,
+                                        &mut self.parked_restart_gens,
+                                    );
+                                }
+                                *opt = Some(m);
+                                self.vm_gen = new_vm_gen;
+                                Some((meta, restart_local, updated_carry))
+                            }
+                            None => None,
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    match self
+                        .restart_template
+                        .checkout_and_rewind(
+                            &template_cfg,
+                            &self.disk,
+                            boot_cluster_ns,
+                            initial_local,
+                            &reboot_seed_bytes,
+                            booted_schedule.clone(),
+                            buggify,
+                            edge_pause_ppm,
+                            edge_pause_adaptive,
+                            self.coverage_carry.as_deref(),
+                            deadline,
+                            new_vm_gen,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "fast-restarting cluster node {} (boot {})",
+                                self.cfg.name, next_boot_count
+                            )
+                        })? {
+                        Some((m, restart_local, updated_carry)) => {
+                            let meta = NodeMeta::from_machine(&m);
+                            if let Some(prev) = opt.take() {
+                                self.restart_template.reclaim_or_park(
+                                    self.vm_gen,
+                                    prev,
+                                    &mut self.parked_machines,
+                                    &mut self.parked_restart_gens,
+                                );
+                            }
+                            *opt = Some(m);
+                            self.vm_gen = new_vm_gen;
+                            Some((meta, restart_local, updated_carry))
+                        }
+                        None => None,
+                    }
+                }
+            NodeBackend::Worker(_) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let NodeBackend::Worker(w) = &self.backend else {
+                        unreachable!();
+                    };
+                    w.send(WorkerReq::FastRestart {
+                        template_config: Box::new(template_cfg),
+                        boot_ns: boot_cluster_ns,
+                        initial_local,
+                        reboot_seed: reboot_seed_bytes,
+                        schedule: booted_schedule.clone(),
+                        buggify: *buggify,
+                        edge_pause_ppm,
+                        edge_pause_adaptive,
+                        coverage_carry: self.coverage_carry.clone(),
+                        deadline,
+                        vm_gen: new_vm_gen,
+                    })?;
+                    let res = match w.recv()? {
+                        WorkerResp::FastRestarted(r) => r.with_context(|| {
+                            format!(
+                                "fast-restarting cluster node {} (boot {})",
+                                self.cfg.name, next_boot_count
+                            )
+                        })?,
+                        _ => bail!(
+                            "unexpected response to FastRestart from node {}",
+                            self.cfg.name
+                        ),
+                    };
+                    if res.is_some() {
+                        self.vm_gen = new_vm_gen;
+                    }
+                    res
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if self.restart_unsupported {
+                        None
+                    } else {
+                        let (has_cps, disk_cap) = {
+                            let NodeBackend::Worker(w) = &self.backend else {
+                                unreachable!();
+                            };
+                            w.send(WorkerReq::HasCheckpoints)?;
+                            let has_cps = match w.recv()? {
+                                WorkerResp::ResultBool(r) => r?,
+                                _ => bail!(
+                                    "unexpected response to HasCheckpoints from node {}",
+                                    self.cfg.name
+                                ),
+                            };
+                            w.send(WorkerReq::DiskStats)?;
+                            let disk_cap = match w.recv()? {
+                                WorkerResp::DiskStats(opt) => opt.map(|s| s.capacity_bytes),
+                                _ => bail!(
+                                    "unexpected response to DiskStats from node {}",
+                                    self.cfg.name
+                                ),
+                            };
+                            (has_cps, disk_cap)
+                        };
+                        // Reuse the active template child process directly if
+                        // it is already active with no external checkpoints
+                        // and matching disk geometry.
+                        if let Some(tpl_meta) = self.restart_worker_meta
+                            && !has_cps
+                            && tpl_meta.disk_cap == disk_cap
+                        {
+                            let restart_local = tpl_meta
+                                .template_now
+                                .saturating_add(boot_cluster_ns)
+                                .saturating_add(initial_local);
+                            let NodeBackend::Worker(w) = &self.backend else {
+                                unreachable!();
+                            };
+                            w.send(WorkerReq::FastRestart {
+                                cp: tpl_meta.cp,
+                                target_local_now: restart_local,
+                                seed: reboot_seed_bytes,
+                                schedule: booted_schedule.clone(),
+                                coverage_enabled: template_cfg.coverage,
+                                buggify: *buggify,
+                                edge_pause_ppm,
+                                edge_pause_adaptive,
+                                coverage_carry: self.coverage_carry.clone(),
+                                clear_disk: disk_cap.is_none(),
+                                vm_gen: new_vm_gen,
+                            })?;
+                            let res = match w.recv()? {
+                                WorkerResp::FastRestarted(r) => r.with_context(|| {
+                                    format!(
+                                        "fast-restarting cluster node {} (boot {})",
+                                        self.cfg.name, next_boot_count
+                                    )
+                                }),
+                                _ => Err(anyhow!(
+                                    "unexpected response to FastRestart from node {}",
+                                    self.cfg.name
+                                )),
+                            };
+                            match res {
+                                Ok((meta, updated_carry)) => {
+                                    self.vm_gen = new_vm_gen;
+                                    Some((meta, restart_local, updated_carry))
+                                }
+                                Err(e) => {
+                                    // Clear cached metadata so a poisoned worker
+                                    // cannot strand subsequent restart retries.
+                                    self.restart_worker_meta = None;
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            // Only reuse a parked template worker whose probed
+                            // disk presence & capacity match `disk_cap`.
+                            let parked_tpl = self
+                                .restart_worker
+                                .take()
+                                .filter(|(_, meta)| meta.disk_cap == disk_cap);
+                            let tpl = if let Some(p) = parked_tpl {
+                                Some(p)
+                            } else {
+                                let wall_timeout_ms = if let Some(d) = deadline {
+                                    let rem = d.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        return Err(anyhow::Error::new(
+                                            crate::checkpoint::TemplateBootTimedOut,
+                                        ));
+                                    }
+                                    Some(rem.as_millis().clamp(1, u128::from(u64::MAX)) as u64)
+                                } else {
+                                    None
+                                };
+                                let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
+                                w.send(WorkerReq::InitPreMountTemplate {
+                                    config: Box::new(template_cfg.clone()),
+                                    disk_capacity_bytes: disk_cap,
+                                    wall_timeout_ms,
+                                })?;
+                                let resp = if let Some(d) = deadline {
+                                    let rem = d.saturating_duration_since(Instant::now());
+                                    match w.recv_timeout(rem) {
+                                        Ok(r) => r,
+                                        Err(RecvTimeoutError::Timeout) => {
+                                            drop(w);
+                                            return Err(anyhow::Error::new(
+                                                crate::checkpoint::TemplateBootTimedOut,
+                                            ));
+                                        }
+                                        Err(RecvTimeoutError::Disconnected) => {
+                                            bail!(
+                                                "HVF worker process for node {} disconnected during InitPreMountTemplate",
+                                                self.cfg.name
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    w.recv()?
+                                };
+                                match resp {
+                                    WorkerResp::PreMountTemplate(Ok(TemplateBootWire::Ready(
+                                        cp,
+                                        t_now,
+                                    ))) => Some((
+                                        w,
+                                        ActiveTemplateMeta {
+                                            cp,
+                                            template_now: t_now,
+                                            disk_cap,
+                                        },
+                                    )),
+                                    WorkerResp::PreMountTemplate(Ok(
+                                        TemplateBootWire::Unsupported,
+                                    )) => {
+                                        self.restart_unsupported = true;
+                                        None
+                                    }
+                                    WorkerResp::PreMountTemplate(Ok(
+                                        TemplateBootWire::TimedOut,
+                                    )) => {
+                                        drop(w);
+                                        return Err(anyhow::Error::new(
+                                            crate::checkpoint::TemplateBootTimedOut,
+                                        ));
+                                    }
+                                    WorkerResp::PreMountTemplate(Err(e)) => return Err(e),
+                                    _ => bail!(
+                                        "unexpected response to InitPreMountTemplate from node {}",
+                                        self.cfg.name
+                                    ),
+                                }
+                            };
+                            if let Some((rw, tpl_meta)) = tpl {
+                                let xfer = if disk_cap.is_some() {
+                                    let tmp = TempDiskTransferFile::new(
+                                        self.cfg.config.disk_dir.as_deref(),
+                                    )?;
+                                    let NodeBackend::Worker(w) = &self.backend else {
+                                        unreachable!();
+                                    };
+                                    w.send(WorkerReq::ExportDisk {
+                                        path: tmp.0.clone(),
+                                    })?;
+                                    let exported = match w.recv()? {
+                                        WorkerResp::ResultBool(r) => r?,
+                                        _ => bail!(
+                                            "unexpected response to ExportDisk from node {}",
+                                            self.cfg.name
+                                        ),
+                                    };
+                                    if exported { Some(tmp) } else { None }
+                                } else {
+                                    None
+                                };
+                                let clear_disk = xfer.is_none();
+                                if let Some(tmp) = xfer {
+                                    rw.send(WorkerReq::ImportDisk {
+                                        path: tmp.0.clone(),
+                                        spill_dir: self.cfg.config.disk_dir.clone(),
+                                    })?;
+                                    match rw.recv()? {
+                                        WorkerResp::ResultUnit(r) => r.with_context(|| {
+                                            format!(
+                                                "importing post-crash disk into fast-restarted node {}",
+                                                self.cfg.name
+                                            )
+                                        })?,
+                                        _ => bail!(
+                                            "unexpected response to ImportDisk from node {}",
+                                            self.cfg.name
+                                        ),
+                                    }
+                                    drop(tmp);
+                                }
+                                let restart_local = tpl_meta
+                                    .template_now
+                                    .saturating_add(boot_cluster_ns)
+                                    .saturating_add(initial_local);
+                                rw.send(WorkerReq::FastRestart {
+                                    cp: tpl_meta.cp,
+                                    target_local_now: restart_local,
+                                    seed: reboot_seed_bytes,
+                                    schedule: booted_schedule.clone(),
+                                    coverage_enabled: template_cfg.coverage,
+                                    buggify: *buggify,
+                                    edge_pause_ppm,
+                                    edge_pause_adaptive,
+                                    coverage_carry: self.coverage_carry.clone(),
+                                    clear_disk,
+                                    vm_gen: new_vm_gen,
+                                })?;
+                                let (meta, updated_carry) = match rw.recv()? {
+                                    WorkerResp::FastRestarted(r) => r.with_context(|| {
+                                        format!(
+                                            "fast-restarting cluster node {} (boot {})",
+                                            self.cfg.name, next_boot_count
+                                        )
+                                    })?,
+                                    _ => bail!(
+                                        "unexpected response to FastRestart from node {}",
+                                        self.cfg.name
+                                    ),
+                                };
+                                let old_vm_gen = self.vm_gen;
+                                let old_backend =
+                                    std::mem::replace(&mut self.backend, NodeBackend::Worker(rw));
+                                let NodeBackend::Worker(old_w) = old_backend else {
+                                    unreachable!();
+                                };
+                                if has_cps {
+                                    self.parked_workers.insert(old_vm_gen, old_w);
+                                } else {
+                                    drop(old_w);
+                                }
+                                self.restart_worker_meta = Some(tpl_meta);
+                                self.vm_gen = new_vm_gen;
+                                Some((meta, restart_local, updated_carry))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        };
+        match fast_outcome {
+            Some((meta, restart_local, updated_carry)) => {
+                self.commit_boot_metadata_infallible(
+                    meta,
+                    boot_cluster_ns,
+                    restart_local,
+                    next_boot_count,
+                    booted_schedule,
+                    updated_carry,
+                );
+                self.fast_restarts += 1;
+                Ok(())
+            }
+            None => {
+                self.boot_fresh(
+                    cold_cfg,
+                    dirty_log,
+                    boot_cluster_ns,
+                    initial_local,
+                    next_boot_count,
+                )?;
+                self.set_buggify(buggify)?;
+                if edge_pause_ppm > 0 || edge_pause_adaptive {
+                    self.set_edge_pause(edge_pause_ppm, edge_pause_adaptive)?;
+                }
+                self.cold_restarts += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn take_machine(&mut self, dirty_log: DirtyLog) -> Result<(Machine, Option<ActiveTemplateMeta>)> {
         let taken = match &mut self.backend {
             NodeBackend::Local(opt) => {
-                self.parked_machines.clear();
-                opt.take().map(|m| *m)
+                if let Some(m) = opt.as_deref_mut()
+                    && dirty_log == DirtyLog::On
+                {
+                    m.enable_dirty_log()?;
+                }
+                if opt.is_some() {
+                    self.restart_template.clear_active(self.vm_gen);
+                    self.parked_machines.clear();
+                    self.parked_restart_gens.clear();
+                }
+                opt.take().map(|m| (*m, None))
             }
             NodeBackend::Worker(w) => {
                 #[cfg(not(target_os = "macos"))]
                 {
-                    w.send(WorkerReq::TakeMachine)?;
-                    match w.recv()? {
-                        WorkerResp::Machine(opt) => match opt {
-                            Some(boxed) => {
-                                let (m, cps) = *boxed;
-                                self.disk = m.disk();
-                                self.disk_checkpoints = cps;
-                                Some(m)
+                    if self.meta.is_none() {
+                        None
+                    } else {
+                        // Promote on the owning worker BEFORE taking the VM so
+                        // a promotion error leaves the worker runnable (#7991).
+                        if dirty_log == DirtyLog::On {
+                            w.send(WorkerReq::EnableDirtyLog)?;
+                            match w.recv()? {
+                                WorkerResp::ResultBool(res) => {
+                                    res.with_context(|| {
+                                        format!(
+                                            "enabling dirty logging on node {} before handoff",
+                                            self.cfg.name
+                                        )
+                                    })?;
+                                }
+                                _ => bail!(
+                                    "unexpected response to EnableDirtyLog from node {}",
+                                    self.cfg.name
+                                ),
                             }
-                            None => None,
-                        },
-                        _ => bail!(
-                            "unexpected response to TakeMachine from node {}",
-                            self.cfg.name
-                        ),
+                        }
+                        w.send(WorkerReq::TakeMachine)?;
+                        match w.recv()? {
+                            WorkerResp::Machine(opt) => match opt {
+                                Some(boxed) => {
+                                    let (m, cps, active_tpl) = *boxed;
+                                    self.disk = m.disk();
+                                    self.disk_checkpoints = cps;
+                                    Some((m, active_tpl))
+                                }
+                                None => None,
+                            },
+                            _ => bail!(
+                                "unexpected response to TakeMachine from node {}",
+                                self.cfg.name
+                            ),
+                        }
                     }
                 }
                 #[cfg(target_os = "macos")]
@@ -4727,6 +6363,7 @@ impl LiveNode {
                         if self.boot_count > 1 {
                             cfg.seed = reboot_seed(self.cfg.base_seed, self.boot_count);
                         }
+                        self.restart_template.drop_parked();
                         let mut m = Machine::restore(&cfg, &[kf], &mem_pages, &[], dirty_log)?;
                         if let Some(arc) = imported_disk {
                             m.set_disk(arc.clone());
@@ -4737,15 +6374,19 @@ impl LiveNode {
                         }
                         // Destination machine + disk materialized cleanly; now retire worker.
                         self.parked_workers.clear();
+                        self.restart_worker = None;
+                        self.restart_worker_meta = None;
                         w.send(WorkerReq::Crash)?;
                         let _ = w.recv()?;
-                        Some(m)
+                        Some((m, None))
                     }
                 }
             }
         };
+        let (taken, active_tpl) =
+            taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))?;
         self.meta = None;
-        taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))
+        Ok((taken, active_tpl))
     }
 
     fn set_disk_faults(&mut self, faults: DiskFaultConfig) -> Result<()> {
@@ -4775,7 +6416,11 @@ impl LiveNode {
         }
     }
 
-    fn ensure_local_machine_mut(&mut self, dirty_log: DirtyLog) -> Option<&mut Machine> {
+    fn ensure_local_machine_mut(
+        &mut self,
+        dirty_log: DirtyLog,
+        poisoned: &mut Option<String>,
+    ) -> Option<&mut Machine> {
         if let NodeBackend::Worker(w) = &self.backend {
             #[cfg(target_os = "macos")]
             {
@@ -4790,13 +6435,50 @@ impl LiveNode {
             }
             #[cfg(not(target_os = "macos"))]
             let _ = w;
-            let mut m = self.take_machine(dirty_log).ok()?;
+            let (mut m, active_tpl) = match self.take_machine(dirty_log) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        *poisoned = Some(format!(
+                            "cluster node poisoned during dirty-log promotion: {e:#}"
+                        ));
+                    }
+                    return None;
+                }
+            };
+            if let Some(tpl) = active_tpl {
+                self.restart_template = RestartTemplate::Ready {
+                    parked: None,
+                    cp: tpl.cp,
+                    template_now: tpl.template_now,
+                    disk_cap: tpl.disk_cap,
+                    active_vm_gen: Some(self.vm_gen),
+                };
+            }
             m.set_cluster_mode(true);
             self.meta = Some(NodeMeta::from_machine(&m));
             self.backend = NodeBackend::Local(Some(Box::new(m)));
         }
         match &mut self.backend {
-            NodeBackend::Local(opt) => opt.as_deref_mut(),
+            NodeBackend::Local(opt) => {
+                let m = opt.as_deref_mut()?;
+                if dirty_log == DirtyLog::On
+                    && let Err(e) = m.enable_dirty_log()
+                {
+                    if m.dev.poisoned.is_some()
+                        || format!("{e:#}")
+                            .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        *poisoned = Some(format!(
+                            "cluster node poisoned during dirty-log promotion: {e:#}"
+                        ));
+                    }
+                    return None;
+                }
+                Some(m)
+            }
             NodeBackend::Worker(_) => unreachable!(),
         }
     }
@@ -4924,6 +6606,8 @@ struct ClusterFaultHooks<'a> {
     dirty_log: DirtyLog,
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
+    deadline: Option<Instant>,
+    has_cluster_checkpoints: bool,
 }
 
 impl FaultHooks for ClusterFaultHooks<'_> {
@@ -4937,21 +6621,61 @@ impl FaultHooks for ClusterFaultHooks<'_> {
     }
 
     fn on_restart(&mut self, at_ns: u64, idx: usize, buggify: BuggifyConfig) -> Result<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            let target_is_local = self
+                .nodes
+                .get(idx)
+                .is_some_and(|n| matches!(n.backend, NodeBackend::Local(_)));
+            if target_is_local {
+                for (i, n) in self.nodes.iter_mut().enumerate() {
+                    if i != idx {
+                        n.restart_template.drop_parked();
+                    }
+                }
+            }
+        }
         let Some(node) = self.nodes.get_mut(idx) else {
             bail!("restart target node index {idx} out of range");
         };
         let boot_ns = at_ns.max(self.cluster_ns);
         let next_boot = node.boot_count + 1;
-        let mut cfg = node.cfg.config.clone();
-        cfg.seed = reboot_seed(node.cfg.base_seed, next_boot);
+        // Preserve authoritative disk presence across restarts (including
+        // diskless snapshot restores under a disk_mib override, #1159).
+        let has_disk = node.disk_stats()?.is_some();
+        let mut cfg = if has_disk {
+            node.cfg.config.clone()
+        } else {
+            let mut stripped = strip_disk_config(&node.cfg.config);
+            stripped.disk_attached = false;
+            stripped
+        };
+        let seed_bytes = reboot_seed(node.cfg.base_seed, next_boot);
+        cfg.seed = seed_bytes;
         // Advance wall-clock epoch to reflect elapsed cluster time.
         cfg.epoch = cfg.epoch.saturating_add(boot_ns / 1_000_000_000);
         let initial_local = (node.cfg.clock_skew_ns - self.min_skew_ns).max(0) as u64;
-        node.boot_fresh(cfg, self.dirty_log, boot_ns, initial_local, next_boot)?;
-        node.set_buggify(&buggify)?;
-        if self.edge_pause_ppm > 0 || self.edge_pause_adaptive {
-            node.set_edge_pause(self.edge_pause_ppm, self.edge_pause_adaptive)?;
-        }
+        // Boot cold-restarted VMs with DirtyLog::Off + MADV_HUGEPAGE so cold
+        // fallback runs in 2 MiB huge pages without 4 KiB NPT page-fault
+        // storms; when `fast_restart` is enabled, `restart_fast_or_boot`
+        // reuses the node's pre-mount checkpointed VM in place instead.
+        let restart_dirty_log = match cfg.preemption {
+            crate::Preemption::FixedV1 => self.dirty_log,
+            crate::Preemption::AtExits => DirtyLog::Off,
+        };
+        node.restart_fast_or_boot(
+            cfg,
+            seed_bytes,
+            restart_dirty_log,
+            boot_ns,
+            initial_local,
+            next_boot,
+            &buggify,
+            self.edge_pause_ppm,
+            self.edge_pause_adaptive,
+            self.deadline,
+            self.has_cluster_checkpoints,
+        )?;
         Ok(node.boot_count)
     }
 
@@ -5093,8 +6817,16 @@ impl Cluster {
                     vm_gen: 1,
                     next_vm_gen: 2,
                     parked_machines: BTreeMap::new(),
+                    parked_restart_gens: HashSet::new(),
+                    restart_template: RestartTemplate::new(node_cfg.config.fast_restart),
                     #[cfg(target_os = "macos")]
                     parked_workers: BTreeMap::new(),
+                    #[cfg(target_os = "macos")]
+                    restart_worker: None,
+                    #[cfg(target_os = "macos")]
+                    restart_worker_meta: None,
+                    #[cfg(target_os = "macos")]
+                    restart_unsupported: !node_cfg.config.fast_restart,
                     disk: None,
                     disk_checkpoints: BTreeMap::new(),
                     meta: Some(meta),
@@ -5103,6 +6835,8 @@ impl Cluster {
                     local_base_ns: initial_local,
                     clock_drift_ppm: node_cfg.clock_drift_ppm,
                     boot_count: 1,
+                    fast_restarts: 0,
+                    cold_restarts: 0,
                     step_base: 0,
                     exited: false,
                     paused: false,
@@ -5147,8 +6881,16 @@ impl Cluster {
                     vm_gen: 1,
                     next_vm_gen: 2,
                     parked_machines: BTreeMap::new(),
+                    parked_restart_gens: HashSet::new(),
+                    restart_template: RestartTemplate::new(node_cfg.config.fast_restart),
                     #[cfg(target_os = "macos")]
                     parked_workers: BTreeMap::new(),
+                    #[cfg(target_os = "macos")]
+                    restart_worker: None,
+                    #[cfg(target_os = "macos")]
+                    restart_worker_meta: None,
+                    #[cfg(target_os = "macos")]
+                    restart_unsupported: !node_cfg.config.fast_restart,
                     disk,
                     disk_checkpoints: BTreeMap::new(),
                     meta: Some(meta),
@@ -5157,6 +6899,8 @@ impl Cluster {
                     local_base_ns: initial_local,
                     clock_drift_ppm: node_cfg.clock_drift_ppm,
                     boot_count: 1,
+                    fast_restarts: 0,
+                    cold_restarts: 0,
                     step_base: 0,
                     exited: false,
                     paused: false,
@@ -5217,6 +6961,10 @@ impl Cluster {
                 config.nodes.len()
             );
         }
+        NetSwitch::validate_restore_cursors(
+            last.switch_config.as_ref().unwrap_or(&config.network),
+            &last.switch,
+        )?;
         let min_skew_ns = config
             .nodes
             .iter()
@@ -5302,6 +7050,7 @@ impl Cluster {
                     .get(idx)
                     .cloned()
                     .unwrap_or_else(|| live_cfg.config.schedule.clone());
+                let fast_restart = live_cfg.config.fast_restart;
                 let mut live = LiveNode {
                     node_idx: idx,
                     cfg: live_cfg,
@@ -5309,7 +7058,12 @@ impl Cluster {
                     vm_gen,
                     next_vm_gen,
                     parked_machines: BTreeMap::new(),
+                    parked_restart_gens: HashSet::new(),
+                    restart_template: RestartTemplate::new(fast_restart),
                     parked_workers: BTreeMap::new(),
+                    restart_worker: None,
+                    restart_worker_meta: None,
+                    restart_unsupported: !fast_restart,
                     disk: None,
                     disk_checkpoints: BTreeMap::new(),
                     meta,
@@ -5318,6 +7072,8 @@ impl Cluster {
                     local_base_ns: last_nk.local_base_ns,
                     clock_drift_ppm: last_nk.clock_drift_ppm.unwrap_or(node_cfg.clock_drift_ppm),
                     boot_count: last_nk.boot_count,
+                    fast_restarts: 0,
+                    cold_restarts: 0,
                     step_base: last_nk.step_base,
                     exited: last_nk.exited,
                     paused: last_nk.paused,
@@ -5452,6 +7208,7 @@ impl Cluster {
                 .get(idx)
                 .cloned()
                 .unwrap_or_else(|| live_cfg.config.schedule.clone());
+            let fast_restart = live_cfg.config.fast_restart;
             let mut live = LiveNode {
                 #[cfg(target_os = "macos")]
                 node_idx: idx,
@@ -5460,8 +7217,16 @@ impl Cluster {
                 vm_gen,
                 next_vm_gen,
                 parked_machines: BTreeMap::new(),
+                parked_restart_gens: HashSet::new(),
+                restart_template: RestartTemplate::new(fast_restart),
                 #[cfg(target_os = "macos")]
                 parked_workers: BTreeMap::new(),
+                #[cfg(target_os = "macos")]
+                restart_worker: None,
+                #[cfg(target_os = "macos")]
+                restart_worker_meta: None,
+                #[cfg(target_os = "macos")]
+                restart_unsupported: !fast_restart,
                 disk: None,
                 disk_checkpoints: BTreeMap::new(),
                 meta,
@@ -5470,6 +7235,8 @@ impl Cluster {
                 local_base_ns: last_nk.local_base_ns,
                 clock_drift_ppm: last_nk.clock_drift_ppm.unwrap_or(node_cfg.clock_drift_ppm),
                 boot_count: last_nk.boot_count,
+                fast_restarts: 0,
+                cold_restarts: 0,
                 step_base: last_nk.step_base,
                 exited: last_nk.exited,
                 paused: last_nk.paused,
@@ -5509,6 +7276,132 @@ impl Cluster {
         })
     }
 
+    /// Transitions a cluster booted with [`DirtyLog::Off`] (huge pages) to
+    /// [`DirtyLog::On`], enabling hypervisor dirty-page tracking on every live
+    /// node (including lazily restarted nodes) so subsequent checkpoints and
+    /// keyframes work seamlessly. Rolls back any newly promoted nodes on
+    /// partial failure, poisoning the cluster if any node failed its own slot
+    /// rollback or if sibling rollback fails (#7996, #7999).
+    pub fn enable_dirty_log(&mut self) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut any_node_poisoned = false;
+        let mut dispatched: Vec<usize> = Vec::new();
+        let mut promoted: Vec<usize> = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let NodeBackend::Worker(w) = &node.backend {
+                match w.send(WorkerReq::EnableDirtyLog) {
+                    Ok(()) => dispatched.push(idx),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if first_err.is_none() {
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                if let NodeBackend::Local(Some(m)) = &mut node.backend {
+                    match m.enable_dirty_log_transition().with_context(|| {
+                        format!("enabling dirty logging on cluster node {}", node.cfg.name)
+                    }) {
+                        Ok(true) => promoted.push(idx),
+                        Ok(false) => {}
+                        Err(e) => {
+                            if m.dev.poisoned.is_some()
+                                || format!("{e:#}")
+                                    .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_node_poisoned = true;
+                            }
+                            first_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for idx in dispatched {
+            let node = &self.nodes[idx];
+            let NodeBackend::Worker(w) = &node.backend else {
+                unreachable!();
+            };
+            let res = match w.recv() {
+                Err(e) => Err(e),
+                Ok(WorkerResp::ResultBool(r)) => r.with_context(|| {
+                    format!("enabling dirty logging on cluster node {}", node.cfg.name)
+                }),
+                Ok(_) => Err(anyhow!(
+                    "unexpected response to EnableDirtyLog from node {}",
+                    node.cfg.name
+                )),
+            };
+            match res {
+                Ok(true) => promoted.push(idx),
+                Ok(false) => {}
+                Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_node_poisoned = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            let mut rollback_err: Option<anyhow::Error> = None;
+            for idx in promoted {
+                let node = &mut self.nodes[idx];
+                let rb = match &mut node.backend {
+                    NodeBackend::Local(Some(m)) => m.disable_dirty_log().with_context(|| {
+                        format!(
+                            "rolling back dirty-log promotion on cluster node {}",
+                            node.cfg.name
+                        )
+                    }),
+                    NodeBackend::Local(None) => Ok(()),
+                    NodeBackend::Worker(w) => w.send(WorkerReq::DisableDirtyLog).and_then(|()| {
+                        match w.recv()? {
+                            WorkerResp::ResultUnit(r) => r.with_context(|| {
+                                format!(
+                                    "rolling back dirty-log promotion on cluster node {}",
+                                    node.cfg.name
+                                )
+                            }),
+                            _ => bail!(
+                                "unexpected response to DisableDirtyLog from node {}",
+                                node.cfg.name
+                            ),
+                        }
+                    }),
+                };
+                if let Err(re) = rb
+                    && rollback_err.is_none()
+                {
+                    rollback_err = Some(re);
+                }
+            }
+            if let Some(re) = rollback_err {
+                let msg = format!("cluster dirty-log promotion rollback failed: {re:#}");
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
+            if any_node_poisoned {
+                let msg = format!("cluster node poisoned during dirty-log promotion: {err:#}");
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
+            return Err(err);
+        }
+        self.dirty_log = DirtyLog::On;
+        Ok(())
+    }
+
     /// Captures a fast, purely in-RAM checkpoint of all cluster nodes (vCPU,
     /// dirty-page delta, CoW [`crate::disk::VirtualDisk`]) and the virtual
     /// switch. Zero `falsim-store` disk I/O and zero page bytes over IPC.
@@ -5520,6 +7413,7 @@ impl Cluster {
             bail!("Cluster::checkpoint requires DirtyLog::On");
         }
         let mut first_err: Option<anyhow::Error> = None;
+        let mut any_promotion_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
@@ -5542,7 +7436,10 @@ impl Cluster {
                 if let NodeBackend::Local(opt) = &mut node.backend {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<DiskCheckpoint>)> {
                         let cp = match opt.as_mut() {
-                            Some(m) => Some(m.checkpoint()?),
+                            Some(m) => {
+                                m.enable_dirty_log()?;
+                                Some(m.checkpoint()?)
+                            }
                             None => None,
                         };
                         let dcp = match &node.disk {
@@ -5564,6 +7461,12 @@ impl Cluster {
                     match res {
                         Ok(pair) => local_results[idx] = Some(pair),
                         Err(e) => {
+                            if opt.as_ref().is_some_and(|m| m.dev.poisoned.is_some())
+                                || format!("{e:#}")
+                                    .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_promotion_poisoned = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -5594,6 +7497,11 @@ impl Cluster {
             match reply_res {
                 Ok(pair) => worker_results[idx] = Some(pair),
                 Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_promotion_poisoned = true;
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -5630,13 +7538,27 @@ impl Cluster {
                     let _ = w.recv();
                 }
             }
+            if any_promotion_poisoned {
+                let msg = format!(
+                    "cluster node poisoned during checkpoint dirty-log promotion: {err:#}"
+                );
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
             return Err(err);
         }
 
         let mut node_states = Vec::with_capacity(self.nodes.len());
-        for (idx, node) in self.nodes.iter().enumerate() {
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
             let (machine_cp, local_disk_cp, worker_disk_cp) = match &node.backend {
                 NodeBackend::Local(_) => {
+                    // Discard any pre-warmed macOS child worker once a local
+                    // checkpoint exists so a later restart stays on the Local
+                    // backend and keeps `local_disk_cp` rewindable (#8161).
+                    #[cfg(target_os = "macos")]
+                    {
+                        node.restart_worker = None;
+                    }
                     let (cp, dcp) = local_results[idx]
                         .take()
                         .expect("local checkpoint captured");
@@ -5924,8 +7846,17 @@ impl Cluster {
                             m.release_checkpoint(cp_id)
                         } else if let Some(parked) = node.parked_machines.get_mut(&vm_gen) {
                             let r = parked.release_parked_checkpoint(cp_id);
-                            if r.is_ok() && !parked.has_checkpoints() {
-                                node.parked_machines.remove(&vm_gen);
+                            let is_restart_vm = node.parked_restart_gens.contains(&vm_gen);
+                            if r.is_ok()
+                                && ((is_restart_vm && parked.live_checkpoint_count().0 <= 1)
+                                    || !parked.has_checkpoints())
+                            {
+                                node.parked_restart_gens.remove(&vm_gen);
+                                if let Some(removed) = node.parked_machines.remove(&vm_gen)
+                                    && is_restart_vm
+                                {
+                                    node.restart_template.reclaim_released_parked(removed);
+                                }
                             }
                             r
                         } else {
@@ -6388,8 +8319,11 @@ impl Cluster {
                 let NodeBackend::Worker(old_w) = old_backend else {
                     unreachable!();
                 };
+                let outgoing_tpl_meta = node.restart_worker_meta.take();
                 if swap_outgoing_has_cps[idx] {
                     node.parked_workers.insert(old_gen, old_w);
+                } else if let Some(tpl_meta) = outgoing_tpl_meta {
+                    node.restart_worker = Some((old_w, tpl_meta));
                 } else {
                     drop(old_w);
                 }
@@ -6457,10 +8391,13 @@ impl Cluster {
                                         .parked_machines
                                         .remove(&ncp.vm_gen)
                                         .expect("validated parked vm_gen in Phase 1");
-                                    if let Some(prev) = opt.take()
-                                        && prev.has_checkpoints()
-                                    {
-                                        node.parked_machines.insert(node.vm_gen, prev);
+                                    if let Some(prev) = opt.take() {
+                                        node.restart_template.reclaim_or_park(
+                                            node.vm_gen,
+                                            prev,
+                                            &mut node.parked_machines,
+                                            &mut node.parked_restart_gens,
+                                        );
                                     }
                                     *opt = Some(parked);
                                     node.vm_gen = ncp.vm_gen;
@@ -6477,10 +8414,13 @@ impl Cluster {
                                 stats.nodes_rewound += 1;
                             }
                             None => {
-                                if let Some(m) = opt.take()
-                                    && m.has_checkpoints()
-                                {
-                                    node.parked_machines.insert(node.vm_gen, m);
+                                if let Some(m) = opt.take() {
+                                    node.restart_template.reclaim_or_park(
+                                        node.vm_gen,
+                                        m,
+                                        &mut node.parked_machines,
+                                        &mut node.parked_restart_gens,
+                                    );
                                 }
                                 node.vm_gen = ncp.vm_gen;
                                 node.meta = None;
@@ -6607,7 +8547,7 @@ impl Cluster {
         self.cluster_step = cp_cluster_step;
         if let Some(b) = branch {
             let mut any_irreversible = true;
-            if let Err(err) = self.branch_switch(b, obs, &mut any_irreversible) {
+            if let Err(err) = self.branch_switch(b, obs, None, &mut any_irreversible) {
                 self.poisoned = Some(format!(
                     "mid-commit branch_switch failure during rewind: {err:#}"
                 ));
@@ -6623,8 +8563,59 @@ impl Cluster {
     /// [`Cluster::rewind_with_branch`] to a checkpoint taken here would.
     /// Running a lineage of branches this way from one checkpoint goes
     /// through the same states every time, and leaves no checkpoint behind.
+    /// Collects sorted, deduplicated node indices that `branch` may immediately
+    /// restart (from `branch.faults` and zero-delay `branch.delayed_faults`).
+    fn branch_immediate_restart_nodes(branch: &BranchConfig, node_count: usize) -> Vec<usize> {
+        let mut nodes = Vec::new();
+        for kind in &branch.faults {
+            if let FaultKind::Restart { node } = *kind
+                && node < node_count
+            {
+                nodes.push(node);
+            }
+        }
+        for &(delay_ns, ref kind) in &branch.delayed_faults {
+            if delay_ns == 0
+                && let FaultKind::Restart { node } = *kind
+                && node < node_count
+            {
+                nodes.push(node);
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Pre-warms reusable pre-mount templates for `nodes` before entering an
+    /// irreversible fault or branch batch. Returns `Ok(true)` when all targets
+    /// are ready (or disabled/unsupported), or `Ok(false)` if `deadline` fired
+    /// before any cluster state was mutated.
+    fn prewarm_restart_templates(
+        &mut self,
+        nodes: &[usize],
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let has_cps = !self.checkpoints.is_empty();
+        for &idx in nodes {
+            if let Some(node) = self.nodes.get_mut(idx)
+                && !node.prewarm_restart_template(deadline, has_cps)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn evict_all_parked_local_templates(&mut self) {
+        for node in &mut self.nodes {
+            node.restart_template.drop_parked();
+        }
+    }
+
     pub fn branch_in_place(&mut self, branch: &BranchConfig) -> Result<()> {
-        self.branch_in_place_inner(branch, None)
+        self.branch_in_place_inner(branch, None, None)
     }
 
     /// Like [`Cluster::branch_in_place`], but delivers all committed immediate
@@ -6634,13 +8625,39 @@ impl Cluster {
         branch: &BranchConfig,
         obs: &mut dyn ClusterObserver,
     ) -> Result<()> {
-        self.branch_in_place_inner(branch, Some(obs))
+        self.branch_in_place_inner(branch, Some(obs), None)
+    }
+
+    /// Like [`Cluster::branch_in_place_observed`], but enforces `deadline` on
+    /// any lazy pre-mount restart template boot BEFORE mutating cluster state.
+    /// Returns `Ok(Some(timed_out_outcome))` when `deadline` fires during
+    /// pre-warming (leaving the cluster completely unpoisoned and reusable), or
+    /// `Ok(None)` once the branch is committed.
+    pub fn branch_in_place_observed_with_deadline(
+        &mut self,
+        branch: &BranchConfig,
+        obs: &mut dyn ClusterObserver,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ClusterOutcome>> {
+        self.ensure_not_poisoned()?;
+        branch
+            .validate_no_nested_apply_branch()
+            .map_err(|msg| anyhow!("{msg}"))?;
+        let restart_nodes = Self::branch_immediate_restart_nodes(branch, self.nodes.len());
+        if !self.prewarm_restart_templates(&restart_nodes, deadline)? {
+            return Ok(Some(self.outcome(ClusterStop::TimedOut)));
+        }
+        // Every restart target in `branch` was pre-warmed under `deadline`
+        // before mutating any state, so commit runs without mid-branch timeout.
+        self.branch_in_place_inner(branch, Some(obs), None)?;
+        Ok(None)
     }
 
     fn branch_in_place_inner(
         &mut self,
         branch: &BranchConfig,
         obs: Option<&mut dyn ClusterObserver>,
+        deadline: Option<Instant>,
     ) -> Result<()> {
         self.ensure_not_poisoned()?;
         branch
@@ -6680,7 +8697,7 @@ impl Cluster {
                 node.cfg.base_seed = nb.base_seed;
                 node.set_branch(nb.schedule, nb.disk_faults)?;
             }
-            self.branch_switch(branch, obs, &mut any_irreversible)
+            self.branch_switch(branch, obs, deadline, &mut any_irreversible)
         })();
         if let Err(err) = res {
             // Always restore switch and reversible per-node state so an
@@ -6711,6 +8728,7 @@ impl Cluster {
         &mut self,
         b: &BranchConfig,
         obs: Option<&mut dyn ClusterObserver>,
+        deadline: Option<Instant>,
         any_irreversible: &mut bool,
     ) -> Result<()> {
         b.validate_no_nested_apply_branch()
@@ -6772,6 +8790,8 @@ impl Cluster {
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                    deadline,
+                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
                 };
                 let actions = self.switch.apply_immediate_fault_with(
                     at_ns,
@@ -6801,6 +8821,8 @@ impl Cluster {
                         dirty_log: self.dirty_log,
                         edge_pause_ppm: self.switch.config().edge_pause_ppm,
                         edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                        deadline,
+                        has_cluster_checkpoints: !self.checkpoints.is_empty(),
                     };
                     let actions = self.switch.apply_immediate_fault_with(
                         at_ns,
@@ -6887,6 +8909,10 @@ impl Cluster {
                 self.nodes.len()
             );
         }
+        NetSwitch::validate_restore_cursors(
+            last.switch_config.as_ref().unwrap_or(&self.config.network),
+            &last.switch,
+        )?;
 
         let mut stats = RestoreStats::default();
 
@@ -7070,8 +9096,13 @@ impl Cluster {
                                 return Err(e);
                             }
                         };
-                        let was_live =
-                            self.nodes[idx].meta.is_some() || !self.checkpoints.is_empty();
+                        #[cfg(target_os = "macos")]
+                        let has_active_template = self.nodes[idx].restart_worker_meta.is_some();
+                        #[cfg(not(target_os = "macos"))]
+                        let has_active_template = false;
+                        let was_live = self.nodes[idx].meta.is_some()
+                            || !self.checkpoints.is_empty()
+                            || has_active_template;
                         let new_vm_gen = self.nodes[idx].alloc_vm_gen();
                         *full_vm_gen_slot = Some(new_vm_gen);
                         #[cfg(target_os = "macos")]
@@ -7213,29 +9244,29 @@ impl Cluster {
             encoders: EncodersPair,
             disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
             cfg: Config,
+            dirty_log: DirtyLog,
             state: crate::checkpoint::LocalMachineBackupState,
             old_meta: Option<NodeMeta>,
         }
         #[cfg(target_os = "macos")]
-        let restore_macos_local_backups =
-            |nodes: &mut [LiveNode], backups: Vec<MacosLocalBackup>, dirty_log: DirtyLog| {
-                for b in backups {
-                    if let Ok(mut restored_old) =
-                        Machine::restore(&b.cfg, &[b.kf], &b.pages, &[], dirty_log)
-                    {
-                        restored_old.restore_local_backup_state(b.state);
-                        restored_old.set_encoders(b.encoders.0, b.encoders.1);
-                        if let Some(d) = b.disk {
-                            restored_old.set_disk(d);
-                        }
-                        nodes[b.idx].meta =
-                            b.old_meta.or_else(|| Some(NodeMeta::from_machine(&restored_old)));
-                        if let NodeBackend::Local(opt) = &mut nodes[b.idx].backend {
-                            *opt = Some(Box::new(restored_old));
-                        }
+        let restore_macos_local_backups = |nodes: &mut [LiveNode], backups: Vec<MacosLocalBackup>| {
+            for b in backups {
+                if let Ok(mut restored_old) =
+                    Machine::restore(&b.cfg, &[b.kf], &b.pages, &[], b.dirty_log)
+                {
+                    restored_old.restore_local_backup_state(b.state);
+                    restored_old.set_encoders(b.encoders.0, b.encoders.1);
+                    if let Some(d) = b.disk {
+                        restored_old.set_disk(d);
+                    }
+                    nodes[b.idx].meta =
+                        b.old_meta.or_else(|| Some(NodeMeta::from_machine(&restored_old)));
+                    if let NodeBackend::Local(opt) = &mut nodes[b.idx].backend {
+                        *opt = Some(Box::new(restored_old));
                     }
                 }
-            };
+            }
+        };
 
         #[cfg(target_os = "macos")]
         let mut replacement_workers: Vec<(usize, NodeWorker, NodeMeta)> = Vec::new();
@@ -7418,6 +9449,17 @@ impl Cluster {
         }
 
         if first_err.is_none() {
+            #[cfg(target_os = "macos")]
+            {
+                let needs_local_full = self.nodes.iter().enumerate().any(|(idx, n)| {
+                    matches!(n.backend, NodeBackend::Local(_))
+                        && last.nodes[idx].keyframe.is_some()
+                        && local_staged_in_place[idx].is_none()
+                });
+                if needs_local_full {
+                    self.evict_all_parked_local_templates();
+                }
+            }
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 let NodeBackend::Local(opt) = &mut node.backend else {
                     continue;
@@ -7523,6 +9565,7 @@ impl Cluster {
                     let backup_kf = old_m.snapshot_non_destructive(&mut backup_pages).ok();
                     let backup_enc = old_m.encoders();
                     let backup_disk = old_m.disk();
+                    let backup_dirty_log = old_m.dirty_log;
                     let backup_state = old_m.take_local_backup_state();
                     let mut backup_cfg = strip_disk_config(&node.cfg.config);
                     if node.boot_count > 1 {
@@ -7539,6 +9582,7 @@ impl Cluster {
                             encoders: backup_enc,
                             disk: backup_disk,
                             cfg: backup_cfg,
+                            dirty_log: backup_dirty_log,
                             state: backup_state,
                             old_meta,
                         });
@@ -7602,7 +9646,7 @@ impl Cluster {
             }
             drop(full_local_machines);
             #[cfg(target_os = "macos")]
-            restore_macos_local_backups(&mut self.nodes, macos_local_backups, self.dirty_log);
+            restore_macos_local_backups(&mut self.nodes, macos_local_backups);
             discard_all_staged(
                 &mut self.nodes,
                 &mut staged_disks,
@@ -7735,7 +9779,7 @@ impl Cluster {
             }
             drop(full_local_machines);
             #[cfg(target_os = "macos")]
-            restore_macos_local_backups(&mut self.nodes, macos_local_backups, self.dirty_log);
+            restore_macos_local_backups(&mut self.nodes, macos_local_backups);
             discard_all_staged(
                 &mut self.nodes,
                 &mut staged_disks,
@@ -7825,6 +9869,7 @@ impl Cluster {
                 // drop the old worker subprocess cleanly and clear old staged disk.
                 staged_disks[idx] = None;
                 self.nodes[idx].backend = NodeBackend::Worker(w);
+                self.nodes[idx].restart_worker_meta = None;
                 self.nodes[idx].meta = Some(meta);
                 if let Some(vg) = full_worker_vm_gens[idx] {
                     self.nodes[idx].vm_gen = vg;
@@ -7832,6 +9877,7 @@ impl Cluster {
                 stats.full_restore_nodes += 1;
             }
             for (idx, meta) in crashed_full_metas {
+                self.nodes[idx].restart_worker_meta = None;
                 self.nodes[idx].meta = Some(meta);
                 if let Some(vg) = full_worker_vm_gens[idx] {
                     self.nodes[idx].vm_gen = vg;
@@ -7845,7 +9891,16 @@ impl Cluster {
             let NodeBackend::Local(opt) = &mut node.backend else {
                 unreachable!("local full entry is always local");
             };
+            if let Some(prev) = opt.take() {
+                node.restart_template.reclaim_or_park(
+                    node.vm_gen,
+                    prev,
+                    &mut node.parked_machines,
+                    &mut node.parked_restart_gens,
+                );
+            }
             node.parked_machines.clear();
+            node.parked_restart_gens.clear();
             node.vm_gen = new_vm_gen;
             *opt = Some(Box::new(m));
             node.meta = Some(meta);
@@ -7857,8 +9912,16 @@ impl Cluster {
             if last_nk.keyframe.is_none() {
                 match &mut node.backend {
                     NodeBackend::Local(opt) => {
-                        *opt = None;
+                        if let Some(prev) = opt.take() {
+                            node.restart_template.reclaim_or_park(
+                                node.vm_gen,
+                                prev,
+                                &mut node.parked_machines,
+                                &mut node.parked_restart_gens,
+                            );
+                        }
                         node.parked_machines.clear();
+                        node.parked_restart_gens.clear();
                     }
                     NodeBackend::Worker(w) => {
                         w.send(WorkerReq::DropMachine)?;
@@ -7875,9 +9938,14 @@ impl Cluster {
                 stats.crashed_nodes += 1;
             } else {
                 node.parked_machines.clear();
+                node.parked_restart_gens.clear();
             }
             #[cfg(target_os = "macos")]
-            node.parked_workers.clear();
+            {
+                node.parked_workers.clear();
+                node.restart_worker = None;
+                node.restart_worker_meta = None;
+            }
             node.cluster_ns = last_nk.cluster_ns;
             node.boot_cluster_ns = last_nk.boot_cluster_ns;
             node.local_base_ns = last_nk.local_base_ns;
@@ -7936,6 +10004,9 @@ impl Cluster {
         node_parents: &[Option<u64>],
     ) -> Result<ClusterKeyframe> {
         self.ensure_not_poisoned()?;
+        if self.dirty_log != DirtyLog::On {
+            bail!("Cluster::keyframe requires DirtyLog::On");
+        }
         let store_path = pages.store_path().map(Path::to_path_buf);
 
         // Capture non-destructive disk snapshots BEFORE draining guest RAM
@@ -7981,11 +10052,15 @@ impl Cluster {
                 }
             }
         }
+        let mut any_promotion_poisoned = false;
         if first_err.is_none() {
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 if let NodeBackend::Local(Some(m)) = &mut node.backend {
                     let np = node_parents.get(idx).copied().flatten();
-                    match m.stage_keyframe(pages, np) {
+                    match m
+                        .enable_dirty_log()
+                        .and_then(|()| m.stage_keyframe(pages, np))
+                    {
                         Ok(kf) => {
                             let origin = (kf.parent.is_none() && self.dirty_log == DirtyLog::On)
                                 .then(|| kf.pages.clone());
@@ -7993,6 +10068,12 @@ impl Cluster {
                             node_kfs_opt[idx] = Some(kf);
                         }
                         Err(e) => {
+                            if m.dev.poisoned.is_some()
+                                || format!("{e:#}")
+                                    .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_promotion_poisoned = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -8055,15 +10136,27 @@ impl Cluster {
                         )),
                     }
                 };
-                if let Err(e) = reply_res
-                    && first_err.is_none()
-                {
-                    first_err = Some(e);
+                if let Err(e) = reply_res {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_promotion_poisoned = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
             }
         }
 
         if let Some(err) = first_err {
+            if any_promotion_poisoned {
+                let msg = format!(
+                    "cluster node poisoned during keyframe dirty-log promotion: {err:#}"
+                );
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
             // Every local node and worker kept its drained dirty pages in
             // `keyframe_dirty_pages` and its prior `origin`; skipping Phase 2
             // preserves them for retry (#1199).
@@ -8193,6 +10286,14 @@ impl Cluster {
 
     pub fn node_boot_count(&self, node: usize) -> u32 {
         self.nodes.get(node).map_or(0, |n| n.boot_count)
+    }
+
+    /// Returns `(fast_restarts, cold_restarts)` executed on `node` over the
+    /// lifetime of this [`Cluster`] instance.
+    pub fn node_restart_counts(&self, node: usize) -> (u64, u64) {
+        self.nodes
+            .get(node)
+            .map_or((0, 0), |n| (n.fast_restarts, n.cold_restarts))
     }
 
     pub fn node_disk_stats(&self, node: usize) -> Result<Option<crate::disk::DiskStats>> {
@@ -8613,13 +10714,21 @@ impl Cluster {
     }
 
     pub fn node_machine_mut(&mut self, node: usize) -> Option<&mut Machine> {
-        let dirty_log = self.dirty_log;
-        let has_cluster_checkpoints = !self.checkpoints.is_empty();
-        let live = self.nodes.get_mut(node)?;
-        if matches!(live.backend, NodeBackend::Worker(_)) && has_cluster_checkpoints {
+        if self.poisoned.is_some() {
             return None;
         }
-        live.ensure_local_machine_mut(dirty_log)
+        let dirty_log = self.dirty_log;
+        let has_cluster_checkpoints = !self.checkpoints.is_empty();
+        let is_worker = matches!(self.nodes.get(node)?.backend, NodeBackend::Worker(_));
+        if is_worker && has_cluster_checkpoints {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if is_worker {
+            self.evict_all_parked_local_templates();
+        }
+        let live = self.nodes.get_mut(node)?;
+        live.ensure_local_machine_mut(dirty_log, &mut self.poisoned)
     }
 
     /// Writes `bytes` at `offset` inside node `node`'s coverage region without
@@ -8737,6 +10846,8 @@ impl Cluster {
             dirty_log: self.dirty_log,
             edge_pause_ppm: self.switch.config().edge_pause_ppm,
             edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+            deadline: None,
+            has_cluster_checkpoints: !self.checkpoints.is_empty(),
         };
         let actions =
             self.switch
@@ -8875,6 +10986,8 @@ impl Cluster {
             cfg.seed = reboot_seed(live.cfg.base_seed, live.boot_count);
         }
         let local_trace = boot_local_trace(node_trace, live.step_base);
+        #[cfg(target_os = "macos")]
+        self.evict_all_parked_local_templates();
         let mut cloned = Machine::restore(&cfg, &[kf], &mem_pages, &local_trace, DirtyLog::Off)?;
         if let Some(d) = cloned_disk {
             cloned.set_disk(d);
@@ -8888,11 +11001,40 @@ impl Cluster {
     /// Takes ownership of one node's live [`Machine`] (for `falsim cat`,
     /// `files`, `shell`, or `gdb` after seeking the cluster to a step).
     pub fn take_node_machine(&mut self, node: usize) -> Result<Machine> {
+        self.ensure_not_poisoned()?;
+        let dirty_log = self.dirty_log;
+        #[cfg(target_os = "macos")]
+        if self
+            .nodes
+            .get(node)
+            .is_some_and(|n| matches!(n.backend, NodeBackend::Worker(_)))
+        {
+            self.evict_all_parked_local_templates();
+        }
         let live = self
             .nodes
             .get_mut(node)
             .with_context(|| format!("node index {node} out of range"))?;
-        let mut m = live.take_machine(DirtyLog::Off)?;
+        let (mut m, _) = match live.take_machine(dirty_log) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let local_poisoned = matches!(
+                    &live.backend,
+                    NodeBackend::Local(Some(m)) if m.dev.poisoned.is_some()
+                );
+                if local_poisoned
+                    || format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                {
+                    let msg = format!(
+                        "cluster node poisoned during machine handoff dirty-log promotion: {e:#}"
+                    );
+                    self.poisoned = Some(msg.clone());
+                    return Err(e.context(msg));
+                }
+                return Err(e);
+            }
+        };
         m.set_cluster_mode(false);
         Ok(m)
     }
@@ -9050,9 +11192,20 @@ impl Cluster {
                     _ => None,
                 })
             {
-                self.branch_in_place_inner(&branch, Some(obs))?;
+                if let Some(timed_out) =
+                    self.branch_in_place_observed_with_deadline(&branch, obs, deadline)?
+                {
+                    return Ok(timed_out);
+                }
                 self.switch.consume_next_pinned_fault();
                 continue;
+            }
+            if let Some(restart_node) = self
+                .switch
+                .due_pinned_restart_node(self.cluster_ns, self.cluster_step)
+                && !self.prewarm_restart_templates(&[restart_node], deadline)?
+            {
+                return Ok(self.outcome(ClusterStop::TimedOut));
             }
             let pinned_fired = {
                 let mut hooks = ClusterFaultHooks {
@@ -9062,13 +11215,21 @@ impl Cluster {
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                    deadline,
+                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
                 };
-                self.switch.fire_next_pinned_fault_with(
+                match self.switch.fire_next_pinned_fault_with(
                     self.cluster_ns,
                     self.cluster_step,
                     &mut net_events,
                     &mut hooks,
-                )?
+                ) {
+                    Ok(v) => v,
+                    Err(err) if self.poisoned.is_none() && is_template_boot_timeout(&err) => {
+                        return Ok(self.outcome(ClusterStop::TimedOut));
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             if let Some((fault_ns, actions)) = pinned_fired {
                 self.flush_net_events(&mut net_events, obs);
@@ -9170,8 +11331,15 @@ impl Cluster {
                 }
 
                 // Fire timed faults / nemesis ticks due at <= jump_to.
-                if self.fire_due_timed_faults_and_apply(jump_to, &mut net_events, obs)? {
-                    continue;
+                match self.fire_due_timed_faults_and_apply(
+                    jump_to,
+                    &mut net_events,
+                    obs,
+                    deadline,
+                )? {
+                    TimedFaultStep::Fired => continue,
+                    TimedFaultStep::None => {}
+                    TimedFaultStep::TimedOut => return Ok(self.outcome(ClusterStop::TimedOut)),
                 }
 
                 // Wake any alive idle nodes whose timer is due at <= jump_to.
@@ -9234,8 +11402,10 @@ impl Cluster {
                 .next_timed_fault_ns()
                 .is_some_and(|t| t <= gvt)
             {
-                let _ = self.fire_due_timed_faults_and_apply(gvt, &mut net_events, obs)?;
-                continue;
+                match self.fire_due_timed_faults_and_apply(gvt, &mut net_events, obs, deadline)? {
+                    TimedFaultStep::TimedOut => return Ok(self.outcome(ClusterStop::TimedOut)),
+                    TimedFaultStep::Fired | TimedFaultStep::None => continue,
+                }
             }
 
             // 3b. Purge in-flight frames addressed to dead (!is_alive) nodes
@@ -9986,7 +12156,17 @@ impl Cluster {
         up_to_ns: u64,
         net_events: &mut Vec<NetEvent>,
         obs: &mut dyn ClusterObserver,
-    ) -> Result<bool> {
+        deadline: Option<Instant>,
+    ) -> Result<TimedFaultStep> {
+        // Pre-warm every restart target across the ENTIRE due timed sequence
+        // (including any due timed `ApplyBranch`, dynamic faults, and nemesis
+        // ticks) BEFORE mutating switch state, flushing events, or bumping
+        // `cluster_step`, so a deadline timeout never commits a partial prefix
+        // or reorders timed branches against pinned faults.
+        let restart_nodes = self.switch.due_timed_restart_nodes(up_to_ns);
+        if !self.prewarm_restart_templates(&restart_nodes, deadline)? {
+            return Ok(TimedFaultStep::TimedOut);
+        }
         let mut any_fired = false;
         loop {
             let mut fault_actions = Vec::new();
@@ -9998,6 +12178,8 @@ impl Cluster {
                     dirty_log: self.dirty_log,
                     edge_pause_ppm: self.switch.config().edge_pause_ppm,
                     edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                    deadline: None,
+                    has_cluster_checkpoints: !self.checkpoints.is_empty(),
                 };
                 self.switch.fire_due_timed_faults_with(
                     up_to_ns,
@@ -10018,14 +12200,18 @@ impl Cluster {
             }
             fire_res?;
             if let Some(branch) = self.switch.peek_next_due_timed_apply_branch(up_to_ns) {
-                self.branch_in_place_inner(&branch, Some(obs))?;
+                self.branch_in_place_inner(&branch, Some(obs), None)?;
                 self.switch.consume_next_timed_fault();
                 any_fired = true;
                 continue;
             }
             break;
         }
-        Ok(any_fired)
+        Ok(if any_fired {
+            TimedFaultStep::Fired
+        } else {
+            TimedFaultStep::None
+        })
     }
 
     fn apply_fault_action(
@@ -10217,6 +12403,26 @@ impl Cluster {
             return Ok(());
         }
 
+        // If the destination's RX ring is ready and does not accept TSO4
+        // super-frames, segment into standard <= 1514-byte fully-checksummed
+        // packets through `pending_rx` so non-TSO peers never stall or see
+        // unsegmented partial-checksum frames.
+        let needs_tso_split = self.nodes[dst]
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.net_rx_ready && !m.net_accepts_tso4);
+        if needs_tso_split
+            && let Some(segs) = crate::virtio_net::segment_tso4_frame(&frame.frame)
+        {
+            for seg in segs {
+                let mut seg_frame = frame.clone();
+                seg_frame.frame = seg;
+                self.nodes[dst].pending_rx.push_back(seg_frame);
+            }
+            self.drain_pending_rx(dst, events)?;
+            return Ok(());
+        }
+
         let delivered = self.nodes[dst].deliver_rx_frame(&frame.frame)?;
         if delivered {
             self.switch.note_delivered_at(delivered_at, &frame, events);
@@ -10231,6 +12437,21 @@ impl Cluster {
 
     fn drain_pending_rx(&mut self, idx: usize, events: &mut Vec<NetEvent>) -> Result<()> {
         while let Some(front) = self.nodes[idx].pending_rx.front().cloned() {
+            let needs_tso_split = self.nodes[idx]
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.net_rx_ready && !m.net_accepts_tso4);
+            if needs_tso_split
+                && let Some(segs) = crate::virtio_net::segment_tso4_frame(&front.frame)
+            {
+                self.nodes[idx].pending_rx.pop_front();
+                for seg in segs.into_iter().rev() {
+                    let mut seg_frame = front.clone();
+                    seg_frame.frame = seg;
+                    self.nodes[idx].pending_rx.push_front(seg_frame);
+                }
+                continue;
+            }
             let delivered_at = front.deliver_at_ns.max(self.nodes[idx].cluster_ns);
             let delivered = self.nodes[idx].deliver_rx_frame(&front.frame)?;
             if delivered {
@@ -10458,6 +12679,10 @@ mod tests {
                 virtio_devices: true,
                 virtio_devices_v2: true,
                 fast_cluster_exits: false,
+                virtio_fast_path: false,
+                fast_restart: false,
+                root_blk: None,
+                root_blk_hash: None,
             },
             base_seed: 1,
             clock_skew_ns: 0,
@@ -10491,8 +12716,16 @@ mod tests {
             vm_gen: 1,
             next_vm_gen: 2,
             parked_machines: BTreeMap::new(),
+            parked_restart_gens: HashSet::new(),
+            restart_template: RestartTemplate::Unsupported,
             #[cfg(target_os = "macos")]
             parked_workers: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            restart_worker: None,
+            #[cfg(target_os = "macos")]
+            restart_worker_meta: None,
+            #[cfg(target_os = "macos")]
+            restart_unsupported: true,
             disk,
             disk_checkpoints: BTreeMap::new(),
             meta: None,
@@ -10501,6 +12734,8 @@ mod tests {
             local_base_ns: 0,
             clock_drift_ppm: 0,
             boot_count: 1,
+            fast_restarts: 0,
+            cold_restarts: 0,
             step_base: 42,
             exited: false,
             paused: true,
@@ -10917,8 +13152,16 @@ mod tests {
             vm_gen: 1,
             next_vm_gen: 2,
             parked_machines: BTreeMap::new(),
+            parked_restart_gens: HashSet::new(),
+            restart_template: RestartTemplate::Unsupported,
             #[cfg(target_os = "macos")]
             parked_workers: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            restart_worker: None,
+            #[cfg(target_os = "macos")]
+            restart_worker_meta: None,
+            #[cfg(target_os = "macos")]
+            restart_unsupported: true,
             disk: None,
             disk_checkpoints: BTreeMap::new(),
             meta: None,
@@ -10927,6 +13170,8 @@ mod tests {
             local_base_ns: 0,
             clock_drift_ppm: 0,
             boot_count: 1,
+            fast_restarts: 0,
+            cold_restarts: 0,
             step_base: 0,
             exited: false,
             paused: false,
@@ -11594,9 +13839,9 @@ mod tests {
         let mut obs = NetCollector(Vec::new());
         let mut net_events = Vec::new();
         let fired = cluster
-            .fire_due_timed_faults_and_apply(500, &mut net_events, &mut obs)
+            .fire_due_timed_faults_and_apply(500, &mut net_events, &mut obs, None)
             .expect("timed ApplyBranch followed by same-timestamp Heal succeeds");
-        assert!(fired);
+        assert!(matches!(fired, TimedFaultStep::Fired));
         assert!(
             cluster.switch.snapshot().blocked.is_empty(),
             "ApplyBranch at t=500 must run BEFORE Heal at t=500 so cluster ends healed"
@@ -11636,7 +13881,7 @@ mod tests {
         let mut net_events2 = Vec::new();
         assert!(
             cluster
-                .fire_due_timed_faults_and_apply(500, &mut net_events2, &mut obs2)
+                .fire_due_timed_faults_and_apply(500, &mut net_events2, &mut obs2, None)
                 .is_err()
         );
         assert_eq!(
@@ -11881,6 +14126,8 @@ mod tests {
             now: 500,
             is_idle: false,
             net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
             timer_deadline: None,
             stopped: None,
             can_restore_in_place: false,
@@ -11891,6 +14138,8 @@ mod tests {
             now: 500,
             is_idle: false,
             net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
             timer_deadline: None,
             stopped: None,
             can_restore_in_place: false,

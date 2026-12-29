@@ -29,6 +29,11 @@ from .grpc_client import (
     TunnelReader,
     TunnelWriter,
 )
+from .hotbed import (
+    HotbedBackend,
+    collect_known_probes,
+    resolve_backend,
+)
 from .node import NodeHandle
 from .types import (
     BranchConfig,
@@ -245,10 +250,22 @@ class LocalTcpProxy:
             self._tasks.clear()
 
 
+_URI_SCHEME_PREFIXES = (
+    "nbd+unix://",
+    "cladefs-snap://",
+    "http://",
+    "https://",
+)
+
+
+def _is_uri_ref(raw: str) -> bool:
+    return raw.startswith(_URI_SCHEME_PREFIXES)
+
+
 def _prefix_cwd(path: str) -> str:
     """Makes a relative host path absolute relative to caller cwd WITHOUT
     lexically collapsing `..`, preserving OS symlink traversal semantics."""
-    if os.path.isabs(path):
+    if _is_uri_ref(path) or os.path.isabs(path):
         return path
     return os.path.join(os.getcwd(), path)
 
@@ -283,6 +300,8 @@ class ClusterInspection:
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
         dedicated: bool = False,
+        backend: Optional[str] = None,
+        hotbed_url: Optional[str] = None,
     ) -> None:
         self._cluster_ref = cluster
         self._specs = [_normalize_forward_spec(f) for f in forward]
@@ -436,6 +455,8 @@ class Cluster:
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
         dedicated: bool = False,
+        backend: Optional[str] = None,
+        hotbed_url: Optional[str] = None,
     ) -> None:
         self.name = name
         self._network: Dict[str, Any] = {
@@ -493,6 +514,8 @@ class Cluster:
             strict_server_options=explicit_server_opts,
         )
 
+        self._backend = backend
+        self._hotbed_url = hotbed_url
         self._nodes: List[Dict[str, Any]] = []
         self._links: List[Dict[str, Any]] = []
         self._started = False
@@ -501,6 +524,8 @@ class Cluster:
 
     def _host_path(self, path: Union[str, os.PathLike[str]]) -> str:
         raw = os.fspath(path)
+        if _is_uri_ref(raw):
+            return raw
         if self._grpc.is_local_target:
             return _prefix_cwd(raw)
         return raw
@@ -578,6 +603,7 @@ class Cluster:
         rack: Optional[str] = None,
         dc: Optional[str] = None,
         root: Optional[Union[str, os.PathLike[str]]] = None,
+        root_hash: Optional[str] = None,
         image: Optional[str] = None,
         build: Optional[Union[str, os.PathLike[str], Dict[str, Any]]] = None,
         packages: Optional[Sequence[str]] = None,
@@ -668,6 +694,8 @@ class Cluster:
             node["dc"] = dc
         if root is not None:
             node["root"] = self._host_path(root)
+        if root_hash is not None:
+            node["root_hash"] = str(root_hash)
         if image is not None:
             node["image"] = self._oci_image_ref(image)
         if build is not None:
@@ -743,6 +771,173 @@ class Cluster:
     def node(self, name: str) -> NodeHandle:
         """Returns a :class:`NodeHandle` for ``name`` (useful after :meth:`from_snapshot`)."""
         return NodeHandle(self, name)
+
+    def to_spec(
+        self,
+        *,
+        mem_mib: Optional[int] = None,
+        cores: Optional[int] = None,
+        max_virtual_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Serializes this cluster's declarative configuration into a
+        self-contained ``ClusterSpecFile`` dictionary."""
+        if not self._nodes:
+            raise ClusterError("to_spec() requires at least one node registered via add_node()")
+        network = dict(self._network)
+        if self._links:
+            network["links"] = [dict(l) for l in self._links]
+        spec: Dict[str, Any] = {
+            "name": self.name,
+            "mem_mib": int(mem_mib if mem_mib is not None else self._mem_mib),
+            "cores": int(cores if cores is not None else self._cores),
+            "stop_when": self._stop_when,
+            "max_virtual_ms": int(
+                max_virtual_ms if max_virtual_ms is not None else self._max_virtual_ms
+            ),
+            "network": network,
+            "packages": list(self._packages),
+            "nodes": [dict(n) for n in self._nodes],
+        }
+        if self._slice_us is not None:
+            spec["slice_us"] = int(self._slice_us)
+        if self._faults:
+            spec["faults"] = list(self._faults)
+        if self._nemesis is not None:
+            spec["nemesis"] = dict(self._nemesis)
+        return spec
+
+    def to_explore_request(
+        self,
+        spec_path: Optional[Union[str, os.PathLike[str]]] = None,
+        *,
+        mode: str = "guided",
+        branches: Optional[int] = None,
+        time_budget_ms: Optional[int] = None,
+        sample_ms: int = 20,
+        edge_buckets: str = "presence",
+        sancov: str = "all",
+        sancov_nodes: Optional[Sequence[str]] = None,
+        warm_ms: int = 50,
+        warm_until_signal: Optional[str] = None,
+        quiesce_ms: int = 0,
+        warm_cache: bool = True,
+        seed: Optional[int] = None,
+        jobs: Optional[int] = None,
+        epoch: Optional[int] = None,
+        mem_mib: Optional[int] = None,
+        cores: Optional[int] = None,
+        max_virtual_ms: Optional[int] = None,
+        nemesis: bool = False,
+        buggify: bool = False,
+        jitter_ms: Optional[int] = None,
+        jitter_us: Optional[int] = None,
+        disk_faults: Optional[Union[DiskFaults, Dict[str, Any]]] = None,
+        all: bool = False,
+        max_failure_groups: Optional[int] = None,
+        abort_on_systematic_failure: bool = True,
+        strict_properties: bool = False,
+        edge_pause_ppm: int = 0,
+        edge_pause_mode: str = "uniform",
+        record_failure: bool = False,
+        record_max_groups: Optional[int] = None,
+        minimize: bool = False,
+        minimize_max_trials: Optional[int] = None,
+        minimize_budget_ms: Optional[int] = None,
+        want_report_html: bool = False,
+        want_repro: bool = False,
+        wall_timeout_ms: Optional[int] = None,
+        sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+        known_probes: Optional[Sequence[str]] = None,
+        shards: int = 1,
+        override: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, Any]:
+        """Builds a self-contained ``POST /explore`` request payload for
+        Hotbed's L0 bare-metal Falsim bridge (including client-side ELF probe
+        extraction from ``sites_from``)."""
+        if spec_path is not None:
+            with open(os.fspath(spec_path), "r", encoding="utf-8") as fh:
+                spec_dict = json.load(fh)
+        else:
+            spec_dict = self.to_spec(
+                mem_mib=mem_mib, cores=cores, max_virtual_ms=max_virtual_ms
+            )
+        options: Dict[str, Any] = {
+            "mode": mode,
+            "sample_ms": int(sample_ms),
+            "edge_buckets": edge_buckets,
+            "sancov": sancov,
+            "warm_ms": int(warm_ms),
+            "quiesce_ms": int(quiesce_ms),
+            "warm_cache": bool(warm_cache),
+            "seed": int(seed if seed is not None else (self._seed or 0)),
+            "nemesis_enabled": bool(nemesis),
+            "buggify": bool(buggify),
+            "all": bool(all),
+            "abort_on_systematic_failure": bool(abort_on_systematic_failure),
+            "strict_properties": bool(strict_properties),
+            "edge_pause_ppm": int(edge_pause_ppm),
+            "edge_pause_mode": edge_pause_mode,
+            "record_failure": bool(record_failure),
+            "minimize": bool(minimize),
+            "want_report_html": bool(want_report_html),
+            "want_repro": bool(want_repro),
+        }
+        if branches is not None:
+            options["branches"] = int(branches)
+        if time_budget_ms is not None:
+            options["time_budget_ms"] = int(time_budget_ms)
+        if warm_until_signal is not None:
+            options["warm_until_signal"] = str(warm_until_signal)
+        if jobs is not None:
+            options["jobs"] = int(jobs)
+        if epoch is not None:
+            options["epoch"] = int(epoch)
+        elif self._epoch is not None:
+            options["epoch"] = int(self._epoch)
+        if spec_path is not None:
+            if mem_mib is not None:
+                options["mem_mib"] = int(mem_mib)
+            if cores is not None:
+                options["cores"] = int(cores)
+            if max_virtual_ms is not None:
+                options["max_virtual_ms"] = int(max_virtual_ms)
+        if jitter_ms is not None:
+            options["jitter_ms"] = int(jitter_ms)
+        if jitter_us is not None:
+            options["jitter_us"] = int(jitter_us)
+        if disk_faults is not None:
+            options["disk_faults"] = (
+                disk_faults.to_dict()
+                if isinstance(disk_faults, DiskFaults)
+                else dict(disk_faults)
+            )
+        if max_failure_groups is not None:
+            options["max_failure_groups"] = int(max_failure_groups)
+        if record_max_groups is not None:
+            options["record_max_groups"] = int(record_max_groups)
+        if minimize_max_trials is not None:
+            options["minimize_max_trials"] = int(minimize_max_trials)
+        if minimize_budget_ms is not None:
+            options["minimize_budget_ms"] = int(minimize_budget_ms)
+        if wall_timeout_ms is not None:
+            options["wall_timeout_ms"] = int(wall_timeout_ms)
+        if sancov_nodes is not None:
+            options["sancov_nodes"] = [str(n) for n in sancov_nodes]
+
+        probes = collect_known_probes(
+            known_probes=known_probes,
+            sites_from=sites_from,
+        )
+        override_payload = {"falsim": None, "kernel": None, "initrd": None}
+        if override:
+            override_payload.update(override)
+        return {
+            "spec": spec_dict,
+            "options": options,
+            "known_probes": probes,
+            "shards": max(1, int(shards)),
+            "override": override_payload,
+        }
 
     async def start(self) -> Dict[str, Any]:
         """Boots all configured VMs and begins deterministic recording."""
@@ -1834,7 +2029,7 @@ class Cluster:
 
     async def run_spec(
         self,
-        path: Union[str, os.PathLike[str]],
+        path: Optional[Union[str, os.PathLike[str]]] = None,
         *,
         seed: Optional[int] = None,
         schedule: Optional[int] = None,
@@ -1847,7 +2042,58 @@ class Cluster:
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
+        backend: Optional[str] = None,
+        hotbed_url: Optional[str] = None,
+        hotbed_override: Optional[Dict[str, Optional[str]]] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, Any]:
+        effective_backend = resolve_backend(
+            backend if backend is not None else getattr(self, "_backend", None)
+        )
+        if effective_backend == "hotbed":
+            if path is not None:
+                with open(os.fspath(path), "r", encoding="utf-8") as fh:
+                    spec_dict = json.load(fh)
+            else:
+                spec_dict = self.to_spec(
+                    mem_mib=mem_mib, cores=cores, max_virtual_ms=max_virtual_ms
+                )
+            opts: Dict[str, Any] = {}
+            if seed is not None:
+                opts["seed"] = int(seed)
+            if schedule is not None:
+                opts["schedule"] = int(schedule)
+            if epoch is not None:
+                opts["epoch"] = int(epoch)
+            if mem_mib is not None:
+                opts["mem_mib"] = int(mem_mib)
+            if cores is not None:
+                opts["cores"] = int(cores)
+            if max_virtual_ms is not None:
+                opts["max_virtual_ms"] = int(max_virtual_ms)
+            if nemesis_enabled is not None:
+                opts["nemesis_enabled"] = bool(nemesis_enabled)
+            if buggify is not None:
+                opts["buggify"] = bool(buggify)
+            if keyframes is not None:
+                opts["keyframes"] = bool(keyframes)
+            if wall_timeout_ms is not None:
+                opts["wall_timeout_ms"] = int(wall_timeout_ms)
+            hb = HotbedBackend(
+                hotbed_url if hotbed_url is not None else getattr(self, "_hotbed_url", None)
+            )
+            res = await hb.run(
+                spec_dict,
+                opts,
+                override=hotbed_override,
+                on_progress=on_progress,
+            )
+            self._finished = True
+            self.result = res
+            return res
+
+        if path is None:
+            raise ValueError("run_spec requires path when using the local backend")
         req = cluster_pb2.RunSpecRequest(path=self._host_path(path), echo=bool(echo))
         if seed is not None:
             req.seed = int(seed)
@@ -2189,8 +2435,18 @@ class Cluster:
         minimize_out: Optional[Union[str, os.PathLike[str]]] = None,
         repro_out: Optional[Union[str, os.PathLike[str]]] = None,
         report_html: Optional[Union[str, os.PathLike[str]]] = None,
+        report_out: Optional[Union[str, os.PathLike[str]]] = None,
+        coverage_out: Optional[Union[str, os.PathLike[str]]] = None,
         wall_timeout_ms: Optional[int] = None,
         sites_from: Optional[Sequence[Union[str, os.PathLike[str]]]] = None,
+        known_probes: Optional[Sequence[str]] = None,
+        shard_index: Optional[int] = None,
+        shard_count: Optional[int] = None,
+        backend: Optional[str] = None,
+        shards: int = 1,
+        hotbed_url: Optional[str] = None,
+        hotbed_override: Optional[Dict[str, Optional[str]]] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, Any]:
         """Explores the cluster from a warm root over worker processes, as
         ``falsim cluster explore`` does.
@@ -2237,6 +2493,69 @@ class Cluster:
                 )
         else:
             nodes_list = None
+
+        effective_backend = resolve_backend(
+            backend if backend is not None else getattr(self, "_backend", None)
+        )
+        if effective_backend == "hotbed":
+            req_payload = self.to_explore_request(
+                spec_path,
+                mode=mode,
+                branches=branches,
+                time_budget_ms=time_budget_ms,
+                sample_ms=sample_ms,
+                edge_buckets=edge_buckets,
+                sancov=sancov,
+                sancov_nodes=nodes_list,
+                warm_ms=warm_ms,
+                warm_until_signal=warm_until_signal,
+                quiesce_ms=quiesce_ms,
+                warm_cache=warm_cache,
+                seed=seed,
+                jobs=jobs,
+                epoch=epoch,
+                mem_mib=mem_mib,
+                cores=cores,
+                max_virtual_ms=max_virtual_ms,
+                nemesis=nemesis,
+                buggify=buggify,
+                jitter_ms=jitter_ms,
+                jitter_us=jitter_us,
+                disk_faults=disk_faults,
+                all=all,
+                max_failure_groups=max_failure_groups,
+                abort_on_systematic_failure=abort_on_systematic_failure,
+                strict_properties=strict_properties,
+                edge_pause_ppm=edge_pause_ppm,
+                edge_pause_mode=edge_pause_mode,
+                record_failure=record_failure,
+                record_max_groups=record_max_groups,
+                minimize=minimize,
+                minimize_max_trials=minimize_max_trials,
+                minimize_budget_ms=minimize_budget_ms,
+                want_report_html=report_html is not None,
+                want_repro=(repro_out is not None or minimize_out is not None),
+                wall_timeout_ms=wall_timeout_ms,
+                sites_from=sites_from,
+                known_probes=known_probes,
+                shards=shards,
+                override=hotbed_override,
+            )
+            hb = HotbedBackend(
+                hotbed_url if hotbed_url is not None else getattr(self, "_hotbed_url", None)
+            )
+            return await hb.explore(
+                req_payload["spec"],
+                req_payload["options"],
+                known_probes=req_payload["known_probes"],
+                shards=req_payload["shards"],
+                override=req_payload["override"],
+                report_out=report_out,
+                report_html=report_html,
+                repro_out=repro_out if repro_out is not None else minimize_out,
+                on_progress=on_progress,
+            )
+
         params: Dict[str, Any] = {
             "mode": mode,
             "sample_ms": int(sample_ms),
@@ -2323,10 +2642,21 @@ class Cluster:
             params["repro_out"] = self._host_path(repro_out)
         if report_html is not None:
             params["report_html"] = self._host_path(report_html)
+        if report_out is not None:
+            params["report_out"] = self._host_path(report_out)
+        if coverage_out is not None:
+            params["coverage_out"] = self._host_path(coverage_out)
         if wall_timeout_ms is not None:
             params["wall_timeout_ms"] = int(wall_timeout_ms)
         if sites_from:
             params["sites_from"] = [self._host_path(p) for p in sites_from]
+        if known_probes:
+            params["known_probes"] = [str(p) for p in known_probes]
+        if shard_index is not None or shard_count is not None:
+            if shard_index is None or shard_count is None:
+                raise ClusterError("shard_index and shard_count must be set together")
+            params["shard_index"] = int(shard_index)
+            params["shard_count"] = int(shard_count)
         if nodes_list is not None:
             params["sancov_nodes"] = nodes_list
         resp = await self._grpc.invoke(
@@ -2334,6 +2664,35 @@ class Cluster:
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))
             )
         )
+        return json.loads(resp.json)
+
+    async def merge_reports(
+        self,
+        report_paths: Sequence[Union[str, os.PathLike[str]]],
+        *,
+        coverage_paths: Sequence[Union[str, os.PathLike[str]]] = (),
+        repro_paths: Sequence[Union[str, os.PathLike[str]]] = (),
+        out_path: Optional[Union[str, os.PathLike[str]]] = None,
+        report_html: Optional[Union[str, os.PathLike[str]]] = None,
+        repro_out: Optional[Union[str, os.PathLike[str]]] = None,
+    ) -> Dict[str, Any]:
+        """Merges sharded ``ExploreReport`` JSON files (and optional coverage
+        digests and reproducers) into a single authoritative report via
+        ``ClusterService.MergeReports``."""
+        if not report_paths:
+            raise ValueError("merge_reports requires at least one report path")
+        req = cluster_pb2.MergeReportsRequest(
+            report_paths=[self._host_path(p) for p in report_paths],
+            coverage_paths=[self._host_path(p) for p in coverage_paths],
+            repro_paths=[self._host_path(p) for p in repro_paths],
+        )
+        if out_path is not None:
+            req.out_path = self._host_path(out_path)
+        if report_html is not None:
+            req.report_html = self._host_path(report_html)
+        if repro_out is not None:
+            req.repro_out = self._host_path(repro_out)
+        resp = await self._grpc.invoke(lambda s: s.MergeReports(req))
         return json.loads(resp.json)
 
     async def replay_reproducer(

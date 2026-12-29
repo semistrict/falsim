@@ -10,7 +10,8 @@ use crate::arm64::layout::{
     VIRTIO_GPU_MMIO_SIZE, VIRTIO_GPU_SPI, VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_MMIO_SIZE,
     VIRTIO_INPUT_KBD_SPI, VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_MMIO_SIZE,
     VIRTIO_INPUT_PTR_SPI, VIRTIO_NET_MMIO_BASE, VIRTIO_NET_MMIO_SIZE, VIRTIO_NET_SPI,
-    VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_MMIO_SIZE, VIRTIO_RNG_SPI, VIRTIO_VSOCK_MMIO_BASE,
+    VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_MMIO_SIZE, VIRTIO_RNG_SPI, VIRTIO_ROOT_BLK_MMIO_BASE,
+    VIRTIO_ROOT_BLK_MMIO_SIZE, VIRTIO_ROOT_BLK_SPI, VIRTIO_VSOCK_MMIO_BASE,
     VIRTIO_VSOCK_MMIO_SIZE, VIRTIO_VSOCK_SPI,
 };
 
@@ -184,6 +185,8 @@ pub struct FdtConfig<'a> {
     pub virtio_fb: bool,
     /// Whether to expose the `virtio-mmio` `virtio-blk` disk device.
     pub virtio_blk: bool,
+    /// Whether to expose the read-only root `virtio-mmio` `virtio-blk` device.
+    pub virtio_root_blk: bool,
     /// Whether to expose the `virtio-mmio` `virtio-console` device.
     pub virtio_console: bool,
     /// Whether to expose the `virtio-mmio` `virtio-rng` entropy device.
@@ -383,6 +386,14 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
                 VIRTIO_BLK_SPI,
             );
         }
+        if cfg.virtio_root_blk {
+            emit_virtio_mmio_node(
+                &mut fdt,
+                VIRTIO_ROOT_BLK_MMIO_BASE,
+                VIRTIO_ROOT_BLK_MMIO_SIZE,
+                VIRTIO_ROOT_BLK_SPI,
+            );
+        }
         if cfg.virtio_console {
             emit_virtio_mmio_node(
                 &mut fdt,
@@ -441,6 +452,7 @@ mod tests {
             virtio_net: false,
             virtio_fb: false,
             virtio_blk: false,
+            virtio_root_blk: false,
             virtio_console: false,
             virtio_rng: false,
         };
@@ -501,6 +513,7 @@ mod tests {
             virtio_net: false,
             virtio_fb: true,
             virtio_blk: true,
+            virtio_root_blk: false,
             virtio_console: true,
             virtio_rng: true,
         };

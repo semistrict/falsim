@@ -793,6 +793,7 @@ const SAVED_SNAP_VERSION_V9: u32 = 9;
 const SAVED_SNAP_VERSION_V10: u32 = 10;
 const SAVED_SNAP_VERSION_V11: u32 = 11;
 const SAVED_SNAP_VERSION_V12: u32 = 12;
+const SAVED_SNAP_VERSION_V13: u32 = 13;
 /// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
 /// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
 /// coverage carried from earlier boots in the v3 coverage layout. 8: v7
@@ -808,9 +809,11 @@ const SAVED_SNAP_VERSION_V12: u32 = 12;
 /// coverage (`syscalls`); v7..v11 decode pre-syscall
 /// [`falsim_vmm::coverage::LegacyCoverageV11`] carries explicitly. 13: v12
 /// followed by per-keyframe [`crate::cluster::ClusterNestedStateExtension`]
-/// carrying optional x86_64 `kvm_nested_state` blobs. Unshipped dev versions 5
-/// and 6 are rejected fail-closed.
-const SAVED_SNAP_VERSION: u32 = 13;
+/// carrying optional x86_64 `kvm_nested_state` blobs. 14: v13 followed by
+/// per-keyframe [`crate::cluster::ClusterRootBlkExtension`] carrying optional
+/// read-only root `virtio-blk` snapshots. Unshipped dev versions 5 and 6 are
+/// rejected fail-closed.
+const SAVED_SNAP_VERSION: u32 = 14;
 
 /// Portable on-disk cluster snapshot metadata referencing content-addressed
 /// guest RAM pages in `home.store()`. Multiple independent worker processes can
@@ -878,6 +881,12 @@ fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
         .map(crate::cluster::extract_nested_state_ext)
         .collect();
     out.extend_from_slice(&bincode::serialize(&nested_exts)?);
+    let root_blk_exts: Vec<_> = snap
+        .keyframes
+        .iter()
+        .map(crate::cluster::extract_root_blk_ext)
+        .collect();
+    out.extend_from_slice(&bincode::serialize(&root_blk_exts)?);
     Ok(out)
 }
 
@@ -1061,7 +1070,10 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
             .expect("four bytes"),
     );
     let raw = match version {
-        SAVED_SNAP_VERSION | SAVED_SNAP_VERSION_V12 | SAVED_SNAP_VERSION_V11 => {
+        SAVED_SNAP_VERSION
+        | SAVED_SNAP_VERSION_V13
+        | SAVED_SNAP_VERSION_V12
+        | SAVED_SNAP_VERSION_V11 => {
             let mut rest = &bytes[hdr..];
             let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Vec<Option<Box<falsim_vmm::coverage::Coverage>>>> =
@@ -1079,16 +1091,24 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 bincode::deserialize_from(&mut rest)?;
             let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
                 bincode::deserialize_from(&mut rest)?;
-            let (branch_exts, nested_exts) = if version == SAVED_SNAP_VERSION {
+            let (branch_exts, nested_exts, root_blk_exts) = if version == SAVED_SNAP_VERSION {
+                let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
+                    bincode::deserialize_from(&mut rest)?;
+                let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
+                    crate::cluster::bincode_deserialize_exact(rest)?;
+                (branch_exts, Some(nested_exts), Some(root_blk_exts))
+            } else if version == SAVED_SNAP_VERSION_V13 {
                 let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
                     bincode::deserialize_from(&mut rest)?;
                 let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
                     crate::cluster::bincode_deserialize_exact(rest)?;
-                (branch_exts, Some(nested_exts))
+                (branch_exts, Some(nested_exts), None)
             } else {
                 let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
                     crate::cluster::bincode_deserialize_exact(rest)?;
-                (branch_exts, None)
+                (branch_exts, None, None)
             };
             if carries.len() != snap.keyframes.len() {
                 bail!(
@@ -1127,6 +1147,15 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                     snap.keyframes.len()
                 );
             }
+            if let Some(root_blk_exts) = root_blk_exts.as_ref()
+                && root_blk_exts.len() != snap.keyframes.len()
+            {
+                bail!(
+                    "cluster snapshot carries root-blk extensions for {} keyframes, has {}",
+                    root_blk_exts.len(),
+                    snap.keyframes.len()
+                );
+            }
             for (idx, ((((kf, c), sc_json), vext), bext)) in snap
                 .keyframes
                 .iter_mut()
@@ -1147,6 +1176,9 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 crate::cluster::restore_branch_ext(kf, bext)?;
                 if let Some(nested_exts) = nested_exts.as_ref() {
                     crate::cluster::restore_nested_state_ext(kf, nested_exts[idx].clone())?;
+                }
+                if let Some(root_blk_exts) = root_blk_exts.as_ref() {
+                    crate::cluster::restore_root_blk_ext(kf, root_blk_exts[idx].clone())?;
                 }
             }
             RawSavedSnapshot {
@@ -4125,6 +4157,9 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
             virtio_devices: true,
             virtio_devices_v2: true,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
+            fast_restart: false,
+            root_blk: false,
             spec: Spec {
                 kernel: PathBuf::from("/tmp/fake-kernel"),
                 initrd: PathBuf::from("/tmp/fake-initrd"),
@@ -4166,6 +4201,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
                     boot: None,
                     net: None,
                     disk_mount: None,
+                    root_blk: false,
                 },
             },
         })
@@ -4607,7 +4643,43 @@ mod saved_snapshot_tests {
         assert_both_reject(
             &encode_saved_snapshot(&nested_snap).expect("encode bad nested"),
             &mut store,
-            "v12 nested_state when manifest disables nested_kvm",
+            "v14 nested_state when manifest disables nested_kvm",
+        );
+
+        // Valid v14 with root_blk round-trips when manifest enables root_blk,
+        // and fails closed in both restore and GC when manifest/keyframe disagree.
+        let mut ro_snap = snap.clone();
+        let mut ro_manifest = test_cluster_manifest(&["n0", "n1"]);
+        ro_manifest.nodes[0].root_blk = true;
+        ro_snap.manifest_json = serde_json::to_string(&ro_manifest).expect("ro manifest");
+        let mut ro_vkf = falsim_vmm::snapshot::Keyframe::default();
+        ro_vkf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+            root_blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot()),
+            ..Default::default()
+        });
+        ro_snap.keyframes[0].nodes[0].keyframe = Some(ro_vkf.clone());
+        let ro_bytes = encode_saved_snapshot(&ro_snap).expect("encode v14 root_blk");
+        let decoded_ro = decode_saved_snapshot(&ro_bytes, &mut store).expect("decode v14 root_blk");
+        assert!(
+            decoded_ro.keyframes[0].nodes[0]
+                .keyframe
+                .as_ref()
+                .unwrap()
+                .virtio_state()
+                .root_blk
+                .is_some()
+        );
+        decode_saved_snapshot_live_assets(&ro_bytes).expect("gc accepts valid v14 root_blk");
+
+        // Manifest says root_blk=false while keyframe carries root_blk -> both reject.
+        ro_manifest.nodes[0].root_blk = false;
+        ro_snap.manifest_json = serde_json::to_string(&ro_manifest).expect("ro mismatch manifest");
+        assert_both_reject(
+            &encode_saved_snapshot(&ro_snap).expect("encode root_blk mismatch"),
+            &mut store,
+            "v14 root_blk state when manifest disables root_blk",
         );
 
         // Corrupt 1st byte of recorded_faults_json (preserving byte length)

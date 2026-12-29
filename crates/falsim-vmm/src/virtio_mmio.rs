@@ -27,6 +27,8 @@ pub const VIRTIO_VENDOR_ID: u32 = 0x464c_534d; // "FLSM"
 
 pub const VIRTIO_F_VERSION_1_HIGH: u32 = 1 << 0;
 pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
+pub const VIRTIO_RING_F_INDIRECT_DESC: u32 = 1 << 28;
+pub const VIRTIO_RING_F_EVENT_IDX: u32 = 1 << 29;
 
 pub const INT_VRING: u32 = 1 << 0;
 pub const INT_CONFIG: u32 = 1 << 1;
@@ -71,6 +73,16 @@ pub fn validate_sync_vring(
 
 pub const VRING_DESC_F_NEXT: u16 = 1 << 0;
 pub const VRING_DESC_F_WRITE: u16 = 1 << 1;
+pub const VRING_DESC_F_INDIRECT: u16 = 1 << 2;
+
+/// VirtIO 1.2 section 2.7.7.2 event-index notification predicate.
+///
+/// Returns `true` when advancing a ring index from `old_idx` to `new_idx`
+/// crosses `event_idx` in 16-bit wrapping arithmetic.
+#[inline]
+pub fn vring_need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool {
+    new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)
+}
 
 pub const REG_MAGIC: u16 = 0x000;
 pub const REG_VERSION: u16 = 0x004;
@@ -322,6 +334,20 @@ pub fn walk_chain(
     ram_base: u64,
     ram: &Mapping,
 ) -> Result<Vec<Desc>> {
+    walk_chain_with_indirect(q, max_num, head, false, ram_base, ram)
+}
+
+/// Walks a descriptor chain starting at `head`, optionally expanding a single
+/// VirtIO 1.2 indirect descriptor table (`VRING_DESC_F_INDIRECT`) when
+/// `allow_indirect` is true.
+pub fn walk_chain_with_indirect(
+    q: &VringState,
+    max_num: u32,
+    head: u16,
+    allow_indirect: bool,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<Vec<Desc>> {
     if !q.is_valid(max_num) {
         bail!("virtqueue is not ready or has invalid size {}", q.num);
     }
@@ -340,6 +366,75 @@ pub fn walk_chain(
         visited[word] |= bit;
 
         let d = read_desc(q, max_num, idx, ram_base, ram)?;
+        if (d.flags & VRING_DESC_F_INDIRECT) != 0 {
+            if !allow_indirect {
+                bail!("virtqueue indirect descriptor used without VIRTIO_RING_F_INDIRECT_DESC");
+            }
+            // Per VirtIO 1.2 section 2.7.5.3.2, a driver may chain direct
+            // descriptors before a single indirect table and the device MUST
+            // ignore VRING_DESC_F_WRITE on the indirect descriptor itself;
+            // only VRING_DESC_F_NEXT is disallowed on the indirect descriptor.
+            if (d.flags & VRING_DESC_F_NEXT) != 0 {
+                bail!(
+                    "virtqueue indirect descriptor at {idx} must not set VRING_DESC_F_NEXT ({:#x})",
+                    d.flags
+                );
+            }
+            if d.len == 0 || !d.len.is_multiple_of(16) {
+                bail!("virtqueue indirect descriptor table has invalid length {}", d.len);
+            }
+            let count = d.len / 16;
+            if count > MAX_SUPPORTED_QUEUE_NUM {
+                bail!(
+                    "virtqueue indirect descriptor table size {count} exceeds max {MAX_SUPPORTED_QUEUE_NUM}"
+                );
+            }
+            let table = gpa_slice(ram, ram_base, d.addr, d.len as usize)?;
+            let mut sub_visited = [0u64; 4];
+            let mut sub_idx = 0u16;
+            loop {
+                if u32::from(sub_idx) >= count {
+                    bail!(
+                        "virtqueue indirect descriptor index {sub_idx} out of range (count={count})"
+                    );
+                }
+                let sw = usize::from(sub_idx) / 64;
+                let sb = 1u64 << (usize::from(sub_idx) % 64);
+                if (sub_visited[sw] & sb) != 0 {
+                    bail!("virtqueue indirect descriptor chain contains a cycle at {sub_idx}");
+                }
+                sub_visited[sw] |= sb;
+                let off = usize::from(sub_idx) * 16;
+                let entry = &table[off..off + 16];
+                let sub = Desc {
+                    addr: u64::from_le_bytes([
+                        entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6],
+                        entry[7],
+                    ]),
+                    len: u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]),
+                    flags: u16::from_le_bytes([entry[12], entry[13]]),
+                    next: u16::from_le_bytes([entry[14], entry[15]]),
+                };
+                if (sub.flags & VRING_DESC_F_INDIRECT) != 0 {
+                    bail!("virtqueue nested indirect descriptor at {sub_idx}");
+                }
+                if out.len() >= q.num as usize {
+                    bail!(
+                        "virtqueue expanded indirect chain exceeds queue size {}",
+                        q.num
+                    );
+                }
+                out.push(sub);
+                if (sub.flags & VRING_DESC_F_NEXT) == 0 {
+                    break;
+                }
+                sub_idx = sub.next;
+            }
+            break;
+        }
+        if out.len() >= q.num as usize {
+            bail!("virtqueue descriptor chain exceeds queue size {}", q.num);
+        }
         out.push(d);
         if (d.flags & VRING_DESC_F_NEXT) == 0 {
             break;
@@ -534,6 +629,75 @@ pub fn check_avail_pending(
     Ok(pending)
 }
 
+/// Validates that `used_event` (in `avail` ring) and `avail_event` (in `used`
+/// ring) lie inside guest RAM without mutating any state.
+pub fn preflight_event_idx(
+    q: &VringState,
+    max_num: u32,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<()> {
+    if !q.is_valid(max_num) {
+        bail!("virtqueue is not ready or has invalid size {}", q.num);
+    }
+    let used_ev_addr = q
+        .driver_addr
+        .checked_add(4)
+        .and_then(|a| a.checked_add(u64::from(q.num) * 2))
+        .ok_or_else(|| anyhow::anyhow!("virtqueue used_event GPA overflow"))?;
+    let avail_ev_addr = q
+        .device_addr
+        .checked_add(4)
+        .and_then(|a| a.checked_add(u64::from(q.num) * 8))
+        .ok_or_else(|| anyhow::anyhow!("virtqueue avail_event GPA overflow"))?;
+    let ram_len = ram.as_slice().len();
+    let _ = validate_gpa_range(ram_len, ram_base, used_ev_addr, 2)?;
+    let _ = validate_gpa_range(ram_len, ram_base, avail_ev_addr, 2)?;
+    Ok(())
+}
+
+/// Reads the driver-published `used_event` field at the end of `avail.ring`.
+pub fn read_used_event(
+    q: &VringState,
+    max_num: u32,
+    ram_base: u64,
+    ram: &Mapping,
+) -> Result<u16> {
+    if !q.is_valid(max_num) {
+        bail!("virtqueue is not ready or has invalid size {}", q.num);
+    }
+    let addr = q
+        .driver_addr
+        .checked_add(4)
+        .and_then(|a| a.checked_add(u64::from(q.num) * 2))
+        .ok_or_else(|| anyhow::anyhow!("virtqueue used_event GPA overflow"))?;
+    let b = gpa_slice(ram, ram_base, addr, 2)?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// Writes the device-published `avail_event` field at the end of `used.ring`
+/// and marks the touched guest RAM page dirty.
+pub fn write_avail_event(
+    q: &VringState,
+    max_num: u32,
+    event: u16,
+    ram_base: u64,
+    ram: &mut Mapping,
+    dirty: &mut Vec<usize>,
+) -> Result<()> {
+    if !q.is_valid(max_num) {
+        bail!("virtqueue is not ready or has invalid size {}", q.num);
+    }
+    let addr = q
+        .device_addr
+        .checked_add(4)
+        .and_then(|a| a.checked_add(u64::from(q.num) * 8))
+        .ok_or_else(|| anyhow::anyhow!("virtqueue avail_event GPA overflow"))?;
+    gpa_slice_mut(ram, ram_base, addr, 2)?.copy_from_slice(&event.to_le_bytes());
+    record_dirty(dirty, ram_base, addr, 2);
+    Ok(())
+}
+
 /// Validates that `push_used` at `q.next_used.wrapping_add(offset)` will land
 /// inside guest RAM without mutating any state.
 pub fn preflight_push_used_at(
@@ -638,6 +802,7 @@ impl From<VirtioDevicesSnapshotV1> for VirtioDevicesSnapshot {
             blk: None,
             console: None,
             rng: None,
+            root_blk: None,
         }
     }
 }
@@ -657,6 +822,11 @@ pub struct VirtioDevicesSnapshot {
     pub blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
     pub console: Option<crate::virtio_console::VirtioConsoleSnapshot>,
     pub rng: Option<crate::virtio_rng::VirtioRngSnapshot>,
+    /// Out-of-band read-only root `virtio-blk` state, skipped from the v1/v2/v3
+    /// bincode body so existing keyframe and `.ckf` formats remain byte-for-byte
+    /// decodable, and carried in v5 `.kf` / v14 `.ckf` trailers when present.
+    #[serde(skip)]
+    pub root_blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
 }
 
 impl VirtioDevicesSnapshot {
@@ -671,11 +841,15 @@ impl VirtioDevicesSnapshot {
             && self.blk.is_none()
             && self.console.is_none()
             && self.rng.is_none()
+            && self.root_blk.is_none()
     }
 
-    /// Returns true if any v2 VirtIO devices (`blk`, `console`, `rng`) are present.
+    /// Returns true if any v2 VirtIO devices (`blk`, `root_blk`, `console`, `rng`) are present.
     pub fn has_v2_devices(&self) -> bool {
-        self.blk.is_some() || self.console.is_some() || self.rng.is_some()
+        self.blk.is_some()
+            || self.root_blk.is_some()
+            || self.console.is_some()
+            || self.rng.is_some()
     }
 
     /// Projects this snapshot down to the 6-device v1 wire layout.
@@ -699,14 +873,36 @@ impl VirtioDevicesSnapshot {
         if let Some(vsock) = self.vsock.as_ref() {
             vsock.validate()?;
         }
+        if let Some(net) = self.net.as_ref() {
+            net.validate()?;
+        }
         if let Some(blk) = self.blk.as_ref() {
             blk.validate()?;
+        }
+        if let Some(root_blk) = self.root_blk.as_ref() {
+            root_blk.validate()?;
         }
         if let Some(console) = self.console.as_ref() {
             console.validate()?;
         }
         if let Some(rng) = self.rng.as_ref() {
             rng.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Validates that negotiated `virtio-net` and `virtio-blk` feature bits
+    /// agree with the manifest's `virtio_fast_path` policy (shared across
+    /// restore paths and `falsim gc`).
+    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+        if let Some(net) = self.net.as_ref() {
+            net.validate_features(fast_path)?;
+        }
+        if let Some(blk) = self.blk.as_ref() {
+            blk.validate_features(fast_path)?;
+        }
+        if let Some(root_blk) = self.root_blk.as_ref() {
+            root_blk.validate_features_for(fast_path, true)?;
         }
         Ok(())
     }
@@ -729,6 +925,7 @@ impl VirtioDevicesSnapshot {
         push(&mut fields, "virtio-input-ptr", &self.input_ptr);
         push(&mut fields, "virtio-input-kbd", &self.input_kbd);
         push(&mut fields, "virtio-blk", &self.blk);
+        push(&mut fields, "virtio-root-blk", &self.root_blk);
         push(&mut fields, "virtio-console", &self.console);
         push(&mut fields, "virtio-rng", &self.rng);
         fields
@@ -825,5 +1022,137 @@ mod tests {
             diffs.iter().any(|d| d.name == "virtio-rng"),
             "expected virtio-rng diff, got {diffs:?}"
         );
+    }
+
+    #[test]
+    fn vring_need_event_handles_boundaries_and_u16_wraparound() {
+        assert!(!vring_need_event(0, 0, 0));
+        assert!(vring_need_event(0, 1, 0));
+        assert!(!vring_need_event(1, 1, 0));
+        assert!(vring_need_event(1, 3, 0));
+        assert!(!vring_need_event(5, 3, 0));
+        // u16 wraparound across 65535 -> 0 -> 1.
+        assert!(vring_need_event(65535, 1, 65535));
+        assert!(vring_need_event(0, 1, 65535));
+        assert!(!vring_need_event(1, 1, 65535));
+        // RX suppression invariant: event = next_avail - 1 never triggers for old >= next_avail.
+        for next_avail in [0u16, 1, 255, 65530, 65535] {
+            let ev = next_avail.wrapping_sub(1);
+            for lag in [0u16, 1, 10, 128] {
+                let old = next_avail.wrapping_add(lag);
+                for added in [1u16, 4, 64, 256 - lag] {
+                    if added == 0 {
+                        continue;
+                    }
+                    let new = old.wrapping_add(added);
+                    assert!(
+                        !vring_need_event(ev, new, old),
+                        "RX kick suppression failed for next_avail={next_avail} old={old} new={new}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_descriptor_table_walk_and_rejection() {
+        let mut ram = Mapping::anonymous(65536).unwrap();
+        let q = VringState {
+            num: 8,
+            ready: true,
+            desc_addr: 0x1000,
+            driver_addr: 0x2000,
+            device_addr: 0x3000,
+            next_avail: 0,
+            next_used: 0,
+        };
+
+        // Indirect table at 0x4000 with 2 entries: 0 -> 1.
+        let s = ram.as_mut_slice();
+        s[0x1000..0x1008].copy_from_slice(&0x4000u64.to_le_bytes());
+        s[0x1008..0x100c].copy_from_slice(&32u32.to_le_bytes());
+        s[0x100c..0x100e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
+
+        s[0x4000..0x4008].copy_from_slice(&0x5000u64.to_le_bytes());
+        s[0x4008..0x400c].copy_from_slice(&16u32.to_le_bytes());
+        s[0x400c..0x400e].copy_from_slice(&VRING_DESC_F_NEXT.to_le_bytes());
+        s[0x400e..0x4010].copy_from_slice(&1u16.to_le_bytes());
+
+        s[0x4010..0x4018].copy_from_slice(&0x5010u64.to_le_bytes());
+        s[0x4018..0x401c].copy_from_slice(&32u32.to_le_bytes());
+        s[0x401c..0x401e].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+
+        // Rejected when allow_indirect is false.
+        assert!(walk_chain_with_indirect(&q, 8, 0, false, 0, &ram).is_err());
+
+        // Accepted when allow_indirect is true (including when outer WRITE flag is set).
+        ram.as_mut_slice()[0x100c..0x100e]
+            .copy_from_slice(&(VRING_DESC_F_INDIRECT | VRING_DESC_F_WRITE).to_le_bytes());
+        let chain = walk_chain_with_indirect(&q, 8, 0, true, 0, &ram).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].addr, 0x5000);
+        assert_eq!(chain[1].addr, 0x5010);
+
+        // Direct descriptor prefix chained into an indirect table is valid (VirtIO 1.2 §2.7.5.3.2).
+        ram.as_mut_slice()[0x1010..0x1018].copy_from_slice(&0x5020u64.to_le_bytes());
+        ram.as_mut_slice()[0x1018..0x101c].copy_from_slice(&8u32.to_le_bytes());
+        ram.as_mut_slice()[0x101c..0x101e].copy_from_slice(&VRING_DESC_F_NEXT.to_le_bytes());
+        ram.as_mut_slice()[0x101e..0x1020].copy_from_slice(&0u16.to_le_bytes());
+        let prefixed = walk_chain_with_indirect(&q, 8, 1, true, 0, &ram).unwrap();
+        assert_eq!(prefixed.len(), 3);
+        assert_eq!(prefixed[0].addr, 0x5020);
+        assert_eq!(prefixed[1].addr, 0x5000);
+        assert_eq!(prefixed[2].addr, 0x5010);
+
+        // Indirect chain exceeding q.num (8) is rejected.
+        for i in 0..9u16 {
+            let off = 0x6000 + usize::from(i) * 16;
+            let flags = if i < 8 { VRING_DESC_F_NEXT } else { 0 };
+            let next = if i < 8 { i + 1 } else { 0 };
+            ram.as_mut_slice()[off..off + 8].copy_from_slice(&0x5000u64.to_le_bytes());
+            ram.as_mut_slice()[off + 8..off + 12].copy_from_slice(&4u32.to_le_bytes());
+            ram.as_mut_slice()[off + 12..off + 14].copy_from_slice(&flags.to_le_bytes());
+            ram.as_mut_slice()[off + 14..off + 16].copy_from_slice(&next.to_le_bytes());
+        }
+        ram.as_mut_slice()[0x1020..0x1028].copy_from_slice(&0x6000u64.to_le_bytes());
+        ram.as_mut_slice()[0x1028..0x102c].copy_from_slice(&(9u32 * 16).to_le_bytes());
+        ram.as_mut_slice()[0x102c..0x102e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
+        assert!(walk_chain_with_indirect(&q, 8, 2, true, 0, &ram).is_err());
+
+        // Restore descriptor 0 flags without WRITE for the remaining negative tests.
+        ram.as_mut_slice()[0x100c..0x100e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
+
+        // Nested indirect descriptor is rejected.
+        ram.as_mut_slice()[0x401c..0x401e].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
+        assert!(walk_chain_with_indirect(&q, 8, 0, true, 0, &ram).is_err());
+
+        // Cycle inside indirect table is rejected.
+        ram.as_mut_slice()[0x401c..0x401e].copy_from_slice(&VRING_DESC_F_NEXT.to_le_bytes());
+        ram.as_mut_slice()[0x401e..0x4020].copy_from_slice(&0u16.to_le_bytes());
+        assert!(walk_chain_with_indirect(&q, 8, 0, true, 0, &ram).is_err());
+
+        // Unaligned table length is rejected.
+        ram.as_mut_slice()[0x1008..0x100c].copy_from_slice(&24u32.to_le_bytes());
+        assert!(walk_chain_with_indirect(&q, 8, 0, true, 0, &ram).is_err());
+
+        // Chaining indirect with VRING_DESC_F_NEXT is rejected.
+        ram.as_mut_slice()[0x1008..0x100c].copy_from_slice(&32u32.to_le_bytes());
+        ram.as_mut_slice()[0x100c..0x100e]
+            .copy_from_slice(&(VRING_DESC_F_INDIRECT | VRING_DESC_F_NEXT).to_le_bytes());
+        assert!(walk_chain_with_indirect(&q, 8, 0, true, 0, &ram).is_err());
+
+        // Event-idx read/write roundtrip and dirty tracking.
+        let mut dirty = Vec::new();
+        preflight_event_idx(&q, 8, 0, &ram).unwrap();
+        ram.as_mut_slice()[0x2000 + 4 + 8 * 2..0x2000 + 4 + 8 * 2 + 2]
+            .copy_from_slice(&42u16.to_le_bytes());
+        assert_eq!(read_used_event(&q, 8, 0, &ram).unwrap(), 42);
+        write_avail_event(&q, 8, 77, 0, &mut ram, &mut dirty).unwrap();
+        let avail_ev = u16::from_le_bytes([
+            ram.as_slice()[0x3000 + 4 + 8 * 8],
+            ram.as_slice()[0x3000 + 4 + 8 * 8 + 1],
+        ]);
+        assert_eq!(avail_ev, 77);
+        assert!(dirty.contains(&(0x3000 / 4096)));
     }
 }

@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use crate::event::{DecodeError, HEADER_LEN, RECORD_MAX};
 
 /// The record kind the guest numbers a switch, its FALSIM_EV_SWITCH.
-const KIND: u16 = 14;
+pub(crate) const KIND: u16 = 14;
 
 /// The record kind the monitor stores a batch of encoded switches under,
 /// which the guest never sends.

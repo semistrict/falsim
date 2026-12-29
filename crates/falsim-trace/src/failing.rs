@@ -144,13 +144,16 @@ pub fn find(
         .filter(|p| p.status.is_some_and(|s| s != 0))
         .collect();
 
-    // Walk down from the last nonzero exit to the child it followed.
-    let mut current = *failed.iter().max_by_key(|p| p.end)?;
+    // Walk down from the last nonzero exit to the child it followed, breaking
+    // ties within a shared buffered drain step by exit event order.
+    let mut current = *failed.iter().max_by_key(|p| p.end_order())?;
     loop {
         let cause = failed
             .iter()
-            .filter(|c| c.parent_life == Some(current.life()) && c.end <= current.end)
-            .max_by_key(|c| c.end);
+            .filter(|c| {
+                c.parent_life == Some(current.life()) && c.end_order() <= current.end_order()
+            })
+            .max_by_key(|c| c.end_order());
         match cause {
             Some(c) => current = c,
             None => break,
@@ -275,5 +278,60 @@ mod tests {
         let failure = find(&trace, Some(job_exit), 10, Stopped::Otherwise, None).unwrap();
         assert_eq!((failure.step, failure.pid, failure.tid), (9, 7, 8));
         assert_eq!(failure.kind, FailureKind::Exit { status });
+    }
+
+    #[test]
+    fn batched_same_step_exits_pick_last_exit_in_both_orders() {
+        let event = |step, pid, tid, kind| Event {
+            step,
+            ns: step * 1000,
+            pid,
+            tid,
+            kind,
+        };
+        let exit = |step, pid, status| {
+            event(
+                step,
+                pid,
+                pid,
+                EventKind::Exit {
+                    status,
+                    comm: format!("sib{pid}"),
+                    thread: false,
+                },
+            )
+        };
+        let status_a: u32 = 2 << 8;
+        let status_b: u32 = 3 << 8;
+        let job_exit = JobExit {
+            step: 20,
+            status: status_a as i32,
+        };
+
+        // Created A (10) then B (11); B exits first, A exits second at step 15 -> pick A.
+        let b_then_a = Trace {
+            events: vec![
+                event(1, 1, 1, EventKind::Fork { child: 10, thread: false }),
+                event(2, 1, 1, EventKind::Fork { child: 11, thread: false }),
+                exit(15, 11, status_b),
+                exit(15, 10, status_a),
+            ],
+            ..Default::default()
+        };
+        let fa = find(&b_then_a, Some(job_exit), 20, Stopped::Otherwise, None).unwrap();
+        assert_eq!(fa.pid, 10);
+
+        // Created A (10) then B (11); A exits first, B exits second at step 15 -> pick B.
+        let a_then_b = Trace {
+            events: vec![
+                event(1, 1, 1, EventKind::Fork { child: 10, thread: false }),
+                event(2, 1, 1, EventKind::Fork { child: 11, thread: false }),
+                exit(15, 10, status_a),
+                exit(15, 11, status_b),
+            ],
+            ..Default::default()
+        };
+        let fb = find(&a_then_b, Some(job_exit), 20, Stopped::Otherwise, None).unwrap();
+        assert_eq!(fb.pid, 11);
     }
 }

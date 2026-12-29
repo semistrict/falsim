@@ -324,6 +324,7 @@ pub(crate) mod tests {
             layers: 0,
             net: None,
             disk_mount: None,
+            root_blk: false,
         }
     }
 

@@ -113,6 +113,9 @@ void __init falsim_common_init_shared(void)
 	 * during PORT_SETUP (#3019).
 	 */
 	falsim_shared.trace_flags = FALSIM_TRACE_CAP_BUFFER_SWITCH
+				  | FALSIM_TRACE_CAP_FAST_VIRTIO
+				  | FALSIM_TRACE_CAP_SHARED_TIMER
+				  | FALSIM_TRACE_CAP_BUFFER_EVENTS
 #ifdef CONFIG_ARM64
 				  | FALSIM_TRACE_CAP_DEFERRED_IRQ
 				  | FALSIM_TRACE_CAP_SWCOUNT
@@ -141,6 +144,13 @@ enum falsim_io_kind {
 	 * s32 blocked syscall (or -1), and next->comm bytes.
 	 */
 	FALSIM_IO_SWITCH = 6,
+	/*
+	 * A standard trace event buffered in falsim_io_buf without a PORT_EMIT
+	 * VM exit when FALSIM_TRACE_FLAG_BUFFER_EVENTS is set. tid is the
+	 * event's tid, dev is pid (tgid), ino is falsim_shared.now, and data
+	 * holds u16 kind, u16 flags, u32 aux, followed by payload bytes.
+	 */
+	FALSIM_IO_EVENT = 7,
 };
 
 /* What woke a thread, in a wake record. */
@@ -235,6 +245,67 @@ static void falsim_io_append(u8 kind, struct file *file, const void *data,
 static u32 falsim_syscalls_since_exit;
 
 /*
+ * Appends a buffered trace event (up to FALSIM_PAYLOAD_MAX payload bytes)
+ * into falsim_io_buf without taking a PORT_EMIT VM exit.
+ */
+static bool falsim_io_try_append_event(u16 kind, u16 flags, u32 pid, u32 tid,
+				       u32 aux, const void *a, size_t alen,
+				       const void *b, size_t blen)
+{
+	struct falsim_io_record *rec;
+	unsigned long irqflags;
+	u32 head, size;
+	struct {
+		u16 kind;
+		u16 flags;
+		u32 aux;
+	} __packed hdr;
+
+	size = sizeof(*rec) + sizeof(hdr) + alen + blen;
+	local_irq_save(irqflags);
+	head = READ_ONCE(falsim_shared.io_head);
+	if (head + size > FALSIM_IO_BUF_SIZE) {
+		local_irq_restore(irqflags);
+		return false;
+	}
+	rec = (struct falsim_io_record *)(falsim_io_buf + head);
+	rec->len = size;
+	rec->kind = FALSIM_IO_EVENT;
+	rec->pad = 0;
+	rec->tid = tid;
+	rec->ino = READ_ONCE(falsim_shared.now);
+	rec->dev = pid;
+	hdr.kind = kind;
+	hdr.flags = flags;
+	hdr.aux = aux;
+	memcpy(rec->data, &hdr, sizeof(hdr));
+	if (alen)
+		memcpy(rec->data + sizeof(hdr), a, alen);
+	if (blen)
+		memcpy(rec->data + sizeof(hdr) + alen, b, blen);
+	WRITE_ONCE(falsim_shared.io_head, head + size);
+	local_irq_restore(irqflags);
+	return true;
+}
+
+static bool falsim_event_is_bufferable(u16 kind)
+{
+	switch (kind) {
+	case FALSIM_EV_FORK:
+	case FALSIM_EV_EXIT:
+	case FALSIM_EV_SIGNAL:
+	case FALSIM_EV_OPEN:
+	case FALSIM_EV_UNLINK:
+	case FALSIM_EV_RENAME:
+	case FALSIM_EV_READ_OPEN:
+	case FALSIM_EV_CLOSE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
  * Write one record to the monitor. The record is assembled in a single
  * static buffer with interrupts off: the vCPU is the only CPU, and nothing
  * in this kernel raises an NMI, so nothing else can touch the buffer
@@ -248,6 +319,24 @@ void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 
 	alen = min(alen, FALSIM_PAYLOAD_MAX);
 	blen = min(blen, FALSIM_PAYLOAD_MAX - alen);
+
+	if (falsim_event_is_bufferable(kind) &&
+	    (READ_ONCE(falsim_shared.trace_flags) &
+	     FALSIM_TRACE_FLAG_BUFFER_EVENTS)) {
+		if (falsim_io_try_append_event(kind, flags, pid, tid, aux,
+					       a, alen, b, blen))
+			return;
+		/*
+		 * I/O ring is full: force a deterministic clock exit so the
+		 * monitor drains all buffered records and resets io_head to 0,
+		 * then re-append without ever losing a trace event.
+		 */
+		falsim_arch_clock_exit();
+		WRITE_ONCE(falsim_syscalls_since_exit, 0);
+		if (falsim_io_try_append_event(kind, flags, pid, tid, aux,
+					       a, alen, b, blen))
+			return;
+	}
 
 	local_irq_save(irqflags);
 	rec->len = sizeof(*rec) + alen + blen;
@@ -340,6 +429,138 @@ u64 falsim_common_clock_read(void)
 		local_irq_restore(irqflags);
 	}
 	return now;
+}
+
+/*
+ * Shared-memory timer arming: when FALSIM_TRACE_FLAG_SHARED_TIMER is active
+ * (exits-clock cluster mode), record the next clockevent delta in guest RAM
+ * without a VM exit; the monitor applies it on the next exit before advancing
+ * virtual time or checking deadlines.
+ */
+bool falsim_common_set_timer(u64 delta)
+{
+	unsigned long irqflags;
+
+	if (!(READ_ONCE(falsim_shared.trace_flags) &
+	      FALSIM_TRACE_FLAG_SHARED_TIMER))
+		return false;
+
+	local_irq_save(irqflags);
+	WRITE_ONCE(falsim_shared.timer_pending_delta, delta);
+	WRITE_ONCE(falsim_shared.timer_pending_dirty, 1);
+	local_irq_restore(irqflags);
+	return true;
+}
+
+/*
+ * Fast VirtIO-MMIO notification and shared-page ISR dispatch: when
+ * FALSIM_TRACE_FLAG_FAST_VIRTIO is negotiated, VirtIO queue kicks use a single
+ * fast exit (PORT_VIRTIO_NOTIFY on x86_64, MMIO_VIRTIO_NOTIFY on ARM64) and
+ * VirtIO interrupts arrive via falsim_shared.virtio_isr[] +
+ * FALSIM_PENDING_VIRTIO_FAST with zero MMIO status/ack exits.
+ */
+struct falsim_virtio_irq_slot {
+	void (*handler)(void *opaque, u32 status);
+	void *opaque;
+};
+
+static struct falsim_virtio_irq_slot falsim_virtio_slots[FALSIM_VIRTIO_MAX_SLOTS];
+static unsigned int falsim_virtio_sync_depth;
+
+bool falsim_virtio_fast_enabled(void)
+{
+	return falsim_running &&
+	       (READ_ONCE(falsim_shared.trace_flags) &
+		FALSIM_TRACE_FLAG_FAST_VIRTIO);
+}
+
+int falsim_virtio_mmio_slot(phys_addr_t base)
+{
+	if (!falsim_virtio_fast_enabled())
+		return -1;
+	return falsim_arch_virtio_slot(base);
+}
+
+void falsim_virtio_register_irq(u32 slot,
+				void (*handler)(void *opaque, u32 status),
+				void *opaque)
+{
+	unsigned long flags;
+
+	if (slot >= FALSIM_VIRTIO_MAX_SLOTS)
+		return;
+	local_irq_save(flags);
+	falsim_virtio_slots[slot].opaque = opaque;
+	WRITE_ONCE(falsim_virtio_slots[slot].handler, handler);
+	local_irq_restore(flags);
+}
+
+void falsim_virtio_unregister_irq(u32 slot)
+{
+	unsigned long flags;
+
+	if (slot >= FALSIM_VIRTIO_MAX_SLOTS)
+		return;
+	local_irq_save(flags);
+	WRITE_ONCE(falsim_virtio_slots[slot].handler, NULL);
+	falsim_virtio_slots[slot].opaque = NULL;
+	local_irq_restore(flags);
+}
+
+void falsim_virtio_clear_isr(u32 slot)
+{
+	unsigned long flags;
+
+	if (slot >= FALSIM_VIRTIO_MAX_SLOTS)
+		return;
+	local_irq_save(flags);
+	WRITE_ONCE(falsim_shared.virtio_isr[slot], 0);
+	atomic_and(~BIT(slot), (atomic_t *)&falsim_shared.virtio_isr_mask);
+	local_irq_restore(flags);
+}
+
+void falsim_virtio_notify_sync_begin(void)
+{
+	falsim_virtio_sync_depth++;
+}
+
+void falsim_virtio_notify_sync_end(void)
+{
+	if (falsim_virtio_sync_depth > 0)
+		falsim_virtio_sync_depth--;
+}
+
+bool falsim_virtio_sync_active(void)
+{
+	return falsim_virtio_sync_depth > 0;
+}
+
+void falsim_virtio_notify(u32 slot, u32 qidx, bool sync)
+{
+	u32 val = ((slot & 0xffU) << 16) | (qidx & 0xffffU);
+
+	if (sync)
+		val |= FALSIM_VIRTIO_NOTIFY_SYNC;
+	falsim_arch_virtio_notify(val, sync);
+}
+
+static void falsim_virtio_dispatch_fast(void)
+{
+	u32 mask = xchg(&falsim_shared.virtio_isr_mask, 0);
+
+	while (mask) {
+		u32 slot = __ffs(mask);
+		void (*handler)(void *opaque, u32 status);
+		u32 status;
+
+		mask &= mask - 1;
+		if (slot >= FALSIM_VIRTIO_MAX_SLOTS)
+			continue;
+		status = xchg(&falsim_shared.virtio_isr[slot], 0);
+		handler = READ_ONCE(falsim_virtio_slots[slot].handler);
+		if (status && handler)
+			handler(falsim_virtio_slots[slot].opaque, status);
+	}
 }
 
 /*
@@ -479,6 +700,9 @@ void falsim_common_dispatch_pending(u32 pending)
 
 	if ((pending & FALSIM_PENDING_TIMER) && evt && evt->event_handler)
 		evt->event_handler(evt);
+
+	if (pending & FALSIM_PENDING_VIRTIO_FAST)
+		falsim_virtio_dispatch_fast();
 
 	if (pending & FALSIM_PENDING_PREEMPT) {
 		set_tsk_need_resched(current);

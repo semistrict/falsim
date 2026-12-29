@@ -123,6 +123,8 @@ pub struct BootSpec<'a> {
     pub net: bool,
     /// Whether `virtio-blk` is attached.
     pub disk: bool,
+    /// Whether the read-only root `virtio-blk` device is attached.
+    pub root_blk: bool,
     /// Whether standard VirtIO-MMIO devices are enabled (`noapic`, `virtio_mmio`
     /// cmdline entries, 2 MiB coverage alignment). False preserves legacy replay.
     pub virtio_devices: bool,
@@ -340,6 +342,12 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
                     VIRTIO_BLK_MMIO_BASE, VIRTIO_BLK_IRQ
                 ));
             }
+            if spec.root_blk {
+                virtio_devs.push(format!(
+                    "virtio_mmio.device=4K@{:#x}:{}",
+                    VIRTIO_ROOT_BLK_MMIO_BASE, VIRTIO_ROOT_BLK_IRQ
+                ));
+            }
             virtio_devs.push(format!(
                 "virtio_mmio.device=4K@{:#x}:{}",
                 VIRTIO_CONSOLE_MMIO_BASE, VIRTIO_CONSOLE_IRQ
@@ -519,6 +527,7 @@ mod tests {
             coverage: false,
             net: false,
             disk: false,
+            root_blk: false,
             virtio_devices: false,
             virtio_devices_v2: false,
         }

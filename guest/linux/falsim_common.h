@@ -161,11 +161,25 @@ struct falsim_shared {
 	u32 clock_stride;
 	u32 trace_flags;
 	/*
+	 * Wave 2 exit-reduction shared fields (all zero unless negotiated via
+	 * FALSIM_TRACE_FLAG_SHARED_TIMER / FALSIM_TRACE_FLAG_FAST_VIRTIO):
+	 * - timer_pending_delta/dirty: guest writes next clockevent delta (0 to
+	 *   disarm) and sets dirty = 1 without taking PORT_TIMER; monitor
+	 *   consumes and clears dirty = 0 before advancing/checking deadlines.
+	 * - virtio_isr_mask / virtio_isr[16]: monitor writes per-slot VirtIO
+	 *   interrupt status bits and raises FALSIM_PENDING_VIRTIO_FAST so the
+	 *   guest handles VirtIO interrupts without MMIO status/ack exits.
+	 */
+	u64 timer_pending_delta;
+	u32 timer_pending_dirty;
+	u32 virtio_isr_mask;
+	u32 virtio_isr[16];
+	/*
 	 * Guest physical address of the 4 KiB falsim_swcount_page shared
 	 * between falsim-swcount (EL0) and the monitor (0 on x86/legacy).
 	 */
 	u64 swcount_buf;
-	u8 reserved_tail[PAGE_SIZE - 3680];
+	u8 reserved_tail[PAGE_SIZE - 3760];
 };
 static_assert(sizeof(struct falsim_shared) == PAGE_SIZE);
 static_assert(offsetof(struct falsim_shared, io_lost) == 3288);
@@ -174,21 +188,34 @@ static_assert(offsetof(struct falsim_shared, syscall_cov_size) == 3656);
 static_assert(offsetof(struct falsim_shared, syscall_cov_arch) == 3660);
 static_assert(offsetof(struct falsim_shared, clock_stride) == 3664);
 static_assert(offsetof(struct falsim_shared, trace_flags) == 3668);
-static_assert(offsetof(struct falsim_shared, swcount_buf) == 3672);
+static_assert(offsetof(struct falsim_shared, timer_pending_delta) == 3672);
+static_assert(offsetof(struct falsim_shared, timer_pending_dirty) == 3680);
+static_assert(offsetof(struct falsim_shared, virtio_isr_mask) == 3684);
+static_assert(offsetof(struct falsim_shared, virtio_isr) == 3688);
+static_assert(offsetof(struct falsim_shared, swcount_buf) == 3752);
 
 /*
  * Trace/exit fast-path capability and activation bits in `falsim_shared.trace_flags`:
  * - Guest advertises supported capabilities in bits 16..31 before PORT_SETUP.
  * - Monitor acknowledges active features in bits 0..15 during PORT_SETUP.
- * An older monitor never sets bits 0..15, so a newer guest never buffers
- * switches on an older monitor that cannot decode FALSIM_IO_SWITCH (#3019).
+ * An older monitor never sets bits 0..15, so a newer guest never enables
+ * fast paths on an older monitor that cannot decode them (#3019).
  */
 #define FALSIM_TRACE_FLAG_BUFFER_SWITCH		BIT(0)
 #define FALSIM_TRACE_FLAG_DEFERRED_IRQ		BIT(1)
-#define FALSIM_TRACE_FLAG_SWCOUNT		BIT(2)
+#define FALSIM_TRACE_FLAG_FAST_VIRTIO		BIT(2)
+#define FALSIM_TRACE_FLAG_SHARED_TIMER		BIT(3)
+#define FALSIM_TRACE_FLAG_BUFFER_EVENTS		BIT(4)
+#define FALSIM_TRACE_FLAG_SWCOUNT		BIT(5)
 #define FALSIM_TRACE_CAP_BUFFER_SWITCH		BIT(16)
 #define FALSIM_TRACE_CAP_DEFERRED_IRQ		BIT(17)
-#define FALSIM_TRACE_CAP_SWCOUNT		BIT(18)
+#define FALSIM_TRACE_CAP_FAST_VIRTIO		BIT(18)
+#define FALSIM_TRACE_CAP_SHARED_TIMER		BIT(19)
+#define FALSIM_TRACE_CAP_BUFFER_EVENTS		BIT(20)
+#define FALSIM_TRACE_CAP_SWCOUNT		BIT(21)
+
+#define FALSIM_VIRTIO_MAX_SLOTS			16U
+#define FALSIM_VIRTIO_NOTIFY_SYNC		BIT(31)
 
 /*
  * Single-page memory shared between EL0 falsim-swcount and the Falsim VMM
@@ -264,7 +291,8 @@ static_assert(offsetof(struct falsim_syscall_cov, l2) == 64 + FALSIM_SYSCALL_L1_
 /* BIT(3) was legacy PV console input; console I/O now uses virtio-console. */
 #define FALSIM_PENDING_STALL	BIT(4)	/* stall the running task stall_ns */
 #define FALSIM_PENDING_RESEED	BIT(5)	/* reseed the RNG from reseed */
-#define FALSIM_PENDING_VIRTIO	BIT(8)	/* one or more deferred VirtIO SPIs pending */
+#define FALSIM_PENDING_VIRTIO		BIT(8)	/* one or more deferred VirtIO SPIs pending */
+#define FALSIM_PENDING_VIRTIO_FAST	BIT(9)	/* shared-page virtio_isr[] slots pending */
 
 #define FALSIM_IO_BUF_SIZE	(1024 * 1024)
 
@@ -279,6 +307,7 @@ void falsim_common_init_shared(void);
 void falsim_emit(u16 kind, u16 flags, u32 pid, u32 tid, u32 aux,
 		 const void *a, size_t alen, const void *b, size_t blen);
 u64 falsim_common_clock_read(void);
+bool falsim_common_set_timer(u64 delta);
 void falsim_common_dispatch_pending(u32 pending);
 
 /* Thin architecture hooks implemented by x86/falsim.c and arm64/falsim.c. */
@@ -291,5 +320,7 @@ void falsim_arch_events_init(void);
 bool falsim_arch_is_compat_syscall(void);
 void falsim_arch_swcount_preempt(u64 pc);
 struct clock_event_device *falsim_arch_clockevent(void);
+int falsim_arch_virtio_slot(phys_addr_t base);
+void falsim_arch_virtio_notify(u32 val, bool sync);
 
 #endif /* _FALSIM_COMMON_H */

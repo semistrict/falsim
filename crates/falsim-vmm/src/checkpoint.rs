@@ -47,9 +47,16 @@ impl CheckpointId {
 }
 
 /// Marker included in errors returned when `rewind_count` fails to roll back
-/// CPU/device state after an apply error, signaling cluster callers to poison
-/// the session even on a single-node cluster (#3021).
+/// CPU/device state (or fails post-commit Hyper-V shadow synchronization),
+/// signaling cluster callers to poison the session even on a single-node
+/// cluster (#3021, #7998).
 pub(crate) const REWIND_ROLLBACK_FAILED_MARKER: &str = "rewind rollback failed";
+
+/// Marker included in errors returned when a machine fails to roll back a
+/// partial `DirtyLog::Off -> On` promotion (or fails Hyper-V shadow sync during
+/// promotion), signaling [`crate::cluster::Cluster::enable_dirty_log`] to
+/// poison the cluster even if sibling rollbacks succeed (#7999).
+pub(crate) const DIRTY_LOG_ROLLBACK_FAILED_MARKER: &str = "dirty-log promotion rollback failed";
 
 /// Cleans rewritten guest RAM pages from the host D-cache to the Point of
 /// Unification on ARM64 Linux hosts without `CTR_EL0.IDC` (data-to-instruction
@@ -193,6 +200,9 @@ impl PageBitmap {
 pub(crate) struct ValidatedSharedPage {
     pub(crate) net_rx_ring: Option<u64>,
     pub(crate) net_rx_slots: u32,
+    pub(crate) trace_flags: u32,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) pending: u32,
 }
 
 /// O(dirty-pages) undo log returned by [`Machine::apply_staged_restore_in_place`]
@@ -213,6 +223,7 @@ pub(crate) struct InPlaceRollback {
     old_schedule: falsim_trace::schedule::Schedule,
     old_idle: bool,
     old_net_rx_pending: bool,
+    old_virtio_irq_pending: bool,
     old_stop: Option<Stop>,
     old_tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     old_tx_pending: Option<Vec<u8>>,
@@ -234,11 +245,13 @@ pub(crate) struct InPlaceRollback {
 pub(crate) struct LocalMachineBackupState {
     origin: Origin,
     checkpoints: Checkpoints,
+    written_bitmap: Vec<u64>,
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     schedule: falsim_trace::schedule::Schedule,
     idle: bool,
     net_rx_pending: bool,
+    virtio_irq_pending: bool,
     stop: Option<Stop>,
     tx_queue: std::collections::VecDeque<(u64, Vec<u8>)>,
     tx_pending: Option<Vec<u8>>,
@@ -506,9 +519,40 @@ impl KeptPages {
 
     /// Room for `pages` pages without growing.
     fn with_capacity(pages: usize) -> KeptPages {
+        #[cfg(target_os = "linux")]
+        let bytes: Vec<u8> = {
+            let mut bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
+            if pages >= 512 && bytes.capacity() >= (2 << 20) {
+                static HOST_PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let page_size = *HOST_PAGE_SIZE.get_or_init(|| {
+                    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+                    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    usize::try_from(sz).ok().filter(|&n| n > 0).unwrap_or(PAGE_SIZE)
+                });
+                let start = bytes.as_mut_ptr() as usize;
+                let end = start.saturating_add(bytes.capacity());
+                let aligned_start = start.div_ceil(page_size).saturating_mul(page_size);
+                let aligned_end = (end / page_size) * page_size;
+                if aligned_end > aligned_start {
+                    // SAFETY: `[aligned_start, aligned_end)` is a host-page-aligned
+                    // interior range inside our freshly allocated `Vec<u8>` buffer;
+                    // `MADV_HUGEPAGE` is advisory and changes no contents.
+                    let _ = unsafe {
+                        libc::madvise(
+                            aligned_start as *mut libc::c_void,
+                            aligned_end - aligned_start,
+                            libc::MADV_HUGEPAGE,
+                        )
+                    };
+                }
+            }
+            bytes
+        };
+        #[cfg(not(target_os = "linux"))]
+        let bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
         KeptPages {
             at: HashMap::with_capacity(pages),
-            bytes: Vec::with_capacity(pages * PAGE_SIZE),
+            bytes,
             holder: None,
         }
     }
@@ -543,11 +587,16 @@ struct Checkpoint {
     schedule: falsim_trace::schedule::Schedule,
     idle: bool,
     net_rx_pending: bool,
+    virtio_irq_pending: bool,
     stop: Option<Stop>,
     /// Pages dirty relative to the keyframe parent active when this checkpoint
     /// was captured, restored on rewind so rolling back a session's keyframe
     /// parent across a later snapshot never drops pages from the next delta.
     keyframe_dirty_pages: PageBitmap,
+    /// Claimed SanCov counter bytes saved only when guest code actively reads
+    /// counters for control-flow decisions (`libvoidstar.so` v2 leases or
+    /// adaptive edge pausing); `None` for all standard write-only SanCov runs.
+    saved_counters: Option<Vec<u8>>,
     pages: KeptPages,
 }
 
@@ -572,9 +621,10 @@ pub(crate) struct Checkpoints {
     retry: Option<retry::RetryPoint>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pool: Option<RetryPool>,
-    // A retry can read the dirty log between two keyframes. Keep
-    // the earlier writes visible to the next keyframe or checkpoint.
-    pending: BTreeSet<usize>,
+    // A retry or partial multi-slot drain can read the dirty log between two
+    // keyframes. Keep the earlier writes visible to the next keyframe or
+    // checkpoint.
+    pub(crate) pending: BTreeSet<usize>,
     tree: Tree,
     taken: BTreeMap<CheckpointId, Checkpoint>,
     /// The checkpoint whose memory the machine's is, with `since` written
@@ -589,7 +639,103 @@ pub(crate) struct Checkpoints {
     /// Any origin page NOT set in this bitmap is guaranteed all-zeros at step 0,
     /// so rewinding it can zero-fill directly without consulting boot images.
     pub(crate) boot_written: Option<Vec<u64>>,
+    /// Per-page hotness / consecutive unchanged rewind state under manual
+    /// dirty-log protection:
+    /// - `0`: unproven page (e.g. left dirty from `INITIALLY_SET` after boot);
+    ///   re-protected immediately on the first rewind where the guest ran and
+    ///   left it unchanged, removing read-only boot pages from subsequent
+    ///   rewind scans.
+    /// - `1..=HOT_COLD_REPROTECT_THRESHOLD`: proven hot working-set page (`1`
+    ///   means modified on the most recent branch); increments on consecutive
+    ///   unchanged rewinds and re-protects only once it stays cold across
+    ///   [`HOT_COLD_REPROTECT_THRESHOLD`] consecutive branches.
+    cold_streaks: Vec<u8>,
+    /// Set whenever the vCPU actually runs (`vcpu.run()`) and cleared when a
+    /// checkpoint is taken or rewound, so no-op rewinds never falsely age or
+    /// re-protect unsplit boot huge pages before a branch executes.
+    pub(crate) guest_ran_since_sync: bool,
+    /// Set once the hypervisor dirty log has been read since creation,
+    /// dirty-log promotion, or DAX mapping updates. While `true` and
+    /// `!guest_ran_since_sync`, the hypervisor dirty log holds zero new guest
+    /// writes, letting idle/unchanged nodes skip `KVM_GET_DIRTY_LOG` ioctls
+    /// and full-slot bitmap scans on checkpoint and rewind.
+    pub(crate) dirty_log_synced: bool,
 }
+
+/// Kernel command-line token instructing `falsim-init` to emit its pre-mount
+/// mark right before mounting the persistent block device and starting the job.
+pub const PRE_MOUNT_CMDLINE_FLAG: &str = "falsim.pre_mount=1";
+
+/// Maximum virtual time (30 s) allowed for an isolated pre-mount template boot
+/// before falling back cleanly to cold boot.
+const TEMPLATE_BOOT_MAX_NS: u64 = 30_000_000_000;
+/// Maximum exits allowed for an isolated pre-mount template boot.
+const TEMPLATE_BOOT_MAX_STEPS: u64 = 2_000_000;
+/// Exits executed per slice during isolated pre-mount template boot.
+const TEMPLATE_BOOT_SLICE_STEPS: u64 = 16_384;
+
+/// Typed error returned when an isolated pre-mount template boot exceeds the
+/// cluster's host wall-clock deadline so [`crate::cluster::Cluster::run`] can
+/// report [`crate::cluster::ClusterStop::TimedOut`] without caching the guest
+/// as unsupported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TemplateBootTimedOut;
+
+impl std::fmt::Display for TemplateBootTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pre-mount template boot hit wall-clock deadline")
+    }
+}
+
+impl std::error::Error for TemplateBootTimedOut {}
+
+/// Outcome of attempting to boot a reusable pre-mount template VM.
+pub(crate) enum TemplateBootOutcome {
+    Ready(Box<Machine>, CheckpointId, u64),
+    Unsupported,
+    TimedOut,
+}
+
+/// Observer used by [`Machine::boot_pre_mount_template`] to pause right when
+/// PID 1 emits `falsim-pre-mount`, or abort cleanly if an older `initrd`
+/// reaches `falsim-start` / `falsim-exit` without emitting it.
+#[derive(Default)]
+struct PreMountObserver {
+    reached_pre_mount: bool,
+    stop: bool,
+}
+
+impl crate::Observer for PreMountObserver {
+    fn record(&mut self, step: u64, record: &[u8]) {
+        if let Ok(ev) = falsim_trace::Event::decode(step, record)
+            && ev.pid == 1
+            && let falsim_trace::EventKind::Mark { text } = ev.kind
+        {
+            if text == "falsim-pre-mount" {
+                self.reached_pre_mount = true;
+                self.stop = true;
+            } else if text == "falsim-start"
+                || text == "falsum-start"
+                || text.starts_with("falsim-exit ")
+                || text.starts_with("falsum-exit ")
+            {
+                self.stop = true;
+            }
+        }
+    }
+
+    fn stop(&self) -> bool {
+        self.stop
+    }
+
+    fn wants_trace_records(&self) -> bool {
+        false
+    }
+}
+
+/// Number of consecutive unchanged rewinds a proven-hot sticky-writable page
+/// stays writable before being selectively cleared and write-protected.
+const HOT_COLD_REPROTECT_THRESHOLD: u8 = 8;
 
 /// The guest RAM page that holds the physical address `gpa`.
 fn page_of(gpa: Option<u64>) -> Option<Page> {
@@ -598,6 +744,58 @@ fn page_of(gpa: Option<u64>) -> Option<Page> {
 }
 
 impl Machine {
+    /// Like [`Machine::dirty_pages`], but reads the hypervisor dirty log
+    /// without clearing or write-protecting pages when manual dirty-log
+    /// protection is supported, avoiding unnecessary NPT/stage-2 write faults
+    /// across repeated checkpoints and rewinds.
+    pub(crate) fn peek_dirty_pages(&mut self) -> Result<Vec<usize>> {
+        let mut pages = self.peek_newly_dirty()?;
+        if !self.checkpoints.pending.is_empty() {
+            pages.extend(std::mem::take(&mut self.checkpoints.pending));
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        Ok(pages)
+    }
+
+    fn peek_newly_dirty(&mut self) -> Result<Vec<usize>> {
+        if self.dirty_log == crate::DirtyLog::Off {
+            bail!("the machine runs without a dirty log");
+        }
+        let mut pages = if self.checkpoints.dirty_log_synced && !self.checkpoints.guest_ran_since_sync
+        {
+            Vec::new()
+        } else {
+            let p = self.peek_dirty_log()?;
+            self.checkpoints.dirty_log_synced = true;
+            p
+        };
+        if !self.dev.monitor_dirty_pages.is_empty() {
+            let mut monitor: Vec<usize> = std::mem::take(&mut self.dev.monitor_dirty_pages)
+                .into_iter()
+                .collect();
+            self.dev.exclude_cov_counter_pages(&mut monitor);
+            self.dev.keyframe_dirty_pages.extend(monitor.iter().copied());
+            for &page in &monitor {
+                self.dev.ram.mark_page(page);
+            }
+            pages.extend(monitor);
+            pages.sort_unstable();
+            pages.dedup();
+        }
+        self.dev.exclude_cov_counter_pages(&mut pages);
+        self.checkpoints
+            .since
+            .extend(pages.iter().map(|&i| i as Page));
+        if !self.supports_manual_dirty_log() {
+            self.dev.keyframe_dirty_pages.extend(pages.iter().copied());
+            for &page in &pages {
+                self.dev.ram.mark_page(page);
+            }
+        }
+        Ok(pages)
+    }
+
     /// The pages written since the last call, each once, by the guest or the
     /// monitor, with those a retry read from the log in between.
     pub(crate) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
@@ -619,11 +817,13 @@ impl Machine {
             bail!("the machine runs without a dirty log");
         }
         let mut pages = self.drain_dirty_log()?;
+        self.checkpoints.dirty_log_synced = true;
         if !self.dev.monitor_dirty_pages.is_empty() {
             pages.extend(std::mem::take(&mut self.dev.monitor_dirty_pages));
             pages.sort_unstable();
             pages.dedup();
         }
+        self.dev.exclude_cov_counter_pages(&mut pages);
         self.checkpoints
             .since
             .extend(pages.iter().map(|&i| i as Page));
@@ -663,8 +863,184 @@ impl Machine {
         self.dev.schedule = schedule;
     }
 
-    /// Returns a deterministic 256-bit hash of all guest physical RAM bytes
-    /// (for full-RAM rewind equivalence verification tests).
+    /// Detaches the host `VirtualDisk` backing handle while preserving the
+    /// guest-visible `virtio-blk` device state so a parked pre-mount template
+    /// never retains a stale disk handle across restores or crashes.
+    pub(crate) fn detach_disk_keep_virtio_blk(&mut self) {
+        self.dev.disk = None;
+    }
+
+    /// Boots an isolated copy of `config` with [`PRE_MOUNT_CMDLINE_FLAG`] and
+    /// an all-zero scratch disk of `disk_capacity_bytes` (never touching the
+    /// real persistent disk) up to PID 1's `falsim-pre-mount` mark, enables
+    /// dirty logging, and captures an in-RAM pre-mount [`CheckpointId`].
+    ///
+    /// Returns [`TemplateBootOutcome::Unsupported`] if the guest `initrd` does
+    /// not emit `falsim-pre-mount` (for example a legacy initrd), allowing
+    /// callers to fall back cleanly to cold boot. Returns
+    /// [`TemplateBootOutcome::TimedOut`] if `deadline` fires first so callers
+    /// discard staging without caching the guest as unsupported.
+    pub(crate) fn boot_pre_mount_template(
+        config: &crate::Config,
+        disk_capacity_bytes: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TemplateBootOutcome> {
+        use std::sync::atomic::Ordering;
+
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(TemplateBootOutcome::TimedOut);
+        }
+
+        let mut tpl_cfg = config.clone();
+        // Trust only the authoritative live disk presence passed by the caller
+        // (so a diskless snapshot restore never re-exposes a boot-time disk).
+        tpl_cfg.disk_attached = disk_capacity_bytes.is_some();
+        tpl_cfg.disk_mib = None;
+        tpl_cfg.disk_image = None;
+        tpl_cfg.disk_image_hash = None;
+        tpl_cfg.schedule = falsim_trace::schedule::Schedule::default();
+        if !tpl_cfg
+            .cmdline
+            .split_whitespace()
+            .any(|tok| tok == PRE_MOUNT_CMDLINE_FLAG)
+        {
+            if !tpl_cfg.cmdline.is_empty() {
+                tpl_cfg.cmdline.push(' ');
+            }
+            tpl_cfg.cmdline.push_str(PRE_MOUNT_CMDLINE_FLAG);
+        }
+
+        let boot_dl = match tpl_cfg.preemption {
+            crate::Preemption::FixedV1 => crate::DirtyLog::On,
+            crate::Preemption::AtExits => crate::DirtyLog::Off,
+        };
+        let mut m = Machine::boot(&tpl_cfg, boot_dl)?;
+        if let Some(cap) = disk_capacity_bytes {
+            let scratch = crate::disk::VirtualDisk::open(crate::disk::DiskOptions {
+                capacity_bytes: cap,
+                base_image: None,
+                expected_base_hash: None,
+                spill_dir: config.disk_dir.clone(),
+            })?;
+            m.set_disk(std::sync::Arc::new(std::sync::Mutex::new(scratch)));
+        }
+        m.set_cluster_mode(true);
+
+        struct TemplateWatchdogGuard {
+            watchdog: Option<crate::watchdog::Watchdog>,
+            intr: crate::Interrupter,
+            expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for TemplateWatchdogGuard {
+            fn drop(&mut self) {
+                drop(self.watchdog.take());
+                self.intr.clear();
+            }
+        }
+        let wd_guard = deadline.map(|d| {
+            let intr = m.interrupter();
+            let list = std::sync::Arc::new(std::sync::Mutex::new(vec![intr.clone()]));
+            let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
+                crate::Deadline::At(d),
+                list,
+            );
+            let expired = watchdog.expired();
+            TemplateWatchdogGuard {
+                watchdog: Some(watchdog),
+                intr,
+                expired,
+            }
+        });
+        let timed_out = || {
+            deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                || wd_guard
+                    .as_ref()
+                    .is_some_and(|g| g.expired.load(Ordering::Acquire))
+        };
+
+        let mut obs = PreMountObserver::default();
+        while !obs.stop && m.now() < TEMPLATE_BOOT_MAX_NS && m.step() < TEMPLATE_BOOT_MAX_STEPS {
+            if timed_out() {
+                return Ok(TemplateBootOutcome::TimedOut);
+            }
+            match m.run_cluster_slice(
+                TEMPLATE_BOOT_MAX_NS,
+                TEMPLATE_BOOT_SLICE_STEPS,
+                true,
+                &mut obs,
+            )? {
+                crate::Outcome::Paused | crate::Outcome::TxReady => {}
+                crate::Outcome::Idle => {
+                    if let Some(dl) = m.timer_deadline()
+                        && dl < TEMPLATE_BOOT_MAX_NS
+                    {
+                        m.advance_idle_to(dl)?;
+                    } else {
+                        break;
+                    }
+                }
+                crate::Outcome::Interrupted => {
+                    if timed_out() {
+                        return Ok(TemplateBootOutcome::TimedOut);
+                    }
+                    break;
+                }
+                crate::Outcome::Stopped(_) | crate::Outcome::Debug(_) => break,
+            }
+        }
+        let expired_now = timed_out();
+        drop(wd_guard);
+        if !obs.reached_pre_mount {
+            if expired_now {
+                return Ok(TemplateBootOutcome::TimedOut);
+            }
+            return Ok(TemplateBootOutcome::Unsupported);
+        }
+
+        let _ = m.take_tx_frames();
+        let _ = m.take_vsock_requests();
+        let _ = m.take_vsock_closed_conns();
+        m.enable_dirty_log()?;
+        let template_now = m.now();
+        let cp = m.checkpoint()?;
+        m.detach_disk_keep_virtio_blk();
+        Ok(TemplateBootOutcome::Ready(Box::new(m), cp, template_now))
+    }
+
+    /// Resets boot-local monitor counters and trace encoders, advances the
+    /// guest virtual clock to `target_local_now`, installs `schedule`, and
+    /// reseeds both `virtio-rng` and the guest kernel CRNG from `seed` right
+    /// after rewinding a pre-mount template VM for a crash-restart.
+    pub(crate) fn prepare_fast_restart(
+        &mut self,
+        target_local_now: u64,
+        seed: &[u8; 32],
+        schedule: falsim_trace::schedule::Schedule,
+    ) -> Result<()> {
+        self.dev.step = 0;
+        self.dev.timer_armed_at = None;
+        self.work_base = 0;
+        if self.dev.io.is_some() {
+            self.dev.io = Some(falsim_trace::io_records::Encoder::new());
+        }
+        if self.dev.switches.is_some() {
+            self.dev.switches = Some(falsim_trace::switches::Encoder::new());
+        }
+        self.dev.schedule = schedule;
+        self.advance_idle_to(target_local_now)?;
+        if let Some(rng) = self.virtio_rng.as_mut() {
+            rng.reseed(seed);
+        }
+        if let Some(shared) = self.dev.shared {
+            self.dev.ram_write(shared + crate::pv::SHARED_RESEED, seed)?;
+            let _ = self.inject(crate::pv::PENDING_RESEED)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a deterministic 256-bit hash of all snapshotted guest physical
+    /// RAM bytes (excluding the non-dirty-logged write-only SanCov counter
+    /// arena) for full-RAM rewind equivalence verification tests.
     pub fn ram_hash(&self) -> [u8; 32] {
         let mut s: [u64; 4] = [
             0xcbf2_9ce4_8422_2325,
@@ -672,11 +1048,27 @@ impl Machine {
             0xbf58_476d_1ce4_e5b9,
             0x94d0_49bb_1331_11eb,
         ];
-        for (i, &chunk) in self.dev.ram.as_slice().as_chunks::<8>().0.iter().enumerate() {
-            let word = u64::from_le_bytes(chunk);
-            let lane = &mut s[i & 3];
-            *lane = (*lane ^ word).wrapping_mul(0x0100_0000_01b3);
-            *lane ^= *lane >> 31;
+        let ram = self.dev.ram.as_slice();
+        let skip = self
+            .dev
+            .cov_region
+            .and_then(|c| c.counter_ram_byte_range(RAM_BASE))
+            .filter(|r| r.end <= ram.len());
+        let mut word_idx = 0usize;
+        let mut hash_slice = |slice: &[u8]| {
+            for &chunk in slice.as_chunks::<8>().0 {
+                let word = u64::from_le_bytes(chunk);
+                let lane = &mut s[word_idx & 3];
+                *lane = (*lane ^ word).wrapping_mul(0x0100_0000_01b3);
+                *lane ^= *lane >> 31;
+                word_idx += 1;
+            }
+        };
+        if let Some(range) = skip {
+            hash_slice(&ram[..range.start]);
+            hash_slice(&ram[range.end..]);
+        } else {
+            hash_slice(ram);
         }
         let mut out = [0u8; 32];
         for (i, lane) in s.iter().enumerate() {
@@ -742,12 +1134,13 @@ impl Machine {
         self.check_not_poisoned()?;
         let prof = crate::profile_stats::enabled();
         self.complete_pending_exit()?;
-        // Drain the hypervisor dirty log into `checkpoints.since` and
-        // `keyframe_dirty_pages`. Do NOT re-insert drained pages into
-        // `monitor_dirty_pages`, or the next checkpoint/falsim would treat
-        // already-captured pages as freshly dirtied.
+        // Peek the hypervisor dirty log into `checkpoints.since` without
+        // write-protecting hot pages when manual dirty-log protection is
+        // supported. Do NOT re-insert drained pages into `monitor_dirty_pages`,
+        // or the next checkpoint would treat already-captured pages as freshly
+        // dirtied.
         let t_dirty = prof.then(std::time::Instant::now);
-        let _ = self.dirty_pages()?;
+        let _ = self.peek_dirty_pages()?;
         if let Some(t) = t_dirty {
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.ckpt_dirty_log_ns,
@@ -769,7 +1162,7 @@ impl Machine {
         written.extend(self.shared_page());
 
         let t_copy = prof.then(std::time::Instant::now);
-        let (pages, copied_pages) = if let Some(holder) = holder {
+        let (pages, written, copied_pages) = if let Some(holder) = holder {
             let mut pages = KeptPages {
                 holder: Some(holder),
                 ..KeptPages::default()
@@ -794,16 +1187,102 @@ impl Machine {
                 self.read_physical(at, &mut bytes)?;
                 pages.insert(page, &bytes);
             }
-            (pages, count)
-        } else {
-            let mut pages = KeptPages::with_capacity(written.len());
-            let mut bytes = [0u8; PAGE_SIZE];
-            for &page in &written {
-                let at = RAM_BASE + page as u64 * PAGE_SIZE as u64;
-                self.read_physical(at, &mut bytes)?;
-                pages.insert(page, &bytes);
+            if self.supports_manual_dirty_log() {
+                self.dev
+                    .keyframe_dirty_pages
+                    .extend(written.iter().map(|&p| p as usize));
             }
-            (pages, written.len())
+            (pages, written, count)
+        } else {
+            // Under manual dirty-log protection, `checkpoints.since` holds a
+            // superset (sticky-writable working set + newly dirtied pages).
+            // Filter out pages whose bytes still match the current anchor (or
+            // origin) so each checkpoint retains only its exact minimal delta.
+            let anchor_line = self.checkpoints.tree.line(self.checkpoints.anchor);
+            let no_int3s = self.int3s.replaced.is_empty();
+            let filter_unchanged = self.supports_manual_dirty_log();
+            let mut pages = KeptPages::with_capacity(if filter_unchanged {
+                written.len().min(4096)
+            } else {
+                written.len()
+            });
+            let mut actually_written = BTreeSet::new();
+            let mut scratch = [0u8; PAGE_SIZE];
+            let mut changed_ram_pages: Vec<usize> = Vec::new();
+            // Pages that match their checkpoint ancestor (so we skip copying
+            // bytes into `pages`) yet may still differ from the last persisted
+            // keyframe (e.g. K1 had P=1, guest wrote P=0, checkpoint B matches
+            // ancestor A's 0). Record `(page, is_nonzero)` so `keyframe_dirty_pages`
+            // (and `ram.written` if non-zero) stay complete (#7997).
+            let mut unchanged_kf_pages: Vec<(usize, bool)> = Vec::new();
+            for &page in &written {
+                let p = page as usize;
+                let off = p * PAGE_SIZE;
+                let cur: &[u8] = if no_int3s {
+                    let ram = self.dev.ram.as_slice();
+                    if off + PAGE_SIZE > ram.len() {
+                        bail!("checkpoint page {page} exceeds guest RAM");
+                    }
+                    &ram[off..off + PAGE_SIZE]
+                } else {
+                    let at = RAM_BASE + off as u64;
+                    self.read_physical(at, &mut scratch)?;
+                    &scratch
+                };
+                if filter_unchanged {
+                    let unchanged = match self.checkpoints.tree.source_along(&anchor_line, page) {
+                        Source::Origin if self.is_zero_origin_page(page) => {
+                            crate::memory::page_is_zero(cur)
+                        }
+                        Source::Origin => self
+                            .checkpoints
+                            .origin_pages
+                            .get(page)
+                            .is_some_and(|orig| orig == cur),
+                        Source::Checkpoint(from) => self
+                            .checkpoints
+                            .taken
+                            .get(&from)
+                            .and_then(|cp| cp.pages.get(page))
+                            .is_some_and(|anc| anc == cur),
+                    };
+                    if unchanged {
+                        if !crate::memory::page_is_zero(cur) {
+                            unchanged_kf_pages.push((p, true));
+                        } else if self.dev.ram.is_page_written(p) {
+                            unchanged_kf_pages.push((p, false));
+                        }
+                        continue;
+                    }
+                }
+                pages.insert(page, cur);
+                actually_written.insert(page);
+                if filter_unchanged {
+                    changed_ram_pages.push(p);
+                }
+            }
+            let mark_hot = filter_unchanged && self.checkpoints.anchor.is_some();
+            if mark_hot {
+                let ram_pages = self.dev.ram.len() / PAGE_SIZE;
+                if self.checkpoints.cold_streaks.len() != ram_pages {
+                    self.checkpoints.cold_streaks.resize(ram_pages, 0);
+                }
+            }
+            for (p, nonzero) in unchanged_kf_pages {
+                if nonzero {
+                    self.dev.ram.mark_page(p);
+                }
+                self.dev.keyframe_dirty_pages.insert(p);
+            }
+            for p in changed_ram_pages {
+                self.dev.ram.mark_page(p);
+                self.dev.keyframe_dirty_pages.insert(p);
+                if mark_hot {
+                    self.checkpoints.cold_streaks[p] = 1;
+                }
+            }
+            let count = actually_written.len();
+            (pages, actually_written, count)
         };
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.ckpt_calls, 1);
@@ -824,6 +1303,7 @@ impl Machine {
                 t.elapsed().as_nanos() as u64,
             );
         }
+        let saved_counters = self.snapshot_coverage_counters_if_needed();
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
         self.checkpoints.since.clear();
@@ -839,12 +1319,15 @@ impl Machine {
                 schedule: self.dev.schedule.clone(),
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
+                virtio_irq_pending: self.dev.virtio_irq_pending,
                 stop: self.dev.stop,
                 keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+                saved_counters,
                 pages,
             },
         );
         self.checkpoints.anchor = Some(id);
+        self.checkpoints.guest_ran_since_sync = false;
         Ok(id)
     }
 
@@ -983,11 +1466,12 @@ impl Machine {
         };
         self.complete_pending_exit()?;
         let prof = crate::profile_stats::enabled();
-        // Drain the hypervisor dirty log into `checkpoints.since` and
-        // `keyframe_dirty_pages` without feeding drained pages back into
-        // `monitor_dirty_pages`.
+        // Peek the hypervisor dirty log into `checkpoints.since` without
+        // write-protecting hot pages when manual dirty-log protection is
+        // supported; cold pages are selectively re-protected below after
+        // comparing against the target checkpoint.
         let t_dirty = prof.then(std::time::Instant::now);
-        let _ = self.dirty_pages()?;
+        let _ = self.peek_dirty_pages()?;
         if let Some(t) = t_dirty {
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.rewind_dirty_log_ns,
@@ -1100,9 +1584,20 @@ impl Machine {
             } else {
                 (None, 0)
             };
+            let mut trace_flags_b = [0u8; 4];
+            read_planned(shared + crate::pv::SHARED_TRACE_FLAGS, &mut trace_flags_b)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let pending = {
+                let mut pending_b = [0u8; 4];
+                read_planned(shared + crate::pv::SHARED_PENDING, &mut pending_b)?;
+                u32::from_le_bytes(pending_b)
+            };
             Some(ValidatedSharedPage {
                 net_rx_ring,
                 net_rx_slots,
+                trace_flags: u32::from_le_bytes(trace_flags_b),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                pending,
             })
         } else {
             None
@@ -1118,6 +1613,7 @@ impl Machine {
         let old_tx_pending = self.dev.tx_pending.clone();
         let old_idle = self.dev.idle;
         let old_net_rx_pending = self.dev.net_rx_pending;
+        let old_virtio_irq_pending = self.dev.virtio_irq_pending;
         let old_monitor_dirty = self.dev.monitor_dirty_pages.clone();
         let old_record_buffer = self.dev.record_buffer.clone();
         let old_event_buffer = self.dev.event_buffer.clone();
@@ -1191,8 +1687,10 @@ impl Machine {
             schedule,
             idle,
             net_rx_pending,
+            virtio_irq_pending,
             stop,
             target_keyframe_dirty,
+            target_saved_counters,
         ) = (
             checkpoint.cpu.clone(),
             checkpoint.irqchips.clone(),
@@ -1202,20 +1700,35 @@ impl Machine {
             checkpoint.schedule.clone(),
             checkpoint.idle,
             checkpoint.net_rx_pending,
+            checkpoint.virtio_irq_pending,
             checkpoint.stop,
             checkpoint.keyframe_dirty_pages.clone(),
+            checkpoint.saved_counters.clone(),
         );
         let t_apply = prof.then(std::time::Instant::now);
         if let Err(apply_err) =
             self.apply_state_with_shared(&cpu, &irqchips, &devices, validated_shared)
         {
+            // Capture any DAX dirty pages drained into `monitor_dirty_pages`
+            // by the failed `apply_state_with_shared` BEFORE rollback's
+            // `apply_state` clears `monitor_dirty_pages` (#8002, #8018).
+            let mut drained_dax: Vec<usize> =
+                self.dev.monitor_dirty_pages.iter().copied().collect();
             let mut rb_err = self.apply_state(&old_cpu, &old_irqchips, &old_devices).err();
+            drained_dax.extend(self.dev.monitor_dirty_pages.iter().copied());
             self.dev.stop = old_stop;
             self.dev.tx_queue = old_tx_queue;
             self.dev.tx_pending = old_tx_pending;
             self.dev.idle = old_idle;
             self.dev.net_rx_pending = old_net_rx_pending;
+            self.dev.virtio_irq_pending = old_virtio_irq_pending;
+            self.dev.exclude_cov_counter_pages(&mut drained_dax);
+            for &p in &drained_dax {
+                self.dev.ram.mark_page(p);
+                self.dev.keyframe_dirty_pages.insert(p);
+            }
             self.dev.monitor_dirty_pages = old_monitor_dirty;
+            self.dev.monitor_dirty_pages.extend(drained_dax);
             self.dev.record_buffer = old_record_buffer;
             self.dev.event_buffer = old_event_buffer;
             self.dev.event_pending = old_event_pending;
@@ -1248,40 +1761,103 @@ impl Machine {
 
         // Everything below is infallible: guest RAM, device state, and dirty
         // tracking commit together without any partial failure path.
+        let prev_counters_used = self.active_coverage_counters_len();
         let t_copy = prof.then(std::time::Instant::now);
+        let track_cold = self.supports_manual_dirty_log() && self.checkpoints.guest_ran_since_sync;
+        let ram_pages = self.dev.ram.len() / PAGE_SIZE;
+        if track_cold && self.checkpoints.cold_streaks.len() != ram_pages {
+            self.checkpoints.cold_streaks.resize(ram_pages, 0);
+        }
+        let target_shared_page = page_of(target_shared);
+        let current_shared_page = self.shared_page();
+        let mut actually_rewritten = 0usize;
+        let mut to_reprotect: Vec<usize> = Vec::new();
         for &(page, source) in &planned {
-            let at = page as usize * PAGE_SIZE;
-            if source == Source::Origin && self.is_zero_origin_page(page) {
-                self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].fill(0);
-                self.dev.ram.mark_page(page as usize);
-                self.dev.keyframe_dirty_pages.insert(page as usize);
-                continue;
-            }
-            let kept = match source {
-                Source::Checkpoint(from) => {
-                    &self
-                        .checkpoints
-                        .taken
-                        .get(&from)
-                        .expect("ancestor checkpoint is live")
-                        .pages
+            let p = page as usize;
+            let at = p * PAGE_SIZE;
+            let (changed, dst_is_zero) = if source == Source::Origin && self.is_zero_origin_page(page) {
+                let dst = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
+                if crate::memory::page_is_zero(dst) {
+                    (false, true)
+                } else {
+                    dst.fill(0);
+                    (true, true)
                 }
-                Source::Origin => &self.checkpoints.origin_pages,
+            } else {
+                let kept = match source {
+                    Source::Checkpoint(from) => {
+                        &self
+                            .checkpoints
+                            .taken
+                            .get(&from)
+                            .expect("ancestor checkpoint is live")
+                            .pages
+                    }
+                    Source::Origin => &self.checkpoints.origin_pages,
+                };
+                let contents = kept
+                    .get(page)
+                    .expect("the page is kept where its source says");
+                let dst = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
+                if dst == contents {
+                    (false, crate::memory::page_is_zero(dst))
+                } else {
+                    dst.copy_from_slice(contents);
+                    (true, false)
+                }
             };
-            let contents = kept
-                .get(page)
-                .expect("the page is kept where its source says");
-            self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE].copy_from_slice(contents);
-            self.dev.ram.mark_page(page as usize);
-            self.dev.keyframe_dirty_pages.insert(page as usize);
+            if changed {
+                actually_rewritten += 1;
+                self.dev.ram.mark_page(p);
+                self.dev.keyframe_dirty_pages.insert(p);
+                if track_cold {
+                    self.checkpoints.cold_streaks[p] = 1;
+                }
+            } else if track_cold
+                && self.checkpoints.since.contains(&page)
+                && Some(page) != target_shared_page
+                && Some(page) != current_shared_page
+            {
+                let cur = self.checkpoints.cold_streaks[p];
+                let should_reprotect = if cur == 0 {
+                    // Unproven page (left dirty from INITIALLY_SET boot huge
+                    // pages) that stayed untouched across a real branch:
+                    // re-protect immediately so subsequent rewinds stop
+                    // scanning read-only boot pages.
+                    true
+                } else if cur >= HOT_COLD_REPROTECT_THRESHOLD {
+                    self.checkpoints.cold_streaks[p] = 0;
+                    true
+                } else {
+                    self.checkpoints.cold_streaks[p] = cur + 1;
+                    false
+                };
+                if should_reprotect {
+                    // Preserve full and delta keyframe accounting BEFORE
+                    // clearing the hypervisor's sticky dirty bit: an equal
+                    // page may be new to `ram.written` (after `checkpoint_forked`)
+                    // or newly zeroed relative to a prior keyframe.
+                    if !dst_is_zero {
+                        self.dev.ram.mark_page(p);
+                        self.dev.keyframe_dirty_pages.insert(p);
+                    } else if self.dev.ram.is_page_written(p) {
+                        self.dev.keyframe_dirty_pages.insert(p);
+                    }
+                    to_reprotect.push(p);
+                }
+            }
         }
         clean_dcache_for_icache(
             self.dev.ram.as_slice(),
-            planned.iter().map(|&(page, _)| page as usize),
+            planned.iter().map(|&(p, _)| p as usize),
         );
+        self.reset_coverage_counters(prev_counters_used, target_saved_counters.as_deref());
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_calls, 1);
-            crate::profile_stats::add(&crate::profile_stats::STATS.rewind_pages, rewritten as u64);
+            crate::profile_stats::add(
+                &crate::profile_stats::STATS.rewind_pages,
+                actually_rewritten as u64,
+            );
             crate::profile_stats::add(
                 &crate::profile_stats::STATS.rewind_copy_ns,
                 t.elapsed().as_nanos() as u64,
@@ -1293,6 +1869,7 @@ impl Machine {
         self.dev.schedule = schedule;
         self.dev.idle = idle;
         self.dev.net_rx_pending = net_rx_pending;
+        self.dev.virtio_irq_pending = virtio_irq_pending;
         self.dev.stop = stop;
         self.dev.tx_pending = None;
         self.dev.tx_queue.clear();
@@ -1303,7 +1880,16 @@ impl Machine {
             .union_with(&target_keyframe_dirty);
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
-        Ok(rewritten)
+        self.checkpoints.guest_ran_since_sync = false;
+        if !to_reprotect.is_empty()
+            && let Err(err) = self.clear_dirty_pages(&to_reprotect)
+            && self.dev.poisoned.is_some()
+        {
+            return Err(err.context(format!(
+                "{REWIND_ROLLBACK_FAILED_MARKER} after post-commit cold dirty-log sync"
+            )));
+        }
+        Ok(actually_rewritten)
     }
 
     /// Anchors a machine's memory origin to a just-captured full keyframe's
@@ -1541,6 +2127,7 @@ impl Machine {
         let old_schedule = self.dev.schedule.clone();
         let old_idle = self.dev.idle;
         let old_net_rx_pending = self.dev.net_rx_pending;
+        let old_virtio_irq_pending = self.dev.virtio_irq_pending;
         let old_stop = self.dev.stop;
         let old_tx_queue = self.dev.tx_queue.clone();
         let old_tx_pending = self.dev.tx_pending.clone();
@@ -1578,6 +2165,11 @@ impl Machine {
             }
         }
 
+        let prev_counters_used = self.active_coverage_counters_len();
+        let staged_has_counter_pages = staged
+            .read_pages
+            .iter()
+            .any(|&p| self.dev.is_cov_counter_page(p as usize));
         self.dev.monitor_dirty_pages.clear();
         self.dev.keyframe_dirty_pages.clear();
         for &page in &staged.zero_pages {
@@ -1625,6 +2217,7 @@ impl Machine {
             old_schedule,
             old_idle,
             old_net_rx_pending,
+            old_virtio_irq_pending,
             old_stop,
             old_tx_queue,
             old_tx_pending,
@@ -1649,6 +2242,9 @@ impl Machine {
         }
         if let Some(schedule) = staged.schedule {
             self.dev.schedule = schedule;
+        }
+        if !staged_has_counter_pages {
+            self.reset_coverage_counters(prev_counters_used, None);
         }
         self.cache_restored_origin_pages();
         Ok((staged.rewritten, rollback))
@@ -1689,6 +2285,7 @@ impl Machine {
         self.dev.schedule = rb.old_schedule;
         self.dev.idle = rb.old_idle;
         self.dev.net_rx_pending = rb.old_net_rx_pending;
+        self.dev.virtio_irq_pending = rb.old_virtio_irq_pending;
         self.dev.stop = rb.old_stop;
         self.dev.tx_queue = rb.old_tx_queue;
         self.dev.tx_pending = rb.old_tx_pending;
@@ -1714,11 +2311,13 @@ impl Machine {
         LocalMachineBackupState {
             origin: std::mem::replace(&mut self.origin, Origin::Boot),
             checkpoints: std::mem::take(&mut self.checkpoints),
+            written_bitmap: self.dev.ram.clone_written_bitmap(),
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
             schedule: self.dev.schedule.clone(),
             idle: self.dev.idle,
             net_rx_pending: self.dev.net_rx_pending,
+            virtio_irq_pending: self.dev.virtio_irq_pending,
             stop: self.dev.stop,
             tx_queue: self.dev.tx_queue.clone(),
             tx_pending: self.dev.tx_pending.clone(),
@@ -1742,11 +2341,13 @@ impl Machine {
     pub(crate) fn restore_local_backup_state(&mut self, state: LocalMachineBackupState) {
         self.origin = state.origin;
         self.checkpoints = state.checkpoints;
+        self.dev.ram.merge_written_bitmap(&state.written_bitmap);
         self.dev.io = state.io;
         self.dev.switches = state.switches;
         self.dev.schedule = state.schedule;
         self.dev.idle = state.idle;
         self.dev.net_rx_pending = state.net_rx_pending;
+        self.dev.virtio_irq_pending = state.virtio_irq_pending;
         self.dev.stop = state.stop;
         self.dev.tx_queue = state.tx_queue;
         self.dev.tx_pending = state.tx_pending;

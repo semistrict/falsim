@@ -223,6 +223,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def MergeReports(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.MergeReportsRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def ListClusters(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.Empty, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
         pass
 
@@ -582,6 +586,12 @@ class ClusterServiceBase(abc.ABC):
                 self.MinimizeReproducer,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.MinimizeReproducerRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/MergeReports': grpclib.const.Handler(
+                self.MergeReports,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.MergeReportsRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
             ),
             '/falsim.cluster.v1.ClusterService/ListClusters': grpclib.const.Handler(
@@ -972,6 +982,12 @@ class ClusterServiceStub:
             channel,
             '/falsim.cluster.v1.ClusterService/MinimizeReproducer',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.MinimizeReproducerRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
+        )
+        self.MergeReports = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/MergeReports',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.MergeReportsRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
         )
         self.ListClusters = grpclib.client.UnaryUnaryMethod(

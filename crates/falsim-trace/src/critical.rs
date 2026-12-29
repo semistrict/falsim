@@ -48,7 +48,7 @@ use std::collections::HashMap;
 
 use crate::event::EventKind;
 use crate::switches::{Switch, WakeHow};
-use crate::{Life, Trace};
+use crate::{Life, Mark, Trace};
 
 /// One stretch the CPU ran a thread, from one switch to the next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,17 +354,24 @@ impl Graph {
         }
 
         // The job's start and end, from init's marks: the run each mark
-        // was made in, and the clock of the mark.
-        let (Some(start), Some(end)) = (trace.job_start(), trace.job_exit()) else {
+        // was made in, and the clock of the mark. Read the mark events
+        // directly from `init_marks` rather than `event_at(step)`, because
+        // buffered trace events drained at the same step precede the direct
+        // mark event with an earlier clock timestamp.
+        let mut start_ev = None;
+        let mut end_ev = None;
+        for (ev, mark) in trace.init_marks() {
+            match mark {
+                Mark::Start if start_ev.is_none() => start_ev = Some(ev),
+                Mark::Exit { .. } if end_ev.is_none() => end_ev = Some(ev),
+                _ => {}
+            }
+        }
+        let (Some(start_ev), Some(end_ev)) = (start_ev, end_ev) else {
             return Err(TimeError::NoJob);
         };
-        let mark = |step: u64| -> Option<(usize, u64)> {
-            let event = trace.event_at(step)?;
-            Some((run_at(&runs, step), event.ns))
-        };
-        let (Some(job_start), Some(job_end)) = (mark(start), mark(end.step)) else {
-            return Err(TimeError::NoJob);
-        };
+        let job_start = (run_at(&runs, start_ev.step), start_ev.ns);
+        let job_end = (run_at(&runs, end_ev.step), end_ev.ns);
         Ok(Graph {
             runs,
             starts,
@@ -654,21 +661,24 @@ struct ForkAt {
 struct Forks(HashMap<u32, Vec<ForkAt>>);
 
 impl Forks {
-    /// The life of `tid` at `step`: after every fork of it before.
+    /// The life of `tid` at `step`: after every fork of it at or before `step`
+    /// (inclusive so a buffered `FORK` drained at the same step as the child's
+    /// first `SWITCH` attributes that run to the new life).
     fn at_step(&self, tid: u32, step: u64) -> ThreadLife {
         let before = self
             .0
             .get(&tid)
-            .map_or(0, |list| list.partition_point(|f| f.step < step));
+            .map_or(0, |list| list.partition_point(|f| f.step <= step));
         (tid, before)
     }
 
-    /// The life of `tid` at `ns` on the clock.
+    /// The life of `tid` at `ns` on the clock (inclusive for same-timestamp
+    /// buffered fork + switch pairs).
     fn at_ns(&self, tid: u32, ns: u64) -> ThreadLife {
         let before = self
             .0
             .get(&tid)
-            .map_or(0, |list| list.partition_point(|f| f.ns < ns));
+            .map_or(0, |list| list.partition_point(|f| f.ns <= ns));
         (tid, before)
     }
 
@@ -1396,5 +1406,94 @@ pub(crate) mod tests {
         let chain = g.chain(&Nothing);
         let steps: Vec<u64> = chain.pieces.iter().map(|p| g.piece_step(p)).collect();
         assert_eq!(steps, vec![0, 10, 110]);
+    }
+
+    #[test]
+    fn buffered_event_at_same_step_does_not_shadow_job_mark_timestamp() {
+        let mut trace = pipe_job(50);
+        let mark_idx = trace
+            .events
+            .iter()
+            .position(|e| matches!(&e.kind, EventKind::Mark { text } if text.starts_with("falsim-exit")))
+            .expect("exit mark");
+        let mark_step = trace.events[mark_idx].step;
+        let mark_ns = trace.events[mark_idx].ns;
+        // Insert a buffered child exit at the exact same step as init's exit
+        // mark, carrying an earlier virtual timestamp (just like drain_io
+        // flushing buffered events before write_event on PORT_EMIT).
+        let earlier_ns = mark_ns - 25;
+        trace
+            .events
+            .insert(mark_idx, clocked(exit(mark_step, 99, 99, false), earlier_ns));
+
+        let end_ns = trace.switches.last().unwrap().ns;
+        let g = Graph::new(&trace, end_ns).expect("build graph with mixed buffered + mark step");
+        assert_eq!(
+            g.job_end.1, mark_ns,
+            "Graph::new must use init's Mark::Exit timestamp, not an earlier buffered event at the same step"
+        );
+    }
+
+    #[test]
+    fn same_step_fork_and_switch_preserves_child_life_and_dependencies() {
+        // Parent (10) forks child (42) and switches directly to child (42) on
+        // the exact same buffered drain step (20) and timestamp (200). Child
+        // blocks, parent runs, and child resumes later at step 30.
+        let at = |step: u64, tid: u32, left_in: Option<u32>, ns: u64| Switch {
+            ns,
+            ..switch(step, tid, tid, left_in)
+        };
+        let trace = Trace {
+            events: vec![
+                clocked(job_mark(1, "falsim-start"), 10),
+                clocked(fork(5, 1, 1, 10, false), 50),
+                clocked(fork(20, 10, 10, 42, false), 200),
+                clocked(exit(35, 42, 42, false), 350),
+                clocked(exit(40, 10, 10, false), 400),
+                clocked(job_mark(45, "falsim-exit 0"), 450),
+            ],
+            switches: vec![
+                at(0, 1, None, 0),
+                at(10, 10, None, 100),
+                at(20, 42, Some(61), 200),
+                at(25, 10, Some(0), 250),
+                at(30, 42, None, 300),
+                at(36, 10, Some(60), 360),
+                at(41, 1, Some(60), 410),
+            ],
+            wakes: vec![crate::switches::Wake {
+                ns: 290,
+                ..task_wake(29, 42, 10)
+            }],
+        };
+
+        let g = Graph::new(&trace, 450).expect("build graph with same-step fork+switch");
+        let child_runs: Vec<usize> = g
+            .runs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (r.tid == 42).then_some(i))
+            .collect();
+        assert_eq!(child_runs.len(), 2);
+        let first = child_runs[0];
+        let second = child_runs[1];
+        assert_eq!(
+            g.starts[first],
+            Start::Forked {
+                parent: 10,
+                at: 200,
+            },
+            "child's first run on the same step/ns as FORK must be Start::Forked, not Start::Boot"
+        );
+        assert_eq!(
+            g.before(second),
+            Some(first),
+            "child's resumed run must link back to its first run in the same ThreadLife"
+        );
+        assert_eq!(
+            g.forks.at_ns(42, 200),
+            (42, 1),
+            "clock-based lookup at fork timestamp must resolve the new ThreadLife"
+        );
     }
 }

@@ -108,6 +108,7 @@ pub(super) struct RetryPoint {
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     keyframe_dirty_pages: PageBitmap,
+    virtio_irq_pending: bool,
 }
 
 /// An interactive resume can start between two instructions, after a
@@ -136,7 +137,8 @@ impl Machine {
             Err(_) => {
                 let dirty = self.dirty_pages()?;
                 self.checkpoints.pending.extend(dirty);
-                let written = self.dev.ram.written_pages();
+                let mut written = self.dev.ram.written_pages();
+                self.dev.exclude_cov_counter_pages(&mut written);
                 let mut copy = KeptPages::with_capacity(written.len());
                 for page in written {
                     let at = page * PAGE_SIZE;
@@ -145,6 +147,7 @@ impl Machine {
                 copy
             }
         };
+        let saved_counters = self.snapshot_coverage_counters_if_needed();
         let (cpu, irqchips, devices) = self.state()?;
         Ok(Resume {
             state: Checkpoint {
@@ -157,8 +160,10 @@ impl Machine {
                 schedule: self.dev.schedule.clone(),
                 idle: self.dev.idle,
                 net_rx_pending: self.dev.net_rx_pending,
+                virtio_irq_pending: self.dev.virtio_irq_pending,
                 stop: self.dev.stop,
                 keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+                saved_counters,
                 pages,
             },
             count: self.branch_count()?.context("missing branch counter")?,
@@ -172,6 +177,7 @@ impl Machine {
 
     fn restore_resume(&mut self, resume: &Resume) -> Result<()> {
         self.complete_pending_exit()?;
+        let prev_counters_used = self.active_coverage_counters_len();
         let saved = &resume.state;
         let mut dirty = self.newly_dirty()?;
         self.checkpoints.pending.extend(&dirty);
@@ -193,11 +199,13 @@ impl Machine {
                 dest.fill(0);
             }
         }
+        self.reset_coverage_counters(prev_counters_used, saved.saved_counters.as_deref());
 
         self.apply_state(&saved.cpu, &saved.irqchips, &saved.devices)?;
         self.dev.io = saved.io.clone();
         self.dev.switches = saved.switches.clone();
         self.dev.net_rx_pending = saved.net_rx_pending;
+        self.dev.virtio_irq_pending = saved.virtio_irq_pending;
         self.dev.inspect = resume.inspect;
         self.dev.input_sent = resume.input_sent;
         self.dev.typed.clone_from(&resume.typed);
@@ -351,6 +359,7 @@ impl Machine {
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
             keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+            virtio_irq_pending: self.dev.virtio_irq_pending,
         });
         Ok(())
     }
@@ -374,6 +383,7 @@ impl Machine {
         // The abandoned attempt's writes are undone, so they are not part
         // of the next keyframe's delta.
         self.dev.keyframe_dirty_pages = point.keyframe_dirty_pages.clone();
+        self.dev.virtio_irq_pending = point.virtio_irq_pending;
         self.checkpoints.retry = Some(point);
         Ok(true)
     }

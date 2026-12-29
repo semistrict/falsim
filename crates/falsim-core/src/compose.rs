@@ -765,6 +765,7 @@ fn convert_service(
         rack,
         dc,
         root,
+        root_hash: None,
         image,
         build,
         packages,
