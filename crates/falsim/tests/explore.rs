@@ -1356,14 +1356,19 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         let fail = report.first_failure.as_ref().expect("first_failure");
         let prefix = "ebpf_long_invariant_012345678901234567890123456_";
         assert_eq!(prefix.len(), 48);
-        let r1 = fail
+        let assertions: Vec<&str> = fail
             .failure_reasons
             .iter()
+            .flat_map(|r| r.split("; "))
+            .collect();
+        let r1 = assertions
+            .iter()
+            .copied()
             .find(|r| r.contains(prefix) && r.contains("first long id"))
             .unwrap_or_else(|| panic!("missing first long id failure: {:?}", fail.failure_reasons));
-        let r2 = fail
-            .failure_reasons
+        let r2 = assertions
             .iter()
+            .copied()
             .find(|r| r.contains(prefix) && r.contains("second long id"))
             .unwrap_or_else(|| panic!("missing second long id failure: {:?}", fail.failure_reasons));
         fn extract_id<'a>(reason: &'a str, prefix: &str) -> &'a str {

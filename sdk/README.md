@@ -136,6 +136,10 @@ ftrace/kprobe trampolines live in normal guest RAM, every branch rewind
 restores the active programs verbatim with zero reload cost and stays
 bit-for-bit deterministic under `CompareMachine::Every` replay.
 
+For a complete runnable example that attaches `fentry` hooks to detect an
+`O_DIRECT` page-cache violation under `falsim cluster explore`, see
+[`examples/cluster/ebpf_direct_io`](../examples/cluster/ebpf_direct_io/README.md).
+
 ### Edge coverage
 
 A program built with clang's or rustc's inline 8-bit sanitizer counters
