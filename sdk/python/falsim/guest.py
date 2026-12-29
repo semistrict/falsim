@@ -33,7 +33,7 @@ import socket
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
-from .cov import buggify, probe, probe_max, probe_min
+from .cov import buggify, probe, probe_max, probe_min, state_clear, state_tag
 from .types import ClusterError
 
 __all__ = [
@@ -45,6 +45,8 @@ __all__ = [
     "probe_max",
     "probe_min",
     "signal",
+    "state_clear",
+    "state_tag",
 ]
 
 DEFAULT_CONTROL_URL = "http://falsim"

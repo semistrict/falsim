@@ -23,12 +23,12 @@
 //!   Entries holding features few runs reach, and entries picked less, are
 //!   picked more. A child joins the corpus only if it reaches something new.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -39,7 +39,9 @@ use falsim_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
 };
-use falsim_vmm::coverage::{Coverage, KIND_BUGGIFY, KIND_MAX, KIND_PROBE, RegionStats, STATE_ACTIVE};
+use falsim_vmm::coverage::{
+    Coverage, KIND_BUGGIFY, KIND_MAX, KIND_PROBE, RegionStats, STATE_ACTIVE, STATE_SLOTS,
+};
 use falsim_vmm::disk::DiskFaultConfig;
 use falsim_vmm::net::{ClogMode, FaultKind, LinkOverride, NemesisConfig, NetSwitchConfig};
 use falsim_vmm::{ClockSource, CpuModel, DirtyLog};
@@ -51,11 +53,14 @@ use crate::cluster::{
     append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
 };
 pub use crate::coverage::EdgeBuckets;
-use crate::coverage::{Feature, Point, Virgin, cluster_features_with};
+use crate::coverage::{
+    Feature, FxHashMap, Point, Virgin, has_afl_delta, has_new_presence, scan_afl_delta,
+    scan_presence_delta,
+};
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE3";
+const FRAME_MAGIC: [u8; 4] = *b"FLE4";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -219,6 +224,11 @@ pub struct BranchOutcome {
     /// (the guest neither passed nor failed); its lineage reproduces it.
     #[serde(default)]
     pub error: Option<String>,
+    /// Per-branch peak values of continuous progress probes (`probe_max`),
+    /// keyed by probe name (or `#hash` when nameless). Always serialized
+    /// because worker IPC uses positional bincode framing.
+    #[serde(default)]
+    pub max_probes: BTreeMap<String, u64>,
 }
 
 impl BranchOutcome {
@@ -244,6 +254,7 @@ impl BranchOutcome {
             at_ms: 0,
             budget_cutoff: false,
             error: Some(error),
+            max_probes: BTreeMap::new(),
         }
     }
 
@@ -308,8 +319,36 @@ struct RunCoverage {
     /// Deterministic `libvoidstar.so` edge pauses injected during this branch.
     #[serde(default)]
     edge_pauses: u64,
+    /// True when any node wrote a zero-exit semantic state slot in this branch
+    /// so workers keep periodic mid-run sampling active for state transitions.
+    #[serde(default)]
+    saw_state_slots: bool,
     /// The region stats, summed over nodes.
     stats: RegionStats,
+}
+
+/// Extracts per-branch peak `probe_max` values keyed by probe name (or `#hex`
+/// when nameless) from `coverage.max_values` BEFORE Antithesis guidance scores
+/// are appended to `max_values`.
+fn extract_branch_max_probes(
+    max_values: &[(u16, u64, u64, u64)],
+    names: &[(u64, String)],
+) -> BTreeMap<String, u64> {
+    if max_values.is_empty() {
+        return BTreeMap::new();
+    }
+    let name_map: FxHashMap<u64, &str> = names.iter().map(|(h, n)| (*h, n.as_str())).collect();
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for &(_node, hash, value, _at_ns) in max_values {
+        let label = name_map
+            .get(&hash)
+            .map(|s| (*s).to_string())
+            .unwrap_or_else(|| format!("#{hash:016x}"));
+        out.entry(label)
+            .and_modify(|cur| *cur = (*cur).max(value))
+            .or_insert(value);
+    }
+    out
 }
 
 /// Domain separation salt XORed onto [`falsim_vmm::coverage::name_hash`] so
@@ -534,6 +573,27 @@ struct RunResult {
     coverage: RunCoverage,
     #[serde(default)]
     trace: Option<RunTrace>,
+    /// Number of lineage steps actually applied by the worker before the run
+    /// ended (`None` for synthetic unit-test results; `Some(n)` for real
+    /// worker executions so unexecuted suffixes are never kept or forked).
+    #[serde(default)]
+    executed_steps: Option<usize>,
+}
+
+/// Applies the worker's actually-executed prefix of `requested` onto `outcome`
+/// (`outcome.lineage` and `outcome.depth`), returning the kept prefix.
+fn apply_executed_lineage(
+    outcome: &mut BranchOutcome,
+    requested: &[LineageStep],
+    executed_steps: Option<usize>,
+) -> Vec<LineageStep> {
+    let executed = match executed_steps {
+        Some(n) if n < requested.len() => requested[..n].to_vec(),
+        _ => requested.to_vec(),
+    };
+    outcome.lineage = executed.clone();
+    outcome.depth = executed.len().saturating_sub(1);
+    executed
 }
 
 #[derive(Serialize, Deserialize)]
@@ -644,91 +704,94 @@ struct LiveBuggifySite {
     last_confirmed_ns: u64,
 }
 
+/// Maximum distinct per-node semantic state values recorded per run so a guest
+/// accidentally writing a monotonic counter to `state_tag` cannot OOM a worker.
+const MAX_STATE_FEATURES_PER_NODE: usize = 1024;
+/// Maximum distinct cross-node semantic state pairs recorded per run.
+const MAX_CROSS_NODE_STATE_PAIRS_PER_RUN: usize = 2048;
+
+/// Copy-on-write per-`(node, module)` SanCov edge tracking state.
+///
+/// Wrapping each module's dense byte table in an `Arc` makes `Sampler::clone()`
+/// on fork checkpoint capture and rewind O(num_modules) (zero heap copies of
+/// multi-megabyte SanCov arrays) while keeping contiguous 64-byte SIMD scanning
+/// in `sample()` and avoiding `HashMap<Feature, u64>` lookups for edges.
+#[derive(Clone, Debug, Default)]
+struct ModuleEdgeState {
+    /// Presence mode: `0x00` = unseen, `0xff` = seen.
+    /// AFL mode: 8-bit AFL bucket mask already recorded for this edge index.
+    seen: Vec<u8>,
+    /// AFL mode: last raw live counter byte seen under `last_vm_gen` so
+    /// unchanged 64-byte cachelines skip via XOR.
+    last_counter: Vec<u8>,
+    /// VM generation for which `last_counter` is valid.
+    last_vm_gen: u64,
+    /// Presence mode: sparse `(edge_index, first_seen_ns)` (at most 1 per edge).
+    presence_hits: Vec<(u32, u64)>,
+    /// AFL mode: sparse `(edge_index, bucket_bit, first_seen_ns)` (at most 8 per edge).
+    afl_hits: Vec<(u32, u8, u64)>,
+}
+
 /// The features a run has set so far, each with when it was first seen, plus
 /// per-boot live lifetimes of drawn BUGGIFY sites so forks never target a site
 /// that only existed on a dead boot (#1359).
 #[derive(Clone, Default)]
 struct Sampler {
-    first_seen: HashMap<Feature, u64>,
+    /// Non-edge features (probes, syscalls, semantic states, and cross-node
+    /// state pairs) with their earliest sampled virtual time.
+    first_seen: FxHashMap<Feature, u64>,
     /// Currently live BUGGIFY sites keyed by `(node_idx, hash)`.
-    live_buggify: HashMap<(usize, u64), LiveBuggifySite>,
+    live_buggify: FxHashMap<(usize, u64), LiveBuggifySite>,
     /// Closed live intervals from earlier boots that crashed or rebooted.
     closed_buggify: Vec<DrawnSite>,
     edge_buckets: EdgeBuckets,
     /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
     edge_node_mask: Vec<bool>,
-    /// Per-(node, module) bitmask of edge buckets already recorded in
-    /// `first_seen`, allowing zero-alloc word-at-a-time SanCov scanning.
-    seen_edges: HashMap<(usize, u64), Vec<u8>>,
+    /// Per-(node, module) flat CoW SanCov edge state, avoiding per-edge
+    /// `HashMap` hashing during `sample()`, `finish()`, and `fork.sampler.clone()`.
+    edge_modules: BTreeMap<(usize, u64), Arc<ModuleEdgeState>>,
     /// Per-(node, probe_hash) bitmask of probe buckets already in `first_seen`.
-    seen_probes: HashMap<(usize, u64), u8>,
+    seen_probes: FxHashMap<(usize, u64), u8>,
     /// Per-node syscall slot bitset already recorded in `first_seen` for the
     /// node's current `(vm_gen, syscall_clear_gen)` (cleared whenever `vm_gen`
     /// changes on reboot OR when `clear_syscall_coverage` clears the table in
     /// place, e.g. on trace capture activation #3025).
     seen_sc: Vec<((u64, u64), Vec<u64>)>,
     /// Per-node `carry_gen` at which pre-crash `coverage_carry` was already
-    /// folded into `first_seen`. Keyed directly by `LiveNode::carry_gen` so
-    /// crash replacements on syscall-only nodes without a coverage region are
-    /// always detected (#3026).
+    /// folded into `first_seen` / `edge_modules`. Keyed directly by
+    /// `LiveNode::carry_gen` so crash replacements on syscall-only nodes
+    /// without a coverage region are always detected (#3026).
     folded_carry_gen: Vec<u64>,
+    /// Per-node count of distinct `Point::State` features recorded so far.
+    state_count_by_node: Vec<usize>,
+    /// Distinct `Point::CrossNodeState` features recorded so far in this run.
+    cross_node_state_count: usize,
+    /// True once any node has advertised a nonzero semantic state mask.
+    saw_state_slots: bool,
 }
 
 impl Sampler {
     fn new(edge_buckets: EdgeBuckets, edge_node_mask: Vec<bool>) -> Self {
         Self {
-            first_seen: HashMap::new(),
-            live_buggify: HashMap::new(),
+            first_seen: FxHashMap::default(),
+            live_buggify: FxHashMap::default(),
             closed_buggify: Vec::new(),
             edge_buckets,
             edge_node_mask,
-            seen_edges: HashMap::new(),
-            seen_probes: HashMap::new(),
+            edge_modules: BTreeMap::new(),
+            seen_probes: FxHashMap::default(),
             seen_sc: Vec::new(),
             folded_carry_gen: Vec::new(),
+            state_count_by_node: Vec::new(),
+            cross_node_state_count: 0,
+            saw_state_slots: false,
         }
-    }
-
-    fn edge_mask(&self) -> Option<&[bool]> {
-        (!self.edge_node_mask.is_empty()).then_some(self.edge_node_mask.as_slice())
     }
 
     fn edge_node_enabled(&self, node: usize) -> bool {
         self.edge_node_mask
             .is_empty()
             || self.edge_node_mask.get(node).copied().unwrap_or(true)
-    }
-
-    #[inline]
-    fn record_edge_byte(
-        &mut self,
-        node: usize,
-        mod_key: u64,
-        idx: usize,
-        count: u8,
-        now: u64,
-    ) {
-        let b = match self.edge_buckets {
-            EdgeBuckets::Presence => 1u8,
-            EdgeBuckets::Afl => crate::coverage::bucket(u64::from(count)),
-        };
-        let seen = self.seen_edges.entry((node, mod_key)).or_default();
-        if idx >= seen.len() {
-            seen.resize(idx + 1, 0);
-        }
-        if seen[idx] & b == 0 {
-            seen[idx] |= b;
-            self.first_seen
-                .entry(Feature {
-                    node: node as u16,
-                    point: Point::Edge {
-                        module: mod_key,
-                        index: idx as u32,
-                    },
-                    bucket: b,
-                })
-                .or_insert(now);
-        }
     }
 
     fn fold_carry(&mut self, node: usize, carry: &Coverage, now: u64) {
@@ -751,13 +814,50 @@ impl Sampler {
         }
         if self.edge_node_enabled(node) {
             for (&mod_key, counters) in &carry.edges {
-                let seen = self.seen_edges.entry((node, mod_key)).or_default();
-                if seen.len() < counters.len() {
-                    seen.resize(counters.len(), 0);
-                }
-                for (idx, &c) in counters.iter().enumerate() {
-                    if c != 0 {
-                        self.record_edge_byte(node, mod_key, idx, c, now);
+                let arc = self
+                    .edge_modules
+                    .entry((node, mod_key))
+                    .or_insert_with(|| Arc::new(ModuleEdgeState::default()));
+                match self.edge_buckets {
+                    EdgeBuckets::Presence => {
+                        if Arc::strong_count(arc) > 1 && !has_new_presence(counters, &arc.seen) {
+                            continue;
+                        }
+                        let st = Arc::make_mut(arc);
+                        if st.seen.len() < counters.len() {
+                            st.seen.resize(counters.len(), 0);
+                        }
+                        scan_presence_delta(counters, &mut st.seen, |idx| {
+                            st.presence_hits.push((idx as u32, now));
+                        });
+                    }
+                    EdgeBuckets::Afl => {
+                        if Arc::strong_count(arc) > 1 {
+                            let has_new = counters.iter().enumerate().any(|(idx, &c)| {
+                                if c == 0 {
+                                    return false;
+                                }
+                                let b = crate::coverage::bucket(u64::from(c));
+                                arc.seen.get(idx).copied().unwrap_or(0) & b == 0
+                            });
+                            if !has_new {
+                                continue;
+                            }
+                        }
+                        let st = Arc::make_mut(arc);
+                        if st.seen.len() < counters.len() {
+                            st.seen.resize(counters.len(), 0);
+                        }
+                        for (idx, &c) in counters.iter().enumerate() {
+                            if c == 0 {
+                                continue;
+                            }
+                            let b = crate::coverage::bucket(u64::from(c));
+                            if st.seen[idx] & b == 0 {
+                                st.seen[idx] |= b;
+                                st.afl_hits.push((idx as u32, b, now));
+                            }
+                        }
                     }
                 }
             }
@@ -845,13 +945,147 @@ impl Sampler {
         out
     }
 
-    fn sample(&mut self, cluster: &Cluster) -> Result<()> {
-        let t0 = falsim_vmm::profile_stats::enabled().then(Instant::now);
-        let now = cluster.cluster_ns();
+    fn sample_module_edges(
+        &mut self,
+        node_idx: usize,
+        vm_gen: u64,
+        mod_key: u64,
+        counters: &[u8],
+        carry_edges: Option<&[u8]>,
+        now: u64,
+    ) {
+        let arc = self
+            .edge_modules
+            .entry((node_idx, mod_key))
+            .or_insert_with(|| Arc::new(ModuleEdgeState::default()));
+        match self.edge_buckets {
+            EdgeBuckets::Presence => {
+                if Arc::strong_count(arc) > 1 && !has_new_presence(counters, &arc.seen) {
+                    return;
+                }
+                let st = Arc::make_mut(arc);
+                if st.seen.len() < counters.len() {
+                    st.seen.resize(counters.len(), 0);
+                }
+                scan_presence_delta(counters, &mut st.seen, |idx| {
+                    st.presence_hits.push((idx as u32, now));
+                });
+            }
+            EdgeBuckets::Afl => {
+                let same_gen = arc.last_vm_gen == vm_gen && !arc.last_counter.is_empty();
+                if Arc::strong_count(arc) > 1 {
+                    let needs_work = if same_gen {
+                        has_afl_delta(counters, &arc.last_counter)
+                    } else {
+                        counters.iter().any(|&c| c != 0)
+                    };
+                    if !needs_work {
+                        return;
+                    }
+                }
+                let st = Arc::make_mut(arc);
+                if st.seen.len() < counters.len() {
+                    st.seen.resize(counters.len(), 0);
+                }
+                if st.last_vm_gen != vm_gen {
+                    st.last_vm_gen = vm_gen;
+                    st.last_counter.fill(0);
+                }
+                if st.last_counter.len() < counters.len() {
+                    st.last_counter.resize(counters.len(), 0);
+                }
+                let seen = &mut st.seen;
+                let afl_hits = &mut st.afl_hits;
+                scan_afl_delta(counters, &mut st.last_counter, |idx, c| {
+                    let total = carry_edges
+                        .and_then(|v| v.get(idx))
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(c);
+                    let b = crate::coverage::bucket(u64::from(total));
+                    if seen[idx] & b == 0 {
+                        seen[idx] |= b;
+                        afl_hits.push((idx as u32, b, now));
+                    }
+                });
+            }
+        }
+    }
+
+    fn record_semantic_states(
+        &mut self,
+        active_states: &[(usize, u64, [u64; STATE_SLOTS])],
+        now: u64,
+    ) {
+        if active_states.is_empty() {
+            return;
+        }
+        self.saw_state_slots = true;
+        for &(node_idx, mask, ref vals) in active_states {
+            if self.state_count_by_node.len() <= node_idx {
+                self.state_count_by_node.resize(node_idx + 1, 0);
+            }
+            let node16 = node_idx as u16;
+            let mut rem = mask;
+            while rem != 0 {
+                let slot = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let feat = Feature {
+                    node: node16,
+                    point: Point::State {
+                        slot: slot as u8,
+                        value: vals[slot],
+                    },
+                    bucket: 1,
+                };
+                if !self.first_seen.contains_key(&feat)
+                    && self.state_count_by_node[node_idx] < MAX_STATE_FEATURES_PER_NODE
+                {
+                    self.first_seen.insert(feat, now);
+                    self.state_count_by_node[node_idx] += 1;
+                }
+            }
+        }
+        for (a, &(ni, mask_i, ref vals_i)) in active_states.iter().enumerate() {
+            for &(nj, mask_j, ref vals_j) in &active_states[a + 1..] {
+                let mut shared = mask_i & mask_j;
+                while shared != 0 {
+                    let slot = shared.trailing_zeros() as usize;
+                    shared &= shared - 1;
+                    let (lo_n, lo_v, hi_n, hi_v) = if ni < nj {
+                        (ni as u16, vals_i[slot], nj as u16, vals_j[slot])
+                    } else {
+                        (nj as u16, vals_j[slot], ni as u16, vals_i[slot])
+                    };
+                    let feat = Feature {
+                        node: lo_n,
+                        point: Point::CrossNodeState {
+                            peer_node: hi_n,
+                            slot: slot as u8,
+                            value: lo_v,
+                            peer_value: hi_v,
+                        },
+                        bucket: 1,
+                    };
+                    if !self.first_seen.contains_key(&feat)
+                        && self.cross_node_state_count < MAX_CROSS_NODE_STATE_PAIRS_PER_RUN
+                    {
+                        self.first_seen.insert(feat, now);
+                        self.cross_node_state_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn sample_inner(&mut self, cluster: &Cluster, now: u64) -> Result<()> {
         let edge_buckets = self.edge_buckets;
         // Track BUGGIFY sites seen live in this sample so any previously live
         // site that disappeared (e.g. due to a crash/reboot) closes cleanly.
         let mut live_buggify_now: Vec<(usize, u64, u64, bool)> = Vec::new();
+        // Track active per-node semantic state slots so simultaneous cross-node
+        // pairs can be hashed at this exact virtual timestamp.
+        let mut active_states: Vec<(usize, u64, [u64; STATE_SLOTS])> = Vec::new();
 
         cluster.visit_node_coverage_raw(|meta, region, syscalls, carry| {
             let node_idx = meta.node_idx;
@@ -870,6 +1104,9 @@ impl Sampler {
             }
 
             if let Some(region_bytes) = region {
+                if let Some((mask, vals)) = Coverage::read_raw_state_slots(region_bytes) {
+                    active_states.push((node_idx, mask, vals));
+                }
                 let valid = Coverage::scan_raw_sites(
                     region_bytes,
                     |hash, live_hits| {
@@ -895,83 +1132,20 @@ impl Sampler {
                 );
                 if valid && include_edges {
                     Coverage::scan_raw_modules(region_bytes, |mod_key, counters| {
-                        let seen = self.seen_edges.entry((node_idx, mod_key)).or_default();
-                        if seen.len() < counters.len() {
-                            seen.resize(counters.len(), 0);
-                        }
                         let carry_edges = match edge_buckets {
                             EdgeBuckets::Presence => None,
-                            EdgeBuckets::Afl => carry.and_then(|c| c.edges.get(&mod_key)),
+                            EdgeBuckets::Afl => {
+                                carry.and_then(|c| c.edges.get(&mod_key)).map(Vec::as_slice)
+                            }
                         };
-                        let (chunks, rem) = counters.as_chunks::<8>();
-                        let rem_start = chunks.len() * 8;
-                        for (ci, chunk) in chunks.iter().enumerate() {
-                            let word = u64::from_ne_bytes(*chunk);
-                            if word == 0 {
-                                continue;
-                            }
-                            let base = ci * 8;
-                            for (j, &c) in chunk.iter().enumerate() {
-                                if c == 0 {
-                                    continue;
-                                }
-                                let idx = base + j;
-                                let b = match edge_buckets {
-                                    EdgeBuckets::Presence => 1u8,
-                                    EdgeBuckets::Afl => {
-                                        let total = carry_edges
-                                            .and_then(|v| v.get(idx))
-                                            .copied()
-                                            .unwrap_or(0)
-                                            .saturating_add(c);
-                                        crate::coverage::bucket(u64::from(total))
-                                    }
-                                };
-                                if seen[idx] & b == 0 {
-                                    seen[idx] |= b;
-                                    self.first_seen
-                                        .entry(Feature {
-                                            node: node16,
-                                            point: Point::Edge {
-                                                module: mod_key,
-                                                index: idx as u32,
-                                            },
-                                            bucket: b,
-                                        })
-                                        .or_insert(now);
-                                }
-                            }
-                        }
-                        for (j, &c) in rem.iter().enumerate() {
-                            if c == 0 {
-                                continue;
-                            }
-                            let idx = rem_start + j;
-                            let b = match edge_buckets {
-                                EdgeBuckets::Presence => 1u8,
-                                EdgeBuckets::Afl => {
-                                    let total = carry_edges
-                                        .and_then(|v| v.get(idx))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        .saturating_add(c);
-                                    crate::coverage::bucket(u64::from(total))
-                                }
-                            };
-                            if seen[idx] & b == 0 {
-                                seen[idx] |= b;
-                                self.first_seen
-                                    .entry(Feature {
-                                        node: node16,
-                                        point: Point::Edge {
-                                            module: mod_key,
-                                            index: idx as u32,
-                                        },
-                                        bucket: b,
-                                    })
-                                    .or_insert(now);
-                            }
-                        }
+                        self.sample_module_edges(
+                            node_idx,
+                            vm_gen,
+                            mod_key,
+                            counters,
+                            carry_edges,
+                            now,
+                        );
                     });
                 }
             }
@@ -1012,10 +1186,12 @@ impl Sampler {
             }
         })?;
 
+        self.record_semantic_states(&active_states, now);
+
         // Update live BUGGIFY site intervals from `live_buggify_now`.
         if !self.live_buggify.is_empty() || !live_buggify_now.is_empty() {
-            let mut present: HashMap<(usize, u64), (u64, bool)> =
-                HashMap::with_capacity(live_buggify_now.len());
+            let mut present: FxHashMap<(usize, u64), (u64, bool)> =
+                FxHashMap::with_capacity_and_hasher(live_buggify_now.len(), Default::default());
             for (node_idx, vm_gen, hash, active) in live_buggify_now {
                 present.insert((node_idx, hash), (vm_gen, active));
             }
@@ -1051,7 +1227,13 @@ impl Sampler {
                     });
             }
         }
+        Ok(())
+    }
 
+    fn sample(&mut self, cluster: &Cluster) -> Result<()> {
+        let t0 = falsim_vmm::profile_stats::enabled().then(Instant::now);
+        let now = cluster.cluster_ns();
+        self.sample_inner(cluster, now)?;
         if let Some(t) = t0 {
             falsim_vmm::profile_stats::add(&falsim_vmm::profile_stats::STATS.sample_calls, 1);
             falsim_vmm::profile_stats::add(
@@ -1062,21 +1244,46 @@ impl Sampler {
         Ok(())
     }
 
+    /// Lightweight semantic-state-only scan reading just the 32 per-slot
+    /// active bytes in each node's coverage header so transient state tags
+    /// (which may be cleared before run exit) are captured at `sample_ns`
+    /// cadence even while expensive SanCov edge sampling is backed off.
+    fn sample_states_only(&mut self, cluster: &Cluster) -> Result<()> {
+        let now = cluster.cluster_ns();
+        let mut active_states: Vec<(usize, u64, [u64; STATE_SLOTS])> = Vec::new();
+        cluster.visit_node_coverage_raw(|meta, region, _syscalls, _carry| {
+            if let Some(region_bytes) = region
+                && let Some((mask, vals)) = Coverage::read_raw_state_slots(region_bytes)
+            {
+                active_states.push((meta.node_idx, mask, vals));
+            }
+        })?;
+        self.record_semantic_states(&active_states, now);
+        Ok(())
+    }
+
     /// The run's features, its final buckets, each with the first time
     /// its bucket was reached: for a probe, when the event log says its
-    /// count entered the bucket; for an edge, the first sample that saw it.
-    /// Also returns each reached point's earliest hit time (bucket 0 / earliest
-    /// logged crossing or earliest sampled bucket) so organic rarity tracks
-    /// first-hit inheritance rather than final-bucket time.
+    /// count entered the bucket; for an edge, the first sample that saw it;
+    /// for semantic states, the first sample that observed the state or pair.
+    /// Also returns `point_first_ns` for any point whose earliest hit time
+    /// preceded its final-bucket timestamp so organic rarity tracks first-hit
+    /// inheritance without duplicating single-bucket edges.
     fn finish(
-        self,
+        mut self,
         cluster: &Cluster,
         lifecycle_resets: &[(u64, usize, LifecycleResetKind)],
     ) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
-        let coverage = cluster.coverage()?;
+        // Final zero-alloc scan captures any edges, probes, syscalls, carries,
+        // or semantic state slots written since the last periodic sample.
+        self.sample_inner(cluster, now)?;
+
+        // Read control-only coverage (sites, events, stats, syscalls) without
+        // allocating or copying multi-megabyte SanCov edge counter arrays.
+        let coverage = cluster.coverage_control()?;
         let live_owned = if cluster.has_crashed_coverage() {
-            Some(cluster.live_coverage()?)
+            Some(cluster.live_coverage_control()?)
         } else {
             None
         };
@@ -1086,12 +1293,15 @@ impl Sampler {
             .iter()
             .map(|c| c.as_ref().map(|c| c.first_crossings()).unwrap_or_default())
             .collect();
-        let mut earliest_sampled_by_point: HashMap<(u16, Point), u64> = HashMap::new();
+
+        // Earliest sampled time for non-edge points (`self.first_seen` holds
+        // only probes, syscalls, and semantic states, never SanCov edges).
+        let mut earliest_sampled_by_point: FxHashMap<(u16, Point), u64> = FxHashMap::default();
         for (&f, &t) in &self.first_seen {
             let e = earliest_sampled_by_point.entry((f.node, f.point)).or_insert(t);
             *e = (*e).min(t);
         }
-        let mut earliest_logged_probe: HashMap<(u16, u64), u64> = HashMap::new();
+        let mut earliest_logged_probe: FxHashMap<(u16, u64), u64> = FxHashMap::default();
         for (node_idx, node_crossings) in crossings.iter().enumerate() {
             let node16 = node_idx as u16;
             for (&(hash, _bucket), &t) in node_crossings {
@@ -1099,35 +1309,204 @@ impl Sampler {
                 *e = (*e).min(t);
             }
         }
-        let mut point_first: BTreeMap<(u16, Point), u64> = BTreeMap::new();
-        let mut features: Vec<(Feature, u64)> =
-            cluster_features_with(&coverage, self.edge_buckets, self.edge_mask())
-                .into_iter()
-                .map(|f| {
-                    let sampled = self.first_seen.get(&f).copied().unwrap_or(now);
-                    let logged = match f.point {
-                        Point::Probe(hash) => crossings
-                            .get(f.node as usize)
-                            .and_then(|c| c.get(&(hash, f.bucket)).copied()),
-                        Point::Edge { .. } | Point::Syscall { .. } => None,
+
+        let est_edges: usize = self
+            .edge_modules
+            .values()
+            .map(|s| s.presence_hits.len().max(s.afl_hits.len()))
+            .sum();
+        let mut features: Vec<(Feature, u64)> = Vec::with_capacity(self.first_seen.len() + est_edges);
+        let mut point_first_ns: Vec<((u16, Point), u64)> = Vec::new();
+
+        // 1. Probes and syscalls from control coverage.
+        for (node_idx, cov) in coverage.iter().enumerate() {
+            let Some(cov) = cov else {
+                continue;
+            };
+            let node16 = node_idx as u16;
+            for site in cov.sites.values() {
+                if site.kind & KIND_PROBE != 0 && site.hits > 0 {
+                    let b = crate::coverage::bucket(site.hits);
+                    let f = Feature {
+                        node: node16,
+                        point: Point::Probe(site.hash),
+                        bucket: b,
                     };
+                    let sampled = self.first_seen.get(&f).copied().unwrap_or(now);
+                    let logged = crossings
+                        .get(node_idx)
+                        .and_then(|c| c.get(&(site.hash, b)).copied());
                     let ft = logged.map_or(sampled, |t| t.min(sampled));
-                    let key = (f.node, f.point);
                     let mut pt_t = ft;
-                    if let Some(&st) = earliest_sampled_by_point.get(&key) {
+                    if let Some(&st) = earliest_sampled_by_point.get(&(node16, f.point)) {
                         pt_t = pt_t.min(st);
                     }
-                    if let Point::Probe(hash) = f.point
-                        && let Some(&lt) = earliest_logged_probe.get(&(f.node, hash))
-                    {
+                    if let Some(&lt) = earliest_logged_probe.get(&(node16, site.hash)) {
                         pt_t = pt_t.min(lt);
                     }
-                    let e = point_first.entry(key).or_insert(pt_t);
-                    *e = (*e).min(pt_t);
-                    (f, ft)
-                })
-                .collect();
+                    features.push((f, ft));
+                    if pt_t < ft {
+                        point_first_ns.push(((node16, f.point), pt_t));
+                    }
+                }
+            }
+            for entry in &cov.syscalls.entries {
+                let f = Feature {
+                    node: node16,
+                    point: Point::Syscall {
+                        nr: entry.nr,
+                        outcome: entry.outcome,
+                        kind: entry.kind,
+                        val: entry.val,
+                    },
+                    bucket: 1,
+                };
+                let ft = self.first_seen.get(&f).copied().unwrap_or(now);
+                features.push((f, ft));
+            }
+        }
+
+        // 2. Semantic state values and simultaneous cross-node state pairs.
+        for (&f, &ft) in &self.first_seen {
+            if matches!(f.point, Point::State { .. } | Point::CrossNodeState { .. }) {
+                features.push((f, ft));
+            }
+        }
+
+        // 3. SanCov edges directly from flat per-module tables, verified
+        // against live guest RAM and pre-crash carry without copying arrays.
+        if !self.edge_modules.is_empty() {
+            let edge_buckets = self.edge_buckets;
+            let emit_module = |node16: u16,
+                               mod_key: u64,
+                               state_arc: &Arc<ModuleEdgeState>,
+                               live_slice: Option<&[u8]>,
+                               carry_slice: Option<&[u8]>,
+                               features: &mut Vec<(Feature, u64)>,
+                               point_first_ns: &mut Vec<((u16, Point), u64)>| {
+                match edge_buckets {
+                    EdgeBuckets::Presence => {
+                        for &(idx, first_ns) in &state_arc.presence_hits {
+                            let i = idx as usize;
+                            let live_c =
+                                live_slice.and_then(|s| s.get(i)).copied().unwrap_or(0);
+                            let carry_c =
+                                carry_slice.and_then(|s| s.get(i)).copied().unwrap_or(0);
+                            if live_c != 0 || carry_c != 0 {
+                                features.push((
+                                    Feature {
+                                        node: node16,
+                                        point: Point::Edge {
+                                            module: mod_key,
+                                            index: idx,
+                                        },
+                                        bucket: 1,
+                                    },
+                                    first_ns,
+                                ));
+                            }
+                        }
+                    }
+                    EdgeBuckets::Afl => {
+                        if state_arc.afl_hits.is_empty() {
+                            return;
+                        }
+                        let mut hits = state_arc.afl_hits.clone();
+                        hits.sort_unstable_by_key(|&(idx, b, _)| (idx, b));
+                        let mut pos = 0usize;
+                        while pos < hits.len() {
+                            let idx = hits[pos].0;
+                            let mut end = pos + 1;
+                            while end < hits.len() && hits[end].0 == idx {
+                                end += 1;
+                            }
+                            let i = idx as usize;
+                            let live_c =
+                                live_slice.and_then(|s| s.get(i)).copied().unwrap_or(0);
+                            let carry_c =
+                                carry_slice.and_then(|s| s.get(i)).copied().unwrap_or(0);
+                            let final_total = live_c.saturating_add(carry_c);
+                            if final_total != 0 {
+                                let b_final = crate::coverage::bucket(u64::from(final_total));
+                                let mut pt_first = now;
+                                let mut ft = now;
+                                for &(_, b, t) in &hits[pos..end] {
+                                    pt_first = pt_first.min(t);
+                                    if b == b_final {
+                                        ft = ft.min(t);
+                                    }
+                                }
+                                let pt = Point::Edge {
+                                    module: mod_key,
+                                    index: idx,
+                                };
+                                features.push((
+                                    Feature {
+                                        node: node16,
+                                        point: pt,
+                                        bucket: b_final,
+                                    },
+                                    ft,
+                                ));
+                                if pt_first < ft {
+                                    point_first_ns.push(((node16, pt), pt_first));
+                                }
+                            }
+                            pos = end;
+                        }
+                    }
+                }
+            };
+            cluster.visit_node_coverage_raw(|meta, region, _syscalls, carry| {
+                let node_idx = meta.node_idx;
+                if !self.edge_node_enabled(node_idx) {
+                    return;
+                }
+                let node16 = node_idx as u16;
+                let mut visited_mods: Vec<u64> = Vec::new();
+                if let Some(region_bytes) = region {
+                    Coverage::scan_raw_modules(region_bytes, |mod_key, counters| {
+                        visited_mods.push(mod_key);
+                        if let Some(state_arc) = self.edge_modules.get(&(node_idx, mod_key)) {
+                            let carry_slice = carry
+                                .and_then(|c| c.edges.get(&mod_key))
+                                .map(Vec::as_slice);
+                            emit_module(
+                                node16,
+                                mod_key,
+                                state_arc,
+                                Some(counters),
+                                carry_slice,
+                                &mut features,
+                                &mut point_first_ns,
+                            );
+                        }
+                    });
+                }
+                for (&(_, mod_key), state_arc) in
+                    self.edge_modules.range((node_idx, 0)..=(node_idx, u64::MAX))
+                {
+                    if visited_mods.contains(&mod_key) {
+                        continue;
+                    }
+                    let carry_slice = carry
+                        .and_then(|c| c.edges.get(&mod_key))
+                        .map(Vec::as_slice);
+                    emit_module(
+                        node16,
+                        mod_key,
+                        state_arc,
+                        None,
+                        carry_slice,
+                        &mut features,
+                        &mut point_first_ns,
+                    );
+                }
+            })?;
+        }
+
         features.sort_unstable();
+        point_first_ns.sort_unstable();
         let mut names = BTreeMap::new();
         let mut max_values = Vec::new();
         let mut syscall_arches = Vec::new();
@@ -1160,6 +1539,7 @@ impl Sampler {
             }
             stats.add(&node_stats);
         }
+        let saw_state_slots = self.saw_state_slots;
         let buggify_sites = self.finish_live_buggify(now, &vm_gens, live);
         let cross_node_pairs = extract_cross_node_pairs(
             &coverage,
@@ -1174,7 +1554,7 @@ impl Sampler {
         let edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
         Ok(RunCoverage {
             features,
-            point_first_ns: point_first.into_iter().collect(),
+            point_first_ns,
             max_values,
             cross_node_pairs,
             switch_sigs,
@@ -1185,6 +1565,7 @@ impl Sampler {
             guidance: Vec::new(),
             properties: Vec::new(),
             edge_pauses,
+            saw_state_slots,
             stats,
         })
     }
@@ -1220,8 +1601,13 @@ impl SancovSampling {
         }
     }
 
+    #[cfg(test)]
     fn record_run(&mut self, stats: &RegionStats) {
-        if stats.sancov_modules > 0 {
+        self.record_run_signals(stats, false);
+    }
+
+    fn record_run_signals(&mut self, stats: &RegionStats, saw_state_slots: bool) {
+        if stats.sancov_modules > 0 || saw_state_slots {
             self.observed = true;
             self.runs_since_check = 0;
         } else if !self.observed {
@@ -1251,7 +1637,7 @@ fn effective_branch_sample_ns(
 ) -> Option<u64> {
     if always_sample {
         sample_ns
-    } else if any_edge_enabled {
+    } else if any_edge_enabled || sancov_seen || sancov_sampling.observed {
         sancov_sampling.effective_sample_ns(sample_ns, sancov_seen)
     } else if sancov_sampling.runs_since_check == 0 {
         sample_ns
@@ -1268,6 +1654,7 @@ fn run_sampled(
     observer: &mut InMemoryJudgeObserver,
     sampler: &mut Sampler,
     sample_ns: Option<u64>,
+    full_sample: bool,
     until_ns: Option<u64>,
     deadline: Option<Instant>,
 ) -> Result<ClusterOutcome> {
@@ -1282,7 +1669,11 @@ fn run_sampled(
             return Ok(out);
         }
         if sample_ns.is_some() {
-            sampler.sample(cluster)?;
+            if full_sample || sampler.saw_state_slots {
+                sampler.sample(cluster)?;
+            } else {
+                sampler.sample_states_only(cluster)?;
+            }
         }
         if until_ns.is_some_and(|u| cluster.cluster_ns() >= u) {
             return Ok(out);
@@ -1639,9 +2030,11 @@ impl WarmCluster {
                         at_ms: 0,
                         budget_cutoff: true,
                         error: None,
+                        max_probes: BTreeMap::new(),
                     },
                     coverage: RunCoverage::default(),
                     trace: None,
+                    executed_steps: Some(0),
                 });
             }
         };
@@ -1676,13 +2069,14 @@ impl WarmCluster {
         };
         let any_edge_enabled =
             self.edge_node_mask.is_empty() || self.edge_node_mask.iter().any(|&on| on);
-        let effective_sample_ns = effective_branch_sample_ns(
+        let full_sample = effective_branch_sample_ns(
             self.always_sample,
             any_edge_enabled,
             &mut self.sancov_sampling,
             sample_ns,
             sancov_seen,
-        );
+        )
+        .is_some();
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         self.cluster.set_record_nemesis_faults(false);
         let mut trace_enabled = false;
@@ -1708,6 +2102,7 @@ impl WarmCluster {
             Ok(())
         };
         let mut outcome = None;
+        let mut executed_steps = start_idx;
         for (step_idx, (at_ns, branch)) in steps.iter().enumerate().skip(start_idx) {
             if let Some(trace_ns) = capture_trace_from_ns
                 && !trace_enabled
@@ -1730,7 +2125,8 @@ impl WarmCluster {
                         &mut self.cluster,
                         &mut observer,
                         &mut sampler,
-                        effective_sample_ns,
+                        sample_ns,
+                        full_sample,
                         Some(trace_ns),
                         deadline,
                     )?;
@@ -1750,7 +2146,8 @@ impl WarmCluster {
                     &mut self.cluster,
                     &mut observer,
                     &mut sampler,
-                    effective_sample_ns,
+                    sample_ns,
+                    full_sample,
                     Some(*at_ns),
                     deadline,
                 )?;
@@ -1787,14 +2184,19 @@ impl WarmCluster {
             // `observer` so both lifecycle tracking (#1560) and divergence
             // diffing (#1552) observe the exact branching fault, enforcing the
             // effective trial/budget wall deadline on any lazy restart template
-            // boot before mutating cluster state.
+            // boot before mutating cluster state. Filter faults against
+            // `branch.fault_window.end` at the actual cluster virtual time here
+            // (and identically in `record_failing_lineage`) so legacy recorded
+            // `ApplyBranch` replays stay bit-for-bit unchanged (#8281, #8288).
+            let effective_branch = filter_branch_for_quiesce(branch, self.cluster.cluster_ns());
             if let Some(timed_out) = self
                 .cluster
-                .branch_in_place_observed_with_deadline(branch, &mut observer, deadline)?
+                .branch_in_place_observed_with_deadline(&effective_branch, &mut observer, deadline)?
             {
                 outcome = Some(timed_out);
                 break;
             }
+            executed_steps = step_idx + 1;
         }
         let outcome = match outcome {
             Some(o) => o,
@@ -1807,7 +2209,8 @@ impl WarmCluster {
                             &mut self.cluster,
                             &mut observer,
                             &mut sampler,
-                            effective_sample_ns,
+                            sample_ns,
+                            full_sample,
                             Some(trace_ns),
                             deadline,
                         )?;
@@ -1831,7 +2234,8 @@ impl WarmCluster {
                         &mut self.cluster,
                         &mut observer,
                         &mut sampler,
-                        effective_sample_ns,
+                        sample_ns,
+                        full_sample,
                         None,
                         deadline,
                     )?,
@@ -1871,6 +2275,7 @@ impl WarmCluster {
         let t_finish = falsim_vmm::profile_stats::enabled().then(Instant::now);
         let mut coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
         coverage.edge_pauses = coverage.edge_pauses.saturating_sub(self.root_edge_pauses);
+        let branch_max_probes = extract_branch_max_probes(&coverage.max_values, &coverage.names);
         for g in observer.guidance.values() {
             coverage
                 .max_values
@@ -1886,8 +2291,14 @@ impl WarmCluster {
                 t.elapsed().as_nanos() as u64,
             );
         }
-        self.sancov_sampling.record_run(&coverage.stats);
-        let (seed, schedule) = steps.last().map_or((0, 0), |(_, b)| (b.seed, b.schedule));
+        self.sancov_sampling
+            .record_run_signals(&coverage.stats, coverage.saw_state_slots);
+        let executed_len = executed_steps.min(steps.len());
+        let (seed, schedule) = executed_len
+            .checked_sub(1)
+            .and_then(|i| steps.get(i))
+            .or_else(|| steps.first())
+            .map_or((0, 0), |(_, b)| (b.seed, b.schedule));
         Ok(RunResult {
             outcome: BranchOutcome {
                 seed,
@@ -1900,7 +2311,7 @@ impl WarmCluster {
                 rewind_us,
                 pages_rewritten: stats.pages_rewritten,
                 failure_reasons,
-                depth: steps.len().saturating_sub(1),
+                depth: executed_len.saturating_sub(1),
                 lineage: Vec::new(),
                 features: coverage.features.len(),
                 new_features: 0,
@@ -1908,9 +2319,11 @@ impl WarmCluster {
                 at_ms: 0,
                 budget_cutoff: bounded_by_budget && outcome.stop == ClusterStop::TimedOut,
                 error: None,
+                max_probes: branch_max_probes,
             },
             coverage,
             trace,
+            executed_steps: Some(executed_len),
         })
     }
 }
@@ -3355,6 +3768,12 @@ pub struct SearchConfig {
     pub edge_pause_adaptive: bool,
     /// Baseline `edge_pause_ppm` configured on the cluster switch.
     pub base_edge_pause_ppm: u32,
+    /// Optional portable lineages loaded from `--corpus-in` to re-evaluate and
+    /// seed the guided corpus before fresh root runs.
+    pub seed_lineages: Vec<Vec<LineageStep>>,
+    /// Number of loaded corpus entries already dropped during pre-flight
+    /// version/schema/bounds validation before worker re-evaluation.
+    pub seed_dropped: usize,
 }
 
 /// Minimum completed branches before the systematic-failure circuit breaker
@@ -3393,6 +3812,10 @@ pub struct CorpusEntry {
     /// Guest syscall targets it was the first run to reach, as `(node, label)`.
     #[serde(default)]
     pub new_syscalls: Vec<(u16, String)>,
+    /// Semantic state values and cross-node state pairs it was the first run
+    /// to reach (formatted as `n0[slot]=0xval` or `n0[slot]=0xval x n1[slot]=0xval`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_states: Vec<String>,
     pub picks: u32,
 }
 
@@ -3466,6 +3889,9 @@ pub struct SearchResult {
     /// Peak value reached for each continuous progress probe (`probe_max`).
     #[serde(default)]
     pub max_probes: BTreeMap<String, u64>,
+    /// Sum of per-branch `max_probes` values across all completed branches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_probes_sum: BTreeMap<String, u64>,
     /// Best live Antithesis guidance value observed per guided assertion ID.
     #[serde(default)]
     pub guidance: BTreeMap<String, GuidanceSummary>,
@@ -3481,6 +3907,12 @@ pub struct SearchResult {
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
+    /// Distinct per-node semantic state `(node, slot, value)` features reached.
+    #[serde(default)]
+    pub state_features: usize,
+    /// Distinct simultaneous cross-node semantic state pairs reached.
+    #[serde(default)]
+    pub cross_node_state_pairs: usize,
     /// Distinct black-box `NetSwitch` exchange/topology signatures observed.
     #[serde(default)]
     pub switch_features: usize,
@@ -3490,6 +3922,19 @@ pub struct SearchResult {
     /// Maximum dropped guest syscall coverage insertions observed in any run.
     #[serde(default)]
     pub syscalls_dropped: u64,
+    /// Number of lineages revalidated and seeded from `--corpus-in`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub corpus_loaded: usize,
+    /// Number of lineages dropped from `--corpus-in` (version mismatch,
+    /// corrupt JSON, node-count mismatch, or re-evaluation failure).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub corpus_dropped: usize,
+    /// Portable persisted corpus entries captured for `--corpus-out`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persisted_entries: Vec<PersistedCorpusEntry>,
+    /// Distinct BUGGIFY site hashes captured for `--corpus-out`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persisted_buggify_sites: Vec<u64>,
     /// The guests' sanitizer stats, from the run with the most modules.
     pub sancov: RegionStats,
     /// Non-empty when the search stopped early due to the systematic-failure
@@ -3517,6 +3962,12 @@ pub struct ExploreCoverageDigest {
     /// Sorted point hashes for reached `(node, Point::Syscall { .. })` targets.
     #[serde(default)]
     pub syscall_hashes: Vec<u64>,
+    /// Sorted point hashes for reached `(node, Point::State { .. })` targets.
+    #[serde(default)]
+    pub state_hashes: Vec<u64>,
+    /// Sorted point hashes for reached `(node, Point::CrossNodeState { .. })` targets.
+    #[serde(default)]
+    pub cross_node_state_pair_hashes: Vec<u64>,
     /// Sorted hashes of reached cross-node concurrent probe pairs.
     #[serde(default)]
     pub cross_node_pair_hashes: Vec<u64>,
@@ -3576,9 +4027,473 @@ fn hash_point_u64(node: u16, point: Point) -> u64 {
             h.update(&[kind]);
             h.update(&val.to_le_bytes());
         }
+        Point::State { slot, value } => {
+            h.update(&[3u8]);
+            h.update(&[slot]);
+            h.update(&value.to_le_bytes());
+        }
+        Point::CrossNodeState {
+            peer_node,
+            slot,
+            value,
+            peer_value,
+        } => {
+            h.update(&[4u8]);
+            h.update(&peer_node.to_le_bytes());
+            h.update(&[slot]);
+            h.update(&value.to_le_bytes());
+            h.update(&peer_value.to_le_bytes());
+        }
     }
     let out = h.finalize();
     u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+fn hash_feature_u64(feature: Feature) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"falsim-cov-feature-v1:");
+    h.update(&hash_point_u64(feature.node, feature.point).to_le_bytes());
+    h.update(&[feature.bucket]);
+    let out = h.finalize();
+    u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// Format version of [`PersistedCorpus`] files (`--corpus-in` / `--corpus-out`).
+pub const PERSISTED_CORPUS_VERSION: u32 = 1;
+/// Maximum portable corpus entries persisted or reloaded from one corpus file.
+const MAX_PERSISTED_CORPUS_ENTRIES: usize = 512;
+/// Maximum per-entry feature hashes saved in a portable corpus entry so
+/// SanCov-heavy runs keep `corpus.json` compact.
+const MAX_PERSISTED_ENTRY_FEATURE_HASHES: usize = 256;
+
+/// One portable corpus entry persisted by `--corpus-out` and re-evaluated on
+/// startup by `--corpus-in`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCorpusEntry {
+    pub lineage: Vec<LineageStep>,
+    #[serde(default)]
+    pub depth: usize,
+    #[serde(default)]
+    pub features: usize,
+    #[serde(default)]
+    pub new_features: usize,
+    /// Compact hashes of novel `(node, point, bucket)` features discovered by
+    /// this entry (capped at [`MAX_PERSISTED_ENTRY_FEATURE_HASHES`]).
+    #[serde(default)]
+    pub feature_hashes: Vec<u64>,
+    /// Distinct BUGGIFY site hashes discovered along this entry.
+    #[serde(default)]
+    pub buggify_sites: Vec<u64>,
+    #[serde(default)]
+    pub end_ns: u64,
+}
+
+/// Portable saved exploration corpus (`--corpus-out` / `--corpus-in`) carrying
+/// deep lineages, feature hashes, and discovered BUGGIFY sites across runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCorpus {
+    pub format_version: u32,
+    pub spec_name: String,
+    pub base_cluster_id: String,
+    pub root_ns: u64,
+    pub node_count: usize,
+    #[serde(default)]
+    pub buggify_sites: Vec<u64>,
+    pub entries: Vec<PersistedCorpusEntry>,
+}
+
+/// Result of pre-flight loading and validating a `--corpus-in` file against
+/// the current cluster geometry and fault policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LoadedSeedCorpus {
+    lineages: Vec<Vec<LineageStep>>,
+    dropped: usize,
+}
+
+/// Validates and rebases one `BranchFault` against the current cluster's
+/// `node_count`, `template.nemesis`, `edge_pause_adaptive`, step/fire timing,
+/// and recovery tail (`fault_end`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal validator keeping explicit timing and policy parameters"
+)]
+fn rebase_and_validate_branch_fault(
+    fault: &BranchFault,
+    step_nemesis: bool,
+    orig_fire_ns: u64,
+    new_fire_ns: u64,
+    fault_end: u64,
+    node_count: usize,
+    nemesis: Option<&NemesisConfig>,
+    edge_pause_adaptive: bool,
+) -> Option<BranchFault> {
+    if fault_end < u64::MAX && new_fire_ns >= fault_end {
+        return None;
+    }
+    if let BranchFault::SetEdgePause { ppm, adaptive } = fault {
+        if !edge_pause_adaptive || !*adaptive || *ppm > 1_000_000 {
+            return None;
+        }
+        return Some(BranchFault::SetEdgePause {
+            ppm: *ppm,
+            adaptive: *adaptive,
+        });
+    }
+    if !step_nemesis {
+        return None;
+    }
+    let nem = nemesis?;
+    let eligible = |n: usize| n < node_count && nem.eligible_nodes.contains(&n);
+    match fault {
+        BranchFault::Partition { groups } => {
+            if nem.partition_prob_ppm == 0 || nem.eligible_nodes.len() < 2 || groups.len() < 2 {
+                return None;
+            }
+            let mut seen = vec![false; node_count];
+            let mut groups_with_eligible = 0usize;
+            for g in groups {
+                if g.is_empty() {
+                    return None;
+                }
+                let mut has_elig = false;
+                for &n in g {
+                    if n >= node_count || seen[n] {
+                        return None;
+                    }
+                    seen[n] = true;
+                    if nem.eligible_nodes.contains(&n) {
+                        has_elig = true;
+                    }
+                }
+                if has_elig {
+                    groups_with_eligible += 1;
+                }
+            }
+            if groups_with_eligible < 2 {
+                return None;
+            }
+            Some(fault.clone())
+        }
+        BranchFault::AsymmetricPartition { blocked } => {
+            if (nem.partition_prob_ppm == 0 && nem.asymmetric_partition_prob_ppm == 0)
+                || nem.eligible_nodes.len() < 2
+                || blocked.is_empty()
+            {
+                return None;
+            }
+            if !blocked
+                .iter()
+                .all(|&(a, b)| a != b && eligible(a) && eligible(b))
+            {
+                return None;
+            }
+            Some(fault.clone())
+        }
+        BranchFault::Heal => {
+            if nem.heal_prob_ppm == 0
+                && nem.partition_prob_ppm == 0
+                && nem.asymmetric_partition_prob_ppm == 0
+                && nem.pause_prob_ppm == 0
+                && nem.clog_prob_ppm == 0
+            {
+                return None;
+            }
+            Some(BranchFault::Heal)
+        }
+        BranchFault::UnclogAll => {
+            if nem.clog_prob_ppm == 0 {
+                return None;
+            }
+            Some(BranchFault::UnclogAll)
+        }
+        BranchFault::Pause { node } => {
+            if nem.pause_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Pause { node: *node })
+        }
+        BranchFault::Resume { node } => {
+            if nem.pause_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Resume { node: *node })
+        }
+        BranchFault::ClogNode { node, until_ns } => {
+            if nem.clog_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            let dur = until_ns.checked_sub(orig_fire_ns)?;
+            if dur == 0 {
+                return None;
+            }
+            let new_until = new_fire_ns.checked_add(dur)?;
+            if fault_end < u64::MAX && new_until > fault_end {
+                return None;
+            }
+            Some(BranchFault::ClogNode {
+                node: *node,
+                until_ns: new_until,
+            })
+        }
+        BranchFault::Crash { node } => {
+            if nem.crash_prob_ppm == 0 || nem.max_crashed == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Crash { node: *node })
+        }
+        BranchFault::Restart { node } => {
+            if nem.restart_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::Restart { node: *node })
+        }
+        BranchFault::StepClock { node, delta_ns } => {
+            if nem.clock_step_prob_ppm == 0 || !eligible(*node) || *delta_ns == 0 {
+                return None;
+            }
+            let max_step = if nem.max_clock_step_ns == 0 {
+                falsim_vmm::net::DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS
+            } else {
+                nem.max_clock_step_ns
+            };
+            if *delta_ns > max_step {
+                return None;
+            }
+            Some(BranchFault::StepClock {
+                node: *node,
+                delta_ns: *delta_ns,
+            })
+        }
+        BranchFault::SetClockDrift { node, drift_ppm } => {
+            if nem.clock_drift_prob_ppm == 0 || !eligible(*node) {
+                return None;
+            }
+            let max_drift = if nem.max_clock_drift_ppm == 0 {
+                falsim_vmm::net::DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM
+            } else {
+                nem.max_clock_drift_ppm.min(500_000)
+            };
+            if drift_ppm.unsigned_abs() > max_drift {
+                return None;
+            }
+            Some(BranchFault::SetClockDrift {
+                node: *node,
+                drift_ppm: *drift_ppm,
+            })
+        }
+        BranchFault::SetEdgePause { .. } => unreachable!("handled above"),
+    }
+}
+
+/// Validates and rebases one persisted lineage onto the current cluster's
+/// `(current_root_ns, current_node_count)`, fault policy (`template`,
+/// `edge_pause_adaptive`), and recovery window (`template.fault_window.end`).
+/// Returns `None` if the lineage is empty, non-monotonic, overflows checked
+/// timing, violates the current fault/BUGGIFY/quiescence policy, or references
+/// out-of-bounds/ineligible nodes.
+fn normalize_seed_lineage(
+    lineage: &[LineageStep],
+    saved_root_ns: u64,
+    current_root_ns: u64,
+    current_node_count: usize,
+    template: &BranchConfig,
+    edge_pause_adaptive: bool,
+) -> Option<Vec<LineageStep>> {
+    if lineage.is_empty() || current_node_count == 0 {
+        return None;
+    }
+    let fault_end = template.fault_window.end;
+    let mut prev_raw = 0u64;
+    let mut prev_rebased = current_root_ns;
+    let mut saw_delayed_crash = false;
+    let mut out = Vec::with_capacity(lineage.len());
+    for (idx, step) in lineage.iter().enumerate() {
+        if idx > 0 && step.from_ns < prev_raw {
+            return None;
+        }
+        prev_raw = step.from_ns;
+        if !template.buggify_enabled && (step.buggify || !step.force_buggify.is_empty()) {
+            return None;
+        }
+        if template.nemesis.is_none() && step.nemesis {
+            return None;
+        }
+        // Reject seeds that turn nemesis off after an earlier step queued a
+        // delayed Crash, because removing `switch.config.nemesis` would drop
+        // `max_crashed` enforcement before the pending crash fires (#8289).
+        if saw_delayed_crash && !step.nemesis {
+            return None;
+        }
+        let rebased_from = if idx == 0 {
+            current_root_ns
+        } else {
+            let rel = step.from_ns.checked_sub(saved_root_ns)?;
+            let shifted = current_root_ns.checked_add(rel)?;
+            if shifted < prev_rebased {
+                return None;
+            }
+            shifted
+        };
+        if fault_end < u64::MAX && rebased_from >= fault_end {
+            return None;
+        }
+        let mut rebased_faults = Vec::with_capacity(step.faults.len());
+        for f in &step.faults {
+            rebased_faults.push(rebase_and_validate_branch_fault(
+                f,
+                step.nemesis,
+                step.from_ns,
+                rebased_from,
+                fault_end,
+                current_node_count,
+                template.nemesis.as_ref(),
+                edge_pause_adaptive,
+            )?);
+        }
+        let mut rebased_delayed = Vec::with_capacity(step.delayed_faults.len());
+        for (delay_ns, f) in &step.delayed_faults {
+            let orig_fire = step.from_ns.checked_add(*delay_ns)?;
+            let new_fire = rebased_from.checked_add(*delay_ns)?;
+            let rf = rebase_and_validate_branch_fault(
+                f,
+                step.nemesis,
+                orig_fire,
+                new_fire,
+                fault_end,
+                current_node_count,
+                template.nemesis.as_ref(),
+                edge_pause_adaptive,
+            )?;
+            if matches!(rf, BranchFault::Crash { .. }) {
+                saw_delayed_crash = true;
+            }
+            rebased_delayed.push((*delay_ns, rf));
+        }
+        prev_rebased = rebased_from;
+        let mut s = step.clone();
+        s.from_ns = rebased_from;
+        s.faults = rebased_faults;
+        s.delayed_faults = rebased_delayed;
+        out.push(s);
+    }
+    Some(out)
+}
+
+/// Distributes validated portable corpus seeds across shards (round-robin by
+/// rank so sibling shards never duplicate identical seed replays) and reserves
+/// room for fresh mutations when `max_branches` is bounded.
+fn select_seeds_for_shard(
+    lineages: Vec<Vec<LineageStep>>,
+    shard: Option<ExploreShard>,
+    max_branches: usize,
+) -> Vec<Vec<LineageStep>> {
+    let mut selected: Vec<Vec<LineageStep>> = match shard {
+        Some(sh) if sh.count > 1 => lineages
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| idx % sh.count == sh.index)
+            .map(|(_, lin)| lin)
+            .collect(),
+        _ => lineages,
+    };
+    if max_branches < usize::MAX {
+        let cap = if max_branches >= 2 {
+            max_branches / 2
+        } else {
+            1
+        };
+        selected.truncate(cap);
+    }
+    selected
+}
+
+impl PersistedCorpus {
+    pub fn write_atomic(&self, path: &Path) -> Result<()> {
+        write_json_atomic(path, self, "persisted exploration corpus")
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading persisted corpus {}", path.display()))?;
+        let corpus: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing persisted corpus {}", path.display()))?;
+        if corpus.format_version != PERSISTED_CORPUS_VERSION {
+            bail!(
+                "unsupported persisted corpus version {} in {} (expected {})",
+                corpus.format_version,
+                path.display(),
+                PERSISTED_CORPUS_VERSION
+            );
+        }
+        Ok(corpus)
+    }
+
+    /// Loads and validates a `--corpus-in` file gracefully without failing the
+    /// exploration run on missing, corrupt, unsupported-version, or stale
+    /// cluster-ID/node-count/fault-policy entries. Valid lineages are
+    /// prioritized deepest-first for live re-evaluation on the worker pool.
+    fn load_for_explore(
+        path: &Path,
+        current_root_ns: u64,
+        current_node_count: usize,
+        template: &BranchConfig,
+        edge_pause_adaptive: bool,
+    ) -> LoadedSeedCorpus {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LoadedSeedCorpus::default();
+            }
+            Err(_) => {
+                return LoadedSeedCorpus {
+                    lineages: Vec::new(),
+                    dropped: 1,
+                };
+            }
+        };
+        let Ok(corpus) = serde_json::from_slice::<Self>(&bytes) else {
+            return LoadedSeedCorpus {
+                lineages: Vec::new(),
+                dropped: 1,
+            };
+        };
+        if corpus.format_version != PERSISTED_CORPUS_VERSION {
+            return LoadedSeedCorpus {
+                lineages: Vec::new(),
+                dropped: corpus.entries.len().max(1),
+            };
+        }
+        let mut ranked = corpus.entries;
+        ranked.sort_by(|a, b| {
+            b.depth
+                .cmp(&a.depth)
+                .then_with(|| b.new_features.cmp(&a.new_features))
+                .then_with(|| b.features.cmp(&a.features))
+        });
+        let mut seen: HashSet<Vec<LineageStep>> = HashSet::new();
+        let mut lineages = Vec::new();
+        let mut dropped = 0usize;
+        for entry in ranked {
+            let Some(norm) = normalize_seed_lineage(
+                &entry.lineage,
+                corpus.root_ns,
+                current_root_ns,
+                current_node_count,
+                template,
+                edge_pause_adaptive,
+            ) else {
+                dropped += 1;
+                continue;
+            };
+            if seen.insert(norm.clone()) {
+                lineages.push(norm);
+                if lineages.len() >= MAX_PERSISTED_CORPUS_ENTRIES {
+                    break;
+                }
+            }
+        }
+        LoadedSeedCorpus { lineages, dropped }
+    }
 }
 
 fn hash_cross_node_pair_u64(
@@ -3676,11 +4591,15 @@ struct Entry {
     /// Earliest virtual time this entry reached each `(node, point)`, so
     /// children can tell inherited per-node points from organically discovered
     /// ones.
-    points: HashMap<(u16, Point), u64>,
+    points: FxHashMap<(u16, Point), u64>,
     /// BUGGIFY sites drawn in this entry with their active state and first-seen
     /// timestamp, so children only force or preserve sites already present in
     /// the parent's coverage region table at `fork_at`.
     drawn_buggify: Vec<DrawnSite>,
+    /// Total features reached by this entry's run (for persisted corpus export).
+    features_count: usize,
+    /// Compact hashes of novel features discovered by this entry (capped).
+    novel_feature_hashes: Vec<u64>,
     /// The host time its run took, about what a child of it costs: a child
     /// replays the entry's run to its fork and runs on from there.
     wall_ms: u64,
@@ -3892,6 +4811,8 @@ struct Job {
     target: Option<Target>,
     /// The mutation operator that produced this fork.
     op: Option<MutOp>,
+    /// True when re-evaluating a portable seed lineage loaded from `--corpus-in`.
+    is_seed: bool,
 }
 
 /// Default fork burst length at one `(parent, at_ns)` fork moment before
@@ -3944,9 +4865,9 @@ struct Search<'a> {
     /// `organic / eligible` that focuses the search on genuinely rare per-node
     /// frontier states without penalising a rare milestone for being forked
     /// repeatedly.
-    organic_point_runs: HashMap<(u16, Point), u64>,
-    inherited_point_runs: HashMap<(u16, Point), u64>,
-    feature_runs: HashMap<Feature, u64>,
+    organic_point_runs: FxHashMap<(u16, Point), u64>,
+    inherited_point_runs: FxHashMap<(u16, Point), u64>,
+    feature_runs: FxHashMap<Feature, u64>,
     /// Incremented whenever any run reaches a `(node, point)` no run had seen
     /// before, so workers preempt older bursts and jump to the new frontier.
     novel_point_epoch: u64,
@@ -3956,8 +4877,8 @@ struct Search<'a> {
     runs_since_new_point: u64,
     /// How often each feature was picked to fork at, and how many children
     /// forked from it reached a probe, edge, or syscall no run had reached before.
-    feature_picks: HashMap<Feature, u32>,
-    feature_wins: HashMap<Feature, f64>,
+    feature_picks: FxHashMap<Feature, u32>,
+    feature_wins: FxHashMap<Feature, f64>,
     max_wins: HashMap<(u16, u64), f64>,
     secondary_wins: HashMap<SecondaryKey, f64>,
     /// MOpt-style adaptive mutation operator stats (attempts and wins with
@@ -3972,9 +4893,16 @@ struct Search<'a> {
     guidance: BTreeMap<String, (u64, GuidanceSummary)>,
     properties: BTreeMap<String, PropertySummary>,
     edge_pauses: u64,
+    saw_state_slots: bool,
     buggify_site_hashes: BTreeSet<u64>,
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
+    pending_seeds: VecDeque<Vec<LineageStep>>,
+    /// `(seed, schedule)` pairs already reserved by imported seed roots so
+    /// fresh root generation never duplicates in-flight or completed seeds.
+    reserved_roots: HashSet<(u64, u64)>,
+    corpus_loaded: usize,
+    corpus_dropped: usize,
     outcomes: Vec<BranchOutcome>,
     growth: Vec<GrowthPoint>,
     sancov: RegionStats,
@@ -4008,13 +4936,13 @@ impl<'a> Search<'a> {
             max_frontier: BTreeMap::new(),
             secondary_frontier: BTreeMap::new(),
             secondary_runs: HashMap::new(),
-            organic_point_runs: HashMap::new(),
-            inherited_point_runs: HashMap::new(),
-            feature_runs: HashMap::new(),
+            organic_point_runs: FxHashMap::default(),
+            inherited_point_runs: FxHashMap::default(),
+            feature_runs: FxHashMap::default(),
             novel_point_epoch: 0,
             runs_since_new_point: 0,
-            feature_picks: HashMap::new(),
-            feature_wins: HashMap::new(),
+            feature_picks: FxHashMap::default(),
+            feature_wins: FxHashMap::default(),
             max_wins: HashMap::new(),
             secondary_wins: HashMap::new(),
             op_attempts: HashMap::new(),
@@ -4025,9 +4953,25 @@ impl<'a> Search<'a> {
             guidance: BTreeMap::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
+            saw_state_slots: false,
             buggify_site_hashes: BTreeSet::new(),
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
+            pending_seeds: if cfg.mode == ExploreMode::Guided {
+                cfg.seed_lineages.iter().cloned().collect()
+            } else {
+                VecDeque::new()
+            },
+            reserved_roots: if cfg.mode == ExploreMode::Guided {
+                cfg.seed_lineages
+                    .iter()
+                    .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
+                    .collect()
+            } else {
+                HashSet::new()
+            },
+            corpus_loaded: 0,
+            corpus_dropped: cfg.seed_dropped,
             outcomes: Vec::new(),
             growth: Vec::new(),
             sancov: RegionStats::default(),
@@ -4161,18 +5105,25 @@ impl<'a> Search<'a> {
     }
 
     /// A step at `from_ns` with the next seed and schedule, as the flat
-    /// sweep numbers them.
+    /// sweep numbers them, skipping any `(seed, schedule)` reserved by an
+    /// imported corpus root.
     fn fresh_step(&mut self, from_ns: u64) -> LineageStep {
-        self.salt += 1;
-        LineageStep {
-            from_ns,
-            seed: self.cfg.base_seed.wrapping_add(self.salt),
-            schedule: self.salt,
-            buggify: self.cfg.template.buggify_enabled,
-            nemesis: self.cfg.template.nemesis.is_some(),
-            force_buggify: Vec::new(),
-            faults: Vec::new(),
-            delayed_faults: Vec::new(),
+        loop {
+            self.salt += 1;
+            let seed = self.cfg.base_seed.wrapping_add(self.salt);
+            let schedule = self.salt;
+            if !self.reserved_roots.contains(&(seed, schedule)) {
+                return LineageStep {
+                    from_ns,
+                    seed,
+                    schedule,
+                    buggify: self.cfg.template.buggify_enabled,
+                    nemesis: self.cfg.template.nemesis.is_some(),
+                    force_buggify: Vec::new(),
+                    faults: Vec::new(),
+                    delayed_faults: Vec::new(),
+                };
+            }
         }
     }
 
@@ -4203,6 +5154,28 @@ impl<'a> Search<'a> {
     ) -> Option<Job> {
         if self.out_of_budget() {
             return None;
+        }
+        if self.cfg.mode == ExploreMode::Guided && !self.pending_seeds.is_empty() {
+            if self
+                .cfg
+                .time_budget
+                .is_some_and(|b| self.started.elapsed() >= b / 2)
+            {
+                // Reserve at least the second half of time-budgeted campaigns
+                // strictly for fresh mutations/forks instead of seed replays.
+                self.pending_seeds.clear();
+            } else if (self.corpus.is_empty() || self.dispatched.is_multiple_of(2))
+                && let Some(lineage) = self.pending_seeds.pop_front()
+            {
+                self.dispatched += 1;
+                return Some(Job {
+                    lineage,
+                    parent: None,
+                    target: None,
+                    op: None,
+                    is_seed: true,
+                });
+            }
         }
         if let Some(b) = burst.as_mut() {
             if b.remaining > 0 && b.epoch == self.novel_point_epoch {
@@ -4250,7 +5223,7 @@ impl<'a> Search<'a> {
             false
         };
         let fresh_root = self.cfg.mode == ExploreMode::Flat
-            || self.dispatched <= self.first_wave
+            || (self.corpus_loaded == 0 && self.dispatched <= self.first_wave)
             || self.corpus.is_empty()
             || (self.earliest.is_empty()
                 && self.max_frontier.is_empty()
@@ -4263,6 +5236,7 @@ impl<'a> Search<'a> {
                 parent: None,
                 target: None,
                 op: None,
+                is_seed: false,
             });
         }
         let (target, parent, at, focus_node) = self.pick_target(wid);
@@ -4319,6 +5293,10 @@ impl<'a> Search<'a> {
                 && mf.best_picks() < 8
                 && mf.runs_at_best * 4 <= completed.max(4)
         });
+        let has_state = self
+            .earliest
+            .keys()
+            .any(|f| matches!(f.point, Point::State { .. } | Point::CrossNodeState { .. }));
         let has_explicit_probe = self
             .earliest
             .keys()
@@ -4328,10 +5306,16 @@ impl<'a> Search<'a> {
             .keys()
             .any(|f| matches!(f.point, Point::Edge { .. }));
         let has_rare_feature = self.earliest.keys().any(|f| {
-            if has_explicit_probe && !matches!(f.point, Point::Probe(_)) {
+            if (has_state || has_explicit_probe)
+                && !matches!(
+                    f.point,
+                    Point::State { .. } | Point::CrossNodeState { .. } | Point::Probe(_)
+                )
+            {
                 return false;
             }
-            if !has_explicit_probe && has_edge && !matches!(f.point, Point::Edge { .. }) {
+            if !has_state && !has_explicit_probe && has_edge && !matches!(f.point, Point::Edge { .. })
+            {
                 return false;
             }
             let key = (f.node, f.point);
@@ -4533,66 +5517,149 @@ impl<'a> Search<'a> {
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PointTier {
+            State,
             Probe,
             Edge,
             Syscall,
         }
         let tier_of = |p: Point| match p {
+            Point::State { .. } | Point::CrossNodeState { .. } => PointTier::State,
             Point::Probe(_) => PointTier::Probe,
             Point::Edge { .. } => PointTier::Edge,
             Point::Syscall { .. } => PointTier::Syscall,
         };
-        let mut lowest: HashMap<(u16, Point), u8> = HashMap::new();
+        let mut has_states = false;
         let mut has_probes = false;
         let mut has_edges = false;
         let mut has_syscalls = false;
         for f in self.earliest.keys() {
-            let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
-            *b = (*b).min(f.bucket);
             match f.point {
+                Point::State { .. } | Point::CrossNodeState { .. } => has_states = true,
                 Point::Probe(_) => has_probes = true,
                 Point::Edge { .. } => has_edges = true,
                 Point::Syscall { .. } => has_syscalls = true,
             }
+            if has_states && has_probes && has_edges && has_syscalls {
+                break;
+            }
         }
-        let want_tier = match (has_probes, has_edges, has_syscalls) {
-            (true, true, true) => {
-                if !self.chance(4) {
-                    PointTier::Probe
-                } else if self.chance(4) {
-                    PointTier::Syscall
-                } else {
-                    PointTier::Edge
+        let want_tier = if has_states {
+            match (has_probes, has_edges, has_syscalls) {
+                (true, true, true) => {
+                    let roll = self.next_u64() % 20;
+                    if roll < 9 {
+                        PointTier::State
+                    } else if roll < 16 {
+                        PointTier::Probe
+                    } else if roll < 19 {
+                        PointTier::Edge
+                    } else {
+                        PointTier::Syscall
+                    }
                 }
-            }
-            (true, true, false) => {
-                if self.chance(4) {
-                    PointTier::Edge
-                } else {
-                    PointTier::Probe
+                (true, true, false) => {
+                    let roll = self.next_u64() % 20;
+                    if roll < 9 {
+                        PointTier::State
+                    } else if roll < 16 {
+                        PointTier::Probe
+                    } else {
+                        PointTier::Edge
+                    }
                 }
-            }
-            (true, false, true) => {
-                if self.chance(4) {
-                    PointTier::Syscall
-                } else {
-                    PointTier::Probe
+                (true, false, true) => {
+                    let roll = self.next_u64() % 20;
+                    if roll < 10 {
+                        PointTier::State
+                    } else if roll < 18 {
+                        PointTier::Probe
+                    } else {
+                        PointTier::Syscall
+                    }
                 }
-            }
-            (true, false, false) => PointTier::Probe,
-            (false, true, true) => {
-                if self.chance(4) {
-                    PointTier::Syscall
-                } else {
-                    PointTier::Edge
+                (true, false, false) => {
+                    if self.chance(2) {
+                        PointTier::State
+                    } else {
+                        PointTier::Probe
+                    }
                 }
+                (false, true, true) => {
+                    if !self.chance(4) {
+                        PointTier::State
+                    } else if self.chance(4) {
+                        PointTier::Syscall
+                    } else {
+                        PointTier::Edge
+                    }
+                }
+                (false, true, false) => {
+                    if self.chance(4) {
+                        PointTier::Edge
+                    } else {
+                        PointTier::State
+                    }
+                }
+                (false, false, true) => {
+                    if self.chance(4) {
+                        PointTier::Syscall
+                    } else {
+                        PointTier::State
+                    }
+                }
+                (false, false, false) => PointTier::State,
             }
-            (false, true, false) => PointTier::Edge,
-            (false, false, true) => PointTier::Syscall,
-            (false, false, false) => PointTier::Probe,
+        } else {
+            match (has_probes, has_edges, has_syscalls) {
+                (true, true, true) => {
+                    if !self.chance(4) {
+                        PointTier::Probe
+                    } else if self.chance(4) {
+                        PointTier::Syscall
+                    } else {
+                        PointTier::Edge
+                    }
+                }
+                (true, true, false) => {
+                    if self.chance(4) {
+                        PointTier::Edge
+                    } else {
+                        PointTier::Probe
+                    }
+                }
+                (true, false, true) => {
+                    if self.chance(4) {
+                        PointTier::Syscall
+                    } else {
+                        PointTier::Probe
+                    }
+                }
+                (true, false, false) => PointTier::Probe,
+                (false, true, true) => {
+                    if self.chance(4) {
+                        PointTier::Syscall
+                    } else {
+                        PointTier::Edge
+                    }
+                }
+                (false, true, false) => PointTier::Edge,
+                (false, false, true) => PointTier::Syscall,
+                (false, false, false) => PointTier::Probe,
+            }
         };
-        let mut point_picks: HashMap<(u16, Point), u32> = HashMap::new();
+        let mut lowest: FxHashMap<(u16, Point), u8> = FxHashMap::default();
+        for f in self.earliest.keys() {
+            if tier_of(f.point) != want_tier {
+                continue;
+            }
+            let b = lowest.entry((f.node, f.point)).or_insert(f.bucket);
+            *b = (*b).min(f.bucket);
+        }
+        let mut point_picks: FxHashMap<(u16, Point), u32> = FxHashMap::default();
         for (f, &p) in &self.feature_picks {
+            if tier_of(f.point) != want_tier {
+                continue;
+            }
             *point_picks.entry((f.node, f.point)).or_insert(0) += p;
         }
         let weights: Vec<(Feature, f64)> = self
@@ -4617,6 +5684,13 @@ impl<'a> Search<'a> {
                     let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
                     (0.01, (1.0 / p_hat).sqrt())
                 };
+                // Prioritize simultaneous cross-node state combinations over
+                // single-node semantic state values.
+                let state_boost = if matches!(f.point, Point::CrossNodeState { .. }) {
+                    2.0
+                } else {
+                    1.0
+                };
                 // Collapse picks across buckets of the same `(node, point)`
                 // while keeping distinct nodes independent.
                 let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
@@ -4636,7 +5710,10 @@ impl<'a> Search<'a> {
                 let cost = (expected / mean_ms).clamp(0.1, 10.0);
                 let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
                 let decay = (1.0 + picks) * (1.0 + picks);
-                (*f, first * rarity * runway * (1.0 + wins) / decay / cost)
+                (
+                    *f,
+                    state_boost * first * rarity * runway * (1.0 + wins) / decay / cost,
+                )
             })
             .collect();
         let total: f64 = weights.iter().map(|(_, w)| w).sum();
@@ -5038,6 +6115,7 @@ impl<'a> Search<'a> {
             parent: Some(parent),
             target: None,
             op: Some(op),
+            is_seed: false,
         }
     }
 
@@ -5143,15 +6221,27 @@ impl<'a> Search<'a> {
             mut outcome,
             coverage,
             trace: _,
+            executed_steps,
         } = result;
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
         let is_root = job.parent.is_none();
         self.completed_runs += 1;
+        let executed_lineage = apply_executed_lineage(&mut outcome, &job.lineage, executed_steps);
+        if job.is_seed {
+            if executed_lineage.is_empty() {
+                self.corpus_dropped += 1;
+            } else {
+                self.corpus_loaded += 1;
+            }
+        }
         if is_root {
             self.root_runs += 1;
         }
-        let fork_at = job.lineage.last().map_or(0, |s| s.from_ns);
+        if coverage.saw_state_slots {
+            self.saw_state_slots = true;
+        }
+        let fork_at = executed_lineage.last().map_or(0, |s| s.from_ns);
         if let Some(p) = job.parent {
             for (&key, &pt_ns) in &self.corpus[p].points {
                 if pt_ns <= fork_at {
@@ -5172,7 +6262,10 @@ impl<'a> Search<'a> {
         }
         self.syscalls_dropped = self.syscalls_dropped.max(coverage.syscalls_dropped);
         let mut organic_points = BTreeSet::new();
-        let mut run_points: HashMap<(u16, Point), u64> = HashMap::new();
+        let mut run_points: FxHashMap<(u16, Point), u64> = FxHashMap::with_capacity_and_hasher(
+            coverage.features.len() + coverage.point_first_ns.len(),
+            Default::default(),
+        );
         for &(key, t) in &coverage.point_first_ns {
             let entry_t = run_points.entry(key).or_insert(t);
             *entry_t = (*entry_t).min(t);
@@ -5193,6 +6286,7 @@ impl<'a> Search<'a> {
                 organic_points.insert(key);
             }
         }
+        let mut brand_new_state = false;
         let mut brand_new_probe = false;
         let mut brand_new_edge = false;
         let mut brand_new_syscall = false;
@@ -5200,6 +6294,7 @@ impl<'a> Search<'a> {
             let count = self.organic_point_runs.entry(key).or_insert(0);
             if *count == 0 {
                 match key.1 {
+                    Point::State { .. } | Point::CrossNodeState { .. } => brand_new_state = true,
                     Point::Probe(_) => brand_new_probe = true,
                     Point::Edge { .. } => brand_new_edge = true,
                     Point::Syscall { .. } => brand_new_syscall = true,
@@ -5208,25 +6303,33 @@ impl<'a> Search<'a> {
             *count += 1;
         }
         // Priority tiers for burst preemption:
-        // 1. Explicit `probe!` / `probe_max!` sites (when present, neither
+        // 1. Zero-exit semantic state tags & cross-node state pairs ALWAYS
+        //    preempt active SanCov edge bursts so ~450k raw edges never drown
+        //    out rare distributed state combinations.
+        // 2. Explicit `probe!` / `probe_max!` sites (when present, neither
         //    edges nor syscalls preempt active probe fork bursts).
-        // 2. SanCov `Point::Edge` (when no explicit probes exist, edges drive
-        //    burst preemption while syscalls still enrich the corpus).
-        // 3. Guest kernel `Point::Syscall` (on uninstrumented binaries with no
-        //    explicit probes or SanCov edges, syscalls drive full burst
-        //    preemption).
+        // 3. SanCov `Point::Edge` (when no explicit probes/states exist, edges
+        //    drive burst preemption while syscalls still enrich the corpus).
+        // 4. Guest kernel `Point::Syscall` (on uninstrumented binaries with no
+        //    explicit probes, states, or SanCov edges, syscalls drive full
+        //    burst preemption).
+        let has_semantic_states = self.organic_point_runs.keys().any(|(_, p)| {
+            matches!(p, Point::State { .. } | Point::CrossNodeState { .. })
+        });
         let has_explicit_probes = self
             .organic_point_runs
             .keys()
             .any(|(_, p)| matches!(p, Point::Probe(_)))
             || !self.max_frontier.is_empty();
+        let has_high_signal = has_semantic_states || has_explicit_probes;
         let has_edges = self
             .organic_point_runs
             .keys()
             .any(|(_, p)| matches!(p, Point::Edge { .. }));
-        let mut brand_new_point = brand_new_probe
-            || (!has_explicit_probes && brand_new_edge)
-            || (!has_explicit_probes && !has_edges && brand_new_syscall);
+        let mut brand_new_point = brand_new_state
+            || brand_new_probe
+            || (!has_high_signal && brand_new_edge)
+            || (!has_high_signal && !has_edges && brand_new_syscall);
         // Track continuous max-probes per `(node, hash)` to each node's peak
         // value and earliest timestamp in this run.
         let mut run_max: BTreeMap<(u16, u64), (u64, u64)> = BTreeMap::new();
@@ -5292,8 +6395,8 @@ impl<'a> Search<'a> {
         let min_rarity_denom = if self.completed_runs < 4 { 4 } else { 1 };
         let probe_is_rare = |node: u16,
                              hash: u64,
-                             organic_runs: &HashMap<(u16, Point), u64>,
-                             inherited_runs: &HashMap<(u16, Point), u64>|
+                             organic_runs: &FxHashMap<(u16, Point), u64>,
+                             inherited_runs: &FxHashMap<(u16, Point), u64>|
          -> bool {
             let key = (node, Point::Probe(hash));
             let inherited = inherited_runs.get(&key).copied().unwrap_or(0);
@@ -5411,6 +6514,23 @@ impl<'a> Search<'a> {
         for (hash, name) in coverage.names {
             self.names.entry(hash).or_insert(name);
         }
+        if outcome.max_probes.is_empty() && !coverage.max_values.is_empty() {
+            for &(_node, hash, value, _at_ns) in &coverage.max_values {
+                if self.guidance_hashes.contains_key(&hash) {
+                    continue;
+                }
+                let name = self
+                    .names
+                    .get(&hash)
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{hash:016x}"));
+                outcome
+                    .max_probes
+                    .entry(name)
+                    .and_modify(|cur| *cur = (*cur).max(value))
+                    .or_insert(value);
+            }
+        }
         if coverage.stats.sancov_modules >= self.sancov.sancov_modules {
             self.sancov = coverage.stats;
         }
@@ -5421,7 +6541,8 @@ impl<'a> Search<'a> {
         } else {
             self.runs_since_new_point += 1;
         }
-        outcome.lineage = job.lineage.clone();
+        outcome.lineage = executed_lineage.clone();
+        outcome.depth = executed_lineage.len().saturating_sub(1);
         outcome.new_features = novelty.features.len();
         outcome.at_ms = at_ms;
         // Features unseen before, or reached meaningfully earlier (at least
@@ -5481,10 +6602,13 @@ impl<'a> Search<'a> {
                     .unwrap_or(1)
                     <= 8
         });
-        if !novelty.is_empty() || rare_earlier || !max_updates.is_empty() || secondary_admits {
+        if !executed_lineage.is_empty()
+            && (!novelty.is_empty() || rare_earlier || !max_updates.is_empty() || secondary_admits)
+        {
             let mut new_probes = BTreeSet::new();
             let mut new_edges = Vec::new();
             let mut new_syscalls = Vec::new();
+            let mut new_states = BTreeSet::new();
             for &(node, point) in &novelty.points {
                 match point {
                     Point::Probe(hash) => {
@@ -5502,8 +6626,29 @@ impl<'a> Search<'a> {
                             new_syscalls.push((node, entry.format(arch)));
                         }
                     }
+                    Point::State { slot, value } => {
+                        new_states.insert(format!("n{node}[{slot}]={value:#x}"));
+                    }
+                    Point::CrossNodeState {
+                        peer_node,
+                        slot,
+                        value,
+                        peer_value,
+                    } => {
+                        new_states.insert(format!(
+                            "n{node}[{slot}]={value:#x} x n{peer_node}[{slot}]={peer_value:#x}"
+                        ));
+                    }
                 }
             }
+            let mut novel_feature_hashes: Vec<u64> = novelty
+                .features
+                .iter()
+                .take(MAX_PERSISTED_ENTRY_FEATURE_HASHES)
+                .map(|f| hash_feature_u64(*f))
+                .collect();
+            novel_feature_hashes.sort_unstable();
+            novel_feature_hashes.dedup();
             let id = self.corpus.len();
             outcome.corpus_entry = Some(id);
             if !novelty.is_empty() || rare_earlier {
@@ -5577,18 +6722,21 @@ impl<'a> Search<'a> {
                 report: CorpusEntry {
                     id,
                     parent: job.parent,
-                    lineage: job.lineage.clone(),
+                    lineage: executed_lineage,
                     branch,
                     found_ms: at_ms,
                     new_features: novelty.features.len(),
                     new_probes: new_probes.into_iter().collect(),
                     new_edges,
                     new_syscalls,
+                    new_states: new_states.into_iter().collect(),
                     picks: 0,
                 },
                 end_ns: outcome.cluster_ns,
                 points: run_points,
                 drawn_buggify: coverage.buggify_sites,
+                features_count: features.len(),
+                novel_feature_hashes,
                 wall_ms: outcome.wall_ms,
             });
             self.growth.push(GrowthPoint {
@@ -5660,6 +6808,15 @@ impl<'a> Search<'a> {
                 .and_modify(|cur| *cur = (*cur).max(best))
                 .or_insert(best);
         }
+        let mut max_probes_sum: BTreeMap<String, u64> = BTreeMap::new();
+        for o in &self.outcomes {
+            for (k, &v) in &o.max_probes {
+                max_probes_sum
+                    .entry(k.clone())
+                    .and_modify(|cur| *cur = cur.saturating_add(v))
+                    .or_insert(v);
+            }
+        }
         let guidance: BTreeMap<String, GuidanceSummary> = self
             .guidance
             .into_iter()
@@ -5695,26 +6852,45 @@ impl<'a> Search<'a> {
 
         let mut point_buckets_map: BTreeMap<u64, u8> = BTreeMap::new();
         let mut syscall_hashes = Vec::new();
-        for (&(node, point), mask) in self.virgin.iter() {
+        let mut state_hashes = Vec::new();
+        let mut cross_node_state_pair_hashes = Vec::new();
+        let mut state_features = 0usize;
+        let mut cross_node_state_pairs = 0usize;
+        for ((node, point), mask) in self.virgin.iter() {
             let ph = hash_point_u64(node, point);
             point_buckets_map
                 .entry(ph)
                 .and_modify(|m| *m |= mask)
                 .or_insert(mask);
-            if matches!(point, Point::Syscall { .. }) {
-                syscall_hashes.push(ph);
+            match point {
+                Point::Syscall { .. } => syscall_hashes.push(ph),
+                Point::State { .. } => {
+                    state_features += 1;
+                    state_hashes.push(ph);
+                }
+                Point::CrossNodeState { .. } => {
+                    cross_node_state_pairs += 1;
+                    cross_node_state_pair_hashes.push(ph);
+                }
+                Point::Probe(_) | Point::Edge { .. } => {}
             }
         }
         syscall_hashes.sort_unstable();
         syscall_hashes.dedup();
+        state_hashes.sort_unstable();
+        state_hashes.dedup();
+        cross_node_state_pair_hashes.sort_unstable();
+        cross_node_state_pair_hashes.dedup();
         let buggify_site_hashes: Vec<u64> = self.buggify_site_hashes.iter().copied().collect();
         let coverage_digest = Some(ExploreCoverageDigest {
             format_version: COVERAGE_DIGEST_VERSION,
             point_buckets: point_buckets_map.into_iter().collect(),
             syscall_hashes,
+            state_hashes,
+            cross_node_state_pair_hashes,
             cross_node_pair_hashes,
             switch_sig_hashes,
-            buggify_site_hashes,
+            buggify_site_hashes: buggify_site_hashes.clone(),
         });
 
         let syscall_features = self
@@ -5722,6 +6898,35 @@ impl<'a> Search<'a> {
             .keys()
             .filter(|f| matches!(f.point, Point::Syscall { .. }))
             .count();
+
+        let mut persisted_entries: Vec<PersistedCorpusEntry> = self
+            .corpus
+            .iter()
+            .map(|e| {
+                let mut buggify: Vec<u64> = e.drawn_buggify.iter().map(|s| s.hash).collect();
+                buggify.sort_unstable();
+                buggify.dedup();
+                PersistedCorpusEntry {
+                    lineage: e.report.lineage.clone(),
+                    depth: e.report.lineage.len().saturating_sub(1),
+                    features: e.features_count,
+                    new_features: e.report.new_features,
+                    feature_hashes: e.novel_feature_hashes.clone(),
+                    buggify_sites: buggify,
+                    end_ns: e.end_ns,
+                }
+            })
+            .collect();
+        persisted_entries.sort_by(|a, b| {
+            b.depth
+                .cmp(&a.depth)
+                .then_with(|| b.new_features.cmp(&a.new_features))
+                .then_with(|| b.features.cmp(&a.features))
+        });
+        let mut seen_lin: HashSet<Vec<LineageStep>> = HashSet::new();
+        persisted_entries.retain(|e| seen_lin.insert(e.lineage.clone()));
+        persisted_entries.truncate(MAX_PERSISTED_CORPUS_ENTRIES);
+
         SearchResult {
             outcomes: self.outcomes,
             corpus: self.corpus.into_iter().map(|e| e.report).collect(),
@@ -5735,14 +6940,21 @@ impl<'a> Search<'a> {
                 .into_iter()
                 .collect(),
             max_probes,
+            max_probes_sum,
             guidance,
             properties,
             edge_pauses: self.edge_pauses,
             buggify_sites: self.buggify_site_hashes.len(),
             cross_node_pairs,
+            state_features,
+            cross_node_state_pairs,
             switch_features,
             syscall_features,
             syscalls_dropped: self.syscalls_dropped,
+            corpus_loaded: self.corpus_loaded,
+            corpus_dropped: self.corpus_dropped,
+            persisted_entries,
+            persisted_buggify_sites: buggify_site_hashes,
             sancov: self.sancov,
             aborted_reason: self.aborted_reason,
             coverage_digest,
@@ -6261,7 +7473,7 @@ impl ExplorePool {
                                 break;
                             };
                             let steps = st.steps(&job.lineage);
-                            let sancov_seen = st.sancov.sancov_modules > 0;
+                            let sancov_seen = st.sancov.sancov_modules > 0 || st.saw_state_slots;
                             (job, steps, sancov_seen)
                         };
                         if budget_deadline_mono_ns
@@ -6365,12 +7577,17 @@ impl ExplorePool {
                         let res = worker
                             .run(&steps, None, false, timeout_ms)
                             .map(|r| {
-                                let mut outcome = match r {
-                                    Ok(r) => r.outcome,
+                                let outcome = match r {
+                                    Ok(mut r) => {
+                                        apply_executed_lineage(
+                                            &mut r.outcome,
+                                            lineage,
+                                            r.executed_steps,
+                                        );
+                                        r.outcome
+                                    }
                                     Err(e) => BranchOutcome::errored(lineage.clone(), e),
                                 };
-                                outcome.lineage = lineage.clone();
-                                outcome.depth = lineage.len().saturating_sub(1);
                                 (idx, outcome)
                             });
                         if res.is_err() {
@@ -6424,8 +7641,7 @@ impl ExplorePool {
             .context("explore pool has no workers")?;
         let mut res = worker.run_with_trace(&steps, None, false, timeout_ms, Some(fork_at_ns))?;
         if let Ok(run) = &mut res {
-            run.outcome.lineage = lineage.to_vec();
-            run.outcome.depth = lineage.len().saturating_sub(1);
+            apply_executed_lineage(&mut run.outcome, lineage, run.executed_steps);
         }
         Ok(res)
     }
@@ -7106,6 +8322,7 @@ fn repro_expected_outcome(repro: &MinimizedReproducer) -> BranchOutcome {
         failure_reasons: repro.failure_reasons.clone(),
         error: None,
         budget_cutoff: false,
+        max_probes: BTreeMap::new(),
     }
 }
 
@@ -7154,8 +8371,7 @@ pub fn replay_minimized_reproducer(
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
-    run.outcome.lineage = repro.lineage.clone();
-    run.outcome.depth = repro.lineage.len().saturating_sub(1);
+    apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     Ok(run.outcome)
 }
 
@@ -7202,8 +8418,7 @@ pub fn replay_minimized_reproducer_with_record(
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None)?;
-    run.outcome.lineage = repro.lineage.clone();
-    run.outcome.depth = repro.lineage.len().saturating_sub(1);
+    apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     let outcome = run.outcome;
     drop(warm);
 
@@ -7816,9 +9031,14 @@ fn minimize_lineage_with_progress(
             if !outcome_matches_failure(&out, fail) {
                 continue;
             }
-            out.lineage = cand.clone();
-            out.depth = cand.len().saturating_sub(1);
-            winners.push((orig_idx, cand, out));
+            let effective = if !out.lineage.is_empty() && out.lineage.len() < cand.len() {
+                out.lineage.clone()
+            } else {
+                cand
+            };
+            out.lineage = effective.clone();
+            out.depth = effective.len().saturating_sub(1);
+            winners.push((orig_idx, effective, out));
         }
         *trials += completed;
         if let Some(err) = batch.transport_error {
@@ -8937,6 +10157,14 @@ pub struct ExploreSpecOptions {
     /// Optional host path to atomically write a compact [`ExploreCoverageDigest`]
     /// for exact cross-shard coverage merging in `falsim cluster merge-reports`.
     pub coverage_out: Option<PathBuf>,
+    /// Optional host path to load a persisted exploration corpus JSON file
+    /// (`--corpus-in`) to seed the run's frontier from prior runs. Overrides
+    /// `ClusterSpecFile::corpus_in`.
+    pub corpus_in: Option<PathBuf>,
+    /// Optional host path to atomically save the portable exploration corpus
+    /// JSON file (`--corpus-out`) for future runs. Overrides
+    /// `ClusterSpecFile::corpus_out`.
+    pub corpus_out: Option<PathBuf>,
 }
 
 /// Hard upper bound on distinct failure signatures recorded to disk when
@@ -9041,6 +10269,9 @@ pub struct ExploreReport {
     /// Peak value reached for each continuous progress probe (`probe_max`).
     #[serde(default)]
     pub max_probes: BTreeMap<String, u64>,
+    /// Sum of per-branch `max_probes` values across all completed branches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_probes_sum: BTreeMap<String, u64>,
     /// Best live Antithesis guidance value observed per guided assertion ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guidance: BTreeMap<String, GuidanceSummary>,
@@ -9073,6 +10304,12 @@ pub struct ExploreReport {
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
+    /// Distinct per-node semantic state `(node, slot, value)` features reached.
+    #[serde(default)]
+    pub state_features: usize,
+    /// Distinct simultaneous cross-node semantic state pairs reached.
+    #[serde(default)]
+    pub cross_node_state_pairs: usize,
     /// Distinct black-box `NetSwitch` exchange/topology signatures observed.
     #[serde(default)]
     pub switch_features: usize,
@@ -9131,6 +10368,16 @@ pub struct ExploreReport {
     /// Path to an exported compact [`ExploreCoverageDigest`] JSON file (`--coverage-out`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_digest_path: Option<String>,
+    /// Number of lineages revalidated and seeded from `--corpus-in`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub corpus_loaded: usize,
+    /// Number of lineages dropped from `--corpus-in` due to version mismatch,
+    /// corrupt JSON, node-count mismatch, or re-evaluation error.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub corpus_dropped: usize,
+    /// Path to an exported portable [`PersistedCorpus`] JSON file (`--corpus-out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_out_path: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
     pub outcomes: Vec<BranchOutcome>,
@@ -9154,6 +10401,71 @@ fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchCon
         .map(|(delay_ns, f)| (*delay_ns, f.to_fault_kind()))
         .collect();
     b
+}
+
+/// Filters immediate and delayed branch faults against `branch.fault_window.end`
+/// at the actual pause timestamp `at_ns` before applying or recording a branch,
+/// keeping new exploration runs strictly outside the recovery tail while
+/// leaving legacy recorded `ApplyBranch` replays bit-for-bit untouched (#8288).
+fn filter_branch_for_quiesce(branch: &BranchConfig, at_ns: u64) -> BranchConfig {
+    let fault_end = branch.fault_window.end;
+    if fault_end == u64::MAX || (branch.faults.is_empty() && branch.delayed_faults.is_empty()) {
+        return branch.clone();
+    }
+    let mut out = branch.clone();
+    if at_ns >= fault_end {
+        out.faults.clear();
+        out.delayed_faults.clear();
+        return out;
+    }
+    out.faults = branch
+        .faults
+        .iter()
+        .filter_map(|kind| match kind {
+            FaultKind::ClogNode {
+                node,
+                until_ns,
+                mode,
+            } => {
+                let clamped = (*until_ns).min(fault_end);
+                (clamped > at_ns).then_some(FaultKind::ClogNode {
+                    node: *node,
+                    until_ns: clamped,
+                    mode: *mode,
+                })
+            }
+            other => Some(other.clone()),
+        })
+        .collect();
+    out.delayed_faults = branch
+        .delayed_faults
+        .iter()
+        .filter_map(|(delay_ns, kind)| {
+            let fire_ns = at_ns.saturating_add(*delay_ns);
+            if fire_ns >= fault_end {
+                return None;
+            }
+            match kind {
+                FaultKind::ClogNode {
+                    node,
+                    until_ns,
+                    mode,
+                } => {
+                    let clamped = (*until_ns).min(fault_end);
+                    (clamped > fire_ns).then_some((
+                        *delay_ns,
+                        FaultKind::ClogNode {
+                            node: *node,
+                            until_ns: clamped,
+                            mode: *mode,
+                        },
+                    ))
+                }
+                other => Some((*delay_ns, other.clone())),
+            }
+        })
+        .collect();
+    out
 }
 
 /// Returns `true` only when a recorded failure's verdict reproduces the exact
@@ -9272,7 +10584,8 @@ fn record_failing_lineage(
                 }
             }
             let branch = lineage_step_branch(branch_template, step);
-            session.branch_in_place(&branch)?;
+            let effective = filter_branch_for_quiesce(&branch, session.cluster_ns());
+            session.branch_in_place(&effective)?;
         }
     }
     if !stopped {
@@ -9307,6 +10620,9 @@ pub fn explore_cluster_spec(
             "edge_pause_ppm ({}) must be in 0..=1_000_000",
             opts.edge_pause_ppm
         );
+    }
+    if opts.mode == ExploreMode::Flat && opts.corpus_in.is_some() {
+        bail!("--corpus-in requires --mode guided (flat mode only sweeps fresh root branches)");
     }
     if let Some(ref html_path) = opts.report_html {
         crate::scorecard::preflight_scorecard_path(html_path)?;
@@ -9442,6 +10758,47 @@ pub fn explore_cluster_spec(
     let warm_cache_hit = pool.warm_cache_hit();
     let boot_ms = pool.avg_boot_ms();
 
+    let resolve_spec_path = |p: &Path| -> PathBuf {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            spec_dir.join(p)
+        }
+    };
+    let effective_corpus_in = if opts.mode == ExploreMode::Guided {
+        opts.corpus_in
+            .clone()
+            .or_else(|| spec.corpus_in.as_deref().map(resolve_spec_path))
+    } else {
+        None
+    };
+    let effective_corpus_out = opts
+        .corpus_out
+        .clone()
+        .or_else(|| spec.corpus_out.as_deref().map(resolve_spec_path));
+    let loaded_corpus = match effective_corpus_in.as_deref() {
+        Some(path) => PersistedCorpus::load_for_explore(
+            path,
+            actual_root_ns,
+            base_cfg.nodes.len(),
+            &branch_template,
+            opts.edge_pause_mode.is_adaptive(),
+        ),
+        None => LoadedSeedCorpus::default(),
+    };
+    let shard_seeds = select_seeds_for_shard(
+        loaded_corpus.lineages,
+        opts.shard,
+        effective_max_branches.max(1),
+    );
+    // Attribute shared pre-flight `--corpus-in` rejections to shard 0 only so
+    // `merge_explore_reports` does not multiply the same invalid entry by the
+    // shard count.
+    let shard_preflight_dropped = match opts.shard {
+        Some(sh) if sh.index > 0 => 0,
+        _ => loaded_corpus.dropped,
+    };
+
     let cfg = SearchConfig {
         mode: opts.mode,
         max_branches: effective_max_branches.max(1),
@@ -9455,6 +10812,8 @@ pub fn explore_cluster_spec(
         wall_timeout: opts.wall_timeout,
         edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
         base_edge_pause_ppm: opts.edge_pause_ppm,
+        seed_lineages: shard_seeds,
+        seed_dropped: shard_preflight_dropped,
     };
     let started = Instant::now();
     let found = pool.search(&cfg, on_outcome)?;
@@ -9720,6 +11079,22 @@ pub fn explore_cluster_spec(
         None
     };
 
+    let corpus_out_path = if let Some(corpus_path) = effective_corpus_out.as_ref() {
+        let persisted = PersistedCorpus {
+            format_version: PERSISTED_CORPUS_VERSION,
+            spec_name: spec.name.clone(),
+            base_cluster_id: template.base_id().as_str().to_string(),
+            root_ns: actual_root_ns,
+            node_count: base_cfg.nodes.len(),
+            buggify_sites: found.persisted_buggify_sites.clone(),
+            entries: found.persisted_entries.clone(),
+        };
+        persisted.write_atomic(corpus_path)?;
+        Some(corpus_path.display().to_string())
+    } else {
+        None
+    };
+
     let mut report = ExploreReport {
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
@@ -9745,6 +11120,7 @@ pub fn explore_cluster_spec(
             .collect(),
         probes: found.probes,
         max_probes: found.max_probes,
+        max_probes_sum: found.max_probes_sum,
         guidance: found.guidance,
         unmet_properties,
         properties: found.properties,
@@ -9754,6 +11130,8 @@ pub fn explore_cluster_spec(
         edge_pauses: found.edge_pauses,
         buggify_sites: found.buggify_sites,
         cross_node_pairs: found.cross_node_pairs,
+        state_features: found.state_features,
+        cross_node_state_pairs: found.cross_node_state_pairs,
         switch_features: found.switch_features,
         syscall_features: found.syscall_features,
         syscalls_dropped: found.syscalls_dropped,
@@ -9774,6 +11152,9 @@ pub fn explore_cluster_spec(
         shard_index: opts.shard.map(|s| s.index),
         shard_count: opts.shard.map(|s| s.count),
         coverage_digest_path,
+        corpus_loaded: found.corpus_loaded,
+        corpus_dropped: found.corpus_dropped,
+        corpus_out_path,
         growth: found.growth,
         corpus: found.corpus,
         outcomes: found.outcomes,
@@ -9938,6 +11319,7 @@ pub fn merge_explore_reports(
     let mut probes_set: BTreeSet<String> = BTreeSet::new();
     let mut all_known_probes: BTreeSet<String> = BTreeSet::new();
     let mut max_probes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut max_probes_sum: BTreeMap<String, u64> = BTreeMap::new();
     let mut guidance: BTreeMap<String, GuidanceSummary> = BTreeMap::new();
     let mut properties: BTreeMap<String, PropertySummary> = BTreeMap::new();
     let mut sancov = RegionStats::default();
@@ -9957,8 +11339,12 @@ pub fn merge_explore_reports(
     let mut max_points = 0usize;
     let mut max_buggify_sites = 0usize;
     let mut max_cross_node_pairs = 0usize;
+    let mut max_state_features = 0usize;
+    let mut max_cross_node_state_pairs = 0usize;
     let mut max_switch_features = 0usize;
     let mut max_syscall_features = 0usize;
+    let mut corpus_loaded = 0usize;
+    let mut corpus_dropped = 0usize;
 
     for &idx in &order {
         let r = &reports[idx];
@@ -9989,6 +11375,25 @@ pub fn merge_explore_reports(
                 .and_modify(|cur| *cur = (*cur).max(v))
                 .or_insert(v);
         }
+        if !r.max_probes_sum.is_empty() {
+            for (k, &v) in &r.max_probes_sum {
+                max_probes_sum
+                    .entry(k.clone())
+                    .and_modify(|cur| *cur = cur.saturating_add(v))
+                    .or_insert(v);
+            }
+        } else {
+            for o in &r.outcomes {
+                for (k, &v) in &o.max_probes {
+                    max_probes_sum
+                        .entry(k.clone())
+                        .and_modify(|cur| *cur = cur.saturating_add(v))
+                        .or_insert(v);
+                }
+            }
+        }
+        corpus_loaded = corpus_loaded.saturating_add(r.corpus_loaded);
+        corpus_dropped = corpus_dropped.saturating_add(r.corpus_dropped);
         for (k, g) in &r.guidance {
             guidance
                 .entry(k.clone())
@@ -10069,6 +11474,8 @@ pub fn merge_explore_reports(
         max_points = max_points.max(r.points);
         max_buggify_sites = max_buggify_sites.max(r.buggify_sites);
         max_cross_node_pairs = max_cross_node_pairs.max(r.cross_node_pairs);
+        max_state_features = max_state_features.max(r.state_features);
+        max_cross_node_state_pairs = max_cross_node_state_pairs.max(r.cross_node_state_pairs);
         max_switch_features = max_switch_features.max(r.switch_features);
         max_syscall_features = max_syscall_features.max(r.syscall_features);
 
@@ -10082,11 +11489,15 @@ pub fn merge_explore_reports(
         points,
         buggify_sites,
         cross_node_pairs,
+        state_features,
+        cross_node_state_pairs,
         switch_features,
         syscall_features,
     ) = if !coverage_digests.is_empty() {
         let mut merged_points: BTreeMap<u64, u8> = BTreeMap::new();
         let mut merged_syscalls: BTreeSet<u64> = BTreeSet::new();
+        let mut merged_states: BTreeSet<u64> = BTreeSet::new();
+        let mut merged_state_pairs: BTreeSet<u64> = BTreeSet::new();
         let mut merged_pairs: BTreeSet<u64> = BTreeSet::new();
         let mut merged_switches: BTreeSet<u64> = BTreeSet::new();
         let mut merged_buggify: BTreeSet<u64> = BTreeSet::new();
@@ -10098,6 +11509,8 @@ pub fn merge_explore_reports(
                     .or_insert(mask);
             }
             merged_syscalls.extend(d.syscall_hashes.iter().copied());
+            merged_states.extend(d.state_hashes.iter().copied());
+            merged_state_pairs.extend(d.cross_node_state_pair_hashes.iter().copied());
             merged_pairs.extend(d.cross_node_pair_hashes.iter().copied());
             merged_switches.extend(d.switch_sig_hashes.iter().copied());
             merged_buggify.extend(d.buggify_site_hashes.iter().copied());
@@ -10112,6 +11525,8 @@ pub fn merge_explore_reports(
             exact_points.max(max_points),
             merged_buggify.len().max(max_buggify_sites),
             merged_pairs.len().max(max_cross_node_pairs),
+            merged_states.len().max(max_state_features),
+            merged_state_pairs.len().max(max_cross_node_state_pairs),
             merged_switches.len().max(max_switch_features),
             merged_syscalls.len().max(max_syscall_features),
         )
@@ -10121,6 +11536,8 @@ pub fn merge_explore_reports(
             max_points.max(probes_set.len()),
             max_buggify_sites,
             max_cross_node_pairs,
+            max_state_features,
+            max_cross_node_state_pairs,
             max_switch_features,
             max_syscall_features,
         )
@@ -10210,6 +11627,7 @@ pub fn merge_explore_reports(
         corpus_size: corpus.len(),
         probes,
         max_probes,
+        max_probes_sum,
         guidance,
         properties,
         unmet_properties,
@@ -10219,6 +11637,8 @@ pub fn merge_explore_reports(
         edge_pauses,
         buggify_sites,
         cross_node_pairs,
+        state_features,
+        cross_node_state_pairs,
         switch_features,
         syscall_features,
         syscalls_dropped,
@@ -10240,6 +11660,9 @@ pub fn merge_explore_reports(
         shard_index: None,
         shard_count: (reports.len() > 1).then_some(reports.len()),
         coverage_digest_path: None,
+        corpus_loaded,
+        corpus_dropped,
+        corpus_out_path: None,
         growth,
         corpus,
         outcomes,
@@ -10434,6 +11857,7 @@ mod tests {
                 outcome: errored,
                 coverage: RunCoverage::default(),
                 trace: None,
+                executed_steps: Some(1),
             },
             forced,
             budget_cut,
@@ -10535,6 +11959,8 @@ mod tests {
             wall_timeout: None,
             edge_pause_adaptive: false,
             base_edge_pause_ppm: 0,
+            seed_lineages: Vec::new(),
+            seed_dropped: 0,
         }
     }
 
@@ -10559,12 +11985,14 @@ mod tests {
                 at_ms: 0,
                 budget_cutoff: false,
                 error: None,
+                max_probes: BTreeMap::new(),
             },
             coverage: RunCoverage {
                 features: features.to_vec(),
                 ..RunCoverage::default()
             },
             trace: None,
+            executed_steps: None,
         }
     }
 
@@ -11252,6 +12680,8 @@ mod tests {
                 wall_timeout: None,
                 edge_pause_adaptive: false,
                 base_edge_pause_ppm: 0,
+                seed_lineages: Vec::new(),
+                seed_dropped: 0,
             };
             let mut s = Search::new(&cfg, ROOT_NS, WORKERS, 1);
             let mut bursts: Vec<Option<Burst>> = (0..WORKERS).map(|_| None).collect();
@@ -11858,6 +13288,8 @@ mod tests {
             },
             faults: Vec::new(),
             nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
             nodes: vec![falsim_trace::cluster::NodeSpecFile {
                 name: "n1".into(),
                 ip: Some("10.0.0.1".into()),
@@ -12372,6 +13804,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
 
         let fail = mk_outcome(&original, true, &target_reason);
@@ -12529,6 +13962,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
 
         // Failure reproduces when `buggify` is false (no overrides), OR when
@@ -12605,6 +14039,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
 
         // Any shrunk candidate triggers a different failure ("bug B"), so the
@@ -13035,6 +14470,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
         let cands = select_passing_sibling_candidates(
             &[s0.clone(), s1.clone()],
@@ -13089,6 +14525,8 @@ mod tests {
             network: Default::default(),
             faults: Vec::new(),
             nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
             nodes: Vec::new(),
         };
         let branch_template = BranchConfig {
@@ -13212,6 +14650,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: true,
             error: None,
+            max_probes: BTreeMap::new(),
         };
         assert!(
             discard_budget_only_timeout(&mut pure_timeout),
@@ -13939,6 +15378,7 @@ mod tests {
             at_ms: 10,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
 
         // 24 nemesis-fired faults; ONLY the coupled pair Crash(0) @ +600ms and
@@ -14055,6 +15495,7 @@ mod tests {
             at_ms: 5,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
         let pre = MinimizeSummary {
             outcome: fail.clone(),
@@ -14114,6 +15555,7 @@ mod tests {
             at_ms: 10,
             budget_cutoff: false,
             error: error.map(String::from),
+            max_probes: BTreeMap::new(),
         };
         let outcomes = vec![
             mk(1, true, vec![], None),
@@ -14178,6 +15620,7 @@ mod tests {
             at_ms: 10,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
 
         // Every time irrelevant faults are deleted, the failing step number and
@@ -14704,6 +16147,8 @@ mod tests {
                 network: Default::default(),
                 faults: Vec::new(),
                 nemesis: None,
+                corpus_in: None,
+                corpus_out: None,
                 nodes: Vec::new(),
             },
             spec_dir: "/tmp".into(),
@@ -14907,6 +16352,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: false,
             error: None,
+            max_probes: BTreeMap::new(),
         };
         let mut seen: HashSet<Vec<LineageStep>> = HashSet::new();
         let mut first_batch_len = 0usize;
@@ -15115,6 +16561,7 @@ mod tests {
                 corpus_size: 2,
                 probes: probes.iter().map(|s| (*s).to_string()).collect(),
                 max_probes: BTreeMap::from([("depth".into(), (shard_idx as u64 + 1) * 5)]),
+                max_probes_sum: BTreeMap::from([("depth".into(), (shard_idx as u64 + 1) * 10)]),
                 guidance: BTreeMap::new(),
                 properties: BTreeMap::from([(
                     "eventually_heals".into(),
@@ -15145,6 +16592,8 @@ mod tests {
                 edge_pauses: 3,
                 buggify_sites: 1,
                 cross_node_pairs: 1,
+                state_features: 1,
+                cross_node_state_pairs: 1,
                 switch_features: 1,
                 syscall_features: 1,
                 syscalls_dropped: 0,
@@ -15179,6 +16628,9 @@ mod tests {
                 shard_index: Some(shard_idx),
                 shard_count: Some(2),
                 coverage_digest_path: None,
+                corpus_loaded: 0,
+                corpus_dropped: 0,
+                corpus_out_path: None,
                 growth: Vec::new(),
                 corpus: Vec::new(),
                 outcomes: Vec::new(),
@@ -15198,6 +16650,8 @@ mod tests {
             format_version: COVERAGE_DIGEST_VERSION,
             point_buckets: vec![(100, 0b0001), (200, 0b0010)],
             syscall_hashes: vec![1, 2],
+            state_hashes: vec![40],
+            cross_node_state_pair_hashes: vec![50],
             cross_node_pair_hashes: vec![10],
             switch_sig_hashes: vec![20],
             buggify_site_hashes: vec![30],
@@ -15206,6 +16660,8 @@ mod tests {
             format_version: COVERAGE_DIGEST_VERSION,
             point_buckets: vec![(100, 0b0101), (300, 0b0001)],
             syscall_hashes: vec![2, 3],
+            state_hashes: vec![40, 41],
+            cross_node_state_pair_hashes: vec![50, 51],
             cross_node_pair_hashes: vec![10, 11],
             switch_sig_hashes: vec![21],
             buggify_site_hashes: vec![30, 31],
@@ -15251,5 +16707,905 @@ mod tests {
         assert!(ExploreCoverageDigest::load(&bad_digest).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_state_slots_hash_per_node_and_cross_node_pairs_and_preempt_sancov_noise() {
+        // 1. Sampler records per-node state values (including explicit 0) and
+        //    simultaneous cross-node pairs `(node_i < node_j, slot, v_i, v_j)`.
+        let mut sampler = Sampler::new(EdgeBuckets::Presence, Vec::new());
+        let mut vals0 = [0u64; STATE_SLOTS];
+        vals0[0] = 0; // explicit 0 (Idle)
+        vals0[1] = 2; // Draining
+        let mut vals1 = [0u64; STATE_SLOTS];
+        vals1[1] = 3; // Fencing
+        vals1[2] = 9; // slot only active on node 1
+        sampler.record_semantic_states(
+            &[
+                (0, (1u64 << 0) | (1u64 << 1), vals0),
+                (1, (1u64 << 1) | (1u64 << 2), vals1),
+            ],
+            50_000_000,
+        );
+        assert!(sampler.saw_state_slots);
+        assert!(sampler.first_seen.contains_key(&Feature {
+            node: 0,
+            point: Point::State { slot: 0, value: 0 },
+            bucket: 1,
+        }));
+        assert!(sampler.first_seen.contains_key(&Feature {
+            node: 0,
+            point: Point::State { slot: 1, value: 2 },
+            bucket: 1,
+        }));
+        assert!(sampler.first_seen.contains_key(&Feature {
+            node: 1,
+            point: Point::State { slot: 1, value: 3 },
+            bucket: 1,
+        }));
+        assert!(sampler.first_seen.contains_key(&Feature {
+            node: 1,
+            point: Point::State { slot: 2, value: 9 },
+            bucket: 1,
+        }));
+        // Only slot 1 is shared between node 0 and node 1.
+        assert!(sampler.first_seen.contains_key(&Feature {
+            node: 0,
+            point: Point::CrossNodeState {
+                peer_node: 1,
+                slot: 1,
+                value: 2,
+                peer_value: 3,
+            },
+            bucket: 1,
+        }));
+        assert_eq!(sampler.cross_node_state_count, 1);
+
+        // Adversarial cap: writing > MAX_STATE_FEATURES_PER_NODE monotonic
+        // values stays bounded.
+        for v in 0..(MAX_STATE_FEATURES_PER_NODE as u64 + 64) {
+            let mut vals = [0u64; STATE_SLOTS];
+            vals[0] = v + 100;
+            sampler.record_semantic_states(&[(0, 1u64 << 0, vals)], 60_000_000);
+        }
+        assert_eq!(sampler.state_count_by_node[0], MAX_STATE_FEATURES_PER_NODE);
+
+        // 2. Under heavy SanCov edge noise (1,000 raw edges), a rare
+        //    CrossNodeState pair preempts active bursts, enters corpus with
+        //    `new_states`, and is reported in `state_features` and
+        //    `cross_node_state_pairs`.
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 0, 1, 2);
+        let job0 = s.next_job().expect("root job");
+        let noise_edges: Vec<(Feature, u64)> = (0..1000u32)
+            .map(|idx| {
+                (
+                    Feature {
+                        node: 0,
+                        point: Point::Edge { module: 1, index: idx },
+                        bucket: 1,
+                    },
+                    10_000_000,
+                )
+            })
+            .collect();
+        s.take(job0, result(&noise_edges, 100_000_000));
+        let epoch_after_edges = s.novel_point_epoch;
+
+        let job1 = s.next_job().expect("guided job");
+        let mut with_state = noise_edges.clone();
+        with_state.push((
+            Feature {
+                node: 0,
+                point: Point::State { slot: 0, value: 2 },
+                bucket: 1,
+            },
+            40_000_000,
+        ));
+        with_state.push((
+            Feature {
+                node: 1,
+                point: Point::State { slot: 0, value: 3 },
+                bucket: 1,
+            },
+            40_000_000,
+        ));
+        with_state.push((
+            Feature {
+                node: 0,
+                point: Point::CrossNodeState {
+                    peer_node: 1,
+                    slot: 0,
+                    value: 2,
+                    peer_value: 3,
+                },
+                bucket: 1,
+            },
+            40_000_000,
+        ));
+        let mut run1 = result(&with_state, 100_000_000);
+        run1.coverage.saw_state_slots = true;
+        s.take(job1, run1);
+
+        assert!(
+            s.novel_point_epoch > epoch_after_edges,
+            "brand-new semantic state / cross-node pair must preempt active SanCov edge bursts"
+        );
+        assert!(s.saw_state_slots);
+
+        // Opposite direction (#8273): once semantic states exist (even with
+        // zero explicit probes), brand-new SanCov edges and syscalls must NOT
+        // advance `novel_point_epoch` or cancel an active semantic state burst.
+        let epoch_after_state = s.novel_point_epoch;
+        let mut burst = None;
+        let job2 = s
+            .next_job_in_burst(0, &mut burst, FORK_BURST)
+            .expect("burst start");
+        assert!(burst.is_some());
+        let mut edge_and_syscall_noise = with_state.clone();
+        edge_and_syscall_noise.push((
+            Feature {
+                node: 0,
+                point: Point::Edge {
+                    module: 1,
+                    index: 9999,
+                },
+                bucket: 1,
+            },
+            50_000_000,
+        ));
+        edge_and_syscall_noise.push((
+            Feature {
+                node: 0,
+                point: Point::Syscall {
+                    nr: 1,
+                    outcome: 0,
+                    kind: 0,
+                    val: 42,
+                },
+                bucket: 1,
+            },
+            50_000_000,
+        ));
+        s.take(job2, result(&edge_and_syscall_noise, 100_000_000));
+        assert_eq!(
+            s.novel_point_epoch, epoch_after_state,
+            "SanCov edge and syscall noise must not preempt active semantic state bursts"
+        );
+        let res = s.finish();
+        assert_eq!(res.state_features, 2);
+        assert_eq!(res.cross_node_state_pairs, 1);
+        assert!(
+            res.corpus
+                .iter()
+                .any(|e| e.new_states.iter().any(|s| s.contains(" x "))),
+            "corpus entry should record discovered cross-node state pair: {:?}",
+            res.corpus
+        );
+        let digest = res.coverage_digest.expect("coverage digest");
+        assert_eq!(digest.state_hashes.len(), 2);
+        assert_eq!(digest.cross_node_state_pair_hashes.len(), 1);
+    }
+
+    #[test]
+    fn persisted_corpus_save_reload_rebases_drops_invalid_and_seeds_search() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-persisted-corpus-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let permissive_template = BranchConfig {
+            fault_window: 30_000_000..u64::MAX,
+            buggify_enabled: true,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 100_000,
+                heal_prob_ppm: 100_000,
+                clog_prob_ppm: 100_000,
+                pause_prob_ppm: 100_000,
+                crash_prob_ppm: 100_000,
+                restart_prob_ppm: 100_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..BranchConfig::default()
+        };
+
+        // Missing file loads cleanly as empty without dropping or failing.
+        let missing = dir.join("does-not-exist.json");
+        let empty =
+            PersistedCorpus::load_for_explore(&missing, 50_000_000, 2, &permissive_template, false);
+        assert!(empty.lineages.is_empty());
+        assert_eq!(empty.dropped, 0);
+
+        // Corrupt JSON and unsupported version drop cleanly without failing.
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, b"{not valid json").unwrap();
+        let corrupt_res =
+            PersistedCorpus::load_for_explore(&corrupt, 50_000_000, 2, &permissive_template, false);
+        assert!(corrupt_res.lineages.is_empty());
+        assert_eq!(corrupt_res.dropped, 1);
+
+        let future = dir.join("future.json");
+        std::fs::write(
+            &future,
+            serde_json::json!({
+                "format_version": 999,
+                "spec_name": "demo",
+                "base_cluster_id": "abc",
+                "root_ns": 50_000_000u64,
+                "node_count": 2,
+                "entries": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let future_res =
+            PersistedCorpus::load_for_explore(&future, 50_000_000, 2, &permissive_template, false);
+        assert!(future_res.lineages.is_empty());
+        assert_eq!(future_res.dropped, 1);
+
+        // Mixed valid + invalid lineages with a changed root_ns and changed
+        // base_cluster_id (binary/rootfs rebuild): deeper valid entries sort
+        // first and rebase onto current_root_ns (including absolute ClogNode
+        // deadlines), while invalid entries drop cleanly.
+        let step = |from_ns, seed, nemesis, faults: Vec<BranchFault>| LineageStep {
+            from_ns,
+            seed,
+            schedule: 1,
+            buggify: false,
+            nemesis,
+            force_buggify: Vec::new(),
+            faults,
+            delayed_faults: Vec::new(),
+        };
+        let mut clog_step = step(
+            45_000_000,
+            3,
+            true,
+            vec![
+                BranchFault::Crash { node: 1 },
+                BranchFault::ClogNode {
+                    node: 0,
+                    until_ns: 65_000_000,
+                },
+            ],
+        );
+        clog_step.delayed_faults.push((
+            10_000_000,
+            BranchFault::ClogNode {
+                node: 1,
+                until_ns: 80_000_000,
+            },
+        ));
+        let corpus = PersistedCorpus {
+            format_version: PERSISTED_CORPUS_VERSION,
+            spec_name: "demo".into(),
+            base_cluster_id: "old-binary-id".into(),
+            root_ns: 20_000_000,
+            node_count: 3,
+            buggify_sites: vec![0x1111, 0x2222],
+            entries: vec![
+                PersistedCorpusEntry {
+                    lineage: vec![step(20_000_000, 1, false, vec![])],
+                    depth: 0,
+                    features: 5,
+                    new_features: 5,
+                    feature_hashes: vec![1, 2],
+                    buggify_sites: vec![0x1111],
+                    end_ns: 100_000_000,
+                },
+                PersistedCorpusEntry {
+                    lineage: vec![step(20_000_000, 2, true, vec![]), clog_step],
+                    depth: 1,
+                    features: 12,
+                    new_features: 7,
+                    feature_hashes: vec![3, 4],
+                    buggify_sites: vec![0x2222],
+                    end_ns: 100_000_000,
+                },
+                // Invalid for a 2-node cluster: references node 2.
+                PersistedCorpusEntry {
+                    lineage: vec![step(20_000_000, 4, true, vec![BranchFault::Pause { node: 2 }])],
+                    depth: 2,
+                    features: 20,
+                    new_features: 10,
+                    feature_hashes: vec![5],
+                    buggify_sites: Vec::new(),
+                    end_ns: 100_000_000,
+                },
+                // Invalid: non-monotonic timestamps.
+                PersistedCorpusEntry {
+                    lineage: vec![
+                        step(50_000_000, 5, false, vec![]),
+                        step(30_000_000, 6, false, vec![]),
+                    ],
+                    depth: 1,
+                    features: 8,
+                    new_features: 2,
+                    feature_hashes: vec![6],
+                    buggify_sites: Vec::new(),
+                    end_ns: 100_000_000,
+                },
+            ],
+        };
+        let corpus_path = dir.join("corpus.json");
+        corpus.write_atomic(&corpus_path).unwrap();
+        let reloaded = PersistedCorpus::load(&corpus_path).unwrap();
+        assert_eq!(reloaded, corpus);
+
+        let loaded = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            50_000_000,
+            2,
+            &permissive_template,
+            false,
+        );
+        assert_eq!(loaded.dropped, 2);
+        assert_eq!(loaded.lineages.len(), 2);
+        // Deepest entry comes first and rebases from 20ms/45ms to 50ms/75ms,
+        // shifting immediate ClogNode (65ms -> 95ms) and delayed ClogNode
+        // (fires at 75+10=85ms, until 80ms+30ms=110ms).
+        assert_eq!(loaded.lineages[0].len(), 2);
+        assert_eq!(loaded.lineages[0][0].from_ns, 50_000_000);
+        assert_eq!(loaded.lineages[0][1].from_ns, 75_000_000);
+        assert_eq!(
+            loaded.lineages[0][1].faults[1],
+            BranchFault::ClogNode {
+                node: 0,
+                until_ns: 95_000_000,
+            }
+        );
+        assert_eq!(
+            loaded.lineages[0][1].delayed_faults[0],
+            (
+                10_000_000,
+                BranchFault::ClogNode {
+                    node: 1,
+                    until_ns: 110_000_000,
+                }
+            )
+        );
+        assert_eq!(loaded.lineages[1].len(), 1);
+        assert_eq!(loaded.lineages[1][0].from_ns, 50_000_000);
+
+        // Moving root earlier (20ms -> 10ms) shifts deadlines earlier equally.
+        let earlier = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            10_000_000,
+            2,
+            &permissive_template,
+            false,
+        );
+        assert_eq!(earlier.lineages[0][1].from_ns, 35_000_000);
+        assert_eq!(
+            earlier.lineages[0][1].faults[1],
+            BranchFault::ClogNode {
+                node: 0,
+                until_ns: 55_000_000,
+            }
+        );
+
+        // Policy & quiescence enforcement (#8266, #8267):
+        // - Without nemesis, the nemesis/crash/clog lineage is rejected.
+        let strict_template = BranchConfig {
+            fault_window: 50_000_000..100_000_000,
+            buggify_enabled: false,
+            nemesis: None,
+            ..BranchConfig::default()
+        };
+        let strict = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            50_000_000,
+            2,
+            &strict_template,
+            false,
+        );
+        assert_eq!(strict.lineages.len(), 1);
+        assert_eq!(strict.dropped, 3);
+
+        // - With quiesce at 100ms, the delayed clog until 110ms is rejected.
+        let mut quiesce_template = permissive_template.clone();
+        quiesce_template.fault_window = 50_000_000..100_000_000;
+        let quiesced = PersistedCorpus::load_for_explore(
+            &corpus_path,
+            50_000_000,
+            2,
+            &quiesce_template,
+            false,
+        );
+        assert_eq!(quiesced.lineages.len(), 1);
+        assert_eq!(quiesced.dropped, 3);
+
+        // - Rejects BUGGIFY step when buggify_enabled=false, SetEdgePause when
+        //   edge_pause_adaptive=false, and ineligible (driver) node targets.
+        let buggify_step = vec![LineageStep {
+            from_ns: 20_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: true,
+            nemesis: false,
+            force_buggify: vec![(42, true)],
+            faults: Vec::new(),
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage(&buggify_step, 20_000_000, 20_000_000, 2, &strict_template, false)
+                .is_none()
+        );
+        let ep_step = vec![LineageStep {
+            from_ns: 20_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::SetEdgePause {
+                ppm: 25_000,
+                adaptive: true,
+            }],
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage(&ep_step, 20_000_000, 20_000_000, 2, &permissive_template, false)
+                .is_none()
+        );
+        assert!(
+            normalize_seed_lineage(&ep_step, 20_000_000, 20_000_000, 2, &permissive_template, true)
+                .is_some()
+        );
+        // Reject SetEdgePause with adaptive=false even when adaptive mode is on (#8284).
+        let ep_uniform_step = vec![LineageStep {
+            from_ns: 20_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::SetEdgePause {
+                ppm: 1_000_000,
+                adaptive: false,
+            }],
+            delayed_faults: Vec::new(),
+        }];
+        assert!(
+            normalize_seed_lineage(
+                &ep_uniform_step,
+                20_000_000,
+                20_000_000,
+                2,
+                &permissive_template,
+                true
+            )
+            .is_none()
+        );
+        // Reject Restart when restart_prob_ppm == 0 even if crash_prob_ppm > 0 (#8284).
+        let mut crash_only = permissive_template.clone();
+        crash_only.nemesis.as_mut().unwrap().restart_prob_ppm = 0;
+        let restart_step = vec![step(
+            20_000_000,
+            1,
+            true,
+            vec![BranchFault::Restart { node: 0 }],
+        )];
+        assert!(
+            normalize_seed_lineage(&restart_step, 20_000_000, 20_000_000, 2, &crash_only, false)
+                .is_none()
+        );
+        let mut driver_template = permissive_template.clone();
+        driver_template.nemesis.as_mut().unwrap().eligible_nodes = vec![0];
+        let hit_driver = vec![step(
+            20_000_000,
+            1,
+            true,
+            vec![BranchFault::Crash { node: 1 }],
+        )];
+        assert!(
+            normalize_seed_lineage(&hit_driver, 20_000_000, 20_000_000, 2, &driver_template, false)
+                .is_none()
+        );
+        // Reject delayed Crash followed by a step that turns nemesis off (#8289).
+        let mut delayed_crash_step = step(20_000_000, 1, true, vec![BranchFault::Crash { node: 0 }]);
+        delayed_crash_step
+            .delayed_faults
+            .push((20_000_000, BranchFault::Crash { node: 1 }));
+        let disable_nemesis_step = step(25_000_000, 2, false, vec![]);
+        assert!(
+            normalize_seed_lineage(
+                &[delayed_crash_step.clone(), disable_nemesis_step],
+                20_000_000,
+                20_000_000,
+                2,
+                &permissive_template,
+                false,
+            )
+            .is_none()
+        );
+        let keep_nemesis_step = step(25_000_000, 2, true, vec![]);
+        assert!(
+            normalize_seed_lineage(
+                &[delayed_crash_step, keep_nemesis_step],
+                20_000_000,
+                20_000_000,
+                2,
+                &permissive_template,
+                false,
+            )
+            .is_some()
+        );
+
+        // `filter_branch_for_quiesce` drops delayed faults crossing
+        // `fault_window.end` at actual pause time without changing VMM
+        // `ApplyBranch` replay semantics (#8288).
+        let branch_with_delayed = BranchConfig {
+            fault_window: 0..900_000_000,
+            faults: vec![FaultKind::ClogNode {
+                node: 0,
+                until_ns: 950_000_000,
+                mode: ClogMode::All,
+            }],
+            delayed_faults: vec![
+                (20_000_000, FaultKind::Heal),
+                (10_000_000, FaultKind::Pause { node: 0 }),
+            ],
+            ..BranchConfig::default()
+        };
+        let filtered = filter_branch_for_quiesce(&branch_with_delayed, 880_000_000);
+        assert_eq!(
+            filtered.faults,
+            vec![FaultKind::ClogNode {
+                node: 0,
+                until_ns: 900_000_000,
+                mode: ClogMode::All,
+            }]
+        );
+        assert_eq!(
+            filtered.delayed_faults,
+            vec![(10_000_000, FaultKind::Pause { node: 0 })]
+        );
+        let past_quiesce = filter_branch_for_quiesce(&branch_with_delayed, 900_000_000);
+        assert!(past_quiesce.faults.is_empty());
+        assert!(past_quiesce.delayed_faults.is_empty());
+
+        // Live Search:
+        // - Flat mode ignores seed_lineages and runs fresh roots only (#8269).
+        let mut flat_cfg = config(ExploreMode::Flat);
+        flat_cfg.max_branches = 2;
+        flat_cfg.seed_lineages = loaded.lineages.clone();
+        let mut flat_s = Search::new(&flat_cfg, 50_000_000, 1, 2);
+        let fj0 = flat_s.next_job().expect("flat job");
+        assert!(!fj0.is_seed);
+        assert_eq!(fj0.lineage.len(), 1);
+        assert_eq!(fj0.lineage[0].seed, flat_cfg.base_seed + 1);
+
+        // - Fresh root generation skips (seed, schedule) pairs already reserved
+        //   by imported seeds even while those seeds are in flight (#8282).
+        let mut dup_cfg = config(ExploreMode::Guided);
+        dup_cfg.base_seed = 9;
+        dup_cfg.max_branches = 2;
+        dup_cfg.seed_lineages = vec![vec![step(50_000_000, 10, false, vec![])]];
+        let mut dup_s = Search::new(&dup_cfg, 50_000_000, 2, 2);
+        let d0 = dup_s.next_job().expect("seed in flight");
+        assert!(d0.is_seed);
+        assert_eq!((d0.lineage[0].seed, d0.lineage[0].schedule), (10, 1));
+        let d1 = dup_s.next_job().expect("fresh sibling while seed in flight");
+        assert!(!d1.is_seed);
+        assert_ne!((d1.lineage[0].seed, d1.lineage[0].schedule), (10, 1));
+        assert_eq!((d1.lineage[0].seed, d1.lineage[0].schedule), (11, 2));
+
+        // - Guided mode interleaves seeds and new forks once the corpus is
+        //   non-empty (#8283), truncates unexecuted seed suffix (#8268), keeps
+        //   operational worker errors visible (#8272), and forks from the
+        //   seeded frontier without repeating unreachable timestamps.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 4;
+        cfg.seed_lineages = loaded.lineages;
+        cfg.seed_dropped = loaded.dropped;
+        let mut s = Search::new(&cfg, 50_000_000, 4, 2);
+
+        // Seed 0 has 2 steps (50ms, 75ms), but the rebuilt guest completed at
+        // 60ms after only executing step 0 (`executed_steps = Some(1)`).
+        let j_seed0 = s.next_job().expect("deepest seed first");
+        assert!(j_seed0.is_seed);
+        assert_eq!(j_seed0.lineage.len(), 2);
+        let mut partial = result(&[(feature(1), 55_000_000)], 60_000_000);
+        partial.executed_steps = Some(1);
+        let out0 = s.take(j_seed0, partial);
+        assert_eq!(out0.lineage.len(), 1, "unexecuted suffix must be truncated");
+        assert_eq!(out0.depth, 0);
+        assert_eq!(s.corpus[0].report.lineage.len(), 1);
+
+        // Next job (dispatched=1, corpus non-empty) immediately interleaves a
+        // fresh fork from the seeded entry at <= 60ms (never 75ms!).
+        let j_fork = s.next_job().expect("interleaved fork from seeded frontier");
+        assert!(!j_fork.is_seed);
+        assert_eq!(j_fork.parent, Some(0));
+        assert!(
+            j_fork.lineage.last().unwrap().from_ns <= 60_000_000,
+            "fork must not inherit unexecuted 75ms step: {:?}",
+            j_fork.lineage
+        );
+        s.take(j_fork, result(&[(feature(2), 58_000_000)], 60_000_000));
+
+        // Next job (dispatched=2, even) drains seed 1; operational worker error
+        // stays visible (not silently dropped).
+        let j_seed1 = s.next_job().expect("second seed");
+        assert!(j_seed1.is_seed);
+        let err_out = s.take_error(j_seed1, "coverage read I/O failure".into());
+        assert!(err_out.error.is_some());
+
+        let res = s.finish();
+        assert_eq!(res.corpus_loaded, 1);
+        assert_eq!(res.corpus_dropped, 2);
+        assert_eq!(res.outcomes.iter().filter(|o| o.error.is_some()).count(), 1);
+        assert_eq!(res.persisted_entries.len(), 2);
+
+        // Minimization keeps only the verified executed prefix when a candidate
+        // reproduces the failure before reaching a later step (#8285).
+        let fail_steps = vec![
+            step(50_000_000, 1, true, vec![BranchFault::Crash { node: 0 }]),
+            step(75_000_000, 2, true, vec![BranchFault::Pause { node: 1 }]),
+        ];
+        let fail_outcome = BranchOutcome {
+            seed: 2,
+            schedule: 1,
+            passed: false,
+            stop: ClusterStop::Completed,
+            cluster_ns: 60_000_000,
+            cluster_step: 5,
+            wall_ms: 1,
+            rewind_us: 1,
+            pages_rewritten: 0,
+            failure_reasons: vec!["node n0: assert failed".into()],
+            depth: 1,
+            lineage: fail_steps.clone(),
+            features: 0,
+            new_features: 0,
+            corpus_entry: None,
+            at_ms: 1,
+            budget_cutoff: false,
+            error: None,
+            max_probes: BTreeMap::new(),
+        };
+        let min_summary = minimize_lineage_with_progress(
+            50_000_000,
+            &fail_outcome,
+            16,
+            None,
+            Instant::now(),
+            0,
+            &mut |_| {},
+            &mut |batch| {
+                let outcomes = batch
+                    .iter()
+                    .map(|cand| {
+                        // Only candidates keeping step 0 without its Crash fault
+                        // fail early after executing just step 0 (before step 1).
+                        if cand.len() == 2 && cand[0].faults.is_empty() {
+                            let mut o = fail_outcome.clone();
+                            apply_executed_lineage(&mut o, cand, Some(1));
+                            o.seed = cand[0].seed;
+                            Some(o)
+                        } else {
+                            Some(result(&[], 100_000_000).outcome)
+                        }
+                    })
+                    .collect();
+                BatchEval {
+                    outcomes,
+                    transport_error: None,
+                }
+            },
+        );
+        assert_eq!(min_summary.outcome.lineage.len(), 1);
+        assert_eq!(min_summary.outcome.depth, 0);
+        assert_eq!(min_summary.outcome.seed, 1);
+
+        // Shard distribution & budget reservation (#8278):
+        let eight_seeds: Vec<Vec<LineageStep>> = (0..8u64)
+            .map(|i| vec![step(50_000_000, 100 + i, false, vec![])])
+            .collect();
+        let mut seen_across_shards = HashSet::new();
+        for idx in 0..4 {
+            let sh = ExploreShard::new(idx, 4).unwrap();
+            let picked = select_seeds_for_shard(eight_seeds.clone(), Some(sh), 8);
+            assert_eq!(picked.len(), 2, "each of 4 shards gets 2 distinct seeds");
+            for lin in picked {
+                assert!(seen_across_shards.insert(lin[0].seed));
+            }
+        }
+        assert_eq!(seen_across_shards.len(), 8);
+        // Budget reservation caps seeds to `max_branches / 2` so new mutations
+        // always run.
+        let capped = select_seeds_for_shard(eight_seeds, None, 6);
+        assert_eq!(capped.len(), 3);
+
+        // Bucket-sensitive persisted `feature_hashes` (#8279):
+        let f_b1 = Feature {
+            node: 0,
+            point: Point::Probe(7),
+            bucket: 1,
+        };
+        let f_b2 = Feature {
+            node: 0,
+            point: Point::Probe(7),
+            bucket: 2,
+        };
+        assert_ne!(hash_feature_u64(f_b1), hash_feature_u64(f_b2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_outcome_max_probes_ipc_backcompat_and_sum_aggregation() {
+        // 1. Per-branch extraction takes max across nodes and formats nameless hashes.
+        let h_ops = falsim_vmm::coverage::max_hash(b"chaos_ops_completed");
+        let h_anon = 0xabcd_0000_0000_0001u64;
+        let extracted = extract_branch_max_probes(
+            &[
+                (0, h_ops, 42, 10_000_000),
+                (1, h_ops, 85, 20_000_000),
+                (0, h_anon, 7, 15_000_000),
+            ],
+            &[(h_ops, "chaos_ops_completed".into())],
+        );
+        assert_eq!(extracted.get("chaos_ops_completed"), Some(&85));
+        assert_eq!(extracted.get("#abcd000000000001"), Some(&7));
+
+        // 2. Bincode worker IPC round-trip with populated `max_probes`.
+        let mut r = result(&[(feature(1), 10)], 100);
+        r.outcome.max_probes = extracted.clone();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &ExploreResp::Run(Box::new(Ok(r)))).unwrap();
+        let mut cursor = wire.as_slice();
+        let decoded = read_frame::<_, ExploreResp>(&mut cursor)
+            .unwrap()
+            .expect("frame");
+        let ExploreResp::Run(boxed) = decoded else {
+            panic!("expected Run");
+        };
+        let Ok(decoded_run) = *boxed else {
+            panic!("expected Ok(RunResult)");
+        };
+        assert_eq!(decoded_run.outcome.max_probes, extracted);
+
+        // 3. Backwards-compatible JSON decode when legacy BranchOutcome omits `max_probes`.
+        let mut val = serde_json::to_value(&decoded_run.outcome).unwrap();
+        val.as_object_mut().unwrap().remove("max_probes");
+        let legacy: BranchOutcome = serde_json::from_value(val).unwrap();
+        assert!(legacy.max_probes.is_empty());
+
+        // 4. `Search::finish()` sums per-branch `max_probes` into `max_probes_sum`.
+        let mut cfg = config(ExploreMode::Flat);
+        cfg.max_branches = 3;
+        let mut s = Search::new(&cfg, 0, 1, 1);
+        for val in [30u64, 50, 40] {
+            let job = s.next_job().expect("job");
+            let mut rr = result(&[], 100);
+            rr.outcome
+                .max_probes
+                .insert("chaos_ops_completed".into(), val);
+            rr.coverage
+                .max_values
+                .push((0, h_ops, val, 50_000_000));
+            rr.coverage
+                .names
+                .push((h_ops, "chaos_ops_completed".into()));
+            s.take(job, rr);
+        }
+        let res = s.finish();
+        assert_eq!(res.max_probes.get("chaos_ops_completed"), Some(&50));
+        assert_eq!(res.max_probes_sum.get("chaos_ops_completed"), Some(&120));
+        let summed: u64 = res
+            .outcomes
+            .iter()
+            .filter_map(|o| o.max_probes.get("chaos_ops_completed").copied())
+            .sum();
+        assert_eq!(summed, 120);
+    }
+
+    #[test]
+    fn fast_sancov_sampler_cow_and_afl_buckets_match_reference_across_reboots_and_wraparound() {
+        // Exercise `Sampler::sample_module_edges` across fork CoW cloning,
+        // repeated samples with zero delta, counter increments, wraparound to
+        // 0, and post-reboot carry folding in both `Presence` and `Afl` modes.
+        for mode in [EdgeBuckets::Presence, EdgeBuckets::Afl] {
+            let mut root_sampler = Sampler::new(mode, Vec::new());
+            let mut counters = vec![0u8; 4096];
+            counters[0] = 1;
+            counters[63] = 2;
+            counters[64] = 4;
+            counters[1024] = 255;
+            root_sampler.sample_module_edges(0, 1, 0xaa, &counters, None, 10_000_000);
+
+            // Fork clones `Arc<ModuleEdgeState>` without copying vectors.
+            let mut fork_sampler = root_sampler.clone();
+            assert_eq!(Arc::strong_count(&fork_sampler.edge_modules[&(0, 0xaa)]), 2);
+            let ptr_before = Arc::as_ptr(&fork_sampler.edge_modules[&(0, 0xaa)]);
+
+            // A sample with zero new edges must NOT trigger `Arc::make_mut`!
+            fork_sampler.sample_module_edges(0, 1, 0xaa, &counters, None, 20_000_000);
+            assert_eq!(
+                Arc::as_ptr(&fork_sampler.edge_modules[&(0, 0xaa)]),
+                ptr_before,
+                "zero-delta sample on shared fork sampler must not copy ModuleEdgeState"
+            );
+
+            // Mutate counters on the child fork: increment idx 63 (2 -> 5,
+            // enters bucket 8), wrap idx 1024 (255 -> 0), hit new idx 2000.
+            let mut child_counters = counters.clone();
+            child_counters[63] = 5;
+            child_counters[1024] = 0;
+            child_counters[2000] = 17;
+            fork_sampler.sample_module_edges(0, 1, 0xaa, &child_counters, None, 30_000_000);
+
+            // Root sampler must remain completely unmodified by child's CoW copy.
+            let root_st = &root_sampler.edge_modules[&(0, 0xaa)];
+            let child_st = &fork_sampler.edge_modules[&(0, 0xaa)];
+            assert_ne!(Arc::as_ptr(root_st), Arc::as_ptr(child_st));
+            assert_eq!(root_st.seen[2000], 0);
+            assert_ne!(child_st.seen[2000], 0);
+
+            match mode {
+                EdgeBuckets::Presence => {
+                    assert_eq!(
+                        child_st.presence_hits,
+                        vec![
+                            (0, 10_000_000),
+                            (63, 10_000_000),
+                            (64, 10_000_000),
+                            (1024, 10_000_000),
+                            (2000, 30_000_000),
+                        ]
+                    );
+                }
+                EdgeBuckets::Afl => {
+                    assert!(child_st.afl_hits.contains(&(63, crate::coverage::bucket(2), 10_000_000)));
+                    assert!(child_st.afl_hits.contains(&(63, crate::coverage::bucket(5), 30_000_000)));
+                    assert!(child_st.afl_hits.contains(&(2000, crate::coverage::bucket(17), 30_000_000)));
+                }
+            }
+
+            // Simulate node crash + reboot (`vm_gen` 1 -> 2) with carry.
+            let mut carry = Coverage::default();
+            carry.edges.insert(0xaa, child_counters.clone());
+            // Refolding identical carry on a shared fork sampler (as happens
+            // when rewind increments `carry_gen`) must NOT trigger `Arc::make_mut`
+            // in either Presence or Afl mode (#8276).
+            let mut carry_shared = fork_sampler.clone();
+            let carry_ptr = Arc::as_ptr(&carry_shared.edge_modules[&(0, 0xaa)]);
+            assert_eq!(Arc::strong_count(&carry_shared.edge_modules[&(0, 0xaa)]), 2);
+            carry_shared.fold_carry(0, &carry, 35_000_000);
+            assert_eq!(
+                Arc::as_ptr(&carry_shared.edge_modules[&(0, 0xaa)]),
+                carry_ptr,
+                "unchanged carry fold on shared fork sampler must not copy ModuleEdgeState"
+            );
+            drop(carry_shared);
+
+            fork_sampler.fold_carry(0, &carry, 40_000_000);
+            let mut post_reboot = vec![0u8; 4096];
+            // Same live counter value `1` on idx 0 after reboot adds to carry `1` -> total `2`!
+            post_reboot[0] = 1;
+            fork_sampler.sample_module_edges(
+                0,
+                2,
+                0xaa,
+                &post_reboot,
+                (mode == EdgeBuckets::Afl).then_some(child_counters.as_slice()),
+                50_000_000,
+            );
+            if mode == EdgeBuckets::Afl {
+                assert!(
+                    fork_sampler.edge_modules[&(0, 0xaa)]
+                        .afl_hits
+                        .contains(&(0, crate::coverage::bucket(2), 50_000_000)),
+                    "post-reboot counter + carry must trigger new AFL bucket even when raw counter equals pre-reboot value"
+                );
+            }
+        }
     }
 }

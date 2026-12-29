@@ -213,6 +213,78 @@ class CovTest(unittest.TestCase):
         self.assertTrue(cov._tried)
         self.assertIsNone(cov._region)
 
+    def test_state_tag_and_clear_write_per_slot_active_bytes_and_values(self) -> None:
+        m = booted_region()
+        self.use(m)
+        # Simulate another process setting slot 2 concurrently; updating slot 0
+        # and slot 5 in Python must never touch slot 2's active byte.
+        m[cov.STATE_ACTIVE_OFFSET + 2] = 1
+        struct.pack_into("<Q", m, cov.STATE_SLOTS_OFFSET + 2 * 8, 0x1234)
+
+        cov.state_tag(0, 0)
+        cov.state_tag(5, 0xCAFEBABE)
+        cov.state_tag(-1, 1)
+        cov.state_tag(cov.STATE_SLOTS, 1)
+
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 0], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 2], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 5], 1)
+        self.assertEqual(
+            struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 0 * 8)[0], 0
+        )
+        self.assertEqual(
+            struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 5 * 8)[0], 0xCAFEBABE
+        )
+
+        # Clearing slot 5 deactivates only slot 5 without clobbering slot 2 or
+        # writing an invented 0 into slot 5's payload.
+        cov.state_clear(5)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 0], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 2], 1)
+        self.assertEqual(m[cov.STATE_ACTIVE_OFFSET + 5], 0)
+        self.assertEqual(
+            struct.unpack_from("<Q", m, cov.STATE_SLOTS_OFFSET + 5 * 8)[0], 0xCAFEBABE
+        )
+
+    def test_state_tag_repeated_overwrite_never_publishes_transient_zero(self) -> None:
+        if not hasattr(os, "fork"):
+            self.skipTest("requires os.fork")
+        import ctypes
+
+        m = mmap.mmap(-1, cov.CONTROL_LEN, flags=mmap.MAP_SHARED)
+        struct.pack_into("<II", m, 0, cov.MAGIC, cov.VERSION)
+        self.use(m)
+
+        val_a = 0x0123456789ABCDEF
+        val_b = 0xFEDCBA9876543210
+        cov.state_tag(0, val_a)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                for i in range(50_000):
+                    cov.state_tag(0, val_a if (i & 1) == 0 else val_b)
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+
+        bad = []
+        slot_word = ctypes.c_uint64.from_buffer(m, cov.STATE_SLOTS_OFFSET)
+        try:
+            while True:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+                if m[cov.STATE_ACTIVE_OFFSET] != 0:
+                    seen = slot_word.value
+                    if seen not in (val_a, val_b):
+                        bad.append(seen)
+                        break
+                if wpid == pid:
+                    self.assertEqual(status, 0)
+                    break
+        finally:
+            del slot_word
+        self.assertEqual(bad, [], f"observed torn/zero state during overwrite: {bad!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

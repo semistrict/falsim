@@ -106,6 +106,8 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -983,7 +985,10 @@ fn the_binary_names_its_sites() {
     let mut expect: Vec<(u8, String)> = ["loop", "phase-a", "phase-b", "phase-c", "seven"]
         .iter()
         .map(|n| (coverage::KIND_PROBE, n.to_string()))
-        .chain([(coverage::KIND_MAX, "loop".to_string())])
+        .chain([
+            (coverage::KIND_MAX, "loop".to_string()),
+            (coverage::KIND_MAX, "ops_done".to_string()),
+        ])
         .chain((0..16).map(|i| (coverage::KIND_BUGGIFY, format!("site-{i}"))))
         .collect();
     expect.sort();

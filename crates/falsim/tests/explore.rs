@@ -99,6 +99,8 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
             ip: Some("10.0.0.1".into()),
@@ -285,6 +287,8 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             mk_node("n1", "10.0.0.1", "driver"),
             mk_node("n2", "10.0.0.2", "driver"),
@@ -425,4 +429,209 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         "cold-root guided forks should branch at sampled non-zero timestamps: {:?}",
         cold_a.corpus
     );
+}
+
+/// End-to-end KVM test covering zero-exit semantic state tags (`FALSIM_STATE_TAG`),
+/// cross-node state pairs, per-branch `BranchOutcome.max_probes` + `max_probes_sum`,
+/// and persistent corpus save/reload (`--corpus-out` -> `--corpus-in`, including
+/// graceful re-evaluation when cluster ID / warm-ms / invalid entries change).
+#[test]
+fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("root-state-corpus");
+    build_cov_probes(&root.0);
+    let home_dir = TempDir::new("home-state-corpus");
+    let home_path = home_dir.0.join("home");
+    fs::create_dir_all(&home_path).expect("create home dir");
+
+    let mk_node = |name: &str, ip: &str, arg: &str| NodeSpecFile {
+        name: name.into(),
+        ip: Some(ip.into()),
+        root: Some(root.0.clone()),
+        root_hash: None,
+        image: None,
+        build: None,
+        packages: Vec::new(),
+        entrypoint: None,
+        cwd: None,
+        command: vec!["/cov_probes".into(), "state-tags".into(), arg.into()],
+        env: Vec::new(),
+        uid: None,
+        gid: None,
+        mem_mib: Some(128),
+        cores: Some(1),
+        clock_skew_ms: 0,
+        clock_drift_ppm: 0,
+        role: Some("driver".into()),
+        zone: None,
+        rack: None,
+        dc: None,
+        display: false,
+        display_width: None,
+        display_height: None,
+        disk_mib: None,
+        disk_image: None,
+        disk_mount: None,
+        nested_kvm: false,
+        files: Vec::new(),
+        aliases: Vec::new(),
+        extra_hosts: Vec::new(),
+    };
+
+    let corpus_path = home_dir.0.join("corpus.json");
+    let spec = ClusterSpecFile {
+        name: "state-corpus-test".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(5_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: None,
+            latency_us: Some(1_000),
+            jitter_ms: None,
+            jitter_us: None,
+            drop_ppm: None,
+            duplicate_ppm: None,
+            links: Vec::new(),
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![
+            mk_node("n0", "10.0.0.1", "1"),
+            mk_node("n1", "10.0.0.2", "2"),
+        ],
+    };
+    let spec_path = home_dir.0.join("cluster.json");
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
+
+    // 1. Run with `--corpus-out` and verify semantic state tags, cross-node
+    //    state pairs, and per-branch `max_probes` + `max_probes_sum`.
+    let out1 = Command::new(env!("CARGO_BIN_EXE_falsim"))
+        .env("FALSIM_HOME", &home_path)
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "guided",
+            "--warm-ms",
+            "5",
+            "--sample-ms",
+            "10",
+            "--branches",
+            "4",
+            "--jobs",
+            "1",
+            "--seed",
+            "11",
+            "--corpus-out",
+            corpus_path.to_str().unwrap(),
+            "--json",
+        ])
+        .arg(&spec_path)
+        .output()
+        .expect("run explore with --corpus-out");
+    assert!(
+        out1.status.success(),
+        "explore run 1 failed: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let rep1: ExploreReport = serde_json::from_slice(&out1.stdout).expect("parse rep1");
+    assert!(
+        rep1.state_features >= 4,
+        "expected >= 4 per-node semantic state values (2 phases x 2 nodes), got {rep1:?}"
+    );
+    assert!(
+        rep1.cross_node_state_pairs >= 1,
+        "expected >= 1 simultaneous cross-node semantic state pair, got {rep1:?}"
+    );
+    assert_eq!(rep1.outcomes.len(), 4);
+    let mut sum_ops = 0u64;
+    for o in &rep1.outcomes {
+        let ops = o
+            .max_probes
+            .get("ops_done")
+            .copied()
+            .expect("each branch outcome must report per-branch max_probes");
+        assert_eq!(ops, 14, "max(1+12, 2+12) = 14 per branch");
+        sum_ops += ops;
+    }
+    assert_eq!(rep1.max_probes.get("ops_done"), Some(&14));
+    assert_eq!(rep1.max_probes_sum.get("ops_done"), Some(&sum_ops));
+    assert!(corpus_path.is_file(), "--corpus-out must write corpus.json");
+
+    // 2. Mutate saved corpus to simulate binary/rootfs change + inject one
+    //    invalid out-of-range-node lineage, then reload via `--corpus-in`.
+    let mut persisted =
+        falsim_core::explore::PersistedCorpus::load(&corpus_path).expect("load persisted corpus");
+    assert!(!persisted.entries.is_empty());
+    persisted.base_cluster_id = "stale-binary-id".into();
+    persisted.entries.push(falsim_core::explore::PersistedCorpusEntry {
+        lineage: vec![falsim_core::explore::LineageStep {
+            from_ns: persisted.root_ns,
+            seed: 999,
+            schedule: 999,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: vec![falsim_core::explore::BranchFault::Crash { node: 9 }],
+            delayed_faults: Vec::new(),
+        }],
+        depth: 5,
+        features: 99,
+        new_features: 99,
+        feature_hashes: vec![1],
+        buggify_sites: Vec::new(),
+        end_ns: 100_000_000,
+    });
+    let stale_corpus_path = home_dir.0.join("stale_corpus.json");
+    persisted
+        .write_atomic(&stale_corpus_path)
+        .expect("write stale corpus");
+
+    let out2 = Command::new(env!("CARGO_BIN_EXE_falsim"))
+        .env("FALSIM_HOME", &home_path)
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "guided",
+            "--warm-ms",
+            "8",
+            "--sample-ms",
+            "10",
+            "--branches",
+            "4",
+            "--jobs",
+            "1",
+            "--seed",
+            "22",
+            "--corpus-in",
+            stale_corpus_path.to_str().unwrap(),
+            "--json",
+        ])
+        .arg(&spec_path)
+        .output()
+        .expect("run explore with --corpus-in");
+    assert!(
+        out2.status.success(),
+        "explore run 2 with stale corpus failed: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let rep2: ExploreReport = serde_json::from_slice(&out2.stdout).expect("parse rep2");
+    assert!(
+        rep2.corpus_loaded >= 1,
+        "valid lineages must be revalidated and seeded: {rep2:?}"
+    );
+    assert_eq!(
+        rep2.corpus_dropped, 1,
+        "out-of-range node lineage must be cleanly dropped without failing the run"
+    );
+    assert_eq!(rep2.errors, 0);
 }

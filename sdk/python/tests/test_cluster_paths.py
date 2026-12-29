@@ -86,6 +86,8 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         sancov: str = "all",
         sancov_nodes=None,
         warm_cache: bool = True,
+        corpus_in=None,
+        corpus_out=None,
     ):
         captured = {}
 
@@ -115,6 +117,8 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sancov=sancov,
                 sancov_nodes=sancov_nodes,
                 warm_cache=warm_cache,
+                corpus_in=corpus_in,
+                corpus_out=corpus_out,
             )
         )
         return captured["params"]
@@ -187,6 +191,30 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
         disabled_params = self._run_explore_capture(True, None, warm_cache=False)
         self.assertFalse(disabled_params["warm_cache"])
+
+    def test_explore_corpus_in_and_out_host_path_resolution(self) -> None:
+        cwd = os.getcwd()
+        local_params = self._run_explore_capture(
+            True,
+            None,
+            corpus_in="state/corpus_in.json",
+            corpus_out=Path("state/corpus_out.json"),
+        )
+        self.assertEqual(
+            local_params["corpus_in"], os.path.join(cwd, "state/corpus_in.json")
+        )
+        self.assertEqual(
+            local_params["corpus_out"], os.path.join(cwd, "state/corpus_out.json")
+        )
+
+        remote_params = self._run_explore_capture(
+            False,
+            None,
+            corpus_in="state/corpus_in.json",
+            corpus_out=Path("/abs/corpus_out.json"),
+        )
+        self.assertEqual(remote_params["corpus_in"], "state/corpus_in.json")
+        self.assertEqual(remote_params["corpus_out"], "/abs/corpus_out.json")
 
     def test_oci_image_and_compose_host_path_resolution(self) -> None:
         cwd = os.getcwd()
@@ -371,6 +399,45 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 c.add_node("bad_prefix", build=".", image="oci-archive:./x.tar")
             with self.assertRaises(ValueError):
                 c.add_node("bad_empty", build="")
+
+    def test_hotbed_backend_rejects_corpus_options_and_spec_defaults(self) -> None:
+        import tempfile
+
+        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
+        c._seed = 0
+        c._epoch = None
+        c._nodes = [{"name": "n0", "role": "service", "command": ["/bin/true"]}]
+        c.name = "demo"
+        c._mem_mib = 128
+        c._cores = 1
+        c._stop_when = "all"
+        c._max_virtual_ms = 1000
+        c._network = {}
+        c._links = []
+        c._packages = []
+        c._slice_us = None
+        c._faults = []
+        c._nemesis = None
+
+        with self.assertRaises(self.cluster_mod.ClusterError):
+            asyncio.run(c.explore(backend="hotbed", corpus_in="in.json"))
+        with self.assertRaises(self.cluster_mod.ClusterError):
+            asyncio.run(c.explore(backend="hotbed", corpus_out="out.json"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "name": "demo",
+                        "corpus_in": "prior.json",
+                        "nodes": [{"name": "n0", "command": ["/bin/true"]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(self.cluster_mod.ClusterError):
+                asyncio.run(c.explore(spec_path=spec_path, backend="hotbed"))
 
 
 if __name__ == "__main__":

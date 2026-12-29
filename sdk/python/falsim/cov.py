@@ -31,6 +31,7 @@ Pure Python standard library, for guests with nothing else installed.
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import mmap
 import os
@@ -54,6 +55,9 @@ SITES_FULL = 36
 NAMES_FULL = 40
 NOW_NS = 72
 EVENTS_USED = 80
+STATE_SLOTS = 32
+STATE_ACTIVE_OFFSET = 128
+STATE_SLOTS_OFFSET = 160
 EVENTS_OFFSET = 0x10000
 EVENT_SIZE = 24
 EVENTS = 4096
@@ -334,6 +338,34 @@ def probe_min(name: str, value: int) -> None:
     No exit."""
     val = max(0, min(int(value), _MASK))
     probe_max(name, _MASK - val)
+
+
+def state_tag(slot: int, value: int) -> None:
+    """Tags semantic state `slot` (0..STATE_SLOTS-1) with `value` in the
+    shared coverage header using a single aligned 64-bit store followed by the
+    per-slot active byte store (zero VM exits, no transient-zero window)."""
+    if slot < 0 or slot >= STATE_SLOTS:
+        return
+    r = _get()
+    if r is None:
+        return
+    val = int(value) & _MASK
+    with r.lock:
+        ctypes.c_uint64.from_buffer(r.m, STATE_SLOTS_OFFSET + slot * 8).value = val
+        r.m[STATE_ACTIVE_OFFSET + slot] = 1
+
+
+def state_clear(slot: int) -> None:
+    """Clears semantic state `slot` (0..STATE_SLOTS-1) by clearing only its
+    per-slot active byte (never touching other slots or zeroing the inactive
+    payload). Zero VM exits."""
+    if slot < 0 or slot >= STATE_SLOTS:
+        return
+    r = _get()
+    if r is None:
+        return
+    with r.lock:
+        r.m[STATE_ACTIVE_OFFSET + slot] = 0
 
 
 def buggify(name: str, p: Optional[float] = None) -> bool:

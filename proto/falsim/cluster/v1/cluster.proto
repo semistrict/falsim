@@ -519,7 +519,7 @@ message ExploreRequest {
   // `quiesce_ms`, `warm_cache`, `seed`, `jobs`, `nemesis`, `buggify`,
   // `jitter_ms`/`jitter_us`, `disk_faults`, `all`, `max_failure_groups`,
   // `abort_on_systematic_failure`, `record_failure`, `minimize`,
-  // `minimize_out`, `repro_out`, etc.
+  // `minimize_out`, `repro_out`, `corpus_in`, `corpus_out`, etc.
   string params_json = 1;
 }
 
