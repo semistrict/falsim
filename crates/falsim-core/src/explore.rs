@@ -4250,6 +4250,12 @@ fn rebase_and_validate_branch_fault(
             }
             Some(BranchFault::Restart { node: *node })
         }
+        BranchFault::ReplaceNode { node } => {
+            if nem.replace_prob_ppm == 0 || nem.max_crashed == 0 || !eligible(*node) {
+                return None;
+            }
+            Some(BranchFault::ReplaceNode { node: *node })
+        }
         BranchFault::StepClock { node, delta_ns } => {
             if nem.clock_step_prob_ppm == 0 || !eligible(*node) || *delta_ns == 0 {
                 return None;

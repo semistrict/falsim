@@ -450,6 +450,36 @@ pub enum FaultAction {
     VsockResponse(usize, u64, Vec<u8>),
 }
 
+impl FaultAction {
+    /// Returns the target node index for actions bound to a specific VM boot
+    /// instance that become stale if that boot is crashed or replaced earlier
+    /// in the same timed fault batch.
+    fn superseded_node(&self) -> Option<usize> {
+        match *self {
+            FaultAction::Pause(n)
+            | FaultAction::Resume(n)
+            | FaultAction::StepClock(n, _)
+            | FaultAction::SetClockDrift(n, _)
+            | FaultAction::SendInput(n, _)
+            | FaultAction::HidEvents(n, _) => Some(n),
+            FaultAction::Buggify | FaultAction::EdgePause | FaultAction::VsockResponse(_, _, _) => {
+                None
+            }
+        }
+    }
+}
+
+fn discard_superseded_actions_for_events(
+    events: &[NetEvent],
+    actions: &mut Vec<(u64, FaultAction)>,
+) {
+    for ev in events {
+        if let NetEvent::NodeCrash { node, .. } | NetEvent::NodeReplace { node, .. } = *ev {
+            actions.retain(|(_, a)| a.superseded_node() != Some(node));
+        }
+    }
+}
+
 /// Inline node lifecycle hooks invoked by [`NetSwitch`] before committing a
 /// crash, restart, or disk-fault update to switch state.
 pub trait FaultHooks {
@@ -2021,9 +2051,11 @@ impl NetSwitch {
             if matches!(fault.kind, FaultKind::ApplyBranch { .. }) {
                 return Ok(());
             }
+            let ev_start = events.len();
             let mut fault_actions = Vec::new();
             self.apply_fault(fault.at_ns, &fault.kind, events, &mut fault_actions, hooks)?;
             self.next_timed_fault_idx += 1;
+            discard_superseded_actions_for_events(&events[ev_start..], actions);
             for a in fault_actions {
                 actions.push((fault.at_ns, a));
             }
@@ -2047,9 +2079,11 @@ impl NetSwitch {
                 self.dynamic_faults.remove(0);
                 continue;
             }
+            let ev_start = events.len();
             let mut fault_actions = Vec::new();
             self.apply_fault(at_ns, &kind, events, &mut fault_actions, hooks)?;
             self.dynamic_faults.remove(0);
+            discard_superseded_actions_for_events(&events[ev_start..], actions);
             for a in fault_actions {
                 actions.push((at_ns, a));
             }
@@ -2070,9 +2104,11 @@ impl NetSwitch {
                     self.next_nemesis_ns = t.saturating_add(tick);
                     continue;
                 }
+                let ev_start = events.len();
                 let mut tick_actions = Vec::new();
                 self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks)?;
                 self.next_nemesis_ns = t.saturating_add(tick);
+                discard_superseded_actions_for_events(&events[ev_start..], actions);
                 for a in tick_actions {
                     actions.push((t, a));
                 }
@@ -2326,6 +2362,7 @@ impl NetSwitch {
                     let power_loss = hooks.on_crash(*node)?;
                     self.crashed.insert(*node);
                     self.paused.remove(node);
+                    actions.retain(|a| a.superseded_node() != Some(*node));
                     self.control.drop_node(*node);
                     self.stats.crashes += 1;
                     events.push(NetEvent::NodeCrash {
@@ -2350,6 +2387,7 @@ impl NetSwitch {
                     let boot_count = hooks.on_restart(at_ns, *node, self.buggify())?;
                     self.crashed.remove(node);
                     self.paused.remove(node);
+                    actions.retain(|a| a.superseded_node() != Some(*node));
                     self.stats.restarts += 1;
                     events.push(NetEvent::NodeRestart {
                         ns: at_ns,
@@ -2365,6 +2403,7 @@ impl NetSwitch {
                         hooks.on_replace_node(at_ns, *node, self.buggify())?;
                     self.crashed.remove(node);
                     self.paused.remove(node);
+                    actions.retain(|a| a.superseded_node() != Some(*node));
                     self.control.drop_node(*node);
                     self.control.set_node_incarnation(*node, incarnation);
                     if !was_crashed {
@@ -4107,7 +4146,9 @@ mod tests {
         assert_eq!(sw.replacements(), 2);
         assert_eq!(sw.node_incarnation(0), 2);
 
-        // Legacy PRNG draw parity: replace_prob_ppm = 0 draws identical nemesis events.
+        // Legacy PRNG draw parity (#8306): with replace_prob_ppm == 0, the event
+        // stream must match the exact pre-ReplaceNode golden sequence for seed 99
+        // across ticks 10ms..=100ms (no extra draws consumed, no NodeReplace).
         let base_nem = NemesisConfig {
             tick_ns: 10_000_000,
             partition_prob_ppm: 200_000,
@@ -4119,29 +4160,53 @@ mod tests {
             eligible_nodes: vec![0, 1],
             ..NemesisConfig::default()
         };
-        let mut sw_a = NetSwitch::new(NetSwitchConfig {
-            node_count: 3,
-            seed: 99,
-            nemesis: Some(base_nem.clone()),
-            ..NetSwitchConfig::default()
-        });
-        let mut sw_b = NetSwitch::new(NetSwitchConfig {
+        let mut sw_legacy = NetSwitch::new(NetSwitchConfig {
             node_count: 3,
             seed: 99,
             nemesis: Some(base_nem),
             ..NetSwitchConfig::default()
         });
-        let (mut ev_a, mut ev_b) = (Vec::new(), Vec::new());
-        let (mut act_a, mut act_b) = (Vec::new(), Vec::new());
+        let mut ev_legacy = Vec::new();
+        let mut act_legacy = Vec::new();
         let mut noop = NoopFaultHooks;
-        sw_a.fire_due_timed_faults_with(100_000_000, &mut ev_a, &mut act_a, &mut noop)
+        sw_legacy
+            .fire_due_timed_faults_with(100_000_000, &mut ev_legacy, &mut act_legacy, &mut noop)
             .unwrap();
-        sw_b.fire_due_timed_faults_with(100_000_000, &mut ev_b, &mut act_b, &mut noop)
-            .unwrap();
-        assert_eq!(ev_a, ev_b);
-        assert!(
-            !ev_a.iter().any(|e| matches!(e, NetEvent::NodeReplace { .. })),
-            "replace_prob_ppm == 0 must never emit NodeReplace"
+        let expected_legacy = vec![
+            NetEvent::Partition {
+                ns: 10_000_000,
+                blocked_pairs: 4,
+                asymmetric: false,
+            },
+            NetEvent::Heal { ns: 30_000_000 },
+            NetEvent::NodeCrash {
+                ns: 40_000_000,
+                node: 0,
+            },
+            NetEvent::NodeRestart {
+                ns: 50_000_000,
+                node: 0,
+                boot_count: 0,
+            },
+            NetEvent::Partition {
+                ns: 80_000_000,
+                blocked_pairs: 4,
+                asymmetric: false,
+            },
+            NetEvent::NodeCrash {
+                ns: 80_000_000,
+                node: 0,
+            },
+            NetEvent::Heal { ns: 100_000_000 },
+            NetEvent::NodeRestart {
+                ns: 100_000_000,
+                node: 0,
+                boot_count: 0,
+            },
+        ];
+        assert_eq!(
+            ev_legacy, expected_legacy,
+            "replace_prob_ppm == 0 must preserve exact legacy nemesis draws"
         );
 
         // Nemesis with replace_prob_ppm = 1_000_000 respects eligible_nodes and max_crashed.
@@ -4182,5 +4247,48 @@ mod tests {
             .unwrap();
         assert!(h_r.incarnations[0] + h_r.incarnations[1] >= 4);
         assert_eq!(h_r.incarnations[2], 0, "protected node 2 must never be replaced");
+
+        // Regression test (#8299): Pause(0) followed by ReplaceNode(0) in the same
+        // timed batch must discard the stale FaultAction::Pause(0) so the new VM
+        // is never stranded paused while the switch considers it unpaused.
+        let mut sw_order = NetSwitch::new(NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Pause { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::ReplaceNode { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Pause { node: 1 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        });
+        let mut h_order = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: false,
+        };
+        let mut ev_o = Vec::new();
+        let mut act_o = Vec::new();
+        sw_order
+            .fire_due_timed_faults_with(10_000_000, &mut ev_o, &mut act_o, &mut h_order)
+            .unwrap();
+        assert!(
+            !act_o.iter().any(|(_, a)| matches!(a, FaultAction::Pause(0))),
+            "stale Pause(0) must be discarded when ReplaceNode(0) supersedes boot: {act_o:?}"
+        );
+        assert!(
+            act_o.iter().any(|(_, a)| matches!(a, FaultAction::Pause(1))),
+            "Pause(1) on unaffected node 1 must still be emitted: {act_o:?}"
+        );
     }
 }

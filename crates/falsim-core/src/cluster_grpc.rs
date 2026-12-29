@@ -1400,10 +1400,9 @@ fn handle_worker_op(
         WorkerOp::ReplaceNode(p) => {
             let s = require_session(session)?;
             let (boot_count, incarnation) = s.replace_node(&p.node)?;
-            let st = s.status()?;
             Ok(WorkerResp::ReplaceNode(ReplaceNodeResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
+                cluster_ns: s.cluster_ns(),
+                cluster_step: s.cluster_step(),
                 boot_count,
                 incarnation,
             }))

@@ -889,12 +889,22 @@ fn worker_commit_staged_restore_in_place(
     Ok((NodeMeta::from_machine(m), rewritten))
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PostBootState {
+    buggify: BuggifyConfig,
+    edge_pause_ppm: u32,
+    edge_pause_adaptive: bool,
+    incarnation: u32,
+    coverage_carry: Option<Box<Coverage>>,
+}
+
 enum WorkerReq {
     Boot {
         config: Box<Config>,
         dirty_log: DirtyLog,
         initial_local: u64,
         vm_gen: u64,
+        post_boot: Option<PostBootState>,
     },
     #[cfg(not(target_os = "macos"))]
     Attach {
@@ -1091,14 +1101,15 @@ enum WorkerReq {
         vm_gen: u64,
     },
     Crash,
-    /// Stops the live VM for `FaultKind::ReplaceNode` without triggering
-    /// volatile-cache `on_power_loss_detail` (since `WipeDisk` immediately
-    /// discards the dead disk).
-    StopForReplace,
-    /// Replaces the worker's persistent `VirtualDisk` contents with a fresh
-    /// empty disk of the same capacity while preserving any prior disk
-    /// checkpoints for rewind.
-    WipeDisk,
+    /// Stage-then-commit disk wipe: fallibly allocates a fresh backing file,
+    /// saves a rollback [`DiskCheckpoint`] inside the worker, and swaps in the
+    /// empty disk so subsequent boot/restart can roll back infallibly on error.
+    BeginWipeDisk,
+    /// Infallibly rolls back a staged [`WorkerReq::BeginWipeDisk`] if boot or
+    /// fast-restart failed.
+    RollbackWipeDisk,
+    /// Drops the rollback checkpoint after a staged replacement succeeded.
+    CommitWipeDisk,
     /// Drops the live/parked VM without triggering `disk.on_power_loss()` (used
     /// during Phase 3 of snapshot restore when transitioning to a crashed target).
     DropMachine,
@@ -1114,6 +1125,7 @@ type CheckedOutTemplate = (Box<Machine>, u64, Option<Box<Coverage>>);
 
 enum WorkerResp {
     Meta(Result<NodeMeta>),
+    Booted(Result<(NodeMeta, Option<Box<Coverage>>)>),
     RestoredInPlace(Result<(NodeMeta, usize)>),
     Slice(Box<Result<SliceReply>>),
     DeliverRx(Result<(bool, NodeMeta)>),
@@ -1650,6 +1662,7 @@ fn worker_loop(
     let mut restart_template = RestartTemplate::Uninit;
     let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
     let mut disk_checkpoints: BTreeMap<u64, DiskCheckpoint> = BTreeMap::new();
+    let mut staged_wipe_rollback: Option<DiskCheckpoint> = None;
     let mut next_disk_cp_id: u64 = 0;
     let mut staged_disk: Option<StagedWorkerDisk> = None;
     let mut staged_in_place: Option<StagedWorkerInPlace> = None;
@@ -1664,8 +1677,9 @@ fn worker_loop(
                 dirty_log,
                 initial_local,
                 vm_gen,
+                post_boot,
             } => {
-                let res = (|| -> Result<NodeMeta> {
+                let res = (|| -> Result<(NodeMeta, Option<Box<Coverage>>)> {
                     if disk.is_none()
                         && (config.disk_mib.is_some() || config.disk_image.is_some())
                         && let Some(d) = crate::disk::VirtualDisk::from_config(
@@ -1689,6 +1703,20 @@ fn worker_loop(
                     if initial_local > 0 {
                         m.set_initial_now(initial_local)?;
                     }
+                    let updated_carry = if let Some(pb) = post_boot {
+                        apply_post_restart_coverage_state(
+                            &mut m,
+                            boot_cfg.coverage,
+                            &pb.buggify,
+                            pb.edge_pause_ppm,
+                            pb.edge_pause_adaptive,
+                            pb.incarnation,
+                            pb.coverage_carry.as_deref(),
+                        )?
+                        .or(pb.coverage_carry)
+                    } else {
+                        None
+                    };
                     let meta = NodeMeta::from_machine(&m);
                     if let Ok(mut g) = shared_intr.lock() {
                         g.set_interrupter(Some(m.interrupter()));
@@ -1703,9 +1731,9 @@ fn worker_loop(
                     }
                     machine = Some(m);
                     current_vm_gen = vm_gen;
-                    Ok(meta)
+                    Ok((meta, updated_carry))
                 })();
-                WorkerResp::Meta(res)
+                WorkerResp::Booted(res)
             }
             WorkerReq::PrewarmRestartTemplate {
                 template_config,
@@ -2491,36 +2519,32 @@ fn worker_loop(
                 })();
                 WorkerResp::Crashed(res)
             }
-            WorkerReq::StopForReplace => {
-                if let Ok(mut g) = shared_intr.lock() {
-                    g.set_interrupter(None);
-                }
-                let steps = match machine.take() {
-                    Some(m) => {
-                        let s = m.step();
-                        restart_template.reclaim_or_park(
-                            current_vm_gen,
-                            Box::new(m),
-                            &mut parked_machines,
-                            &mut parked_restart_gens,
-                        );
-                        s
-                    }
-                    None => 0,
-                };
-                WorkerResp::Crashed(Ok((steps, None)))
-            }
-            WorkerReq::WipeDisk => {
+            WorkerReq::BeginWipeDisk => {
                 let res = (|| -> Result<()> {
                     if let Some(d) = &disk {
                         let mut g = d
                             .lock()
                             .map_err(|_| anyhow!("virtual disk lock poisoned during wipe"))?;
-                        g.wipe()?;
+                        let staged = g.stage_wipe()?;
+                        staged_wipe_rollback = Some(g.checkpoint());
+                        g.commit_wipe(staged);
                     }
                     Ok(())
                 })();
                 WorkerResp::ResultUnit(res)
+            }
+            WorkerReq::RollbackWipeDisk => {
+                if let Some(cp) = staged_wipe_rollback.take()
+                    && let Some(d) = &disk
+                    && let Ok(mut g) = d.lock()
+                {
+                    g.rewind(&cp);
+                }
+                WorkerResp::Unit
+            }
+            WorkerReq::CommitWipeDisk => {
+                staged_wipe_rollback = None;
+                WorkerResp::Unit
             }
             WorkerReq::DropMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
@@ -2623,6 +2647,7 @@ mod proc_worker {
             dirty_log: DirtyLog,
             initial_local: u64,
             vm_gen: u64,
+            post_boot: Option<PostBootState>,
         },
         Restore {
             config: Box<Config>,
@@ -2770,8 +2795,9 @@ mod proc_worker {
             vm_gen: u64,
         },
         Crash,
-        StopForReplace,
-        WipeDisk,
+        BeginWipeDisk,
+        RollbackWipeDisk,
+        CommitWipeDisk,
         DropMachine,
         Interrupt {
             slice_id: u64,
@@ -2782,6 +2808,7 @@ mod proc_worker {
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireResp {
         Meta(std::result::Result<NodeMeta, String>),
+        Booted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
         RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
         Slice(Box<std::result::Result<SliceReply, String>>),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
@@ -2901,6 +2928,9 @@ mod proc_worker {
                                     WireResp::Meta(r) => {
                                         WorkerResp::Meta(r.map_err(|e| anyhow!(e)))
                                     }
+                                    WireResp::Booted(r) => {
+                                        WorkerResp::Booted(r.map_err(|e| anyhow!(e)))
+                                    }
                                     WireResp::RestoredInPlace(r) => {
                                         WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
                                     }
@@ -3009,11 +3039,13 @@ mod proc_worker {
                     dirty_log,
                     initial_local,
                     vm_gen,
+                    post_boot,
                 } => WireReq::Boot {
                     config,
                     dirty_log,
                     initial_local,
                     vm_gen,
+                    post_boot,
                 },
                 WorkerReq::Restore {
                     config,
@@ -3211,8 +3243,9 @@ mod proc_worker {
                     vm_gen,
                 },
                 WorkerReq::Crash => WireReq::Crash,
-                WorkerReq::StopForReplace => WireReq::StopForReplace,
-                WorkerReq::WipeDisk => WireReq::WipeDisk,
+                WorkerReq::BeginWipeDisk => WireReq::BeginWipeDisk,
+                WorkerReq::RollbackWipeDisk => WireReq::RollbackWipeDisk,
+                WorkerReq::CommitWipeDisk => WireReq::CommitWipeDisk,
                 WorkerReq::DropMachine => WireReq::DropMachine,
             };
             let mut stdin = self
@@ -3368,6 +3401,7 @@ mod proc_worker {
         let mut restart_cp: Option<CheckpointId> = None;
         let mut disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>> = None;
         let mut disk_checkpoints: BTreeMap<u64, DiskCheckpoint> = BTreeMap::new();
+        let mut staged_wipe_rollback: Option<DiskCheckpoint> = None;
         let mut next_disk_cp_id: u64 = 0;
         let mut staged_disk: Option<StagedWorkerDisk> = None;
         let mut staged_in_place: Option<StagedWorkerInPlace> = None;
@@ -3381,6 +3415,7 @@ mod proc_worker {
                     dirty_log,
                     initial_local,
                     vm_gen,
+                    post_boot,
                 } => {
                     // Destroy any previous VM before creating a new one (HVF 1-VM limit).
                     // Checkpointed VMs are parked as separate child processes on LiveNode.
@@ -3390,7 +3425,7 @@ mod proc_worker {
                     drop(machine.take());
                     vm_live = false;
                     restart_cp = None;
-                    let res = (|| -> Result<NodeMeta> {
+                    let res = (|| -> Result<(NodeMeta, Option<Box<Coverage>>)> {
                         if disk.is_none()
                             && (config.disk_mib.is_some() || config.disk_image.is_some())
                             && let Some(d) = crate::disk::VirtualDisk::from_config(
@@ -3411,6 +3446,20 @@ mod proc_worker {
                         if initial_local > 0 {
                             m.set_initial_now(initial_local)?;
                         }
+                        let updated_carry = if let Some(pb) = post_boot {
+                            apply_post_restart_coverage_state(
+                                &mut m,
+                                boot_cfg.coverage,
+                                &pb.buggify,
+                                pb.edge_pause_ppm,
+                                pb.edge_pause_adaptive,
+                                pb.incarnation,
+                                pb.coverage_carry.as_deref(),
+                            )?
+                            .or(pb.coverage_carry)
+                        } else {
+                            None
+                        };
                         let meta = NodeMeta::from_machine(&m);
                         if let Ok(mut g) = shared_intr.lock() {
                             g.set_interrupter(Some(m.interrupter()));
@@ -3418,9 +3467,9 @@ mod proc_worker {
                         machine = Some(m);
                         vm_live = true;
                         current_vm_gen = vm_gen;
-                        Ok(meta)
+                        Ok((meta, updated_carry))
                     })();
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Booted(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::Restore {
                     config,
@@ -4221,44 +4270,32 @@ mod proc_worker {
                     })();
                     WireResp::Crashed(res.map_err(|e| format!("{e:#}")))
                 }
-                WireReq::StopForReplace => {
-                    if let Ok(mut g) = shared_intr.lock() {
-                        g.set_interrupter(None);
-                    }
-                    let steps = if vm_live {
-                        vm_live = false;
-                        match machine.as_mut() {
-                            Some(m) => {
-                                let s = m.step();
-                                let has_ext = m.live_checkpoint_count().0
-                                    > usize::from(restart_cp.is_some());
-                                if restart_cp.is_some() {
-                                    if !has_ext {
-                                        m.detach_disk_keep_virtio_blk();
-                                    }
-                                } else if !has_ext {
-                                    drop(machine.take());
-                                }
-                                s
-                            }
-                            None => 0,
-                        }
-                    } else {
-                        0
-                    };
-                    WireResp::Crashed(Ok((steps, None)))
-                }
-                WireReq::WipeDisk => {
+                WireReq::BeginWipeDisk => {
                     let res = (|| -> Result<()> {
                         if let Some(d) = &disk {
                             let mut g = d
                                 .lock()
                                 .map_err(|_| anyhow!("virtual disk lock poisoned during wipe"))?;
-                            g.wipe()?;
+                            let staged = g.stage_wipe()?;
+                            staged_wipe_rollback = Some(g.checkpoint());
+                            g.commit_wipe(staged);
                         }
                         Ok(())
                     })();
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::RollbackWipeDisk => {
+                    if let Some(cp) = staged_wipe_rollback.take()
+                        && let Some(d) = &disk
+                        && let Ok(mut g) = d.lock()
+                    {
+                        g.rewind(&cp);
+                    }
+                    WireResp::Unit
+                }
+                WireReq::CommitWipeDisk => {
+                    staged_wipe_rollback = None;
+                    WireResp::Unit
                 }
                 WireReq::DropMachine => {
                     if let Ok(mut g) = shared_intr.lock() {
@@ -4905,72 +4942,60 @@ impl LiveNode {
         Ok(power_loss)
     }
 
-    fn stop_for_replace(&mut self) -> Result<()> {
-        let next_carry = self.coverage()?.map(Box::new);
-        let steps = match &mut self.backend {
-            NodeBackend::Local(opt) => match opt.take() {
-                Some(m) => {
-                    let s = m.step();
-                    self.restart_template.reclaim_or_park(
-                        self.vm_gen,
-                        m,
-                        &mut self.parked_machines,
-                        &mut self.parked_restart_gens,
-                    );
-                    s
-                }
-                None => 0,
-            },
-            NodeBackend::Worker(w) => {
-                w.send(WorkerReq::StopForReplace)?;
-                match w.recv()? {
-                    WorkerResp::Crashed(res) => res?.0,
-                    _ => bail!(
-                        "unexpected response to StopForReplace from node {}",
-                        self.cfg.name
-                    ),
-                }
-            }
-        };
-        self.coverage_carry = next_carry;
-        self.carry_gen = self.carry_gen.wrapping_add(1);
-        self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
-        self.meta = None;
-        self.paused = false;
-        self.pending_rx.clear();
-        self.pending_vsock_responses.clear();
-        Ok(())
-    }
-
-    fn wipe_disk(&mut self) -> Result<()> {
+    fn begin_staged_wipe(&mut self) -> Result<Option<DiskCheckpoint>> {
         match &mut self.backend {
             NodeBackend::Local(_) => {
                 if let Some(d) = &self.disk {
                     let mut g = d
                         .lock()
                         .map_err(|_| anyhow!("virtual disk lock poisoned on {}", self.cfg.name))?;
-                    g.wipe()?;
+                    let staged = g.stage_wipe()?;
+                    let rollback = g.checkpoint();
+                    g.commit_wipe(staged);
+                    Ok(Some(rollback))
+                } else {
+                    Ok(None)
                 }
-                Ok(())
             }
             NodeBackend::Worker(w) => {
-                w.send(WorkerReq::WipeDisk)?;
+                w.send(WorkerReq::BeginWipeDisk)?;
                 match w.recv()? {
-                    WorkerResp::ResultUnit(res) => res,
-                    _ => bail!("unexpected response to WipeDisk from node {}", self.cfg.name),
+                    WorkerResp::ResultUnit(res) => res?,
+                    _ => bail!(
+                        "unexpected response to BeginWipeDisk from node {}",
+                        self.cfg.name
+                    ),
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn rollback_staged_wipe(&mut self, local_rollback: Option<DiskCheckpoint>) {
+        match &mut self.backend {
+            NodeBackend::Local(_) => {
+                if let Some(cp) = local_rollback
+                    && let Some(d) = &self.disk
+                    && let Ok(mut g) = d.lock()
+                {
+                    g.rewind(&cp);
+                }
+            }
+            NodeBackend::Worker(w) => {
+                if w.send(WorkerReq::RollbackWipeDisk).is_ok() {
+                    let _ = w.recv();
                 }
             }
         }
     }
 
-    fn set_node_incarnation(&mut self, incarnation: u32) -> Result<()> {
-        if incarnation == 0 {
-            return Ok(());
+    fn commit_staged_wipe(&mut self, local_rollback: Option<DiskCheckpoint>) {
+        drop(local_rollback);
+        if let NodeBackend::Worker(w) = &self.backend
+            && w.send(WorkerReq::CommitWipeDisk).is_ok()
+        {
+            let _ = w.recv();
         }
-        self.write_coverage_region(
-            crate::coverage::HDR_NODE_INCARNATION,
-            &incarnation.to_le_bytes(),
-        )
     }
 
     /// The node's coverage region's bytes, None when it has no live VM or
@@ -5400,6 +5425,7 @@ impl LiveNode {
         self.commit_staged_disk(local_staged)
     }
 
+    #[allow(clippy::too_many_arguments, reason = "cold boot staging helper")]
     fn boot_fresh(
         &mut self,
         cfg: Config,
@@ -5407,10 +5433,11 @@ impl LiveNode {
         boot_cluster_ns: u64,
         initial_local: u64,
         next_boot_count: u32,
+        post_boot: PostBootState,
     ) -> Result<()> {
         let booted_schedule = cfg.schedule.clone();
         let new_vm_gen = self.alloc_vm_gen();
-        let meta = match &mut self.backend {
+        let (meta, updated_carry) = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if self.disk.is_none()
                     && (cfg.disk_mib.is_some() || cfg.disk_image.is_some())
@@ -5437,6 +5464,16 @@ impl LiveNode {
                 if initial_local > 0 {
                     m.set_initial_now(initial_local)?;
                 }
+                let updated_carry = apply_post_restart_coverage_state(
+                    &mut m,
+                    boot_cfg.coverage,
+                    &post_boot.buggify,
+                    post_boot.edge_pause_ppm,
+                    post_boot.edge_pause_adaptive,
+                    post_boot.incarnation,
+                    post_boot.coverage_carry.as_deref(),
+                )?
+                .or(post_boot.coverage_carry);
                 let meta = NodeMeta::from_machine(&m);
                 if let Some(prev) = opt.take() {
                     self.restart_template.reclaim_or_park(
@@ -5448,7 +5485,7 @@ impl LiveNode {
                 }
                 *opt = Some(Box::new(m));
                 self.vm_gen = new_vm_gen;
-                meta
+                (meta, updated_carry)
             }
             NodeBackend::Worker(_) => {
                 #[cfg(not(target_os = "macos"))]
@@ -5461,9 +5498,10 @@ impl LiveNode {
                         dirty_log,
                         initial_local,
                         vm_gen: new_vm_gen,
+                        post_boot: Some(post_boot),
                     })?;
-                    let meta = match w.recv()? {
-                        WorkerResp::Meta(res) => res.with_context(|| {
+                    let (meta, updated_carry) = match w.recv()? {
+                        WorkerResp::Booted(res) => res.with_context(|| {
                             format!(
                                 "restarting cluster node {} (boot {})",
                                 self.cfg.name, next_boot_count
@@ -5472,7 +5510,7 @@ impl LiveNode {
                         _ => bail!("unexpected response to Boot from node {}", self.cfg.name),
                     };
                     self.vm_gen = new_vm_gen;
-                    meta
+                    (meta, updated_carry)
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -5501,9 +5539,10 @@ impl LiveNode {
                             dirty_log,
                             initial_local,
                             vm_gen: new_vm_gen,
+                            post_boot: Some(post_boot),
                         })?;
-                        let meta = match w.recv()? {
-                            WorkerResp::Meta(res) => res.with_context(|| {
+                        let (meta, updated_carry) = match w.recv()? {
+                            WorkerResp::Booted(res) => res.with_context(|| {
                                 format!(
                                     "restarting cluster node {} (boot {})",
                                     self.cfg.name, next_boot_count
@@ -5513,7 +5552,7 @@ impl LiveNode {
                         };
                         self.restart_worker_meta = None;
                         self.vm_gen = new_vm_gen;
-                        meta
+                        (meta, updated_carry)
                     } else {
                         // Stage disk transfer + fresh child boot BEFORE parking
                         // the existing worker so any failure leaves live state intact.
@@ -5577,9 +5616,10 @@ impl LiveNode {
                             dirty_log,
                             initial_local,
                             vm_gen: new_vm_gen,
+                            post_boot: Some(post_boot),
                         })?;
-                        let meta = match new_worker.recv()? {
-                            WorkerResp::Meta(res) => res.with_context(|| {
+                        let (meta, updated_carry) = match new_worker.recv()? {
+                            WorkerResp::Booted(res) => res.with_context(|| {
                                 format!(
                                     "restarting cluster node {} (boot {})",
                                     self.cfg.name, next_boot_count
@@ -5597,18 +5637,20 @@ impl LiveNode {
                         self.parked_workers.insert(old_vm_gen, old_worker);
                         self.restart_worker_meta = None;
                         self.vm_gen = new_vm_gen;
-                        meta
+                        (meta, updated_carry)
                     }
                 }
             }
         };
-        self.finish_boot_metadata(
+        self.commit_boot_metadata_infallible(
             meta,
             boot_cluster_ns,
             initial_local,
             next_boot_count,
             booted_schedule,
-        )
+            updated_carry,
+        );
+        Ok(())
     }
 
     fn commit_boot_metadata_infallible(
@@ -5638,53 +5680,6 @@ impl LiveNode {
             self.coverage_carry = Some(next_carry);
             self.carry_gen = self.carry_gen.wrapping_add(1);
         }
-    }
-
-    fn finish_boot_metadata(
-        &mut self,
-        meta: NodeMeta,
-        boot_cluster_ns: u64,
-        local_base_ns: u64,
-        next_boot_count: u32,
-        booted_schedule: falsim_trace::schedule::Schedule,
-    ) -> Result<()> {
-        self.commit_boot_metadata_infallible(
-            meta,
-            boot_cluster_ns,
-            local_base_ns,
-            next_boot_count,
-            booted_schedule,
-            None,
-        );
-        // Seed carried probe sites into the freshly booted VM's coverage
-        // region so subsequent guest increments cross cumulative AFL buckets
-        // at their exact slice timestamps (#1358). Stage into a clone first
-        // and commit `self.coverage_carry` only after the region write succeeds.
-        if let Some(carry) = self.coverage_carry.as_deref()
-            && let Some(mut region) = self.read_coverage_region()?
-        {
-            let mut next_carry = carry.clone();
-            if crate::coverage::seed_probe_sites(&mut region, &mut next_carry) {
-                let names_used = u32::from_le_bytes(
-                    region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4]
-                        .try_into()
-                        .expect("four bytes"),
-                ) as usize;
-                let sites_end = (crate::coverage::NAMES_OFFSET + names_used)
-                    .min(crate::coverage::EVENTS_OFFSET);
-                self.write_coverage_region(
-                    crate::coverage::HDR_NAMES_USED,
-                    &region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4],
-                )?;
-                self.write_coverage_region(
-                    crate::coverage::SITES_OFFSET,
-                    &region[crate::coverage::SITES_OFFSET..sites_end],
-                )?;
-                self.coverage_carry = Some(Box::new(next_carry));
-                self.carry_gen = self.carry_gen.wrapping_add(1);
-            }
-        }
-        Ok(())
     }
 
     /// Pre-warms this node's reusable pre-mount template VM without mutating
@@ -5953,9 +5948,11 @@ impl LiveNode {
         edge_pause_adaptive: bool,
         deadline: Option<Instant>,
         has_cluster_checkpoints: bool,
+        carry_override: Option<Box<Coverage>>,
     ) -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         let _ = has_cluster_checkpoints;
+        let effective_carry = carry_override.or_else(|| self.coverage_carry.clone());
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
                 cold_cfg,
@@ -5963,14 +5960,14 @@ impl LiveNode {
                 boot_cluster_ns,
                 initial_local,
                 next_boot_count,
+                PostBootState {
+                    buggify: *buggify,
+                    edge_pause_ppm,
+                    edge_pause_adaptive,
+                    incarnation: next_incarnation,
+                    coverage_carry: effective_carry,
+                },
             )?;
-            self.set_buggify(buggify)?;
-            if edge_pause_ppm > 0 || edge_pause_adaptive {
-                self.set_edge_pause(edge_pause_ppm, edge_pause_adaptive)?;
-            }
-            if next_incarnation > 0 {
-                self.set_node_incarnation(next_incarnation)?;
-            }
             self.incarnation = next_incarnation;
             self.cold_restarts += 1;
             return Ok(());
@@ -5981,7 +5978,7 @@ impl LiveNode {
         #[cfg(target_os = "macos")]
         let macos_promoted_local: Option<FastRestartedNode> = if matches!(
             self.backend,
-            NodeBackend::Local(None)
+            NodeBackend::Local(_)
         ) && !has_cluster_checkpoints
             && self.parked_machines.is_empty()
             && self.disk_checkpoints.is_empty()
@@ -6038,7 +6035,7 @@ impl LiveNode {
                     edge_pause_ppm,
                     edge_pause_adaptive,
                     incarnation: next_incarnation,
-                    coverage_carry: self.coverage_carry.clone(),
+                    coverage_carry: effective_carry.clone(),
                     clear_disk,
                     vm_gen: new_vm_gen,
                 })?;
@@ -6058,7 +6055,7 @@ impl LiveNode {
                 self.disk = None;
                 self.restart_worker_meta = Some(tpl_meta);
                 self.vm_gen = new_vm_gen;
-                Some((meta, restart_local, updated_carry))
+                Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
             } else {
                 None
             }
@@ -6090,7 +6087,7 @@ impl LiveNode {
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
                                 next_incarnation,
-                                self.coverage_carry.as_deref(),
+                                effective_carry.as_deref(),
                                 deadline,
                                 new_vm_gen,
                             )
@@ -6112,7 +6109,7 @@ impl LiveNode {
                                 }
                                 *opt = Some(m);
                                 self.vm_gen = new_vm_gen;
-                                Some((meta, restart_local, updated_carry))
+                                Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
                             }
                             None => None,
                         }
@@ -6131,7 +6128,7 @@ impl LiveNode {
                             edge_pause_ppm,
                             edge_pause_adaptive,
                             next_incarnation,
-                            self.coverage_carry.as_deref(),
+                            effective_carry.as_deref(),
                             deadline,
                             new_vm_gen,
                         )
@@ -6153,7 +6150,7 @@ impl LiveNode {
                             }
                             *opt = Some(m);
                             self.vm_gen = new_vm_gen;
-                            Some((meta, restart_local, updated_carry))
+                            Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
                         }
                         None => None,
                     }
@@ -6174,7 +6171,7 @@ impl LiveNode {
                         edge_pause_ppm,
                         edge_pause_adaptive,
                         incarnation: next_incarnation,
-                        coverage_carry: self.coverage_carry.clone(),
+                        coverage_carry: effective_carry.clone(),
                         deadline,
                         vm_gen: new_vm_gen,
                     })?;
@@ -6193,7 +6190,7 @@ impl LiveNode {
                     if res.is_some() {
                         self.vm_gen = new_vm_gen;
                     }
-                    res
+                    res.map(|(m, l, c)| (m, l, c.or(effective_carry.clone())))
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -6410,7 +6407,7 @@ impl LiveNode {
                                     edge_pause_ppm,
                                     edge_pause_adaptive,
                                     incarnation: next_incarnation,
-                                    coverage_carry: self.coverage_carry.clone(),
+                                    coverage_carry: effective_carry.clone(),
                                     clear_disk,
                                     vm_gen: new_vm_gen,
                                 })?;
@@ -6439,7 +6436,7 @@ impl LiveNode {
                                 }
                                 self.restart_worker_meta = Some(tpl_meta);
                                 self.vm_gen = new_vm_gen;
-                                Some((meta, restart_local, updated_carry))
+                                Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
                             } else {
                                 None
                             }
@@ -6470,14 +6467,14 @@ impl LiveNode {
                     boot_cluster_ns,
                     initial_local,
                     next_boot_count,
+                    PostBootState {
+                        buggify: *buggify,
+                        edge_pause_ppm,
+                        edge_pause_adaptive,
+                        incarnation: next_incarnation,
+                        coverage_carry: effective_carry,
+                    },
                 )?;
-                self.set_buggify(buggify)?;
-                if edge_pause_ppm > 0 || edge_pause_adaptive {
-                    self.set_edge_pause(edge_pause_ppm, edge_pause_adaptive)?;
-                }
-                if next_incarnation > 0 {
-                    self.set_node_incarnation(next_incarnation)?;
-                }
                 self.incarnation = next_incarnation;
                 self.cold_restarts += 1;
                 Ok(())
@@ -6915,6 +6912,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             self.edge_pause_adaptive,
             self.deadline,
             self.has_cluster_checkpoints,
+            None,
         )?;
         Ok(node.boot_count)
     }
@@ -6942,15 +6940,35 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         let Some(node) = self.nodes.get_mut(idx) else {
             bail!("replace_node target node index {idx} out of range");
         };
-        if node.meta.is_some() {
-            node.stop_for_replace()?;
+        // Validate counters and read all fallible inputs BEFORE mutating live VM or disk (#8297).
+        let next_boot = node.boot_count.checked_add(1).ok_or_else(|| {
+            anyhow!(
+                "node {} boot_count overflow during ReplaceNode",
+                node.cfg.name
+            )
+        })?;
+        let next_incarnation = node.incarnation.checked_add(1).ok_or_else(|| {
+            anyhow!(
+                "node {} incarnation overflow during ReplaceNode",
+                node.cfg.name
+            )
+        })?;
+        let has_disk = node.disk_stats()?.is_some();
+        let was_live = node.meta.is_some();
+        let prev_steps = node.meta.as_ref().map_or(0, |m| m.step);
+        let live_carry = if was_live {
+            node.coverage()?.map(Box::new)
+        } else {
+            None
+        };
+        // Pre-warm the restart template before wiping the disk so a template
+        // boot failure, checkpointed local HVF refusal, or deadline expiry
+        // leaves live VM and disk untouched.
+        if !node.prewarm_restart_template(self.deadline, self.has_cluster_checkpoints)? {
+            return Err(anyhow!(crate::checkpoint::TemplateBootTimedOut));
         }
-        node.wipe_disk()?;
 
         let boot_ns = at_ns.max(self.cluster_ns);
-        let next_boot = node.boot_count + 1;
-        let next_incarnation = node.incarnation + 1;
-        let has_disk = node.disk_stats()?.is_some();
         let mut cfg = if has_disk {
             node.cfg.config.clone()
         } else {
@@ -6966,7 +6984,12 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             crate::Preemption::FixedV1 => self.dirty_log,
             crate::Preemption::AtExits => DirtyLog::Off,
         };
-        node.restart_fast_or_boot(
+
+        // Stage the disk wipe with an infallible rollback checkpoint before
+        // booting/rewinding the replacement VM. If any boot/rewind/coverage
+        // step fails, roll back the disk and keep the previous live VM intact.
+        let wipe_rollback = node.begin_staged_wipe()?;
+        if let Err(err) = node.restart_fast_or_boot(
             cfg,
             seed_bytes,
             restart_dirty_log,
@@ -6979,7 +7002,15 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             self.edge_pause_adaptive,
             self.deadline,
             self.has_cluster_checkpoints,
-        )?;
+            live_carry,
+        ) {
+            node.rollback_staged_wipe(wipe_rollback);
+            return Err(err);
+        }
+        node.commit_staged_wipe(wipe_rollback);
+        if was_live {
+            node.step_base = node.step_base.saturating_add(prev_steps).saturating_add(1);
+        }
         Ok((node.boot_count, node.incarnation))
     }
 
@@ -7097,6 +7128,7 @@ impl Cluster {
                     dirty_log,
                     initial_local,
                     vm_gen: 1,
+                    post_boot: None,
                 })?;
                 workers.push(worker);
                 initial_locals.push(initial_local);
@@ -7108,8 +7140,8 @@ impl Cluster {
                 .zip(workers.into_iter().zip(initial_locals))
             {
                 let _ = idx;
-                let meta = match worker.recv()? {
-                    WorkerResp::Meta(res) => res
+                let (meta, _) = match worker.recv()? {
+                    WorkerResp::Booted(res) => res
                         .with_context(|| format!("booting cluster node {}", node_cfg.name))?,
                     _ => bail!("unexpected response to Boot from node {}", node_cfg.name),
                 };
@@ -7409,11 +7441,15 @@ impl Cluster {
                 .clone()
                 .unwrap_or_else(|| config.network.clone());
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+            let mut total_replacements = 0u64;
             for (idx, last_nk) in last.nodes.iter().enumerate() {
                 if last_nk.incarnation > 0 {
                     switch.set_node_incarnation(idx, last_nk.incarnation);
+                    total_replacements =
+                        total_replacements.saturating_add(u64::from(last_nk.incarnation));
                 }
             }
+            switch.set_replacements(total_replacements);
             switch.set_dynamic_faults(last.dynamic_faults.clone());
             return Ok(Cluster {
                 config,
@@ -7574,11 +7610,15 @@ impl Cluster {
             .clone()
             .unwrap_or_else(|| config.network.clone());
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        let mut total_replacements = 0u64;
         for (idx, last_nk) in last.nodes.iter().enumerate() {
             if last_nk.incarnation > 0 {
                 switch.set_node_incarnation(idx, last_nk.incarnation);
+                total_replacements =
+                    total_replacements.saturating_add(u64::from(last_nk.incarnation));
             }
         }
+        switch.set_replacements(total_replacements);
         switch.set_dynamic_faults(last.dynamic_faults.clone());
         Ok(Cluster {
             config,
@@ -10333,11 +10373,15 @@ impl Cluster {
             .clone()
             .unwrap_or_else(|| self.config.network.clone());
         self.switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        let mut total_replacements = 0u64;
         for (idx, last_nk) in last.nodes.iter().enumerate() {
             if last_nk.incarnation > 0 {
                 self.switch.set_node_incarnation(idx, last_nk.incarnation);
+                total_replacements =
+                    total_replacements.saturating_add(u64::from(last_nk.incarnation));
             }
         }
+        self.switch.set_replacements(total_replacements);
         self.switch.set_dynamic_faults(last.dynamic_faults.clone());
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
@@ -11141,6 +11185,24 @@ impl Cluster {
         }
     }
 
+    /// Restores trace encoders for every node EXCEPT indices in `skip` (used
+    /// when a branch rewind performed an immediate `Restart` or `ReplaceNode`
+    /// whose fresh boot already installed empty encoders with reset flags).
+    pub fn set_node_encoders_skipping(
+        &mut self,
+        encoders: &[NodeEncoders],
+        skip: &std::collections::BTreeSet<usize>,
+    ) {
+        for (idx, (node, enc)) in self.nodes.iter_mut().zip(encoders.iter()).enumerate() {
+            if skip.contains(&idx) {
+                continue;
+            }
+            if let Some((io, switches)) = enc {
+                node.set_encoders(io.clone(), switches.clone());
+            }
+        }
+    }
+
     /// Deterministically sorted `(node_idx, barrier_name)` pairs currently
     /// parked on `http://falsim/barrier/<name>`.
     pub fn waiting_barriers(&self) -> Vec<(usize, String)> {
@@ -11535,7 +11597,12 @@ impl Cluster {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(self.outcome(ClusterStop::TimedOut));
             }
-            if self.stop_condition_met() {
+            if self.stop_condition_met()
+                && self
+                    .switch
+                    .peek_next_due_pinned_fault(self.cluster_ns, self.cluster_step)
+                    .is_none()
+            {
                 return Ok(self.outcome(ClusterStop::Completed));
             }
             if let Some(stop_step) = self.config.stop_at_step

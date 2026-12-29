@@ -1805,6 +1805,11 @@ impl ClusterSession {
         self.cluster.cluster_ns()
     }
 
+    /// Current deterministic coordinator step counter.
+    pub(crate) fn cluster_step(&self) -> u64 {
+        self.cluster.cluster_step()
+    }
+
     /// Stop reason from the most recent `advance`/`wait_*` call.
     pub(crate) fn last_stop(&self) -> ClusterStop {
         self.last_stop
@@ -3488,12 +3493,28 @@ impl ClusterSession {
                 .rewind_with_branch_observed(cp.id, b, &mut branch_events)?,
             None => self.cluster.rewind(cp.id)?,
         };
-        self.cluster.set_node_encoders(&cp.branch.node_encoders);
+        // Nodes that rebooted or were replaced inline during `branch` already
+        // hold fresh encoders with `reset_switches_next`/`reset_io_next` armed;
+        // do not overwrite them with the pre-reboot checkpoint's encoders (#8298).
+        let rebooted_nodes: BTreeSet<usize> = branch_events
+            .0
+            .iter()
+            .filter_map(|ev| match *ev {
+                NetEvent::NodeRestart { node, .. } | NetEvent::NodeReplace { node, .. } => {
+                    Some(node)
+                }
+                _ => None,
+            })
+            .collect();
+        self.cluster
+            .set_node_encoders_skipping(&cp.branch.node_encoders, &rebooted_nodes);
         let pre_ns = cp.branch.cluster_ns;
         let pre_step = cp.branch.cluster_step;
         self.apply_branch_state(cp.branch);
         if let Some(b) = branch {
-            self.recorder.net_events.extend(branch_events.0);
+            for ev in branch_events.0 {
+                self.recorder.record_net(&ev);
+            }
             self.recorded_faults.push(ScheduledFault {
                 at_ns: pre_ns,
                 at_step: Some(pre_step),
@@ -4712,6 +4733,9 @@ mod saved_snapshot_tests {
         let mut ro_snap = snap.clone();
         let mut ro_manifest = test_cluster_manifest(&["n0", "n1"]);
         ro_manifest.nodes[0].root_blk = true;
+        ro_manifest.nodes[0].spec.job.root_blk = true;
+        ro_manifest.nodes[0].spec.image = Some(PathBuf::from("/tmp/v14-ro-root.erofs"));
+        ro_manifest.nodes[0].spec.image_hash = Some("0".repeat(64));
         ro_snap.manifest_json = serde_json::to_string(&ro_manifest).expect("ro manifest");
         let mut ro_vkf = falsim_vmm::snapshot::Keyframe::default();
         ro_vkf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
@@ -4736,6 +4760,7 @@ mod saved_snapshot_tests {
 
         // Manifest says root_blk=false while keyframe carries root_blk -> both reject.
         ro_manifest.nodes[0].root_blk = false;
+        ro_manifest.nodes[0].spec.job.root_blk = false;
         ro_snap.manifest_json = serde_json::to_string(&ro_manifest).expect("ro mismatch manifest");
         assert_both_reject(
             &encode_saved_snapshot(&ro_snap).expect("encode root_blk mismatch"),
@@ -5287,9 +5312,10 @@ mod saved_snapshot_tests {
         assert!(decode_saved_snapshot_live_assets(&bad_bytes).is_err());
 
         // v15 preserves node incarnations, legacy v14 decodes cleanly with 0, and
-        // truncated/trailing/mismatched ClusterIncarnationExtension fails closed in
-        // both restore and GC.
+        // truncated/trailing/mismatched/impossible ClusterIncarnationExtension fails
+        // closed in both restore and GC.
         let mut v15_snap = snap;
+        v15_snap.keyframes[0].nodes[0].boot_count = 5;
         v15_snap.keyframes[0].nodes[0].incarnation = 4;
         v15_snap.keyframes[0].switch.control.set_node_incarnation(0, 4);
         let v15_bytes = encode_saved_snapshot(&v15_snap).expect("encode v15 snapshot");
@@ -5300,6 +5326,14 @@ mod saved_snapshot_tests {
             Some(&4)
         );
         decode_saved_snapshot_live_assets(&v15_bytes).expect("gc accepts valid v15 snapshot");
+
+        // Impossible incarnation >= boot_count fails both restore and GC.
+        let mut bad_inc_snap = v15_snap.clone();
+        bad_inc_snap.keyframes[0].nodes[0].boot_count = 1;
+        bad_inc_snap.keyframes[0].nodes[0].incarnation = 1;
+        let bad_inc_bytes = encode_saved_snapshot(&bad_inc_snap).expect("encode bad inc snap");
+        assert!(decode_saved_snapshot(&bad_inc_bytes, &mut store).is_err());
+        assert!(decode_saved_snapshot_live_assets(&bad_inc_bytes).is_err());
 
         // Legacy v14 snapshot (no trailing ClusterIncarnationExtension).
         let mut v14_bytes = SAVED_SNAP_MAGIC.to_vec();

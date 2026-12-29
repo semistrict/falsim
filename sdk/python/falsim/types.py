@@ -36,7 +36,6 @@ class Nemesis:
     heal_prob_ppm: int = 250_000
     crash_prob_ppm: int = 100_000
     restart_prob_ppm: int = 300_000
-    replace_prob_ppm: int = 0
     max_crashed: int = 1
     clog_prob_ppm: int = 0
     pause_prob_ppm: int = 0
@@ -46,6 +45,7 @@ class Nemesis:
     clock_drift_prob_ppm: int = 0
     max_clock_drift_ppm: int = 0
     protect_nodes: List[str] = field(default_factory=list)
+    replace_prob_ppm: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {

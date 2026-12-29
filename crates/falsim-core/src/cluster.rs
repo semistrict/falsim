@@ -467,6 +467,12 @@ pub(crate) fn restore_incarnation_ext(
         .zip(ext.node_incarnations)
         .enumerate()
     {
+        if inc > 0 && inc >= node.boot_count {
+            bail!(
+                "cluster keyframe node {i} has impossible incarnation {inc} for boot_count {}",
+                node.boot_count
+            );
+        }
         node.incarnation = inc;
         ckf.switch.control.set_node_incarnation(i, inc);
     }
@@ -8100,6 +8106,7 @@ mod keyframe_file_tests {
         // with incarnation 0, and malformed v15 incarnation extensions fail closed
         // identically in both decode_keyframe and GC.
         let mut v15_kf = v14_kf.clone();
+        v15_kf.nodes[0].boot_count = 4;
         v15_kf.nodes[0].incarnation = 3;
         v15_kf.switch.control.set_node_incarnation(0, 3);
         let v15_bytes = encode_keyframe(&v15_kf).expect("encode v15");
@@ -8107,6 +8114,16 @@ mod keyframe_file_tests {
         assert_eq!(back_v15.nodes[0].incarnation, 3);
         assert_eq!(back_v15.switch.control.node_incarnations().get(&0), Some(&3));
         decode_keyframe_live_assets(&v15_bytes).expect("gc accepts valid v15");
+
+        // Impossible incarnation >= boot_count (and u32::MAX) must fail closed in both restore and GC.
+        for bad_inc in [1u32, 2, u32::MAX] {
+            let mut bad_inc_kf = v14_kf.clone();
+            bad_inc_kf.nodes[0].boot_count = 1;
+            bad_inc_kf.nodes[0].incarnation = bad_inc;
+            let bad_inc_bytes = encode_keyframe(&bad_inc_kf).expect("encode impossible inc");
+            assert!(decode_keyframe(&bad_inc_bytes).is_err());
+            assert!(decode_keyframe_live_assets(&bad_inc_bytes).is_err());
+        }
 
         let mut v14_legacy = CKF_MAGIC.to_vec();
         v14_legacy.extend_from_slice(&CKF_VERSION_V14.to_le_bytes());

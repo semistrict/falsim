@@ -4358,6 +4358,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 },
             ],
             nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
             nodes: vec![srv, drv],
         }
     };
@@ -4489,6 +4491,8 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![srv],
     };
     let opts = ClusterRunOptions {
@@ -4536,12 +4540,13 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
     assert_eq!(parse_field(rep_boot_line, "sentinel="), "absent");
     assert_eq!(parse_field(rep_boot_line, "env_inc="), "1");
 
-    // Save v15 snapshot at incarnation 1 and verify start_from_snapshot preserves it.
+    // Save v15 snapshot at incarnation 1 and verify start_from_snapshot preserves
+    // both node incarnation AND cumulative cluster replacements count (#8300).
     let snap_path = tmp_sess.dir.join("after-replace.rwcsnap");
     session
         .save_snapshot(None, &snap_path)
         .expect("save v15 snapshot");
-    let restored_sess = ClusterSession::start_from_snapshot(
+    let mut restored_sess = ClusterSession::start_from_snapshot(
         tmp_sess.home.clone(),
         &snap_path,
         None,
@@ -4554,7 +4559,14 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         1,
         "restored v15 snapshot must preserve node incarnation"
     );
-    drop(restored_sess);
+    let snap_run = restored_sess
+        .finish(Some(true), None)
+        .expect("finish restored v15 snapshot");
+    assert_eq!(
+        snap_run.manifest.outcome.as_ref().expect("snap outcome").replacements,
+        1,
+        "restored v15 snapshot must preserve cumulative cluster replacements"
+    );
 
     // Rewind back past ReplaceNode: incarnation returns to 0 and ordinary restart
     // observes the pre-replacement /data/sentinel!
@@ -4581,6 +4593,146 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         "rewinding past ReplaceNode must restore pre-replacement /data/sentinel: {rewound_out}"
     );
     assert_eq!(parse_field(rewound_boot, "env_inc="), "0");
+
+    // Rewind with an immediate BranchConfig ReplaceNode must keep fresh trace
+    // encoders and replay bit-for-bit under CompareMachine::Every (#8298).
+    let imm_branch = falsim_vmm::cluster::BranchConfig {
+        seed: 999,
+        schedule: 3,
+        fault_window: 0..u64::MAX,
+        faults: vec![falsim_vmm::net::FaultKind::ReplaceNode { node: 0 }],
+        ..falsim_vmm::cluster::BranchConfig::default()
+    };
+    let _ = session
+        .rewind(&cp_before_replace, Some(&imm_branch))
+        .expect("rewind with immediate ReplaceNode");
+    assert_eq!(session.status().expect("status imm").nodes[0].incarnation, 1);
+    let _ = session
+        .advance(Some(250_000_000), None, None)
+        .expect("advance after immediate branch ReplaceNode");
+    let imm_run = session
+        .finish(Some(true), None)
+        .expect("finish immediate branch ReplaceNode");
+    let imm_replayed = imm_run
+        .replay(&tmp_sess.home, CompareMachine::Every)
+        .expect("replay immediate branch ReplaceNode");
+    assert!(
+        imm_replayed.identical,
+        "immediate branch ReplaceNode replay diverged: {imm_replayed:?}"
+    );
+
+    // Regression test (#8301): replacing a completed node in a stop_when=all
+    // session must fire its recorded pinned ReplaceNode during standalone replay.
+    let tmp_done = TempHome::new("replace-after-exit");
+    let done_node = node_spec(
+        "n0",
+        "10.0.0.1",
+        "service",
+        "echo EXIT_BOOT inc=${FALSIM_NODE_INCARNATION:-unset}",
+        0,
+        0,
+    );
+    let done_spec = ClusterSpecFile {
+        name: "replace-after-exit".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![done_node],
+    };
+    let mut done_sess = ClusterSession::start(
+        tmp_done.home.clone(),
+        &guest,
+        &done_spec,
+        PathBuf::from(".").as_path(),
+        &opts,
+    )
+    .expect("start replace-after-exit session");
+    let _ = done_sess.advance(None, None, None).expect("run boot 1 to exit");
+    let (b2, i1) = done_sess.replace_node("n0").expect("replace exited node");
+    assert_eq!((b2, i1), (2, 1));
+    let _ = done_sess.advance(None, None, None).expect("run boot 2 to exit");
+    let done_run = done_sess.finish(None, None).expect("finish replace-after-exit");
+    let done_replayed = done_run
+        .replay(&tmp_done.home, CompareMachine::Every)
+        .expect("replay replace-after-exit");
+    assert!(
+        done_replayed.identical,
+        "replace-after-exit replay diverged: {done_replayed:?}"
+    );
+    assert!(
+        done_run
+            .net_events()
+            .expect("done net events")
+            .iter()
+            .any(|e| matches!(e, NetEvent::NodeReplace { node: 0, boot_count: 2, incarnation: 1, .. }))
+    );
+
+    // Regression test (#8297): if cold ReplaceNode fails mid-boot on a crashed
+    // node (e.g. kernel missing), disk wipe is rolled back so a subsequent
+    // ordinary restart still sees the pre-failure /data/sentinel.
+    let tmp_fail = TempHome::new("replace-fail-rollback");
+    let kernel_copy = tmp_fail.dir.join("kernel-ephemeral");
+    fs::copy(&guest.kernel, &kernel_copy).expect("copy kernel");
+    let ephemeral_guest = Guest {
+        kernel: kernel_copy.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+    };
+    let mut cold_opts = opts.clone();
+    cold_opts.fast_restart = Some(false);
+    let mut fail_sess = ClusterSession::start(
+        tmp_fail.home.clone(),
+        &ephemeral_guest,
+        &sess_spec,
+        PathBuf::from(".").as_path(),
+        &cold_opts,
+    )
+    .expect("start fail-rollback session");
+    let _ = fail_sess
+        .advance(Some(250_000_000), None, None)
+        .expect("advance boot 1");
+    fail_sess.crash("srv").expect("crash srv");
+    fs::remove_file(&kernel_copy).expect("remove kernel to force ReplaceNode boot error");
+    assert!(
+        fail_sess.replace_node("srv").is_err(),
+        "ReplaceNode must fail when kernel cannot be loaded"
+    );
+    assert_eq!(
+        fail_sess.status().expect("status after failed replace").nodes[0].incarnation,
+        0
+    );
+    fs::copy(&guest.kernel, &kernel_copy).expect("restore kernel");
+    fail_sess.restart("srv").expect("ordinary restart after failed ReplaceNode");
+    let _ = fail_sess
+        .advance(Some(250_000_000), None, None)
+        .expect("advance after rollback restart");
+    let (rb_lines, _) = fail_sess
+        .logs("srv", falsim_core::cluster_session::LogStream::Output, 0)
+        .expect("logs after rollback restart");
+    let rb_boot = rb_lines
+        .join("\n")
+        .lines()
+        .rfind(|l| l.starts_with("REP_BOOT "))
+        .expect("rollback boot line")
+        .to_string();
+    assert_eq!(
+        parse_field(&rb_boot, "sentinel="),
+        "inc-0-boot-1",
+        "failed ReplaceNode must roll back disk wipe so ordinary restart keeps /data/sentinel: {rb_lines:?}"
+    );
+    assert_eq!(parse_field(&rb_boot, "env_inc="), "0");
 }
 
 /// Verifies first-class heterogeneous / mixed-version per-node rootfs clusters:
@@ -4713,6 +4865,8 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
             },
         ],
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             make_node("host-a", "10.0.0.1", &root_v1, "6"),
             make_node("host-b", "10.0.0.2", &root_v2, "6"),
@@ -4793,6 +4947,8 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         },
         faults: Vec::new(),
         nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
         nodes: vec![
             make_node("host-a", "10.0.0.1", &root_v1, "4"),
             make_node("host-b", "10.0.0.2", &root_v2, "4"),

@@ -955,6 +955,12 @@ impl BackingFile {
 ///
 /// Shares unmodified 4 MiB L2 block-table leaves, CoW free-slot bitmap leaves,
 /// and its backing-file generation via [`Arc`], holding a pin on `log_len` so
+/// Pre-allocated empty backing file for transactional [`VirtualDisk::commit_wipe`].
+#[derive(Debug)]
+pub struct StagedDiskWipe {
+    backing: Arc<BackingFile>,
+}
+
 /// slots needed by this checkpoint are never overwritten or truncated while it
 /// stays alive.
 #[derive(Clone, Debug)]
@@ -2443,18 +2449,21 @@ impl VirtualDisk {
         Ok(true)
     }
 
-    /// Replaces the disk's contents with a fresh all-zero disk of the exact
-    /// same capacity (`ReplaceNode` / permanent pod replacement semantics),
-    /// clearing any base image fallthrough, committed blocks, and dirty
-    /// volatile sectors.
-    ///
-    /// Allocates a new backing file generation sharing `self.owner_id` BEFORE
-    /// mutating live state so any existing [`DiskCheckpoint`] keeps its pinned
-    /// backing generation intact and rewinding back past the replacement
-    /// restores the pre-replacement disk cleanly.
-    pub fn wipe(&mut self) -> Result<()> {
-        let new_backing = BackingFile::create(self.owner_id, self.spill_dir.as_deref())?;
-        self.backing = new_backing;
+    /// Fallibly pre-allocates a fresh backing file generation for a
+    /// transactional [`VirtualDisk::commit_wipe`] without mutating live disk
+    /// state.
+    pub fn stage_wipe(&self) -> Result<StagedDiskWipe> {
+        let backing = BackingFile::create(self.owner_id, self.spill_dir.as_deref())?;
+        Ok(StagedDiskWipe { backing })
+    }
+
+    /// Infallibly swaps in a pre-allocated [`StagedDiskWipe`], resetting all
+    /// base-image fallthrough, committed blocks, dirty volatile sectors, and
+    /// disk counters while preserving capacity, faults, `rng_state`, and every
+    /// existing [`DiskCheckpoint`] handle (so `rewind(&cp)` can restore
+    /// pre-wipe sectors intact, including on transactional rollback).
+    pub fn commit_wipe(&mut self, staged: StagedDiskWipe) {
+        self.backing = staged.backing;
         self.base = None;
         self.log_len = 0;
         self.free_bitmap = FreeSlotBitmap::default();
@@ -2465,6 +2474,15 @@ impl VirtualDisk {
             capacity_bytes: self.capacity_bytes,
             ..DiskStats::default()
         };
+    }
+
+    /// Replaces the disk's contents with a fresh all-zero disk of the exact
+    /// same capacity (`ReplaceNode` / permanent pod replacement semantics),
+    /// clearing any base image fallthrough, committed blocks, and dirty
+    /// volatile sectors.
+    pub fn wipe(&mut self) -> Result<()> {
+        let staged = self.stage_wipe()?;
+        self.commit_wipe(staged);
         Ok(())
     }
 
@@ -5294,6 +5312,19 @@ mod tests {
             assert!(disk.read_sectors(blk * SECTORS_PER_BLOCK, &mut buf).unwrap());
             assert_eq!(buf, [0u8; BLOCK_SIZE]);
         }
+
+        // Transactional stage_wipe failure (e.g. spill_dir points to a regular file ->
+        // ENOTDIR even under root) must leave live disk state completely untouched
+        // and post-error usable (#8297).
+        let not_a_dir = dir.join("not-a-dir");
+        fs::write(&not_a_dir, b"file").unwrap();
+        disk.spill_dir = Some(not_a_dir);
+        let stats_before_err = disk.stats();
+        assert!(disk.stage_wipe().is_err());
+        assert_eq!(disk.stats(), stats_before_err);
+        assert!(disk.read_sectors(0, &mut buf).unwrap());
+        assert_eq!(buf, [0xEEu8; BLOCK_SIZE]);
+        disk.assert_invariants();
 
         let _ = fs::remove_dir_all(&dir);
     }
