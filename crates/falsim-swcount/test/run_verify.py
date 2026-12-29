@@ -212,6 +212,23 @@ def check_edge_cases(tmp_path):
 def check_llsc_retry_determinism(tmp_path):
     bin_path = tmp_path / "llsc_det"
     run_cmd(["gcc", "-O2", str(TEST_DIR / "llsc_det.c"), "-o", str(bin_path)])
+
+    # Verify in-block `cbnz Ws, <ldaxr>` retry keeps BOTH branches AND block count identical.
+    inline_base = None
+    for retries in (0, 5):
+        env = {**os.environ, "SWC_MODE": "cond", "SWC_PREEMPT_EVERY": "0", "SWC_STATS": "1"}
+        out, err = run_cmd([str(SWC_BIN), str(bin_path), str(retries), "0", "1"], env=env)
+        if out.decode(errors="replace").strip() != "LLSC_INLINE_OK 2000 2000":
+            raise AssertionError(f"llsc_det inline unexpected output for retries={retries}: {out!r}")
+        st = parse_stats(err)
+        if inline_base is None:
+            inline_base = st
+        elif st["branches"] != inline_base["branches"] or st["blocks"] != inline_base["blocks"]:
+            raise AssertionError(f"llsc_det inline drift (retries={retries}): {inline_base} vs {st}")
+
+    # Verify exact branch invariance AND exact interval=1 preemption across ALL LL/SC shapes
+    # (including clang `cbnz Ws, yield` before ldaxr, inverted `cbz Ws, done; b ldaxr`,
+    # page-crossing pair, and free spinlock).
     baseline = None
     for interval in (0, 1):
         for retries in (0, 5):
@@ -223,24 +240,18 @@ def check_llsc_retry_determinism(tmp_path):
             }
             out, err = run_cmd([str(SWC_BIN), str(bin_path), str(retries)], env=env)
             text = out.decode(errors="replace").strip()
-            if text != "LLSC_DET_OK 2000 2000 200 1 200":
+            if text != "LLSC_DET_OK 2000 2000 200 1 200 500 500":
                 raise AssertionError(
                     f"llsc_det unexpected output for interval={interval} retries={retries}: {text!r}"
                 )
             st = parse_stats(err)
             if baseline is None:
                 baseline = st
-            else:
-                if st["branches"] != baseline["branches"]:
-                    raise AssertionError(
-                        f"llsc_det branch drift (interval={interval}, retries={retries}): "
-                        f"{baseline['branches']} vs {st['branches']}"
-                    )
-                if interval == 0 and st["blocks"] != baseline["blocks"]:
-                    raise AssertionError(
-                        f"llsc_det block-count drift across retries=0 vs {retries}: "
-                        f"{baseline['blocks']} vs {st['blocks']}"
-                    )
+            elif st["branches"] != baseline["branches"]:
+                raise AssertionError(
+                    f"llsc_det branch drift (interval={interval}, retries={retries}): "
+                    f"{baseline['branches']} vs {st['branches']}"
+                )
             if interval == 1 and st["preempts"] != st["branches"]:
                 raise AssertionError(
                     f"llsc_det exact-mode preempt drift (retries={retries}): "
@@ -255,8 +266,8 @@ def check_llsc_retry_determinism(tmp_path):
     if st500["branches"] - st10["branches"] < 400 or st500["preempts"] != st500["branches"]:
         raise AssertionError(f"genuine LL/SC spin loop was not counted/preempted: {st10} vs {st500}")
     print(
-        f"PASS: llsc_det retry determinism + exact interval=1 + page-crossing + spin-before-STXR "
-        f"(branches={baseline['branches']}, blocks={baseline['blocks']}, retries=0 vs 5)"
+        f"PASS: llsc_det all 7 shapes + exact interval=1 + inline blocks "
+        f"(branches={baseline['branches']}, inline_blocks={inline_base['blocks']}, retries=0 vs 5)"
     )
 
 

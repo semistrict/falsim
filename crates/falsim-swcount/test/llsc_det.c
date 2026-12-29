@@ -125,29 +125,95 @@ static uint64_t run_free_spinlock(uint32_t iters) {
     return acquired;
 }
 
+/* Shape (a) from clang -O2 weak-CAS spinlock: `cbnz Ws, X` targets a `yield`
+ * instruction BEFORE `ldaxr`, not `ldaxr` itself. Spurious retries must still
+ * retire the exact same conditional branch count. */
+static uint64_t run_llsc_retry_to_yield(volatile uint64_t *slot, uint32_t iters, uint32_t retries) {
+    for (uint32_t i = 0; i < iters; i++) {
+        uint64_t val = 0;
+        uint32_t rem = retries;
+        __asm__ volatile(
+            "1:\n"
+            "yield\n"
+            "ldaxr %[val], [%[ptr]]\n"
+            "cbz   %w[rem], 2f\n"
+            "sub   %w[rem], %w[rem], #1\n"
+            "str   %[val], [%[ptr]]\n"
+            "2:\n"
+            "add   %[val], %[val], #1\n"
+            "stlxr w17, %[val], [%[ptr]]\n"
+            "cbnz  w17, 1b\n"
+            : [val] "=&r"(val), [rem] "+&r"(rem)
+            : [ptr] "r"(slot)
+            : "x17", "memory");
+    }
+    return *slot;
+}
+
+/* Shape (b): inverted `cbz Ws, done; b 1b` store-success branch. Spurious
+ * retries fall through to `b 1b` and must not drift branch counts. */
+static uint64_t run_llsc_inverted_cbz(volatile uint64_t *slot, uint32_t iters, uint32_t retries) {
+    for (uint32_t i = 0; i < iters; i++) {
+        uint64_t val = 0;
+        uint32_t rem = retries;
+        __asm__ volatile(
+            "1:\n"
+            "ldaxr %[val], [%[ptr]]\n"
+            "cbz   %w[rem], 2f\n"
+            "sub   %w[rem], %w[rem], #1\n"
+            "str   %[val], [%[ptr]]\n"
+            "2:\n"
+            "add   %[val], %[val], #1\n"
+            "stlxr w17, %[val], [%[ptr]]\n"
+            "cbz   w17, 3f\n"
+            "b     1b\n"
+            "3:\n"
+            : [val] "=&r"(val), [rem] "+&r"(rem)
+            : [ptr] "r"(slot)
+            : "x17", "memory");
+    }
+    return *slot;
+}
+
 int main(int argc, char **argv) {
     /* Parse single digit branchlessly so argv parsing itself does not vary branch count. */
     uint32_t retries = (argc > 1) ? (uint32_t)(unsigned char)(argv[1][0] - '0') : 0;
     uint32_t spins = (argc > 2) ? (uint32_t)atoi(argv[2]) : 0;
+    uint32_t inline_only = (argc > 3) ? (uint32_t)(unsigned char)(argv[3][0] - '0') : 0;
     volatile uint64_t a = 0;
     volatile uint64_t b = 0;
     volatile uint64_t c = 0;
     volatile uint64_t d = 0;
+    volatile uint64_t f = 0;
+    volatile uint64_t g = 0;
     uint64_t ra = run_llsc_w15(&a, 2000, retries);
     uint64_t rb = run_llsc_w17(&b, 2000, retries);
+    if (inline_only) {
+        if (ra != 2000 || rb != 2000) {
+            fprintf(stderr, "FAIL: unexpected inline sums ra=%llu rb=%llu\n",
+                    (unsigned long long)ra, (unsigned long long)rb);
+            return 1;
+        }
+        printf("LLSC_INLINE_OK %llu %llu\n", (unsigned long long)ra, (unsigned long long)rb);
+        return 0;
+    }
     uint64_t rc = run_page_crossing_llsc(&c, 200);
     uint64_t rd = run_spin_before_stxr(&d, spins);
     uint64_t re = run_free_spinlock(200);
-    if (ra != 2000 || rb != 2000 || rc != 200 || rd != 1 || re != 200) {
-        fprintf(stderr, "FAIL: unexpected sums ra=%llu rb=%llu rc=%llu rd=%llu re=%llu\n",
+    uint64_t rf = run_llsc_retry_to_yield(&f, 500, retries);
+    uint64_t rg = run_llsc_inverted_cbz(&g, 500, retries);
+    if (ra != 2000 || rb != 2000 || rc != 200 || rd != 1 || re != 200 || rf != 500 || rg != 500) {
+        fprintf(stderr, "FAIL: unexpected sums ra=%llu rb=%llu rc=%llu rd=%llu re=%llu rf=%llu rg=%llu\n",
                 (unsigned long long)ra, (unsigned long long)rb,
                 (unsigned long long)rc, (unsigned long long)rd,
-                (unsigned long long)re);
+                (unsigned long long)re, (unsigned long long)rf,
+                (unsigned long long)rg);
         return 1;
     }
-    printf("LLSC_DET_OK %llu %llu %llu %llu %llu\n",
+    printf("LLSC_DET_OK %llu %llu %llu %llu %llu %llu %llu\n",
            (unsigned long long)ra, (unsigned long long)rb,
            (unsigned long long)rc, (unsigned long long)rd,
-           (unsigned long long)re);
+           (unsigned long long)re, (unsigned long long)rf,
+           (unsigned long long)rg);
     return 0;
 }

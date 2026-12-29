@@ -1006,6 +1006,8 @@ fn flush_cache_locked(g: &mut SwcGlobal) {
     g.page_count = 0;
     g.edge_used = 0;
     g.pnode_used = 0;
+    g.fault_entries = [BlockEntry::default(); 16];
+    g.fault_entry_cursor = 0;
 
     // Atomically clear `block_map`, `page_map`, and `page_bitmap` so lock-free
     // readers never race with non-atomic zeroing.
@@ -1193,10 +1195,15 @@ enum LlscBranchKind {
     /// Forward branch abandoning the `LD[A]XR..ST[L]XR` attempt (`target > stxr_pc`).
     /// Not counted on fallthrough (invariant to spurious retries), counted on the taken exit path.
     AbandonForward,
-    /// Proven exclusive-store failure retry branch (`cbnz Ws, load` / `tbnz Ws, #0, load`
-    /// / `cmp Ws, #0; b.ne load`) jumping back to `load_orig_pc`.
-    /// Skipped for counting and branched directly back to `load_shadow_pc` in-block.
-    StoreRetry(u64),
+    /// Direct store-failure test (`cbnz Ws`, `tbnz Ws, #0`, or `b.ne` after `cmp/tst`):
+    /// taken path (store failed) is uncounted (and jumps straight to `Some(load_shadow)`
+    /// in-block when targeting the opening `LD[A]XR`); fallthrough (store succeeded)
+    /// counts 1 branch in `EveryCond`.
+    StoreFailTaken(Option<u64>),
+    /// Inverted store-success test (`cbz Ws`, `tbz Ws, #0`, or `b.eq` after `cmp/tst`):
+    /// fallthrough (store failed, e.g. `cbz Ws, done; b load`) is uncounted; taken path
+    /// (store succeeded) counts 1 branch via `cold_taken`.
+    StoreSuccessTaken,
 }
 
 /// Tracks ARM64 Load-Link / Store-Conditional (`LD[A]XR`..`ST[L]XR`) exclusive
@@ -1308,28 +1315,34 @@ impl LlscTracker {
             // Forward branch jumping past `ST[L]XR` abandons the exclusive attempt.
             return LlscBranchKind::AbandonForward;
         }
-        // Only suppress counting on a proven store-failure retry branch back to the
-        // matching `LD[A]XR` (`CBNZ Ws, load`, `TBNZ Ws, #0, load`, or `B.NE load`
-        // immediately after `CMP Ws, #0` / `TST Ws, Ws`).
-        if let Some((load_orig, load_shadow)) = self.load_target
-            && target == load_orig
-            && load_shadow != 0
-        {
-            let is_cbnz_ws = is_cbz
-                && ((insn >> 24) & 1) == 1
-                && self.status_reg.is_some_and(|(ws, _)| (insn & 31) == ws);
-            let is_tbnz0_ws = is_tbz
-                && ((insn >> 24) & 1) == 1
-                && ((insn >> 31) & 1) == 0
-                && ((insn >> 19) & 0x1F) == 0
-                && self.status_reg.is_some_and(|(ws, _)| (insn & 31) == ws);
-            let is_bne_status = is_bcond && (insn & 0xF) == 1 && self.status_flags_ttl > 0;
-            if is_cbnz_ws || is_tbnz0_ws || is_bne_status {
-                self.status_reg = None;
-                self.status_flags_ttl = 0;
-                self.load_target = None;
-                return LlscBranchKind::StoreRetry(load_shadow);
-            }
+        // Direct test of a live `ST[L]XR` status register `Ws` (`CBZ`/`CBNZ Ws`,
+        // `TBZ`/`TBNZ Ws, #0`, or `B.EQ`/`B.NE` immediately after `CMP Ws, #0` /
+        // `TST Ws, Ws`): never count the store-failure edge (invariant to spurious
+        // host-preemption retries regardless of target or polarity), and always
+        // count the store-success edge (so loops of successful stores stay metered).
+        let is_cb_ws = is_cbz && self.status_reg.is_some_and(|(ws, _)| (insn & 31) == ws);
+        let is_tb0_ws = is_tbz
+            && ((insn >> 31) & 1) == 0
+            && ((insn >> 19) & 0x1F) == 0
+            && self.status_reg.is_some_and(|(ws, _)| (insn & 31) == ws);
+        let is_fail_polarity = ((is_cb_ws || is_tb0_ws) && ((insn >> 24) & 1) == 1)
+            || (is_bcond && (insn & 0xF) == 1 && self.status_flags_ttl > 0);
+        let is_succ_polarity = ((is_cb_ws || is_tb0_ws) && ((insn >> 24) & 1) == 0)
+            || (is_bcond && (insn & 0xF) == 0 && self.status_flags_ttl > 0);
+        if is_fail_polarity {
+            let inline_shadow = self
+                .load_target
+                .and_then(|(orig, shadow)| (orig == target && shadow != 0).then_some(shadow));
+            self.status_reg = None;
+            self.status_flags_ttl = 0;
+            self.load_target = None;
+            return LlscBranchKind::StoreFailTaken(inline_shadow);
+        }
+        if is_succ_polarity {
+            self.status_reg = None;
+            self.status_flags_ttl = 0;
+            self.load_target = None;
+            return LlscBranchKind::StoreSuccessTaken;
         }
         LlscBranchKind::Normal
     }
@@ -1462,7 +1475,7 @@ fn block_has_counted_branch(mode: Mode, ras_mode: RasMode, orig_pc: u64) -> bool
             };
             let target = pc.wrapping_add(off as u64);
             match llsc.check_cond_branch(insn, pc, is_bcond, is_cbz, is_tbz, target) {
-                LlscBranchKind::Normal => {
+                LlscBranchKind::Normal | LlscBranchKind::StoreSuccessTaken => {
                     if mode == Mode::EveryCond || target <= pc {
                         return true;
                     }
@@ -1470,12 +1483,12 @@ fn block_has_counted_branch(mode: Mode, ras_mode: RasMode, orig_pc: u64) -> bool
                 LlscBranchKind::SpinBeforeStxr => {
                     return true;
                 }
-                LlscBranchKind::AbandonForward => {
+                LlscBranchKind::AbandonForward | LlscBranchKind::StoreFailTaken(_) => {
                     if mode == Mode::EveryCond {
                         return true;
                     }
                 }
-                LlscBranchKind::InternalForward | LlscBranchKind::StoreRetry(_) => {}
+                LlscBranchKind::InternalForward => {}
             }
             pc = pc.wrapping_add(4);
             continue;
@@ -2928,9 +2941,45 @@ fn translate_body(
                 continue;
             }
 
-            // Fast in-block LL/SC retry backedge (`ST[L]XR` failed -> jump straight to `LD[A]XR`).
-            if let LlscBranchKind::StoreRetry(loop_shadow) = llsc_kind {
-                if virt_rt {
+            // Store-failure branch (`cbnz Ws`, `tbnz Ws,#0`, `b.ne`): taken path
+            // (store failed) is NEVER counted (and jumps directly to `load_shadow`
+            // in-block when targeting the opening `LD[A]XR`); fallthrough (store
+            // succeeded) counts 1 branch in `EveryCond`.
+            if let LlscBranchKind::StoreFailTaken(inline_shadow) = llsc_kind {
+                if g.mode == Mode::EveryCond && !exact_mode && !has_entry_tbnz {
+                    emit_guard_tbnz(g, e, ec, pc);
+                    has_entry_tbnz = true;
+                }
+                if let Some(loop_shadow) = inline_shadow {
+                    if virt_rt {
+                        e.emit32(encode::str_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
+                        e.emit32(encode::ldr_uoff(
+                            16,
+                            TLS_REG,
+                            if rt == BUDGET_REG {
+                                offset_of!(SwcTls, guest_x18)
+                            } else {
+                                offset_of!(SwcTls, guest_x15)
+                            },
+                        ));
+                        let test_insn = (insn & !31) | 16;
+                        if let Some(rew) = patch_branch_insn(test_insn, 12) {
+                            e.emit32(rew);
+                        }
+                        e.emit32(encode::ldr_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
+                        e.emit32(encode::b(12));
+                        e.emit32(encode::ldr_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
+                        let b_pc = e.pc();
+                        e.emit32(encode::b(loop_shadow.wrapping_sub(b_pc) as i64));
+                    } else {
+                        let br_pc = e.pc();
+                        if let Some(patched) =
+                            patch_branch_insn(insn, loop_shadow.wrapping_sub(br_pc) as i64)
+                        {
+                            e.emit32(patched);
+                        }
+                    }
+                } else if virt_rt {
                     e.emit32(encode::str_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
                     e.emit32(encode::ldr_uoff(
                         16,
@@ -2948,15 +2997,14 @@ fn translate_body(
                     e.emit32(encode::ldr_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
                     e.emit32(encode::b(12));
                     e.emit32(encode::ldr_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
-                    let b_pc = e.pc();
-                    e.emit32(encode::b(loop_shadow.wrapping_sub(b_pc) as i64));
+                    emit_direct_edge(g, e, &mut df, target, opts);
                 } else {
-                    let br_pc = e.pc();
-                    if let Some(patched) =
-                        patch_branch_insn(insn, loop_shadow.wrapping_sub(br_pc) as i64)
-                    {
-                        e.emit32(patched);
-                    }
+                    emit_cond_edge(g, e, &mut df, insn, target, opts);
+                }
+                // Fallthrough = store succeeded: count 1 branch in `EveryCond`.
+                if g.mode == Mode::EveryCond {
+                    emit_count_branch(e, &mut df, pc, exact_mode);
+                    counted_in_block += 1;
                 }
                 pc = fallthrough;
                 if exact_mode
@@ -2969,16 +3017,21 @@ fn translate_body(
                 continue;
             }
 
-            // Taken-only counted branch inside `LD[A]XR..ST[L]XR`:
+            // Taken-only counted branch inside `LD[A]XR..ST[L]XR` or inverted store test:
             // - `SpinBeforeStxr` (backward wait-loop before `ST[L]XR`, e.g. spinlock):
             //   count ONLY when taken (backedge spin) so the fallthrough into `ST[L]XR`
             //   for a free lock stays callback-free and never livelocks at interval=1.
             // - `AbandonForward` (forward exit past `ST[L]XR`, e.g. CAS mismatch):
             //   count ONLY when taken in `EveryCond` so fallthrough retries never double-count
             //   while abandoned attempts remain accounted and preemptible.
+            // - `StoreSuccessTaken` (`cbz Ws, done` / `tbz Ws,#0, done` / `b.eq done`):
+            //   count ONLY when taken (store succeeded) so fallthrough failure retries
+            //   never drift branch counts while successful-store loops remain metered.
             let count_taken_only = (llsc_kind == LlscBranchKind::SpinBeforeStxr
                 && g.mode != Mode::DbiOnly)
-                || (llsc_kind == LlscBranchKind::AbandonForward && g.mode == Mode::EveryCond);
+                || (llsc_kind == LlscBranchKind::AbandonForward && g.mode == Mode::EveryCond)
+                || (llsc_kind == LlscBranchKind::StoreSuccessTaken
+                    && (g.mode == Mode::EveryCond || (g.mode == Mode::Backedge && target <= pc)));
             if count_taken_only {
                 if !exact_mode && !has_entry_tbnz {
                     emit_guard_tbnz(g, e, ec, pc);
@@ -3022,7 +3075,8 @@ fn translate_body(
 
             let skip_llsc = matches!(
                 llsc_kind,
-                LlscBranchKind::StoreRetry(_)
+                LlscBranchKind::StoreFailTaken(_)
+                    | LlscBranchKind::StoreSuccessTaken
                     | LlscBranchKind::AbandonForward
                     | LlscBranchKind::SpinBeforeStxr
             );
@@ -3187,6 +3241,7 @@ fn translate_body(
         // hit, trap to `swc_slow_ic_ivau` and redispatch fresh code at `pc + 4`
         // so self-modifying code later in the same block never runs stale insns.
         if (insn & 0xFFFF_FFE0) == 0xD50B_7520 {
+            llsc.observe_non_branch(insn, pc, e.pc(), start_page, Some(&mut df));
             let rt = insn & 31;
             let next_pc = pc.wrapping_add(4);
             if rt != SCR2 && rt != 17 && rt != BUDGET_REG && rt != TLS_REG && rt != 31 {
@@ -3231,6 +3286,7 @@ fn translate_body(
 
         // 6. MRS Xt, CTR_EL0: clear DIC[29] and IDC[28] so JITs emit IC IVAU.
         if (insn & 0xFFFF_FFE0) == 0xD53B_0020 {
+            llsc.observe_non_branch(insn, pc, e.pc(), start_page, Some(&mut df));
             let rt = insn & 31;
             if rt == BUDGET_REG || rt == TLS_REG {
                 e.emit32(encode::str_uoff(16, TLS_REG, offset_of!(SwcTls, scratch)));
@@ -3256,6 +3312,7 @@ fn translate_body(
 
         // 7. ADR / ADRP (with ADRP + ADD Xd, Xd, #imm12 fusion).
         if (insn & 0x1F00_0000) == 0x1000_0000 {
+            llsc.observe_non_branch(insn, pc, e.pc(), start_page, Some(&mut df));
             let is_adrp = (insn & 0x8000_0000) != 0;
             let rd = insn & 31;
             let imm21 = ((((insn >> 5) & 0x7_FFFF) as u64) << 2) | (((insn >> 29) & 3) as u64);
@@ -3320,6 +3377,7 @@ fn translate_body(
 
         // 8. LDR / LDRSW / PRFM (PC-relative literal).
         if (insn & 0x3B00_0000) == 0x1800_0000 {
+            llsc.observe_non_branch(insn, pc, e.pc(), start_page, Some(&mut df));
             emit_ldr_literal(e, ec, insn, pc, exact_mode);
             pc = pc.wrapping_add(4);
             continue;
@@ -4907,6 +4965,13 @@ fn retire_local_delta(g: &SwcGlobal, tls: &mut SwcTls) -> u64 {
         tls.budget + SWC_BUDGET_BIAS
     };
     let delta = (tls.slice_budget as i64 - rem).max(0) as u64;
+    // Clear local uncharged accounting BEFORE publishing `delta` so a signal
+    // arriving in the middle of this function sees `slice_budget == 0` and
+    // never double-charges `delta`.
+    tls.slice_budget = 0;
+    tls.in_exact = 0;
+    tls.budget = -SWC_BUDGET_BIAS;
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     if delta > 0 {
         tls.total_retired = tls.total_retired.wrapping_add(delta);
         if !g.shared_page.is_null() {
@@ -4918,9 +4983,6 @@ fn retire_local_delta(g: &SwcGlobal, tls: &mut SwcTls) -> u64 {
             }
         }
     }
-    tls.slice_budget = 0;
-    tls.in_exact = 0;
-    tls.budget = -SWC_BUDGET_BIAS;
     delta
 }
 
