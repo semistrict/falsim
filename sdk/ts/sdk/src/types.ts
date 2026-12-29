@@ -74,6 +74,11 @@ export interface NemesisConfig {
   maxClockDriftPpm?: number;
   protectNodes?: readonly string[];
   replaceProbPpm?: number;
+  diskStallProbPpm?: number;
+  maxDiskStallMs?: number;
+  diskErrorProbPpm?: number;
+  maxDiskErrorMs?: number;
+  diskErrorIoPpm?: number;
 }
 
 /** Schedule-driven fault injection profile (active when schedule > 0 or nemesis=true). */
@@ -93,6 +98,11 @@ export class Nemesis {
   public maxClockDriftPpm: number;
   public protectNodes: string[];
   public replaceProbPpm: number;
+  public diskStallProbPpm: number;
+  public maxDiskStallMs: number;
+  public diskErrorProbPpm: number;
+  public maxDiskErrorMs: number;
+  public diskErrorIoPpm: number;
 
   constructor(config: NemesisConfig = {}) {
     this.tickMs = config.tickMs ?? 100;
@@ -110,6 +120,11 @@ export class Nemesis {
     this.maxClockDriftPpm = config.maxClockDriftPpm ?? 0;
     this.protectNodes = config.protectNodes ? [...config.protectNodes] : [];
     this.replaceProbPpm = config.replaceProbPpm ?? 0;
+    this.diskStallProbPpm = config.diskStallProbPpm ?? 0;
+    this.maxDiskStallMs = config.maxDiskStallMs ?? 0;
+    this.diskErrorProbPpm = config.diskErrorProbPpm ?? 0;
+    this.maxDiskErrorMs = config.maxDiskErrorMs ?? 0;
+    this.diskErrorIoPpm = config.diskErrorIoPpm ?? 0;
   }
 
   toWire(): Record<string, unknown> {
@@ -142,6 +157,21 @@ export class Nemesis {
     if (this.maxClockDriftPpm) {
       out.max_clock_drift_ppm = Math.trunc(this.maxClockDriftPpm);
     }
+    if (this.diskStallProbPpm) {
+      out.disk_stall_prob_ppm = Math.trunc(this.diskStallProbPpm);
+    }
+    if (this.maxDiskStallMs) {
+      out.max_disk_stall_ms = Math.trunc(this.maxDiskStallMs);
+    }
+    if (this.diskErrorProbPpm) {
+      out.disk_error_prob_ppm = Math.trunc(this.diskErrorProbPpm);
+    }
+    if (this.maxDiskErrorMs) {
+      out.max_disk_error_ms = Math.trunc(this.maxDiskErrorMs);
+    }
+    if (this.diskErrorIoPpm) {
+      out.disk_error_io_ppm = Math.trunc(this.diskErrorIoPpm);
+    }
     return out;
   }
 }
@@ -168,6 +198,8 @@ export interface DiskFaultsConfig {
   partialFlushOnCrashPpm?: number;
   tornWriteOnCrashPpm?: number;
   ioErrorPpm?: number;
+  armAfterMount?: boolean;
+  failWritesOnly?: boolean;
 }
 
 /** Deterministic disk fault injection profile for a paravirtual disk (`/dev/rwd0`). */
@@ -180,6 +212,8 @@ export class DiskFaults {
   public partialFlushOnCrashPpm: number;
   public tornWriteOnCrashPpm: number;
   public ioErrorPpm: number;
+  public armAfterMount: boolean;
+  public failWritesOnly: boolean;
 
   constructor(config: DiskFaultsConfig = {}) {
     this.seed = config.seed ?? 0;
@@ -190,10 +224,12 @@ export class DiskFaults {
     this.partialFlushOnCrashPpm = config.partialFlushOnCrashPpm ?? 0;
     this.tornWriteOnCrashPpm = config.tornWriteOnCrashPpm ?? 0;
     this.ioErrorPpm = config.ioErrorPpm ?? 0;
+    this.armAfterMount = Boolean(config.armAfterMount ?? false);
+    this.failWritesOnly = Boolean(config.failWritesOnly ?? false);
   }
 
-  toWire(): Record<string, number> {
-    return {
+  toWire(): Record<string, number | boolean> {
+    const out: Record<string, number | boolean> = {
       seed: Math.trunc(this.seed),
       read_latency_us: Math.trunc(this.readLatencyUs),
       write_latency_us: Math.trunc(this.writeLatencyUs),
@@ -203,17 +239,25 @@ export class DiskFaults {
       torn_write_on_crash_ppm: Math.trunc(this.tornWriteOnCrashPpm),
       io_error_ppm: Math.trunc(this.ioErrorPpm),
     };
+    if (this.armAfterMount) out.arm_after_mount = true;
+    if (this.failWritesOnly) out.fail_writes_only = true;
+    return out;
   }
 }
 
 export type DiskFaultsInput = DiskFaults | DiskFaultsConfig | Record<string, unknown>;
 
-export function diskFaultsToWire(input: DiskFaultsInput): Record<string, number> {
+export function diskFaultsToWire(input: DiskFaultsInput): Record<string, number | boolean> {
   if (input instanceof DiskFaults) {
     return input.toWire();
   }
-  if ("read_latency_us" in input || "io_error_ppm" in input) {
-    return {
+  if (
+    "read_latency_us" in input ||
+    "io_error_ppm" in input ||
+    "arm_after_mount" in input ||
+    "fail_writes_only" in input
+  ) {
+    const out: Record<string, number | boolean> = {
       seed: Math.trunc(Number(input.seed ?? 0)),
       read_latency_us: Math.trunc(Number(input.read_latency_us ?? 0)),
       write_latency_us: Math.trunc(Number(input.write_latency_us ?? 0)),
@@ -223,6 +267,9 @@ export function diskFaultsToWire(input: DiskFaultsInput): Record<string, number>
       torn_write_on_crash_ppm: Math.trunc(Number(input.torn_write_on_crash_ppm ?? 0)),
       io_error_ppm: Math.trunc(Number(input.io_error_ppm ?? 0)),
     };
+    if (input.arm_after_mount) out.arm_after_mount = true;
+    if (input.fail_writes_only) out.fail_writes_only = true;
+    return out;
   }
   return new DiskFaults(input as DiskFaultsConfig).toWire();
 }

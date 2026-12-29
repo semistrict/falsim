@@ -107,6 +107,7 @@ export interface WorkloadBaseOptions {
   maxVirtualMs?: number;
   slice?: Duration;
   sliceUs?: number;
+  schedFuzzPpm?: number;
   packages?: readonly string[];
   seed?: number;
   schedule?: number;
@@ -117,6 +118,7 @@ export interface WorkloadBaseOptions {
   nemesis?: NemesisInput;
   nemesisEnabled?: boolean;
   buggify?: boolean;
+  triggerProbes?: readonly string[];
   keyframes?: boolean;
   echo?: boolean;
   wallTimeout?: Duration;
@@ -337,6 +339,7 @@ export function workloadToClusterOptions(def: WorkloadBaseOptions): ClusterOptio
     maxVirtualMs: def.maxVirtualMs,
     slice: def.slice,
     sliceUs: def.sliceUs,
+    schedFuzzPpm: def.schedFuzzPpm,
     packages: def.packages,
     seed: def.seed,
     schedule: def.schedule,
@@ -347,6 +350,7 @@ export function workloadToClusterOptions(def: WorkloadBaseOptions): ClusterOptio
     nemesis: def.nemesis,
     nemesisEnabled: def.nemesisEnabled,
     buggify: def.buggify,
+    triggerProbes: def.triggerProbes,
     keyframes: def.keyframes,
     echo: def.echo,
     wallTimeout: def.wallTimeout,

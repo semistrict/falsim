@@ -57,6 +57,17 @@ export interface NodeDiskController {
   stats(): Promise<Record<string, unknown> | null>;
   /** Configures deterministic disk fault injection on this node's virtual disk. */
   setFaults(faults?: DiskFaultsInput | DiskFaultsConfig): Promise<ClusterTimeResult>;
+  /** Deterministically stalls `virtio-blk` completions on this node. */
+  stall(
+    duration: Duration | { durationMs?: number; durationUs?: number; durationNs?: number },
+  ): Promise<UntilResult>;
+  /** Immediately clears an active disk stall on this node. */
+  unstall(): Promise<ClusterTimeResult>;
+  /** Injects a bounded transient `EIO` burst on this node's virtual disk. */
+  setError(
+    ioErrorPpm: number,
+    duration?: Duration | { durationMs?: number; durationUs?: number; durationNs?: number },
+  ): Promise<UntilResult>;
 }
 
 export interface NodeFsController {
@@ -159,6 +170,9 @@ export class NodeHandle<TNodeName extends string = string> {
     this.disk = {
       stats: () => this.diskStats(),
       setFaults: (faults) => this.setDiskFaults(faults),
+      stall: (duration) => this.stallDisk(duration),
+      unstall: () => this.unstallDisk(),
+      setError: (ioErrorPpm, duration) => this.setDiskError(ioErrorPpm, duration),
     };
 
     this.fs = {
@@ -290,6 +304,57 @@ export class NodeHandle<TNodeName extends string = string> {
 
   async setDiskFaults(faults?: DiskFaultsInput | DiskFaultsConfig): Promise<ClusterTimeResult> {
     return this.cluster.setDiskFaults(this.name, faults);
+  }
+
+  async stallDisk(
+    duration: Duration | { durationMs?: number; durationUs?: number; durationNs?: number },
+  ): Promise<UntilResult> {
+    if (
+      typeof duration === "string" ||
+      typeof duration === "number" ||
+      "ns" in duration ||
+      "us" in duration ||
+      "ms" in duration ||
+      "s" in duration
+    ) {
+      return this.cluster.stallDisk(this.name, {
+        durationNs: durationToNs(duration as Duration, "ms"),
+      });
+    }
+    return this.cluster.stallDisk(
+      this.name,
+      duration as { durationMs?: number; durationUs?: number; durationNs?: number },
+    );
+  }
+
+  async unstallDisk(): Promise<ClusterTimeResult> {
+    return this.cluster.unstallDisk(this.name);
+  }
+
+  async setDiskError(
+    ioErrorPpm: number,
+    duration?: Duration | { durationMs?: number; durationUs?: number; durationNs?: number },
+  ): Promise<UntilResult> {
+    if (duration === undefined) {
+      return this.cluster.setDiskError(this.name, ioErrorPpm);
+    }
+    if (
+      typeof duration === "string" ||
+      typeof duration === "number" ||
+      "ns" in duration ||
+      "us" in duration ||
+      "ms" in duration ||
+      "s" in duration
+    ) {
+      return this.cluster.setDiskError(this.name, ioErrorPpm, {
+        durationNs: durationToNs(duration as Duration, "ms"),
+      });
+    }
+    return this.cluster.setDiskError(
+      this.name,
+      ioErrorPpm,
+      duration as { durationMs?: number; durationUs?: number; durationNs?: number },
+    );
   }
 
   async clog(

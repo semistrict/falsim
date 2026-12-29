@@ -716,6 +716,7 @@ export interface ClusterOptions {
   maxVirtualMs?: number;
   slice?: Duration;
   sliceUs?: number;
+  schedFuzzPpm?: number;
   packages?: readonly string[];
   seed?: number;
   schedule?: number;
@@ -726,6 +727,7 @@ export interface ClusterOptions {
   nemesis?: NemesisInput;
   nemesisEnabled?: boolean;
   buggify?: boolean;
+  triggerProbes?: readonly string[];
   keyframes?: boolean;
   echo?: boolean;
   wallTimeout?: Duration;
@@ -774,6 +776,7 @@ export interface ExploreOptions {
   strictProperties?: boolean;
   edgePausePpm?: number;
   edgePauseMode?: "uniform" | "adaptive" | string;
+  schedFuzzPpm?: number;
   recordFailure?: boolean;
   recordMaxGroups?: number;
   minimize?: boolean;
@@ -789,6 +792,7 @@ export interface ExploreOptions {
   wallTimeoutMs?: number;
   sitesFrom?: readonly PathInput[];
   knownProbes?: readonly string[];
+  triggerProbes?: readonly string[];
   shardIndex?: number;
   shardCount?: number;
   backend?: string;
@@ -920,6 +924,7 @@ export class Cluster<TNodeName extends string = string> {
   private stopWhen: string;
   private maxVirtualMs: number;
   private sliceUs?: number;
+  private schedFuzzPpm: number;
   private packages: string[];
   private seed?: number;
   private schedule?: number;
@@ -930,6 +935,7 @@ export class Cluster<TNodeName extends string = string> {
   private nemesisConfig?: Record<string, unknown>;
   private nemesisEnabled?: boolean;
   private buggifyConfig?: boolean;
+  private triggerProbes: string[];
   private keyframes?: boolean;
   private echo: boolean;
   private wallTimeoutMs?: number;
@@ -994,6 +1000,11 @@ export class Cluster<TNodeName extends string = string> {
     this.maxVirtualMs =
       opts.maxVirtual !== undefined ? durationToMs(opts.maxVirtual) : (opts.maxVirtualMs ?? 60_000);
     this.sliceUs = opts.slice !== undefined ? durationToUs(opts.slice) : opts.sliceUs;
+    const schedFuzz = Math.trunc(opts.schedFuzzPpm ?? 0);
+    if (schedFuzz < 0 || schedFuzz > 1_000_000) {
+      throw new RangeError(`schedFuzzPpm (${schedFuzz}) must be in 0..=1_000_000`);
+    }
+    this.schedFuzzPpm = schedFuzz;
     this.packages = opts.packages ? [...opts.packages] : [];
     this.seed = opts.seed;
     this.schedule = opts.schedule;
@@ -1004,6 +1015,7 @@ export class Cluster<TNodeName extends string = string> {
     this.nemesisConfig = opts.nemesis !== undefined ? nemesisToWire(opts.nemesis) : undefined;
     this.nemesisEnabled = opts.nemesisEnabled;
     this.buggifyConfig = opts.buggify;
+    this.triggerProbes = opts.triggerProbes ? opts.triggerProbes.map(String) : [];
     this.keyframes = opts.keyframes;
     this.echo = Boolean(opts.echo ?? false);
     this.wallTimeoutMs =
@@ -1596,8 +1608,10 @@ export class Cluster<TNodeName extends string = string> {
       nodes: this.nodesList.map((n) => ({ ...n })),
     };
     if (this.sliceUs !== undefined) spec.slice_us = Math.trunc(this.sliceUs);
+    if (this.schedFuzzPpm > 0) spec.sched_fuzz_ppm = this.schedFuzzPpm;
     if (this.faults.length > 0) spec.faults = [...this.faults];
     if (this.nemesisConfig !== undefined) spec.nemesis = { ...this.nemesisConfig };
+    if (this.triggerProbes.length > 0) spec.trigger_probes = [...this.triggerProbes];
     return spec;
   }
 
@@ -1616,6 +1630,20 @@ export class Cluster<TNodeName extends string = string> {
             cores: opts.cores,
             maxVirtualMs: opts.maxVirtualMs,
           });
+
+    const effSchedFuzzPpm =
+      opts.schedFuzzPpm !== undefined
+        ? Math.trunc(opts.schedFuzzPpm)
+        : opts.specPath === undefined
+          ? this.schedFuzzPpm
+          : 0;
+    if (effSchedFuzzPpm < 0 || effSchedFuzzPpm > 1_000_000) {
+      throw new ClusterError(`schedFuzzPpm (${effSchedFuzzPpm}) must be in 0..=1_000_000`);
+    }
+    if (opts.specPath === undefined) {
+      if (effSchedFuzzPpm > 0) specDict.sched_fuzz_ppm = effSchedFuzzPpm;
+      else delete specDict.sched_fuzz_ppm;
+    }
 
     const warmMs = opts.warm !== undefined ? durationToMs(opts.warm) : (opts.warmMs ?? 50);
     const timeBudgetMs =
@@ -1637,11 +1665,15 @@ export class Cluster<TNodeName extends string = string> {
       strict_properties: Boolean(opts.strictProperties ?? false),
       edge_pause_ppm: Math.trunc(opts.edgePausePpm ?? 0),
       edge_pause_mode: opts.edgePauseMode ?? "uniform",
+      sched_fuzz_ppm: effSchedFuzzPpm,
       record_failure: Boolean(opts.recordFailure ?? false),
       minimize: Boolean(opts.minimize ?? false),
       want_report_html: Boolean(opts.wantReportHtml ?? false),
       want_repro: Boolean(opts.wantRepro ?? false),
     };
+    if (opts.triggerProbes && opts.triggerProbes.length > 0) {
+      options.trigger_probes = opts.triggerProbes.map(String);
+    }
     if (opts.branches !== undefined) options.branches = Math.trunc(opts.branches);
     if (timeBudgetMs !== undefined) options.time_budget_ms = Math.trunc(timeBudgetMs);
     if (opts.warmUntilSignal !== undefined)
@@ -1879,6 +1911,7 @@ export class Cluster<TNodeName extends string = string> {
       nodes: this.nodesList,
     };
     if (this.sliceUs !== undefined) params.slice_us = Math.trunc(this.sliceUs);
+    if (this.schedFuzzPpm > 0) params.sched_fuzz_ppm = this.schedFuzzPpm;
     if (this.seed !== undefined) params.seed = Math.trunc(this.seed);
     if (this.schedule !== undefined) params.schedule = Math.trunc(this.schedule);
     if (this.epoch !== undefined) params.epoch = Math.trunc(this.epoch);
@@ -2348,6 +2381,50 @@ export class Cluster<TNodeName extends string = string> {
     return {
       cluster_ns: Number(resp.cluster_ns ?? 0),
       cluster_step: Number(resp.cluster_step ?? 0),
+    };
+  }
+
+  async stallDisk(
+    node: TNodeName,
+    opts: { durationMs?: number; durationUs?: number; durationNs?: number } = {},
+  ): Promise<UntilResult> {
+    const req: Record<string, unknown> = { node };
+    if (opts.durationMs !== undefined) req.duration_ms = Math.trunc(opts.durationMs);
+    if (opts.durationUs !== undefined) req.duration_us = Math.trunc(opts.durationUs);
+    if (opts.durationNs !== undefined) req.duration_ns = Math.trunc(opts.durationNs);
+    const resp = await this.grpc.invoke<Record<string, unknown>>("StallDisk", req);
+    return {
+      cluster_ns: Number(resp.cluster_ns ?? 0),
+      cluster_step: Number(resp.cluster_step ?? 0),
+      until_ns: Number(resp.until_ns ?? 0),
+    };
+  }
+
+  async unstallDisk(node: TNodeName): Promise<ClusterTimeResult> {
+    const resp = await this.grpc.invoke<Record<string, unknown>>("UnstallDisk", { node });
+    return {
+      cluster_ns: Number(resp.cluster_ns ?? 0),
+      cluster_step: Number(resp.cluster_step ?? 0),
+    };
+  }
+
+  async setDiskError(
+    node: TNodeName,
+    ioErrorPpm: number,
+    opts: { durationMs?: number; durationUs?: number; durationNs?: number } = {},
+  ): Promise<UntilResult> {
+    const req: Record<string, unknown> = {
+      node,
+      io_error_ppm: Math.trunc(ioErrorPpm),
+    };
+    if (opts.durationMs !== undefined) req.duration_ms = Math.trunc(opts.durationMs);
+    if (opts.durationUs !== undefined) req.duration_us = Math.trunc(opts.durationUs);
+    if (opts.durationNs !== undefined) req.duration_ns = Math.trunc(opts.durationNs);
+    const resp = await this.grpc.invoke<Record<string, unknown>>("SetDiskError", req);
+    return {
+      cluster_ns: Number(resp.cluster_ns ?? 0),
+      cluster_step: Number(resp.cluster_step ?? 0),
+      until_ns: Number(resp.until_ns ?? 0),
     };
   }
 
@@ -3412,6 +3489,16 @@ export class Cluster<TNodeName extends string = string> {
     const timeBudgetMs =
       opts.timeBudget !== undefined ? durationToMs(opts.timeBudget) : opts.timeBudgetMs;
 
+    const effSchedFuzzPpm =
+      opts.schedFuzzPpm !== undefined
+        ? Math.trunc(opts.schedFuzzPpm)
+        : opts.specPath === undefined
+          ? this.schedFuzzPpm
+          : 0;
+    if (effSchedFuzzPpm < 0 || effSchedFuzzPpm > 1_000_000) {
+      throw new ClusterError(`schedFuzzPpm (${effSchedFuzzPpm}) must be in 0..=1_000_000`);
+    }
+
     const params: Record<string, unknown> = {
       mode,
       sample_ms: Math.trunc(opts.sampleMs ?? 20),
@@ -3428,6 +3515,7 @@ export class Cluster<TNodeName extends string = string> {
       strict_properties: Boolean(opts.strictProperties ?? false),
       edge_pause_ppm: Math.trunc(opts.edgePausePpm ?? 0),
       edge_pause_mode: edgePauseMode,
+      sched_fuzz_ppm: effSchedFuzzPpm,
       record_failure: Boolean(opts.recordFailure ?? false),
       minimize: Boolean(opts.minimize ?? false),
     };
@@ -3456,6 +3544,7 @@ export class Cluster<TNodeName extends string = string> {
       params.nodes = this.nodesList;
       if (this.faults.length > 0) params.faults = this.faults;
       if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
+      if (this.triggerProbes.length > 0) params.spec_trigger_probes = [...this.triggerProbes];
     }
     if (timeBudgetMs !== undefined) params.time_budget_ms = Math.trunc(timeBudgetMs);
     if (opts.jobs !== undefined) params.jobs = Math.trunc(opts.jobs);
@@ -3491,6 +3580,9 @@ export class Cluster<TNodeName extends string = string> {
     }
     if (opts.knownProbes && opts.knownProbes.length > 0) {
       params.known_probes = opts.knownProbes.map(String);
+    }
+    if (opts.triggerProbes && opts.triggerProbes.length > 0) {
+      params.trigger_probes = opts.triggerProbes.map(String);
     }
     if (opts.shardIndex !== undefined || opts.shardCount !== undefined) {
       if (opts.shardIndex === undefined || opts.shardCount === undefined) {
