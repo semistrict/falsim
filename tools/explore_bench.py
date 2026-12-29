@@ -31,8 +31,8 @@ cannot read them.
 The guest kernel and initramfs come from `nix build .#kernel .#initrd`, this
 build from `cargo build --release`, and the baseline from a git worktree of
 `--baseline-rev` built into its own target directory. The maze's spec comes
-from `examples/probeMaze.ts`, quorum's (`--bug`, `--build`) from
-`examples/quorumExplore.ts`, which builds it with nix.
+from `examples/probe-maze/index.ts`, quorum's (`--bug`, `--build`) from
+`examples/quorum/index.ts`, which builds it with nix.
 """
 
 import argparse
@@ -97,13 +97,14 @@ def write_spec(args, out: Path, repo: Path = REPO) -> Path:
         # tree's.
         repo = REPO
         path = out / f"maze-{args.maze_depth}.json"
-        stem = "examples/probeMaze"
+        ts_file = repo / "examples/probe-maze/index.ts"
+        py_file = repo / "examples/cluster/probe_maze.py"
         extra = ["--depth", str(args.maze_depth)]
     else:
         path = out / f"quorum-{args.bug}-{args.build}.json"
-        stem = "examples/quorumExplore"
+        ts_file = repo / "examples/quorum/index.ts"
+        py_file = repo / "examples/cluster/quorum_explore.py"
         extra = ["--bug", args.bug, "--build", args.build]
-    ts_file = repo / f"{stem}.ts"
     if ts_file.exists():
         run(
             [
@@ -117,7 +118,7 @@ def write_spec(args, out: Path, repo: Path = REPO) -> Path:
             ]
         )
     else:
-        run([sys.executable, str(repo / f"{stem}.py"), *extra, "--write-spec", str(path)])
+        run([sys.executable, str(py_file), *extra, "--write-spec", str(path)])
     return path
 
 

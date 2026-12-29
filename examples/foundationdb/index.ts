@@ -3,21 +3,21 @@
  * Shared cluster setup and replay helpers live in `./foundationdb/fdbHarness.ts`.
  *
  * Run with:
- *   npx falsim run examples/foundationdbSim.ts --scenario stale-peer
- *   npx falsim run examples/foundationdbSim.ts --scenario globalconfig-crash
- *   npx falsim run examples/foundationdbSim.ts --scenario all --replay
+ *   npx falsim run examples/foundationdb/index.ts --scenario stale-peer
+ *   npx falsim run examples/foundationdb/index.ts --scenario globalconfig-crash
+ *   npx falsim run examples/foundationdb/index.ts --scenario all --replay
  */
 
 import assert from "node:assert/strict";
 import { Cluster, defineWorkload } from "falsim";
-import compose, { type ServiceName } from "./foundationdb/compose.yaml";
+import compose, { type ServiceName } from "./compose.yaml";
 import {
   FDB_3_UNSET,
   FDB_5_ROLES,
   createFdbCluster,
   maybeReplay,
   waitConfigured,
-} from "./foundationdb/fdbHarness.ts";
+} from "./fdbHarness.ts";
 
 async function runStalePeerTrial(mode: "buggy" | "fixed", verifyReplay: boolean) {
   await using sim = new Cluster<ServiceName>({ keyframes: false });

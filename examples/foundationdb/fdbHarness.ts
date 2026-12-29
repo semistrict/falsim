@@ -1,6 +1,6 @@
 /**
  * Shared FoundationDB 8.0.1 cluster construction, guest file bundling, and
- * replay verification helpers for `examples/foundationdbSim.ts`.
+ * replay verification helpers for `examples/foundationdb/index.ts`.
  */
 
 import assert from "node:assert/strict";

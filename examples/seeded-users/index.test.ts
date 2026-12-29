@@ -8,14 +8,14 @@
  * isolation and zero repeated registration overhead.
  *
  * Run with:
- *   pnpm exec vp test run examples/seededUsers.test.ts
+ *   pnpm exec vp test run examples/seeded-users/index.test.ts
  */
 
 import fc from "fast-check";
 import { describe, expect } from "vite-plus/test";
 import type { NodeHandle } from "falsim";
 import { createFalsimTest } from "falsim/vitest";
-import compose, { type ServiceName } from "./seeded-users/compose.yaml";
+import compose, { type ServiceName } from "./compose.yaml";
 
 const SEEDED_USERS = [
   { id: "alice", role: "admin", balance: 500 },

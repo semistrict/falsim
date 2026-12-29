@@ -3,12 +3,12 @@
  * bit-identical `replay(machine="every")` verification.
  *
  * Run with:
- *   pnpm exec vp test run examples/fdbSimPrimitives.test.ts
+ *   pnpm exec vp test run examples/fdb-sim-primitives/index.test.ts
  */
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose from "./fdb-sim-primitives/compose.yaml";
+import compose from "./compose.yaml";
 
 const test = createFalsimTest({
   compose,

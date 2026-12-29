@@ -9,12 +9,12 @@
  *   6. Two-stage `BUGGIFY` & `CODE_PROBE` via `/dev/falsim-cov` + `replay`
  *
  * Run with:
- *   npx falsim run examples/fdbSimPrimitives.ts
+ *   npx falsim run examples/fdb-sim-primitives/index.ts
  */
 
 import assert from "node:assert/strict";
 import { defineWorkload } from "falsim";
-import compose from "./fdb-sim-primitives/compose.yaml";
+import compose from "./compose.yaml";
 
 export default defineWorkload({
   compose,

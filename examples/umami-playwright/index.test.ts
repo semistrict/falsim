@@ -8,13 +8,13 @@
  * login or database setup and full isolation between tests.
  *
  * Run with:
- *   pnpm exec vp test run examples/umamiPlaywright.test.ts
+ *   pnpm exec vp test run examples/umami-playwright/index.test.ts
  */
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose from "./umami-playwright/compose.yaml";
-import { dispatchUmamiSpec } from "./umami-playwright/specRunner.ts";
+import compose from "./compose.yaml";
+import { dispatchUmamiSpec } from "./specRunner.ts";
 
 const test = createFalsimTest({
   compose,

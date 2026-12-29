@@ -3,7 +3,7 @@
  * demonstration using the declarative TypeScript workload API.
  *
  * Run with:
- *   npx falsim run examples/diskPowerLoss.ts
+ *   npx falsim run examples/disk-power-loss/index.ts
  */
 
 import assert from "node:assert/strict";
@@ -19,7 +19,7 @@ export default defineWorkload({
     role: "driver",
     command: ["/bin/sh", "/build/test_disk.sh"],
     files: {
-      "/build/test_disk.sh": readRelativeFile(import.meta.url, "./disk-power-loss/test_disk.sh"),
+      "/build/test_disk.sh": readRelativeFile(import.meta.url, "./test_disk.sh"),
     },
     disk: { sizeMib: 16, mount: "/data" },
   }),

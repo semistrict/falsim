@@ -3,12 +3,12 @@
  * barriers, and snapshot-backed test isolation.
  *
  * Run with:
- *   pnpm exec vp test run examples/controlHttpDemo.test.ts
+ *   pnpm exec vp test run examples/control-http/index.test.ts
  */
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose, { services } from "./control-http/compose.yaml";
+import compose, { services } from "./compose.yaml";
 
 // Boots all 3 VMs ONCE, parks them at `/barrier/dispatch` while `n1` is
 // partitioned, and snapshots. Every test below restores from that snapshot in ms.

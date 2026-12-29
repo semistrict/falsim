@@ -5,7 +5,7 @@
  * Run with:
  *   FALSIM_KERNEL=target/arm64-guest/Image-nested \
  *   FALSIM_INITRD=target/arm64-guest/initrd \
- *   npx falsim run examples/nestedFalsimHvf.ts
+ *   npx falsim run examples/nested-falsim/index.ts
  */
 
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { defineNode, defineWorkload, readRelativeFile } from "falsim";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_IMAGE = path.join(REPO_ROOT, "target", "arm64-erofs", "nested-falsim.erofs");
 const DEFAULT_BIN = path.join(REPO_ROOT, "target", "release", "falsim");
 
@@ -33,7 +33,7 @@ export default defineWorkload({
     nestedKvm: true,
     command: ["/bin/sh", "/tmp/run_examples.sh"],
     files: {
-      "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./nested-falsim/run_examples.sh"),
+      "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./run_examples.sh"),
     },
   }),
 

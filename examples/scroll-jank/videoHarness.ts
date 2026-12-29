@@ -1,6 +1,6 @@
 /**
  * Video frame capture, pixel-comparison analysis, and fidelity gate helpers
- * for `examples/scrollJankVideo.ts`.
+ * for `examples/scroll-jank/index.ts`.
  */
 
 import { execFileSync } from "node:child_process";

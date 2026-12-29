@@ -2,14 +2,14 @@
  * Reactive 3-node distributed TCP workload driven by the TypeScript Falsim SDK.
  *
  * Run with:
- *   npx falsim run examples/pingPong.ts
+ *   npx falsim run examples/ping-pong/index.ts
  */
 
 import assert from "node:assert/strict";
 import { defineNode, defineWorkload, readRelativeFile } from "falsim";
 
-const serverSh = readRelativeFile(import.meta.url, "./ping-pong/server.sh");
-const clientSh = readRelativeFile(import.meta.url, "./ping-pong/client.sh");
+const serverSh = readRelativeFile(import.meta.url, "./server.sh");
+const clientSh = readRelativeFile(import.meta.url, "./client.sh");
 
 export default defineWorkload({
   name: "ping-pong-sdk",

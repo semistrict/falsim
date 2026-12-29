@@ -122,7 +122,7 @@ test("cacheBaseDir respects env overrides and platform defaults", () => {
 });
 
 test("isWorkloadFileArg recognizes TypeScript and JavaScript workload files", () => {
-  assert.equal(isWorkloadFileArg("examples/pingPong.ts"), true);
+  assert.equal(isWorkloadFileArg("examples/ping-pong/index.ts"), true);
   assert.equal(isWorkloadFileArg("./workload.mts"), true);
   assert.equal(isWorkloadFileArg("app.mjs"), true);
   assert.equal(isWorkloadFileArg("--image"), false);

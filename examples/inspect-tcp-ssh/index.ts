@@ -3,12 +3,12 @@
  * gRPC `Tunnel` bidirectional streams (HTTP + interactive TCP/SSH mock).
  *
  * Run with:
- *   npx falsim run examples/inspectTcpSsh.ts
+ *   npx falsim run examples/inspect-tcp-ssh/index.ts
  */
 
 import assert from "node:assert/strict";
 import { defineWorkload, inspect } from "falsim";
-import compose, { type ServiceName } from "./inspect-tcp-ssh/compose.yaml";
+import compose, { type ServiceName } from "./compose.yaml";
 
 export default defineWorkload({
   compose,

@@ -6,7 +6,7 @@
  * Run with:
  *   FALSIM_KERNEL=target/arm64-guest/Image-nested \
  *   FALSIM_INITRD=target/arm64-guest/initrd \
- *   npx falsim run examples/nestedKvmHvf.ts
+ *   npx falsim run examples/nested-kvm/index.ts
  */
 
 import assert from "node:assert/strict";
@@ -16,7 +16,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { defineNode, defineWorkload } from "falsim";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_IMAGE = path.join(REPO_ROOT, "target", "arm64-erofs", "nested-l2.erofs");
 const DEFAULT_BIN = path.join(REPO_ROOT, "target", "release", "falsim");
 

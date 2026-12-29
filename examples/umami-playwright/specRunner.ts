@@ -1,5 +1,5 @@
 /**
- * Playwright spec dispatch helper for `examples/umamiPlaywright.ts`.
+ * Playwright spec dispatch helper for `examples/umami-playwright/index.ts`.
  */
 
 import assert from "node:assert/strict";

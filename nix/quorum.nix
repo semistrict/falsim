@@ -1,5 +1,5 @@
 # quorum (examples/quorum), the replicated key-value store with
-# bugs planted in it that examples/quorumExplore.ts and
+# bugs planted in it that examples/quorum/index.ts and
 # tools/explore_bench.py explore. `quorum` counts every edge of the
 # program and of its crates (not the standard library's, which comes
 # built) in Falsim's coverage region, with rustc's inline 8-bit sanitizer

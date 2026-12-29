@@ -1,6 +1,6 @@
 /**
  * Supporting Jepsen fault dispatcher and scenario runner for
- * `examples/jepsenNats.ts`.
+ * `examples/jepsen-nats/index.ts`.
  */
 
 import assert from "node:assert/strict";

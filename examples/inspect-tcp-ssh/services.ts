@@ -1,6 +1,6 @@
 /**
  * Guest TCP services (HTTP :8080 + interactive line protocol :2222) used by
- * `examples/inspectTcpSsh.ts`.
+ * `examples/inspect-tcp-ssh/index.ts`.
  */
 
 import http from "node:http";

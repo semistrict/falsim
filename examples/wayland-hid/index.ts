@@ -4,13 +4,13 @@
  * keyboard) loaded from `wayland-hid/compose.yaml` via typed codegen.
  *
  * Run with:
- *   npx falsim run examples/waylandHidDemo.ts
+ *   npx falsim run examples/wayland-hid/index.ts
  */
 
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload } from "falsim";
-import compose from "./wayland-hid/compose.yaml";
+import compose from "./compose.yaml";
 
 export default defineWorkload({
   compose,

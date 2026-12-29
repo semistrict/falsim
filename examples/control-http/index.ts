@@ -4,12 +4,12 @@
  * codegen (`control-http/compose.d.yaml.ts`).
  *
  * Run with:
- *   npx falsim run examples/controlHttpDemo.ts
+ *   npx falsim run examples/control-http/index.ts
  */
 
 import assert from "node:assert/strict";
 import { defineWorkload } from "falsim";
-import compose, { services } from "./control-http/compose.yaml";
+import compose, { services } from "./compose.yaml";
 
 export default defineWorkload({
   compose,

@@ -1,5 +1,5 @@
 /**
- * In-VM HTTP client driver for `examples/seededUsers.test.ts`.
+ * In-VM HTTP client driver for `examples/seeded-users/index.test.ts`.
  * Loops on `http://falsim/barrier/cmd`, executing HTTP requests against the
  * `api` VM (`http://10.0.0.1:3000`) and returning the result via `signal("res")`.
  */

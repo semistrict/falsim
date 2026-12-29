@@ -1,5 +1,5 @@
 /**
- * Minimal in-VM user/account API server for `examples/seededUsers.test.ts`.
+ * Minimal in-VM user/account API server for `examples/seeded-users/index.test.ts`.
  * Runs inside the `api` VM and stores registered users + balances in memory
  * (captured automatically inside every Falsim VM snapshot).
  */

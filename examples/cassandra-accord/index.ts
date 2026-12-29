@@ -3,13 +3,13 @@
  * test loaded from `cassandra-accord/compose.yaml` via typed codegen.
  *
  * Run with:
- *   npx falsim run examples/cassandraAccord.ts
+ *   npx falsim run examples/cassandra-accord/index.ts
  */
 
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload } from "falsim";
-import compose from "./cassandra-accord/compose.yaml";
+import compose from "./compose.yaml";
 
 export default defineWorkload({
   compose,

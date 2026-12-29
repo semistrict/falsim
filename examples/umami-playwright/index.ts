@@ -1,17 +1,17 @@
 /**
  * 3-VM PostgreSQL + Umami (Next.js + Prisma) + Playwright snapshot-after-login
- * test suite. Per-spec dispatch helper lives in `./umami-playwright/specRunner.ts`.
+ * test suite. Per-spec dispatch helper lives in `./specRunner.ts`.
  *
  * Run with:
- *   npx falsim run examples/umamiPlaywright.ts
- *   npx falsim run examples/umamiPlaywright.ts --parallel
+ *   npx falsim run examples/umami-playwright/index.ts
+ *   npx falsim run examples/umami-playwright/index.ts --parallel
  */
 
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { defineWorkload } from "falsim";
-import compose from "./umami-playwright/compose.yaml";
-import { SPECS, dispatchUmamiSpec, runFanOutSpec } from "./umami-playwright/specRunner.ts";
+import compose from "./compose.yaml";
+import { SPECS, dispatchUmamiSpec, runFanOutSpec } from "./specRunner.ts";
 
 export default defineWorkload({
   compose,

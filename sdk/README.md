@@ -363,11 +363,11 @@ directly via the CLI or Vitest:
 npx falsim codegen examples/umami-playwright/compose.yaml
 
 # Run a declarative TypeScript workload
-npx falsim run examples/umamiPlaywright.ts
+npx falsim run examples/umami-playwright/index.ts
 
 # Run snapshot-backed Vitest suites (sequential restores, parallel forks, and fast-check properties)
-vp test run examples/seededUsers.test.ts
+vp test run examples/seeded-users/index.test.ts
 
 # Run coverage-guided exploration on a declarative workload
-npx falsim explore examples/probeMaze.ts --mode guided --branches 2000
+npx falsim explore examples/probe-maze/index.ts --mode guided --branches 2000
 ```

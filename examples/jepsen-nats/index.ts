@@ -1,18 +1,18 @@
 /**
  * Deterministic Jepsen (`jepsen 0.3.10` + `jepsen-io/nats`) scenarios against
  * unmodified NATS 2.12.1. Fault dispatcher and runner live in
- * `./jepsen-nats/jepsenHarness.ts`.
+ * `./jepsenHarness.ts`.
  *
  * Run with:
- *   npx falsim run examples/jepsenNats.ts --scenario healthy
- *   npx falsim run examples/jepsenNats.ts --scenario crash-loss
- *   npx falsim run examples/jepsenNats.ts --scenario ab --replay
- *   npx falsim run examples/jepsenNats.ts --scenario chaos
- *   npx falsim run examples/jepsenNats.ts --scenario all --replay
+ *   npx falsim run examples/jepsen-nats/index.ts --scenario healthy
+ *   npx falsim run examples/jepsen-nats/index.ts --scenario crash-loss
+ *   npx falsim run examples/jepsen-nats/index.ts --scenario ab --replay
+ *   npx falsim run examples/jepsen-nats/index.ts --scenario chaos
+ *   npx falsim run examples/jepsen-nats/index.ts --scenario all --replay
  */
 
 import { defineWorkload } from "falsim";
-import { runJepsenScenario } from "./jepsen-nats/jepsenHarness.ts";
+import { runJepsenScenario } from "./jepsenHarness.ts";
 
 export default defineWorkload({
   name: "jepsen-nats",

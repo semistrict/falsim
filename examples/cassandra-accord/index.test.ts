@@ -4,12 +4,12 @@
  * `cluster_ready`, and runs each fault scenario as an isolated Vitest test.
  *
  * Run with:
- *   pnpm exec vp test run examples/cassandraAccord.test.ts
+ *   pnpm exec vp test run examples/cassandra-accord/index.test.ts
  */
 
 import { describe, expect } from "vite-plus/test";
 import { createFalsimTest } from "falsim/vitest";
-import compose from "./cassandra-accord/compose.yaml";
+import compose from "./compose.yaml";
 
 const test = createFalsimTest({
   compose,

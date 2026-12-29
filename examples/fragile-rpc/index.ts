@@ -2,7 +2,7 @@
  * Flaky 2-node RPC workload for `falsim cluster check --nemesis`.
  *
  * Run with:
- *   npx falsim run examples/fragileRpc.ts
+ *   npx falsim run examples/fragile-rpc/index.ts
  */
 
 import assert from "node:assert/strict";
@@ -28,7 +28,7 @@ export default defineWorkload({
       role: "service",
       command: ["/bin/sh", "/build/server.sh"],
       files: {
-        "/build/server.sh": readRelativeFile(import.meta.url, "./fragile-rpc/server.sh"),
+        "/build/server.sh": readRelativeFile(import.meta.url, "./server.sh"),
       },
     }),
     client: defineNode({
@@ -36,7 +36,7 @@ export default defineWorkload({
       role: "driver",
       command: ["/bin/sh", "/build/client.sh"],
       files: {
-        "/build/client.sh": readRelativeFile(import.meta.url, "./fragile-rpc/client.sh"),
+        "/build/client.sh": readRelativeFile(import.meta.url, "./client.sh"),
       },
     }),
   },

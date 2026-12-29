@@ -5,8 +5,8 @@
  * Requires `nix` on PATH to build `.#quorum` or `.#quorum-plain`.
  *
  * Run with:
- *   npx falsim explore examples/quorumExplore.ts --bug lease --mode guided --time-budget-s 300
- *   npx falsim run examples/quorumExplore.ts --bug lease --write-spec /tmp/quorum.json
+ *   npx falsim explore examples/quorum/index.ts --bug lease --mode guided --time-budget-s 300
+ *   npx falsim run examples/quorum/index.ts --bug lease --write-spec /tmp/quorum.json
  */
 
 import { execFileSync } from "node:child_process";
@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineNemesis, defineNode, defineWorkload } from "falsim";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const BUGS = new Set(["none", "lease", "stale-vote", "truncate", "delta-snapshot"]);
 const REPLICAS = ["10.0.0.1", "10.0.0.2", "10.0.0.3"] as const;
 const OPS = 600;
