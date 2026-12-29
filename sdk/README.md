@@ -352,11 +352,11 @@ directly via the CLI:
 
 ```sh
 # Generate a typed .d.yaml.ts declaration for direct `import compose from "./compose.yaml"`
-npx falsim codegen examples/cluster/umami_playwright/compose.yaml
+npx falsim codegen examples/umami_playwright/compose.yaml
 
 # Run a declarative TypeScript workload
-npx falsim run examples/cluster/umamiPlaywright.ts
+npx falsim run examples/umamiPlaywright.ts
 
 # Run coverage-guided exploration on a declarative workload
-npx falsim explore examples/cluster/probeMaze.ts --mode guided --branches 2000
+npx falsim explore examples/probeMaze.ts --mode guided --branches 2000
 ```

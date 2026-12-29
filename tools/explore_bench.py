@@ -31,8 +31,8 @@ cannot read them.
 The guest kernel and initramfs come from `nix build .#kernel .#initrd`, this
 build from `cargo build --release`, and the baseline from a git worktree of
 `--baseline-rev` built into its own target directory. The maze's spec comes
-from `examples/cluster/probeMaze.ts`, quorum's (`--bug`, `--build`) from
-`examples/cluster/quorumExplore.ts`, which builds it with nix.
+from `examples/probeMaze.ts`, quorum's (`--bug`, `--build`) from
+`examples/quorumExplore.ts`, which builds it with nix.
 """
 
 import argparse
@@ -97,11 +97,11 @@ def write_spec(args, out: Path, repo: Path = REPO) -> Path:
         # tree's.
         repo = REPO
         path = out / f"maze-{args.maze_depth}.json"
-        stem = "examples/cluster/probeMaze"
+        stem = "examples/probeMaze"
         extra = ["--depth", str(args.maze_depth)]
     else:
         path = out / f"quorum-{args.bug}-{args.build}.json"
-        stem = "examples/cluster/quorumExplore"
+        stem = "examples/quorumExplore"
         extra = ["--bug", args.bug, "--build", args.build]
     ts_file = repo / f"{stem}.ts"
     if ts_file.exists():

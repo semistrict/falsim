@@ -36,12 +36,12 @@ export default defineConfig({
       "**/*.yml",
       "**/*.py",
       "**/*.sh",
-      "examples/cluster/scroll_jank/*.js",
+      "examples/scroll_jank/*.js",
     ],
     sortPackageJson: {},
   },
   lint: {
-    ignorePatterns: [...IGNORE_PATTERNS, "examples/cluster/scroll_jank/*.js"],
+    ignorePatterns: [...IGNORE_PATTERNS, "examples/scroll_jank/*.js"],
     plugins: ["eslint", "oxc", "unicorn", "typescript"],
     // A rule is an error or it is off: warnings fail nothing, so nobody fixes them.
     categories: {

@@ -22,7 +22,7 @@ npm/*/node_modules/
 sdk/ts/*/node_modules/
 sdk/ts/*/dist/
 sdk/ts/sdk/proto/
-examples/cluster/node_modules/
+examples/node_modules/
 ui/node_modules/
 ui/.tanstack/
 ui/dist/

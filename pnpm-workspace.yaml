@@ -2,7 +2,7 @@ packages:
   - "sdk/ts/*"
   - "npm/falsim"
   - "ui"
-  - "examples/cluster"
+  - "examples"
 
 catalog:
   "@grpc/grpc-js": ^1.14.0

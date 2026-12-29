@@ -464,7 +464,7 @@ jobs:
           pnpm run lint
           pnpm run typecheck:sdk
           pnpm run test:sdk
-          for f in examples/cluster/*/compose.yaml; do
+          for f in examples/*/compose.yaml; do
             node npm/falsim/bin/falsim.js codegen --check "$f"
           done
 
