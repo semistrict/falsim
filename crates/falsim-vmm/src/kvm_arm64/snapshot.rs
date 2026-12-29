@@ -1056,6 +1056,9 @@ impl Machine {
             bail!("cannot restore x86 nested KVM state onto an ARM64 KVM machine");
         }
         devices.virtio.validate()?;
+        devices
+            .virtio
+            .validate_features(self.config.virtio_fast_path)?;
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(
@@ -1306,9 +1309,10 @@ impl Machine {
                 bail!("cannot restore virtio-blk snapshot onto a diskless VM");
             }
             let blk = self.virtio_blk.get_or_insert_with(|| {
-                crate::virtio_blk::VirtioBlk::new(
+                crate::virtio_blk::VirtioBlk::with_fast_path(
                     snap.capacity_sectors
                         .saturating_mul(crate::disk::SECTOR_SIZE as u64),
+                    self.config.virtio_fast_path,
                 )
             });
             blk.restore(snap);

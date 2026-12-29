@@ -893,6 +893,12 @@ pub struct Config {
     /// page layout and exit sequence on replay.
     #[serde(default)]
     pub fast_cluster_exits: bool,
+    /// Advertise VirtIO fast-path offloads and ring features (`EVENT_IDX`,
+    /// `INDIRECT_DESC`, `CSUM`/`GUEST_CSUM`, `HOST_TSO4`/`GUEST_TSO4`,
+    /// `MRG_RXBUF`) on `virtio-net` and `virtio-blk`. Defaults to `false` so
+    /// legacy recordings replay with their original feature negotiation.
+    #[serde(default)]
+    pub virtio_fast_path: bool,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1641,7 +1647,7 @@ impl Machine {
             .virtio_devices
             .then_some(())
             .and(config.net)
-            .map(|n| virtio_net::VirtioNet::new(n.mac));
+            .map(|n| virtio_net::VirtioNet::with_fast_path(n.mac, config.virtio_fast_path));
         let virtio_gpu = config
             .virtio_devices
             .then_some(())
@@ -1665,7 +1671,10 @@ impl Machine {
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
                 .unwrap_or(0);
-            Some(virtio_blk::VirtioBlk::new(cap))
+            Some(virtio_blk::VirtioBlk::with_fast_path(
+                cap,
+                config.virtio_fast_path,
+            ))
         } else {
             None
         };
@@ -2290,6 +2299,20 @@ impl Machine {
     /// Whether an RX interrupt is pending re-delivery.
     pub(crate) fn net_rx_pending(&self) -> bool {
         self.dev.net_rx_pending
+    }
+
+    pub(crate) fn net_rx_ready(&self) -> bool {
+        if let Some(vnet) = self.virtio_net.as_ref() {
+            vnet.rx_ready()
+        } else {
+            self.dev.net_rx_slots > 0
+        }
+    }
+
+    pub(crate) fn net_accepts_tso4(&self) -> bool {
+        self.virtio_net
+            .as_ref()
+            .is_some_and(virtio_net::VirtioNet::accepts_tso4_rx)
     }
 
     /// The armed local timer deadline in guest virtual nanoseconds, if any.
@@ -4792,6 +4815,7 @@ mod machine_tests {
             virtio_devices: false,
             virtio_devices_v2: false,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
         }
     }
 

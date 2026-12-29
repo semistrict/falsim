@@ -1274,6 +1274,14 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                 (false, None) => {}
             }
             let v = vkf.virtio_state();
+            v.validate_features(node_m.virtio_fast_path)
+                .with_context(|| {
+                    format!(
+                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) VirtIO features \
+                         disagree with manifest virtio_fast_path={}",
+                        node_m.name, node_m.virtio_fast_path
+                    )
+                })?;
             let v2_expected = node_m.virtio_devices && node_m.virtio_devices_v2;
             if !v2_expected {
                 if v.has_v2_devices() {
@@ -2492,6 +2500,7 @@ pub fn prepare_cluster(
             virtio_devices: true,
             virtio_devices_v2: true,
             fast_cluster_exits: opts.clock == ClockSource::Exits,
+            virtio_fast_path: true,
             spec,
         });
         let cfg = node_machine_config(
@@ -2633,6 +2642,9 @@ pub(crate) fn compute_cluster_id(
         if n.fast_cluster_exits {
             hasher.update(b"fast_cluster_exits=1");
         }
+        if n.virtio_fast_path {
+            hasher.update(b"virtio_fast_path=1");
+        }
         hasher.update(n.spec.id().as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
@@ -2717,6 +2729,7 @@ fn node_machine_config(
     cfg.virtio_devices = n.virtio_devices;
     cfg.virtio_devices_v2 = n.virtio_devices_v2;
     cfg.fast_cluster_exits = n.fast_cluster_exits;
+    cfg.virtio_fast_path = n.virtio_fast_path;
     Ok(cfg)
 }
 
@@ -3131,12 +3144,14 @@ impl ClusterRun {
         let mut cluster = self.open_cluster_at(home, from_ns)?;
 
         write_pcap_header(out)?;
+        let segment_tso4 = self.manifest.nodes.iter().any(|n| n.virtio_fast_path);
         let mut observer = PcapObserver {
             out,
             epoch_secs,
             from_ns,
             to_ns,
             filter,
+            segment_tso4,
             packets: 0,
             bytes: 0,
             error: None,
@@ -6632,6 +6647,7 @@ struct PcapObserver<'a> {
     from_ns: u64,
     to_ns: Option<u64>,
     filter: Option<(usize, [u8; 6])>,
+    segment_tso4: bool,
     packets: u64,
     bytes: u64,
     error: Option<anyhow::Error>,
@@ -6652,7 +6668,18 @@ impl ClusterObserver for PcapObserver<'_> {
                 return;
             }
         }
-        if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, frame) {
+        if self.segment_tso4
+            && let Some(segments) = falsim_vmm::virtio_net::segment_tso4_frame(frame)
+        {
+            for seg in segments {
+                if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, &seg) {
+                    self.error = Some(e.into());
+                    return;
+                }
+                self.packets += 1;
+                self.bytes += seg.len() as u64;
+            }
+        } else if let Err(e) = write_pcap_packet(self.out, self.epoch_secs, ns, frame) {
             self.error = Some(e.into());
         } else {
             self.packets += 1;
@@ -7956,23 +7983,29 @@ mod keyframe_file_tests {
         legacy_nodes[0].virtio_devices = false;
         legacy_nodes[0].virtio_devices_v2 = false;
         legacy_nodes[0].fast_cluster_exits = false;
+        legacy_nodes[0].virtio_fast_path = false;
         let mut cov_nodes = prepared.manifest.nodes.clone();
         cov_nodes[0].coverage = true;
         cov_nodes[0].virtio_devices = false;
         cov_nodes[0].virtio_devices_v2 = false;
         cov_nodes[0].fast_cluster_exits = false;
+        cov_nodes[0].virtio_fast_path = false;
         let mut virtio_v1_nodes = prepared.manifest.nodes.clone();
         virtio_v1_nodes[0].coverage = true;
         virtio_v1_nodes[0].virtio_devices = true;
         virtio_v1_nodes[0].virtio_devices_v2 = false;
         virtio_v1_nodes[0].fast_cluster_exits = false;
+        virtio_v1_nodes[0].virtio_fast_path = false;
         let mut virtio_nodes = prepared.manifest.nodes.clone();
         virtio_nodes[0].coverage = true;
         virtio_nodes[0].virtio_devices = true;
         virtio_nodes[0].virtio_devices_v2 = true;
         virtio_nodes[0].fast_cluster_exits = false;
+        virtio_nodes[0].virtio_fast_path = false;
         let mut fast_exits_nodes = virtio_nodes.clone();
         fast_exits_nodes[0].fast_cluster_exits = true;
+        let mut virtio_fast_nodes = fast_exits_nodes.clone();
+        virtio_fast_nodes[0].virtio_fast_path = true;
 
         let id_legacy = compute_cluster_id(
             &legacy_nodes,
@@ -8009,7 +8042,14 @@ mod keyframe_file_tests {
             prepared.manifest.max_virtual_ns,
             prepared.manifest.slice_ns,
         );
-        let mut nested_nodes = fast_exits_nodes.clone();
+        let id_virtio_fast = compute_cluster_id(
+            &virtio_fast_nodes,
+            &prepared.manifest.network_json,
+            prepared.cluster_config.stop_when,
+            prepared.manifest.max_virtual_ns,
+            prepared.manifest.slice_ns,
+        );
+        let mut nested_nodes = virtio_fast_nodes.clone();
         nested_nodes[0].nested_kvm = true;
         let id_legacy_nested = compute_cluster_id(
             &nested_nodes,
@@ -8038,7 +8078,11 @@ mod keyframe_file_tests {
             "fast_cluster_exits cluster must have distinct ID"
         );
         assert_ne!(
-            id_fast_exits, id_legacy_nested,
+            id_fast_exits, id_virtio_fast,
+            "virtio_fast_path cluster must have distinct ID"
+        );
+        assert_ne!(
+            id_virtio_fast, id_legacy_nested,
             "nested_kvm cluster must have distinct ID"
         );
         assert_ne!(
@@ -8078,7 +8122,7 @@ mod keyframe_file_tests {
                 .x86_nested_phys_bits,
             Some(falsim_vmm::X86_NESTED_PHYS_BITS)
         );
-        assert_eq!(id_fast_exits, prepared.id);
+        assert_eq!(id_virtio_fast, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }
 

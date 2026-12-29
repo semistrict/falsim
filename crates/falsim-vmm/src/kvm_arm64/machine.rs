@@ -525,7 +525,7 @@ impl Machine {
         let virtio_net = (config.virtio_devices && gic.is_some())
             .then_some(())
             .and(config.net)
-            .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
+            .map(|n| crate::virtio_net::VirtioNet::with_fast_path(n.mac, config.virtio_fast_path));
         let virtio_gpu = (config.virtio_devices && gic.is_some())
             .then_some(())
             .and(top.fb)
@@ -548,7 +548,10 @@ impl Machine {
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
                 .unwrap_or(0);
-            Some(crate::virtio_blk::VirtioBlk::new(cap))
+            Some(crate::virtio_blk::VirtioBlk::with_fast_path(
+                cap,
+                config.virtio_fast_path,
+            ))
         } else {
             None
         };
@@ -1104,6 +1107,20 @@ impl Machine {
 
     pub(crate) fn net_rx_pending(&self) -> bool {
         self.dev.net_rx_pending
+    }
+
+    pub(crate) fn net_rx_ready(&self) -> bool {
+        if let Some(vnet) = self.virtio_net.as_ref() {
+            vnet.rx_ready()
+        } else {
+            self.dev.net_rx_slots > 0
+        }
+    }
+
+    pub(crate) fn net_accepts_tso4(&self) -> bool {
+        self.virtio_net
+            .as_ref()
+            .is_some_and(crate::virtio_net::VirtioNet::accepts_tso4_rx)
     }
 
     pub fn timer_deadline(&self) -> Option<u64> {
@@ -2049,6 +2066,7 @@ mod tests {
             virtio_devices: false,
             virtio_devices_v2: false,
             fast_cluster_exits: false,
+            virtio_fast_path: false,
         }
     }
 

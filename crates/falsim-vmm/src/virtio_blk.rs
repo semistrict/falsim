@@ -20,10 +20,12 @@ use crate::virtio_mmio::{
     REG_QUEUE_DEVICE_HIGH, REG_QUEUE_DEVICE_LOW, REG_QUEUE_DRIVER_HIGH, REG_QUEUE_DRIVER_LOW,
     REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_NUM_MAX, REG_QUEUE_READY, REG_QUEUE_SEL,
     REG_SHM_LEN_HIGH, REG_SHM_LEN_LOW, REG_STATUS, REG_VENDOR_ID, REG_VERSION, STATUS_DRIVER_OK,
-    VIRTIO_F_VERSION_1, VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_VERSION,
-    VIRTIO_VENDOR_ID, VringState, check_avail_pending, negotiate_status, preflight_push_used_at,
-    push_used, read_avail_head, read_chain_readable, readable_capacity, restore_queues, set_high,
-    set_low, validate_sync_vring, walk_chain, writable_capacity, write_chain_exact,
+    STATUS_FEATURES_OK, VIRTIO_F_VERSION_1, VIRTIO_F_VERSION_1_HIGH, VIRTIO_MMIO_MAGIC,
+    VIRTIO_MMIO_VERSION, VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC, VIRTIO_VENDOR_ID,
+    VringState, check_avail_pending, negotiate_status, preflight_event_idx, preflight_push_used_at,
+    push_used, read_avail_head, read_chain_readable, read_used_event, readable_capacity,
+    restore_queues, set_high, set_low, validate_sync_vring, vring_need_event,
+    walk_chain_with_indirect, writable_capacity, write_avail_event, write_chain_exact,
 };
 
 const VIRTIO_ID_BLOCK: u32 = 2;
@@ -36,7 +38,17 @@ const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 
 const OFFERED_FEATURES_LOW: u32 =
     VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH;
-const OFFERED_FEATURES: u64 = VIRTIO_F_VERSION_1 | (OFFERED_FEATURES_LOW as u64);
+const OFFERED_FAST_FEATURES_LOW: u32 =
+    OFFERED_FEATURES_LOW | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
+
+fn offered_features_for(fast_path: bool) -> u64 {
+    let low = if fast_path {
+        OFFERED_FAST_FEATURES_LOW
+    } else {
+        OFFERED_FEATURES_LOW
+    };
+    VIRTIO_F_VERSION_1 | u64::from(low)
+}
 
 /// Request types (VirtIO 1.2 section 5.2.6).
 const VIRTIO_BLK_T_IN: u32 = 0;
@@ -107,12 +119,33 @@ impl VirtioBlkSnapshot {
         validate_sync_vring("virtio-blk", 0, &self.queues[0], QUEUE_NUM_MAX)?;
         Ok(())
     }
+
+    /// Validates that accepted `driver_features` are permitted under
+    /// `fast_path` (shared across restore and `falsim gc`). Snapshots taken
+    /// before `STATUS_FEATURES_OK` is set are allowed to carry in-progress
+    /// feature writes.
+    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+        if (self.status & STATUS_FEATURES_OK) != 0 {
+            let offered = offered_features_for(fast_path);
+            if (self.driver_features & VIRTIO_F_VERSION_1) == 0
+                || (self.driver_features & !offered) != 0
+            {
+                bail!(
+                    "virtio-blk snapshot has invalid accepted driver_features {:#x} \
+                     for fast_path={fast_path} (offered {offered:#x})",
+                    self.driver_features
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// VirtIO-MMIO v2 `virtio-blk` device (queue 0 = requestq).
 #[derive(Clone, Debug)]
 pub struct VirtioBlk {
     capacity_sectors: u64,
+    fast_path: bool,
     status: u32,
     device_features_sel: u32,
     driver_features_sel: u32,
@@ -124,8 +157,13 @@ pub struct VirtioBlk {
 
 impl VirtioBlk {
     pub fn new(capacity_bytes: u64) -> Self {
+        Self::with_fast_path(capacity_bytes, false)
+    }
+
+    pub fn with_fast_path(capacity_bytes: u64, fast_path: bool) -> Self {
         Self {
             capacity_sectors: capacity_bytes / SECTOR_SIZE as u64,
+            fast_path,
             status: 0,
             device_features_sel: 0,
             driver_features_sel: 0,
@@ -134,6 +172,37 @@ impl VirtioBlk {
             interrupt_status: 0,
             queues: [VringState::default()],
         }
+    }
+
+    fn offered_features_low(&self) -> u32 {
+        if self.fast_path {
+            OFFERED_FAST_FEATURES_LOW
+        } else {
+            OFFERED_FEATURES_LOW
+        }
+    }
+
+    fn offered_features(&self) -> u64 {
+        offered_features_for(self.fast_path)
+    }
+
+    fn accepted_features(&self) -> u64 {
+        if (self.status & STATUS_FEATURES_OK) != 0
+            && (self.driver_features & VIRTIO_F_VERSION_1) != 0
+            && (self.driver_features & !self.offered_features()) == 0
+        {
+            self.driver_features
+        } else {
+            0
+        }
+    }
+
+    fn event_idx_enabled(&self) -> bool {
+        (self.accepted_features() & u64::from(VIRTIO_RING_F_EVENT_IDX)) != 0
+    }
+
+    fn indirect_desc_enabled(&self) -> bool {
+        (self.accepted_features() & u64::from(VIRTIO_RING_F_INDIRECT_DESC)) != 0
     }
 
     /// Updates the advertised capacity in 512-byte sectors when an externally
@@ -192,7 +261,7 @@ impl VirtioBlk {
             REG_DEVICE_ID => VIRTIO_ID_BLOCK,
             REG_VENDOR_ID => VIRTIO_VENDOR_ID,
             REG_DEVICE_FEATURES => match self.device_features_sel {
-                0 => OFFERED_FEATURES_LOW,
+                0 => self.offered_features_low(),
                 1 => VIRTIO_F_VERSION_1_HIGH,
                 _ => 0,
             },
@@ -271,7 +340,8 @@ impl VirtioBlk {
                 if value == 0 {
                     self.reset();
                 } else {
-                    self.status = negotiate_status(value, self.driver_features, OFFERED_FEATURES);
+                    self.status =
+                        negotiate_status(value, self.driver_features, self.offered_features());
                 }
             }
             REG_QUEUE_DESC_LOW => set_low(&mut self.queues, self.queue_sel, |q| &mut q.desc_addr, value),
@@ -343,7 +413,22 @@ impl VirtioBlk {
             return Ok(());
         }
         let pending = check_avail_pending(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+        let use_event_idx = self.event_idx_enabled();
+        let allow_indirect = self.indirect_desc_enabled();
+        if use_event_idx {
+            preflight_event_idx(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+        }
         if pending == 0 {
+            if use_event_idx {
+                write_avail_event(
+                    &self.queues[0],
+                    QUEUE_NUM_MAX,
+                    self.queues[0].next_avail,
+                    ram_base,
+                    ram,
+                    dirty_pages,
+                )?;
+            }
             return Ok(());
         }
 
@@ -359,7 +444,14 @@ impl VirtioBlk {
         for i in 0..pending {
             let avail_idx = self.queues[0].next_avail.wrapping_add(i);
             let head = read_avail_head(&self.queues[0], QUEUE_NUM_MAX, avail_idx, ram_base, ram)?;
-            let chain = walk_chain(&self.queues[0], QUEUE_NUM_MAX, head, ram_base, ram)?;
+            let chain = walk_chain_with_indirect(
+                &self.queues[0],
+                QUEUE_NUM_MAX,
+                head,
+                allow_indirect,
+                ram_base,
+                ram,
+            )?;
             let r_cap = readable_capacity(&chain, ram_base, ram)?;
             let w_cap = writable_capacity(&chain, ram_base, ram)?;
             preflight_push_used_at(&self.queues[0], QUEUE_NUM_MAX, i, ram_base, ram)?;
@@ -382,8 +474,13 @@ impl VirtioBlk {
         }
 
         // Commit phase: all rings and GPAs are validated; execute and complete.
+        // If a later request hits a host backing I/O error after earlier
+        // requests have already published used entries, still update
+        // `avail_event` and `INT_VRING` for the committed prefix before
+        // returning the error so retries never lose earlier completion IRQs.
+        let old_used = self.queues[0].next_used;
         for req in staged {
-            let used_len = match req.readable {
+            let used_res = match req.readable {
                 Some(ref readable) if readable.len() >= VIRTIO_BLK_HDR_LEN && req.w_cap > 0 => {
                     let req_type =
                         u32::from_le_bytes([readable[0], readable[1], readable[2], readable[3]]);
@@ -408,7 +505,7 @@ impl VirtioBlk {
                         ram,
                         dirty_pages,
                         delay_ns,
-                    )?
+                    )
                 }
                 _ => Self::write_status_only(
                     &req.chain,
@@ -417,7 +514,23 @@ impl VirtioBlk {
                     ram_base,
                     ram,
                     dirty_pages,
-                )?,
+                ),
+            };
+
+            let used_len = match used_res {
+                Ok(len) => len,
+                Err(e) => {
+                    if self.queues[0].next_used != old_used {
+                        let _ = self.finish_blk_notifications(
+                            use_event_idx,
+                            old_used,
+                            ram_base,
+                            ram,
+                            dirty_pages,
+                        );
+                    }
+                    return Err(e);
+                }
             };
 
             self.queues[0].next_avail = self.queues[0].next_avail.wrapping_add(1);
@@ -430,6 +543,34 @@ impl VirtioBlk {
                 ram,
                 dirty_pages,
             )?;
+        }
+
+        self.finish_blk_notifications(use_event_idx, old_used, ram_base, ram, dirty_pages)
+    }
+
+    fn finish_blk_notifications(
+        &mut self,
+        use_event_idx: bool,
+        old_used: u16,
+        ram_base: u64,
+        ram: &mut Mapping,
+        dirty_pages: &mut Vec<usize>,
+    ) -> Result<()> {
+        let should_irq = if use_event_idx {
+            write_avail_event(
+                &self.queues[0],
+                QUEUE_NUM_MAX,
+                self.queues[0].next_avail,
+                ram_base,
+                ram,
+                dirty_pages,
+            )?;
+            let used_event = read_used_event(&self.queues[0], QUEUE_NUM_MAX, ram_base, ram)?;
+            vring_need_event(used_event, self.queues[0].next_used, old_used)
+        } else {
+            true
+        };
+        if should_irq {
             self.interrupt_status |= INT_VRING;
         }
         Ok(())
@@ -563,7 +704,7 @@ impl VirtioBlk {
                 // Per VirtIO 1.2 section 5.2.6.2, when FLUSH is offered without
                 // CONFIG_WCE and the driver does not negotiate FLUSH, writes
                 // must be committed durably before reporting completion.
-                let write_through = (self.driver_features & u64::from(VIRTIO_BLK_F_FLUSH)) == 0;
+                let write_through = (self.accepted_features() & u64::from(VIRTIO_BLK_F_FLUSH)) == 0;
                 let ok = disk.write_sectors(sector, write_payload, write_through)?;
                 drop(disk);
                 let status = if ok {
@@ -644,18 +785,9 @@ mod tests {
             &mut ram,
         )
         .unwrap();
-        blk.write_mmio(
-            REG_STATUS,
-            crate::virtio_mmio::STATUS_FEATURES_OK,
-            None,
-            0,
-            &mut ram,
-        )
-        .unwrap();
-        assert_ne!(
-            blk.read_mmio(REG_STATUS, 4) as u32 & crate::virtio_mmio::STATUS_FEATURES_OK,
-            0
-        );
+        blk.write_mmio(REG_STATUS, STATUS_FEATURES_OK, None, 0, &mut ram)
+            .unwrap();
+        assert_ne!(blk.read_mmio(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
         blk.write_mmio(REG_QUEUE_SEL, 0, None, 0, &mut ram).unwrap();
         blk.write_mmio(REG_QUEUE_NUM, 8, None, 0, &mut ram).unwrap();
         blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, None, 0, &mut ram)
@@ -668,7 +800,7 @@ mod tests {
             .unwrap();
         blk.write_mmio(
             REG_STATUS,
-            crate::virtio_mmio::STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            STATUS_FEATURES_OK | STATUS_DRIVER_OK,
             None,
             0,
             &mut ram,
@@ -1111,6 +1243,272 @@ mod tests {
         assert_eq!(disk.lock().unwrap().stats().io_errors_injected, 1);
 
         let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_idx_and_indirect_desc_suppress_irqs_and_roundtrip_snapshot() {
+        let disk = make_disk(1024 * 1024);
+
+        // Legacy VirtioBlk (fast_path = false) does not offer EVENT_IDX or INDIRECT_DESC.
+        let legacy = VirtioBlk::new(1024 * 1024);
+        let legacy_feats = legacy.read_mmio(REG_DEVICE_FEATURES, 4) as u32;
+        assert_eq!(legacy_feats & (VIRTIO_RING_F_EVENT_IDX | VIRTIO_RING_F_INDIRECT_DESC), 0);
+
+        // Fast-path VirtioBlk advertises and negotiates EVENT_IDX + INDIRECT_DESC.
+        let mut blk = VirtioBlk::with_fast_path(1024 * 1024, true);
+        let mut ram = Mapping::anonymous(128 * 1024).unwrap();
+        let fast_feats = blk.read_mmio(REG_DEVICE_FEATURES, 4) as u32;
+        assert_ne!(fast_feats & VIRTIO_RING_F_EVENT_IDX, 0);
+        assert_ne!(fast_feats & VIRTIO_RING_F_INDIRECT_DESC, 0);
+
+        blk.write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES, fast_feats, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES_SEL, 1, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(
+            REG_DRIVER_FEATURES,
+            VIRTIO_F_VERSION_1_HIGH,
+            None,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        blk.write_mmio(REG_STATUS, STATUS_FEATURES_OK, None, 0, &mut ram)
+            .unwrap();
+        assert_ne!(blk.read_mmio(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
+        blk.write_mmio(REG_QUEUE_SEL, 0, None, 0, &mut ram).unwrap();
+        blk.write_mmio(REG_QUEUE_NUM, 8, None, 0, &mut ram).unwrap();
+        blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_READY, 1, None, 0, &mut ram).unwrap();
+        blk.write_mmio(
+            REG_STATUS,
+            STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            None,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+
+        // Set driver used_event = 1 (suppresses IRQ on used_idx 0 -> 1).
+        let used_event_off = 0x2000 + 4 + 8 * 2;
+        let avail_event_off = 0x3000 + 4 + 8 * 8;
+        ram.as_mut_slice()[used_event_off..used_event_off + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+
+        // Submit a 1-sector write using an indirect descriptor table at 0x8000.
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        hdr[8..16].copy_from_slice(&2u64.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x5000..0x5200].fill(0x3C);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+
+        write_desc(&mut ram, 0x8000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x8000, 1, 0x5000, 512, VRING_DESC_F_NEXT, 2);
+        write_desc(&mut ram, 0x8000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        write_desc(
+            &mut ram,
+            0x1000,
+            0,
+            0x8000,
+            48,
+            crate::virtio_mmio::VRING_DESC_F_INDIRECT,
+            0,
+        );
+        push_avail(&mut ram, 0x2000, 0, 0);
+
+        let out = blk
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x6000], VIRTIO_BLK_S_OK);
+        assert!(
+            !out.irq_level,
+            "IRQ must be suppressed when used_idx 0 -> 1 does not cross used_event=1"
+        );
+        let avail_ev = u16::from_le_bytes([
+            ram.as_slice()[avail_event_off],
+            ram.as_slice()[avail_event_off + 1],
+        ]);
+        assert_eq!(avail_ev, 1);
+
+        // Snapshot and restore mid-stream, then submit request 1 (used_idx 1 -> 2 crosses used_event=1).
+        let snap = blk.snapshot();
+        snap.validate().unwrap();
+        let mut blk2 = VirtioBlk::with_fast_path(1024 * 1024, true);
+        blk2.restore(&snap);
+
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr);
+        ram.as_mut_slice()[0x7000..0x7200].fill(0);
+        ram.as_mut_slice()[0x6000] = 0xFF;
+        write_desc(&mut ram, 0x8000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(
+            &mut ram,
+            0x8000,
+            1,
+            0x7000,
+            512,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            2,
+        );
+        write_desc(&mut ram, 0x8000, 2, 0x6000, 1, VRING_DESC_F_WRITE, 0);
+        push_avail(&mut ram, 0x2000, 1, 0);
+
+        let out2 = blk2
+            .write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+            .unwrap();
+        assert_eq!(ram.as_slice()[0x6000], VIRTIO_BLK_S_OK);
+        assert!(ram.as_slice()[0x7000..0x7200].iter().all(|&b| b == 0x3C));
+        assert!(
+            out2.irq_level,
+            "IRQ must fire when used_idx 1 -> 2 crosses used_event=1"
+        );
+        let avail_ev2 = u16::from_le_bytes([
+            ram.as_slice()[avail_event_off],
+            ram.as_slice()[avail_event_off + 1],
+        ]);
+        assert_eq!(avail_ev2, 2);
+
+        // Snapshot feature validation rejects fast-path bits on a legacy manifest.
+        let snap2 = blk2.snapshot();
+        snap2.validate_features(true).unwrap();
+        assert!(snap2.validate_features(false).is_err());
+
+        // Rejected feature negotiation must not activate EVENT_IDX or INDIRECT_DESC.
+        let mut legacy_blk = VirtioBlk::new(1024 * 1024);
+        legacy_blk
+            .write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
+            .unwrap();
+        legacy_blk
+            .write_mmio(
+                REG_DRIVER_FEATURES,
+                OFFERED_FAST_FEATURES_LOW,
+                None,
+                0,
+                &mut ram,
+            )
+            .unwrap();
+        legacy_blk
+            .write_mmio(REG_DRIVER_FEATURES_SEL, 1, None, 0, &mut ram)
+            .unwrap();
+        legacy_blk
+            .write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, None, 0, &mut ram)
+            .unwrap();
+        legacy_blk
+            .write_mmio(REG_STATUS, STATUS_FEATURES_OK, None, 0, &mut ram)
+            .unwrap();
+        assert_eq!(legacy_blk.read_mmio(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
+        assert!(!legacy_blk.event_idx_enabled());
+        assert!(!legacy_blk.indirect_desc_enabled());
+    }
+
+    #[test]
+    fn mid_batch_host_error_preserves_irq_and_avail_event_for_committed_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-vblk-midbatch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0u8; 64 * 1024]).unwrap();
+        let opts = DiskOptions {
+            base_image: Some(base_path),
+            spill_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let disk = Arc::new(Mutex::new(VirtualDisk::open(opts).unwrap()));
+
+        let mut blk = VirtioBlk::with_fast_path(64 * 1024, true);
+        let mut ram = Mapping::anonymous(128 * 1024).unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(
+            REG_DRIVER_FEATURES,
+            OFFERED_FAST_FEATURES_LOW,
+            None,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES_SEL, 1, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(
+            REG_STATUS,
+            STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            None,
+            0,
+            &mut ram,
+        )
+        .unwrap();
+        blk.write_mmio(REG_QUEUE_SEL, 0, None, 0, &mut ram).unwrap();
+        blk.write_mmio(REG_QUEUE_NUM, 8, None, 0, &mut ram).unwrap();
+        blk.write_mmio(REG_QUEUE_DESC_LOW, 0x1000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DRIVER_LOW, 0x2000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_DEVICE_LOW, 0x3000, None, 0, &mut ram)
+            .unwrap();
+        blk.write_mmio(REG_QUEUE_READY, 1, None, 0, &mut ram).unwrap();
+
+        // Replace backing file with a read-only fd so request 1 (OUT) fails with
+        // a host backing write error while request 0 (GET_ID) succeeds.
+        let ro_path = dir.join("ro.img");
+        std::fs::write(&ro_path, vec![0u8; 64 * 1024]).unwrap();
+        let ro_file = std::fs::File::open(&ro_path).unwrap();
+        let orig_fd = disk.lock().unwrap().swap_backing_file_for_test(ro_file);
+
+        // Request 0 (head 0): GET_ID (succeeds without touching backing file).
+        let mut hdr0 = [0u8; 16];
+        hdr0[0..4].copy_from_slice(&VIRTIO_BLK_T_GET_ID.to_le_bytes());
+        ram.as_mut_slice()[0x4000..0x4010].copy_from_slice(&hdr0);
+        write_desc(&mut ram, 0x1000, 0, 0x4000, 16, VRING_DESC_F_NEXT, 1);
+        write_desc(&mut ram, 0x1000, 1, 0x5000, 21, VRING_DESC_F_WRITE, 0);
+
+        // Request 1 (head 2): OUT sector 0 (fails writing to read-only backing fd).
+        let mut hdr1 = [0u8; 16];
+        hdr1[0..4].copy_from_slice(&VIRTIO_BLK_T_OUT.to_le_bytes());
+        ram.as_mut_slice()[0x4100..0x4110].copy_from_slice(&hdr1);
+        ram.as_mut_slice()[0x6000..0x6200].fill(0xAB);
+        write_desc(&mut ram, 0x1000, 2, 0x4100, 16, VRING_DESC_F_NEXT, 3);
+        write_desc(&mut ram, 0x1000, 3, 0x6000, 512, VRING_DESC_F_NEXT, 4);
+        write_desc(&mut ram, 0x1000, 4, 0x7000, 1, VRING_DESC_F_WRITE, 0);
+
+        // used_event = 0: request 0 crossing 0 -> 1 MUST raise IRQ even though request 1 errors.
+        let used_event_off = 0x2000 + 4 + 8 * 2;
+        let avail_event_off = 0x3000 + 4 + 8 * 8;
+        ram.as_mut_slice()[used_event_off..used_event_off + 2]
+            .copy_from_slice(&0u16.to_le_bytes());
+        push_avail(&mut ram, 0x2000, 0, 0);
+        push_avail(&mut ram, 0x2000, 1, 2);
+
+        assert!(
+            blk.write_mmio(REG_QUEUE_NOTIFY, 0, Some(&disk), 0, &mut ram)
+                .is_err()
+        );
+        assert!(
+            blk.irq_pending(),
+            "committed request 0 must still assert INT_VRING when request 1 errors"
+        );
+        assert_eq!(
+            u16::from_le_bytes([
+                ram.as_slice()[avail_event_off],
+                ram.as_slice()[avail_event_off + 1]
+            ]),
+            1
+        );
+
+        let _ = disk.lock().unwrap().swap_backing_file_for_test(orig_fd);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
