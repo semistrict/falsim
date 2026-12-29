@@ -1,0 +1,585 @@
+/**
+ * Data types, wire models, and errors for the async Falsim TypeScript SDK.
+ */
+
+export type PathInput = string | URL;
+
+/** Raised when the Falsim cluster RPC server or SDK encounters an error. */
+export class ClusterError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ClusterError";
+  }
+}
+
+/** Raised when a guest file lookup (`cat`, `files`) reports not found. */
+export class GuestFileNotFoundError extends Error {
+  public readonly code = "ENOENT";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "GuestFileNotFoundError";
+  }
+}
+
+export interface DeadlockInfo {
+  message?: string;
+  kind?: string;
+  cluster_ns?: number;
+  cluster_step?: number;
+  waiting_barriers?: Array<Record<string, unknown>>;
+  unconsumed_signals?: Array<Record<string, unknown>>;
+  node_states?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+/** Raised when a cluster wait detects a deterministic deadlock. */
+export class DeadlockError extends ClusterError {
+  public readonly info: DeadlockInfo;
+  public readonly kind: string;
+  public readonly clusterNs: number;
+  public readonly clusterStep: number;
+  public readonly waitingBarriers: Array<Record<string, unknown>>;
+  public readonly unconsumedSignals: SignalEvent[];
+  public readonly nodeStates: Array<Record<string, unknown>>;
+
+  constructor(info: DeadlockInfo) {
+    super(String(info.message || "cluster deadlock detected"));
+    this.name = "DeadlockError";
+    this.info = info;
+    this.kind = String(info.kind ?? "deadlock");
+    this.clusterNs = Number(info.cluster_ns ?? 0);
+    this.clusterStep = Number(info.cluster_step ?? 0);
+    this.waitingBarriers = Array.isArray(info.waiting_barriers)
+      ? [...info.waiting_barriers]
+      : [];
+    this.unconsumedSignals = Array.isArray(info.unconsumed_signals)
+      ? info.unconsumed_signals.map((s) => SignalEvent.fromWire(s))
+      : [];
+    this.nodeStates = Array.isArray(info.node_states) ? [...info.node_states] : [];
+  }
+}
+
+export interface NemesisConfig {
+  tickMs?: number;
+  partitionProbPpm?: number;
+  healProbPpm?: number;
+  crashProbPpm?: number;
+  restartProbPpm?: number;
+  maxCrashed?: number;
+  clogProbPpm?: number;
+  pauseProbPpm?: number;
+  asymmetricPartitionProbPpm?: number;
+  clockStepProbPpm?: number;
+  maxClockStepMs?: number;
+  clockDriftProbPpm?: number;
+  maxClockDriftPpm?: number;
+  protectNodes?: readonly string[];
+  replaceProbPpm?: number;
+}
+
+/** Schedule-driven fault injection profile (active when schedule > 0 or nemesis=true). */
+export class Nemesis {
+  public tickMs: number;
+  public partitionProbPpm: number;
+  public healProbPpm: number;
+  public crashProbPpm: number;
+  public restartProbPpm: number;
+  public maxCrashed: number;
+  public clogProbPpm: number;
+  public pauseProbPpm: number;
+  public asymmetricPartitionProbPpm: number;
+  public clockStepProbPpm: number;
+  public maxClockStepMs: number;
+  public clockDriftProbPpm: number;
+  public maxClockDriftPpm: number;
+  public protectNodes: string[];
+  public replaceProbPpm: number;
+
+  constructor(config: NemesisConfig = {}) {
+    this.tickMs = config.tickMs ?? 100;
+    this.partitionProbPpm = config.partitionProbPpm ?? 150_000;
+    this.healProbPpm = config.healProbPpm ?? 250_000;
+    this.crashProbPpm = config.crashProbPpm ?? 100_000;
+    this.restartProbPpm = config.restartProbPpm ?? 300_000;
+    this.maxCrashed = config.maxCrashed ?? 1;
+    this.clogProbPpm = config.clogProbPpm ?? 0;
+    this.pauseProbPpm = config.pauseProbPpm ?? 0;
+    this.asymmetricPartitionProbPpm = config.asymmetricPartitionProbPpm ?? 0;
+    this.clockStepProbPpm = config.clockStepProbPpm ?? 0;
+    this.maxClockStepMs = config.maxClockStepMs ?? 0;
+    this.clockDriftProbPpm = config.clockDriftProbPpm ?? 0;
+    this.maxClockDriftPpm = config.maxClockDriftPpm ?? 0;
+    this.protectNodes = config.protectNodes ? [...config.protectNodes] : [];
+    this.replaceProbPpm = config.replaceProbPpm ?? 0;
+  }
+
+  toWire(): Record<string, unknown> {
+    const out: Record<string, unknown> = {
+      tick_ms: Math.trunc(this.tickMs),
+      partition_prob_ppm: Math.trunc(this.partitionProbPpm),
+      heal_prob_ppm: Math.trunc(this.healProbPpm),
+      crash_prob_ppm: Math.trunc(this.crashProbPpm),
+      restart_prob_ppm: Math.trunc(this.restartProbPpm),
+      max_crashed: Math.trunc(this.maxCrashed),
+      clog_prob_ppm: Math.trunc(this.clogProbPpm),
+      pause_prob_ppm: Math.trunc(this.pauseProbPpm),
+      protect_nodes: [...this.protectNodes],
+    };
+    if (this.replaceProbPpm) {
+      out.replace_prob_ppm = Math.trunc(this.replaceProbPpm);
+    }
+    if (this.asymmetricPartitionProbPpm) {
+      out.asymmetric_partition_prob_ppm = Math.trunc(this.asymmetricPartitionProbPpm);
+    }
+    if (this.clockStepProbPpm) {
+      out.clock_step_prob_ppm = Math.trunc(this.clockStepProbPpm);
+    }
+    if (this.maxClockStepMs) {
+      out.max_clock_step_ms = Math.trunc(this.maxClockStepMs);
+    }
+    if (this.clockDriftProbPpm) {
+      out.clock_drift_prob_ppm = Math.trunc(this.clockDriftProbPpm);
+    }
+    if (this.maxClockDriftPpm) {
+      out.max_clock_drift_ppm = Math.trunc(this.maxClockDriftPpm);
+    }
+    return out;
+  }
+}
+
+export type NemesisInput = Nemesis | NemesisConfig | Record<string, unknown>;
+
+export function nemesisToWire(input: NemesisInput): Record<string, unknown> {
+  if (input instanceof Nemesis) {
+    return input.toWire();
+  }
+  // Support raw snake_case wire objects alongside camelCase NemesisConfig.
+  if ("tick_ms" in input || "partition_prob_ppm" in input || "protect_nodes" in input) {
+    return { ...input };
+  }
+  return new Nemesis(input as NemesisConfig).toWire();
+}
+
+export interface DiskFaultsConfig {
+  seed?: number;
+  readLatencyUs?: number;
+  writeLatencyUs?: number;
+  flushLatencyUs?: number;
+  jitterUs?: number;
+  partialFlushOnCrashPpm?: number;
+  tornWriteOnCrashPpm?: number;
+  ioErrorPpm?: number;
+}
+
+/** Deterministic disk fault injection profile for a paravirtual disk (`/dev/rwd0`). */
+export class DiskFaults {
+  public seed: number;
+  public readLatencyUs: number;
+  public writeLatencyUs: number;
+  public flushLatencyUs: number;
+  public jitterUs: number;
+  public partialFlushOnCrashPpm: number;
+  public tornWriteOnCrashPpm: number;
+  public ioErrorPpm: number;
+
+  constructor(config: DiskFaultsConfig = {}) {
+    this.seed = config.seed ?? 0;
+    this.readLatencyUs = config.readLatencyUs ?? 0;
+    this.writeLatencyUs = config.writeLatencyUs ?? 0;
+    this.flushLatencyUs = config.flushLatencyUs ?? 0;
+    this.jitterUs = config.jitterUs ?? 0;
+    this.partialFlushOnCrashPpm = config.partialFlushOnCrashPpm ?? 0;
+    this.tornWriteOnCrashPpm = config.tornWriteOnCrashPpm ?? 0;
+    this.ioErrorPpm = config.ioErrorPpm ?? 0;
+  }
+
+  toWire(): Record<string, number> {
+    return {
+      seed: Math.trunc(this.seed),
+      read_latency_us: Math.trunc(this.readLatencyUs),
+      write_latency_us: Math.trunc(this.writeLatencyUs),
+      flush_latency_us: Math.trunc(this.flushLatencyUs),
+      jitter_us: Math.trunc(this.jitterUs),
+      partial_flush_on_crash_ppm: Math.trunc(this.partialFlushOnCrashPpm),
+      torn_write_on_crash_ppm: Math.trunc(this.tornWriteOnCrashPpm),
+      io_error_ppm: Math.trunc(this.ioErrorPpm),
+    };
+  }
+}
+
+export type DiskFaultsInput = DiskFaults | DiskFaultsConfig | Record<string, unknown>;
+
+export function diskFaultsToWire(input: DiskFaultsInput): Record<string, number> {
+  if (input instanceof DiskFaults) {
+    return input.toWire();
+  }
+  if ("read_latency_us" in input || "io_error_ppm" in input) {
+    return {
+      seed: Math.trunc(Number(input.seed ?? 0)),
+      read_latency_us: Math.trunc(Number(input.read_latency_us ?? 0)),
+      write_latency_us: Math.trunc(Number(input.write_latency_us ?? 0)),
+      flush_latency_us: Math.trunc(Number(input.flush_latency_us ?? 0)),
+      jitter_us: Math.trunc(Number(input.jitter_us ?? 0)),
+      partial_flush_on_crash_ppm: Math.trunc(Number(input.partial_flush_on_crash_ppm ?? 0)),
+      torn_write_on_crash_ppm: Math.trunc(Number(input.torn_write_on_crash_ppm ?? 0)),
+      io_error_ppm: Math.trunc(Number(input.io_error_ppm ?? 0)),
+    };
+  }
+  return new DiskFaults(input as DiskFaultsConfig).toWire();
+}
+
+export interface BranchConfigInput {
+  seed?: number;
+  schedule?: number;
+  faultWindowFromMs?: number;
+  faultWindowUntilMs?: number;
+  jitterNs?: number;
+  jitterUs?: number;
+  jitterMs?: number;
+  buggifyEnabled?: boolean;
+  diskFaults?: DiskFaultsInput;
+}
+
+/** Perturbation profile applied when rewinding to an in-RAM checkpoint via `Cluster.rewind`. */
+export class BranchConfig {
+  public seed: number;
+  public schedule: number;
+  public faultWindowFromMs?: number;
+  public faultWindowUntilMs?: number;
+  public jitterNs?: number;
+  public jitterUs?: number;
+  public jitterMs?: number;
+  public buggifyEnabled: boolean;
+  public diskFaults?: DiskFaultsInput;
+
+  constructor(config: BranchConfigInput = {}) {
+    this.seed = config.seed ?? 0;
+    this.schedule = config.schedule ?? 0;
+    this.faultWindowFromMs = config.faultWindowFromMs;
+    this.faultWindowUntilMs = config.faultWindowUntilMs;
+    this.jitterNs = config.jitterNs;
+    this.jitterUs = config.jitterUs;
+    this.jitterMs = config.jitterMs;
+    this.buggifyEnabled = config.buggifyEnabled ?? false;
+    this.diskFaults = config.diskFaults;
+  }
+
+  toWire(): Record<string, unknown> {
+    const out: Record<string, unknown> = {
+      seed: Math.trunc(this.seed),
+      schedule: Math.trunc(this.schedule),
+      buggify_enabled: Boolean(this.buggifyEnabled),
+    };
+    if (this.faultWindowFromMs !== undefined || this.faultWindowUntilMs !== undefined) {
+      const startNs =
+        this.faultWindowFromMs !== undefined ? Math.trunc(this.faultWindowFromMs) * 1_000_000 : 0;
+      const endNs =
+        this.faultWindowUntilMs !== undefined
+          ? Math.trunc(this.faultWindowUntilMs) * 1_000_000
+          : Number.MAX_SAFE_INTEGER;
+      out.fault_window = { start: startNs, end: endNs };
+    }
+    let effectiveJitter = this.jitterNs;
+    if (effectiveJitter === undefined && this.jitterUs !== undefined) {
+      effectiveJitter = Math.trunc(this.jitterUs) * 1_000;
+    }
+    if (effectiveJitter === undefined && this.jitterMs !== undefined) {
+      effectiveJitter = Math.trunc(this.jitterMs) * 1_000_000;
+    }
+    if (effectiveJitter !== undefined) {
+      out.jitter_ns = Math.trunc(effectiveJitter);
+    }
+    if (this.diskFaults !== undefined) {
+      out.disk_faults = diskFaultsToWire(this.diskFaults);
+    }
+    return out;
+  }
+}
+
+export type BranchInput = BranchConfig | BranchConfigInput | Record<string, unknown>;
+
+export function branchToWire(input: BranchInput): Record<string, unknown> {
+  if (input instanceof BranchConfig) {
+    return input.toWire();
+  }
+  if ("buggify_enabled" in input || "fault_window" in input || "jitter_ns" in input) {
+    return { ...input };
+  }
+  return new BranchConfig(input as BranchConfigInput).toWire();
+}
+
+/** One signal or barrier arrival sent by a guest to `http://falsim`. */
+export class SignalEvent {
+  public readonly seq: number;
+  public readonly ns: number;
+  public readonly node: string;
+  public readonly name: string;
+  public readonly payload: string;
+  public readonly barrier: boolean;
+  public readonly connId: number | null;
+
+  constructor(fields: {
+    seq: number;
+    ns: number;
+    node: string;
+    name: string;
+    payload: string;
+    barrier: boolean;
+    connId?: number | null;
+  }) {
+    this.seq = fields.seq;
+    this.ns = fields.ns;
+    this.node = fields.node;
+    this.name = fields.name;
+    this.payload = fields.payload;
+    this.barrier = fields.barrier;
+    this.connId = fields.connId ?? null;
+  }
+
+  get ms(): number {
+    return this.ns / 1_000_000;
+  }
+
+  json<T = unknown>(): T {
+    return JSON.parse(this.payload) as T;
+  }
+
+  static fromWire(d: Record<string, unknown>): SignalEvent {
+    return new SignalEvent({
+      seq: Number(d.seq ?? 0),
+      ns: Number(d.ns ?? 0),
+      node: String(d.node ?? ""),
+      name: String(d.name ?? ""),
+      payload: String(d.payload ?? ""),
+      barrier: Boolean(d.barrier ?? false),
+      connId: d.conn_id !== undefined && d.conn_id !== null ? Number(d.conn_id) : null,
+    });
+  }
+}
+
+/** One probe hit threshold match returned by `Cluster.waitProbe`. */
+export class ProbeEvent {
+  public readonly name: string;
+  public readonly hits: number;
+  public readonly clusterNs: number;
+  public readonly clusterStep: number;
+  public readonly node: string | null;
+  public readonly nodeHits: Record<string, number>;
+
+  constructor(fields: {
+    name: string;
+    hits: number;
+    clusterNs: number;
+    clusterStep: number;
+    node?: string | null;
+    nodeHits?: Record<string, number>;
+  }) {
+    this.name = fields.name;
+    this.hits = fields.hits;
+    this.clusterNs = fields.clusterNs;
+    this.clusterStep = fields.clusterStep;
+    this.node = fields.node ?? null;
+    this.nodeHits = fields.nodeHits ?? {};
+  }
+
+  get ms(): number {
+    return this.clusterNs / 1_000_000;
+  }
+
+  static fromWire(d: Record<string, unknown>): ProbeEvent {
+    const rawHits = (d.node_hits ?? {}) as Record<string, unknown>;
+    const nodeHits: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawHits)) {
+      nodeHits[k] = Number(v);
+    }
+    return new ProbeEvent({
+      name: String(d.name ?? ""),
+      hits: Number(d.hits ?? 0),
+      clusterNs: Number(d.cluster_ns ?? 0),
+      clusterStep: Number(d.cluster_step ?? 0),
+      node: d.node !== undefined && d.node !== null ? String(d.node) : null,
+      nodeHits,
+    });
+  }
+}
+
+export interface ClusterTimeResult {
+  cluster_ns: number;
+  cluster_step: number;
+}
+
+export interface BootCountResult extends ClusterTimeResult {
+  boot_count: number;
+}
+
+export interface ReplaceNodeResult extends BootCountResult {
+  incarnation: number;
+}
+
+export interface PartitionResult extends ClusterTimeResult {
+  blocked_links: number;
+}
+
+export interface UntilResult extends ClusterTimeResult {
+  until_ns: number;
+}
+
+export interface ReleaseResult extends ClusterTimeResult {
+  released: number;
+}
+
+export interface ToggleNemesisResult extends ClusterTimeResult {
+  nemesis_enabled: boolean;
+}
+
+export interface ToggleBuggifyResult extends ClusterTimeResult {
+  buggify_enabled: boolean;
+}
+
+export interface LogsResult {
+  lines: string[];
+  next_offset: number;
+}
+
+export interface CatToFileResult {
+  found: true;
+  path: string;
+  bytes: number;
+}
+
+export interface SnapshotResult extends ClusterTimeResult {
+  snapshot: string;
+}
+
+export interface CheckpointResult extends ClusterTimeResult {
+  checkpoint: string;
+}
+
+export interface RewindResult extends CheckpointResult {
+  pages_rewritten: number;
+}
+
+export type ForwardSpec<TNodeName extends string = string> =
+  | readonly [TNodeName, number]
+  | readonly [TNodeName, number, number]
+  | {
+      node: TNodeName;
+      guestPort?: number;
+      guest_port?: number;
+      hostPort?: number;
+      host_port?: number;
+    };
+
+export interface BoundForward {
+  node: string;
+  guest_ip: string;
+  guest_port: number;
+  host: string;
+  host_port: number;
+  url: string;
+}
+
+export interface InspectionInfo {
+  id: number;
+  cluster: string;
+  at_ms: number;
+  read_only_fork: boolean;
+  nodes: string[];
+  forwards: BoundForward[];
+}
+
+export interface DockerBuildConfig {
+  context?: PathInput;
+  dockerfile?: PathInput;
+  target?: string;
+  args?: Record<string, string> | readonly string[];
+}
+
+export type DockerBuildInput = PathInput | DockerBuildConfig;
+
+export type NodeFileEntry =
+  | string
+  | readonly [string, number]
+  | { contents: string; mode?: number };
+
+export interface NodeDiskOptions {
+  sizeMib?: number;
+  image?: PathInput;
+  mount?: string;
+}
+
+export interface NodeDisplayOptions {
+  width?: number;
+  height?: number;
+}
+
+export interface NodeClockOptions {
+  skewMs?: number;
+  driftPpm?: number;
+}
+
+export interface NodeLocalityOptions {
+  zone?: string;
+  rack?: string;
+  dc?: string;
+}
+
+export interface NodeOptions {
+  ip?: string;
+  role?: "service" | "driver" | string;
+  zone?: string;
+  rack?: string;
+  dc?: string;
+  locality?: NodeLocalityOptions;
+  root?: PathInput;
+  rootHash?: string;
+  image?: string;
+  build?: DockerBuildInput;
+  packages?: readonly string[];
+  entrypoint?: string | readonly string[];
+  env?: Record<string, string> | readonly string[];
+  cwd?: string;
+  uid?: number;
+  gid?: number;
+  memMib?: number;
+  cores?: number;
+  clock?: NodeClockOptions;
+  clockSkewMs?: number;
+  clockDriftPpm?: number;
+  display?: boolean | NodeDisplayOptions;
+  displayWidth?: number;
+  displayHeight?: number;
+  disk?: number | NodeDiskOptions;
+  diskMib?: number;
+  diskImage?: PathInput;
+  diskMount?: string;
+  nestedKvm?: boolean;
+  files?: Record<string, NodeFileEntry>;
+  aliases?: readonly string[];
+  extraHosts?: Record<string, string> | readonly string[];
+}
+
+export interface LinkOptions {
+  latency?: import("./duration.js").Duration;
+  jitter?: import("./duration.js").Duration;
+  latencyMs?: number;
+  latencyUs?: number;
+  jitterMs?: number;
+  jitterUs?: number;
+  dropPpm?: number;
+  duplicatePpm?: number;
+  bidirectional?: boolean;
+}
+
+export interface NetworkOptions {
+  subnet?: string;
+  latency?: import("./duration.js").Duration;
+  jitter?: import("./duration.js").Duration;
+  latencyMs?: number;
+  latencyUs?: number;
+  jitterMs?: number;
+  jitterUs?: number;
+  dropPpm?: number;
+  duplicatePpm?: number;
+}

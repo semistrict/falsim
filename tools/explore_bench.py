@@ -97,17 +97,27 @@ def write_spec(args, out: Path, repo: Path = REPO) -> Path:
         # tree's.
         repo = REPO
         path = out / f"maze-{args.maze_depth}.json"
-        cmd = ["examples/cluster/probe_maze.py", "--depth", str(args.maze_depth)]
+        stem = "examples/cluster/probe_maze"
+        extra = ["--depth", str(args.maze_depth)]
     else:
         path = out / f"quorum-{args.bug}-{args.build}.json"
-        cmd = [
-            "examples/cluster/quorum_explore.py",
-            "--bug",
-            args.bug,
-            "--build",
-            args.build,
-        ]
-    run([sys.executable, str(repo / cmd[0]), *cmd[1:], "--write-spec", str(path)])
+        stem = "examples/cluster/quorum_explore"
+        extra = ["--bug", args.bug, "--build", args.build]
+    ts_file = repo / f"{stem}.ts"
+    if ts_file.exists():
+        run(
+            [
+                "node",
+                str(repo / "npm/falsim/bin/falsim.js"),
+                "run",
+                str(ts_file),
+                *extra,
+                "--write-spec",
+                str(path),
+            ]
+        )
+    else:
+        run([sys.executable, str(repo / f"{stem}.py"), *extra, "--write-spec", str(path)])
     return path
 
 

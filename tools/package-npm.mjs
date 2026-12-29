@@ -88,7 +88,17 @@ function main() {
     path.join(stageUi, "proto", "falsim", "cluster", "v1", "cluster.proto")
   );
 
-  console.log(`Staged Web UI assets into ${stageUi}`);
+  // Stage compiled TypeScript SDK (`falsim` + `falsim/guest`) when built.
+  const hostDistIndex = path.join(repoRoot, "sdk", "ts", "sdk", "dist", "index.js");
+  if (!skipUiBuild || fs.existsSync(hostDistIndex)) {
+    if (!fs.existsSync(hostDistIndex)) {
+      run("pnpm", ["run", "build:sdk"], repoRoot);
+    } else {
+      run(process.execPath, [path.join(repoRoot, "tools", "stage-ts-sdk.mjs")], repoRoot);
+    }
+  }
+
+  console.log(`Staged Web UI and SDK assets into ${npmDir}`);
   if (dryRun) {
     run("npm", ["pack", "--dry-run"], npmDir);
   }

@@ -441,37 +441,42 @@ jobs:
   web-ui:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: ui
     steps:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
         with:
-          package_json_file: ui/package.json
+          package_json_file: package.json
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install
         run: pnpm install --frozen-lockfile
 
+      - name: Build and test TypeScript SDK
+        run: |
+          pnpm run build:sdk
+          pnpm run typecheck:sdk
+          pnpm run test:sdk
+          for f in examples/cluster/*/compose.yaml; do
+            node npm/falsim/bin/falsim.js codegen --check "$f"
+          done
+
       # The build writes the route tree the typecheck reads.
-      - name: Build
-        run: pnpm build
+      - name: Build UI
+        run: pnpm run build:ui
 
-      - name: Typecheck
-        run: pnpm typecheck
+      - name: Typecheck UI
+        run: pnpm run typecheck:ui
 
-      - name: Test
-        run: pnpm test
+      - name: Test UI
+        run: pnpm run test:ui
 
       - name: Test npm launcher and package staging
-        working-directory: .
         run: |
           node --test npm/falsim/bin/falsim.test.js
           node tools/package-npm.mjs --skip-ui-build --allow-empty-checksums

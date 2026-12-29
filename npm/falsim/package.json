@@ -26,8 +26,25 @@
   "bin": {
     "falsim": "bin/falsim.js"
   },
+  "exports": {
+    ".": {
+      "types": "./sdk/host/index.d.ts",
+      "import": "./sdk/host/index.js"
+    },
+    "./guest": {
+      "types": "./sdk/guest/index.d.ts",
+      "import": "./sdk/guest/index.js"
+    },
+    "./runner": {
+      "types": "./sdk/host/runner.d.ts",
+      "import": "./sdk/host/runner.js"
+    }
+  },
+  "main": "./sdk/host/index.js",
+  "types": "./sdk/host/index.d.ts",
   "files": [
     "bin/falsim.js",
+    "sdk",
     "checksums.json",
     "ui/dist",
     "ui/presets",
@@ -35,6 +52,9 @@
     "README.md",
     "LICENSE"
   ],
+  "scripts": {
+    "stage-sdk": "node ../../tools/stage-ts-sdk.mjs"
+  },
   "dependencies": {
     "@base-ui/react": "^1.3.0",
     "@grpc/grpc-js": "^1.14.0",
@@ -47,7 +67,8 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "srvx": "^1.0.11",
-    "tailwind-merge": "^3.3.0"
+    "tailwind-merge": "^3.3.0",
+    "yaml": "^2.7.0"
   },
   "engines": {
     "node": ">=20"

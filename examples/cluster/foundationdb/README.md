@@ -11,25 +11,25 @@ FoundationDB 8.0.1 binaries on first run (requires Docker or OrbStack):
 
 ```bash
 # Default: reproduce FDB commit eb5639a90e (PR #13912 / #14050) stale-peer leak
-python3 examples/cluster/foundationdb_sim.py --scenario stale-peer
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario stale-peer
 
 # Reproduce FDB commit f8e1e90a40 (PR #14196) empty \xff/globalConfig/v crash
-python3 examples/cluster/foundationdb_sim.py --scenario globalconfig-crash
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario globalconfig-crash
 
 # Reproduce FDB commit 1915da14fc (PR #14328) stale coordinator DNS hang
-python3 examples/cluster/foundationdb_sim.py --scenario stale-coordinator-dns
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario stale-coordinator-dns
 
 # Reproduce FDB commit 446079cc6a (PR #13248) TLog peek timeout under clogging
-python3 examples/cluster/foundationdb_sim.py --scenario peek-timeout-clog
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario peek-timeout-clog
 
 # Reproduce FDB commit be737227dc invalid --trusted-subnet CIDR prefix bypass
-python3 examples/cluster/foundationdb_sim.py --scenario subnet-prefix-bypass
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario subnet-prefix-bypass
 
 # Multi-AZ fault injection (clogging, pause/resume, clock step, same-IP TLog crash+restart)
-python3 examples/cluster/foundationdb_sim.py --scenario reboot-chaos
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario reboot-chaos
 
 # Run all six scenarios and verify deterministic bit-for-bit replay
-python3 examples/cluster/foundationdb_sim.py --scenario all --replay
+npx falsim run examples/cluster/foundationdb_sim.ts --scenario all --replay
 ```
 
 ## Scenarios
@@ -73,5 +73,5 @@ pause/resume, dynamic clock faults, quiet/settle nemesis, fault-domain locality,
 and `BUGGIFY` + `CODE_PROBE`, plain stores into `/dev/falsim-cov`) using only Python:
 
 ```bash
-python3 examples/cluster/fdb_sim_primitives.py
+npx falsim run examples/cluster/fdb_sim_primitives.ts
 ```

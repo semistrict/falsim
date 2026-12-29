@@ -7,8 +7,45 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const { pathToFileURL } = require("node:url");
+
 const pkg = require("../package.json");
 const checksums = require("../checksums.json");
+
+const WORKLOAD_EXTENSIONS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
+
+function isWorkloadFileArg(arg) {
+  if (!arg || arg.startsWith("-")) return false;
+  const ext = path.extname(arg).toLowerCase();
+  return WORKLOAD_EXTENSIONS.has(ext);
+}
+
+function resolveRunnerModule() {
+  const staged = path.resolve(__dirname, "..", "sdk", "host", "runner.js");
+  if (fs.existsSync(staged)) return staged;
+  const monorepoDist = path.resolve(__dirname, "..", "..", "..", "sdk", "ts", "sdk", "dist", "runner.js");
+  if (fs.existsSync(monorepoDist)) return monorepoDist;
+  throw new Error(
+    "TypeScript SDK runner not built yet; run `pnpm run build:sdk` from the repository root"
+  );
+}
+
+function findLocalFalsimBinary(env = process.env) {
+  if (env.FALSIM_BIN && fs.existsSync(env.FALSIM_BIN)) {
+    return env.FALSIM_BIN;
+  }
+  const repoRoot = path.resolve(__dirname, "..", "..", "..");
+  for (const rel of [
+    path.join("target", "release", "falsim"),
+    path.join("target", "debug", "falsim"),
+  ]) {
+    const candidate = path.join(repoRoot, rel);
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 const PLATFORMS = {
   "darwin-arm64": {
@@ -328,6 +365,47 @@ function runUi(uiArgs, installDir, binPath, target) {
 
 async function main() {
   const args = process.argv.slice(2);
+
+  if (args[0] === "codegen") {
+    try {
+      const runnerPath = resolveRunnerModule();
+      const { runCli } = await import(pathToFileURL(runnerPath).href);
+      await runCli("codegen", args.slice(1));
+      return;
+    } catch (err) {
+      console.error(`falsim: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
+
+  if (
+    (args[0] === "run" || args[0] === "explore") &&
+    isWorkloadFileArg(args[1])
+  ) {
+    try {
+      const localBin = findLocalFalsimBinary();
+      if (localBin) {
+        process.env.FALSIM_BIN = localBin;
+      } else {
+        const key = `${process.platform}-${process.arch}`;
+        const target = PLATFORMS[key];
+        if (target) {
+          const installed = await ensureReleaseInstalled(target, key);
+          const rtEnv = buildRuntimeEnv(installed.installDir, target);
+          Object.assign(process.env, rtEnv);
+          process.env.FALSIM_BIN = installed.binPath;
+        }
+      }
+      const runnerPath = resolveRunnerModule();
+      const { runCli } = await import(pathToFileURL(runnerPath).href);
+      await runCli(args[0], args.slice(1));
+      return;
+    } catch (err) {
+      console.error(`falsim: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
+
   if (args[0] === "ui") {
     let parsed;
     try {
@@ -398,5 +476,6 @@ module.exports = {
   cacheBaseDir,
   ensureExecutablePermissions,
   findExtractedRoot,
+  isWorkloadFileArg,
   parseUiArgs,
 };

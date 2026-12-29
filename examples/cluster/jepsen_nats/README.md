@@ -37,16 +37,16 @@ both Linux KVM and macOS Apple Silicon HVF):
 # Default A/B proof on persistent crash-consistent ext4 (/dev/rwd0 -> /data):
 #   - sync_interval: "2m"     -> :valid? false (acknowledged writes lost on power loss)
 #   - sync_interval: "always" -> :valid? true  (0 lost; ~3x REQ_OP_FLUSH / REQ_FUA barriers)
-python3 examples/cluster/jepsen_nats.py --scenario ab --replay
+npx falsim run examples/cluster/jepsen_nats.ts --scenario ab --replay
 
 # Healthy baseline (no faults): Jepsen queue checker passes (:valid? true, 0 lost)
-python3 examples/cluster/jepsen_nats.py --scenario healthy
+npx falsim run examples/cluster/jepsen_nats.ts --scenario healthy
 
 # Full Jepsen nemesis (partition + pause + clock + kill) driven by jepsen.falsim
-python3 examples/cluster/jepsen_nats.py --scenario chaos
+npx falsim run examples/cluster/jepsen_nats.ts --scenario chaos
 
 # Run all scenarios and verify deterministic bit-for-bit replay
-python3 examples/cluster/jepsen_nats.py --scenario all --replay
+npx falsim run examples/cluster/jepsen_nats.ts --scenario all --replay
 ```
 
 ## 3. Inspect a recorded cluster run

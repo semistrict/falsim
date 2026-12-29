@@ -2,9 +2,9 @@
 
 ## CLI-to-SDK Parity
 
-Every programmatic capability exposed through the CLI (`crates/falsim/src/cmd/cluster.rs` and `--node` cluster commands) must also be exposed through the cluster gRPC server (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`) and the Python SDK (`sdk/python/falsim/`).
+Every programmatic capability exposed through the CLI (`crates/falsim/src/cmd/cluster.rs` and `--node` cluster commands) must also be exposed through the cluster gRPC server (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`), the Python SDK (`sdk/python/falsim/`), and the TypeScript SDK (`sdk/ts/sdk/`, exported via `npm/falsim/`).
 
-- **Zero gaps from CLI to SDK**: when adding or changing a CLI command, subcommand, or flag that makes sense programmatically, wire the matching gRPC method/field and Python SDK method (`Cluster` and `NodeHandle`, where node-scoped) in the same change, and regenerate `sdk/python/falsim/_proto/`.
+- **Zero gaps from CLI to SDK**: when adding or changing a CLI command, subcommand, or flag that makes sense programmatically, wire the matching gRPC method/field, Python SDK method (`Cluster` and `NodeHandle`, where node-scoped), and TypeScript SDK method (`sdk/ts/sdk/src/cluster.ts` and `sdk/ts/sdk/src/node.ts`) in the same change, and regenerate `sdk/python/falsim/_proto/`.
 - **SDK-only features are fine**: interactive/reactive orchestration primitives (signals, barriers, live snapshots, fan-out, live screenshots, zero-port gRPC `Tunnel` inspection streams) may live in the gRPC server and SDK without a CLI equivalent.
 - **CLI-only exceptions**: interactive TTY/GUI/host-setup/packager commands (`shell`, `gdb`, `doctor`, `pmu`, `generate`, `bugreport`, `build`) stay CLI-only.
 
@@ -12,7 +12,7 @@ Every programmatic capability exposed through the CLI (`crates/falsim/src/cmd/cl
 
 Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, large guest file exports) by accepting host file paths and writing directly to disk in `falsim cluster serve`, returning only compact structured metadata over gRPC. Keep gRPC unary payloads small and structured instead of piping bulk blobs.
 
-- **Centralized host path resolution**: Route every host path field in the Python SDK through `_host_path()` (`sdk/python/falsim/cluster.py`) and every relative path in `crates/falsim-core/src/cluster_grpc.rs` through the server's `resolve_path` workdir helper; never pass raw `os.fspath` or unnormalized `PathBuf` directly to `std::fs`.
+- **Centralized host path resolution**: Route every host path field in the Python SDK through `_host_path()` (`sdk/python/falsim/cluster.py`), every host path field in the TypeScript SDK through `hostPath()` (`sdk/ts/sdk/src/paths.ts`), and every relative path in `crates/falsim-core/src/cluster_grpc.rs` through the server's `resolve_path` workdir helper; never pass raw `os.fspath` or unnormalized `PathBuf` directly to `std::fs`.
 
 ## Python SDK Architecture
 
@@ -20,6 +20,12 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 - Keep the package modular by concern (`cluster.py`, `node.py`, `grpc_client.py`, `hid.py`, `types.py`, `guest.py`, `_proto/`): host callers import `from falsim import Cluster`; guest code inside cluster VMs imports `from falsim.guest import meta, signal, barrier`.
 - Keep in-guest locks fork-safe (`os.register_at_fork`) so multithreaded guests that call `fork()` never inherit a locked probe or region mutex.
 - Before finishing any CLI or SDK change, verify Rust clippy (`cargo clippy --workspace --lib --bins --tests -- -D warnings`) and exercise the affected SDK methods end-to-end against `falsim cluster serve`.
+
+## TypeScript SDK Architecture
+
+- The repository root is a pnpm monorepo (`pnpm-workspace.yaml`) with separate packages: `sdk/ts/guest` (zero third-party runtime dependencies, exported as `falsim/guest`), `sdk/ts/sdk` (host orchestrator, declarative `defineWorkload` DSL, Docker Compose typed codegen, and workload CLI runner, exported as `falsim`), `npm/falsim`, `ui`, and `examples/cluster`.
+- Keep `sdk/ts/guest` strictly zero-dependency (Node.js built-ins only) and safe no-ops outside Falsim.
+- Rebuild and stage SDK outputs with `pnpm run build:sdk`, typecheck with `pnpm run typecheck:sdk`, and run unit tests with `pnpm run test:sdk && pnpm run test:npm`.
 
 ## No Embedded Source Code
 

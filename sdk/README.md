@@ -79,6 +79,7 @@ the site's name, and an active site fires on a quarter of its calls, or on
 | Rust     | `falsim_sdk::probe!("id")`  | `falsim_sdk::buggify!("id")`, `buggify!("id", p)`       |
 | Go       | `falsim.Probe("id")`        | `falsim.Buggify("id")`, `falsim.BuggifyWithProb("id", p)` |
 | Python   | `falsim.guest.probe("id")`  | `falsim.guest.buggify("id", p=None)`                    |
+| TypeScript | `probe("id")` (`falsim/guest`) | `buggify("id")`, `buggify("id", p)` (`falsim/guest`) |
 
 C and Rust also keep each site's kind and name in the binary's
 `falsim_sites` section, so a host can list a program's sites, the ones no
@@ -306,6 +307,7 @@ license. Install it from this repository, or copy the file into your own.
 | Rust     | `falsim-sdk = { git = "https://github.com/semistrict/falsim" }`                  | `falsim_sdk::always!(cond, "id", "fmt", ...)`                      |
 | Go       | `go get github.com/semistrict/falsim/sdk/go`                                     | `falsim.Always(cond, "id", "fmt", ...)`, `falsim.Track(t)`         |
 | Python   | `pip install "git+https://github.com/semistrict/falsim#subdirectory=sdk/python"` | `falsim_sdk.always(cond, "id")`; the pytest plugin loads by itself |
+| TypeScript | `npm install falsim` (in-guest: `falsim/guest`, host: `falsim`)                | `always(cond, "id")`, `probe("id")`, `defineWorkload(...)`         |
 | Java     | copy [`java/dev/falsim/sdk`](java/dev/falsim/sdk)                            | `Falsim.always(cond, "id")`, `@ExtendWith(FalsimExtension.class)`  |
 | Shell    | copy [`sh/falsim.sh`](sh/falsim.sh)                                              | `falsim_always id "message" test "$x" -eq 3`                       |
 
@@ -326,3 +328,35 @@ falsim-sdk 1 test-end pass|fail|skip <name>
 
 A message and a test's name are the rest of the line. The device keeps a
 write of up to 4096 bytes as one line.
+
+## TypeScript SDK and Declarative Workloads
+
+The `falsim` npm package (built from the pnpm monorepo packages under `sdk/ts/guest`
+and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
+
+- **`falsim/guest`** (zero third-party runtime dependencies): `/dev/falsim`
+  assertions and schedule points (`always`, `sometimes`, `unreachable`, `point`,
+  `testBegin`, `testEnd`, `guestTest`), `/dev/falsim-cov` probes and BUGGIFY
+  (`probe`, `probeMax`, `probeMin`, `stateTag`, `stateClear`, `buggify`,
+  `nodeIncarnation`), and
+  `http://falsim` control-plane calls (`meta`, `signal`, `barrier`, `GuestClient`).
+  All device calls no-op safely outside Falsim.
+- **`falsim`** (host orchestrator and declarative workload DSL): `defineWorkload`,
+  `defineNode`, `defineCompose`, `defineNemesis`, `defineDiskFaults`,
+  `defineBranch`, `Cluster` / `Simulation`, `NodeHandle`, `SnapshotHandle`,
+  `CheckpointHandle`, zero-port `inspect` (`TunnelConnection` + `LocalTcpProxy`),
+  `runs`, `hid`, and `HotbedBackend`.
+
+Declare single-node, multi-node, or Docker Compose workloads and run them
+directly via the CLI:
+
+```sh
+# Generate typed service names and ports from a Docker Compose file
+npx falsim codegen examples/cluster/umami_playwright/compose.yaml
+
+# Run a declarative TypeScript workload
+npx falsim run examples/cluster/umami_playwright.ts
+
+# Run coverage-guided exploration on a declarative workload
+npx falsim explore examples/cluster/probe_maze.ts --mode guided --branches 2000
+```

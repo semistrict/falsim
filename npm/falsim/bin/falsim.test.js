@@ -12,6 +12,7 @@ const {
   cacheBaseDir,
   ensureExecutablePermissions,
   findExtractedRoot,
+  isWorkloadFileArg,
   parseUiArgs,
 } = require("./falsim.js");
 
@@ -124,4 +125,13 @@ test("cacheBaseDir respects env overrides and platform defaults", () => {
     cacheBaseDir({}, "linux", "/home/u"),
     path.join("/home/u", ".cache", "falsim")
   );
+});
+
+test("isWorkloadFileArg recognizes TypeScript and JavaScript workload files", () => {
+  assert.equal(isWorkloadFileArg("examples/cluster/ping_pong.ts"), true);
+  assert.equal(isWorkloadFileArg("./workload.mts"), true);
+  assert.equal(isWorkloadFileArg("app.mjs"), true);
+  assert.equal(isWorkloadFileArg("--image"), false);
+  assert.equal(isWorkloadFileArg("compose.yaml"), false);
+  assert.equal(isWorkloadFileArg(undefined), false);
 });
