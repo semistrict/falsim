@@ -8264,6 +8264,7 @@ impl Cluster {
         }
         let restore_sched_fuzz_ppm = target_net_cfg.sched_fuzz_ppm;
         NetSwitch::validate_restore_cursors(target_net_cfg, &last.switch)?;
+        Self::validate_keyframe_virtio_fs_reboot_state(last, &config.nodes)?;
         let min_skew_ns = config
             .nodes
             .iter()
@@ -10375,6 +10376,7 @@ impl Cluster {
         }
         let restore_sched_fuzz_ppm = target_net_cfg.sched_fuzz_ppm;
         NetSwitch::validate_restore_cursors(target_net_cfg, &last.switch)?;
+        Self::validate_keyframe_virtio_fs_reboot_state(last, &self.config.nodes)?;
 
         let mut stats = RestoreStats::default();
 
@@ -13973,6 +13975,69 @@ impl Cluster {
                         bundle_hash,
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates every node's reboot `virtio-fs` bundle hash and carried
+    /// `prior_boots_read_set` BEFORE mutating live cluster state (matching
+    /// `falsim gc` fail-closed validation even when a node is crashed).
+    fn validate_keyframe_virtio_fs_reboot_state(
+        last: &ClusterKeyframe,
+        node_cfgs: &[ClusterNodeConfig],
+    ) -> Result<()> {
+        let mut cache: HashMap<[u8; 32], Arc<crate::virtio_fs::MountedFilesTree>> = HashMap::new();
+        for (idx, (nk, ncfg)) in last.nodes.iter().zip(node_cfgs.iter()).enumerate() {
+            let eff_hash = nk.virtio_fs_bundle_hash.or_else(|| {
+                nk.keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.mounted_bundle_hash())
+            });
+            if let Some(hash) = eff_hash {
+                let tree = if let Some(cached) = cache.get(&hash) {
+                    Arc::clone(cached)
+                } else {
+                    let dir = ncfg.config.virtio_fs_bundles_dir.as_deref().with_context(|| {
+                        format!(
+                            "restoring cluster node {} with virtio-fs bundle requires virtio_fs_bundles_dir",
+                            ncfg.name
+                        )
+                    })?;
+                    let path = crate::virtio_fs::bundle_path_in_dir(dir, &hash);
+                    let loaded = crate::virtio_fs::load_bundle_file(&path, Some(hash))
+                        .with_context(|| {
+                            format!(
+                                "validating reboot virtio-fs bundle {} for cluster node {}",
+                                path.display(),
+                                ncfg.name
+                            )
+                        })?;
+                    cache.insert(hash, Arc::clone(&loaded));
+                    loaded
+                };
+                if !nk.virtio_fs_prior_read_set.matches(&tree) {
+                    bail!(
+                        "cluster keyframe node {idx} ({}) prior-boot virtio-fs read set contradicts effective bundle {}",
+                        ncfg.name,
+                        crate::virtio_fs::format_bundle_hash(&hash)
+                    );
+                }
+            } else if !nk.virtio_fs_prior_read_set.is_empty() {
+                let dummy = crate::virtio_fs::VirtioFsFilesState {
+                    files_enabled: true,
+                    bundle_hash: None,
+                    open_ro_fhs: BTreeMap::new(),
+                    read_set: nk.virtio_fs_prior_read_set.clone(),
+                };
+                crate::virtio_fs::validate_files_state(&dummy, &BTreeSet::new(), None)
+                    .with_context(|| {
+                        format!(
+                            "validating prior-boot virtio-fs read set for cluster node {}",
+                            ncfg.name
+                        )
+                    })?;
             }
         }
         Ok(())

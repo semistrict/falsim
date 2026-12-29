@@ -718,6 +718,17 @@ pub(crate) fn validate_keyframe_virtio_fs_bundles(
                     crate::files_bundle::format_bundle_hash(&hash)
                 );
             }
+        } else if !node.virtio_fs_prior_read_set.is_empty() {
+            let dummy = falsim_vmm::virtio_fs::VirtioFsFilesState {
+                files_enabled: true,
+                bundle_hash: None,
+                open_ro_fhs: BTreeMap::new(),
+                read_set: node.virtio_fs_prior_read_set.clone(),
+            };
+            falsim_vmm::virtio_fs::validate_files_state(&dummy, &std::collections::BTreeSet::new(), None)
+                .with_context(|| {
+                    format!("validating prior-boot virtio-fs read set for cluster node {i}")
+                })?;
         }
     }
     Ok(())

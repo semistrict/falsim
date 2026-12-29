@@ -18,6 +18,7 @@ import {
   Network,
   Pause,
   Play,
+  Plus,
   Power,
   Radio,
   RefreshCw,
@@ -28,6 +29,7 @@ import {
   ShieldAlert,
   Square,
   Terminal,
+  Trash2,
   Unplug,
   User,
   X,
@@ -138,8 +140,9 @@ function LiveClusterPage() {
   const [clockDriftPpm, setClockDriftPpm] = React.useState("1000");
   const [diskFaults, setDiskFaults] = React.useState<DiskFaultConfig>(DEFAULT_DISK_FAULTS);
   const [diskStatsJson, setDiskStatsJson] = React.useState<string | null>(null);
-  const [mountSourcePath, setMountSourcePath] = React.useState("");
-  const [mountTargetPath, setMountTargetPath] = React.useState("");
+  const [mountEntries, setMountEntries] = React.useState<
+    Array<{ source: string; target: string }>
+  >([{ source: "", target: "" }]);
 
   // Inspector state
   const nodeGenRef = React.useRef(0);
@@ -2187,46 +2190,82 @@ function LiveClusterPage() {
               </div>
 
               <div className="rounded border border-border bg-[#0b0d13] p-3 space-y-2.5">
-                <div className="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  VirtIO-FS Read-Only Bind Mounts
+                <div className="flex items-center justify-between">
+                  <div className="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    VirtIO-FS Read-Only Bind Mounts
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      setMountEntries((prev) => [...prev, { source: "", target: "" }])
+                    }
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add Mount
+                  </Button>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <FieldLabel>Host Source Path</FieldLabel>
-                    <Input
-                      value={mountSourcePath}
-                      onChange={(e) => setMountSourcePath(e.target.value)}
-                      placeholder="/path/to/host/dir"
-                    />
-                  </div>
-                  <div>
-                    <FieldLabel>Guest Target Path</FieldLabel>
-                    <Input
-                      value={mountTargetPath}
-                      onChange={(e) => setMountTargetPath(e.target.value)}
-                      placeholder="/build/tests"
-                    />
-                  </div>
+                <div className="space-y-2">
+                  {mountEntries.map((entry, mIdx) => (
+                    <div key={mIdx} className="grid grid-cols-[1fr_1fr_auto] items-end gap-2">
+                      <div>
+                        {mIdx === 0 ? <FieldLabel>Host Source Path</FieldLabel> : null}
+                        <Input
+                          value={entry.source}
+                          onChange={(e) => {
+                            const next = [...mountEntries];
+                            next[mIdx] = { ...entry, source: e.target.value };
+                            setMountEntries(next);
+                          }}
+                          placeholder="/path/to/host/dir"
+                        />
+                      </div>
+                      <div>
+                        {mIdx === 0 ? <FieldLabel>Guest Target Path</FieldLabel> : null}
+                        <Input
+                          value={entry.target}
+                          onChange={(e) => {
+                            const next = [...mountEntries];
+                            next[mIdx] = { ...entry, target: e.target.value };
+                            setMountEntries(next);
+                          }}
+                          placeholder="/build/tests"
+                        />
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={mountEntries.length <= 1}
+                        aria-label={`Remove mount row ${mIdx + 1}`}
+                        onClick={() =>
+                          setMountEntries((prev) => prev.filter((_, i) => i !== mIdx))
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-red-400" />
+                      </Button>
+                    </div>
+                  ))}
                 </div>
                 <Button
                   size="sm"
-                  disabled={!mountSourcePath.trim() || !mountTargetPath.trim()}
+                  disabled={
+                    mountEntries.length === 0 ||
+                    mountEntries.some((m) => !m.source.trim() || !m.target.trim())
+                  }
                   onClick={() =>
                     void runFault(`MountFiles ${faultModalNode}`, {
                       action: "mountFiles",
                       node: faultModalNode,
-                      mounts: [
-                        {
-                          source: mountSourcePath.trim(),
-                          target: mountTargetPath.trim(),
-                          readOnly: true,
-                        },
-                      ],
+                      mounts: mountEntries.map((m) => ({
+                        source: m.source.trim(),
+                        target: m.target.trim(),
+                        readOnly: true,
+                      })),
                     })
                   }
                 >
                   <FileText className="h-3.5 w-3.5" />
-                  Attach Mount Files
+                  Attach Mount Files ({mountEntries.length})
                 </Button>
               </div>
             </div>

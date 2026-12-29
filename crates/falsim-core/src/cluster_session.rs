@@ -2153,6 +2153,16 @@ fn recover_legacy_disk_mounted(
             .with_context(|| format!("reading cluster snapshot {}", path.display()))?;
         let mut store = Store::open(&home.store())?;
         let mut saved = decode_saved_snapshot(&bytes, &mut store)?;
+        {
+            let mut bundle_cache = HashMap::new();
+            for ckf in &saved.keyframes {
+                crate::cluster::validate_keyframe_virtio_fs_bundles(
+                    &home,
+                    ckf,
+                    &mut bundle_cache,
+                )?;
+            }
+        }
         Self::recover_legacy_disk_mounted(&mut saved.keyframes, &saved.node_records);
         let mut manifest = saved.manifest;
         let recorded_faults = saved.recorded_faults;
