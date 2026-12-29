@@ -47,9 +47,16 @@ impl CheckpointId {
 }
 
 /// Marker included in errors returned when `rewind_count` fails to roll back
-/// CPU/device state after an apply error, signaling cluster callers to poison
-/// the session even on a single-node cluster (#3021).
+/// CPU/device state (or fails post-commit Hyper-V shadow synchronization),
+/// signaling cluster callers to poison the session even on a single-node
+/// cluster (#3021, #7998).
 pub(crate) const REWIND_ROLLBACK_FAILED_MARKER: &str = "rewind rollback failed";
+
+/// Marker included in errors returned when a machine fails to roll back a
+/// partial `DirtyLog::Off -> On` promotion (or fails Hyper-V shadow sync during
+/// promotion), signaling [`crate::cluster::Cluster::enable_dirty_log`] to
+/// poison the cluster even if sibling rollbacks succeed (#7999).
+pub(crate) const DIRTY_LOG_ROLLBACK_FAILED_MARKER: &str = "dirty-log promotion rollback failed";
 
 /// Cleans rewritten guest RAM pages from the host D-cache to the Point of
 /// Unification on ARM64 Linux hosts without `CTR_EL0.IDC` (data-to-instruction
@@ -935,6 +942,12 @@ impl Machine {
             let mut actually_written = BTreeSet::new();
             let mut scratch = [0u8; PAGE_SIZE];
             let mut changed_ram_pages: Vec<usize> = Vec::new();
+            // Pages that match their checkpoint ancestor (so we skip copying
+            // bytes into `pages`) yet may still differ from the last persisted
+            // keyframe (e.g. K1 had P=1, guest wrote P=0, checkpoint B matches
+            // ancestor A's 0). Record `(page, is_nonzero)` so `keyframe_dirty_pages`
+            // (and `ram.written` if non-zero) stay complete (#7997).
+            let mut unchanged_kf_pages: Vec<(usize, bool)> = Vec::new();
             for &page in &written {
                 let p = page as usize;
                 let off = p * PAGE_SIZE;
@@ -967,6 +980,11 @@ impl Machine {
                             .is_some_and(|anc| anc == cur),
                     };
                     if unchanged {
+                        if !crate::memory::page_is_zero(cur) {
+                            unchanged_kf_pages.push((p, true));
+                        } else if self.dev.ram.is_page_written(p) {
+                            unchanged_kf_pages.push((p, false));
+                        }
                         continue;
                     }
                 }
@@ -982,6 +1000,12 @@ impl Machine {
                 if self.checkpoints.cold_streaks.len() != ram_pages {
                     self.checkpoints.cold_streaks.resize(ram_pages, 0);
                 }
+            }
+            for (p, nonzero) in unchanged_kf_pages {
+                if nonzero {
+                    self.dev.ram.mark_page(p);
+                }
+                self.dev.keyframe_dirty_pages.insert(p);
             }
             for p in changed_ram_pages {
                 self.dev.ram.mark_page(p);
@@ -1409,7 +1433,17 @@ impl Machine {
             self.dev.tx_pending = old_tx_pending;
             self.dev.idle = old_idle;
             self.dev.net_rx_pending = old_net_rx_pending;
-            self.dev.monitor_dirty_pages = old_monitor_dirty;
+            // Preserve any DAX slot dirty pages drained into
+            // `monitor_dirty_pages` when `apply_state` tore down live DAX
+            // memslots before failing, so keyframes never lose them (#8002).
+            let mut drained_dax: Vec<usize> =
+                self.dev.monitor_dirty_pages.iter().copied().collect();
+            self.dev.exclude_cov_counter_pages(&mut drained_dax);
+            for p in drained_dax {
+                self.dev.ram.mark_page(p);
+                self.dev.keyframe_dirty_pages.insert(p);
+            }
+            self.dev.monitor_dirty_pages.extend(old_monitor_dirty);
             self.dev.record_buffer = old_record_buffer;
             self.dev.event_buffer = old_event_buffer;
             self.dev.event_pending = old_event_pending;
@@ -1565,7 +1599,9 @@ impl Machine {
             && let Err(err) = self.clear_dirty_pages(&to_reprotect)
             && self.dev.poisoned.is_some()
         {
-            return Err(err);
+            return Err(err.context(format!(
+                "{REWIND_ROLLBACK_FAILED_MARKER} after post-commit cold dirty-log sync"
+            )));
         }
         Ok(actually_rewritten)
     }

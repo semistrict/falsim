@@ -234,21 +234,12 @@ pub(crate) fn apply_kvm_dax_mappings(
                 delete_slots(&installed);
                 return Err(err).context("installing ARM64 KVM virtio-fs DAX memslot");
             }
-            if dirty_log == DirtyLog::On
-                && seg.dirty_log
-                && initially_set
-                && let Err(err) =
-                    crate::kvm_dirty::clear_slot_all_dirty(vm, slot, seg.len as usize, host_page)
-            {
-                installed.push(KvmDaxSlot {
-                    slot,
-                    gpa,
-                    foffset: seg.foffset,
-                    len: seg.len,
-                    dirty_log: seg.dirty_log,
-                });
-                delete_slots(&installed);
-                return Err(err);
+            if dirty_log == DirtyLog::On && seg.dirty_log && initially_set {
+                // Best-effort clear of INITIALLY_SET bits on a freshly installed
+                // DAX slot; leaving it conservatively dirty on error is sound
+                // and never tears down live or rolled-back DAX slots (#8003).
+                let _ =
+                    crate::kvm_dirty::clear_slot_all_dirty(vm, slot, seg.len as usize, host_page);
             }
             installed.push(KvmDaxSlot {
                 slot,

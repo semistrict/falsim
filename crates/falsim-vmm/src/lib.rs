@@ -293,33 +293,6 @@ fn build_static_ram_slots(
     out
 }
 
-/// Reads KVM's dirty log for all dirty-logged `dax_slots` (control region)
-/// without clearing bits, skipping non-dirty-logged SanCov counter slots and
-/// returning canonical 4 KiB backing RAM page indices.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn read_dax_dirty_log(
-    vm: &VmFd,
-    cov_addr: u64,
-    dax_slots: &[KvmDaxSlot],
-) -> Result<Vec<usize>> {
-    let mut pages = Vec::new();
-    for ds in dax_slots {
-        if !ds.dirty_log {
-            continue;
-        }
-        let dirty = vm
-            .get_dirty_log(ds.slot, ds.len as usize)
-            .context("reading the virtio-fs DAX dirty log")?;
-        let first = ((cov_addr + ds.foffset) / PAGE_SIZE as u64) as usize;
-        pages.extend(
-            (0..ds.len as usize / PAGE_SIZE)
-                .filter(|&i| dirty[i / 64] & (1 << (i % 64)) != 0)
-                .map(|i| first + i),
-        );
-    }
-    Ok(pages)
-}
-
 /// Validates and applies a complete set of `virtio-fs` DAX window mappings to
 /// x86_64 KVM memslots. Preserves accumulated dirty bits across remaps and
 /// rolls back to `prev_mappings` if any KVM ioctl fails.
@@ -358,12 +331,24 @@ pub(crate) fn apply_kvm_dax_mappings(
     virtio_fs::validate_dax_mappings(cov_size, mappings, align)?;
     virtio_fs::validate_dax_mappings(cov_size, prev_mappings, align)?;
 
-    // Preserve dirty bits on all current DAX slots before tearing them down.
+    // Preserve dirty bits on each current DAX slot immediately after reading
+    // so a failure on a later slot never discards an earlier slot's bits (#8004).
     if dirty_log == DirtyLog::On && !dax_slots.is_empty() {
-        let drained = read_dax_dirty_log(vm, cov.addr, dax_slots)?;
-        for p in drained {
-            monitor_dirty_pages.insert(p);
-            checkpoints_since.insert(p as u32);
+        for ds in dax_slots.iter() {
+            if !ds.dirty_log {
+                continue;
+            }
+            let dirty = vm
+                .get_dirty_log(ds.slot, ds.len as usize)
+                .context("reading the virtio-fs DAX dirty log")?;
+            let first = ((cov.addr + ds.foffset) / PAGE_SIZE as u64) as usize;
+            for i in 0..ds.len as usize / PAGE_SIZE {
+                if dirty[i / 64] & (1 << (i % 64)) != 0 {
+                    let p = first + i;
+                    monitor_dirty_pages.insert(p);
+                    checkpoints_since.insert(p as u32);
+                }
+            }
         }
     }
 
@@ -410,21 +395,11 @@ pub(crate) fn apply_kvm_dax_mappings(
                 delete_slots(&installed);
                 return Err(err).context("installing KVM virtio-fs DAX memslot");
             }
-            if dirty_log == DirtyLog::On
-                && seg.dirty_log
-                && initially_set
-                && let Err(err) =
-                    kvm_dirty::clear_slot_all_dirty(vm, slot, seg.len as usize, PAGE_SIZE)
-            {
-                installed.push(KvmDaxSlot {
-                    slot,
-                    gpa,
-                    foffset: seg.foffset,
-                    len: seg.len,
-                    dirty_log: seg.dirty_log,
-                });
-                delete_slots(&installed);
-                return Err(err);
+            if dirty_log == DirtyLog::On && seg.dirty_log && initially_set {
+                // Best-effort clear of INITIALLY_SET bits on a freshly installed
+                // DAX slot; leaving it conservatively dirty on error is sound
+                // and never tears down live or rolled-back DAX slots (#8003).
+                let _ = kvm_dirty::clear_slot_all_dirty(vm, slot, seg.len as usize, PAGE_SIZE);
             }
             installed.push(KvmDaxSlot {
                 slot,
@@ -2064,10 +2039,12 @@ impl Machine {
             );
             let msg = match rb {
                 Ok(()) => format!(
-                    "Hyper-V shadow synchronization failed during dirty-log promotion: {err:#}"
+                    "Hyper-V shadow synchronization failed ({}): {err:#}",
+                    checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER
                 ),
                 Err(rb_err) => format!(
-                    "Hyper-V shadow synchronization and dirty-log rollback failed: {rb_err:#}"
+                    "Hyper-V shadow synchronization and {}: {rb_err:#}",
+                    checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER
                 ),
             };
             self.dev.poisoned = Some(msg.clone());
@@ -5629,6 +5606,63 @@ mod machine_tests {
                 restored.dev.ram.as_slice()[0x6000],
                 0x00,
                 "delta keyframe after cold re-protect of re-zeroed page must override 0x01 back to 0x00"
+            );
+        }
+
+        // Scenario 3 (review #2043 finding #7997): checkpoint A has P=0; guest
+        // writes P=1 -> K1; guest writes P=0 -> copied checkpoint B (P matches
+        // ancestor A so bytes are not copied, yet B must still record P in
+        // `B.keyframe_dirty_pages`); advance and capture K2 (draining KVM and
+        // clearing live `keyframe_dirty_pages`); rewind to B and capture K3
+        // over K1 -> K3 must still override P=1 back to P=0.
+        {
+            let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
+            let code: [u8; 18] = [
+                0xba, timer_lo, timer_hi, // mov dx, PORT_TIMER
+                0xc6, 0x06, 0x00, 0x70, 0x01, // mov byte ptr [0x7000], 0x01
+                0xee, // out dx, al (step 1: page 7 == 1)
+                0xc6, 0x06, 0x00, 0x70, 0x00, // mov byte ptr [0x7000], 0x00
+                0xee, // out dx, al (step 2: page 7 == 0)
+                0xee, // out dx, al (step 3: page 7 still 0)
+                0xeb, 0xfe, // jmp $
+            ];
+            m.dev.ram.write(CODE_AT, &code).unwrap();
+            let mut sregs = m.vcpu.get_sregs().unwrap();
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            sregs.ds.base = 0;
+            sregs.ds.selector = 0;
+            m.vcpu.set_sregs(&sregs).unwrap();
+            m.vcpu
+                .set_regs(&kvm_bindings::kvm_regs {
+                    rip: CODE_AT,
+                    rflags: RFLAGS_RESERVED,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let _cp_a = m.checkpoint().unwrap();
+            assert_eq!(m.run(Some(1), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x7000], 0x01);
+
+            let mut pages = PagesInMemory::default();
+            let kf1 = m.keyframe(&mut pages, None).unwrap();
+
+            assert_eq!(m.run(Some(2), &mut Ignore).unwrap(), Outcome::Paused);
+            assert_eq!(m.dev.ram.as_slice()[0x7000], 0x00);
+            let cp_b = m.checkpoint().unwrap();
+
+            assert_eq!(m.run(Some(3), &mut Ignore).unwrap(), Outcome::Paused);
+            let _kf2 = m.keyframe(&mut pages, Some(kf1.step)).unwrap();
+
+            m.rewind_local(cp_b).unwrap();
+            let kf3 = m.keyframe(&mut pages, Some(kf1.step)).unwrap();
+            let restored =
+                Machine::restore(&cfg, &[kf1, kf3], &pages, &[], DirtyLog::Off).unwrap();
+            assert_eq!(
+                restored.dev.ram.as_slice()[0x7000],
+                0x00,
+                "copied checkpoint B matching ancestor A must still retain P in keyframe_dirty_pages over K1"
             );
         }
     }

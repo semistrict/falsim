@@ -5608,10 +5608,12 @@ impl Cluster {
     /// [`DirtyLog::On`], enabling hypervisor dirty-page tracking on every live
     /// node (including lazily restarted nodes) so subsequent checkpoints and
     /// keyframes work seamlessly. Rolls back any newly promoted nodes on
-    /// partial failure, poisoning the cluster if rollback itself fails.
+    /// partial failure, poisoning the cluster if any node failed its own slot
+    /// rollback or if sibling rollback fails (#7996, #7999).
     pub fn enable_dirty_log(&mut self) -> Result<()> {
         self.ensure_not_poisoned()?;
         let mut first_err: Option<anyhow::Error> = None;
+        let mut any_node_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
         let mut promoted: Vec<usize> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
@@ -5636,6 +5638,12 @@ impl Cluster {
                         Ok(true) => promoted.push(idx),
                         Ok(false) => {}
                         Err(e) => {
+                            if m.dev.poisoned.is_some()
+                                || format!("{e:#}")
+                                    .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                any_node_poisoned = true;
+                            }
                             first_err = Some(e);
                             break;
                         }
@@ -5661,8 +5669,16 @@ impl Cluster {
             match res {
                 Ok(true) => promoted.push(idx),
                 Ok(false) => {}
-                Err(e) if first_err.is_none() => first_err = Some(e),
-                Err(_) => {}
+                Err(e) => {
+                    if format!("{e:#}")
+                        .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                    {
+                        any_node_poisoned = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
         if let Some(err) = first_err {
@@ -5700,6 +5716,11 @@ impl Cluster {
             }
             if let Some(re) = rollback_err {
                 let msg = format!("cluster dirty-log promotion rollback failed: {re:#}");
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
+            if any_node_poisoned {
+                let msg = format!("cluster node poisoned during dirty-log promotion: {err:#}");
                 self.poisoned = Some(msg.clone());
                 return Err(err.context(msg));
             }
@@ -7416,29 +7437,29 @@ impl Cluster {
             encoders: EncodersPair,
             disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>,
             cfg: Config,
+            dirty_log: DirtyLog,
             state: crate::checkpoint::LocalMachineBackupState,
             old_meta: Option<NodeMeta>,
         }
         #[cfg(target_os = "macos")]
-        let restore_macos_local_backups =
-            |nodes: &mut [LiveNode], backups: Vec<MacosLocalBackup>, dirty_log: DirtyLog| {
-                for b in backups {
-                    if let Ok(mut restored_old) =
-                        Machine::restore(&b.cfg, &[b.kf], &b.pages, &[], dirty_log)
-                    {
-                        restored_old.restore_local_backup_state(b.state);
-                        restored_old.set_encoders(b.encoders.0, b.encoders.1);
-                        if let Some(d) = b.disk {
-                            restored_old.set_disk(d);
-                        }
-                        nodes[b.idx].meta =
-                            b.old_meta.or_else(|| Some(NodeMeta::from_machine(&restored_old)));
-                        if let NodeBackend::Local(opt) = &mut nodes[b.idx].backend {
-                            *opt = Some(Box::new(restored_old));
-                        }
+        let restore_macos_local_backups = |nodes: &mut [LiveNode], backups: Vec<MacosLocalBackup>| {
+            for b in backups {
+                if let Ok(mut restored_old) =
+                    Machine::restore(&b.cfg, &[b.kf], &b.pages, &[], b.dirty_log)
+                {
+                    restored_old.restore_local_backup_state(b.state);
+                    restored_old.set_encoders(b.encoders.0, b.encoders.1);
+                    if let Some(d) = b.disk {
+                        restored_old.set_disk(d);
+                    }
+                    nodes[b.idx].meta =
+                        b.old_meta.or_else(|| Some(NodeMeta::from_machine(&restored_old)));
+                    if let NodeBackend::Local(opt) = &mut nodes[b.idx].backend {
+                        *opt = Some(Box::new(restored_old));
                     }
                 }
-            };
+            }
+        };
 
         #[cfg(target_os = "macos")]
         let mut replacement_workers: Vec<(usize, NodeWorker, NodeMeta)> = Vec::new();
@@ -7726,6 +7747,7 @@ impl Cluster {
                     let backup_kf = old_m.snapshot_non_destructive(&mut backup_pages).ok();
                     let backup_enc = old_m.encoders();
                     let backup_disk = old_m.disk();
+                    let backup_dirty_log = old_m.dirty_log;
                     let backup_state = old_m.take_local_backup_state();
                     let mut backup_cfg = strip_disk_config(&node.cfg.config);
                     if node.boot_count > 1 {
@@ -7742,6 +7764,7 @@ impl Cluster {
                             encoders: backup_enc,
                             disk: backup_disk,
                             cfg: backup_cfg,
+                            dirty_log: backup_dirty_log,
                             state: backup_state,
                             old_meta,
                         });
@@ -7805,7 +7828,7 @@ impl Cluster {
             }
             drop(full_local_machines);
             #[cfg(target_os = "macos")]
-            restore_macos_local_backups(&mut self.nodes, macos_local_backups, self.dirty_log);
+            restore_macos_local_backups(&mut self.nodes, macos_local_backups);
             discard_all_staged(
                 &mut self.nodes,
                 &mut staged_disks,
@@ -7938,7 +7961,7 @@ impl Cluster {
             }
             drop(full_local_machines);
             #[cfg(target_os = "macos")]
-            restore_macos_local_backups(&mut self.nodes, macos_local_backups, self.dirty_log);
+            restore_macos_local_backups(&mut self.nodes, macos_local_backups);
             discard_all_staged(
                 &mut self.nodes,
                 &mut staged_disks,
@@ -9097,11 +9120,12 @@ impl Cluster {
     /// Takes ownership of one node's live [`Machine`] (for `falsim cat`,
     /// `files`, `shell`, or `gdb` after seeking the cluster to a step).
     pub fn take_node_machine(&mut self, node: usize) -> Result<Machine> {
+        let dirty_log = self.dirty_log;
         let live = self
             .nodes
             .get_mut(node)
             .with_context(|| format!("node index {node} out of range"))?;
-        let mut m = live.take_machine(DirtyLog::Off)?;
+        let mut m = live.take_machine(dirty_log)?;
         m.set_cluster_mode(false);
         Ok(m)
     }
