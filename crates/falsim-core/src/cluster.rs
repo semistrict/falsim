@@ -8165,7 +8165,7 @@ mod keyframe_file_tests {
                 .x86_nested_phys_bits,
             Some(falsim_vmm::X86_NESTED_PHYS_BITS)
         );
-        assert_eq!(id_virtio_fast, prepared.id);
+        assert_eq!(id_fast_restart, prepared.id);
         let _ = fs::remove_dir_all(&dir);
     }
 
