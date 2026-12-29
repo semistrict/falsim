@@ -66,16 +66,73 @@ impl DirtyTracker {
     }
 
     /// Enables stage-2 write-protection dirty tracking on a VM that booted with
-    /// `DirtyLog::Off`, rolling back `enabled` if `hv_vm_protect` fails.
-    pub(crate) fn enable_and_arm_all(&mut self, vm: &HvfVm) -> Result<()> {
+    /// `DirtyLog::Off`. On partial `hv_vm_protect` failure, restores every
+    /// already-protected sub-range back to `RWX` and returns
+    /// `Err((cause, rollback_err))` so the caller can poison the machine if
+    /// rollback fails.
+    pub(crate) fn enable_and_arm_all(
+        &mut self,
+        vm: &HvfVm,
+    ) -> std::result::Result<(), (anyhow::Error, Option<anyhow::Error>)> {
         if self.enabled {
             return Ok(());
         }
-        self.enabled = true;
-        if let Err(err) = self.arm_all(vm) {
-            self.enabled = false;
-            return Err(err);
+        let rx = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        let mut protected: Vec<(u64, usize)> = Vec::with_capacity(2);
+        let apply_result: Result<()> = (|| {
+            if let Some(ref skip) = self.untracked {
+                if skip.start > 0 {
+                    let len = skip.start * HOST_PAGE_SIZE;
+                    vm.protect(RAM_BASE, len, rx)?;
+                    protected.push((RAM_BASE, len));
+                }
+                vm.protect(
+                    RAM_BASE + (skip.start * HOST_PAGE_SIZE) as u64,
+                    (skip.end - skip.start) * HOST_PAGE_SIZE,
+                    rwx,
+                )?;
+                if skip.end < self.host_pages {
+                    let ipa = RAM_BASE + (skip.end * HOST_PAGE_SIZE) as u64;
+                    let len = (self.host_pages - skip.end) * HOST_PAGE_SIZE;
+                    vm.protect(ipa, len, rx)?;
+                    protected.push((ipa, len));
+                }
+            } else {
+                let len = self.host_pages * HOST_PAGE_SIZE;
+                vm.protect(RAM_BASE, len, rx)?;
+                protected.push((RAM_BASE, len));
+            }
+            Ok(())
+        })();
+        if let Err(err) = apply_result {
+            let mut rollback_err: Option<anyhow::Error> = None;
+            for (ipa, len) in protected {
+                if let Err(re) = vm.protect(ipa, len, rwx)
+                    && rollback_err.is_none()
+                {
+                    rollback_err = Some(re);
+                }
+            }
+            return Err((err, rollback_err));
         }
+        self.bits.fill(0);
+        self.unprotected.fill(0);
+        self.enabled = true;
+        Ok(())
+    }
+
+    /// Disables stage-2 write-protection dirty tracking and restores all guest
+    /// RAM (including any DAX alias window) to `RWX`.
+    pub(crate) fn disable_and_unprotect_all(&mut self, vm: &HvfVm) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+        vm.protect(RAM_BASE, self.host_pages * HOST_PAGE_SIZE, rwx)?;
+        self.bits.fill(0);
+        self.unprotected.fill(0);
+        self.enabled = false;
         Ok(())
     }
 

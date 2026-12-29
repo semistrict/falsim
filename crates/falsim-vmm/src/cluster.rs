@@ -1000,6 +1000,7 @@ enum WorkerReq {
     DiscardStagedDisk,
     SetDiskFaults(DiskFaultConfig),
     EnableDirtyLog,
+    DisableDirtyLog,
     Checkpoint,
     RollbackCheckpoint {
         id: Option<CheckpointId>,
@@ -1640,7 +1641,14 @@ fn worker_loop(
             }
             WorkerReq::EnableDirtyLog => {
                 let res = match machine.as_mut() {
-                    Some(m) => m.enable_dirty_log(),
+                    Some(m) => m.enable_dirty_log_transition(),
+                    None => Ok(false),
+                };
+                WorkerResp::ResultBool(res)
+            }
+            WorkerReq::DisableDirtyLog => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.disable_dirty_log(),
                     None => Ok(()),
                 };
                 WorkerResp::ResultUnit(res)
@@ -2115,6 +2123,7 @@ mod proc_worker {
         DiscardStagedDisk,
         SetDiskFaults(DiskFaultConfig),
         EnableDirtyLog,
+        DisableDirtyLog,
         Checkpoint,
         RollbackCheckpoint {
             id: Option<CheckpointId>,
@@ -2489,6 +2498,7 @@ mod proc_worker {
                 WorkerReq::DiscardStagedDisk => WireReq::DiscardStagedDisk,
                 WorkerReq::SetDiskFaults(f) => WireReq::SetDiskFaults(f),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
+                WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
                 WorkerReq::Checkpoint => WireReq::Checkpoint,
                 WorkerReq::RollbackCheckpoint {
                     id,
@@ -3144,7 +3154,14 @@ mod proc_worker {
                 }
                 WireReq::EnableDirtyLog => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
-                        Some(m) => m.enable_dirty_log(),
+                        Some(m) => m.enable_dirty_log_transition(),
+                        None => Ok(false),
+                    };
+                    WireResp::ResultBool(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::DisableDirtyLog => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => m.disable_dirty_log(),
                         None => Ok(()),
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
@@ -4679,27 +4696,57 @@ impl LiveNode {
     fn take_machine(&mut self, dirty_log: DirtyLog) -> Result<Machine> {
         let taken = match &mut self.backend {
             NodeBackend::Local(opt) => {
-                self.parked_machines.clear();
+                if let Some(m) = opt.as_deref_mut()
+                    && dirty_log == DirtyLog::On
+                {
+                    m.enable_dirty_log()?;
+                }
+                if opt.is_some() {
+                    self.parked_machines.clear();
+                }
                 opt.take().map(|m| *m)
             }
             NodeBackend::Worker(w) => {
                 #[cfg(not(target_os = "macos"))]
                 {
-                    w.send(WorkerReq::TakeMachine)?;
-                    match w.recv()? {
-                        WorkerResp::Machine(opt) => match opt {
-                            Some(boxed) => {
-                                let (m, cps) = *boxed;
-                                self.disk = m.disk();
-                                self.disk_checkpoints = cps;
-                                Some(m)
+                    if self.meta.is_none() {
+                        None
+                    } else {
+                        // Promote on the owning worker BEFORE taking the VM so
+                        // a promotion error leaves the worker runnable (#7991).
+                        if dirty_log == DirtyLog::On {
+                            w.send(WorkerReq::EnableDirtyLog)?;
+                            match w.recv()? {
+                                WorkerResp::ResultBool(res) => {
+                                    res.with_context(|| {
+                                        format!(
+                                            "enabling dirty logging on node {} before handoff",
+                                            self.cfg.name
+                                        )
+                                    })?;
+                                }
+                                _ => bail!(
+                                    "unexpected response to EnableDirtyLog from node {}",
+                                    self.cfg.name
+                                ),
                             }
-                            None => None,
-                        },
-                        _ => bail!(
-                            "unexpected response to TakeMachine from node {}",
-                            self.cfg.name
-                        ),
+                        }
+                        w.send(WorkerReq::TakeMachine)?;
+                        match w.recv()? {
+                            WorkerResp::Machine(opt) => match opt {
+                                Some(boxed) => {
+                                    let (m, cps) = *boxed;
+                                    self.disk = m.disk();
+                                    self.disk_checkpoints = cps;
+                                    Some(m)
+                                }
+                                None => None,
+                            },
+                            _ => bail!(
+                                "unexpected response to TakeMachine from node {}",
+                                self.cfg.name
+                            ),
+                        }
                     }
                 }
                 #[cfg(target_os = "macos")]
@@ -4777,16 +4824,8 @@ impl LiveNode {
                 }
             }
         };
-        self.meta = None;
         let taken = taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))?;
-        #[cfg(not(target_os = "macos"))]
-        let taken = {
-            let mut m = taken;
-            if dirty_log == DirtyLog::On {
-                m.enable_dirty_log()?;
-            }
-            m
-        };
+        self.meta = None;
         Ok(taken)
     }
 
@@ -4838,7 +4877,13 @@ impl LiveNode {
             self.backend = NodeBackend::Local(Some(Box::new(m)));
         }
         match &mut self.backend {
-            NodeBackend::Local(opt) => opt.as_deref_mut(),
+            NodeBackend::Local(opt) => {
+                let m = opt.as_deref_mut()?;
+                if dirty_log == DirtyLog::On && m.enable_dirty_log().is_err() {
+                    return None;
+                }
+                Some(m)
+            }
             NodeBackend::Worker(_) => unreachable!(),
         }
     }
@@ -5561,14 +5606,14 @@ impl Cluster {
 
     /// Transitions a cluster booted with [`DirtyLog::Off`] (huge pages) to
     /// [`DirtyLog::On`], enabling hypervisor dirty-page tracking on every live
-    /// node so subsequent checkpoints and keyframes work seamlessly.
+    /// node (including lazily restarted nodes) so subsequent checkpoints and
+    /// keyframes work seamlessly. Rolls back any newly promoted nodes on
+    /// partial failure, poisoning the cluster if rollback itself fails.
     pub fn enable_dirty_log(&mut self) -> Result<()> {
         self.ensure_not_poisoned()?;
-        if self.dirty_log == DirtyLog::On {
-            return Ok(());
-        }
         let mut first_err: Option<anyhow::Error> = None;
         let mut dispatched: Vec<usize> = Vec::new();
+        let mut promoted: Vec<usize> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
                 match w.send(WorkerReq::EnableDirtyLog) {
@@ -5583,14 +5628,18 @@ impl Cluster {
             }
         }
         if first_err.is_none() {
-            for node in &mut self.nodes {
-                if let NodeBackend::Local(Some(m)) = &mut node.backend
-                    && let Err(e) = m.enable_dirty_log().with_context(|| {
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                if let NodeBackend::Local(Some(m)) = &mut node.backend {
+                    match m.enable_dirty_log_transition().with_context(|| {
                         format!("enabling dirty logging on cluster node {}", node.cfg.name)
-                    })
-                {
-                    first_err = Some(e);
-                    break;
+                    }) {
+                        Ok(true) => promoted.push(idx),
+                        Ok(false) => {}
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -5601,7 +5650,7 @@ impl Cluster {
             };
             let res = match w.recv() {
                 Err(e) => Err(e),
-                Ok(WorkerResp::ResultUnit(r)) => r.with_context(|| {
+                Ok(WorkerResp::ResultBool(r)) => r.with_context(|| {
                     format!("enabling dirty logging on cluster node {}", node.cfg.name)
                 }),
                 Ok(_) => Err(anyhow!(
@@ -5609,13 +5658,51 @@ impl Cluster {
                     node.cfg.name
                 )),
             };
-            if let Err(e) = res
-                && first_err.is_none()
-            {
-                first_err = Some(e);
+            match res {
+                Ok(true) => promoted.push(idx),
+                Ok(false) => {}
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
             }
         }
         if let Some(err) = first_err {
+            let mut rollback_err: Option<anyhow::Error> = None;
+            for idx in promoted {
+                let node = &mut self.nodes[idx];
+                let rb = match &mut node.backend {
+                    NodeBackend::Local(Some(m)) => m.disable_dirty_log().with_context(|| {
+                        format!(
+                            "rolling back dirty-log promotion on cluster node {}",
+                            node.cfg.name
+                        )
+                    }),
+                    NodeBackend::Local(None) => Ok(()),
+                    NodeBackend::Worker(w) => w.send(WorkerReq::DisableDirtyLog).and_then(|()| {
+                        match w.recv()? {
+                            WorkerResp::ResultUnit(r) => r.with_context(|| {
+                                format!(
+                                    "rolling back dirty-log promotion on cluster node {}",
+                                    node.cfg.name
+                                )
+                            }),
+                            _ => bail!(
+                                "unexpected response to DisableDirtyLog from node {}",
+                                node.cfg.name
+                            ),
+                        }
+                    }),
+                };
+                if let Err(re) = rb
+                    && rollback_err.is_none()
+                {
+                    rollback_err = Some(re);
+                }
+            }
+            if let Some(re) = rollback_err {
+                let msg = format!("cluster dirty-log promotion rollback failed: {re:#}");
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
             return Err(err);
         }
         self.dirty_log = DirtyLog::On;

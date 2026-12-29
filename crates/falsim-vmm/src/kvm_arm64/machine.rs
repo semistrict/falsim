@@ -86,23 +86,13 @@ fn build_static_ram_slots(
     out
 }
 
-fn read_slot_dirty_pages(
-    vm: &VmFd,
-    slot: u32,
-    len: usize,
+fn expand_dirty_bitmap(
+    dirty: &[u64],
+    host_pages: usize,
     canonical_base_guest_page: usize,
+    guest_per_host: usize,
     max_guest_pages: usize,
-    clear_after_read: bool,
-) -> Result<Vec<usize>> {
-    let host_page = kvm_host_page_size();
-    let guest_per_host = (host_page / PAGE_SIZE).max(1);
-    let host_pages = len.div_ceil(host_page);
-    let dirty = vm
-        .get_dirty_log(slot, len)
-        .with_context(|| format!("reading ARM64 KVM dirty log for slot {slot}"))?;
-    if clear_after_read {
-        let _ = crate::kvm_dirty::clear_slot_dirty_bitmap(vm, slot, len, host_page, &dirty)?;
-    }
+) -> Vec<usize> {
     let mut pages = Vec::new();
     for (word_idx, &word) in dirty.iter().enumerate() {
         let mut bits = word;
@@ -116,7 +106,29 @@ fn read_slot_dirty_pages(
             bits &= bits - 1;
         }
     }
-    Ok(pages)
+    pages
+}
+
+fn read_slot_dirty_pages(
+    vm: &VmFd,
+    slot: u32,
+    len: usize,
+    canonical_base_guest_page: usize,
+    max_guest_pages: usize,
+) -> Result<Vec<usize>> {
+    let host_page = kvm_host_page_size();
+    let guest_per_host = (host_page / PAGE_SIZE).max(1);
+    let host_pages = len.div_ceil(host_page);
+    let dirty = vm
+        .get_dirty_log(slot, len)
+        .with_context(|| format!("reading ARM64 KVM dirty log for slot {slot}"))?;
+    Ok(expand_dirty_bitmap(
+        &dirty,
+        host_pages,
+        canonical_base_guest_page,
+        guest_per_host,
+        max_guest_pages,
+    ))
 }
 
 /// Validates and applies a complete set of `virtio-fs` DAX window mappings to
@@ -176,7 +188,6 @@ pub(crate) fn apply_kvm_dax_mappings(
                 ds.len as usize,
                 base_page,
                 max_guest_pages,
-                false,
             )? {
                 monitor_dirty_pages.insert(p);
                 checkpoints_since.insert(p as u32);
@@ -768,8 +779,16 @@ impl Machine {
     /// [`DirtyLog::On`], scanning guest RAM so every non-zero or boot-written
     /// page is captured by subsequent checkpoints and keyframes.
     pub fn enable_dirty_log(&mut self) -> Result<()> {
+        let _ = self.enable_dirty_log_transition()?;
+        Ok(())
+    }
+
+    /// Like [`Machine::enable_dirty_log`], returning `Ok(true)` when this call
+    /// transitioned the machine from `DirtyLog::Off` to `DirtyLog::On` and
+    /// `Ok(false)` when dirty logging was already enabled.
+    pub(crate) fn enable_dirty_log_transition(&mut self) -> Result<bool> {
         if self.dirty_log == DirtyLog::On {
-            return Ok(());
+            return Ok(false);
         }
         self.check_not_poisoned()?;
         self.complete_pending_exit()?;
@@ -786,37 +805,56 @@ impl Machine {
             Vec::with_capacity(self.static_ram_slots.len());
         let mut updated_dax: Vec<KvmDaxSlot> = Vec::with_capacity(self.dax_slots.len());
 
-        let rollback_slots =
-            |vm: &VmFd, static_done: &[(u32, u64, u64)], dax_done: &[KvmDaxSlot]| {
-                for &(slot, start, len) in static_done {
-                    // SAFETY: `self.dev.ram` outlives `vm`, and `(slot, start, len)`
-                    // matches a live memslot registered at `Machine::create`.
-                    let _ = unsafe {
-                        vm.set_user_memory_region(kvm_userspace_memory_region {
-                            slot,
-                            flags: 0,
-                            guest_phys_addr: start,
-                            memory_size: len,
-                            userspace_addr: ram_host_addr + (start - RAM_BASE),
-                        })
-                    };
+        let rollback_slots = |vm: &VmFd,
+                              static_done: &[(u32, u64, u64)],
+                              dax_done: &[KvmDaxSlot]|
+         -> Result<()> {
+            let mut first_rb_err: Option<anyhow::Error> = None;
+            for &(slot, start, len) in static_done {
+                // SAFETY: `self.dev.ram` outlives `vm`, and `(slot, start, len)`
+                // matches a live memslot registered at `Machine::create`.
+                if let Err(err) = unsafe {
+                    vm.set_user_memory_region(kvm_userspace_memory_region {
+                        slot,
+                        flags: 0,
+                        guest_phys_addr: start,
+                        memory_size: len,
+                        userspace_addr: ram_host_addr + (start - RAM_BASE),
+                    })
+                } && first_rb_err.is_none()
+                {
+                    first_rb_err = Some(
+                        anyhow::Error::from(err)
+                            .context("reverting ARM64 KVM RAM slot dirty log"),
+                    );
                 }
-                if let Some(co) = cov_off {
-                    for ds in dax_done {
-                        // SAFETY: `self.dev.ram` outlives `vm`, and `ds` matches a
-                        // live DAX memslot registered by `apply_kvm_dax_mappings`.
-                        let _ = unsafe {
-                            vm.set_user_memory_region(kvm_userspace_memory_region {
-                                slot: ds.slot,
-                                flags: 0,
-                                guest_phys_addr: ds.gpa,
-                                memory_size: ds.len,
-                                userspace_addr: ram_host_addr + co + ds.foffset,
-                            })
-                        };
+            }
+            if let Some(co) = cov_off {
+                for ds in dax_done {
+                    // SAFETY: `self.dev.ram` outlives `vm`, and `ds` matches a
+                    // live DAX memslot registered by `apply_kvm_dax_mappings`.
+                    if let Err(err) = unsafe {
+                        vm.set_user_memory_region(kvm_userspace_memory_region {
+                            slot: ds.slot,
+                            flags: 0,
+                            guest_phys_addr: ds.gpa,
+                            memory_size: ds.len,
+                            userspace_addr: ram_host_addr + co + ds.foffset,
+                        })
+                    } && first_rb_err.is_none()
+                    {
+                        first_rb_err = Some(
+                            anyhow::Error::from(err)
+                                .context("reverting ARM64 KVM DAX slot dirty log"),
+                        );
                     }
                 }
-            };
+            }
+            match first_rb_err {
+                None => Ok(()),
+                Some(err) => Err(err),
+            }
+        };
 
         for &(slot, start, len) in &self.static_ram_slots {
             // SAFETY: `self.dev.ram` outlives `self.vm`, and `(slot, start, len)`
@@ -830,8 +868,14 @@ impl Machine {
                     userspace_addr: ram_host_addr + (start - RAM_BASE),
                 })
             } {
-                rollback_slots(&self.vm, &updated_static, &updated_dax);
-                return Err(err).context("enabling ARM64 KVM dirty logging on RAM slot");
+                let cause =
+                    anyhow::Error::from(err).context("enabling ARM64 KVM dirty logging on RAM slot");
+                if let Err(rb_err) = rollback_slots(&self.vm, &updated_static, &updated_dax) {
+                    let msg = format!("ARM64 KVM dirty-log promotion rollback failed: {rb_err:#}");
+                    self.dev.poisoned = Some(msg.clone());
+                    return Err(cause.context(msg));
+                }
+                return Err(cause);
             }
             updated_static.push((slot, start, len));
         }
@@ -852,8 +896,15 @@ impl Machine {
                         userspace_addr: ram_host_addr + co + ds.foffset,
                     })
                 } {
-                    rollback_slots(&self.vm, &updated_static, &updated_dax);
-                    return Err(err).context("enabling ARM64 KVM dirty logging on DAX slot");
+                    let cause = anyhow::Error::from(err)
+                        .context("enabling ARM64 KVM dirty logging on DAX slot");
+                    if let Err(rb_err) = rollback_slots(&self.vm, &updated_static, &updated_dax) {
+                        let msg =
+                            format!("ARM64 KVM dirty-log promotion rollback failed: {rb_err:#}");
+                        self.dev.poisoned = Some(msg.clone());
+                        return Err(cause.context(msg));
+                    }
+                    return Err(cause);
                 }
                 updated_dax.push(ds);
             }
@@ -878,19 +929,95 @@ impl Machine {
                     host_page,
                     &touched_mask,
                 ) {
-                    rollback_slots(&self.vm, &updated_static, &updated_dax);
+                    if let Err(rb_err) = rollback_slots(&self.vm, &updated_static, &updated_dax) {
+                        let msg =
+                            format!("ARM64 KVM dirty-log promotion rollback failed: {rb_err:#}");
+                        self.dev.poisoned = Some(msg.clone());
+                        return Err(err.context(msg));
+                    }
                     return Err(err);
                 }
             }
         }
 
-        self.dev.ram.advise_normal_pages();
+        self.dev.ram.advise_no_huge_pages();
         for p in touched {
             self.checkpoints.since.insert(p as u32);
             self.dev.keyframe_dirty_pages.insert(p);
         }
         self.dirty_log = DirtyLog::On;
         self.dev.dirty_log_enabled = true;
+        Ok(true)
+    }
+
+    /// Reverts a freshly promoted [`DirtyLog::On`] machine (with no live
+    /// checkpoints) back to [`DirtyLog::Off`] if a sibling node fails cluster
+    /// dirty-log promotion.
+    pub(crate) fn disable_dirty_log(&mut self) -> Result<()> {
+        if self.dirty_log == DirtyLog::Off {
+            return Ok(());
+        }
+        if self.has_checkpoints() {
+            bail!("cannot disable dirty logging while checkpoints are live");
+        }
+        let ram_host_addr = self.dev.ram.host_addr();
+        let cov_off = self
+            .dev
+            .cov_region
+            .and_then(|c| c.addr.checked_sub(RAM_BASE));
+        let mut first_err: Option<anyhow::Error> = None;
+        for &(slot, start, len) in &self.static_ram_slots {
+            // SAFETY: `self.dev.ram` outlives `self.vm`, and `(slot, start, len)`
+            // matches a live memslot registered at `Machine::create`.
+            if let Err(err) = unsafe {
+                self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                    slot,
+                    flags: 0,
+                    guest_phys_addr: start,
+                    memory_size: len,
+                    userspace_addr: ram_host_addr + (start - RAM_BASE),
+                })
+            } && first_err.is_none()
+            {
+                first_err = Some(
+                    anyhow::Error::from(err).context("disabling ARM64 KVM RAM slot dirty log"),
+                );
+            }
+        }
+        if let Some(co) = cov_off {
+            for ds in &self.dax_slots {
+                if !ds.dirty_log {
+                    continue;
+                }
+                // SAFETY: `self.dev.ram` outlives `self.vm`, and `ds` matches a
+                // live DAX memslot registered by `apply_kvm_dax_mappings`.
+                if let Err(err) = unsafe {
+                    self.vm.set_user_memory_region(kvm_userspace_memory_region {
+                        slot: ds.slot,
+                        flags: 0,
+                        guest_phys_addr: ds.gpa,
+                        memory_size: ds.len,
+                        userspace_addr: ram_host_addr + co + ds.foffset,
+                    })
+                } && first_err.is_none()
+                {
+                    first_err = Some(
+                        anyhow::Error::from(err).context("disabling ARM64 KVM DAX slot dirty log"),
+                    );
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            let msg = format!("ARM64 KVM dirty-log disable rollback failed: {err:#}");
+            self.dev.poisoned = Some(msg.clone());
+            return Err(err.context(msg));
+        }
+        let _ = self.dev.ram.prefer_huge_pages();
+        self.checkpoints.since.clear();
+        self.dev.keyframe_dirty_pages.clear();
+        self.dev.monitor_dirty_pages.clear();
+        self.dirty_log = DirtyLog::Off;
+        self.dev.dirty_log_enabled = false;
         Ok(())
     }
 
@@ -898,22 +1025,68 @@ impl Machine {
         self.manual_dirty_log.enabled
     }
 
+    /// Retains already-cleared dirty pages in retryable machine state if a
+    /// multi-slot dirty-log drain fails mid-way so a retry never loses them.
+    fn retain_drained_dirty_pages(&mut self, pages: &[usize]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut retained = pages.to_vec();
+        self.dev.exclude_cov_counter_pages(&mut retained);
+        for p in retained {
+            self.checkpoints.pending.insert(p);
+            self.checkpoints.since.insert(p as u32);
+            self.dev.keyframe_dirty_pages.insert(p);
+            self.dev.ram.mark_page(p);
+        }
+    }
+
     fn read_kvm_dirty_log(&mut self, clear_after_read: bool) -> Result<Vec<usize>> {
         let max_guest_pages = self.dev.ram.len() / PAGE_SIZE;
-        let do_clear = clear_after_read && self.manual_dirty_log.enabled;
-        let mut pages = Vec::new();
+        let host_page = kvm_host_page_size();
+        let guest_per_host = (host_page / PAGE_SIZE).max(1);
+        let manual = self.manual_dirty_log.enabled;
+        let do_clear = clear_after_read && manual;
+        let mut staged: Vec<(u32, usize, Vec<u64>, Vec<usize>)> =
+            Vec::with_capacity(self.static_ram_slots.len() + self.dax_slots.len());
+        let mut non_manual_consumed: Vec<usize> = Vec::new();
+        let mut non_manual_read_any = false;
+        let mut phase1_err: Option<anyhow::Error> = None;
+
+        // Phase 1: read every slot's dirty bitmap before clearing any slot in
+        // manual-protect mode. When manual-protect is off, `get_dirty_log`
+        // consumes each slot, so retain earlier slots' pages on error.
         for &(slot, start, len) in &self.static_ram_slots {
             let base_page = ((start - RAM_BASE) as usize) / PAGE_SIZE;
-            pages.extend(read_slot_dirty_pages(
-                &self.vm,
-                slot,
-                len as usize,
-                base_page,
-                max_guest_pages,
-                do_clear,
-            )?);
+            let len_usize = len as usize;
+            let host_pages = len_usize.div_ceil(host_page);
+            match self
+                .vm
+                .get_dirty_log(slot, len_usize)
+                .with_context(|| format!("reading ARM64 KVM dirty log for slot {slot}"))
+            {
+                Ok(dirty) => {
+                    let slot_pages = expand_dirty_bitmap(
+                        &dirty,
+                        host_pages,
+                        base_page,
+                        guest_per_host,
+                        max_guest_pages,
+                    );
+                    if !manual {
+                        non_manual_read_any = true;
+                        non_manual_consumed.extend(&slot_pages);
+                    }
+                    staged.push((slot, len_usize, dirty, slot_pages));
+                }
+                Err(err) => {
+                    phase1_err = Some(err);
+                    break;
+                }
+            }
         }
-        if !self.dax_slots.is_empty()
+        if phase1_err.is_none()
+            && !self.dax_slots.is_empty()
             && let Some(cov) = self.dev.cov_region
             && let Some(cov_off) = cov.addr.checked_sub(RAM_BASE)
         {
@@ -922,15 +1095,61 @@ impl Machine {
                     continue;
                 }
                 let base_page = ((cov_off + ds.foffset) as usize) / PAGE_SIZE;
-                pages.extend(read_slot_dirty_pages(
-                    &self.vm,
-                    ds.slot,
-                    ds.len as usize,
-                    base_page,
-                    max_guest_pages,
-                    do_clear,
-                )?);
+                let len_usize = ds.len as usize;
+                let host_pages = len_usize.div_ceil(host_page);
+                match self
+                    .vm
+                    .get_dirty_log(ds.slot, len_usize)
+                    .with_context(|| {
+                        format!("reading ARM64 KVM dirty log for DAX slot {}", ds.slot)
+                    }) {
+                    Ok(dirty) => {
+                        let slot_pages = expand_dirty_bitmap(
+                            &dirty,
+                            host_pages,
+                            base_page,
+                            guest_per_host,
+                            max_guest_pages,
+                        );
+                        if !manual {
+                            non_manual_read_any = true;
+                            non_manual_consumed.extend(&slot_pages);
+                        }
+                        staged.push((ds.slot, len_usize, dirty, slot_pages));
+                    }
+                    Err(err) => {
+                        phase1_err = Some(err);
+                        break;
+                    }
+                }
             }
+        }
+        if let Some(err) = phase1_err {
+            if !manual && non_manual_read_any {
+                self.retain_drained_dirty_pages(&non_manual_consumed);
+            }
+            return Err(err);
+        }
+
+        // Phase 2: clear slots (manual-protect drain only), retaining every
+        // already-cleared slot's pages if a later slot clear fails.
+        if do_clear {
+            let mut cleared_pages: Vec<usize> = Vec::new();
+            for (slot, len, dirty, slot_pages) in &staged {
+                if let Err(err) = crate::kvm_dirty::clear_slot_dirty_bitmap(
+                    &self.vm, *slot, *len, host_page, dirty,
+                ) {
+                    self.retain_drained_dirty_pages(&cleared_pages);
+                    return Err(err);
+                }
+                cleared_pages.extend(slot_pages);
+            }
+        }
+
+        let total: usize = staged.iter().map(|(_, _, _, p)| p.len()).sum();
+        let mut pages = Vec::with_capacity(total);
+        for (_, _, _, slot_pages) in staged {
+            pages.extend(slot_pages);
         }
         Ok(pages)
     }

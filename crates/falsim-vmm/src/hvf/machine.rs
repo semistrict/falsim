@@ -423,23 +423,98 @@ impl Machine {
     /// Transitions a macOS HVF machine booted with [`DirtyLog::Off`] to
     /// [`DirtyLog::On`], scanning guest RAM so every non-zero or boot-written
     /// page is captured by subsequent checkpoints and keyframes, then arming
-    /// stage-2 write protection on tracked RAM.
+    /// stage-2 write protection on tracked RAM and any active `virtio-fs` DAX
+    /// aliases.
     pub fn enable_dirty_log(&mut self) -> Result<()> {
+        let _ = self.enable_dirty_log_transition()?;
+        Ok(())
+    }
+
+    /// Like [`Machine::enable_dirty_log`], returning `Ok(true)` when this call
+    /// transitioned the machine from `DirtyLog::Off` to `DirtyLog::On` and
+    /// `Ok(false)` when dirty logging was already enabled.
+    pub(crate) fn enable_dirty_log_transition(&mut self) -> Result<bool> {
         if self.dirty_log == DirtyLog::On {
-            return Ok(());
+            return Ok(false);
         }
         self.check_not_poisoned()?;
         self.complete_pending_exit()?;
 
         let cov_counter_range = self.dev.cov_counter_page_range();
         let touched = self.dev.ram.scan_written_or_nonzero_pages(cov_counter_range);
-        self.dirty.enable_and_arm_all(&self.vm)?;
+        if let Err((err, rb_err)) = self.dirty.enable_and_arm_all(&self.vm) {
+            if let Some(re) = rb_err {
+                let msg = format!("HVF dirty-log promotion rollback failed: {re:#}");
+                self.dev.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
+            return Err(err);
+        }
+
+        // Re-apply stage-2 protections for any active virtio-fs DAX aliases
+        // by canonical backing offset so control pages aliased into the static
+        // counter IPA hole are write-protected and counter pages stay RWX.
+        if let (Some(cov), Some(vfs)) = (self.dev.cov_region, self.virtio_fs.as_ref())
+            && !vfs.dax_mappings().is_empty()
+        {
+            let cov_size = u64::from(cov.size);
+            let align = HOST_PAGE_SIZE as u64;
+            let rx = sys::HV_MEMORY_READ | sys::HV_MEMORY_EXEC;
+            let rwx = sys::HV_MEMORY_READ | sys::HV_MEMORY_WRITE | sys::HV_MEMORY_EXEC;
+            let dax_res: Result<()> = (|| {
+                crate::virtio_fs::validate_dax_mappings(cov_size, vfs.dax_mappings(), align)?;
+                let segs =
+                    crate::virtio_fs::dax_slot_segments_for(cov_size, vfs.dax_mappings(), align);
+                for seg in segs {
+                    let ipa = cov
+                        .addr
+                        .checked_add(seg.moffset)
+                        .ok_or_else(|| anyhow::anyhow!("DAX IPA overflow"))?;
+                    let flags = if seg.dirty_log { rx } else { rwx };
+                    self.vm.protect(ipa, seg.len as usize, flags)?;
+                }
+                self.dirty.mark_ipa_protected(cov.addr, cov_size as usize);
+                Ok(())
+            })();
+            if let Err(err) = dax_res {
+                if let Err(re) = self.dirty.disable_and_unprotect_all(&self.vm) {
+                    let msg = format!("HVF dirty-log DAX rollback failed: {re:#}");
+                    self.dev.poisoned = Some(msg.clone());
+                    return Err(err.context(msg));
+                }
+                return Err(err);
+            }
+        }
+
         for p in touched {
             self.checkpoints.since.insert(p as u32);
             self.dev.keyframe_dirty_pages.insert(p);
         }
         self.dirty_log = DirtyLog::On;
         self.dev.dirty_log_enabled = true;
+        Ok(true)
+    }
+
+    /// Reverts a freshly promoted [`DirtyLog::On`] machine (with no live
+    /// checkpoints) back to [`DirtyLog::Off`] if a sibling node fails cluster
+    /// dirty-log promotion.
+    pub(crate) fn disable_dirty_log(&mut self) -> Result<()> {
+        if self.dirty_log == DirtyLog::Off {
+            return Ok(());
+        }
+        if self.has_checkpoints() {
+            bail!("cannot disable dirty logging while checkpoints are live");
+        }
+        if let Err(err) = self.dirty.disable_and_unprotect_all(&self.vm) {
+            let msg = format!("HVF dirty-log disable rollback failed: {err:#}");
+            self.dev.poisoned = Some(msg.clone());
+            return Err(err.context(msg));
+        }
+        self.checkpoints.since.clear();
+        self.dev.keyframe_dirty_pages.clear();
+        self.dev.monitor_dirty_pages.clear();
+        self.dirty_log = DirtyLog::Off;
+        self.dev.dirty_log_enabled = false;
         Ok(())
     }
 
@@ -2714,6 +2789,114 @@ mod tests {
             m.vcpu.get_reg(5).unwrap(),
             0,
             "restoring pre-remap snapshot must uninstall the non-identity DAX alias"
+        );
+    }
+
+    /// Review #2042 finding #7987: promoting an HVF VM from `DirtyLog::Off` to
+    /// `DirtyLog::On` must protect live `virtio-fs` DAX aliases by their
+    /// canonical backing offset (`seg.dirty_log`), even when the alias IPA lies
+    /// inside the static SanCov counter hole.
+    #[test]
+    fn hvf_enable_dirty_log_protects_existing_dax_alias_in_counter_hole() {
+        if crate::hvf::kvm::open().is_err() {
+            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
+            return;
+        }
+        let mut cfg = test_config();
+        cfg.coverage = true;
+        cfg.virtio_devices = true;
+        let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
+        let cov = m.dev.cov_region.expect("coverage region present");
+        let cov_off = (cov.addr - RAM_BASE) as usize;
+        let counter_hole_moff = crate::coverage::COUNTERS_OFFSET as u64;
+        let alias_len = HOST_PAGE_SIZE as u64;
+
+        // Pre-configure VirtIO-FS queue 1 to alias foffset=0 (control header)
+        // at moffset=COUNTERS_OFFSET (inside the static counter IPA hole).
+        let desc = RAM_BASE + 0x10_0000;
+        let avail = RAM_BASE + 0x11_0000;
+        let used = RAM_BASE + 0x12_0000;
+        let req_gpa = RAM_BASE + 0x13_0000;
+        let resp_gpa = RAM_BASE + 0x14_0000;
+        {
+            let vfs = m.virtio_fs.as_mut().unwrap();
+            vfs.write(0x030, 1, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x038, 16, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x080, desc & 0xffff_ffff, RAM_BASE, &mut m.dev.ram)
+                .unwrap();
+            vfs.write(0x084, desc >> 32, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x090, avail & 0xffff_ffff, RAM_BASE, &mut m.dev.ram)
+                .unwrap();
+            vfs.write(0x094, avail >> 32, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x0a0, used & 0xffff_ffff, RAM_BASE, &mut m.dev.ram)
+                .unwrap();
+            vfs.write(0x0a4, used >> 32, RAM_BASE, &mut m.dev.ram).unwrap();
+            vfs.write(0x044, 1, RAM_BASE, &mut m.dev.ram).unwrap();
+        }
+        let mut req = vec![0u8; 80];
+        req[0..4].copy_from_slice(&80u32.to_le_bytes());
+        req[4..8].copy_from_slice(&48u32.to_le_bytes()); // FUSE_SETUPMAPPING
+        req[8..16].copy_from_slice(&1u64.to_le_bytes());
+        req[16..24].copy_from_slice(&2u64.to_le_bytes()); // FUSE_COV_ID
+        req[48..56].copy_from_slice(&0u64.to_le_bytes()); // foffset = 0 (control header)
+        req[56..64].copy_from_slice(&alias_len.to_le_bytes());
+        req[72..80].copy_from_slice(&counter_hole_moff.to_le_bytes());
+        m.dev.ram.write(req_gpa - RAM_BASE, &req).unwrap();
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&req_gpa.to_le_bytes());
+        d0[8..12].copy_from_slice(&80u32.to_le_bytes());
+        d0[12..14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+        d0[14..16].copy_from_slice(&1u16.to_le_bytes());
+        m.dev.ram.write(desc - RAM_BASE, &d0).unwrap();
+        let mut d1 = [0u8; 16];
+        d1[0..8].copy_from_slice(&resp_gpa.to_le_bytes());
+        d1[8..12].copy_from_slice(&64u32.to_le_bytes());
+        d1[12..14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+        m.dev.ram.write(desc - RAM_BASE + 16, &d1).unwrap();
+        m.dev.ram.write(avail - RAM_BASE + 4, &0u16.to_le_bytes()).unwrap();
+        m.dev.ram.write(avail - RAM_BASE + 2, &1u16.to_le_bytes()).unwrap();
+
+        // Phase 1 (DirtyLog::Off): kick VirtIO-FS queue 1 to install the alias, then pause at MMIO_TIMER.
+        // Phase 2 (after enable_dirty_log): store through the alias IPA inside the counter hole, then exit.
+        let entry_off = 0x20000u64;
+        let code: [u32; 4] = [
+            0xb900_504b, // str w11, [x2, #0x50]  (kick VirtIO-FS queue 1 while Off)
+            0xf900_089f, // str xzr, [x4, #0x10]  (MMIO_TIMER -> step 1 pause)
+            0xf900_006c, // str x12, [x3]         (store via alias at cov.addr + COUNTERS_OFFSET)
+            0xf900_109f, // str xzr, [x4, #0x20]  (MMIO_EXIT PowerOff)
+        ];
+        for (i, insn) in code.iter().enumerate() {
+            m.dev
+                .ram
+                .write(entry_off + (i * 4) as u64, &insn.to_le_bytes())
+                .unwrap();
+        }
+        crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + entry_off, 0).unwrap();
+        m.vcpu.set_reg(2, VIRTIO_FS_MMIO_BASE).unwrap();
+        m.vcpu.set_reg(3, cov.addr + counter_hole_moff).unwrap();
+        m.vcpu.set_reg(4, FALSIM_MMIO_BASE).unwrap();
+        m.vcpu.set_reg(11, 1).unwrap();
+        m.vcpu.set_reg(12, 0xA5A5_5A5A_1234_5678).unwrap();
+
+        struct Noop;
+        impl Observer for Noop {}
+        assert_eq!(m.run(Some(1), &mut Noop).unwrap(), Outcome::Paused);
+
+        // Promote to DirtyLog::On while the DAX alias is already live.
+        m.enable_dirty_log().unwrap();
+        let cp = m.checkpoint().unwrap();
+
+        let out = m.run(None, &mut Noop).unwrap();
+        assert_eq!(out, Outcome::Stopped(Stop::Guest(pv::GuestExit::PowerOff)));
+        let written = u64::from_le_bytes(m.dev.ram.as_slice()[cov_off..cov_off + 8].try_into().unwrap());
+        assert_eq!(written, 0xA5A5_5A5A_1234_5678);
+
+        // Rewinding to `cp` must restore control header backing offset 0 back to 0.
+        m.rewind_local(cp).unwrap();
+        let rewound = u64::from_le_bytes(m.dev.ram.as_slice()[cov_off..cov_off + 8].try_into().unwrap());
+        assert_eq!(
+            rewound, 0,
+            "control header aliased into static counter hole must be tracked and rewound"
         );
     }
 

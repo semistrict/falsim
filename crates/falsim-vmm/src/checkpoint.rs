@@ -510,16 +510,28 @@ impl KeptPages {
         let bytes: Vec<u8> = {
             let mut bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
             if pages >= 512 && bytes.capacity() >= (2 << 20) {
-                // SAFETY: advising MADV_HUGEPAGE on our own freshly allocated
-                // backing buffer changes no contents; the kernel ignores
-                // unaligned hints safely.
-                let _ = unsafe {
-                    libc::madvise(
-                        bytes.as_mut_ptr().cast(),
-                        bytes.capacity(),
-                        libc::MADV_HUGEPAGE,
-                    )
-                };
+                static HOST_PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let page_size = *HOST_PAGE_SIZE.get_or_init(|| {
+                    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+                    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                    usize::try_from(sz).ok().filter(|&n| n > 0).unwrap_or(PAGE_SIZE)
+                });
+                let start = bytes.as_mut_ptr() as usize;
+                let end = start.saturating_add(bytes.capacity());
+                let aligned_start = start.div_ceil(page_size).saturating_mul(page_size);
+                let aligned_end = (end / page_size) * page_size;
+                if aligned_end > aligned_start {
+                    // SAFETY: `[aligned_start, aligned_end)` is a host-page-aligned
+                    // interior range inside our freshly allocated `Vec<u8>` buffer;
+                    // `MADV_HUGEPAGE` is advisory and changes no contents.
+                    let _ = unsafe {
+                        libc::madvise(
+                            aligned_start as *mut libc::c_void,
+                            aligned_end - aligned_start,
+                            libc::MADV_HUGEPAGE,
+                        )
+                    };
+                }
             }
             bytes
         };
@@ -595,9 +607,10 @@ pub(crate) struct Checkpoints {
     retry: Option<retry::RetryPoint>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pool: Option<RetryPool>,
-    // A retry can read the dirty log between two keyframes. Keep
-    // the earlier writes visible to the next keyframe or checkpoint.
-    pending: BTreeSet<usize>,
+    // A retry or partial multi-slot drain can read the dirty log between two
+    // keyframes. Keep the earlier writes visible to the next keyframe or
+    // checkpoint.
+    pub(crate) pending: BTreeSet<usize>,
     tree: Tree,
     taken: BTreeMap<CheckpointId, Checkpoint>,
     /// The checkpoint whose memory the machine's is, with `since` written
@@ -899,6 +912,11 @@ impl Machine {
                 let at = RAM_BASE + page as u64 * PAGE_SIZE as u64;
                 self.read_physical(at, &mut bytes)?;
                 pages.insert(page, &bytes);
+            }
+            if self.supports_manual_dirty_log() {
+                self.dev
+                    .keyframe_dirty_pages
+                    .extend(written.iter().map(|&p| p as usize));
             }
             (pages, written, count)
         } else {
@@ -1434,18 +1452,17 @@ impl Machine {
         let target_shared_page = page_of(target_shared);
         let current_shared_page = self.shared_page();
         let mut actually_rewritten = 0usize;
-        let mut rewritten_pages: Vec<usize> = Vec::with_capacity(planned.len());
         let mut to_reprotect: Vec<usize> = Vec::new();
         for &(page, source) in &planned {
             let p = page as usize;
             let at = p * PAGE_SIZE;
-            let changed = if source == Source::Origin && self.is_zero_origin_page(page) {
+            let (changed, dst_is_zero) = if source == Source::Origin && self.is_zero_origin_page(page) {
                 let dst = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
                 if crate::memory::page_is_zero(dst) {
-                    false
+                    (false, true)
                 } else {
                     dst.fill(0);
-                    true
+                    (true, true)
                 }
             } else {
                 let kept = match source {
@@ -1464,15 +1481,14 @@ impl Machine {
                     .expect("the page is kept where its source says");
                 let dst = &mut self.dev.ram.as_mut_slice()[at..at + PAGE_SIZE];
                 if dst == contents {
-                    false
+                    (false, crate::memory::page_is_zero(dst))
                 } else {
                     dst.copy_from_slice(contents);
-                    true
+                    (true, false)
                 }
             };
             if changed {
                 actually_rewritten += 1;
-                rewritten_pages.push(p);
                 self.dev.ram.mark_page(p);
                 self.dev.keyframe_dirty_pages.insert(p);
                 if track_cold {
@@ -1484,21 +1500,38 @@ impl Machine {
                 && Some(page) != current_shared_page
             {
                 let cur = self.checkpoints.cold_streaks[p];
-                if cur == 0 {
+                let should_reprotect = if cur == 0 {
                     // Unproven page (left dirty from INITIALLY_SET boot huge
                     // pages) that stayed untouched across a real branch:
                     // re-protect immediately so subsequent rewinds stop
                     // scanning read-only boot pages.
-                    to_reprotect.push(p);
+                    true
                 } else if cur >= HOT_COLD_REPROTECT_THRESHOLD {
                     self.checkpoints.cold_streaks[p] = 0;
-                    to_reprotect.push(p);
+                    true
                 } else {
                     self.checkpoints.cold_streaks[p] = cur + 1;
+                    false
+                };
+                if should_reprotect {
+                    // Preserve full and delta keyframe accounting BEFORE
+                    // clearing the hypervisor's sticky dirty bit: an equal
+                    // page may be new to `ram.written` (after `checkpoint_forked`)
+                    // or newly zeroed relative to a prior keyframe.
+                    if !dst_is_zero {
+                        self.dev.ram.mark_page(p);
+                        self.dev.keyframe_dirty_pages.insert(p);
+                    } else if self.dev.ram.is_page_written(p) {
+                        self.dev.keyframe_dirty_pages.insert(p);
+                    }
+                    to_reprotect.push(p);
                 }
             }
         }
-        clean_dcache_for_icache(self.dev.ram.as_slice(), rewritten_pages.iter().copied());
+        clean_dcache_for_icache(
+            self.dev.ram.as_slice(),
+            planned.iter().map(|&(p, _)| p as usize),
+        );
         self.reset_coverage_counters(prev_counters_used, target_saved_counters.as_deref());
         if let Some(t) = t_copy {
             crate::profile_stats::add(&crate::profile_stats::STATS.rewind_calls, 1);
@@ -1528,11 +1561,11 @@ impl Machine {
         self.checkpoints.since.clear();
         self.checkpoints.anchor = Some(id);
         self.checkpoints.guest_ran_since_sync = false;
-        if !to_reprotect.is_empty() {
-            // Re-protecting cold pages is a performance optimization; if the
-            // hypervisor rejects it, keeping the pages dirty/writable remains
-            // strictly sound.
-            let _ = self.clear_dirty_pages(&to_reprotect);
+        if !to_reprotect.is_empty()
+            && let Err(err) = self.clear_dirty_pages(&to_reprotect)
+            && self.dev.poisoned.is_some()
+        {
+            return Err(err);
         }
         Ok(actually_rewritten)
     }

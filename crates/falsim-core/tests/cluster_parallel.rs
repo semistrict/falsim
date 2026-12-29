@@ -3327,6 +3327,18 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         .expect("run past restart");
     assert_eq!(cluster.node_boot_count(0), 2, "svc must have restarted");
 
+    // Review #2042 finding #7992: accessing a restarted local AtExits node
+    // via `node_machine_mut` on a `DirtyLog::On` cluster must promote it
+    // before handing back `&mut Machine`.
+    {
+        let m0 = cluster
+            .node_machine_mut(0)
+            .expect("node_machine_mut on restarted local AtExits node");
+        let _ = m0
+            .checkpoint()
+            .expect("checkpoint on restarted local node promoted by node_machine_mut");
+    }
+
     let post_restart_cp = cluster
         .checkpoint()
         .expect("checkpoint after lazy DirtyLog::Off restart must succeed");

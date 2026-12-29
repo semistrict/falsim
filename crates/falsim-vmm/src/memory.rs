@@ -230,15 +230,17 @@ impl Mapping {
         }
     }
 
-    /// Restores default page-allocation advice (`MADV_NORMAL`) after switching
-    /// a mapping from huge-page `DirtyLog::Off` execution to 4 KiB dirty
-    /// logging, preventing synchronous THP compaction on future faults while
-    /// keeping already-allocated huge pages intact.
-    pub fn advise_normal_pages(&self) {
+    /// Clears `VM_HUGEPAGE` and sets `VM_NOHUGEPAGE` (`MADV_NOHUGEPAGE`) after
+    /// switching a mapping from huge-page `DirtyLog::Off` execution to 4 KiB
+    /// dirty logging. Already-allocated boot huge pages stay intact while
+    /// newly faulted pages allocate as 4 KiB directly without synchronous THP
+    /// compaction or `khugepaged` re-collapsing.
+    pub fn advise_no_huge_pages(&self) {
         #[cfg(target_os = "linux")]
         {
             // SAFETY: advice on our own live mapping changes no contents.
-            let _ = unsafe { libc::madvise(self.ptr.as_ptr().cast(), self.len, libc::MADV_NORMAL) };
+            let _ =
+                unsafe { libc::madvise(self.ptr.as_ptr().cast(), self.len, libc::MADV_NOHUGEPAGE) };
         }
     }
 
