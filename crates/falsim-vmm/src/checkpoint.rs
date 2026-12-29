@@ -200,6 +200,9 @@ impl PageBitmap {
 pub(crate) struct ValidatedSharedPage {
     pub(crate) net_rx_ring: Option<u64>,
     pub(crate) net_rx_slots: u32,
+    pub(crate) trace_flags: u32,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) pending: u32,
 }
 
 /// O(dirty-pages) undo log returned by [`Machine::apply_staged_restore_in_place`]
@@ -1321,9 +1324,20 @@ impl Machine {
             } else {
                 (None, 0)
             };
+            let mut trace_flags_b = [0u8; 4];
+            read_planned(shared + crate::pv::SHARED_TRACE_FLAGS, &mut trace_flags_b)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let pending = {
+                let mut pending_b = [0u8; 4];
+                read_planned(shared + crate::pv::SHARED_PENDING, &mut pending_b)?;
+                u32::from_le_bytes(pending_b)
+            };
             Some(ValidatedSharedPage {
                 net_rx_ring,
                 net_rx_slots,
+                trace_flags: u32::from_le_bytes(trace_flags_b),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                pending,
             })
         } else {
             None
@@ -2043,6 +2057,7 @@ impl Machine {
             schedule: self.dev.schedule.clone(),
             idle: self.dev.idle,
             net_rx_pending: self.dev.net_rx_pending,
+            virtio_irq_pending: self.dev.virtio_irq_pending,
             stop: self.dev.stop,
             tx_queue: self.dev.tx_queue.clone(),
             tx_pending: self.dev.tx_pending.clone(),

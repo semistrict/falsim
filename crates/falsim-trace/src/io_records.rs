@@ -391,10 +391,10 @@ impl<'a> GuestRecord<'a> {
             return None;
         }
         let ev_kind = u16::from_le_bytes([self.data[0], self.data[1]]);
-        if ev_kind == 0 || ev_kind == KIND || ev_kind == crate::switches::KIND {
+        let payload = &self.data[EVENT_HDR..];
+        if !crate::event::validate_buffered_event(ev_kind, payload) {
             return None;
         }
-        let payload = &self.data[EVENT_HDR..];
         let guest_len = HEADER_LEN.checked_add(payload.len())?;
         if guest_len > RECORD_MAX {
             return None;
@@ -1208,8 +1208,13 @@ mod tests {
 
         // Malformed buffered event: truncated header (< 8 bytes) -> counted as lost.
         raw.extend_from_slice(&guest(kind::EVENT, 13, 10_000, &[7, 0, 0]));
-        // Malformed buffered event: reserved IO kind (13) -> counted as lost.
+        // Disallowed kinds: IO (13), switch batch (15), EXEC (3), MARK (10).
         raw.extend_from_slice(&guest(kind::EVENT, 14, 10_100, &[13, 0, 0, 0, 0, 0, 0, 0]));
+        raw.extend_from_slice(&guest(kind::EVENT, 15, 10_200, &[15, 0, 0, 0, 0, 0, 0, 0]));
+        raw.extend_from_slice(&guest(kind::EVENT, 16, 10_300, &[3, 0, 0, 0, 0, 0, 0, 0]));
+        raw.extend_from_slice(&guest(kind::EVENT, 17, 10_400, &[10, 0, 0, 0, 0, 0, 0, 0]));
+        // Malformed SIGNAL payload (must be 12 bytes: s32 code + u64 addr) -> counted as lost.
+        raw.extend_from_slice(&guest(kind::EVENT, 18, 10_500, &[6, 0, 0, 0, 9, 0, 0, 0]));
 
         let mut enc = Encoder::new();
         let mut sched = Vec::new();
@@ -1243,6 +1248,6 @@ mod tests {
         );
 
         let log = decode(&io_recs.into_iter().map(|r| (55, r)).collect::<Vec<_>>()).unwrap();
-        assert_eq!(log.lost(), 2);
+        assert_eq!(log.lost(), 6);
     }
 }

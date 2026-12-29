@@ -77,6 +77,19 @@ mod kind {
     pub(super) const CLOSE: u16 = 12;
 }
 
+/// Whether `(ev_kind, payload)` matches one of the eight guest event kinds
+/// permitted inside a buffered `FALSIM_IO_EVENT` record
+/// (`TRACE_FLAG_BUFFER_EVENTS`) and satisfies its fixed payload invariants.
+pub(crate) fn validate_buffered_event(ev_kind: u16, payload: &[u8]) -> bool {
+    match ev_kind {
+        kind::FORK => payload.is_empty(),
+        kind::SIGNAL => payload.len() == 12,
+        kind::RENAME => payload.contains(&0),
+        kind::EXIT | kind::OPEN | kind::UNLINK | kind::READ_OPEN | kind::CLOSE => true,
+        _ => false,
+    }
+}
+
 /// The flag on fork and exit records that marks a thread rather than a
 /// process.
 const FLAG_THREAD: u16 = 1;

@@ -214,8 +214,7 @@ void falsim_arch_virtio_notify(u32 val, bool sync)
 {
 	writeq_relaxed(val, falsim_io_base() + FALSIM_MMIO_VIRTIO_NOTIFY);
 	isb();
-	if (!sync)
-		falsim_sync_irq();
+	falsim_sync_irq();
 }
 
 u64 falsim_clock_now(void)

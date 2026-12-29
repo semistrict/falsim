@@ -48,7 +48,7 @@ use std::collections::HashMap;
 
 use crate::event::EventKind;
 use crate::switches::{Switch, WakeHow};
-use crate::{Life, Trace};
+use crate::{Life, Mark, Trace};
 
 /// One stretch the CPU ran a thread, from one switch to the next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,17 +354,24 @@ impl Graph {
         }
 
         // The job's start and end, from init's marks: the run each mark
-        // was made in, and the clock of the mark.
-        let (Some(start), Some(end)) = (trace.job_start(), trace.job_exit()) else {
+        // was made in, and the clock of the mark. Read the mark events
+        // directly from `init_marks` rather than `event_at(step)`, because
+        // buffered trace events drained at the same step precede the direct
+        // mark event with an earlier clock timestamp.
+        let mut start_ev = None;
+        let mut end_ev = None;
+        for (ev, mark) in trace.init_marks() {
+            match mark {
+                Mark::Start if start_ev.is_none() => start_ev = Some(ev),
+                Mark::Exit { .. } if end_ev.is_none() => end_ev = Some(ev),
+                _ => {}
+            }
+        }
+        let (Some(start_ev), Some(end_ev)) = (start_ev, end_ev) else {
             return Err(TimeError::NoJob);
         };
-        let mark = |step: u64| -> Option<(usize, u64)> {
-            let event = trace.event_at(step)?;
-            Some((run_at(&runs, step), event.ns))
-        };
-        let (Some(job_start), Some(job_end)) = (mark(start), mark(end.step)) else {
-            return Err(TimeError::NoJob);
-        };
+        let job_start = (run_at(&runs, start_ev.step), start_ev.ns);
+        let job_end = (run_at(&runs, end_ev.step), end_ev.ns);
         Ok(Graph {
             runs,
             starts,
@@ -1396,5 +1403,31 @@ pub(crate) mod tests {
         let chain = g.chain(&Nothing);
         let steps: Vec<u64> = chain.pieces.iter().map(|p| g.piece_step(p)).collect();
         assert_eq!(steps, vec![0, 10, 110]);
+    }
+
+    #[test]
+    fn buffered_event_at_same_step_does_not_shadow_job_mark_timestamp() {
+        let mut trace = pipe_job(50);
+        let mark_idx = trace
+            .events
+            .iter()
+            .position(|e| matches!(&e.kind, EventKind::Mark { text } if text.starts_with("falsim-exit")))
+            .expect("exit mark");
+        let mark_step = trace.events[mark_idx].step;
+        let mark_ns = trace.events[mark_idx].ns;
+        // Insert a buffered child exit at the exact same step as init's exit
+        // mark, carrying an earlier virtual timestamp (just like drain_io
+        // flushing buffered events before write_event on PORT_EMIT).
+        let earlier_ns = mark_ns - 25;
+        trace
+            .events
+            .insert(mark_idx, clocked(exit(mark_step, 99, 99, false), earlier_ns));
+
+        let end_ns = trace.switches.last().unwrap().ns;
+        let g = Graph::new(&trace, end_ns).expect("build graph with mixed buffered + mark step");
+        assert_eq!(
+            g.job_end.1, mark_ns,
+            "Graph::new must use init's Mark::Exit timestamp, not an earlier buffered event at the same step"
+        );
     }
 }

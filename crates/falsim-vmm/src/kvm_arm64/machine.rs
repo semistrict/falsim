@@ -1397,10 +1397,79 @@ impl Machine {
         Ok(())
     }
 
-    fn handle_virtio_notify(&mut self, raw: u32, obs: &mut dyn Observer) -> Result<Option<u16>> {
-        let sync = (raw & pv::VIRTIO_NOTIFY_SYNC) != 0;
-        let slot = (raw >> 16) & 0xff;
-        let qidx = u64::from(raw & 0xffff);
+    /// Maps an ARM64 VirtIO-MMIO guest physical address to `(slot, offset)`
+    /// when that device is attached to this machine.
+    fn virtio_mmio_slot(&self, addr: u64) -> Option<(u32, u16)> {
+        if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE).contains(&addr)
+            && self.virtio_fs.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_FS, (addr - VIRTIO_FS_MMIO_BASE) as u16))
+        } else if (VIRTIO_VSOCK_MMIO_BASE..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_vsock.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_VSOCK, (addr - VIRTIO_VSOCK_MMIO_BASE) as u16))
+        } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_net.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_NET, (addr - VIRTIO_NET_MMIO_BASE) as u16))
+        } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_gpu.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_GPU, (addr - VIRTIO_GPU_MMIO_BASE) as u16))
+        } else if (VIRTIO_INPUT_PTR_MMIO_BASE
+            ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_input_ptr.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_INPUT_PTR,
+                (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16,
+            ))
+        } else if (VIRTIO_INPUT_KBD_MMIO_BASE
+            ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_input_kbd.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_INPUT_KBD,
+                (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16,
+            ))
+        } else if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_blk.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_BLK, (addr - VIRTIO_BLK_MMIO_BASE) as u16))
+        } else if (VIRTIO_CONSOLE_MMIO_BASE..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_console.is_some()
+        {
+            Some((
+                pv::VIRTIO_SLOT_CONSOLE,
+                (addr - VIRTIO_CONSOLE_MMIO_BASE) as u16,
+            ))
+        } else if (VIRTIO_RNG_MMIO_BASE..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
+            .contains(&addr)
+            && self.virtio_rng.is_some()
+        {
+            Some((pv::VIRTIO_SLOT_RNG, (addr - VIRTIO_RNG_MMIO_BASE) as u16))
+        } else {
+            None
+        }
+    }
+
+    /// Dispatches an ARM64 KVM VirtIO register write (from either MMIO or
+    /// fast-path `MMIO_VIRTIO_NOTIFY`).
+    fn write_virtio_slot(
+        &mut self,
+        slot: u32,
+        offset: u16,
+        val: u64,
+        sync: bool,
+        obs: &mut dyn Observer,
+    ) -> Result<Option<u16>> {
         match slot {
             pv::VIRTIO_SLOT_FS if self.virtio_fs.is_some() => {
                 let cov_region = self.dev.cov_region;
@@ -1417,8 +1486,8 @@ impl Machine {
                     unreachable!()
                 };
                 let outcome = vfs.write_with_dax(
-                    crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                    qidx,
+                    offset,
+                    val,
                     RAM_BASE,
                     &mut self.dev.ram,
                     align,
@@ -1459,13 +1528,7 @@ impl Machine {
             pv::VIRTIO_SLOT_VSOCK => {
                 if let Some(vsock) = self.virtio_vsock.as_mut() {
                     let now_ns = self.dev.clock.now;
-                    let outcome = vsock.write(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx,
-                        now_ns,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = vsock.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
                     let status = if self.dev.fast_virtio {
                         vsock.take_interrupt_status()
                     } else {
@@ -1487,13 +1550,7 @@ impl Machine {
             pv::VIRTIO_SLOT_NET => {
                 if let Some(vnet) = self.virtio_net.as_mut() {
                     let now_ns = self.dev.clock.now;
-                    let outcome = vnet.write(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx,
-                        now_ns,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = vnet.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
                     let status = if self.dev.fast_virtio {
                         vnet.take_interrupt_status()
                     } else {
@@ -1514,12 +1571,7 @@ impl Machine {
             }
             pv::VIRTIO_SLOT_GPU => {
                 if let Some(gpu) = self.virtio_gpu.as_mut() {
-                    let outcome = gpu.write(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = gpu.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
                     let status = if self.dev.fast_virtio {
                         gpu.take_interrupt_status()
                     } else {
@@ -1540,12 +1592,7 @@ impl Machine {
             }
             pv::VIRTIO_SLOT_INPUT_PTR => {
                 if let Some(ptr) = self.virtio_input_ptr.as_mut() {
-                    let outcome = ptr.write(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = ptr.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
                     let status = if self.dev.fast_virtio {
                         ptr.take_interrupt_status()
                     } else {
@@ -1566,12 +1613,7 @@ impl Machine {
             }
             pv::VIRTIO_SLOT_INPUT_KBD => {
                 if let Some(kbd) = self.virtio_input_kbd.as_mut() {
-                    let outcome = kbd.write(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = kbd.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
                     let status = if self.dev.fast_virtio {
                         kbd.take_interrupt_status()
                     } else {
@@ -1592,13 +1634,23 @@ impl Machine {
             }
             pv::VIRTIO_SLOT_BLK => {
                 if let Some(blk) = self.virtio_blk.as_mut() {
-                    let outcome = blk.notify_queue(
-                        qidx as u32,
-                        sync && self.dev.fast_virtio,
-                        self.dev.disk.as_ref(),
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = if offset == crate::virtio_mmio::REG_QUEUE_NOTIFY {
+                        blk.notify_queue(
+                            val as u32,
+                            sync && self.dev.fast_virtio,
+                            self.dev.disk.as_ref(),
+                            RAM_BASE,
+                            &mut self.dev.ram,
+                        )?
+                    } else {
+                        blk.write_mmio(
+                            offset,
+                            val as u32,
+                            self.dev.disk.as_ref(),
+                            RAM_BASE,
+                            &mut self.dev.ram,
+                        )?
+                    };
                     let status = if self.dev.fast_virtio {
                         blk.take_interrupt_status()
                     } else {
@@ -1615,10 +1667,7 @@ impl Machine {
                         false,
                     )?;
                     if outcome.delay_ns > 0 {
-                        self.dev.sync_shared_timer()?;
-                        self.dev.clock.now = self.dev.clock.now.saturating_add(outcome.delay_ns);
-                        self.dev.step += 1;
-                        self.dev.drain_io(obs)?;
+                        self.dev.complete_delayed_block(outcome.delay_ns, obs)?;
                         return Ok(Some(pv::PORT_BLK_REQ));
                     }
                 }
@@ -1626,12 +1675,7 @@ impl Machine {
             }
             pv::VIRTIO_SLOT_CONSOLE => {
                 if let Some(con) = self.virtio_console.as_mut() {
-                    let outcome = con.write_mmio(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx as u32,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = con.write_mmio(offset, val as u32, RAM_BASE, &mut self.dev.ram)?;
                     for chunk in &outcome.tx_chunks {
                         crate::virtio_console::emit_console_output(
                             self.dev.step,
@@ -1662,12 +1706,7 @@ impl Machine {
             }
             pv::VIRTIO_SLOT_RNG => {
                 if let Some(rng) = self.virtio_rng.as_mut() {
-                    let outcome = rng.write_mmio(
-                        crate::virtio_mmio::REG_QUEUE_NOTIFY,
-                        qidx as u32,
-                        RAM_BASE,
-                        &mut self.dev.ram,
-                    )?;
+                    let outcome = rng.write_mmio(offset, val as u32, RAM_BASE, &mut self.dev.ram)?;
                     let status = if self.dev.fast_virtio {
                         rng.take_interrupt_status()
                     } else {
@@ -1688,6 +1727,13 @@ impl Machine {
             }
             _ => Ok(None),
         }
+    }
+
+    fn handle_virtio_notify(&mut self, raw: u32, obs: &mut dyn Observer) -> Result<Option<u16>> {
+        let sync = (raw & pv::VIRTIO_NOTIFY_SYNC) != 0;
+        let slot = (raw >> 16) & 0xff;
+        let qidx = u64::from(raw & 0xffff);
+        self.write_virtio_slot(slot, crate::virtio_mmio::REG_QUEUE_NOTIFY, qidx, sync, obs)
     }
 
     pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
@@ -2116,304 +2162,16 @@ impl Machine {
                             }
                             Some(port)
                         }
-                    } else if (VIRTIO_FS_MMIO_BASE..VIRTIO_FS_MMIO_BASE + VIRTIO_FS_MMIO_SIZE)
-                        .contains(&addr)
-                        && self.virtio_fs.is_some()
-                    {
-                        let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
+                    } else {
                         let val = read_le_u64(data);
-                        let cov_region = self.dev.cov_region;
-                        let ram_host_addr = self.dev.ram.host_addr();
-                        let ram_len = self.dev.ram.len();
-                        let dirty_log = self.dirty_log;
-                        let initially_set = self.manual_dirty_log.initially_set;
-                        let vm = &self.vm;
-                        let dax_slots = &mut self.dax_slots;
-                        let monitor_dirty_pages = &mut self.dev.monitor_dirty_pages;
-                        let checkpoints_since = &mut self.checkpoints.since;
-                        let align = (HOST_PAGE_SIZE as u64).max(kvm_host_page_size() as u64);
-                        let Some(vfs) = self.virtio_fs.as_mut() else {
-                            unreachable!()
-                        };
-                        let outcome = vfs.write_with_dax(
-                            offset,
-                            val,
-                            RAM_BASE,
-                            &mut self.dev.ram,
-                            align,
-                            |prev_mappings, staged_mappings| {
-                                let Some(cov) = cov_region else {
-                                    bail!("virtio-fs DAX remap requested without coverage region");
-                                };
-                                apply_kvm_dax_mappings(
-                                    vm,
-                                    dax_slots,
-                                    dirty_log,
-                                    initially_set,
-                                    monitor_dirty_pages,
-                                    checkpoints_since,
-                                    cov,
-                                    ram_host_addr,
-                                    ram_len,
-                                    prev_mappings,
-                                    staged_mappings,
-                                )
-                            },
-                        )?;
-                        let status = if self.dev.fast_virtio {
-                            vfs.take_interrupt_status()
+                        if let Some((slot, offset)) = self.virtio_mmio_slot(addr) {
+                            self.write_virtio_slot(slot, offset, val, false, obs)?
                         } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        if self.dev.fast_virtio {
-                            self.deliver_virtio_irq(
-                                pv::VIRTIO_SLOT_FS,
-                                VIRTIO_FS_SPI_INTID,
-                                status,
-                                false,
-                                false,
-                            )?;
-                        } else if let Some(level) = outcome.irq_level {
-                            self.deliver_virtio_irq(
-                                pv::VIRTIO_SLOT_FS,
-                                VIRTIO_FS_SPI_INTID,
-                                0,
-                                level,
-                                false,
-                            )?;
-                        }
-                        None
-                    } else if (VIRTIO_VSOCK_MMIO_BASE
-                        ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(vsock) = self.virtio_vsock.as_mut()
-                    {
-                        let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
-                        let val = read_le_u64(data);
-                        let now_ns = self.dev.clock.now;
-                        let outcome =
-                            vsock.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
-                        let status = if self.dev.fast_virtio {
-                            vsock.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_VSOCK,
-                            VIRTIO_VSOCK_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        None
-                    } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(vnet) = self.virtio_net.as_mut()
-                    {
-                        let offset = (addr - VIRTIO_NET_MMIO_BASE) as u16;
-                        let val = read_le_u64(data);
-                        let now_ns = self.dev.clock.now;
-                        let outcome = vnet.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
-                        let status = if self.dev.fast_virtio {
-                            vnet.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_NET,
-                            VIRTIO_NET_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        None
-                    } else if (VIRTIO_GPU_MMIO_BASE..VIRTIO_GPU_MMIO_BASE + VIRTIO_GPU_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(gpu) = self.virtio_gpu.as_mut()
-                    {
-                        let offset = (addr - VIRTIO_GPU_MMIO_BASE) as u16;
-                        let val = read_le_u64(data);
-                        let outcome = gpu.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
-                        let status = if self.dev.fast_virtio {
-                            gpu.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_GPU,
-                            VIRTIO_GPU_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        None
-                    } else if (VIRTIO_INPUT_PTR_MMIO_BASE
-                        ..VIRTIO_INPUT_PTR_MMIO_BASE + VIRTIO_INPUT_PTR_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(ptr) = self.virtio_input_ptr.as_mut()
-                    {
-                        let offset = (addr - VIRTIO_INPUT_PTR_MMIO_BASE) as u16;
-                        let val = read_le_u64(data);
-                        let outcome = ptr.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
-                        let status = if self.dev.fast_virtio {
-                            ptr.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_INPUT_PTR,
-                            VIRTIO_INPUT_PTR_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        None
-                    } else if (VIRTIO_INPUT_KBD_MMIO_BASE
-                        ..VIRTIO_INPUT_KBD_MMIO_BASE + VIRTIO_INPUT_KBD_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(kbd) = self.virtio_input_kbd.as_mut()
-                    {
-                        let offset = (addr - VIRTIO_INPUT_KBD_MMIO_BASE) as u16;
-                        let val = read_le_u64(data);
-                        let outcome = kbd.write(offset, val, RAM_BASE, &mut self.dev.ram)?;
-                        let status = if self.dev.fast_virtio {
-                            kbd.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_INPUT_KBD,
-                            VIRTIO_INPUT_KBD_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        None
-                    } else if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_MMIO_BASE + VIRTIO_BLK_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(blk) = self.virtio_blk.as_mut()
-                    {
-                        let val = read_le_u64(data) as u32;
-                        let outcome = blk.write_mmio(
-                            (addr - VIRTIO_BLK_MMIO_BASE) as u16,
-                            val,
-                            self.dev.disk.as_ref(),
-                            RAM_BASE,
-                            &mut self.dev.ram,
-                        )?;
-                        let status = if self.dev.fast_virtio {
-                            blk.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_BLK,
-                            VIRTIO_BLK_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        if outcome.delay_ns > 0 {
-                            self.dev.sync_shared_timer()?;
-                            self.dev.clock.now =
-                                self.dev.clock.now.saturating_add(outcome.delay_ns);
+                            // Unmapped MMIO write: ignore.
                             self.dev.step += 1;
                             self.dev.drain_io(obs)?;
-                            Some(pv::PORT_BLK_REQ)
-                        } else {
-                            None
+                            Some(MMIO_PORT)
                         }
-                    } else if (VIRTIO_CONSOLE_MMIO_BASE
-                        ..VIRTIO_CONSOLE_MMIO_BASE + VIRTIO_CONSOLE_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(con) = self.virtio_console.as_mut()
-                    {
-                        let val = read_le_u64(data) as u32;
-                        let outcome = con.write_mmio(
-                            (addr - VIRTIO_CONSOLE_MMIO_BASE) as u16,
-                            val,
-                            RAM_BASE,
-                            &mut self.dev.ram,
-                        )?;
-                        for chunk in &outcome.tx_chunks {
-                            crate::virtio_console::emit_console_output(
-                                self.dev.step,
-                                self.dev.clock.now,
-                                chunk,
-                                obs,
-                            );
-                        }
-                        let status = if self.dev.fast_virtio {
-                            con.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        let con_pending = con.irq_pending();
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_CONSOLE,
-                            VIRTIO_CONSOLE_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        self.dev.virtio_console_pending = con_pending;
-                        None
-                    } else if (VIRTIO_RNG_MMIO_BASE..VIRTIO_RNG_MMIO_BASE + VIRTIO_RNG_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(rng) = self.virtio_rng.as_mut()
-                    {
-                        let val = read_le_u64(data) as u32;
-                        let outcome = rng.write_mmio(
-                            (addr - VIRTIO_RNG_MMIO_BASE) as u16,
-                            val,
-                            RAM_BASE,
-                            &mut self.dev.ram,
-                        )?;
-                        let status = if self.dev.fast_virtio {
-                            rng.take_interrupt_status()
-                        } else {
-                            0
-                        };
-                        if self.dev.dirty_log_enabled {
-                            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                        }
-                        self.deliver_virtio_irq(
-                            pv::VIRTIO_SLOT_RNG,
-                            VIRTIO_RNG_SPI_INTID,
-                            status,
-                            outcome.irq_level,
-                            false,
-                        )?;
-                        None
-                    } else {
-                        // Unmapped MMIO write: ignore.
-                        self.dev.step += 1;
-                        self.dev.drain_io(obs)?;
-                        Some(MMIO_PORT)
                     }
                 }
                 VcpuExit::MmioRead(addr, data) => {

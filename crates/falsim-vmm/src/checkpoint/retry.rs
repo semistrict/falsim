@@ -108,6 +108,7 @@ pub(super) struct RetryPoint {
     io: Option<falsim_trace::io_records::Encoder>,
     switches: Option<falsim_trace::switches::Encoder>,
     keyframe_dirty_pages: PageBitmap,
+    virtio_irq_pending: bool,
 }
 
 /// An interactive resume can start between two instructions, after a
@@ -358,6 +359,7 @@ impl Machine {
             io: self.dev.io.clone(),
             switches: self.dev.switches.clone(),
             keyframe_dirty_pages: self.dev.keyframe_dirty_pages.clone(),
+            virtio_irq_pending: self.dev.virtio_irq_pending,
         });
         Ok(())
     }
@@ -381,6 +383,7 @@ impl Machine {
         // The abandoned attempt's writes are undone, so they are not part
         // of the next keyframe's delta.
         self.dev.keyframe_dirty_pages = point.keyframe_dirty_pages.clone();
+        self.dev.virtio_irq_pending = point.virtio_irq_pending;
         self.checkpoints.retry = Some(point);
         Ok(true)
     }

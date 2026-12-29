@@ -83,6 +83,11 @@ impl Keyframe {
         self.devices.virtio = virtio;
     }
 
+    /// Guest physical address of `falsim_shared` if setup completed before capture.
+    pub fn shared_gpa(&self) -> Option<u64> {
+        self.devices.shared
+    }
+
     /// Returns a zeroed keyframe whose architecture-specific CPU state is valid
     /// for `state_differences` in unit tests.
     #[doc(hidden)]
@@ -1184,12 +1189,15 @@ impl Machine {
         self.dev.shared = d.shared;
         self.dev.net_rx_ring = None;
         self.dev.net_rx_slots = 0;
+        let mut trace_flags = 0u32;
         if let Some(shared) = self.dev.shared {
             if let Some(vs) = validated_shared {
                 self.dev.net_rx_ring = vs.net_rx_ring;
                 self.dev.net_rx_slots = vs.net_rx_slots;
+                trace_flags = vs.trace_flags;
             } else {
                 crate::pv::check_interface(self.dev.guest_interface(shared)?)?;
+                trace_flags = self.dev.guest_trace_flags(shared)?;
                 if self.config.net.is_some() {
                     let mut ring_b = [0u8; 8];
                     let mut slots_b = [0u8; 4];
@@ -1210,7 +1218,7 @@ impl Machine {
         self.dev.step = d.step;
         self.dev.stop = None;
         self.dev.idle = d.idle;
-        self.dev.refresh_negotiated_flags()?;
+        self.dev.apply_negotiated_flags(trace_flags);
         self.dev.net_rx_pending = false;
         self.dev.virtio_irq_pending = false;
         self.dev.tx_queue.clear();
