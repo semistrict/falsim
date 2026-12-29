@@ -430,6 +430,7 @@ class Cluster:
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
         clock: Optional[str] = None,
+        swcount: Optional[str] = None,
         cpu: Optional[str] = None,
         falsim_bin: Optional[str] = None,
         target: Optional[str] = None,
@@ -479,12 +480,15 @@ class Cluster:
                 if socket_path == "auto"
                 else (socket_path or os.environ.get("FALSIM_CLUSTER_SOCK"))
             )
-        explicit_server_opts = clock is not None or cpu is not None
+        explicit_server_opts = (
+            clock is not None or swcount is not None or cpu is not None
+        )
         self._grpc = AsyncGrpcClient(
             falsim_bin=falsim_bin,
             target=resolved_target,
             socket_path=resolved_socket,
             clock=clock or os.environ.get("FALSIM_CLOCK"),
+            swcount=swcount or os.environ.get("FALSIM_SWCOUNT"),
             cpu=cpu,
             strict_server_options=explicit_server_opts,
         )
@@ -2017,6 +2021,7 @@ class Cluster:
         keyframes: Optional[bool] = None,
         echo: bool = False,
         clock: Optional[str] = None,
+        swcount: Optional[str] = None,
         cpu: Optional[str] = None,
         falsim_bin: Optional[str] = None,
         target: Optional[str] = None,
@@ -2028,6 +2033,7 @@ class Cluster:
             keyframes=keyframes,
             echo=echo,
             clock=clock,
+            swcount=swcount,
             cpu=cpu,
             falsim_bin=falsim_bin,
             target=target,
@@ -2063,6 +2069,7 @@ class Cluster:
         keyframes: Optional[bool] = None,
         echo: bool = False,
         clock: Optional[str] = None,
+        swcount: Optional[str] = None,
         cpu: Optional[str] = None,
         falsim_bin: Optional[str] = None,
         target: Optional[str] = None,
@@ -2089,6 +2096,7 @@ class Cluster:
                     keyframes=keyframes,
                     echo=echo,
                     clock=clock,
+                    swcount=swcount,
                     cpu=cpu,
                     falsim_bin=falsim_bin,
                     target=effective_target,

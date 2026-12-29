@@ -149,6 +149,12 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         falsim_vmm::ClockSource::Branches(falsim_vmm::CounterEvent::Instructions) => {
             return Err(Unset("a clock that counts instructions".into()));
         }
+        falsim_vmm::ClockSource::Branches(
+            falsim_vmm::CounterEvent::SoftwareConditionalBranches,
+        ) => {
+            flag(&mut args, "swcount", "on".into());
+            "branches"
+        }
         falsim_vmm::ClockSource::Branches(_) => "branches",
     };
     flag(&mut args, "clock", clock.into());

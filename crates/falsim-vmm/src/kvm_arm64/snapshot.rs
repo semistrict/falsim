@@ -1218,6 +1218,8 @@ impl Machine {
         self.passing_breakpoint = false;
         self.watching_step = None;
         self.work_base = d.branches;
+        self.dev.swcount_buf = None;
+        self.dev.swcount_target_written = 0;
         let prev_dax = self
             .virtio_fs
             .as_ref()

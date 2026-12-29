@@ -945,6 +945,12 @@ fn event_attr(
             PERF_TYPE_HARDWARE,
             kind.map_or(0, |k| u64::from(k.type_) << 32) | PERF_COUNT_HW_INSTRUCTIONS,
         ),
+        CounterEvent::SoftwareConditionalBranches => {
+            bail!(
+                "software conditional branch counting is handled by falsim-swcount, \
+                 not the host PMU"
+            );
+        }
     })
 }
 

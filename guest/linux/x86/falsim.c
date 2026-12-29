@@ -80,6 +80,11 @@ bool falsim_arch_is_compat_syscall(void)
 	return in_ia32_syscall();
 }
 
+void falsim_arch_swcount_preempt(u64 pc)
+{
+	(void)pc;
+}
+
 static u32 __init falsim_detect(void)
 {
 	if (boot_cpu_data.cpuid_level < 0 ||

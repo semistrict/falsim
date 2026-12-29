@@ -36,6 +36,12 @@ const MKE2FS_BIN: &str = "/falsim/tools/mke2fs";
 /// initramfs and exposed at `/usr/lib/libvoidstar.so` inside image roots when
 /// the image does not ship its own.
 const LIBVOIDSTAR_SRC: &str = "/falsim/lib/libvoidstar.so";
+/// ARM64 software branch-counter rewriter bundled in the initramfs and staged
+/// into `/dev/.falsim-swcount` (shared across chroots) when `/dev/falsim-swcount`
+/// reports `SWCOUNT_FLAG_ACTIVE`.
+const SWCOUNT_DEVICE: &str = "/dev/falsim-swcount";
+const SWCOUNT_SRC: &str = "/falsim/tools/falsim-swcount";
+const SWCOUNT_DEV_BIN: &str = "/dev/.falsim-swcount";
 
 /// How long to wait for the image device, in virtual time. The nvdimm bus
 /// registers its devices from an async domain the kernel does not wait on
@@ -229,16 +235,45 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
+    let swcount_active = setup_swcount()?;
+
     if let Some(program) = &job.boot {
-        return boot(program, &job, root);
+        return boot(program, &job, root, swcount_active);
     }
     mark(&Mark::Start);
-    finish(&job, root)
+    finish(&job, root, swcount_active)
+}
+
+/// Checks `/dev/falsim-swcount` for `SWCOUNT_FLAG_ACTIVE` and, when enabled,
+/// copies the bundled static rewriter to `/dev/.falsim-swcount` so every chroot
+/// and child `execve` can reach it regardless of rootfs layout.
+fn setup_swcount() -> Result<bool> {
+    let Ok(bytes) = fs::read(SWCOUNT_DEVICE) else {
+        return Ok(false);
+    };
+    if bytes.len() < 32 {
+        return Ok(false);
+    }
+    let flags = u64::from_le_bytes([
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ]);
+    if (flags & 1) == 0 {
+        return Ok(false);
+    }
+    if !Path::new(SWCOUNT_SRC).exists() {
+        return Err(format!(
+            "software branch counting is enabled, but {SWCOUNT_SRC} is missing from the initramfs"
+        ));
+    }
+    fs::copy(SWCOUNT_SRC, SWCOUNT_DEV_BIN)
+        .map_err(|e| format!("staging {SWCOUNT_DEV_BIN}: {e}"))?;
+    chmod(SWCOUNT_DEV_BIN, 0o555)?;
+    Ok(true)
 }
 
 /// Runs the job to its end, then reports its outputs and its status.
-fn finish(job: &Job, root: &str) -> Result<()> {
-    let status = spawn_and_reap(job, root)?;
+fn finish(job: &Job, root: &str, swcount_active: bool) -> Result<()> {
+    let status = spawn_and_reap(job, root, swcount_active)?;
     if status == 0 {
         for output in &job.outputs {
             match nar_hash(&within(root, output)) {
@@ -262,7 +297,7 @@ fn finish(job: &Job, root: &str) -> Result<()> {
 /// booted program does not decide when the run ends, and the marks of the
 /// run are the same as without it. Returns only when `program` cannot
 /// start before the fork.
-fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
+fn boot(program: &str, job: &Job, root: &str, swcount_active: bool) -> Result<()> {
     // The booted program sees init's root, so the job must see it too.
     if root != "/" {
         return Err(format!(
@@ -325,7 +360,7 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
             // The orphans of the job come to the helper, not to PID 1.
             // SAFETY: prctl with integer arguments only.
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
-            if let Err(e) = finish(job, root) {
+            if let Err(e) = finish(job, root, swcount_active) {
                 eprintln!("falsim-init: {e}");
                 mark(&Mark::Exit { status: 127 << 8 });
             }
@@ -335,10 +370,24 @@ fn boot(program: &str, job: &Job, root: &str) -> Result<()> {
             // SAFETY: a file descriptor of this process.
             unsafe { libc::close(read_end) };
             mark(&Mark::Helper { pid: helper as u32 });
-            let argv = [program_c.as_ptr(), std::ptr::null()];
             let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-            // SAFETY: null-terminated arrays of valid strings.
-            unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            if swcount_active {
+                let swc_c = CString::new(SWCOUNT_DEV_BIN).map_err(|e| e.to_string())?;
+                let flag_c = CString::new("--exec").map_err(|e| e.to_string())?;
+                let argv = [
+                    swc_c.as_ptr(),
+                    flag_c.as_ptr(),
+                    program_c.as_ptr(),
+                    program_c.as_ptr(),
+                    std::ptr::null(),
+                ];
+                // SAFETY: null-terminated arrays of valid strings.
+                unsafe { libc::execve(swc_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            } else {
+                let argv = [program_c.as_ptr(), std::ptr::null()];
+                // SAFETY: null-terminated arrays of valid strings.
+                unsafe { libc::execve(program_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+            }
             let error = std::io::Error::last_os_error();
             eprintln!("falsim-init: executing {program}: {error}");
             // The host no longer accepts marks from PID 1, so the helper
@@ -643,7 +692,7 @@ fn default_libvoidstar(root: &Path, env: &[(String, String)]) -> Result<()> {
 
 /// Runs the job and reaps every process until its main process exits,
 /// then stops the rest. Returns the main process's wait status.
-fn spawn_and_reap(job: &Job, root: &str) -> Result<i32> {
+fn spawn_and_reap(job: &Job, root: &str, swcount_active: bool) -> Result<i32> {
     let program = resolve(job, root)?;
     let (stdout, stderr) = match job.output {
         Output::Plain => (open_device(STDOUT_DEVICE)?, open_device(STDERR_DEVICE)?),
@@ -653,10 +702,16 @@ fn spawn_and_reap(job: &Job, root: &str) -> Result<i32> {
         ),
     };
 
-    let mut cmd = Command::new(&program);
-    cmd.arg0(&job.argv[0])
-        .args(&job.argv[1..])
-        .env_clear()
+    let mut cmd = if swcount_active {
+        let mut c = Command::new(SWCOUNT_DEV_BIN);
+        c.arg("--exec").arg(&program).args(&job.argv);
+        c
+    } else {
+        let mut c = Command::new(&program);
+        c.arg0(&job.argv[0]).args(&job.argv[1..]);
+        c
+    };
+    cmd.env_clear()
         .envs(job.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(stdout)

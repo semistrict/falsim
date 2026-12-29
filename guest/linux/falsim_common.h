@@ -160,7 +160,12 @@ struct falsim_shared {
 	 */
 	u32 clock_stride;
 	u32 trace_flags;
-	u8 reserved_tail[PAGE_SIZE - 3672];
+	/*
+	 * Guest physical address of the 4 KiB falsim_swcount_page shared
+	 * between falsim-swcount (EL0) and the monitor (0 on x86/legacy).
+	 */
+	u64 swcount_buf;
+	u8 reserved_tail[PAGE_SIZE - 3680];
 };
 static_assert(sizeof(struct falsim_shared) == PAGE_SIZE);
 static_assert(offsetof(struct falsim_shared, io_lost) == 3288);
@@ -169,6 +174,7 @@ static_assert(offsetof(struct falsim_shared, syscall_cov_size) == 3656);
 static_assert(offsetof(struct falsim_shared, syscall_cov_arch) == 3660);
 static_assert(offsetof(struct falsim_shared, clock_stride) == 3664);
 static_assert(offsetof(struct falsim_shared, trace_flags) == 3668);
+static_assert(offsetof(struct falsim_shared, swcount_buf) == 3672);
 
 /*
  * Trace/exit fast-path capability and activation bits in `falsim_shared.trace_flags`:
@@ -179,8 +185,23 @@ static_assert(offsetof(struct falsim_shared, trace_flags) == 3668);
  */
 #define FALSIM_TRACE_FLAG_BUFFER_SWITCH		BIT(0)
 #define FALSIM_TRACE_FLAG_DEFERRED_IRQ		BIT(1)
+#define FALSIM_TRACE_FLAG_SWCOUNT		BIT(2)
 #define FALSIM_TRACE_CAP_BUFFER_SWITCH		BIT(16)
 #define FALSIM_TRACE_CAP_DEFERRED_IRQ		BIT(17)
+#define FALSIM_TRACE_CAP_SWCOUNT		BIT(18)
+
+/*
+ * Single-page memory shared between EL0 falsim-swcount and the Falsim VMM
+ * (mapped via /dev/falsim-swcount).
+ */
+struct falsim_swcount_page {
+	u64 retired_branches;	/* +0: monotonic branch count from EL0 */
+	u64 target_branches;	/* +8: monitor-armed preemption target */
+	u64 last_preempt_pc;	/* +16: guest user PC at exact preemption */
+	u64 flags;		/* +24: bit 0 = active */
+	u8 reserved[PAGE_SIZE - 32];
+};
+static_assert(sizeof(struct falsim_swcount_page) == PAGE_SIZE);
 
 /*
  * Presence-only syscall coverage shared-memory table.
@@ -268,6 +289,7 @@ void falsim_arch_yield(void);
 void falsim_arch_on_switch(struct task_struct *next);
 void falsim_arch_events_init(void);
 bool falsim_arch_is_compat_syscall(void);
+void falsim_arch_swcount_preempt(u64 pc);
 struct clock_event_device *falsim_arch_clockevent(void);
 
 #endif /* _FALSIM_COMMON_H */

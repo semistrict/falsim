@@ -49,6 +49,7 @@ const HVC_SETUP: u16 = pv::PORT_SETUP;
 const HVC_SERIAL: u16 = pv::PORT_COM1;
 const HVC_IRQ_ACK: u16 = pv::HVC_IRQ_ACK;
 const HVC_IRQ_POLL: u16 = pv::HVC_IRQ_POLL;
+const HVC_SWC_PREEMPT: u16 = pv::HVC_SWC_PREEMPT;
 
 /// Whether a run on this Apple Silicon host reserves the extras slot.
 pub fn extras_for(cpu: crate::CpuModel) -> Result<crate::Extras> {
@@ -126,10 +127,12 @@ impl Machine {
         if config.mem_bytes > MEM_MAX || config.mem_bytes < (64 << 20) {
             bail!("VM memory must be between 64 MiB and {} MiB", MEM_MAX >> 20);
         }
-        if matches!(config.clock, crate::ClockSource::Branches(_)) {
+        if matches!(config.clock, crate::ClockSource::Branches(ev) if ev != crate::CounterEvent::SoftwareConditionalBranches)
+        {
             bail!(
-                "branch-counter virtual time is not supported on macOS Hypervisor.framework; \
-                 use `--clock exits`"
+                "hardware branch-counter virtual time is not supported on macOS \
+                 Hypervisor.framework; use software branch counting (--swcount on/auto) or \
+                 `--clock exits`"
             );
         }
         crate::no_preempt::validate(config)?;
@@ -293,6 +296,12 @@ impl Machine {
                 clock_is_exits: config.clock == crate::ClockSource::Exits,
                 fast_cluster_exits: config.fast_cluster_exits,
                 deferred_irq: false,
+                swcount_enabled: config.clock
+                    == crate::ClockSource::Branches(
+                        crate::CounterEvent::SoftwareConditionalBranches,
+                    ),
+                swcount_buf: None,
+                swcount_target_written: 0,
                 poisoned: None,
             },
             _tlbi_trampoline: tlbi_trampoline,
@@ -855,6 +864,11 @@ impl Machine {
             if !self.vm.gic_enabled() {
                 self.vcpu.set_pending_irq(self.irq_pending)?;
             }
+            self.dev.swcount_arm_target(
+                self.work_base,
+                self.config.preemption == crate::Preemption::FixedV1,
+                until_ns,
+            )?;
             self.arm_single_step_if_needed()?;
 
             let exit = self.vcpu.run()?;
@@ -898,7 +912,7 @@ impl Machine {
                 let pc = self.vcpu.get_reg(sys::HV_REG_PC)?;
                 *profile.entry((port, pc)).or_default() += 1;
             }
-            self.after_step()?;
+            self.after_step(port == HVC_SWC_PREEMPT)?;
             self.dev.write_event(obs);
             if let Some(frame) = self.dev.tx_pending.take() {
                 self.dev.tx_queue.push_back((self.dev.clock.now, frame));
@@ -978,11 +992,13 @@ impl Machine {
                             .dev
                             .shared
                             .context("the VM read the clock before setup")?;
+                        self.dev.swcount_sync(&mut self.work_base)?;
                         let now = self.dev.clock.now;
                         self.dev
                             .ram_write(shared + pv::SHARED_NOW, &now.to_le_bytes())?;
                         self.vcpu.set_reg(sys::HV_REG_X0, now)?;
                     }
+                    HVC_SWC_PREEMPT => {}
                     HVC_SERIAL => {
                         obs.serial(self.dev.step, arg as u8);
                     }
@@ -1051,6 +1067,7 @@ impl Machine {
                         };
                         match port {
                             HVC_SERIAL => obs.serial(self.dev.step, arg as u8),
+                            HVC_SWC_PREEMPT => {}
                             HVC_EMIT
                     | HVC_NET_TX
                     | HVC_BLK_REQ
@@ -1073,6 +1090,7 @@ impl Machine {
                             .dev
                             .shared
                             .context("the VM read the clock before setup")?;
+                        self.dev.swcount_sync(&mut self.work_base)?;
                         let now = self.dev.clock.now;
                         self.dev
                             .ram_write(shared + pv::SHARED_NOW, &now.to_le_bytes())?;
@@ -1518,8 +1536,11 @@ impl Machine {
         self.vcpu.set_reg(sys::HV_REG_PC, pc.wrapping_add(4))
     }
 
-    fn after_step(&mut self) -> Result<()> {
-        self.dev.clock.tick();
+    fn after_step(&mut self, skip_quantum: bool) -> Result<()> {
+        if !skip_quantum {
+            self.dev.clock.tick();
+        }
+        self.dev.swcount_sync(&mut self.work_base)?;
         if let Some(shared) = self.dev.shared {
             let now = self.dev.clock.now.to_le_bytes();
             self.dev.ram_write(shared + pv::SHARED_NOW, &now)?;

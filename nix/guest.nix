@@ -159,6 +159,39 @@ let
     '';
   };
 
+  # Freestanding AArch64 shadow code-cache binary rewriter for deterministic
+  # software branch counting on ARM64 hosts without guest branch PMU.
+  # Built with staticPkgs.rustPlatform (matching falsim-init) so no extra
+  # Rust cross-toolchain is needed; trampolines save/restore q0-q31 under
+  # target_feature = "neon".
+  swcountSrc = lib.fileset.toSource {
+    root = ../crates/falsim-swcount;
+    fileset = lib.fileset.unions [
+      ../crates/falsim-swcount/Cargo.toml
+      ../crates/falsim-swcount/Cargo.lock
+      ../crates/falsim-swcount/.cargo/config.toml
+      ../crates/falsim-swcount/src
+    ];
+  };
+
+  swcountVersion = (lib.importTOML ../crates/falsim-swcount/Cargo.toml).package.version;
+
+  swcount =
+    if linuxPkgs.stdenv.hostPlatform.isAarch64 then
+      staticPkgs.rustPlatform.buildRustPackage {
+        pname = "falsim-swcount";
+        version = swcountVersion;
+        src = swcountSrc;
+        cargoLock.lockFile = ../crates/falsim-swcount/Cargo.lock;
+        nativeBuildInputs = [ pkgs.buildPackages.lld ];
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "${pkgs.buildPackages.lld}/bin/ld.lld";
+        buildFeatures = [ "linux-exec" ];
+        doCheck = false;
+        meta.mainProgram = "falsim-swcount";
+      }
+    else
+      null;
+
   # Host-runnable busybox for listing applets when cross-building initrd.
   hostBusybox =
     if pkgs.stdenv.buildPlatform == pkgs.stdenv.hostPlatform && pkgs.stdenv.hostPlatform.isLinux then
@@ -192,6 +225,9 @@ let
         mkdir -p root/falsim/tools/bin root/falsim/lib
         cp ${tools}/bin/busybox root/falsim/tools/busybox
         cp ${mke2fs}/bin/mke2fs root/falsim/tools/mke2fs
+        ${lib.optionalString (swcount != null) ''
+          cp ${swcount}/bin/falsim-swcount root/falsim/tools/falsim-swcount
+        ''}
         cp ${libvoidstar}/lib/libvoidstar.so root/falsim/lib/libvoidstar.so
         ln -s /falsim/lib/libvoidstar.so root/usr/lib/libvoidstar.so
         for applet in $(${hostBusybox}/bin/busybox --list); do
@@ -214,6 +250,7 @@ in
     init
     initrd
     libvoidstar
+    swcount
     clippy
     ;
 }

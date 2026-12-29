@@ -77,6 +77,7 @@ struct falsim_shared falsim_shared __aligned(PAGE_SIZE);
 static u8 falsim_buf[FALSIM_RECORD_MAX] __aligned(PAGE_SIZE);
 u8 falsim_io_buf[FALSIM_IO_BUF_SIZE] __aligned(PAGE_SIZE);
 struct falsim_syscall_cov falsim_syscall_cov __aligned(PAGE_SIZE);
+static struct falsim_swcount_page falsim_swcount_page __aligned(PAGE_SIZE);
 
 /* Set once the platform is initialized, and read where tracing is off. */
 bool falsim_running __ro_after_init;
@@ -114,8 +115,13 @@ void __init falsim_common_init_shared(void)
 	falsim_shared.trace_flags = FALSIM_TRACE_CAP_BUFFER_SWITCH
 #ifdef CONFIG_ARM64
 				  | FALSIM_TRACE_CAP_DEFERRED_IRQ
+				  | FALSIM_TRACE_CAP_SWCOUNT
 #endif
 				  ;
+#ifdef CONFIG_ARM64
+	falsim_swcount_page.target_branches = U64_MAX;
+	falsim_shared.swcount_buf = __pa_symbol(&falsim_swcount_page);
+#endif
 }
 
 enum falsim_io_kind {
@@ -2823,12 +2829,55 @@ static const struct file_operations falsim_mark_fops = {
 	.write	= falsim_mark_write,
 };
 
+static ssize_t falsim_swcount_read(struct file *file, char __user *buf,
+				   size_t count, loff_t *ppos)
+{
+	u64 header[4];
+
+	header[0] = READ_ONCE(falsim_swcount_page.retired_branches);
+	header[1] = READ_ONCE(falsim_swcount_page.target_branches);
+	header[2] = READ_ONCE(falsim_swcount_page.last_preempt_pc);
+	header[3] = READ_ONCE(falsim_swcount_page.flags);
+	return simple_read_from_buffer(buf, count, ppos, header, sizeof(header));
+}
+
+static ssize_t falsim_swcount_write(struct file *file, const char __user *buf,
+				    size_t count, loff_t *ppos)
+{
+	u64 pc = 0;
+
+	if (count >= sizeof(pc) && copy_from_user(&pc, buf, sizeof(pc)))
+		return -EFAULT;
+	falsim_arch_swcount_preempt(pc);
+	return count;
+}
+
+static int falsim_swcount_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	if (vma->vm_pgoff != 0 || (vma->vm_end - vma->vm_start) > PAGE_SIZE)
+		return -EINVAL;
+	return remap_pfn_range(vma, vma->vm_start,
+			       PFN_DOWN(__pa_symbol(&falsim_swcount_page)),
+			       vma->vm_end - vma->vm_start,
+			       vma->vm_page_prot);
+}
+
+static const struct file_operations falsim_swcount_fops = {
+	.owner		= THIS_MODULE,
+	.read		= falsim_swcount_read,
+	.write		= falsim_swcount_write,
+	.mmap		= falsim_swcount_mmap,
+	.llseek		= noop_llseek,
+};
+
 static struct miscdevice falsim_devices[] = {
 	{ MISC_DYNAMIC_MINOR, "falsim-stdout", &falsim_stdout_fops,
 	  .mode = 0666 },
 	{ MISC_DYNAMIC_MINOR, "falsim-stderr", &falsim_stderr_fops,
 	  .mode = 0666 },
 	{ MISC_DYNAMIC_MINOR, "falsim", &falsim_mark_fops, .mode = 0666 },
+	{ MISC_DYNAMIC_MINOR, "falsim-swcount", &falsim_swcount_fops,
+	  .mode = 0666 },
 	{ MISC_DYNAMIC_MINOR, "sysgenid", &falsim_sysgenid_fops, .mode = 0444 },
 };
 

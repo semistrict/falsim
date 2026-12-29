@@ -66,6 +66,9 @@ pub enum CounterEvent {
     IntelRetiredConditionalBranches,
     /// Retired instructions, which some microarchitectures overcount.
     Instructions,
+    /// Guest user-space conditional branches counted by `falsim-swcount`
+    /// dynamic binary rewriting (used on ARM64 hosts without guest-only PMU).
+    SoftwareConditionalBranches,
 }
 
 /// Where the monitor may interrupt the guest.
@@ -133,5 +136,24 @@ mod tests {
             assert_eq!(serde_json::to_string(&model).unwrap(), name);
             assert_eq!(serde_json::from_str::<CpuModel>(name).unwrap(), model);
         }
+    }
+
+    #[test]
+    fn counter_event_software_conditional_branches_round_trips() {
+        let ev = CounterEvent::SoftwareConditionalBranches;
+        let encoded = serde_json::to_string(&ev).unwrap();
+        assert_eq!(encoded, r#""software_conditional_branches""#);
+        assert_eq!(serde_json::from_str::<CounterEvent>(&encoded).unwrap(), ev);
+
+        let clock = ClockSource::Branches(ev);
+        let clock_encoded = serde_json::to_string(&clock).unwrap();
+        assert_eq!(
+            clock_encoded,
+            r#"{"branches":"software_conditional_branches"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ClockSource>(&clock_encoded).unwrap(),
+            clock
+        );
     }
 }
