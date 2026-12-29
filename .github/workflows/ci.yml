@@ -457,9 +457,11 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Build and test TypeScript SDK
+      - name: Build, lint, format-check, and test TypeScript SDK
         run: |
           pnpm run build:sdk
+          pnpm run fmt:check
+          pnpm run lint
           pnpm run typecheck:sdk
           pnpm run test:sdk
           for f in examples/cluster/*/compose.yaml; do

@@ -21,18 +21,19 @@ const OPS = 600;
 
 function buildQuorumPackage(build: string): string {
   const attr = build === "plain" ? "quorum-plain" : "quorum";
-  const out = execFileSync(
-    "nix",
-    ["build", "--no-link", "--print-out-paths", `.#${attr}`],
-    { cwd: REPO_ROOT, encoding: "utf8" },
-  );
+  const out = execFileSync("nix", ["build", "--no-link", "--print-out-paths", `.#${attr}`], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
   return out.trim().split(/\r?\n/).at(-1)!;
 }
 
 export default defineWorkload((args) => {
   const bug = typeof args.flags.bug === "string" ? args.flags.bug : "lease";
   if (!BUGS.has(bug)) {
-    throw new Error(`unknown --bug ${JSON.stringify(bug)} (expected: ${Array.from(BUGS).join(", ")})`);
+    throw new Error(
+      `unknown --bug ${JSON.stringify(bug)} (expected: ${Array.from(BUGS).join(", ")})`,
+    );
   }
   const build = typeof args.flags.build === "string" ? args.flags.build : "sancov";
   if (build !== "sancov" && build !== "plain") {

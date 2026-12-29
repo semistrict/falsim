@@ -40,9 +40,7 @@ export function resolveHotbedUrl(explicit?: string | null): string {
       : (process.env[ENV_HOTBED_URL] ?? "");
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed) {
-    throw new ClusterError(
-      `${ENV_HOTBED_URL} is not set (required when using backend='hotbed')`,
-    );
+    throw new ClusterError(`${ENV_HOTBED_URL} is not set (required when using backend='hotbed')`);
   }
   return trimmed;
 }
@@ -102,9 +100,7 @@ export function extractProbeSitesFromElf(filePath: PathInput): string[] {
     const sec = section(i);
     if (sec.nameOff >= strtab.length) continue;
     const nul = strtab.indexOf(0, sec.nameOff);
-    const secName = strtab
-      .subarray(sec.nameOff, nul === -1 ? strtab.length : nul)
-      .toString("utf8");
+    const secName = strtab.subarray(sec.nameOff, nul === -1 ? strtab.length : nul).toString("utf8");
     if (secName !== "falsim_sites") continue;
 
     const secData = span(sec.off, sec.size);
@@ -162,10 +158,7 @@ function writeBytesAtomic(dest: PathInput, payload: Uint8Array): string {
   const destPath = toPathString(dest);
   const dir = path.dirname(destPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(destPath)}.${process.pid}.${Date.now()}.tmp`,
-  );
+  const tmpPath = path.join(dir, `.${path.basename(destPath)}.${process.pid}.${Date.now()}.tmp`);
   try {
     const fd = fs.openSync(tmpPath, "w");
     try {
@@ -354,10 +347,7 @@ export class HotbedBackend {
       }
     }
     if (opts.reportOut !== undefined) {
-      writeBytesAtomic(
-        opts.reportOut,
-        Buffer.from(`${JSON.stringify(report, null, 2)}\n`, "utf8"),
-      );
+      writeBytesAtomic(opts.reportOut, Buffer.from(`${JSON.stringify(report, null, 2)}\n`, "utf8"));
     }
     return report;
   }
@@ -380,11 +370,7 @@ export class HotbedBackend {
       options: { ...options },
       override: overridePayload,
     };
-    const { report } = await this.postNdjsonStream(
-      "/run",
-      requestPayload,
-      opts.onProgress,
-    );
+    const { report } = await this.postNdjsonStream("/run", requestPayload, opts.onProgress);
     return report;
   }
 }

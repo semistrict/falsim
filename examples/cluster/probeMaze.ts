@@ -12,10 +12,7 @@ import { defineWorkload } from "falsim";
 import compose from "./probe_maze/compose.yaml";
 
 export default defineWorkload((args) => {
-  const depth =
-    typeof args.flags.depth === "string"
-      ? Number.parseInt(args.flags.depth, 10)
-      : 12;
+  const depth = typeof args.flags.depth === "string" ? Number.parseInt(args.flags.depth, 10) : 12;
 
   return {
     compose,

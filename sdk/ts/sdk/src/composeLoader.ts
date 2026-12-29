@@ -7,7 +7,7 @@
 import * as nodeModule from "node:module";
 import { fileURLToPath } from "node:url";
 
-import { parseComposeFileMetadata } from "./compose-codegen.js";
+import { parseComposeFileMetadata } from "./composeCodegen.js";
 import { ClusterError } from "./types.js";
 
 let registered = false;

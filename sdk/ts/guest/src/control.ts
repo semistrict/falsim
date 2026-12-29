@@ -137,16 +137,14 @@ async function httpRequest(
 
     if (timeoutMs !== null && timeoutMs > 0) {
       timer = setTimeout(() => {
-        finish(new GuestError(`request ${method} ${baseUrl}${reqPath} timed out after ${timeoutMs}ms`));
+        finish(
+          new GuestError(`request ${method} ${baseUrl}${reqPath} timed out after ${timeoutMs}ms`),
+        );
       }, timeoutMs);
     }
 
     socket.on("connect", () => {
-      const headers = [
-        `${method} ${target} HTTP/1.1`,
-        `Host: ${host}`,
-        "Connection: close",
-      ];
+      const headers = [`${method} ${target} HTTP/1.1`, `Host: ${host}`, "Connection: close"];
       if (body.length > 0) {
         headers.push(`Content-Type: ${contentType}`);
         headers.push(`Content-Length: ${body.length}`);

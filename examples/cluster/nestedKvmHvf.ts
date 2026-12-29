@@ -25,8 +25,7 @@ export default defineWorkload({
   seed: 42,
   epoch: 1700000000,
   keyframes: true,
-  falsimBin:
-    process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
+  falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
   node: defineNode({
     name: "n1",
     role: "driver",
@@ -49,7 +48,10 @@ export default defineWorkload({
     await node.waitExit({ timeout: "30s" });
     const out2 = await node.logs();
 
-    assert.ok(out1.some((line) => line.includes("L2_DONE_OK")), out1.slice(-10).join("\n"));
+    assert.ok(
+      out1.some((line) => line.includes("L2_DONE_OK")),
+      out1.slice(-10).join("\n"),
+    );
     assert.deepEqual(out1, out2, "mid-L2 snapshot/restore output mismatch");
 
     const run = await sim.finish({ verdict: "passed" });

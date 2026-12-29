@@ -372,7 +372,10 @@ services:
   test("codegenComposeFile writes atomically and supports --check", () => {
     const dir = makeTempDir("falsim-codegen-");
     const composePath = path.join(dir, "compose.yaml");
-    fs.writeFileSync(composePath, "services:\n  web:\n    image: nginx:alpine\n    ports: ['80']\n");
+    fs.writeFileSync(
+      composePath,
+      "services:\n  web:\n    image: nginx:alpine\n    ports: ['80']\n",
+    );
 
     const first = codegenComposeFile(composePath);
     assert.equal(first.changed, true);

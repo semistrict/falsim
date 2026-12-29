@@ -82,7 +82,19 @@ function resolveProtoPath(explicit?: string): string {
     path.resolve(here, "..", "proto", "falsim", "cluster", "v1", "cluster.proto"),
     path.resolve(here, "..", "..", "proto", "falsim", "cluster", "v1", "cluster.proto"),
     path.resolve(here, "..", "..", "..", "..", "proto", "falsim", "cluster", "v1", "cluster.proto"),
-    path.resolve(here, "..", "..", "..", "..", "..", "proto", "falsim", "cluster", "v1", "cluster.proto"),
+    path.resolve(
+      here,
+      "..",
+      "..",
+      "..",
+      "..",
+      "..",
+      "proto",
+      "falsim",
+      "cluster",
+      "v1",
+      "cluster.proto",
+    ),
     path.resolve(process.cwd(), "proto", "falsim", "cluster", "v1", "cluster.proto"),
   ];
   for (const candidate of candidates) {
@@ -418,8 +430,7 @@ export class TunnelWriter {
 
   async drain(): Promise<void> {
     if (this.pending.length === 0) return;
-    const payload =
-      this.pending.length === 1 ? this.pending[0] : Buffer.concat(this.pending);
+    const payload = this.pending.length === 1 ? this.pending[0] : Buffer.concat(this.pending);
     this.pending = [];
     await new Promise<void>((resolve, reject) => {
       const ok = this.stream.write({ data: payload }, (err?: Error | null) => {
@@ -465,8 +476,7 @@ export class TunnelWriter {
     this.closed = true;
     try {
       if (this.pending.length > 0) {
-        const payload =
-          this.pending.length === 1 ? this.pending[0] : Buffer.concat(this.pending);
+        const payload = this.pending.length === 1 ? this.pending[0] : Buffer.concat(this.pending);
         this.pending = [];
         this.stream.write({ data: payload });
       }
@@ -573,13 +583,7 @@ export class AsyncGrpcClient {
     if (this.client) return this.client;
 
     let endpoint = this.target;
-    if (
-      endpoint === null &&
-      this.autoSocket &&
-      !this.clock &&
-      !this.swcount &&
-      !this.cpu
-    ) {
+    if (endpoint === null && this.autoSocket && !this.clock && !this.swcount && !this.cpu) {
       const discovered = await discoverAppSocket();
       if (discovered) {
         endpoint = discovered.startsWith("unix:")

@@ -16,11 +16,7 @@ import {
   durationToUs,
   type Duration,
 } from "./duration.js";
-import {
-  AsyncGrpcClient,
-  type TunnelReader,
-  type TunnelWriter,
-} from "./grpc-client.js";
+import { AsyncGrpcClient, type TunnelReader, type TunnelWriter } from "./grpcClient.js";
 import * as hid from "./hid.js";
 import {
   HotbedBackend,
@@ -457,8 +453,7 @@ export class ClusterInspection<TNodeName extends string = string> {
 
   constructor(opts: ClusterInspectionOptions<TNodeName>) {
     this.specs = (opts.forward ?? []).map((f) => normalizeForwardSpec(f));
-    this.atMsReq =
-      opts.at !== undefined ? durationToMs(opts.at) : Math.trunc(opts.atMs ?? 0);
+    this.atMsReq = opts.at !== undefined ? durationToMs(opts.at) : Math.trunc(opts.atMs ?? 0);
     this.bind = opts.bind ?? "127.0.0.1";
     this.keepAlive = Boolean(opts.keepAlive ?? false);
     this.ownsClient = !opts.grpcClient;
@@ -542,12 +537,7 @@ export class ClusterInspection<TNodeName extends string = string> {
     guestPort: number,
     opts: { host?: string; port?: number; scheme?: string } = {},
   ): LocalTcpProxy {
-    return new LocalTcpProxy(
-      this as unknown as ClusterInspection<string>,
-      node,
-      guestPort,
-      opts,
-    );
+    return new LocalTcpProxy(this as unknown as ClusterInspection<string>, node, guestPort, opts);
   }
 
   async close(): Promise<void> {
@@ -716,10 +706,7 @@ export interface NetworkController<TNodeName extends string = string> {
     opts?: { symmetric?: boolean },
   ): Promise<PartitionResult>;
   partitionZone(zone: string, opts?: { symmetric?: boolean }): Promise<PartitionResult>;
-  heal(
-    a?: Iterable<TNodeName> | null,
-    b?: Iterable<TNodeName> | null,
-  ): Promise<ClusterTimeResult>;
+  heal(a?: Iterable<TNodeName> | null, b?: Iterable<TNodeName> | null): Promise<ClusterTimeResult>;
   setLink(src: TNodeName, dst: TNodeName, opts?: LinkOptions): Promise<ClusterTimeResult>;
   clogLink(
     src: TNodeName,
@@ -879,9 +866,7 @@ export class Cluster<TNodeName extends string = string> {
 
   constructor(nameOrOptions: string | ClusterOptions = "cluster", maybeOpts?: ClusterOptions) {
     const opts: ClusterOptions =
-      typeof nameOrOptions === "string"
-        ? { ...(maybeOpts ?? {}), name: nameOrOptions }
-        : nameOrOptions;
+      typeof nameOrOptions === "string" ? { ...maybeOpts, name: nameOrOptions } : nameOrOptions;
 
     this.name = opts.name ?? "cluster";
     this.networkConfig = {
@@ -908,11 +893,8 @@ export class Cluster<TNodeName extends string = string> {
     this.cores = opts.cores ?? 1;
     this.stopWhen = opts.stopWhen ?? "driver";
     this.maxVirtualMs =
-      opts.maxVirtual !== undefined
-        ? durationToMs(opts.maxVirtual)
-        : (opts.maxVirtualMs ?? 60_000);
-    this.sliceUs =
-      opts.slice !== undefined ? durationToUs(opts.slice) : opts.sliceUs;
+      opts.maxVirtual !== undefined ? durationToMs(opts.maxVirtual) : (opts.maxVirtualMs ?? 60_000);
+    this.sliceUs = opts.slice !== undefined ? durationToUs(opts.slice) : opts.sliceUs;
     this.packages = opts.packages ? [...opts.packages] : [];
     this.seed = opts.seed;
     this.schedule = opts.schedule;
@@ -926,9 +908,7 @@ export class Cluster<TNodeName extends string = string> {
     this.keyframes = opts.keyframes;
     this.echo = Boolean(opts.echo ?? false);
     this.wallTimeoutMs =
-      opts.wallTimeout !== undefined
-        ? durationToMs(opts.wallTimeout)
-        : opts.wallTimeoutMs;
+      opts.wallTimeout !== undefined ? durationToMs(opts.wallTimeout) : opts.wallTimeoutMs;
 
     const resolvedTarget = opts.dedicated
       ? undefined
@@ -986,9 +966,7 @@ export class Cluster<TNodeName extends string = string> {
           durationMs: rec.durationMs,
           durationUs: rec.durationUs,
           durationNs:
-            rec.duration !== undefined
-              ? durationToNs(rec.duration, "ms")
-              : rec.durationNs,
+            rec.duration !== undefined ? durationToNs(rec.duration, "ms") : rec.durationNs,
           bidirectional: rec.bidirectional,
         });
       },
@@ -1019,9 +997,7 @@ export class Cluster<TNodeName extends string = string> {
           durationMs: rec.durationMs,
           durationUs: rec.durationUs,
           durationNs:
-            rec.duration !== undefined
-              ? durationToNs(rec.duration, "ms")
-              : rec.durationNs,
+            rec.duration !== undefined ? durationToNs(rec.duration, "ms") : rec.durationNs,
           mode: rec.mode,
         });
       },
@@ -1047,8 +1023,7 @@ export class Cluster<TNodeName extends string = string> {
                 : durationToMs(o.wallTimeout)
               : o.wallTimeoutMs,
         }),
-      barrier: (name, o = {}) =>
-        this.waitFor.signal(name, { ...o, barrier: true }),
+      barrier: (name, o = {}) => this.waitFor.signal(name, { ...o, barrier: true }),
       allSignals: (name, nodesOrCount, o = {}) =>
         this.collectMultiSignal(name, nodesOrCount, false, o),
       allBarriers: (name, nodesOrCount, o = {}) =>
@@ -1116,10 +1091,8 @@ export class Cluster<TNodeName extends string = string> {
     barrier: boolean,
     opts: WaitTimeoutOptions & { fromStart?: boolean },
   ): Promise<Record<string, SignalEvent>> {
-    const targetNodes =
-      typeof nodesOrCount === "number" ? null : new Set<string>(nodesOrCount);
-    const targetCount =
-      typeof nodesOrCount === "number" ? nodesOrCount : targetNodes!.size;
+    const targetNodes = typeof nodesOrCount === "number" ? null : new Set<string>(nodesOrCount);
+    const targetCount = typeof nodesOrCount === "number" ? nodesOrCount : targetNodes!.size;
     const seen: Record<string, SignalEvent> = {};
     while (Object.keys(seen).length < targetCount) {
       const remaining = targetNodes
@@ -1191,9 +1164,7 @@ export class Cluster<TNodeName extends string = string> {
         trimmed.startsWith("oci-dir:") ||
         trimmed.startsWith("docker-daemon:")
       ) {
-        throw new RangeError(
-          "addNode cannot combine build with a local OCI prefix in image",
-        );
+        throw new RangeError("addNode cannot combine build with a local OCI prefix in image");
       }
     }
 
@@ -1243,8 +1214,7 @@ export class Cluster<TNodeName extends string = string> {
     const clockSkewMs = opts.clock?.skewMs ?? opts.clockSkewMs ?? 0;
     const clockDriftPpm = opts.clock?.driftPpm ?? opts.clockDriftPpm ?? 0;
 
-    const displayEnabled =
-      typeof opts.display === "object" ? true : Boolean(opts.display ?? false);
+    const displayEnabled = typeof opts.display === "object" ? true : Boolean(opts.display ?? false);
     const displayWidth =
       typeof opts.display === "object"
         ? (opts.display.width ?? opts.displayWidth)
@@ -1575,7 +1545,8 @@ export class Cluster<TNodeName extends string = string> {
     };
     if (opts.branches !== undefined) options.branches = Math.trunc(opts.branches);
     if (timeBudgetMs !== undefined) options.time_budget_ms = Math.trunc(timeBudgetMs);
-    if (opts.warmUntilSignal !== undefined) options.warm_until_signal = String(opts.warmUntilSignal);
+    if (opts.warmUntilSignal !== undefined)
+      options.warm_until_signal = String(opts.warmUntilSignal);
     if (opts.jobs !== undefined) options.jobs = Math.trunc(opts.jobs);
     if (opts.epoch !== undefined) options.epoch = Math.trunc(opts.epoch);
     else if (this.epoch !== undefined) options.epoch = Math.trunc(this.epoch);
@@ -1688,16 +1659,13 @@ export class Cluster<TNodeName extends string = string> {
       stagedNodes.push(node);
     }
 
-    const stagedName =
-      typeof spec.name === "string" && spec.name.trim() ? spec.name : this.name;
+    const stagedName = typeof spec.name === "string" && spec.name.trim() ? spec.name : this.name;
     const stagedMemMib =
       spec.mem_mib !== undefined && spec.mem_mib !== null
         ? Math.trunc(Number(spec.mem_mib))
         : this.memMib;
     const stagedCores =
-      spec.cores !== undefined && spec.cores !== null
-        ? Math.trunc(Number(spec.cores))
-        : this.cores;
+      spec.cores !== undefined && spec.cores !== null ? Math.trunc(Number(spec.cores)) : this.cores;
     const stagedStopWhen =
       spec.stop_when !== undefined && spec.stop_when !== null
         ? String(spec.stop_when)
@@ -1940,9 +1908,7 @@ export class Cluster<TNodeName extends string = string> {
       const extras: string[] = [];
       const bars = (res.waiting_barriers as Array<Record<string, unknown>>) ?? [];
       if (bars.length > 0) {
-        extras.push(
-          `parked barriers: ${bars.map((b) => `${b.node}:${b.name}`).join(", ")}`,
-        );
+        extras.push(`parked barriers: ${bars.map((b) => `${b.node}:${b.name}`).join(", ")}`);
       }
       const unconsumed = (res.unconsumed_signals as Array<Record<string, unknown>>) ?? [];
       if (unconsumed.length > 0) {
@@ -2399,9 +2365,7 @@ export class Cluster<TNodeName extends string = string> {
     return (res.nodes as Record<string, unknown>) ?? {};
   }
 
-  async nodesIn(
-    opts: { zone?: string; rack?: string; dc?: string } = {},
-  ): Promise<TNodeName[]> {
+  async nodesIn(opts: { zone?: string; rack?: string; dc?: string } = {}): Promise<TNodeName[]> {
     const info = this.started
       ? (((await this.status()).nodes as Array<Record<string, unknown>>) ?? [])
       : this.nodesList;
@@ -2415,10 +2379,7 @@ export class Cluster<TNodeName extends string = string> {
     return out;
   }
 
-  async partitionZone(
-    zone: string,
-    opts: { symmetric?: boolean } = {},
-  ): Promise<PartitionResult> {
+  async partitionZone(zone: string, opts: { symmetric?: boolean } = {}): Promise<PartitionResult> {
     const members = await this.nodesIn({ zone });
     if (members.length === 0) {
       throw new ClusterError(`no nodes in zone ${JSON.stringify(zone)}`);
@@ -2466,10 +2427,7 @@ export class Cluster<TNodeName extends string = string> {
     return out;
   }
 
-  async sendInput(
-    node: TNodeName,
-    data: string | Uint8Array | Buffer,
-  ): Promise<ClusterTimeResult> {
+  async sendInput(node: TNodeName, data: string | Uint8Array | Buffer): Promise<ClusterTimeResult> {
     const raw =
       typeof data === "string"
         ? Buffer.from(data, "utf8")
@@ -2486,10 +2444,7 @@ export class Cluster<TNodeName extends string = string> {
     };
   }
 
-  async sendHid(
-    node: TNodeName,
-    events: readonly hid.HidEventTuple[],
-  ): Promise<ClusterTimeResult> {
+  async sendHid(node: TNodeName, events: readonly hid.HidEventTuple[]): Promise<ClusterTimeResult> {
     const msgs = events.map(([t, c, v]) => ({
       event_type: Math.trunc(t),
       code: Math.trunc(c),
@@ -2560,11 +2515,7 @@ export class Cluster<TNodeName extends string = string> {
     ]);
   }
 
-  async typeText(
-    node: TNodeName,
-    text: string,
-    opts: { delayMs?: number } = {},
-  ): Promise<void> {
+  async typeText(node: TNodeName, text: string, opts: { delayMs?: number } = {}): Promise<void> {
     const delayMs = opts.delayMs ?? 15;
     for (const ch of text) {
       const [press, release] = hid.charPressRelease(ch);
@@ -2657,9 +2608,7 @@ export class Cluster<TNodeName extends string = string> {
     if (resolved !== undefined) req.cluster = resolved;
     const resp = await this.grpc.invoke<Record<string, unknown>>("Cat", req);
     if (!resp.found) {
-      throw new GuestFileNotFoundError(
-        String(resp.error || `${node}:${guestPath} not found`),
-      );
+      throw new GuestFileNotFoundError(String(resp.error || `${node}:${guestPath} not found`));
     }
     const content = resp.content;
     if (Buffer.isBuffer(content)) return content;
@@ -2692,9 +2641,7 @@ export class Cluster<TNodeName extends string = string> {
     if (resolved !== undefined) req.cluster = resolved;
     const resp = await this.grpc.invoke<Record<string, unknown>>("Cat", req);
     if (!resp.found) {
-      throw new GuestFileNotFoundError(
-        String(resp.error || `${node}:${guestPath} not found`),
-      );
+      throw new GuestFileNotFoundError(String(resp.error || `${node}:${guestPath} not found`));
     }
     return {
       found: true,
@@ -2715,9 +2662,7 @@ export class Cluster<TNodeName extends string = string> {
     if (resolved !== undefined) req.cluster = resolved;
     const res = await this.grpc.invokeJson<Record<string, unknown>>("Files", req);
     if (!res.found) {
-      throw new GuestFileNotFoundError(
-        String(res.error || `${node}:${guestPath} not found`),
-      );
+      throw new GuestFileNotFoundError(String(res.error || `${node}:${guestPath} not found`));
     }
     return (res.entries as Array<Record<string, unknown>>) ?? [];
   }
@@ -2886,10 +2831,7 @@ export class Cluster<TNodeName extends string = string> {
     if (effectiveBackend === "hotbed") {
       const specDict =
         specPath !== undefined && specPath !== null
-          ? (JSON.parse(fs.readFileSync(toPathString(specPath), "utf8")) as Record<
-              string,
-              unknown
-            >)
+          ? (JSON.parse(fs.readFileSync(toPathString(specPath), "utf8")) as Record<string, unknown>)
           : this.toSpec({
               memMib: opts.memMib,
               cores: opts.cores,
@@ -2951,9 +2893,7 @@ export class Cluster<TNodeName extends string = string> {
       throw new RangeError("pull requires specPath or at least one image reference");
     }
     const req: Record<string, unknown> = {
-      images: (opts.images ?? []).map((img) =>
-        normalizeOciImageRef(img, this.grpc.isLocalTarget),
-      ),
+      images: (opts.images ?? []).map((img) => normalizeOciImageRef(img, this.grpc.isLocalTarget)),
     };
     if (opts.specPath !== undefined) {
       req.spec_path = this.hostPath(opts.specPath);
@@ -2988,9 +2928,7 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   async remove(...clusters: string[]): Promise<string[]> {
-    const resolved = clusters.map((c) =>
-      resolveLocalClusterSelector(c, this.grpc.isLocalTarget),
-    );
+    const resolved = clusters.map((c) => resolveLocalClusterSelector(c, this.grpc.isLocalTarget));
     const resp = await this.grpc.invoke<Record<string, unknown>>("RemoveClusters", {
       clusters: resolved,
     });
@@ -3133,8 +3071,7 @@ export class Cluster<TNodeName extends string = string> {
       target?: string;
     } = {},
   ): Promise<Array<[TItem, TResult]>> {
-    const workers =
-      opts.maxWorkers ?? Math.max(1, Math.min(items.length, os.cpus().length || 1));
+    const workers = opts.maxWorkers ?? Math.max(1, Math.min(items.length, os.cpus().length || 1));
     const effectiveTarget = opts.target ?? process.env.FALSIM_GRPC_TARGET;
     let useDedicated = true;
     if (effectiveTarget) {
@@ -3266,9 +3203,7 @@ export class Cluster<TNodeName extends string = string> {
     let nodesList: string[] | undefined;
     if (opts.sancovNodes !== undefined) {
       if (typeof opts.sancovNodes === "string") {
-        throw new ClusterError(
-          "sancovNodes must be an array of node names, not a single string",
-        );
+        throw new ClusterError("sancovNodes must be an array of node names, not a single string");
       }
       nodesList = opts.sancovNodes.map(String);
       if (sancov !== "all") {
@@ -3307,19 +3242,15 @@ export class Cluster<TNodeName extends string = string> {
         );
       }
       const hb = new HotbedBackend(opts.hotbedUrl ?? this.hotbedUrl);
-      return hb.explore(
-        specDict,
-        reqPayload.options as Record<string, unknown>,
-        {
-          knownProbes: reqPayload.known_probes as string[],
-          shards: reqPayload.shards as number,
-          override: reqPayload.override as HotbedOverride,
-          reportOut: opts.reportOut,
-          reportHtml: opts.reportHtml,
-          reproOut: opts.reproOut ?? opts.minimizeOut,
-          onProgress: opts.onProgress,
-        },
-      );
+      return hb.explore(specDict, reqPayload.options as Record<string, unknown>, {
+        knownProbes: reqPayload.known_probes as string[],
+        shards: reqPayload.shards as number,
+        override: reqPayload.override as HotbedOverride,
+        reportOut: opts.reportOut,
+        reportHtml: opts.reportHtml,
+        reproOut: opts.reproOut ?? opts.minimizeOut,
+        onProgress: opts.onProgress,
+      });
     }
 
     const warmMs = opts.warm !== undefined ? durationToMs(opts.warm) : (opts.warmMs ?? 50);
@@ -3479,9 +3410,7 @@ export class Cluster<TNodeName extends string = string> {
     return this.grpc.invokeJson("MinimizeReproducer", req);
   }
 
-  async finish(
-    opts: { verdict?: string; reason?: string } = {},
-  ): Promise<Record<string, unknown>> {
+  async finish(opts: { verdict?: string; reason?: string } = {}): Promise<Record<string, unknown>> {
     if (this.finished && this.result !== null) {
       return this.result;
     }
@@ -3531,17 +3460,14 @@ export function createRunsClient(opts: ClusterOptions = {}) {
     show: (cluster?: string) => withClient((c) => c.show(cluster)),
     remove: (...clusters: string[]) => withClient((c) => c.remove(...clusters)),
     prune: (o?: Parameters<Cluster["prune"]>[0]) => withClient((c) => c.prune(o)),
-    replay: (cluster: string, o?: { machine?: string }) =>
-      withClient((c) => c.replay(cluster, o)),
+    replay: (cluster: string, o?: { machine?: string }) => withClient((c) => c.replay(cluster, o)),
     fork: (cluster: string, at: Duration, o?: Omit<Parameters<Cluster["fork"]>[1], "cluster">) =>
       withClient((c) => c.fork(at, { ...o, cluster })),
     pull: (o: Parameters<Cluster["pull"]>[0]) => withClient((c) => c.pull(o)),
     fromCompose: (composePath: PathInput, o?: { output?: PathInput }) =>
       withClient((c) => c.fromCompose(composePath, o)),
-    mergeReports: (
-      reportPaths: readonly PathInput[],
-      o?: Parameters<Cluster["mergeReports"]>[1],
-    ) => withClient((c) => c.mergeReports(reportPaths, o)),
+    mergeReports: (reportPaths: readonly PathInput[], o?: Parameters<Cluster["mergeReports"]>[1]) =>
+      withClient((c) => c.mergeReports(reportPaths, o)),
     replayReproducer: (reproPath: PathInput, o?: Parameters<Cluster["replayReproducer"]>[1]) =>
       withClient((c) => c.replayReproducer(reproPath, o)),
     minimizeReproducer: (reproPath: PathInput, o?: Parameters<Cluster["minimizeReproducer"]>[1]) =>

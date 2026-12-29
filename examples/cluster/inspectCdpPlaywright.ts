@@ -42,9 +42,7 @@ export default defineWorkload({
       );
     }
     const atMs =
-      typeof args.flags["at-ms"] === "string"
-        ? Number.parseInt(args.flags["at-ms"], 10)
-        : 5500;
+      typeof args.flags["at-ms"] === "string" ? Number.parseInt(args.flags["at-ms"], 10) : 5500;
     const cdpPort =
       typeof args.flags["cdp-port"] === "string"
         ? Number.parseInt(args.flags["cdp-port"], 10)

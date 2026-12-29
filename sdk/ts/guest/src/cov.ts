@@ -124,8 +124,8 @@ export function bucket(count: number | bigint): number {
 export function buggifyDraw(seed: bigint, hash: bigint, call: bigint): bigint {
   let z = (seed ^ hash ^ ((call * SM_GAMMA) & MASK_64)) & MASK_64;
   z = (z + SM_GAMMA) & MASK_64;
-  z = (((z ^ (z >> 30n)) * SM_MUL1) & MASK_64);
-  z = (((z ^ (z >> 27n)) * SM_MUL2) & MASK_64);
+  z = ((z ^ (z >> 30n)) * SM_MUL1) & MASK_64;
+  z = ((z ^ (z >> 27n)) * SM_MUL2) & MASK_64;
   return (z ^ (z >> 31n)) & MASK_64;
 }
 

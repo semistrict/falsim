@@ -41,7 +41,7 @@ function main() {
       dryRun = false;
     } else {
       console.error(
-        "usage: tools/package-npm.mjs [--skip-ui-build] [--allow-empty-checksums] [--no-dry-run]"
+        "usage: tools/package-npm.mjs [--skip-ui-build] [--allow-empty-checksums] [--no-dry-run]",
       );
       process.exit(2);
     }
@@ -85,7 +85,7 @@ function main() {
   fs.cpSync(path.join(uiDir, "presets"), path.join(stageUi, "presets"), { recursive: true });
   fs.copyFileSync(
     path.join(repoRoot, "proto", "falsim", "cluster", "v1", "cluster.proto"),
-    path.join(stageUi, "proto", "falsim", "cluster", "v1", "cluster.proto")
+    path.join(stageUi, "proto", "falsim", "cluster", "v1", "cluster.proto"),
   );
 
   // Stage compiled TypeScript SDK (`falsim` + `falsim/guest`) when built.

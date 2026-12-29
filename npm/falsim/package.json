@@ -2,30 +2,47 @@
   "name": "falsim",
   "version": "0.2.0",
   "description": "Deterministic Linux VMs and multi-node clusters for simulation testing, replay, and branching exploration",
-  "license": "MIT",
+  "keywords": [
+    "determinism",
+    "distributed-systems",
+    "hvf",
+    "kvm",
+    "simulation",
+    "testing",
+    "vm"
+  ],
   "homepage": "https://github.com/semistrict/falsim",
+  "bugs": {
+    "url": "https://github.com/semistrict/falsim/issues"
+  },
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/semistrict/falsim.git"
   },
-  "bugs": {
-    "url": "https://github.com/semistrict/falsim/issues"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
-  "keywords": [
-    "vm",
-    "determinism",
-    "simulation",
-    "testing",
-    "kvm",
-    "hvf",
-    "distributed-systems"
-  ],
   "bin": {
     "falsim": "bin/falsim.js"
   },
+  "files": [
+    "bin/falsim.js",
+    "sdk",
+    "checksums.json",
+    "ui/dist",
+    "ui/presets",
+    "ui/proto",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "main": "./sdk/host/index.js",
+  "types": "./sdk/host/index.d.ts",
   "exports": {
     ".": {
       "types": "./sdk/host/index.d.ts",
@@ -44,18 +61,9 @@
       "import": "./sdk/host/register.js"
     }
   },
-  "main": "./sdk/host/index.js",
-  "types": "./sdk/host/index.d.ts",
-  "files": [
-    "bin/falsim.js",
-    "sdk",
-    "checksums.json",
-    "ui/dist",
-    "ui/presets",
-    "ui/proto",
-    "README.md",
-    "LICENSE"
-  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "stage-sdk": "node ../../tools/stage-ts-sdk.mjs"
   },
@@ -76,13 +84,5 @@
   },
   "engines": {
     "node": ">=20"
-  },
-  "os": [
-    "darwin",
-    "linux"
-  ],
-  "cpu": [
-    "arm64",
-    "x64"
-  ]
+  }
 }

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 
-import { Cluster, defineWorkload, executeWorkload, readRelativeFile } from "../dist/index.js";
+import { defineWorkload, executeWorkload } from "../dist/index.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..", "..", "..");
@@ -52,10 +52,7 @@ function collectGuestSdkFiles(): Record<string, string> {
   };
   for (const name of fs.readdirSync(GUEST_DIST_DIR)) {
     if (name.endsWith(".js")) {
-      files[`/build/guest/${name}`] = fs.readFileSync(
-        path.join(GUEST_DIST_DIR, name),
-        "utf8",
-      );
+      files[`/build/guest/${name}`] = fs.readFileSync(path.join(GUEST_DIST_DIR, name), "utf8");
     }
   }
   return files;

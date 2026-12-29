@@ -57,10 +57,7 @@ test("buildRuntimeEnv wires bundled kernel, initrd, and tools PATH without overr
   });
   assert.equal(env.FALSIM_KERNEL, path.join(installDir, "share", "falsim", "Image"));
   assert.equal(env.FALSIM_INITRD, path.join(installDir, "share", "falsim", "initrd"));
-  assert.equal(
-    env.PATH.split(path.delimiter)[0],
-    path.join(installDir, "libexec", "falsim-tools")
-  );
+  assert.equal(env.PATH.split(path.delimiter)[0], path.join(installDir, "libexec", "falsim-tools"));
 
   const overridden = buildRuntimeEnv(installDir, PLATFORMS["darwin-arm64"], {
     PATH: "/usr/bin",
@@ -115,16 +112,13 @@ test("cacheBaseDir respects env overrides and platform defaults", () => {
   assert.equal(cacheBaseDir({ FALSIM_CACHE_DIR: "/tmp/fc" }, "linux", "/home/u"), "/tmp/fc");
   assert.equal(
     cacheBaseDir({ XDG_CACHE_HOME: "/xdg" }, "linux", "/home/u"),
-    path.join("/xdg", "falsim")
+    path.join("/xdg", "falsim"),
   );
   assert.equal(
     cacheBaseDir({}, "darwin", "/Users/u"),
-    path.join("/Users/u", "Library", "Caches", "falsim")
+    path.join("/Users/u", "Library", "Caches", "falsim"),
   );
-  assert.equal(
-    cacheBaseDir({}, "linux", "/home/u"),
-    path.join("/home/u", ".cache", "falsim")
-  );
+  assert.equal(cacheBaseDir({}, "linux", "/home/u"), path.join("/home/u", ".cache", "falsim"));
 });
 
 test("isWorkloadFileArg recognizes TypeScript and JavaScript workload files", () => {

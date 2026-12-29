@@ -13,18 +13,9 @@ import { fileURLToPath } from "node:url";
 
 import type { DockerBuildInput, PathInput } from "./types.js";
 
-const URI_SCHEME_PREFIXES = [
-  "nbd+unix://",
-  "cladefs-snap://",
-  "http://",
-  "https://",
-] as const;
+const URI_SCHEME_PREFIXES = ["nbd+unix://", "cladefs-snap://", "http://", "https://"] as const;
 
-const LOCAL_OCI_PREFIXES = [
-  "oci-archive:",
-  "docker-archive:",
-  "oci-dir:",
-] as const;
+const LOCAL_OCI_PREFIXES = ["oci-archive:", "docker-archive:", "oci-dir:"] as const;
 
 const DURATION_UNITS: Record<string, number> = {
   s: 1,
@@ -88,13 +79,7 @@ export function hostPath(input: PathInput, isLocalTarget: boolean): string {
  * Rebases a relative path against `baseDir` without collapsing `..`.
  */
 export function rebaseRelativePath(raw: string, baseDir: string): string {
-  if (
-    !baseDir ||
-    !raw ||
-    isUriRef(raw) ||
-    path.isAbsolute(raw) ||
-    raw.startsWith("~")
-  ) {
+  if (!baseDir || !raw || isUriRef(raw) || path.isAbsolute(raw) || raw.startsWith("~")) {
     return raw;
   }
   if (raw === ".") {
@@ -139,10 +124,7 @@ export function normalizeOciImageRef(ref: string, isLocalTarget: boolean): strin
  * daemons while preserving symbolic run IDs and names (including names
  * containing `/` such as `"nightly/network"`).
  */
-export function resolveLocalClusterSelector(
-  selector: string,
-  isLocalTarget: boolean,
-): string {
+export function resolveLocalClusterSelector(selector: string, isLocalTarget: boolean): string {
   if (!isLocalTarget || !selector || path.isAbsolute(selector)) {
     return selector;
   }

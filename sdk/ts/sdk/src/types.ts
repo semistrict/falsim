@@ -50,9 +50,7 @@ export class DeadlockError extends ClusterError {
     this.kind = String(info.kind ?? "deadlock");
     this.clusterNs = Number(info.cluster_ns ?? 0);
     this.clusterStep = Number(info.cluster_step ?? 0);
-    this.waitingBarriers = Array.isArray(info.waiting_barriers)
-      ? [...info.waiting_barriers]
-      : [];
+    this.waitingBarriers = Array.isArray(info.waiting_barriers) ? [...info.waiting_barriers] : [];
     this.unconsumedSignals = Array.isArray(info.unconsumed_signals)
       ? info.unconsumed_signals.map((s) => SignalEvent.fromWire(s))
       : [];

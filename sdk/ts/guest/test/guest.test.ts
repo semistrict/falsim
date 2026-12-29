@@ -286,7 +286,7 @@ describe("in-guest /dev/falsim-cov region", () => {
     probeMin("min-gap", 40);
     probeMin("min-gap", 80);
     const minEntry = SITES_OFFSET + Number(maxHash("min-gap") % BigInt(SITES)) * SITE_SIZE;
-    assert.equal(view.getBigUint64(minEntry + SITE_HITS, true), ((1n << 64n) - 1n) - 40n);
+    assert.equal(view.getBigUint64(minEntry + SITE_HITS, true), (1n << 64n) - 1n - 40n);
 
     // Semantic state tags (slot payload + active byte).
     stateTag(3, 0x123456789abcdef0n);
@@ -334,7 +334,11 @@ describe("in-guest /dev/falsim-cov region", () => {
   test("FdRegionBacking works against a real file on disk (DAX path)", () => {
     const dir = makeTempDir("falsim-cov-fd-");
     const covPath = path.join(dir, "cov");
-    const init = makeInitializedCovBuffer({ buggifyEnabled: true, activatePpm: 1_000_000, firePpm: 1_000_000 });
+    const init = makeInitializedCovBuffer({
+      buggifyEnabled: true,
+      activatePpm: 1_000_000,
+      firePpm: 1_000_000,
+    });
     fs.writeFileSync(covPath, init);
 
     _setCoverageRegionForTest(null, [covPath]);

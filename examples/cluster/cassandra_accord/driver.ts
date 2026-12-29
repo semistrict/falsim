@@ -27,7 +27,11 @@ function checkInvariant(label: string, balances: Record<string, number>, log = t
   for (const [acct, bal] of Object.entries(balances)) {
     assert.ok(bal >= 0, `OVERDRAFT on ${acct}: ${JSON.stringify(balances)}`);
   }
-  assert.equal(total, 3000, `CONSERVATION VIOLATION: total=${total} balances=${JSON.stringify(balances)}`);
+  assert.equal(
+    total,
+    3000,
+    `CONSERVATION VIOLATION: total=${total} balances=${JSON.stringify(balances)}`,
+  );
 }
 
 // 1. Wait for all 3 Cassandra nodes and initialize the Accord bank schema.

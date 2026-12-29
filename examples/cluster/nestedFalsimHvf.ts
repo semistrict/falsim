@@ -24,8 +24,7 @@ export default defineWorkload({
   seed: 42,
   epoch: 1700000000,
   keyframes: true,
-  falsimBin:
-    process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
+  falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
   node: defineNode({
     name: "n1",
     role: "driver",
@@ -34,10 +33,7 @@ export default defineWorkload({
     nestedKvm: true,
     command: ["/bin/sh", "/tmp/run_examples.sh"],
     files: {
-      "/tmp/run_examples.sh": readRelativeFile(
-        import.meta.url,
-        "./nested_falsim/run_examples.sh",
-      ),
+      "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./nested_falsim/run_examples.sh"),
     },
   }),
 

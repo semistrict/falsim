@@ -65,10 +65,7 @@ export function parseDurationStringToNs(value: string): number {
 }
 
 /** Converts a `Duration` to integer nanoseconds (bare numbers default to `defaultUnit`). */
-export function durationToNs(
-  value: Duration | string,
-  defaultUnit: DurationUnit = "ms",
-): number {
+export function durationToNs(value: Duration | string, defaultUnit: DurationUnit = "ms"): number {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new RangeError(`invalid duration number: ${value}`);

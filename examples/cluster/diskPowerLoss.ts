@@ -19,10 +19,7 @@ export default defineWorkload({
     role: "driver",
     command: ["/bin/sh", "/build/test_disk.sh"],
     files: {
-      "/build/test_disk.sh": readRelativeFile(
-        import.meta.url,
-        "./disk_power_loss/test_disk.sh",
-      ),
+      "/build/test_disk.sh": readRelativeFile(import.meta.url, "./disk_power_loss/test_disk.sh"),
     },
     disk: { sizeMib: 16, mount: "/data" },
   }),

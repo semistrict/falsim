@@ -23,9 +23,10 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 
 ## TypeScript SDK Architecture
 
-- The repository root is a pnpm monorepo (`pnpm-workspace.yaml`) with separate packages: `sdk/ts/guest` (zero third-party runtime dependencies, exported as `falsim/guest`), `sdk/ts/sdk` (host orchestrator, declarative `defineWorkload` DSL, Docker Compose typed codegen, and workload CLI runner, exported as `falsim`), `npm/falsim`, `ui`, and `examples/cluster`.
+- The repository root is a pnpm monorepo (`pnpm-workspace.yaml` with `catalog:` for shared tooling deps) with separate packages: `sdk/ts/guest` (zero third-party runtime dependencies, exported as `falsim/guest`), `sdk/ts/sdk` (host orchestrator, declarative `defineWorkload` DSL, Docker Compose `.d.yaml.ts` typed codegen, direct `.yaml` import hook, and workload CLI runner, exported as `falsim`), `npm/falsim`, `ui`, and `examples/cluster`.
 - Keep `sdk/ts/guest` strictly zero-dependency (Node.js built-ins only) and safe no-ops outside Falsim.
-- Rebuild and stage SDK outputs with `pnpm run build:sdk`, typecheck with `pnpm run typecheck:sdk`, and run unit tests with `pnpm run test:sdk && pnpm run test:npm`.
+- Follow the shared `tsconfig.base.json` (`erasableSyntaxOnly`, `verbatimModuleSyntax`, `allowArbitraryExtensions`), `lowerCamelCase` TypeScript module filenames, and Vite+ (`vp fmt` / `vp lint` configured in `vite.config.ts`).
+- Rebuild and stage SDK outputs with `pnpm run build:sdk`, format with `pnpm run fmt`, verify formatting/lint/types with `pnpm run check`, and run unit tests with `pnpm run test:sdk && pnpm run test:npm`.
 
 ## No Embedded Source Code
 

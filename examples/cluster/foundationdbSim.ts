@@ -59,9 +59,8 @@ async function runStalePeerTrial(mode: "buggy" | "fixed", verifyReplay: boolean)
   assert.ok(done);
   await client.waitExit({ timeout: "10s" });
 
-  const lateEvents = (
-    (await sim.network.events({ node: "client", fromMs: killMs + 25_000 })).events ?? []
-  ) as Array<{ type?: string; summary?: string }>;
+  const lateEvents = ((await sim.network.events({ node: "client", fromMs: killMs + 25_000 }))
+    .events ?? []) as Array<{ type?: string; summary?: string }>;
   const lateToDead = lateEvents.filter(
     (e) => e.type === "tx" && (e.summary ?? "").includes(victim.ip),
   );
@@ -127,7 +126,12 @@ async function scenarioGlobalConfigCrash(verifyReplay: boolean) {
     const logs = (await sim.logs(n.name)).lines;
     const hits = logs.filter((ln) => ln.includes("Assertion !globalConfigHistory.empty() failed"));
     if (hits.length > 0 || (n.exited && n.exit_code !== 0)) {
-      failedNodes.push({ node: n.name, exited: n.exited, exit_code: n.exit_code, assertions: hits.length });
+      failedNodes.push({
+        node: n.name,
+        exited: n.exited,
+        exit_code: n.exit_code,
+        assertions: hits.length,
+      });
     }
   }
 
@@ -187,7 +191,11 @@ async function scenarioStaleCoordinatorDns(verifyReplay: boolean) {
   await waitConfigured(sim);
   const done = await sim.waitFor.signal("done", { timeout: "60s" });
   assert.ok(done);
-  const info = done.json<{ clean_err: number; stuck_timeout_1031: number; total_stale_dbs: number }>();
+  const info = done.json<{
+    clean_err: number;
+    stuck_timeout_1031: number;
+    total_stale_dbs: number;
+  }>();
 
   await client.waitExit({ timeout: "10s" });
   const run = await sim.finish({ verdict: "passed" });
@@ -210,7 +218,9 @@ async function runPeekTimeoutTrial(label: string, peekTimeout: number, verifyRep
   await sim.waitFor.signal("warmed-up", { timeout: "20s" });
   await client.waitBarrier("clogged", { timeout: "10s" });
 
-  const clogMs = Math.trunc((await sim.network.clogLink("fdb2", "fdb4", "15s")).cluster_ns / 1_000_000);
+  const clogMs = Math.trunc(
+    (await sim.network.clogLink("fdb2", "fdb4", "15s")).cluster_ns / 1_000_000,
+  );
   await sim.network.clogLink("fdb3", "fdb4", "15s");
   await sim.release("clogged");
 
@@ -222,10 +232,9 @@ async function runPeekTimeoutTrial(label: string, peekTimeout: number, verifyRep
   const done = await sim.waitFor.signal("done", { timeout: "30s" });
   assert.ok(done);
 
-  const clogEvents = (
-    (await sim.network.events({ node: "fdb4", fromMs: clogMs + 1_500, toMs: unclogMs + 200 })).events ??
-    []
-  ) as Array<{ type?: string; summary?: string; len?: number }>;
+  const clogEvents = ((
+    await sim.network.events({ node: "fdb4", fromMs: clogMs + 1_500, toMs: unclogMs + 200 })
+  ).events ?? []) as Array<{ type?: string; summary?: string; len?: number }>;
   const tlogTx = clogEvents.filter(
     (e) =>
       e.type === "tx" &&

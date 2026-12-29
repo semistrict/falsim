@@ -19,9 +19,7 @@ export default defineWorkload({
   async run({ sim, nodes, args }) {
     const parallelSpecs =
       Boolean(args.flags.parallel) ||
-      ["1", "true", "yes", "on"].includes(
-        (process.env.FALSIM_PARALLEL_SPECS ?? "0").toLowerCase(),
-      );
+      ["1", "true", "yes", "on"].includes((process.env.FALSIM_PARALLEL_SPECS ?? "0").toLowerCase());
 
     const t0 = performance.now();
     try {

@@ -45,7 +45,9 @@ function resolveTimeoutMs(
 
 export interface NodeClockController {
   /** Steps this node's monotonic virtual clock forward immediately. */
-  step(delta: Duration | { deltaMs?: number; deltaUs?: number; deltaNs?: number }): Promise<ClusterTimeResult>;
+  step(
+    delta: Duration | { deltaMs?: number; deltaUs?: number; deltaNs?: number },
+  ): Promise<ClusterTimeResult>;
   /** Updates this node's virtual clock rate drift in ppm dynamically. */
   setDrift(driftPpm: number): Promise<ClusterTimeResult>;
 }
@@ -69,7 +71,10 @@ export interface NodeFsController {
     opts?: { pid?: number; step?: number },
   ): Promise<CatToFileResult>;
   /** Lists entries in a guest directory. */
-  list(guestPath: string, opts?: { pid?: number; step?: number }): Promise<Array<Record<string, unknown>>>;
+  list(
+    guestPath: string,
+    opts?: { pid?: number; step?: number },
+  ): Promise<Array<Record<string, unknown>>>;
 }
 
 export interface NodeInputController {
@@ -78,7 +83,11 @@ export interface NodeInputController {
   /** Injects raw Linux evdev `(type, code, value)` HID events. */
   sendHid(events: readonly HidEventTuple[]): Promise<ClusterTimeResult>;
   /** Moves the absolute pointer to pixel `(x, y)`. */
-  moveMouse(x: number, y: number, opts?: { width?: number; height?: number }): Promise<ClusterTimeResult>;
+  moveMouse(
+    x: number,
+    y: number,
+    opts?: { width?: number; height?: number },
+  ): Promise<ClusterTimeResult>;
   /** Smoothly glides the pointer from `from` to `to` using smoothstep easing. */
   glideMouse(
     from: readonly [number, number],
@@ -121,9 +130,11 @@ export interface NodeDisplayController {
     },
   ): Promise<Record<string, unknown>>;
   /** Builds a low-res deduplicated WebP scrub frame strip for this node. */
-  exportFrames(
-    opts?: { fps?: number; maxWidth?: number; showInput?: boolean },
-  ): Promise<Record<string, unknown>>;
+  exportFrames(opts?: {
+    fps?: number;
+    maxWidth?: number;
+    showInput?: boolean;
+  }): Promise<Record<string, unknown>>;
 }
 
 /** Async typed handle for one node in a Falsim simulation. */
@@ -277,9 +288,7 @@ export class NodeHandle<TNodeName extends string = string> {
     return this.cluster.diskStats(this.name);
   }
 
-  async setDiskFaults(
-    faults?: DiskFaultsInput | DiskFaultsConfig,
-  ): Promise<ClusterTimeResult> {
+  async setDiskFaults(faults?: DiskFaultsInput | DiskFaultsConfig): Promise<ClusterTimeResult> {
     return this.cluster.setDiskFaults(this.name, faults);
   }
 
@@ -298,7 +307,10 @@ export class NodeHandle<TNodeName extends string = string> {
     if (
       typeof durationOrOpts === "string" ||
       typeof durationOrOpts === "number" ||
-      ("ns" in durationOrOpts || "us" in durationOrOpts || "ms" in durationOrOpts || "s" in durationOrOpts)
+      "ns" in durationOrOpts ||
+      "us" in durationOrOpts ||
+      "ms" in durationOrOpts ||
+      "s" in durationOrOpts
     ) {
       return this.cluster.clogNode(this.name, {
         durationNs: durationToNs(durationOrOpts as Duration, "ms"),
@@ -315,10 +327,7 @@ export class NodeHandle<TNodeName extends string = string> {
     return this.cluster.clogNode(this.name, {
       durationMs: opts.durationMs,
       durationUs: opts.durationUs,
-      durationNs:
-        opts.duration !== undefined
-          ? durationToNs(opts.duration, "ms")
-          : opts.durationNs,
+      durationNs: opts.duration !== undefined ? durationToNs(opts.duration, "ms") : opts.durationNs,
       mode: opts.mode,
     });
   }
@@ -336,14 +345,15 @@ export class NodeHandle<TNodeName extends string = string> {
   }
 
   async stepClock(
-    deltaOrOpts:
-      | Duration
-      | { deltaMs?: number; deltaUs?: number; deltaNs?: number } = {},
+    deltaOrOpts: Duration | { deltaMs?: number; deltaUs?: number; deltaNs?: number } = {},
   ): Promise<ClusterTimeResult> {
     if (
       typeof deltaOrOpts === "string" ||
       typeof deltaOrOpts === "number" ||
-      ("ns" in deltaOrOpts || "us" in deltaOrOpts || "ms" in deltaOrOpts || "s" in deltaOrOpts)
+      "ns" in deltaOrOpts ||
+      "us" in deltaOrOpts ||
+      "ms" in deltaOrOpts ||
+      "s" in deltaOrOpts
     ) {
       return this.cluster.stepClock(this.name, {
         deltaNs: durationToNs(deltaOrOpts as Duration, "ms"),
@@ -405,17 +415,11 @@ export class NodeHandle<TNodeName extends string = string> {
     return this.cluster.heal([this.name]);
   }
 
-  async cat(
-    guestPath: string,
-    opts: { pid?: number; step?: number } = {},
-  ): Promise<string> {
+  async cat(guestPath: string, opts: { pid?: number; step?: number } = {}): Promise<string> {
     return this.cluster.cat(this.name, guestPath, opts);
   }
 
-  async catBytes(
-    guestPath: string,
-    opts: { pid?: number; step?: number } = {},
-  ): Promise<Buffer> {
+  async catBytes(guestPath: string, opts: { pid?: number; step?: number } = {}): Promise<Buffer> {
     return this.cluster.catBytes(this.name, guestPath, opts);
   }
 
@@ -467,9 +471,7 @@ export class NodeHandle<TNodeName extends string = string> {
     return this.cluster.exportPcap(outPath, { ...opts, node: this.name });
   }
 
-  async logs(
-    opts: { stream?: string; since?: number; step?: number } = {},
-  ): Promise<string[]> {
+  async logs(opts: { stream?: string; since?: number; step?: number } = {}): Promise<string[]> {
     const res = await this.cluster.logs(this.name, opts);
     return res.lines;
   }

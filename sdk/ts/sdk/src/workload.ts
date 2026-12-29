@@ -61,8 +61,7 @@ export type ComposeInput<TServiceName extends string = string> =
   | PathInput
   | ComposeFile<TServiceName>;
 
-export type ServiceNameOf<TCompose> =
-  TCompose extends ComposeFile<infer S> ? S : string;
+export type ServiceNameOf<TCompose> = TCompose extends ComposeFile<infer S> ? S : string;
 
 /** Parsed CLI arguments passed to `workload.run(ctx)` and workload factories. */
 export interface WorkloadCliArgs {
@@ -153,8 +152,7 @@ export interface SingleShorthandWorkload extends WorkloadBaseOptions, NodeDefini
 }
 
 /** Single-machine workload using an explicit `node: defineNode(...)`. */
-export interface SingleNodeWorkload<TNodeName extends string = "main">
-  extends WorkloadBaseOptions {
+export interface SingleNodeWorkload<TNodeName extends string = "main"> extends WorkloadBaseOptions {
   node: NodeDefinition & { name?: TNodeName };
   nodes?: undefined;
   compose?: undefined;
@@ -176,8 +174,7 @@ export interface MultiNodeWorkload<
 }
 
 /** Docker Compose-backed workload (typed when using a `falsim codegen` schema). */
-export interface ComposeWorkload<TServiceName extends string = string>
-  extends WorkloadBaseOptions {
+export interface ComposeWorkload<TServiceName extends string = string> extends WorkloadBaseOptions {
   compose: ComposeInput<TServiceName>;
   /** Optional per-service overrides merged onto the Compose topology. */
   services?: Partial<Record<TServiceName, Partial<NodeDefinition>>>;
@@ -286,15 +283,11 @@ export function defineWorkload<TNodeName extends string = "main">(
 export function defineWorkload(
   spec: SingleShorthandWorkload,
 ): DefinedWorkload<SingleShorthandWorkload>;
-export function defineWorkload(
-  spec: CustomWorkload,
-): DefinedWorkload<CustomWorkload>;
+export function defineWorkload(spec: CustomWorkload): DefinedWorkload<CustomWorkload>;
 export function defineWorkload<TDef = AnyWorkloadDefinition>(
   factory: WorkloadFactory<TDef>,
 ): DefinedWorkload<TDef>;
-export function defineWorkload(
-  specOrFactory: unknown,
-): DefinedWorkload {
+export function defineWorkload(specOrFactory: unknown): DefinedWorkload {
   if (typeof specOrFactory === "function") {
     return {
       [WORKLOAD_BRAND]: true,

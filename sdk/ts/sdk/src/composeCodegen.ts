@@ -91,10 +91,7 @@ function extractNetworks(raw: unknown): string[] {
   return [];
 }
 
-function extractIpv4(
-  rawNetworks: unknown,
-  xFalsim?: Record<string, unknown>,
-): string | undefined {
+function extractIpv4(rawNetworks: unknown, xFalsim?: Record<string, unknown>): string | undefined {
   if (typeof xFalsim?.ip === "string" && xFalsim.ip.trim()) {
     return xFalsim.ip.trim();
   }
@@ -113,14 +110,16 @@ function extractIpv4(
 
 function extractVolumes(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
-    if (typeof item === "string") return item;
-    if (item && typeof item === "object") {
-      const rec = item as Record<string, unknown>;
-      return String(rec.target ?? rec.source ?? "");
-    }
-    return "";
-  }).filter(Boolean);
+  return raw
+    .map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>;
+        return String(rec.target ?? rec.source ?? "");
+      }
+      return "";
+    })
+    .filter(Boolean);
 }
 
 /**
@@ -263,9 +262,7 @@ export function codegenComposeFile(
 ): { outPath: string; content: string; changed: boolean; meta: ComposeMetadata } {
   const absCompose = path.resolve(toPathString(composePath));
   const outPath = path.resolve(
-    opts.outPath !== undefined
-      ? toPathString(opts.outPath)
-      : defaultCodegenOutputPath(absCompose),
+    opts.outPath !== undefined ? toPathString(opts.outPath) : defaultCodegenOutputPath(absCompose),
   );
   const meta = parseComposeFileMetadata(absCompose);
   const content = renderComposeCodegen(meta, {

@@ -48,9 +48,7 @@ export default defineWorkload({
       assert.equal(convA?.json<{ nodes: number }>().nodes, 3);
       await nodes.client.waitSignal("accord_all_ok", { timeout: "30s" });
       const tBranchA = performance.now();
-      console.log(
-        `[Branch A] ${convA?.payload} (${((tBranchA - tSnap) / 1000).toFixed(2)}s wall)`,
-      );
+      console.log(`[Branch A] ${convA?.payload} (${((tBranchA - tSnap) / 1000).toFixed(2)}s wall)`);
 
       // Rewind to `cluster-ready` (zero JVM reboot).
       await snapReady.restore();

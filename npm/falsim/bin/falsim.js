@@ -23,10 +23,20 @@ function isWorkloadFileArg(arg) {
 function resolveRunnerModule() {
   const staged = path.resolve(__dirname, "..", "sdk", "host", "runner.js");
   if (fs.existsSync(staged)) return staged;
-  const monorepoDist = path.resolve(__dirname, "..", "..", "..", "sdk", "ts", "sdk", "dist", "runner.js");
+  const monorepoDist = path.resolve(
+    __dirname,
+    "..",
+    "..",
+    "..",
+    "sdk",
+    "ts",
+    "sdk",
+    "dist",
+    "runner.js",
+  );
   if (fs.existsSync(monorepoDist)) return monorepoDist;
   throw new Error(
-    "TypeScript SDK runner not built yet; run `pnpm run build:sdk` from the repository root"
+    "TypeScript SDK runner not built yet; run `pnpm run build:sdk` from the repository root",
   );
 }
 
@@ -91,10 +101,7 @@ function findExtractedRoot(extractDir) {
 }
 
 function ensureExecutablePermissions(rootDir) {
-  const candidates = [
-    path.join(rootDir, "bin", "falsim"),
-    path.join(rootDir, "libexec", "falsim"),
-  ];
+  const candidates = [path.join(rootDir, "bin", "falsim"), path.join(rootDir, "libexec", "falsim")];
   for (const p of candidates) {
     if (fs.existsSync(p)) {
       fs.chmodSync(p, 0o755);
@@ -128,7 +135,7 @@ async function downloadAndExtract(url, expectedSha256, destDir) {
     const actualSha256 = crypto.createHash("sha256").update(buf).digest("hex");
     if (expectedSha256 && actualSha256 !== expectedSha256) {
       throw new Error(
-        `SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actualSha256}`
+        `SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${actualSha256}`,
       );
     }
     fs.writeFileSync(archivePath, buf);
@@ -236,7 +243,7 @@ function printUiHelp() {
       "  --open           Open the UI URL in the default browser",
       "  -h, --help       Print this help message",
       "",
-    ].join("\n")
+    ].join("\n"),
   );
 }
 
@@ -248,9 +255,7 @@ function resolveSrvxBin() {
       const srvxPkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
       if (srvxPkg.name === "srvx") {
         const binRel =
-          typeof srvxPkg.bin === "string"
-            ? srvxPkg.bin
-            : srvxPkg.bin && srvxPkg.bin.srvx;
+          typeof srvxPkg.bin === "string" ? srvxPkg.bin : srvxPkg.bin && srvxPkg.bin.srvx;
         if (!binRel) {
           throw new Error("could not locate srvx CLI entrypoint");
         }
@@ -277,9 +282,7 @@ async function ensureReleaseInstalled(target, key) {
     const url = `${baseUrl.replace(/\/+$/, "")}/${target.archive}`;
     const expectedSha256 = checksums[target.archive] || "";
     if (!expectedSha256 && !process.env.FALSIM_RELEASE_BASE_URL) {
-      throw new Error(
-        `missing SHA-256 checksum for ${target.archive} in package metadata`
-      );
+      throw new Error(`missing SHA-256 checksum for ${target.archive} in package metadata`);
     }
     await downloadAndExtract(url, expectedSha256, installDir);
   }
@@ -294,9 +297,7 @@ function runUi(uiArgs, installDir, binPath, target) {
   const clientDir = path.join(uiRoot, "dist", "client");
 
   if (!fs.existsSync(serverEntry) || !fs.existsSync(clientDir)) {
-    throw new Error(
-      `bundled web UI assets were not found under ${uiRoot}`
-    );
+    throw new Error(`bundled web UI assets were not found under ${uiRoot}`);
   }
 
   const srvxBin = resolveSrvxBin();
@@ -328,7 +329,7 @@ function runUi(uiArgs, installDir, binPath, target) {
       cwd: uiRoot,
       env,
       stdio: "inherit",
-    }
+    },
   );
 
   if (opts.open) {
@@ -378,10 +379,7 @@ async function main() {
     }
   }
 
-  if (
-    (args[0] === "run" || args[0] === "explore") &&
-    isWorkloadFileArg(args[1])
-  ) {
+  if ((args[0] === "run" || args[0] === "explore") && isWorkloadFileArg(args[1])) {
     try {
       const localBin = findLocalFalsimBinary();
       if (localBin) {
@@ -427,7 +425,7 @@ async function main() {
     console.error(
       `falsim: unsupported platform ${process.platform}/${process.arch}.\n` +
         `Supported platforms: macOS Apple Silicon (darwin/arm64), Linux x86_64 (linux/x64), Linux ARM64 (linux/arm64).\n` +
-        `You can also build from source: https://github.com/semistrict/falsim#develop`
+        `You can also build from source: https://github.com/semistrict/falsim#develop`,
     );
     process.exit(1);
   }

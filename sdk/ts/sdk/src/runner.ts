@@ -8,8 +8,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { Cluster, type ExploreOptions } from "./cluster.js";
-import { codegenComposeFile } from "./compose-codegen.js";
-import { registerComposeImportHook } from "./compose-loader.js";
+import { codegenComposeFile } from "./composeCodegen.js";
+import { registerComposeImportHook } from "./composeLoader.js";
 import type { NodeHandle } from "./node.js";
 import { ClusterError } from "./types.js";
 import {
@@ -195,7 +195,11 @@ function applyServiceOverrides(
         : [];
       for (const [guestPath, specVal] of Object.entries(patch.files)) {
         if (Array.isArray(specVal)) {
-          existing.push({ path: guestPath, contents: String(specVal[0]), mode: Number(specVal[1]) });
+          existing.push({
+            path: guestPath,
+            contents: String(specVal[0]),
+            mode: Number(specVal[1]),
+          });
         } else if (typeof specVal === "object" && specVal !== null && "contents" in specVal) {
           existing.push({
             path: guestPath,
@@ -311,7 +315,7 @@ function mergeExploreOptions(
   base: ExploreOptions | undefined,
   flags: Record<string, string | boolean>,
 ): ExploreOptions {
-  const out: ExploreOptions = { ...(base ?? {}) };
+  const out: ExploreOptions = { ...base };
   const mode = strFlag(flags, "mode");
   if (mode !== undefined) out.mode = mode;
   const branches = intFlag(flags, "branches");
@@ -392,7 +396,10 @@ export async function executeWorkload(
   // Custom / inspect-only workload (no VM topology).
   if (!hasTopology(def)) {
     const scenarios = def.scenarios as
-      | Record<string, (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown>
+      | Record<
+          string,
+          (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown
+        >
       | undefined;
     if (args.scenario && scenarios) {
       const fn = scenarios[args.scenario];
@@ -404,7 +411,9 @@ export async function executeWorkload(
       return fn({ args, scenario: args.scenario });
     }
     if (typeof def.run === "function") {
-      return (def.run as (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown)({
+      return (
+        def.run as (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown
+      )({
         args,
         scenario: args.scenario,
       });

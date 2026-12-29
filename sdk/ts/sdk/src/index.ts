@@ -57,7 +57,7 @@ export {
   discoverAppSocket,
   findFalsimBin,
   type AsyncGrpcClientOptions,
-} from "./grpc-client.js";
+} from "./grpcClient.js";
 
 export {
   ENV_BACKEND,
@@ -156,9 +156,9 @@ export {
   renderComposeCodegen,
   type ComposeMetadata,
   type ComposeServiceMeta,
-} from "./compose-codegen.js";
+} from "./composeCodegen.js";
 
-export { registerComposeImportHook } from "./compose-loader.js";
+export { registerComposeImportHook } from "./composeLoader.js";
 
 export {
   COMPOSE_BRAND,

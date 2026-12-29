@@ -4,7 +4,13 @@
   "private": true,
   "description": "Async TypeScript host orchestrator SDK, declarative workload DSL, and Docker Compose codegen for Falsim",
   "license": "MIT",
+  "files": [
+    "dist",
+    "proto"
+  ],
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -19,12 +25,6 @@
       "import": "./dist/register.js"
     }
   },
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "files": [
-    "dist",
-    "proto"
-  ],
   "scripts": {
     "sync-proto": "node -e \"const fs=require('node:fs'),p=require('node:path');const s=p.resolve('../../../proto/falsim/cluster/v1/cluster.proto');if(fs.existsSync(s)){fs.mkdirSync(p.resolve('proto/falsim/cluster/v1'),{recursive:true});fs.copyFileSync(s,p.resolve('proto/falsim/cluster/v1/cluster.proto'));}\"",
     "build": "pnpm run sync-proto && tsc -p tsconfig.json",
@@ -32,13 +32,13 @@
     "test": "node --test test/*.test.ts"
   },
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.0",
-    "@grpc/proto-loader": "^0.8.0",
-    "yaml": "^2.7.0"
+    "@grpc/grpc-js": "catalog:",
+    "@grpc/proto-loader": "catalog:",
+    "yaml": "catalog:"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0",
-    "typescript": "^5.8.3"
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
   },
   "engines": {
     "node": ">=20"

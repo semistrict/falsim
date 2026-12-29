@@ -3,6 +3,6 @@
  * enabling direct `import compose from "./compose.yaml"` outside `npx falsim run`.
  */
 
-import { registerComposeImportHook } from "./compose-loader.js";
+import { registerComposeImportHook } from "./composeLoader.js";
 
 registerComposeImportHook();

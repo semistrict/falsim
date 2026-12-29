@@ -110,9 +110,9 @@ export default defineWorkload({
     await nodes.n1.release("send-while-paused");
     await nodes.n1.waitSignal("sent-paused-ok", { timeout: "10s" });
     await sim.advance("200ms");
-    const n2Still = (
-      (await sim.status()).nodes as Array<{ name: string; step: number }>
-    ).find((x) => x.name === "n2")!;
+    const n2Still = ((await sim.status()).nodes as Array<{ name: string; step: number }>).find(
+      (x) => x.name === "n2",
+    )!;
     assert.equal(n2Still.step, stepBefore);
 
     await nodes.n2.resume();

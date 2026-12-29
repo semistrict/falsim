@@ -184,9 +184,15 @@ export function verifyVideoGates(results: Record<string, BranchResult>, nominalF
     requireCond(sync.failed_syncs === 0, `${mode}: scroll sync failures observed`);
     requireCond(sync.req_seq > 0, `${mode}: client sent zero /api/scroll requests`);
     requireCond(sync.acked_seq === sync.req_seq, `${mode}: unacknowledged scroll requests`);
-    requireCond(Math.abs(sync.final_srv_y - sync.final_expected_y) <= 1, `${mode}: server scroll mismatch`);
+    requireCond(
+      Math.abs(sync.final_srv_y - sync.final_expected_y) <= 1,
+      `${mode}: server scroll mismatch`,
+    );
     requireCond(srv.server_seq === sync.acked_seq, `${mode}: server seq mismatch`);
-    requireCond(Math.abs(srv.server_scroll_y - sync.final_expected_y) <= 1, `${mode}: server scroll_y mismatch`);
+    requireCond(
+      Math.abs(srv.server_scroll_y - sync.final_expected_y) <= 1,
+      `${mode}: server scroll_y mismatch`,
+    );
     requireCond(sync.missed_deadlines === 0, `${mode}: missed wheel deadlines`);
     requireCond(sync.max_wheel_interval_err_ms <= cadenceTolMs, `${mode}: wheel interval drifted`);
   }

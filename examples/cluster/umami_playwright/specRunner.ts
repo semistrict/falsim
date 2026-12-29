@@ -17,10 +17,7 @@ export const SPECS = [
 
 export type SpecName = (typeof SPECS)[number];
 
-export async function dispatchUmamiSpec(
-  sim: Cluster<ServiceName>,
-  spec: SpecName,
-): Promise<void> {
+export async function dispatchUmamiSpec(sim: Cluster<ServiceName>, spec: SpecName): Promise<void> {
   const browser = sim.node("browser");
   await browser.release("dispatch", spec);
 

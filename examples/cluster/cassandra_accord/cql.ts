@@ -17,8 +17,7 @@ const OP_RESULT = 0x08;
 export const CL_ONE = 0x0001;
 export const CL_QUORUM = 0x0004;
 
-export const sleep = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export class CqlError extends Error {
   public readonly code: number;
