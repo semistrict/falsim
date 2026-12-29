@@ -5327,13 +5327,21 @@ mod saved_snapshot_tests {
         );
         decode_saved_snapshot_live_assets(&v15_bytes).expect("gc accepts valid v15 snapshot");
 
-        // Impossible incarnation >= boot_count fails both restore and GC.
-        let mut bad_inc_snap = v15_snap.clone();
-        bad_inc_snap.keyframes[0].nodes[0].boot_count = 1;
-        bad_inc_snap.keyframes[0].nodes[0].incarnation = 1;
-        let bad_inc_bytes = encode_saved_snapshot(&bad_inc_snap).expect("encode bad inc snap");
-        assert!(decode_saved_snapshot(&bad_inc_bytes, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&bad_inc_bytes).is_err());
+        // Impossible incarnation >= boot_count (including boot_count == 0) fails both restore and GC (#8302, #8331).
+        for (bad_boot, bad_inc) in [(0u32, 0u32), (0, 1), (1, 1), (1, u32::MAX)] {
+            let mut bad_inc_snap = v15_snap.clone();
+            bad_inc_snap.keyframes[0].nodes[0].boot_count = bad_boot;
+            bad_inc_snap.keyframes[0].nodes[0].incarnation = bad_inc;
+            let bad_inc_bytes = encode_saved_snapshot(&bad_inc_snap).expect("encode bad inc snap");
+            assert!(
+                decode_saved_snapshot(&bad_inc_bytes, &mut store).is_err(),
+                "saved snapshot restore must reject (boot_count={bad_boot}, incarnation={bad_inc})"
+            );
+            assert!(
+                decode_saved_snapshot_live_assets(&bad_inc_bytes).is_err(),
+                "saved snapshot gc must reject (boot_count={bad_boot}, incarnation={bad_inc})"
+            );
+        }
 
         // Legacy v14 snapshot (no trailing ClusterIncarnationExtension).
         let mut v14_bytes = SAVED_SNAP_MAGIC.to_vec();

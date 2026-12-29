@@ -4679,9 +4679,10 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             .any(|e| matches!(e, NetEvent::NodeReplace { node: 0, boot_count: 2, incarnation: 1, .. }))
     );
 
-    // Regression test (#8297): if cold ReplaceNode fails mid-boot on a crashed
-    // node (e.g. kernel missing), disk wipe is rolled back so a subsequent
-    // ordinary restart still sees the pre-failure /data/sentinel.
+    // Regression test (#8297, #8327): if cold ReplaceNode fails mid-boot on
+    // EITHER a live running node OR a crashed node (e.g. kernel missing), the
+    // live VM and disk wipe are rolled back so the running VM keeps working
+    // and a subsequent ordinary restart still sees the pre-failure /data/sentinel.
     let tmp_fail = TempHome::new("replace-fail-rollback");
     let kernel_copy = tmp_fail.dir.join("kernel-ephemeral");
     fs::copy(&guest.kernel, &kernel_copy).expect("copy kernel");
@@ -4703,11 +4704,28 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
     let _ = fail_sess
         .advance(Some(250_000_000), None, None)
         .expect("advance boot 1");
-    fail_sess.crash("srv").expect("crash srv");
-    fs::remove_file(&kernel_copy).expect("remove kernel to force ReplaceNode boot error");
+
+    // 1. Live node failure: kernel removed while srv is RUNNING (#8327).
+    fs::remove_file(&kernel_copy).expect("remove kernel to force live ReplaceNode boot error");
     assert!(
         fail_sess.replace_node("srv").is_err(),
-        "ReplaceNode must fail when kernel cannot be loaded"
+        "live ReplaceNode must fail when kernel cannot be loaded"
+    );
+    let live_st = fail_sess.status().expect("status after failed live replace");
+    assert_eq!(live_st.nodes[0].incarnation, 0);
+    assert!(!live_st.nodes[0].crashed, "live node must remain running after failed ReplaceNode");
+    // Live VM must still advance cleanly after rollback.
+    let _ = fail_sess
+        .advance(Some(50_000_000), None, None)
+        .expect("advance live node after failed ReplaceNode");
+    fs::copy(&guest.kernel, &kernel_copy).expect("restore kernel");
+
+    // 2. Crashed node failure: disk wipe rolled back so ordinary restart keeps /data/sentinel.
+    fail_sess.crash("srv").expect("crash srv");
+    fs::remove_file(&kernel_copy).expect("remove kernel to force crashed ReplaceNode boot error");
+    assert!(
+        fail_sess.replace_node("srv").is_err(),
+        "crashed ReplaceNode must fail when kernel cannot be loaded"
     );
     assert_eq!(
         fail_sess.status().expect("status after failed replace").nodes[0].incarnation,
@@ -4733,6 +4751,108 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         "failed ReplaceNode must roll back disk wipe so ordinary restart keeps /data/sentinel: {rb_lines:?}"
     );
     assert_eq!(parse_field(&rb_boot, "env_inc="), "0");
+
+    // Regression test (#8328): repeated live fast replacements without external
+    // checkpoints must reclaim outgoing template VMs instead of leaking one
+    // parked VM per replacement.
+    let tmp_retain = TempHome::new("replace-fast-no-vm-leak");
+    let mut retain_spec = done_spec.clone();
+    retain_spec.name = "replace-fast-retain".into();
+    retain_spec.nodes[0].command = vec!["/bin/sh".into(), "-c".into(), "sleep 5".into()];
+    let retain_src = serde_json::to_string(&retain_spec).expect("serialize retain spec");
+    let mut retain_prep = prepare_cluster(
+        &tmp_retain.home,
+        &guest,
+        &retain_spec,
+        PathBuf::from(".").as_path(),
+        &retain_src,
+        &opts,
+    )
+    .expect("prepare retain cluster");
+    retain_prep.cluster_config.parallel = false;
+    let mut retain_cl =
+        Cluster::boot(retain_prep.cluster_config, DirtyLog::On).expect("boot retain cluster");
+    let mut retain_obs = CaptureObserver {
+        records: vec![Vec::new()],
+        net: Vec::new(),
+    };
+    let _ = retain_cl
+        .run(&mut retain_obs, Some(40_000_000), None)
+        .expect("warm retain cluster");
+    for expected_inc in 1..=3u32 {
+        retain_cl
+            .apply_fault_now(
+                &falsim_vmm::net::FaultKind::ReplaceNode { node: 0 },
+                &mut retain_obs,
+            )
+            .expect("live fast ReplaceNode");
+        assert_eq!(retain_cl.node_incarnation(0), expected_inc);
+        assert_eq!(
+            retain_cl.local_parked_vm_count(),
+            0,
+            "live fast replacement {expected_inc} must not leak outgoing template VMs into parked_machines"
+        );
+        let _ = retain_cl
+            .run(&mut retain_obs, Some(20_000_000), None)
+            .expect("advance after live fast ReplaceNode");
+    }
+
+    // Regression test (#8332): failed branch_in_place rollback on a crashed
+    // local node preserves the prior switch replacement count.
+    let tmp_br = TempHome::new("replace-branch-rollback-count");
+    let br_kernel = tmp_br.dir.join("kernel-ephemeral");
+    fs::copy(&guest.kernel, &br_kernel).expect("copy branch kernel");
+    let br_guest = Guest {
+        kernel: br_kernel.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+    };
+    let mut br_prep = prepare_cluster(
+        &tmp_br.home,
+        &br_guest,
+        &retain_spec,
+        PathBuf::from(".").as_path(),
+        &retain_src,
+        &cold_opts,
+    )
+    .expect("prepare branch rollback cluster");
+    br_prep.cluster_config.parallel = false;
+    let mut br_cl =
+        Cluster::boot(br_prep.cluster_config, DirtyLog::On).expect("boot branch rollback cluster");
+    let mut br_obs = CaptureObserver {
+        records: vec![Vec::new()],
+        net: Vec::new(),
+    };
+    br_cl
+        .apply_fault_now(
+            &falsim_vmm::net::FaultKind::ReplaceNode { node: 0 },
+            &mut br_obs,
+        )
+        .expect("initial ReplaceNode");
+    br_cl
+        .apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut br_obs)
+        .expect("crash replaced node");
+    assert_eq!(
+        br_cl
+            .current_outcome(ClusterStop::Completed)
+            .replacements,
+        1
+    );
+    fs::remove_file(&br_kernel).expect("remove kernel for branch rollback");
+    let mut bad_branch = falsim_vmm::cluster::BranchConfig::default();
+    bad_branch.faults.push(falsim_vmm::net::FaultKind::ReplaceNode { node: 0 });
+    assert!(
+        br_cl.branch_in_place(&bad_branch).is_err(),
+        "branch_in_place with missing kernel must fail"
+    );
+    assert_eq!(
+        br_cl
+            .current_outcome(ClusterStop::Completed)
+            .replacements,
+        1,
+        "failed branch_in_place rollback must preserve prior replacement count"
+    );
+    assert_eq!(br_cl.node_incarnation(0), 1);
 }
 
 /// Verifies first-class heterogeneous / mixed-version per-node rootfs clusters:
@@ -4900,6 +5020,15 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
     assert!(
         replayed.identical,
         "mixed-version cluster replay diverged: {replayed:?}"
+    );
+
+    // Regression test (#8334): flipping only the outer manifest `root_blk` bit
+    // must be rejected by public `ClusterRun::replay` (parity with GC/prune).
+    let mut bad_root_run = recorded.clone();
+    bad_root_run.manifest.nodes[0].root_blk = !bad_root_run.manifest.nodes[0].spec.job.root_blk;
+    assert!(
+        bad_root_run.replay(&tmp.home, CompareMachine::Never).is_err(),
+        "ClusterRun::replay must reject mismatched manifest root_blk"
     );
 
     let out_a = node_stdout_text(&recorded, "host-a");

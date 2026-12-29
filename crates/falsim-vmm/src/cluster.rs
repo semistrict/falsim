@@ -1389,6 +1389,12 @@ impl RestartTemplate {
         }
     }
 
+    fn set_active_vm_gen(&mut self, vm_gen: u64) {
+        if let Self::Ready { active_vm_gen, .. } = self {
+            *active_vm_gen = Some(vm_gen);
+        }
+    }
+
     fn clear_active(&mut self, vm_gen: u64) {
         if let Self::Ready { active_vm_gen, .. } = self
             && *active_vm_gen == Some(vm_gen)
@@ -1542,7 +1548,6 @@ impl RestartTemplate {
         incarnation: u32,
         coverage_carry: Option<&Coverage>,
         deadline: Option<Instant>,
-        new_vm_gen: u64,
     ) -> Result<Option<CheckedOutTemplate>> {
         if !template_cfg.fast_restart {
             *self = Self::Unsupported;
@@ -1589,7 +1594,7 @@ impl RestartTemplate {
             cp,
             template_now,
             disk_cap: cached_cap,
-            active_vm_gen,
+            ..
         } = self
         else {
             return Ok(None);
@@ -1644,7 +1649,9 @@ impl RestartTemplate {
                 return Err(err);
             }
         };
-        *active_vm_gen = Some(new_vm_gen);
+        // Caller commits `set_active_vm_gen(new_vm_gen)` AFTER reclaiming the
+        // outgoing VM so live replacements recognize and park the previous
+        // template instance instead of leaking it into `parked_machines` (#8328).
         Ok(Some((m, target_local, updated_carry)))
     }
 }
@@ -1774,7 +1781,6 @@ fn worker_loop(
                             incarnation,
                             coverage_carry.as_deref(),
                             deadline,
-                            vm_gen,
                         )?
                     else {
                         return Ok(None);
@@ -1791,6 +1797,7 @@ fn worker_loop(
                             &mut parked_restart_gens,
                         );
                     }
+                    restart_template.set_active_vm_gen(vm_gen);
                     machine = Some(*m);
                     current_vm_gen = vm_gen;
                     Ok(Some((meta, restart_local, updated_carry)))
@@ -5437,7 +5444,76 @@ impl LiveNode {
     ) -> Result<()> {
         let booted_schedule = cfg.schedule.clone();
         let new_vm_gen = self.alloc_vm_gen();
-        let (meta, updated_carry) = match &mut self.backend {
+        // On macOS HVF (1 VM/process), a live local VM cannot boot a second
+        // cold replacement VM in-process without destroying the live VM before
+        // `Machine::boot` succeeds (#8327). Stage the replacement in a dedicated
+        // child worker process and promote `self.backend` only on commit.
+        #[cfg(target_os = "macos")]
+        let macos_promoted_cold: Option<(NodeMeta, Option<Box<Coverage>>)> =
+            if matches!(self.backend, NodeBackend::Local(Some(_))) {
+                let xfer = if let Some(d) = &self.disk {
+                    let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
+                    {
+                        let g = d
+                            .lock()
+                            .map_err(|_| anyhow!("virtual disk lock poisoned during boot"))?;
+                        g.export_transfer_file(&tmp.0)?;
+                    }
+                    Some(tmp)
+                } else {
+                    None
+                };
+                let new_worker = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
+                if let Some(tmp) = xfer {
+                    new_worker.send(WorkerReq::ImportDisk {
+                        path: tmp.0.clone(),
+                        spill_dir: self.cfg.config.disk_dir.clone(),
+                    })?;
+                    match new_worker.recv()? {
+                        WorkerResp::ResultUnit(r) => r.with_context(|| {
+                            format!(
+                                "importing disk into replaced local node {}",
+                                self.cfg.name
+                            )
+                        })?,
+                        _ => bail!(
+                            "unexpected response to ImportDisk from node {}",
+                            self.cfg.name
+                        ),
+                    }
+                    drop(tmp);
+                }
+                new_worker.send(WorkerReq::Boot {
+                    config: Box::new(cfg.clone()),
+                    dirty_log,
+                    initial_local,
+                    vm_gen: new_vm_gen,
+                    post_boot: Some(post_boot.clone()),
+                })?;
+                let (meta, updated_carry) = match new_worker.recv()? {
+                    WorkerResp::Booted(res) => res.with_context(|| {
+                        format!(
+                            "restarting cluster node {} (boot {})",
+                            self.cfg.name, next_boot_count
+                        )
+                    })?,
+                    _ => bail!("unexpected response to Boot from node {}", self.cfg.name),
+                };
+                self.backend = NodeBackend::Worker(new_worker);
+                self.disk = None;
+                self.restart_worker_meta = None;
+                self.vm_gen = new_vm_gen;
+                Some((meta, updated_carry))
+            } else {
+                None
+            };
+        #[cfg(not(target_os = "macos"))]
+        let macos_promoted_cold: Option<(NodeMeta, Option<Box<Coverage>>)> = None;
+
+        let (meta, updated_carry) = if let Some(out) = macos_promoted_cold {
+            out
+        } else {
+            match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if self.disk.is_none()
                     && (cfg.disk_mib.is_some() || cfg.disk_image.is_some())
@@ -5530,7 +5606,7 @@ impl LiveNode {
                             ),
                         }
                     };
-                    if !has_cps {
+                    if !has_cps && self.meta.is_none() {
                         let NodeBackend::Worker(w) = &self.backend else {
                             unreachable!();
                         };
@@ -5627,20 +5703,29 @@ impl LiveNode {
                             })?,
                             _ => bail!("unexpected response to Boot from node {}", self.cfg.name),
                         };
-                        // Commit: swap in the new worker and park the old one.
+                        // Commit: swap in the new worker; park the old one only
+                        // if it still owns external checkpoints, otherwise drop it.
                         let old_vm_gen = self.vm_gen;
                         let old_backend =
                             std::mem::replace(&mut self.backend, NodeBackend::Worker(new_worker));
                         let NodeBackend::Worker(old_worker) = old_backend else {
                             unreachable!();
                         };
-                        self.parked_workers.insert(old_vm_gen, old_worker);
+                        if has_cps {
+                            if old_worker.send(WorkerReq::CommitWipeDisk).is_ok() {
+                                let _ = old_worker.recv();
+                            }
+                            self.parked_workers.insert(old_vm_gen, old_worker);
+                        } else {
+                            drop(old_worker);
+                        }
                         self.restart_worker_meta = None;
                         self.vm_gen = new_vm_gen;
                         (meta, updated_carry)
                     }
                 }
             }
+        }
         };
         self.commit_boot_metadata_infallible(
             meta,
@@ -5850,7 +5935,7 @@ impl LiveNode {
                     };
                     if self
                         .restart_worker_meta
-                        .is_some_and(|m| !has_cps && m.disk_cap == disk_cap)
+                        .is_some_and(|m| !has_cps && self.meta.is_none() && m.disk_cap == disk_cap)
                     {
                         return Ok(true);
                     }
@@ -6089,7 +6174,6 @@ impl LiveNode {
                                 next_incarnation,
                                 effective_carry.as_deref(),
                                 deadline,
-                                new_vm_gen,
                             )
                             .with_context(|| {
                                 format!(
@@ -6107,6 +6191,7 @@ impl LiveNode {
                                         &mut self.parked_restart_gens,
                                     );
                                 }
+                                self.restart_template.set_active_vm_gen(new_vm_gen);
                                 *opt = Some(m);
                                 self.vm_gen = new_vm_gen;
                                 Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
@@ -6130,7 +6215,6 @@ impl LiveNode {
                             next_incarnation,
                             effective_carry.as_deref(),
                             deadline,
-                            new_vm_gen,
                         )
                         .with_context(|| {
                             format!(
@@ -6148,6 +6232,7 @@ impl LiveNode {
                                     &mut self.parked_restart_gens,
                                 );
                             }
+                            self.restart_template.set_active_vm_gen(new_vm_gen);
                             *opt = Some(m);
                             self.vm_gen = new_vm_gen;
                             Some((meta, restart_local, updated_carry.or(effective_carry.clone())))
@@ -6219,11 +6304,14 @@ impl LiveNode {
                             };
                             (has_cps, disk_cap)
                         };
-                        // Reuse the active template child process directly if
-                        // it is already active with no external checkpoints
-                        // and matching disk geometry.
+                        // Reuse the active template child process directly only
+                        // when the node is already crashed (`self.meta.is_none()`),
+                        // has no external checkpoints, and matches disk geometry.
+                        // Live replacements always stage in a separate worker so
+                        // a preparation failure leaves the live VM intact (#8327).
                         if let Some(tpl_meta) = self.restart_worker_meta
                             && !has_cps
+                            && self.meta.is_none()
                             && tpl_meta.disk_cap == disk_cap
                         {
                             let restart_local = tpl_meta
@@ -6243,7 +6331,7 @@ impl LiveNode {
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
                                 incarnation: next_incarnation,
-                                coverage_carry: self.coverage_carry.clone(),
+                                coverage_carry: effective_carry.clone(),
                                 clear_disk: disk_cap.is_none(),
                                 vm_gen: new_vm_gen,
                             })?;
@@ -6262,7 +6350,11 @@ impl LiveNode {
                             match res {
                                 Ok((meta, updated_carry)) => {
                                     self.vm_gen = new_vm_gen;
-                                    Some((meta, restart_local, updated_carry))
+                                    Some((
+                                        meta,
+                                        restart_local,
+                                        updated_carry.or(effective_carry.clone()),
+                                    ))
                                 }
                                 Err(e) => {
                                     // Clear cached metadata so a poisoned worker
@@ -6430,6 +6522,9 @@ impl LiveNode {
                                     unreachable!();
                                 };
                                 if has_cps {
+                                    if old_w.send(WorkerReq::CommitWipeDisk).is_ok() {
+                                        let _ = old_w.recv();
+                                    }
                                     self.parked_workers.insert(old_vm_gen, old_w);
                                 } else {
                                     drop(old_w);
@@ -6961,6 +7056,23 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         } else {
             None
         };
+        // Reject checkpointed local macOS HVF live replacements BEFORE wiping
+        // the disk (covers `fast_restart = false` too, where `prewarm` returns
+        // early; #8327).
+        #[cfg(target_os = "macos")]
+        if let NodeBackend::Local(Some(m)) = &node.backend
+            && (self.has_cluster_checkpoints
+                || !node.parked_machines.is_empty()
+                || !node.disk_checkpoints.is_empty()
+                || m.has_checkpoints())
+        {
+            bail!(
+                "cannot replace checkpointed local macOS HVF node {} \
+                 (Hypervisor.framework allows only one VM per process; \
+                 release checkpoints or use the worker backend)",
+                node.cfg.name
+            );
+        }
         // Pre-warm the restart template before wiping the disk so a template
         // boot failure, checkpointed local HVF refusal, or deadline expiry
         // leaves live VM and disk untouched.
@@ -10693,6 +10805,14 @@ impl Cluster {
     /// until replaced via `FaultKind::ReplaceNode`).
     pub fn node_incarnation(&self, node: usize) -> u32 {
         self.nodes.get(node).map_or(0, |n| n.incarnation)
+    }
+
+    /// Returns the total number of parked local VM instances across all nodes
+    /// (used by integration tests to verify zero VM retention across repeated
+    /// live fast replacements; #8328).
+    #[doc(hidden)]
+    pub fn local_parked_vm_count(&self) -> usize {
+        self.nodes.iter().map(|n| n.parked_machines.len()).sum()
     }
 
     /// Returns `(fast_restarts, cold_restarts)` executed on `node` over the

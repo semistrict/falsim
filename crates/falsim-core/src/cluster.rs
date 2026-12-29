@@ -467,7 +467,7 @@ pub(crate) fn restore_incarnation_ext(
         .zip(ext.node_incarnations)
         .enumerate()
     {
-        if inc > 0 && inc >= node.boot_count {
+        if inc >= node.boot_count {
             bail!(
                 "cluster keyframe node {i} has impossible incarnation {inc} for boot_count {}",
                 node.boot_count
@@ -1587,6 +1587,24 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
     Ok((hashes, images))
 }
 
+fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
+    if node.root_blk != node.spec.job.root_blk {
+        bail!(
+            "cluster node {:?} manifest root_blk ({}) disagrees with spec.job.root_blk ({})",
+            node.name,
+            node.root_blk,
+            node.spec.job.root_blk
+        );
+    }
+    if node.root_blk && node.spec.image.is_none() {
+        bail!(
+            "cluster node {:?} manifest enables root_blk without spec.image",
+            node.name
+        );
+    }
+    Ok(())
+}
+
 /// Validates the pure-data manifest invariants enforced by
 /// [`config_from_manifest`] (format version, network config JSON, `stop_when`,
 /// per-node `role`, memory bounds, and `(disk_image, disk_image_hash)` pairs)
@@ -1603,20 +1621,7 @@ pub(crate) fn validate_manifest_and_collect_images(
     let mut images = Vec::new();
     for node in &manifest.nodes {
         parse_role(Some(&node.role))?;
-        if node.root_blk != node.spec.job.root_blk {
-            bail!(
-                "cluster node {:?} manifest root_blk ({}) disagrees with spec.job.root_blk ({})",
-                node.name,
-                node.root_blk,
-                node.spec.job.root_blk
-            );
-        }
-        if node.root_blk && node.spec.image.is_none() {
-            bail!(
-                "cluster node {:?} manifest enables root_blk without spec.image",
-                node.name
-            );
-        }
+        validate_manifest_node_root(node)?;
         if let Some(img) = &node.spec.image {
             images.push(img.clone());
         }
@@ -3008,6 +3013,7 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
     let stop_when = parse_stop_when(Some(&manifest.stop_when), false)?;
     let mut nodes = Vec::with_capacity(manifest.nodes.len());
     for n in &manifest.nodes {
+        validate_manifest_node_root(n)?;
         let cfg = node_machine_config(home, n, None)?;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
@@ -8115,14 +8121,21 @@ mod keyframe_file_tests {
         assert_eq!(back_v15.switch.control.node_incarnations().get(&0), Some(&3));
         decode_keyframe_live_assets(&v15_bytes).expect("gc accepts valid v15");
 
-        // Impossible incarnation >= boot_count (and u32::MAX) must fail closed in both restore and GC.
-        for bad_inc in [1u32, 2, u32::MAX] {
+        // Impossible incarnation >= boot_count (including boot_count == 0 and u32::MAX)
+        // must fail closed in both restore and GC (#8302, #8331).
+        for (bad_boot, bad_inc) in [(0u32, 0u32), (0, 1), (1, 1), (1, 2), (1, u32::MAX)] {
             let mut bad_inc_kf = v14_kf.clone();
-            bad_inc_kf.nodes[0].boot_count = 1;
+            bad_inc_kf.nodes[0].boot_count = bad_boot;
             bad_inc_kf.nodes[0].incarnation = bad_inc;
             let bad_inc_bytes = encode_keyframe(&bad_inc_kf).expect("encode impossible inc");
-            assert!(decode_keyframe(&bad_inc_bytes).is_err());
-            assert!(decode_keyframe_live_assets(&bad_inc_bytes).is_err());
+            assert!(
+                decode_keyframe(&bad_inc_bytes).is_err(),
+                "restore must reject (boot_count={bad_boot}, incarnation={bad_inc})"
+            );
+            assert!(
+                decode_keyframe_live_assets(&bad_inc_bytes).is_err(),
+                "gc must reject (boot_count={bad_boot}, incarnation={bad_inc})"
+            );
         }
 
         let mut v14_legacy = CKF_MAGIC.to_vec();
@@ -9680,16 +9693,19 @@ mod keyframe_file_tests {
             "unexpected cladefs-snap local error: {snap_err}"
         );
 
-        // validate_manifest_and_collect_images must reject mismatched root_blk or root_blk without spec.image.
+        // Both validate_manifest_and_collect_images AND config_from_manifest (used by
+        // ClusterRun::replay) must reject mismatched root_blk or root_blk without spec.image (#8334).
         let mut bad_mismatch = p_mixed.manifest.clone();
         bad_mismatch.nodes[0].root_blk = !bad_mismatch.nodes[0].spec.job.root_blk;
         assert!(validate_manifest_and_collect_images(&bad_mismatch).is_err());
+        assert!(config_from_manifest(&home, &bad_mismatch).is_err());
 
         let mut bad_no_img = p_mixed.manifest.clone();
         bad_no_img.nodes[0].root_blk = true;
         bad_no_img.nodes[0].spec.job.root_blk = true;
         bad_no_img.nodes[0].spec.image = None;
         assert!(validate_manifest_and_collect_images(&bad_no_img).is_err());
+        assert!(config_from_manifest(&home, &bad_no_img).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

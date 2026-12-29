@@ -473,8 +473,11 @@ fn discard_superseded_actions_for_events(
     events: &[NetEvent],
     actions: &mut Vec<(u64, FaultAction)>,
 ) {
+    // Scoped strictly to `NodeReplace` (never `NodeCrash`) so legacy recordings
+    // with equal-timestamp `[StepClock, Crash, Restart]` batches preserve exact
+    // replay semantics (#8299, #8330).
     for ev in events {
-        if let NetEvent::NodeCrash { node, .. } | NetEvent::NodeReplace { node, .. } = *ev {
+        if let NetEvent::NodeReplace { node, .. } = *ev {
             actions.retain(|(_, a)| a.superseded_node() != Some(node));
         }
     }
@@ -1019,6 +1022,12 @@ impl NetSwitch {
         };
         let mut src_tx_seq = state.src_tx_seq;
         src_tx_seq.resize(node_count, 0);
+        let replacements: u64 = state
+            .control
+            .node_incarnations()
+            .values()
+            .map(|&inc| u64::from(inc))
+            .sum();
         let control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
@@ -1053,7 +1062,7 @@ impl NetSwitch {
             cached_topo: None,
             record_nemesis_faults: false,
             recorded_nemesis_faults: Vec::new(),
-            replacements: 0,
+            replacements,
         }
     }
 
@@ -2105,8 +2114,21 @@ impl NetSwitch {
                     continue;
                 }
                 let ev_start = events.len();
+                let prev_blocked = self.blocked.clone();
+                let prev_stats = self.stats;
+                let prev_recorded = self.recorded_nemesis_faults.len();
                 let mut tick_actions = Vec::new();
-                self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks)?;
+                if let Err(err) = self.run_nemesis_tick(t, &nem, events, &mut tick_actions, hooks) {
+                    // Roll back switch-only mutations (e.g. Partition/Heal) and
+                    // emitted events from this tick so a failed ReplaceNode/
+                    // Restart/Crash hook never leaks a partial tick (#8333).
+                    self.blocked = prev_blocked;
+                    self.stats = prev_stats;
+                    self.cached_topo = None;
+                    self.recorded_nemesis_faults.truncate(prev_recorded);
+                    events.truncate(ev_start);
+                    return Err(err);
+                }
                 self.next_nemesis_ns = t.saturating_add(tick);
                 discard_superseded_actions_for_events(&events[ev_start..], actions);
                 for a in tick_actions {
@@ -4290,5 +4312,114 @@ mod tests {
             act_o.iter().any(|(_, a)| matches!(a, FaultAction::Pause(1))),
             "Pause(1) on unaffected node 1 must still be emitted: {act_o:?}"
         );
+
+        // Regression test (#8330): legacy `[StepClock(0), Crash(0), Restart(0)]`
+        // at the same timestamp must preserve `StepClock(0)` (filtering applies
+        // strictly to `ReplaceNode`, never legacy `Crash`).
+        let mut sw_legacy_batch = NetSwitch::new(NetSwitchConfig {
+            node_count: 2,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::StepClock {
+                        node: 0,
+                        delta_ns: 5_000_000,
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Crash { node: 0 },
+                },
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::Restart { node: 0 },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        });
+        let mut h_legacy_batch = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: false,
+        };
+        let mut ev_lb = Vec::new();
+        let mut act_lb = Vec::new();
+        sw_legacy_batch
+            .fire_due_timed_faults_with(10_000_000, &mut ev_lb, &mut act_lb, &mut h_legacy_batch)
+            .unwrap();
+        assert!(
+            act_lb
+                .iter()
+                .any(|(_, a)| matches!(a, FaultAction::StepClock(0, 5_000_000))),
+            "legacy Crash/Restart batch must preserve StepClock(0): {act_lb:?}"
+        );
+
+        // Regression test (#8332): NetSwitch::restore derives replacements from
+        // control node incarnations so branch rollback preserves the count.
+        let snap_cfg = sw.config().clone();
+        let snap_state = sw.snapshot();
+        let restored_sw = NetSwitch::restore(snap_cfg, snap_state);
+        assert_eq!(restored_sw.replacements(), sw.replacements());
+        assert_eq!(restored_sw.node_incarnation(0), 2);
+
+        // Regression test (#8333): a failed nemesis ReplaceNode after Partition
+        // in the same tick rolls back blocked state and events completely so
+        // retrying the same tick emits `[Partition, NodeReplace]`, never `Heal`.
+        let atomic_nem_cfg = NetSwitchConfig {
+            node_count: 2,
+            seed: 123,
+            nemesis: Some(NemesisConfig {
+                tick_ns: 10_000_000,
+                partition_prob_ppm: 1_000_000,
+                heal_prob_ppm: 1_000_000,
+                replace_prob_ppm: 1_000_000,
+                max_crashed: 1,
+                eligible_nodes: vec![0, 1],
+                ..NemesisConfig::default()
+            }),
+            ..NetSwitchConfig::default()
+        };
+        let mut sw_atomic = NetSwitch::new(atomic_nem_cfg.clone());
+        sw_atomic.set_record_nemesis_faults(true);
+        let mut h_atomic = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: true,
+        };
+        let mut ev_atomic = Vec::new();
+        let mut act_atomic = Vec::new();
+        assert!(
+            sw_atomic
+                .fire_due_timed_faults_with(10_000_000, &mut ev_atomic, &mut act_atomic, &mut h_atomic)
+                .is_err()
+        );
+        assert!(ev_atomic.is_empty(), "failed tick must emit zero events: {ev_atomic:?}");
+        assert!(act_atomic.is_empty(), "failed tick must emit zero actions: {act_atomic:?}");
+        assert_eq!(sw_atomic.stats().partitions, 0, "failed tick must roll back partition stats");
+        assert!(sw_atomic.take_recorded_nemesis_faults().is_empty());
+
+        // Retry at the exact same timestamp: must match a clean run identically.
+        sw_atomic.set_record_nemesis_faults(true);
+        sw_atomic
+            .fire_due_timed_faults_with(10_000_000, &mut ev_atomic, &mut act_atomic, &mut h_atomic)
+            .unwrap();
+        let mut sw_clean = NetSwitch::new(atomic_nem_cfg);
+        let mut h_clean = MockReplaceHooks {
+            boots: vec![1, 1],
+            incarnations: vec![0, 0],
+            fail_next: false,
+        };
+        let mut ev_clean = Vec::new();
+        let mut act_clean = Vec::new();
+        sw_clean
+            .fire_due_timed_faults_with(10_000_000, &mut ev_clean, &mut act_clean, &mut h_clean)
+            .unwrap();
+        assert_eq!(ev_atomic, ev_clean, "retried tick must match clean replay identically");
+        assert!(ev_atomic.iter().any(|e| matches!(e, NetEvent::Partition { .. })));
+        assert!(ev_atomic.iter().any(|e| matches!(e, NetEvent::NodeReplace { .. })));
+        assert!(!ev_atomic.iter().any(|e| matches!(e, NetEvent::Heal { .. })));
     }
 }
