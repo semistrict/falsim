@@ -85,10 +85,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Fetch PR base for allowlist ratchet
+      - name: Fetch PR base for guardrails
         if: github.event_name == 'pull_request'
-        run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+        run: git fetch --no-tags origin "${{ github.event.pull_request.base.sha }}"
 
       - name: Prose lint
         run: python3 tools/check-prose.py
@@ -101,8 +103,20 @@ jobs:
             python3 tools/check-rules.py
           fi
 
-      - name: Rule checker unit tests
-        run: python3 -m unittest -v tools/test_check_rules.py
+      - name: Format freeze and test-weakening guardrails
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > /tmp/pr-message.txt
+          python3 tools/format-freeze.py --base "${{ github.event.pull_request.base.sha }}" --head HEAD --message-file /tmp/pr-message.txt
+          python3 tools/test-weakening.py --base "${{ github.event.pull_request.base.sha }}" --head HEAD --message-file /tmp/pr-message.txt
+
+      - name: Guardrail and tool unit tests
+        run: |
+          python3 -m unittest -v tools/test_check_rules.py tools/test_check_changed.py tools/test_format_freeze.py tools/test_test_weakening.py
+          node --test tools/setup-worktree.test.mjs .github/scripts/test-delta.test.cjs
 
   release-tools:
     needs: [changes]
