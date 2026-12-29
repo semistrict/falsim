@@ -4778,12 +4778,16 @@ impl LiveNode {
             }
         };
         self.meta = None;
-        let mut m = taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))?;
+        let taken = taken.with_context(|| format!("node {} is crashed at this point", self.cfg.name))?;
         #[cfg(not(target_os = "macos"))]
-        if dirty_log == DirtyLog::On {
-            m.enable_dirty_log()?;
-        }
-        Ok(m)
+        let taken = {
+            let mut m = taken;
+            if dirty_log == DirtyLog::On {
+                m.enable_dirty_log()?;
+            }
+            m
+        };
+        Ok(taken)
     }
 
     fn set_disk_faults(&mut self, faults: DiskFaultConfig) -> Result<()> {

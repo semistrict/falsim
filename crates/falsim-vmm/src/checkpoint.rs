@@ -506,21 +506,25 @@ impl KeptPages {
 
     /// Room for `pages` pages without growing.
     fn with_capacity(pages: usize) -> KeptPages {
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
         #[cfg(target_os = "linux")]
-        if pages >= 512 && bytes.capacity() >= (2 << 20) {
-            // SAFETY: advising MADV_HUGEPAGE on our own freshly allocated
-            // backing buffer changes no contents; the kernel ignores unaligned
-            // hints safely.
-            let _ = unsafe {
-                libc::madvise(
-                    bytes.as_mut_ptr().cast(),
-                    bytes.capacity(),
-                    libc::MADV_HUGEPAGE,
-                )
-            };
-        }
+        let bytes: Vec<u8> = {
+            let mut bytes = Vec::with_capacity(pages * PAGE_SIZE);
+            if pages >= 512 && bytes.capacity() >= (2 << 20) {
+                // SAFETY: advising MADV_HUGEPAGE on our own freshly allocated
+                // backing buffer changes no contents; the kernel ignores
+                // unaligned hints safely.
+                let _ = unsafe {
+                    libc::madvise(
+                        bytes.as_mut_ptr().cast(),
+                        bytes.capacity(),
+                        libc::MADV_HUGEPAGE,
+                    )
+                };
+            }
+            bytes
+        };
+        #[cfg(not(target_os = "linux"))]
+        let bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
         KeptPages {
             at: HashMap::with_capacity(pages),
             bytes,
