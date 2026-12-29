@@ -127,7 +127,7 @@ pub struct FaultSpecFile {
     pub at_ms: u64,
     /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`,
     /// `"restart"`, `"replace_node"`, `"stall_disk"`, `"unstall_disk"`,
-    /// `"set_disk_error"`.
+    /// `"set_disk_error"`, `"mount_files"`.
     pub kind: String,
     #[serde(default)]
     pub groups: Vec<Vec<String>>,
@@ -143,6 +143,10 @@ pub struct FaultSpecFile {
     /// `"set_disk_error"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_error_ppm: Option<u32>,
+    /// Read-only host file or directory mounts to seal and attach at `at_ms`
+    /// when `kind = "mount_files"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<NodeMountSpec>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {

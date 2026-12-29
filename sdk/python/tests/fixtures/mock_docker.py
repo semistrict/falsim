@@ -79,7 +79,10 @@ def _cmd_save(args: list[str], state: dict) -> int:
     if not out_path or not ref:
         sys.stderr.write("usage: docker save -o <file> <image>\n")
         return 1
-    img = state.get("images", {}).get(ref)
+    images = state.get("images", {})
+    img = images.get(ref)
+    if img is None:
+        img = next((v for v in images.values() if v.get("id") == ref), None)
     if img is None:
         sys.stderr.write(f"Error: No such image: {ref}\n")
         return 1

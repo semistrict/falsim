@@ -596,12 +596,21 @@ pub(crate) fn restore_disk_fault_ext(
     Ok(())
 }
 
+/// Per-node out-of-band `virtio-fs` `/files` state persisted in `.ckf` v17 and
+/// saved cluster snapshot v18.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterNodeVirtioFsFilesExt {
+    pub(crate) live_state: Option<falsim_vmm::virtio_fs::VirtioFsFilesState>,
+    pub(crate) effective_bundle_hash: Option<[u8; 32]>,
+    pub(crate) prior_boots_read_set: falsim_vmm::virtio_fs::FuseReadSet,
+}
+
 /// Out-of-band per-node `virtio-fs` `/files` state persisted in `.ckf` v17 and
 /// saved cluster snapshot v18 so v3..v16 `.ckf` and v3..v17 `.rwcsnap` bincode
 /// streams stay untouched.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClusterVirtioFsFilesExtension {
-    pub(crate) nodes: Vec<Option<falsim_vmm::virtio_fs::VirtioFsFilesState>>,
+    pub(crate) nodes: Vec<ClusterNodeVirtioFsFilesExt>,
 }
 
 pub(crate) fn extract_virtio_fs_files_ext(ckf: &ClusterKeyframe) -> ClusterVirtioFsFilesExtension {
@@ -609,11 +618,14 @@ pub(crate) fn extract_virtio_fs_files_ext(ckf: &ClusterKeyframe) -> ClusterVirti
         nodes: ckf
             .nodes
             .iter()
-            .map(|n| {
-                n.keyframe
+            .map(|n| ClusterNodeVirtioFsFilesExt {
+                live_state: n
+                    .keyframe
                     .as_ref()
                     .and_then(|kf| kf.virtio_state().fs.as_ref())
-                    .and_then(|fs| fs.files_state())
+                    .and_then(|fs| fs.files_state()),
+                effective_bundle_hash: n.virtio_fs_bundle_hash,
+                prior_boots_read_set: n.virtio_fs_prior_read_set.clone(),
             })
             .collect(),
     }
@@ -630,8 +642,10 @@ pub(crate) fn restore_virtio_fs_files_ext(
             ckf.nodes.len()
         );
     }
-    for (i, (node, fs_state)) in ckf.nodes.iter_mut().zip(ext.nodes).enumerate() {
-        let Some(state) = fs_state else {
+    for (i, (node, node_ext)) in ckf.nodes.iter_mut().zip(ext.nodes).enumerate() {
+        node.virtio_fs_bundle_hash = node_ext.effective_bundle_hash;
+        node.virtio_fs_prior_read_set = node_ext.prior_boots_read_set;
+        let Some(state) = node_ext.live_state else {
             continue;
         };
         let Some(kf) = node.keyframe.as_mut() else {
@@ -645,15 +659,73 @@ pub(crate) fn restore_virtio_fs_files_ext(
                 "cluster keyframe node {i} carries virtio-fs-files state without a virtio-fs device"
             );
         };
+        if let (Some(live_hash), Some(eff_hash)) =
+            (state.bundle_hash, node.virtio_fs_bundle_hash)
+            && live_hash != eff_hash
+        {
+            bail!(
+                "cluster keyframe node {i} live virtio-fs bundle hash disagrees with effective reboot bundle hash"
+            );
+        }
         fs.restore_files_state(Some(state), None)?;
         kf.set_virtio_state(virtio);
     }
     Ok(())
 }
 
+/// Validates every node's restored `virtio-fs` `/files` snapshot state against
+/// its referenced `.fbundle` under `home.bundles()`, caching loaded bundles in
+/// `bundle_cache` so multi-keyframe GC scans hash each unique `.fbundle` once
+/// while sharing the exact same single-authority validator as hypervisor restore.
+pub(crate) fn validate_keyframe_virtio_fs_bundles(
+    home: &Home,
+    ckf: &ClusterKeyframe,
+    bundle_cache: &mut HashMap<[u8; 32], std::sync::Arc<falsim_vmm::virtio_fs::MountedFilesTree>>,
+) -> Result<()> {
+    let mut load_cached = |hash: [u8; 32]| -> Result<std::sync::Arc<falsim_vmm::virtio_fs::MountedFilesTree>> {
+        if let Some(tree) = bundle_cache.get(&hash) {
+            return Ok(std::sync::Arc::clone(tree));
+        }
+        let path = crate::files_bundle::bundle_path(home, &hash);
+        let tree = crate::files_bundle::load_bundle_file(&path, Some(hash)).with_context(|| {
+            format!("validating virtio-fs bundle {}", path.display())
+        })?;
+        bundle_cache.insert(hash, std::sync::Arc::clone(&tree));
+        Ok(tree)
+    };
+    for (i, node) in ckf.nodes.iter().enumerate() {
+        if let Some(fs) = node
+            .keyframe
+            .as_ref()
+            .and_then(|kf| kf.virtio_state().fs.as_ref())
+            && fs.files_state().is_some()
+        {
+            let tree = match fs.mounted_bundle_hash() {
+                Some(h) => Some(load_cached(h)?),
+                None => None,
+            };
+            fs.validate_with_tree(tree.as_deref()).with_context(|| {
+                format!("validating virtio-fs /files snapshot state for cluster node {i}")
+            })?;
+        }
+        if let Some(hash) = node.virtio_fs_bundle_hash {
+            let tree = load_cached(hash).with_context(|| {
+                format!("validating reboot virtio-fs bundle for cluster node {i}")
+            })?;
+            if !node.virtio_fs_prior_read_set.matches(&tree) {
+                bail!(
+                    "cluster keyframe node {i} prior-boot virtio-fs read set contradicts effective bundle {}",
+                    crate::files_bundle::format_bundle_hash(&hash)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Collects every content-addressed `.fbundle` hash referenced by a
-/// [`ClusterKeyframe`] (live `virtio-fs` state plus scheduled/dynamic
-/// `FaultKind::MountFiles` entries).
+/// [`ClusterKeyframe`] (live `virtio-fs` state, reboot bundle hash, plus
+/// scheduled/dynamic `FaultKind::MountFiles` entries).
 pub(crate) fn collect_keyframe_bundle_hashes(ckf: &ClusterKeyframe, out: &mut Vec<[u8; 32]>) {
     for node in &ckf.nodes {
         if let Some(hash) = node
@@ -662,6 +734,9 @@ pub(crate) fn collect_keyframe_bundle_hashes(ckf: &ClusterKeyframe, out: &mut Ve
             .and_then(|kf| kf.virtio_state().fs.as_ref())
             .and_then(|fs| fs.mounted_bundle_hash())
         {
+            out.push(hash);
+        }
+        if let Some(hash) = node.virtio_fs_bundle_hash {
             out.push(hash);
         }
     }
@@ -680,7 +755,8 @@ pub(crate) fn collect_keyframe_bundle_hashes(ckf: &ClusterKeyframe, out: &mut Ve
 }
 
 /// Extracts every `.fbundle` hash referenced in a persisted `cluster.json`
-/// manifest (`nodes[].files_bundle` and `network_json.faults`).
+/// manifest (`nodes[].files_bundle` and `network_json.faults`). Fails closed
+/// on malformed `files_bundle` hex or invalid `network_json`.
 pub(crate) fn collect_manifest_bundle_hashes(manifest: &ClusterManifest) -> Result<Vec<[u8; 32]>> {
     let mut out = Vec::new();
     for node in &manifest.nodes {
@@ -691,11 +767,11 @@ pub(crate) fn collect_manifest_bundle_hashes(manifest: &ClusterManifest) -> Resu
             out.push(hash);
         }
     }
-    if let Ok(sc) = serde_json::from_value::<NetSwitchConfig>(manifest.network_json.clone()) {
-        for f in &sc.faults {
-            if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
-                out.push(bundle_hash);
-            }
+    let sc: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
+        .context("decoding cluster network_json from manifest")?;
+    for f in &sc.faults {
+        if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
+            out.push(bundle_hash);
         }
     }
     Ok(out)
@@ -879,15 +955,20 @@ pub struct PulledImageInfo {
 type OciSourceCacheKey = (Option<falsim_trace::cluster::DockerBuildSpec>, Option<String>);
 
 /// Resolves every distinct `(build, image)` OCI source referenced by
-/// `spec_file.nodes` concurrently across host threads and returns them keyed by
-/// `(build, image)`.
+/// `spec_file.nodes` and returns them keyed by `(build, image)`.
+///
+/// Builds (`build.is_some()`) run in Phase 1 before image-only consumers
+/// (`build.is_none()`) in Phase 2 so a node consuming a tag built by another
+/// node reuses the producer's resolved image directly without racing `docker
+/// build` or re-saving a mutable tag.
 fn resolve_cluster_oci_sources_parallel(
     home: &Home,
     spec_file: &ClusterSpecFile,
     spec_dir: &Path,
     arch: &str,
 ) -> Result<HashMap<OciSourceCacheKey, crate::oci::ResolvedOciImage>> {
-    let mut unique: Vec<(OciSourceCacheKey, String, String)> = Vec::new();
+    let mut builders: Vec<(OciSourceCacheKey, String, String)> = Vec::new();
+    let mut image_only: Vec<(OciSourceCacheKey, String, String)> = Vec::new();
     let mut seen: HashSet<OciSourceCacheKey> = HashSet::new();
     for n in &spec_file.nodes {
         if n.image.is_none() && n.build.is_none() {
@@ -903,59 +984,110 @@ fn resolve_cluster_oci_sources_parallel(
                     .unwrap_or_else(|| ".".to_string());
                 format!("build:{ctx}")
             });
-            unique.push((key, n.name.clone(), label));
+            if key.0.is_some() {
+                builders.push((key, n.name.clone(), label));
+            } else {
+                image_only.push((key, n.name.clone(), label));
+            }
         }
     }
-    if unique.is_empty() {
+    if builders.is_empty() && image_only.is_empty() {
         return Ok(HashMap::new());
     }
-    if unique.len() == 1 {
-        let (key, node_name, label) = unique.pop().expect("len == 1");
-        let resolved = crate::oci::resolve_node_oci_source(
-            home,
-            key.1.as_deref(),
-            key.0.as_ref(),
-            spec_dir,
-            arch,
-        )
-        .with_context(|| format!("resolving OCI image/build {label:?} for node {node_name:?}"))?;
-        let mut map = HashMap::with_capacity(1);
+
+    let run_batch = |batch: Vec<(OciSourceCacheKey, String, String)>|
+     -> Result<Vec<(OciSourceCacheKey, crate::oci::ResolvedOciImage)>> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        if batch.len() == 1 {
+            let (key, node_name, label) = batch.into_iter().next().expect("len == 1");
+            let resolved = crate::oci::resolve_node_oci_source(
+                home,
+                key.1.as_deref(),
+                key.0.as_ref(),
+                spec_dir,
+                arch,
+            )
+            .with_context(|| {
+                format!("resolving OCI image/build {label:?} for node {node_name:?}")
+            })?;
+            return Ok(vec![(key, resolved)]);
+        }
+        let results: Vec<Result<(OciSourceCacheKey, crate::oci::ResolvedOciImage)>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .into_iter()
+                    .map(|(key, node_name, label)| {
+                        scope.spawn(move || {
+                            let resolved = crate::oci::resolve_node_oci_source(
+                                home,
+                                key.1.as_deref(),
+                                key.0.as_ref(),
+                                spec_dir,
+                                arch,
+                            )
+                            .with_context(|| {
+                                format!(
+                                    "resolving OCI image/build {label:?} for node {node_name:?}"
+                                )
+                            })?;
+                            Ok((key, resolved))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(res) => res,
+                        Err(_) => bail!("OCI resolution worker thread panicked"),
+                    })
+                    .collect()
+            });
+        results.into_iter().collect()
+    };
+
+    let mut map = HashMap::with_capacity(builders.len() + image_only.len());
+    let mut built_by_tag: HashMap<String, crate::oci::ResolvedOciImage> = HashMap::new();
+
+    // Phase 1: run Dockerfile builds. If multiple distinct builds target the
+    // same explicit image tag, serialize them so tags cannot collide mid-build.
+    let mut tag_counts: HashMap<&str, usize> = HashMap::new();
+    for (key, _, _) in &builders {
+        if let Some(tag) = key.1.as_deref() {
+            *tag_counts.entry(tag).or_default() += 1;
+        }
+    }
+    let has_tag_collision = tag_counts.values().any(|&c| c > 1);
+    let built_results = if has_tag_collision {
+        let mut out = Vec::with_capacity(builders.len());
+        for item in builders {
+            out.extend(run_batch(vec![item])?);
+        }
+        out
+    } else {
+        run_batch(builders)?
+    };
+    for (key, resolved) in built_results {
+        if let Some(tag) = key.1.as_ref() {
+            built_by_tag.insert(tag.clone(), resolved.clone());
+        }
         map.insert(key, resolved);
-        return Ok(map);
     }
 
-    let results: Vec<Result<(OciSourceCacheKey, crate::oci::ResolvedOciImage)>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = unique
-                .into_iter()
-                .map(|(key, node_name, label)| {
-                    scope.spawn(move || {
-                        let resolved = crate::oci::resolve_node_oci_source(
-                            home,
-                            key.1.as_deref(),
-                            key.0.as_ref(),
-                            spec_dir,
-                            arch,
-                        )
-                        .with_context(|| {
-                            format!("resolving OCI image/build {label:?} for node {node_name:?}")
-                        })?;
-                        Ok((key, resolved))
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(res) => res,
-                    Err(_) => bail!("OCI resolution worker thread panicked"),
-                })
-                .collect()
-        });
-
-    let mut map = HashMap::with_capacity(results.len());
-    for res in results {
-        let (key, resolved) = res?;
+    // Phase 2: reuse any tag built in Phase 1 directly, and resolve remaining
+    // image-only sources in parallel.
+    let mut remaining_images = Vec::new();
+    for item in image_only {
+        if let Some(tag) = item.0.1.as_deref()
+            && let Some(built) = built_by_tag.get(tag)
+        {
+            map.insert(item.0, built.clone());
+            continue;
+        }
+        remaining_images.push(item);
+    }
+    for (key, resolved) in run_batch(remaining_images)? {
         map.insert(key, resolved);
     }
     Ok(map)
@@ -1638,6 +1770,8 @@ pub(crate) fn convert_v3_keyframe(
             pending_rx: ln.pending_rx,
             pending_vsock_responses: Vec::new(),
             coverage_carry: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
         });
     }
     if wrote_pages
@@ -1688,10 +1822,14 @@ pub(crate) fn validate_manifest_disk_image_pair<'a>(
 }
 
 /// Single authoritative extractor for image paths (`spec.image` and
-/// `disk_image`) named by a cluster manifest JSON blob (recorded `cluster.json`
-/// or embedded inside an exported snapshot). Fails closed if `nodes` is missing
-/// or the JSON is malformed.
-pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+/// `disk_image`) and `.fbundle` hashes (`nodes[].files_bundle` and
+/// `network_json.faults`) named by a cluster manifest JSON blob (recorded
+/// `cluster.json` or embedded inside an exported snapshot). Fails closed if
+/// `nodes` is missing, `files_bundle` is malformed, or `network_json` is
+/// invalid.
+pub(crate) fn extract_cluster_manifest_assets(
+    bytes: &[u8],
+) -> Result<(Vec<PathBuf>, Vec<[u8; 32]>)> {
     peek_cluster_manifest_version(bytes)?;
     #[derive(serde::Deserialize)]
     struct MinNode {
@@ -1704,13 +1842,18 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
         disk_image: Option<PathBuf>,
         #[serde(default)]
         disk_image_hash: Option<String>,
+        #[serde(default)]
+        files_bundle: Option<String>,
     }
     #[derive(serde::Deserialize)]
     struct MinManifest {
         nodes: Vec<MinNode>,
+        #[serde(default)]
+        network_json: Option<serde_json::Value>,
     }
     let manifest: MinManifest = serde_json::from_slice(bytes)?;
     let mut images = Vec::new();
+    let mut bundles = Vec::new();
     for (idx, node) in manifest.nodes.into_iter().enumerate() {
         let label = node
             .name
@@ -1746,8 +1889,28 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
         )? {
             images.push(disk_img.to_path_buf());
         }
+        if let Some(hex) = node.files_bundle.as_deref() {
+            let hash = crate::files_bundle::parse_bundle_hash(hex).with_context(|| {
+                format!("cluster node {label} has malformed files_bundle hash {hex:?}")
+            })?;
+            bundles.push(hash);
+        }
     }
-    Ok(images)
+    if let Some(net_json) = manifest.network_json {
+        let sc: NetSwitchConfig = serde_json::from_value(net_json)
+            .context("decoding cluster network_json from manifest")?;
+        for f in &sc.faults {
+            if let FaultKind::MountFiles { bundle_hash, .. } = f.kind {
+                bundles.push(bundle_hash);
+            }
+        }
+    }
+    Ok((images, bundles))
+}
+
+#[cfg(test)]
+pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBuf>> {
+    Ok(extract_cluster_manifest_assets(bytes)?.0)
 }
 
 /// Computes the exact guest RAM page count for every node in `manifest`,
@@ -1948,10 +2111,14 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
 pub(crate) type ClusterLiveAssets = (Vec<[u8; 32]>, Vec<PathBuf>, Vec<[u8; 32]>);
 
 /// Scans a recorded cluster run directory's sorted `.ckf` keyframe sequence,
-/// validating every keyframe (including per-boot RAM chains and page bounds
-/// against the run's `cluster.json` manifest) and returning every referenced
-/// non-zero page hash and `disk.base_image` path (#1422).
-pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<ClusterLiveAssets> {
+/// validating every keyframe (including per-boot RAM chains, page bounds
+/// against the run's `cluster.json` manifest, and `virtio-fs` `/files`
+/// bundle consistency when `home` is provided) and returning every referenced
+/// non-zero page hash, `disk.base_image` path, and `.fbundle` hash (#1422).
+pub(crate) fn scan_cluster_dir_keyframes(
+    dir: &Path,
+    home: Option<&Home>,
+) -> Result<ClusterLiveAssets> {
     let kf_dir = dir.join(CLUSTER_KEYFRAMES_DIR);
     let entries = match fs::read_dir(&kf_dir) {
         Ok(entries) => entries,
@@ -2030,6 +2197,7 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<ClusterLiveAssets
     let mut hashes = Vec::new();
     let mut images = Vec::new();
     let mut bundles = Vec::new();
+    let mut bundle_cache = HashMap::new();
     for kf in &decoded {
         match kf {
             DecodedKeyframeFile::Current(c) => {
@@ -2040,6 +2208,14 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<ClusterLiveAssets
                             kf_dir.display()
                         )
                     })?;
+                if let Some(h) = home {
+                    validate_keyframe_virtio_fs_bundles(h, c, &mut bundle_cache).with_context(|| {
+                        format!(
+                            "validating recorded cluster virtio-fs bundles under {} (repair or remove the cluster before running gc)",
+                            kf_dir.display()
+                        )
+                    })?;
+                }
                 collect_keyframe_live_assets(c, &mut hashes, &mut images)?;
                 collect_keyframe_bundle_hashes(c, &mut bundles);
             }
@@ -2911,6 +3087,82 @@ pub fn prepare_cluster(
                     node: i,
                     io_error_ppm,
                     until_ns,
+                }
+            }
+            "mount_files" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("mount_files fault requires `node = \"...\"`")?;
+                let &i = name_to_idx.get(name).with_context(|| {
+                    format!("mount_files fault references unknown node {name:?}")
+                })?;
+                if f.mounts.is_empty() {
+                    bail!("mount_files fault on node {name:?} requires non-empty `mounts`");
+                }
+                let boot_mounts = &spec_file.nodes[i].mounts;
+                if boot_mounts.is_empty() {
+                    bail!(
+                        "mount_files fault on node {name:?} requires `mounts` to be configured on that node at boot"
+                    );
+                }
+                let mut expected_targets = Vec::with_capacity(boot_mounts.len());
+                for bm in boot_mounts {
+                    let host_path = if bm.source.is_absolute() {
+                        bm.source.clone()
+                    } else {
+                        spec_dir.join(&bm.source)
+                    };
+                    let meta = fs::metadata(&host_path).with_context(|| {
+                        format!(
+                            "node {name:?} boot mount source {} does not exist",
+                            host_path.display()
+                        )
+                    })?;
+                    expected_targets.push((
+                        crate::files_bundle::normalize_guest_mount_path(&bm.target)?,
+                        meta.is_dir(),
+                    ));
+                }
+                expected_targets.sort();
+
+                let mut host_mounts = Vec::with_capacity(f.mounts.len());
+                let mut actual_targets = Vec::with_capacity(f.mounts.len());
+                for m in &f.mounts {
+                    let host_path = if m.source.is_absolute() {
+                        m.source.clone()
+                    } else {
+                        spec_dir.join(&m.source)
+                    };
+                    let meta = fs::metadata(&host_path).with_context(|| {
+                        format!(
+                            "mount_files fault on node {name:?}: source {} does not exist",
+                            host_path.display()
+                        )
+                    })?;
+                    actual_targets.push((
+                        crate::files_bundle::normalize_guest_mount_path(&m.target)?,
+                        meta.is_dir(),
+                    ));
+                    host_mounts.push(crate::files_bundle::HostMountSpec {
+                        host_path,
+                        guest_path: m.target.clone(),
+                        read_only: m.read_only,
+                    });
+                }
+                actual_targets.sort();
+                if actual_targets != expected_targets {
+                    bail!(
+                        "mount_files fault on node {name:?} targets must match the node's initialized boot mount targets"
+                    );
+                }
+                let (_, bundle_hash) =
+                    crate::files_bundle::seal_mounts_to_bundle(home, &host_mounts).with_context(
+                        || format!("sealing mount_files fault bundle for node {name:?}"),
+                    )?;
+                FaultKind::MountFiles {
+                    node: i,
+                    bundle_hash,
                 }
             }
             other => bail!("unknown fault kind {other:?}"),
@@ -5312,10 +5564,10 @@ fn cluster_dir_created_secs(dir: &Path, manifest: Option<&ClusterManifest>) -> u
         .map_or(0, |d| d.as_secs())
 }
 
-fn validate_cluster_dir(dir: &Path) -> Result<ClusterRun> {
+fn validate_cluster_dir(home: &Home, dir: &Path) -> Result<ClusterRun> {
     let run = ClusterRun::open(dir)?;
     let _ = validate_manifest_and_collect_images(&run.manifest)?;
-    let _ = crate::gc::scan_cluster_dir_assets(dir)?;
+    let _ = crate::gc::scan_cluster_dir_assets(dir, Some(home))?;
     Ok(run)
 }
 
@@ -5385,7 +5637,7 @@ pub fn prune_clusters(
             let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &id)? else {
                 continue;
             };
-            match validate_cluster_dir(&dir) {
+            match validate_cluster_dir(home, &dir) {
                 Ok(_) => {}
                 Err(err) if is_newer_format_error(&err) => {
                     skipped_newer.push(SkippedNewerCluster {
@@ -5512,7 +5764,7 @@ pub fn prune_clusters(
             if filter.invalid {
                 // Re-verify invalid status under the exclusive lock so a
                 // concurrently published recording is never deleted.
-                match validate_cluster_dir(&dir) {
+                match validate_cluster_dir(home, &dir) {
                     Ok(_) => continue,
                     Err(err) if is_newer_format_error(&err) => {
                         skipped_newer.push(SkippedNewerCluster {
@@ -5762,6 +6014,8 @@ fn compare_cluster_keyframe(
             || rec.pending_rx != act.pending_rx
             || rec.pending_vsock_responses != act.pending_vsock_responses
             || rec.coverage_carry != act.coverage_carry
+            || rec.virtio_fs_bundle_hash != act.virtio_fs_bundle_hash
+            || rec.virtio_fs_prior_read_set != act.virtio_fs_prior_read_set
         {
             return Ok(Some(format!(
                 "node {name} metadata differs at keyframe ({at}): \
@@ -8421,6 +8675,8 @@ mod keyframe_file_tests {
                 pending_rx: Vec::new(),
                 pending_vsock_responses: Vec::new(),
                 coverage_carry: carry,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
             }],
             switch_config: None,
             node_schedules: Vec::new(),
@@ -10102,6 +10358,8 @@ mod keyframe_file_tests {
                 pending_rx: Vec::new(),
                 pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
             }
         };
 
@@ -10734,7 +10992,7 @@ mod keyframe_file_tests {
         fs::create_dir_all(&skip_kf_dir).unwrap();
         fs::write(skip_kf_dir.join(CLUSTER_MANIFEST), &bad_mismatch_bytes).unwrap();
         assert!(
-            crate::gc::scan_cluster_dir_assets(&skip_kf_dir).is_err(),
+            crate::gc::scan_cluster_dir_assets(&skip_kf_dir, Some(&home)).is_err(),
             "GC must reject mismatched root_blk even without keyframes"
         );
 
@@ -10750,7 +11008,7 @@ mod keyframe_file_tests {
         fs::create_dir_all(&skip_kf_no_img_dir).unwrap();
         fs::write(skip_kf_no_img_dir.join(CLUSTER_MANIFEST), &bad_no_img_bytes).unwrap();
         assert!(
-            crate::gc::scan_cluster_dir_assets(&skip_kf_no_img_dir).is_err(),
+            crate::gc::scan_cluster_dir_assets(&skip_kf_no_img_dir, Some(&home)).is_err(),
             "GC must reject root_blk without spec.image even without keyframes"
         );
 
@@ -10878,8 +11136,13 @@ mod keyframe_file_tests {
             out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(&ckf)).unwrap());
             out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(&ckf)).unwrap());
             out.extend_from_slice(&bincode::serialize(ext).unwrap());
+            out.extend_from_slice(&bincode::serialize(&extract_virtio_fs_files_ext(&ckf)).unwrap());
             out
         };
+        let baseline_ext = make_v15_with_ext(&extract_disk_fault_ext(&ckf));
+        decode_keyframe(&baseline_ext).expect("unmodified v15+v17 fixture must decode cleanly");
+        decode_keyframe_live_assets(&baseline_ext)
+            .expect("gc must accept unmodified v15+v17 fixture");
 
         let mut bad_stall = extract_disk_fault_ext(&ckf);
         bad_stall.stalled_disks.insert(99, 100);

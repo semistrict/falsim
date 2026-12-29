@@ -709,14 +709,73 @@ struct CachedOciConfigFile {
     erofs_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     erofs_mtime_ns: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_ctime_ns: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    erofs_ino: Option<u64>,
 }
 
-fn erofs_stat_stamp(path: &Path) -> Result<(u64, i128)> {
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ErofsStamp {
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    dev: u64,
+    ino: u64,
+}
+
+fn erofs_stamp_from_meta(meta: &fs::Metadata) -> ErofsStamp {
     let mtime_ns = i128::from(meta.mtime())
         .saturating_mul(1_000_000_000)
         .saturating_add(i128::from(meta.mtime_nsec()));
-    Ok((meta.len(), mtime_ns))
+    let ctime_ns = i128::from(meta.ctime())
+        .saturating_mul(1_000_000_000)
+        .saturating_add(i128::from(meta.ctime_nsec()));
+    ErofsStamp {
+        size: meta.len(),
+        mtime_ns,
+        ctime_ns,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+fn hash_open_erofs_with_stamp(path: &Path) -> Result<(String, ErofsStamp)> {
+    use std::io::{Read, Seek};
+
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let before = erofs_stamp_from_meta(
+        &file
+            .metadata()
+            .with_context(|| format!("fstat {}", path.display()))?,
+    );
+    file.seek(SeekFrom::Start(0))
+        .with_context(|| format!("seeking {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let after = erofs_stamp_from_meta(
+        &file
+            .metadata()
+            .with_context(|| format!("fstat {}", path.display()))?,
+    );
+    if before != after {
+        bail!(
+            "cached EROFS {} changed while hashing (retry image preparation)",
+            path.display()
+        );
+    }
+    Ok((hasher.finalize().to_hex().to_string(), after))
 }
 
 fn load_cached_oci(
@@ -735,19 +794,50 @@ fn load_cached_oci(
         Ok(c) => c,
         Err(_) => return Ok(None),
     };
-    let (size, mtime_ns) = erofs_stat_stamp(&erofs)?;
-    let image_hash = if cached.erofs_size == Some(size)
-        && cached.erofs_mtime_ns == Some(mtime_ns)
+    let mut file = File::open(&erofs).with_context(|| format!("opening {}", erofs.display()))?;
+    let stamp = erofs_stamp_from_meta(
+        &file
+            .metadata()
+            .with_context(|| format!("fstat {}", erofs.display()))?,
+    );
+    let stamp_matches = cached.erofs_size == Some(stamp.size)
+        && cached.erofs_mtime_ns == Some(stamp.mtime_ns)
+        && cached.erofs_ctime_ns == Some(stamp.ctime_ns)
+        && cached.erofs_dev == Some(stamp.dev)
+        && cached.erofs_ino == Some(stamp.ino);
+    let image_hash = if stamp_matches
         && let Some(ref h) = cached.erofs_hash
         && !h.is_empty()
     {
         h.clone()
     } else {
-        let computed = crate::image::hash_file(&erofs)?;
-        cached.erofs_hash = Some(computed.clone());
-        cached.erofs_size = Some(size);
-        cached.erofs_mtime_ns = Some(mtime_ns);
-        let _ = write_json_atomic(&cfg_path, &cached);
+        use std::io::Read;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {}", erofs.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let after = erofs_stamp_from_meta(
+            &file
+                .metadata()
+                .with_context(|| format!("fstat {}", erofs.display()))?,
+        );
+        let computed = hasher.finalize().to_hex().to_string();
+        if after == stamp {
+            cached.erofs_hash = Some(computed.clone());
+            cached.erofs_size = Some(stamp.size);
+            cached.erofs_mtime_ns = Some(stamp.mtime_ns);
+            cached.erofs_ctime_ns = Some(stamp.ctime_ns);
+            cached.erofs_dev = Some(stamp.dev);
+            cached.erofs_ino = Some(stamp.ino);
+            let _ = write_json_atomic(&cfg_path, &cached);
+        }
         computed
     };
     Ok(Some(ResolvedOciImage {
@@ -1778,21 +1868,35 @@ fn parse_docker_inspect_json(raw: &str) -> Result<DockerImageMeta> {
     if trimmed.is_empty() {
         bail!("empty `docker image inspect` output");
     }
-    let parsed: DockerInspectJson = serde_json::from_str(trimmed)
-        .context("parsing `docker image inspect --format {{json .}}` output")?;
-    if parsed.id.trim().is_empty() {
-        bail!("`docker image inspect` JSON missing Id");
+    if let Ok(parsed) = serde_json::from_str::<DockerInspectJson>(trimmed) {
+        if parsed.id.trim().is_empty() {
+            bail!("`docker image inspect` JSON missing Id");
+        }
+        return Ok(DockerImageMeta {
+            id: parsed.id.trim().to_string(),
+            os: parsed.os.trim().to_string(),
+            arch: parsed.architecture.trim().to_string(),
+            rootfs_layers: parsed.root_fs.map(|r| r.layers).unwrap_or_default(),
+            config: parsed.config,
+        });
     }
-    Ok(DockerImageMeta {
-        id: parsed.id.trim().to_string(),
-        os: parsed.os.trim().to_string(),
-        arch: parsed.architecture.trim().to_string(),
-        rootfs_layers: parsed
-            .root_fs
-            .map(|r| r.layers)
-            .unwrap_or_default(),
-        config: parsed.config,
-    })
+    // Compatibility fallback for minimal Docker wrappers or older CLIs that
+    // emit tab-separated `{{.Id}}\t{{.Os}}\t{{.Architecture}}`.
+    let line = trimmed.lines().next().unwrap_or("");
+    let mut parts = line.split('\t');
+    let id = parts.next().unwrap_or("").trim();
+    let os = parts.next().unwrap_or("").trim();
+    let arch = parts.next().unwrap_or("").trim();
+    if parts.next().is_none() && !id.is_empty() && normalize_docker_image_id(id).is_ok() {
+        return Ok(DockerImageMeta {
+            id: id.to_string(),
+            os: os.to_string(),
+            arch: arch.to_string(),
+            rootfs_layers: Vec::new(),
+            config: None,
+        });
+    }
+    bail!("parsing `docker image inspect --format {{json .}}` output failed")
 }
 
 fn inspect_local_docker_image(image_name: &str) -> DockerInspectOutcome {
@@ -1948,17 +2052,54 @@ fn resolve_inspected_docker_image(
 
     let stage = TempStageDir::new(&home.oci_cache().join("staging"), "docker-save")?;
     let archive_path = stage.path.join("image.tar");
-    let output = Command::new(docker_command())
+    // Prefer saving by immutable image ID (`sha256:...`) so concurrent retags
+    // cannot swap the layers cached under `meta`'s content key. Fall back to
+    // `save_target` only if a minimal wrapper does not accept IDs, verifying
+    // post-save that `save_target` still resolves to the exact same image ID.
+    let immutable_id = normalize_docker_image_id(&meta.id).ok();
+    let primary_ref = immutable_id.as_deref().unwrap_or(save_target);
+    let mut output = Command::new(docker_command())
         .args(["save", "-o"])
         .arg(&archive_path)
-        .arg(save_target)
+        .arg(primary_ref)
         .output()
         .with_context(|| {
             format!(
-                "running `{} save {save_target}` (is docker installed?)",
+                "running `{} save {primary_ref}` (is docker installed?)",
                 docker_command().to_string_lossy()
             )
         })?;
+    if !output.status.success() && primary_ref != save_target {
+        let _ = fs::remove_file(&archive_path);
+        output = Command::new(docker_command())
+            .args(["save", "-o"])
+            .arg(&archive_path)
+            .arg(save_target)
+            .output()
+            .with_context(|| {
+                format!(
+                    "running `{} save {save_target}` (is docker installed?)",
+                    docker_command().to_string_lossy()
+                )
+            })?;
+        if output.status.success() {
+            match inspect_local_docker_image(save_target) {
+                DockerInspectOutcome::Found(after) if after.id == meta.id => {}
+                DockerInspectOutcome::Found(after) => {
+                    bail!(
+                        "Docker tag {save_target:?} moved from {} to {} during `docker save`",
+                        meta.id,
+                        after.id
+                    );
+                }
+                _ => {
+                    bail!(
+                        "Docker tag {save_target:?} disappeared during `docker save`"
+                    );
+                }
+            }
+        }
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -2448,15 +2589,17 @@ fn finalize_staged_oci_image(
         crate::image::place(&tmp, &erofs_out)?;
     }
     let cfg_path = cached_config_path(home, guest_arch, key_hex);
-    let image_hash = crate::image::hash_file(&erofs_out)?;
-    let (erofs_size, erofs_mtime_ns) = erofs_stat_stamp(&erofs_out)?;
+    let (image_hash, stamp) = hash_open_erofs_with_stamp(&erofs_out)?;
     write_json_atomic(
         &cfg_path,
         &CachedOciConfigFile {
             config: config.clone(),
             erofs_hash: Some(image_hash.clone()),
-            erofs_size: Some(erofs_size),
-            erofs_mtime_ns: Some(erofs_mtime_ns),
+            erofs_size: Some(stamp.size),
+            erofs_mtime_ns: Some(stamp.mtime_ns),
+            erofs_ctime_ns: Some(stamp.ctime_ns),
+            erofs_dev: Some(stamp.dev),
+            erofs_ino: Some(stamp.ino),
         },
     )?;
     Ok(ResolvedOciImage {
@@ -3767,6 +3910,28 @@ mod tests {
             .unwrap();
         assert_eq!(second.image_hash, crate::image::hash_file(&erofs).unwrap());
         assert_ne!(first.image_hash, second.image_hash);
+
+        // #8650: replacing the EROFS via rename with an equal-size file
+        // (different inode / ctime) invalidates even if size matches.
+        let replacement = home.root().join("erofs-same-len");
+        fs::write(&replacement, b"EROFS-V3-SAME!!").unwrap();
+        assert_eq!(
+            fs::metadata(&replacement).unwrap().len(),
+            fs::metadata(&erofs).unwrap().len()
+        );
+        fs::rename(&replacement, &erofs).unwrap();
+        let third = load_cached_oci(&home, "arm64", "sha256:test", &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.image_hash, crate::image::hash_file(&erofs).unwrap());
+        assert_ne!(second.image_hash, third.image_hash);
+
+        // Legacy tab-separated `docker image inspect` fallback works.
+        let tsv_id = format!("sha256:{}", "c".repeat(64));
+        let parsed = parse_docker_inspect_json(&format!("{tsv_id}\tlinux\tarm64\n")).unwrap();
+        assert_eq!(parsed.id, tsv_id);
+        assert_eq!(parsed.os, "linux");
+        assert_eq!(parsed.arch, "arm64");
 
         let _ = fs::remove_dir_all(&tmp);
     }

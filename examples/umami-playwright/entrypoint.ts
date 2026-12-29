@@ -360,7 +360,7 @@ async function main(): Promise<void> {
   // at `app-start` before reading `/build/app/*`. Editing app code resumes here
   // directly without rebooting Postgres or Chromium.
   const [chrome] = await Promise.all([launchLocalChromium(), waitForAppBarrier(60_000)]);
-  await sim.fork(["stage1"], { name: "infra-ready" });
+  await sim.fork(["stage1"], { name: "infra-ready", stage: true });
 
   // Stage 1 (`umami-logged-in`): release `app` to read `/build/app/start.sh`
   // and boot Umami, then log in ONCE via `/build/setup/login.ts` without ever
@@ -377,7 +377,7 @@ async function main(): Promise<void> {
   } finally {
     await browser.close();
   }
-  await sim.fork(["stage2"], { name: "umami-logged-in" });
+  await sim.fork(["stage2"], { name: "umami-logged-in", stage: true });
 
   // Stage 2 (`specs`): discover all vanilla `@playwright/test` targets in
   // `/build/tests` and fan out one isolated CoW cluster per spec in parallel.

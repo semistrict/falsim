@@ -504,6 +504,7 @@ export const injectFaultFn = createServerFn({ method: "POST", strict: false })
         | "stepClock"
         | "setClockDrift"
         | "setDiskFaults"
+        | "mountFiles"
         | "setNemesis"
         | "setBuggify";
       node?: string;
@@ -523,6 +524,7 @@ export const injectFaultFn = createServerFn({ method: "POST", strict: false })
       driftPpm?: number;
       enabled?: boolean;
       diskFaults?: DiskFaultConfig;
+      mounts?: Array<{ source: string; target: string; readOnly?: boolean }>;
     }) => d,
   )
   .handler(async ({ data }) => {
@@ -619,6 +621,18 @@ export const injectFaultFn = createServerFn({ method: "POST", strict: false })
           partial_flush_on_crash_ppm: df.partial_flush_on_crash_ppm ?? 0,
           torn_write_on_crash_ppm: df.torn_write_on_crash_ppm ?? 0,
           io_error_ppm: df.io_error_ppm ?? 0,
+        });
+        break;
+      }
+      case "mountFiles": {
+        const mounts = (data.mounts ?? []).map((m) => ({
+          source: m.source,
+          target: m.target,
+          read_only: m.readOnly !== false,
+        }));
+        result = await bridge.call("MountFiles", {
+          node: data.node,
+          mounts,
         });
         break;
       }

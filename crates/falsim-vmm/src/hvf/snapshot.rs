@@ -680,6 +680,12 @@ impl Machine {
                 bail!("snapshot contains virtio-fs state but live VM has no coverage region");
             }
         }
+        if self.virtio_fs.is_some() {
+            let _ = crate::virtio_fs::stage_live_from_snapshot(
+                devices.virtio.fs.as_ref(),
+                self.virtio_fs_bundles_dir.as_deref(),
+            )?;
+        }
         Ok(())
     }
 
@@ -789,6 +795,16 @@ impl Machine {
                 bail!("snapshot contains virtio-fs state but live VM has no coverage region");
             }
         }
+        // Stage and validate any virtio-fs `/files` bundle BEFORE mutating
+        // vCPU registers or hypervisor stage-2 DAX mappings (stage-then-commit).
+        let staged_vfs = if self.virtio_fs.is_some() {
+            crate::virtio_fs::stage_live_from_snapshot(
+                devices.virtio.fs.as_ref(),
+                self.virtio_fs_bundles_dir.as_deref(),
+            )?
+        } else {
+            None
+        };
         // Flush stale Stage-1 (and EL2/Stage-2) TLB entries cached under this
         // VMID before loading restored registers so in-place rewinds cannot hit
         // mappings from the abandoned timeline.
@@ -927,11 +943,10 @@ impl Machine {
             self.checkpoints.dirty_log_synced = false;
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
-            crate::virtio_fs::restore_live_from_snapshot(
-                vfs,
-                d.virtio.fs.as_ref(),
-                self.virtio_fs_bundles_dir.as_deref(),
-            )?;
+            match staged_vfs {
+                Some(next) => *vfs = next,
+                None => vfs.reset(),
+            }
         }
         if let Some(vsock) = self.virtio_vsock.as_mut() {
             if let Some(snap) = d.virtio.vsock.as_ref() {

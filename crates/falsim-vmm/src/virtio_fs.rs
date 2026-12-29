@@ -307,6 +307,14 @@ impl FuseReadSet {
         self.entries.insert(path, obs);
     }
 
+    /// Merges all observations from `other` into `self` (preserving cumulative
+    /// read dependencies across node crashes/reboots).
+    pub fn merge_from(&mut self, other: &FuseReadSet) {
+        for (path, obs) in &other.entries {
+            self.record(path.clone(), obs.clone());
+        }
+    }
+
     /// Returns `true` iff every path observed by the guest up to this snapshot
     /// produces the exact same FUSE result on `tree`.
     pub fn matches(&self, tree: &MountedFilesTree) -> bool {
@@ -429,8 +437,8 @@ pub enum BundleEntryKind {
 /// Parses a 64-char hex BLAKE3 bundle hash.
 pub fn parse_bundle_hash(hex: &str) -> Result<[u8; 32]> {
     let trimmed = hex.trim();
-    if trimmed.len() != 64 {
-        bail!("invalid bundle hash {hex:?}: expected 64 hex chars");
+    if trimmed.len() != 64 || !trimmed.is_ascii() {
+        bail!("invalid bundle hash {hex:?}: expected 64 ASCII hex chars");
     }
     let mut out = [0u8; 32];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -674,17 +682,109 @@ pub fn init_from_config(
     Ok(vfs)
 }
 
-/// Platform-neutral helper shared by x86_64 KVM, ARM64 KVM, and macOS HVF to
-/// restore a live [`VirtioFs`] from a snapshot, hydrating any deferred
-/// `pending_bundle_hash` from `bundles_dir`.
-pub fn restore_live_from_snapshot(
-    live: &mut VirtioFs,
+/// Single-authority structural validator for [`VirtioFsFilesState`], shared by
+/// live snapshot staging, restore, and `falsim gc`.
+pub fn validate_files_state(
+    state: &VirtioFsFilesState,
+    open_cov_fhs: &BTreeSet<u64>,
+    tree: Option<&MountedFilesTree>,
+) -> Result<()> {
+    if !state.files_enabled {
+        if state.bundle_hash.is_some()
+            || !state.open_ro_fhs.is_empty()
+            || !state.read_set.is_empty()
+        {
+            bail!(
+                "invalid virtio-fs files extension: files_enabled=false cannot carry bundle, open handles, or read set"
+            );
+        }
+        return Ok(());
+    }
+    if open_cov_fhs.len() + state.open_ro_fhs.len() > MAX_OPEN_FHS {
+        bail!(
+            "virtio-fs open handle count ({}) exceeds limit ({MAX_OPEN_FHS})",
+            open_cov_fhs.len() + state.open_ro_fhs.len()
+        );
+    }
+    for &fh in state.open_ro_fhs.keys() {
+        if open_cov_fhs.contains(&fh) {
+            bail!("virtio-fs duplicate open handle {fh} across /cov and /files");
+        }
+    }
+    if let Some(expected) = state.bundle_hash {
+        let Some(t) = tree else {
+            bail!(
+                "virtio-fs files extension references bundle {} that is not loaded",
+                format_bundle_hash(&expected)
+            );
+        };
+        if t.bundle_hash != expected {
+            bail!("virtio-fs mounted bundle hash mismatch during validation");
+        }
+    } else if tree.is_some() {
+        bail!("virtio-fs files extension has bundle_hash=None but a bundle tree was supplied");
+    }
+    for (&fh, handle) in &state.open_ro_fhs {
+        if handle.is_dir {
+            let valid_dir = handle.ino == FUSE_ROOT_ID
+                || handle.ino == FUSE_FILES_ID
+                || tree
+                    .and_then(|t| t.get_ino(handle.ino))
+                    .is_some_and(|e| matches!(e.kind, MountedEntryKind::Dir { .. }));
+            if !valid_dir {
+                bail!(
+                    "virtio-fs open directory handle {fh} references invalid inode {}",
+                    handle.ino
+                );
+            }
+        } else {
+            let valid_file = tree
+                .and_then(|t| t.get_ino(handle.ino))
+                .is_some_and(|e| matches!(e.kind, MountedEntryKind::File { .. }));
+            if !valid_file {
+                bail!(
+                    "virtio-fs open file handle {fh} references invalid inode {}",
+                    handle.ino
+                );
+            }
+        }
+    }
+    if let Some(t) = tree {
+        if !state.read_set.matches(t) {
+            bail!(
+                "virtio-fs read set contradicts mounted bundle {}",
+                format_bundle_hash(&t.bundle_hash)
+            );
+        }
+    } else {
+        for (path, obs) in &state.read_set.entries {
+            let valid_empty = match obs {
+                ObservedPath::Missing => !path.is_empty(),
+                ObservedPath::DirLookup { mode } => path.is_empty() && *mode == 0o555,
+                ObservedPath::DirListed { mode, children } => {
+                    path.is_empty() && *mode == 0o555 && children.is_empty()
+                }
+                _ => false,
+            };
+            if !valid_empty {
+                bail!(
+                    "virtio-fs read set entry {path:?} requires a mounted bundle"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Platform-neutral staging helper shared by x86_64 KVM, ARM64 KVM, and macOS
+/// HVF: loads and validates any referenced `.fbundle` BEFORE `apply_state`
+/// mutates vCPU registers, hypervisor DAX slots, or live device state.
+pub fn stage_live_from_snapshot(
     saved: Option<&VirtioFs>,
     bundles_dir: Option<&Path>,
-) -> Result<()> {
+) -> Result<Option<VirtioFs>> {
     let Some(saved) = saved else {
-        live.reset();
-        return Ok(());
+        return Ok(None);
     };
     let mut next = saved.clone();
     if let Some(hash) = next.pending_bundle_hash() {
@@ -694,8 +794,24 @@ pub fn restore_live_from_snapshot(
         let path = bundle_path_in_dir(dir, &hash);
         let tree = load_bundle_file(&path, Some(hash))?;
         next.hydrate_mounted_files(tree)?;
+    } else if let Some(st) = next.files_state() {
+        validate_files_state(&st, &next.open_fhs, next.mounted_files.as_deref())?;
     }
-    *live = next;
+    Ok(Some(next))
+}
+
+/// Platform-neutral helper shared by x86_64 KVM, ARM64 KVM, and macOS HVF to
+/// restore a live [`VirtioFs`] from a snapshot, hydrating any deferred
+/// `pending_bundle_hash` from `bundles_dir`.
+pub fn restore_live_from_snapshot(
+    live: &mut VirtioFs,
+    saved: Option<&VirtioFs>,
+    bundles_dir: Option<&Path>,
+) -> Result<()> {
+    match stage_live_from_snapshot(saved, bundles_dir)? {
+        Some(next) => *live = next,
+        None => live.reset(),
+    }
     Ok(())
 }
 
@@ -827,11 +943,46 @@ impl VirtioFs {
     }
 
     /// Attaches or replaces the active read-only [`MountedFilesTree`] served
-    /// under `/files` (preserving `read_set` lineage across snapshot resumes).
-    pub fn attach_files(&mut self, tree: Arc<MountedFilesTree>) {
-        self.files_enabled = true;
+    /// under `/files`, failing closed if `/files` was not initialized at boot
+    /// or if the new tree contradicts any path already observed by the guest
+    /// (preventing stale Linux dcache/icache/page-cache reads).
+    pub fn attach_files(&mut self, tree: Arc<MountedFilesTree>) -> Result<()> {
+        if !self.files_enabled {
+            bail!(
+                "cannot mount virtio-fs /files on a node booted without initial read-only mounts"
+            );
+        }
+        if !self.read_set.matches(&tree) {
+            bail!(
+                "cannot replace virtio-fs /files bundle: guest has already observed modified paths"
+            );
+        }
+        for (&fh, handle) in &self.open_ro_fhs {
+            if handle.is_dir {
+                let ok = handle.ino == FUSE_ROOT_ID
+                    || handle.ino == FUSE_FILES_ID
+                    || tree
+                        .get_ino(handle.ino)
+                        .is_some_and(|e| matches!(e.kind, MountedEntryKind::Dir { .. }));
+                if !ok {
+                    bail!(
+                        "cannot replace virtio-fs /files bundle: open dir handle {fh} inode {} missing",
+                        handle.ino
+                    );
+                }
+            } else if !tree
+                .get_ino(handle.ino)
+                .is_some_and(|e| matches!(e.kind, MountedEntryKind::File { .. }))
+            {
+                bail!(
+                    "cannot replace virtio-fs /files bundle: open file handle {fh} inode {} missing",
+                    handle.ino
+                );
+            }
+        }
         self.pending_bundle_hash = None;
         self.mounted_files = Some(tree);
+        Ok(())
     }
 
     /// Returns whether the `/files` subtree is enabled on this device.
@@ -859,13 +1010,20 @@ impl VirtioFs {
     }
 
     /// Hydrates a deferred `pending_bundle_hash` into `mounted_files` during
-    /// `Machine::apply_state`.
+    /// `Machine::apply_state`, validating handles and read set against `tree`.
     pub fn hydrate_mounted_files(&mut self, tree: Arc<MountedFilesTree>) -> Result<()> {
         if let Some(expected) = self.pending_bundle_hash
             && tree.bundle_hash != expected
         {
             bail!("virtio-fs hydrated bundle hash mismatch");
         }
+        let staged_state = VirtioFsFilesState {
+            files_enabled: self.files_enabled,
+            bundle_hash: Some(tree.bundle_hash),
+            open_ro_fhs: self.open_ro_fhs.clone(),
+            read_set: self.read_set.clone(),
+        };
+        validate_files_state(&staged_state, &self.open_fhs, Some(&tree))?;
         self.pending_bundle_hash = None;
         self.mounted_files = Some(tree);
         Ok(())
@@ -894,6 +1052,24 @@ impl VirtioFs {
         })
     }
 
+    /// Validates this device's `/files` snapshot state against an already-loaded
+    /// [`MountedFilesTree`] (or `None` when `mounted_bundle_hash()` is `None`),
+    /// sharing [`validate_files_state`] with hypervisor restore and `gc`.
+    pub fn validate_with_tree(&self, tree: Option<&MountedFilesTree>) -> Result<()> {
+        if let Some(st) = self.files_state() {
+            validate_files_state(&st, &self.open_fhs, tree)?;
+        }
+        Ok(())
+    }
+
+    /// Validates this device's `/files` snapshot state against its referenced
+    /// `.fbundle` under `bundles_dir` using the exact same staging validator
+    /// used by restore on all hypervisors (single authority shared with `gc`).
+    pub fn validate_with_bundles_dir(&self, bundles_dir: &Path) -> Result<()> {
+        let _ = stage_live_from_snapshot(Some(self), Some(bundles_dir))?;
+        Ok(())
+    }
+
     /// Restores out-of-band `/files` state from a trailing snapshot extension.
     pub fn restore_files_state(
         &mut self,
@@ -910,23 +1086,33 @@ impl VirtioFs {
                 Ok(())
             }
             Some(st) => {
-                if self.open_fhs.len() + st.open_ro_fhs.len() > MAX_OPEN_FHS {
-                    bail!(
-                        "virtio-fs open handle count ({}) exceeds limit ({MAX_OPEN_FHS})",
-                        self.open_fhs.len() + st.open_ro_fhs.len()
-                    );
-                }
-                for &fh in st.open_ro_fhs.keys() {
-                    if self.open_fhs.contains(&fh) {
-                        bail!("virtio-fs duplicate open handle {fh} across /cov and /files");
+                if !st.files_enabled {
+                    validate_files_state(&st, &self.open_fhs, None)?;
+                } else if tree.is_some() || st.bundle_hash.is_none() {
+                    validate_files_state(&st, &self.open_fhs, tree.as_deref())?;
+                } else {
+                    if self.open_fhs.len() + st.open_ro_fhs.len() > MAX_OPEN_FHS {
+                        bail!(
+                            "virtio-fs open handle count ({}) exceeds limit ({MAX_OPEN_FHS})",
+                            self.open_fhs.len() + st.open_ro_fhs.len()
+                        );
                     }
-                }
-                if let (Some(expected), Some(actual)) = (st.bundle_hash, tree.as_ref())
-                    && actual.bundle_hash != expected
-                {
-                    bail!(
-                        "virtio-fs mounted bundle hash mismatch during restore"
-                    );
+                    for (&fh, handle) in &st.open_ro_fhs {
+                        if self.open_fhs.contains(&fh) {
+                            bail!("virtio-fs duplicate open handle {fh} across /cov and /files");
+                        }
+                        let valid_shape = if handle.is_dir {
+                            handle.ino == FUSE_ROOT_ID || handle.ino >= FUSE_FILES_ID
+                        } else {
+                            handle.ino > FUSE_FILES_ID
+                        };
+                        if !valid_shape {
+                            bail!(
+                                "virtio-fs open handle {fh} references invalid inode {}",
+                                handle.ino
+                            );
+                        }
+                    }
                 }
                 self.files_enabled = st.files_enabled;
                 self.pending_bundle_hash = if tree.is_some() { None } else { st.bundle_hash };
@@ -1423,8 +1609,8 @@ impl VirtioFs {
                 self.record_entry_lookup_obs(target_ino);
                 fuse_entry_reply(unique, target_ino, &attr)
             }
-            FUSE_READLINK => {
-                if !self.files_enabled || nodeid < FUSE_FILES_ID {
+            FUSE_READLINK if self.files_enabled => {
+                if nodeid < FUSE_FILES_ID {
                     return fuse_error(unique, -EINVAL);
                 }
                 let Some(entry) = self.mounted_files.as_ref().and_then(|t| t.get_ino(nodeid))
@@ -1491,8 +1677,8 @@ impl VirtioFs {
                 out[8..12].copy_from_slice(&FOPEN_KEEP_CACHE.to_le_bytes());
                 fuse_ok(unique, &out)
             }
-            FUSE_READ => {
-                if !self.files_enabled || body.len() < 20 {
+            FUSE_READ if self.files_enabled => {
+                if body.len() < 20 {
                     return fuse_error(unique, -EINVAL);
                 }
                 let fh = le_u64(&body[0..8]);
@@ -1545,8 +1731,8 @@ impl VirtioFs {
                 out[8..12].copy_from_slice(&(FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR).to_le_bytes());
                 fuse_ok(unique, &out)
             }
-            FUSE_READDIR => {
-                if !self.files_enabled || body.len() < 20 {
+            FUSE_READDIR if self.files_enabled => {
+                if body.len() < 20 {
                     return fuse_error(unique, -EINVAL);
                 }
                 let fh = le_u64(&body[0..8]);
@@ -1626,14 +1812,10 @@ impl VirtioFs {
             FUSE_STATFS => {
                 let mut out = [0u8; 80];
                 let blocks = self.cov_size / 4096;
-                let files = if self.files_enabled {
-                    2u64 + self
-                        .mounted_files
-                        .as_ref()
-                        .map_or(1, |t| t.by_ino.len() as u64)
-                } else {
-                    2u64
-                };
+                // Keep total file count independent of untouched `/files`
+                // contents so `statvfs` never leaks unrecorded dependencies
+                // across cached snapshots (and stays `2` for legacy recordings).
+                let files = if self.files_enabled { 1_048_576u64 } else { 2u64 };
                 out[0..8].copy_from_slice(&blocks.to_le_bytes()); // blocks
                 out[24..32].copy_from_slice(&files.to_le_bytes()); // files
                 out[40..44].copy_from_slice(&4096u32.to_le_bytes()); // bsize
@@ -2691,7 +2873,7 @@ mod tests {
         restored
             .restore_files_state(Some(saved_state), Some(Arc::clone(&tree1)))
             .unwrap();
-        restored.attach_files(Arc::clone(&tree2));
+        restored.attach_files(Arc::clone(&tree2)).unwrap();
         assert_eq!(restored.mounted_bundle_hash(), Some(tree2.bundle_hash));
 
         // After swapping to tree2, reading b.spec.ts under the SAME tests_ino works!
@@ -2733,5 +2915,44 @@ mod tests {
             !restored.read_set().matches(&tree3),
             "after READDIR of tests/, adding c.spec.ts must invalidate read_set"
         );
+
+        // #8630: live swap onto a bundle contradicting read_set fails closed
+        // and leaves the live device untouched with tree2.
+        assert!(restored.attach_files(Arc::clone(&tree3)).is_err());
+        assert_eq!(restored.mounted_bundle_hash(), Some(tree2.bundle_hash));
+
+        // #8632: FUSE_STATFS reports a fixed inode count independent of bundle size.
+        let (err, statfs_out, _) = submit_fuse(&mut restored, &mut ram, q, 5, FUSE_STATFS, 1, &[]);
+        assert_eq!(err, 0);
+        let files_count = le_u64(&statfs_out[24..32]);
+        assert_eq!(files_count, 1_048_576);
+
+        // #8631 & #8637: legacy !files_enabled rejects attach_files and returns
+        // -ENOSYS for READ/READDIR/READLINK.
+        let mut legacy = VirtioFs::new(COV_ADDR, COV_SIZE);
+        assert!(legacy.attach_files(Arc::clone(&tree1)).is_err());
+        setup_queue(&mut legacy, &mut ram, 1, q);
+        let (err, _, _) = submit_fuse(&mut legacy, &mut ram, q, 0, FUSE_READ, FUSE_FILES_ID, &read_in);
+        assert_eq!(err, -ENOSYS);
+        let (err, _, _) = submit_fuse(&mut legacy, &mut ram, q, 1, FUSE_READDIR, FUSE_FILES_ID, &rd_in);
+        assert_eq!(err, -ENOSYS);
+        let (err, _, _) = submit_fuse(&mut legacy, &mut ram, q, 2, FUSE_READLINK, FUSE_FILES_ID, &[]);
+        assert_eq!(err, -ENOSYS);
+
+        // #8648: validate_files_state rejects open handle pointing to nonexistent inode.
+        let mut bad_state = restored.files_state().unwrap();
+        bad_state.open_ro_fhs.insert(
+            999,
+            OpenRoHandle {
+                ino: 99999,
+                is_dir: false,
+            },
+        );
+        assert!(validate_files_state(&bad_state, &BTreeSet::new(), Some(&tree2)).is_err());
+
+        // #8649: non-ASCII 64-byte string must return Err, never panic.
+        let non_ascii_64 = "é".repeat(32);
+        assert_eq!(non_ascii_64.len(), 64);
+        assert!(parse_bundle_hash(&non_ascii_64).is_err());
     }
 }

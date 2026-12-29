@@ -354,6 +354,7 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
             node: None,
             until_ms: None,
             io_error_ppm: None,
+            mounts: Vec::new(),
         },
         FaultSpecFile {
             at_ms: 300,
@@ -363,6 +364,7 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
             node: None,
             until_ms: None,
             io_error_ppm: None,
+            mounts: Vec::new(),
         },
     ];
     let spec = three_node_tcp_spec(faults, 100);
@@ -3352,6 +3354,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
                 node: Some("svc".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 200,
@@ -3361,6 +3364,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
                 node: Some("svc".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
         ],
         nemesis: None,
@@ -3518,6 +3522,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 node: Some("srv".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 1_350,
@@ -3527,6 +3532,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 node: Some("srv".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 1_600,
@@ -3536,6 +3542,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 node: Some("srv".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 2_700,
@@ -3545,6 +3552,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 node: Some("srv".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
         ],
         nemesis: None,
@@ -4380,6 +4388,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     node: Some("srv".into()),
                     until_ms: None,
                     io_error_ppm: None,
+            mounts: Vec::new(),
                 },
                 FaultSpecFile {
                     at_ms: 450,
@@ -4389,6 +4398,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     node: Some("srv".into()),
                     until_ms: None,
                     io_error_ppm: None,
+            mounts: Vec::new(),
                 },
                 // ReplaceNode on running srv wipes /data and bumps incarnation to 1.
                 FaultSpecFile {
@@ -4399,6 +4409,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     node: Some("srv".into()),
                     until_ms: None,
                     io_error_ppm: None,
+            mounts: Vec::new(),
                 },
                 // Crash srv then ReplaceNode on crashed srv wipes /data again (incarnation 2).
                 FaultSpecFile {
@@ -4409,6 +4420,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     node: Some("srv".into()),
                     until_ms: None,
                     io_error_ppm: None,
+            mounts: Vec::new(),
                 },
                 FaultSpecFile {
                     at_ms: 1_750,
@@ -4418,6 +4430,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     node: Some("srv".into()),
                     until_ms: None,
                     io_error_ppm: None,
+            mounts: Vec::new(),
                 },
             ],
             nemesis: None,
@@ -4956,6 +4969,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             node: None,
             until_ms: None,
             io_error_ppm: None,
+            mounts: Vec::new(),
         }],
         nemesis: Some(falsim_trace::cluster::NemesisSpecFile {
             tick_ms: 80,
@@ -5138,6 +5152,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 node: Some("host-a".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 140,
@@ -5147,6 +5162,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 node: Some("host-a".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 160,
@@ -5156,6 +5172,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 node: Some("host-b".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
         ],
         nemesis: None,
@@ -5788,6 +5805,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
                 node: Some("srv".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 600,
@@ -5797,6 +5815,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
                 node: Some("srv".into()),
                 until_ms: None,
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
         ],
         nemesis: None,
@@ -5935,6 +5954,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
                 node: Some("srv".into()),
                 until_ms: Some(450),
                 io_error_ppm: None,
+            mounts: Vec::new(),
             },
             FaultSpecFile {
                 at_ms: 550,
@@ -5944,6 +5964,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
                 node: Some("srv".into()),
                 until_ms: Some(850),
                 io_error_ppm: Some(1_000_000),
+            mounts: Vec::new(),
             },
         ],
         nemesis: None,

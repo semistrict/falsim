@@ -177,6 +177,7 @@ function SpecsAndOciStudioPage() {
     null,
   );
   const [expandedFilesNode, setExpandedFilesNode] = React.useState<Record<number, boolean>>({});
+  const [expandedMountsNode, setExpandedMountsNode] = React.useState<Record<number, boolean>>({});
   const [showRunRaw, setShowRunRaw] = React.useState(false);
 
   // Compose import state
@@ -1284,6 +1285,8 @@ function SpecsAndOciStudioPage() {
                     {parsedSpec.nodes.map((node, idx) => {
                       const filesOpen = Boolean(expandedFilesNode[idx]);
                       const nodeFiles = node.files ?? [];
+                      const mountsOpen = Boolean(expandedMountsNode[idx]);
+                      const nodeMounts = node.mounts ?? [];
                       return (
                         <Card key={`${node.name}-${idx}`}>
                           <CardHeader className="py-2">
@@ -1556,6 +1559,88 @@ function SpecsAndOciStudioPage() {
                                           updateNode(idx, { files: next });
                                         }}
                                       />
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+
+                            <div className="border-t border-border/60 pt-2">
+                              <div className="flex items-center justify-between">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedMountsNode((prev) => ({
+                                      ...prev,
+                                      [idx]: !prev[idx],
+                                    }))
+                                  }
+                                  className="flex items-center gap-1.5 font-mono text-[11px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+                                >
+                                  {mountsOpen ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                  <FileText className="h-3.5 w-3.5 text-[#38bdf8]" />
+                                  Read-Only Bind Mounts ({nodeMounts.length})
+                                </button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => {
+                                    setExpandedMountsNode((prev) => ({ ...prev, [idx]: true }));
+                                    updateNode(idx, {
+                                      mounts: [
+                                        ...nodeMounts,
+                                        { source: "./tests", target: "/build/tests", read_only: true },
+                                      ],
+                                    });
+                                  }}
+                                >
+                                  <Plus className="h-3 w-3" />
+                                  Add Mount
+                                </Button>
+                              </div>
+
+                              {mountsOpen && nodeMounts.length > 0 ? (
+                                <div className="mt-2.5 space-y-2">
+                                  {nodeMounts.map((mountEntry, mIdx) => (
+                                    <div
+                                      key={`${mountEntry.target}-${mIdx}`}
+                                      className="rounded border border-border bg-[#0b0d13] p-2.5 space-y-2"
+                                    >
+                                      <div className="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
+                                        <Input
+                                          value={mountEntry.source}
+                                          onChange={(e) => {
+                                            const next = [...nodeMounts];
+                                            next[mIdx] = { ...mountEntry, source: e.target.value };
+                                            updateNode(idx, { mounts: next });
+                                          }}
+                                          placeholder="./tests"
+                                        />
+                                        <Input
+                                          value={mountEntry.target}
+                                          onChange={(e) => {
+                                            const next = [...nodeMounts];
+                                            next[mIdx] = { ...mountEntry, target: e.target.value };
+                                            updateNode(idx, { mounts: next });
+                                          }}
+                                          placeholder="/build/tests"
+                                        />
+                                        <Button
+                                          size="xs"
+                                          variant="ghost"
+                                          aria-label={`Remove bind mount ${mountEntry.target}`}
+                                          onClick={() => {
+                                            const next = nodeMounts.filter((_, i) => i !== mIdx);
+                                            updateNode(idx, { mounts: next });
+                                          }}
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5 text-red-400" />
+                                        </Button>
+                                      </div>
                                     </div>
                                   ))}
                                 </div>

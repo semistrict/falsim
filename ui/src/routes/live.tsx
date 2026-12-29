@@ -138,6 +138,8 @@ function LiveClusterPage() {
   const [clockDriftPpm, setClockDriftPpm] = React.useState("1000");
   const [diskFaults, setDiskFaults] = React.useState<DiskFaultConfig>(DEFAULT_DISK_FAULTS);
   const [diskStatsJson, setDiskStatsJson] = React.useState<string | null>(null);
+  const [mountSourcePath, setMountSourcePath] = React.useState("");
+  const [mountTargetPath, setMountTargetPath] = React.useState("");
 
   // Inspector state
   const nodeGenRef = React.useRef(0);
@@ -2182,6 +2184,50 @@ function LiveClusterPage() {
                     {diskStatsJson}
                   </pre>
                 ) : null}
+              </div>
+
+              <div className="rounded border border-border bg-[#0b0d13] p-3 space-y-2.5">
+                <div className="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  VirtIO-FS Read-Only Bind Mounts
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <FieldLabel>Host Source Path</FieldLabel>
+                    <Input
+                      value={mountSourcePath}
+                      onChange={(e) => setMountSourcePath(e.target.value)}
+                      placeholder="/path/to/host/dir"
+                    />
+                  </div>
+                  <div>
+                    <FieldLabel>Guest Target Path</FieldLabel>
+                    <Input
+                      value={mountTargetPath}
+                      onChange={(e) => setMountTargetPath(e.target.value)}
+                      placeholder="/build/tests"
+                    />
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  disabled={!mountSourcePath.trim() || !mountTargetPath.trim()}
+                  onClick={() =>
+                    void runFault(`MountFiles ${faultModalNode}`, {
+                      action: "mountFiles",
+                      node: faultModalNode,
+                      mounts: [
+                        {
+                          source: mountSourcePath.trim(),
+                          target: mountTargetPath.trim(),
+                          readOnly: true,
+                        },
+                      ],
+                    })
+                  }
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Attach Mount Files
+                </Button>
               </div>
             </div>
           ) : null}

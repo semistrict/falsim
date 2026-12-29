@@ -2847,11 +2847,9 @@ impl NetSwitch {
             }
             FaultKind::MountFiles { node, bundle_hash } => {
                 if *node < self.config.node_count {
-                    events.push(NetEvent::FilesMounted {
-                        ns: at_ns,
-                        node: *node,
-                        bundle_hash: *bundle_hash,
-                    });
+                    // `NetEvent::FilesMounted` is emitted only after the worker
+                    // commits `FaultAction::MountFiles` so failed mounts never
+                    // pollute `network.bin` (#8635).
                     actions.push(FaultAction::MountFiles(*node, *bundle_hash));
                 }
             }

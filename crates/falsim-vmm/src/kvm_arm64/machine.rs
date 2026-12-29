@@ -2723,7 +2723,7 @@ impl Machine {
             bail!("mount_virtio_fs_files requires a virtio-fs device");
         };
         let tree = crate::virtio_fs::load_bundle_file(bundle_path, Some(bundle_hash))?;
-        vfs.attach_files(tree);
+        vfs.attach_files(tree)?;
         Ok(())
     }
 

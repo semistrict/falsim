@@ -314,6 +314,16 @@ pub struct ClusterNodeKeyframe {
     /// v15 (`ClusterIncarnationExtension`) to keep v3..v14 bincode untouched.
     #[serde(skip)]
     pub incarnation: u32,
+    /// Effective `virtio-fs` `/files` bundle hash for future reboots (also
+    /// preserved while a node is crashed). Persisted out-of-band in `.ckf` v17
+    /// / `.rwcsnap` v18 (`ClusterVirtioFsFilesExtension`).
+    #[serde(skip)]
+    pub virtio_fs_bundle_hash: Option<[u8; 32]>,
+    /// Cumulative `virtio-fs` `/files` read dependencies observed in prior
+    /// boots of this node (carried across crash/restart/`replace_node`).
+    /// Persisted out-of-band in `.ckf` v17 / `.rwcsnap` v18.
+    #[serde(skip)]
+    pub virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet,
 }
 
 /// Whole-cluster snapshot at a deterministic cluster point, sharing the same
@@ -1328,6 +1338,7 @@ struct ActiveTemplateMeta {
     template_now: u64,
     disk_cap: Option<u64>,
     sched_fuzz_ppm: u32,
+    virtio_fs_bundle_hash: Option<[u8; 32]>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1427,6 +1438,7 @@ enum RestartTemplate {
         template_now: u64,
         disk_cap: Option<u64>,
         sched_fuzz_ppm: u32,
+        virtio_fs_bundle_hash: Option<[u8; 32]>,
         active_vm_gen: Option<u64>,
     },
     Unsupported,
@@ -1441,12 +1453,17 @@ impl RestartTemplate {
         }
     }
 
-    fn invalidate_if_sched_fuzz_mismatch(&mut self, sched_fuzz_ppm: u32) {
+    fn invalidate_if_template_mismatch(
+        &mut self,
+        sched_fuzz_ppm: u32,
+        virtio_fs_bundle_hash: Option<[u8; 32]>,
+    ) {
         if let Self::Ready {
             sched_fuzz_ppm: cached_ppm,
+            virtio_fs_bundle_hash: cached_bundle,
             ..
         } = self
-            && *cached_ppm != sched_fuzz_ppm
+            && (*cached_ppm != sched_fuzz_ppm || *cached_bundle != virtio_fs_bundle_hash)
         {
             *self = Self::Uninit;
         }
@@ -1473,6 +1490,7 @@ impl RestartTemplate {
             template_now,
             disk_cap,
             sched_fuzz_ppm,
+            virtio_fs_bundle_hash,
             active_vm_gen,
             ..
         } = self
@@ -1484,6 +1502,7 @@ impl RestartTemplate {
                 template_now: *template_now,
                 disk_cap: *disk_cap,
                 sched_fuzz_ppm: *sched_fuzz_ppm,
+                virtio_fs_bundle_hash: *virtio_fs_bundle_hash,
             });
         }
         None
@@ -1535,9 +1554,11 @@ impl RestartTemplate {
         if let Self::Ready {
             parked: slot @ None,
             sched_fuzz_ppm,
+            virtio_fs_bundle_hash,
             ..
         } = self
             && m.dev.sched_fuzz_ppm == *sched_fuzz_ppm
+            && m.virtio_fs_bundle_hash() == *virtio_fs_bundle_hash
         {
             m.detach_disk_keep_virtio_blk();
             *slot = Some(m);
@@ -1565,9 +1586,12 @@ impl RestartTemplate {
         if let Self::Ready {
             disk_cap: cached_cap,
             sched_fuzz_ppm: cached_ppm,
+            virtio_fs_bundle_hash: cached_bundle,
             ..
         } = self
-            && (*cached_cap != disk_cap || *cached_ppm != template_cfg.sched_fuzz_ppm)
+            && (*cached_cap != disk_cap
+                || *cached_ppm != template_cfg.sched_fuzz_ppm
+                || *cached_bundle != template_cfg.virtio_fs_bundle_hash)
         {
             *self = Self::Uninit;
         }
@@ -1586,6 +1610,7 @@ impl RestartTemplate {
                     template_now,
                     disk_cap,
                     sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
+                    virtio_fs_bundle_hash: template_cfg.virtio_fs_bundle_hash,
                     active_vm_gen: prev_active,
                 };
                 Ok(true)
@@ -1633,13 +1658,16 @@ impl RestartTemplate {
         if let Self::Ready {
             disk_cap: cached_cap,
             sched_fuzz_ppm: cached_ppm,
+            virtio_fs_bundle_hash: cached_bundle,
             ..
         } = self
-            && (*cached_cap != disk_cap || *cached_ppm != template_cfg.sched_fuzz_ppm)
+            && (*cached_cap != disk_cap
+                || *cached_ppm != template_cfg.sched_fuzz_ppm
+                || *cached_bundle != template_cfg.virtio_fs_bundle_hash)
         {
-            // Restored or changed disk presence/geometry or sched_fuzz_ppm
-            // invalidates the cached template so the guest boots cleanly with
-            // the active configuration.
+            // Restored or changed disk presence/geometry, sched_fuzz_ppm, or
+            // virtio-fs bundle invalidates the cached template so the guest
+            // boots cleanly with the active configuration.
             *self = Self::Uninit;
         }
         if matches!(self, Self::Uninit) {
@@ -1651,6 +1679,7 @@ impl RestartTemplate {
                         template_now,
                         disk_cap,
                         sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
+                        virtio_fs_bundle_hash: template_cfg.virtio_fs_bundle_hash,
                         active_vm_gen: None,
                     };
                 }
@@ -1669,6 +1698,7 @@ impl RestartTemplate {
             template_now,
             disk_cap: cached_cap,
             sched_fuzz_ppm: cached_ppm,
+            virtio_fs_bundle_hash: cached_bundle,
             ..
         } = self
         else {
@@ -1682,6 +1712,7 @@ impl RestartTemplate {
                     *template_now = new_now;
                     *cached_cap = disk_cap;
                     *cached_ppm = template_cfg.sched_fuzz_ppm;
+                    *cached_bundle = template_cfg.virtio_fs_bundle_hash;
                     new_m
                 }
                 crate::checkpoint::TemplateBootOutcome::Unsupported => {
@@ -4815,6 +4846,9 @@ struct NodeCheckpointState {
     sched_fuzz_boot_base: u64,
     base_seed: u64,
     active_schedule: falsim_trace::schedule::Schedule,
+    virtio_fs_bundle: Option<PathBuf>,
+    virtio_fs_bundle_hash: Option<[u8; 32]>,
+    prior_boots_read_set: crate::virtio_fs::FuseReadSet,
 }
 
 struct ClusterCheckpoint {
@@ -4918,6 +4952,10 @@ struct LiveNode {
     pending_rx: VecDeque<InFlightFrame>,
     /// Deferred `virtio-vsock` control responses queued while this node is paused.
     pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
+    /// Cumulative `virtio-fs` `/files` read dependencies from prior boots of
+    /// this node (merged on crash/restart/`replace_node` so reboots never erase
+    /// fork-cache dependencies).
+    prior_boots_read_set: crate::virtio_fs::FuseReadSet,
     /// Coverage of the node's earlier boots: a crash takes the node's RAM,
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
@@ -5175,6 +5213,12 @@ impl LiveNode {
     }
 
     fn mount_files(&mut self, bundle_hash: [u8; 32]) -> Result<()> {
+        if !self.cfg.config.virtio_fs_files {
+            bail!(
+                "node {} was booted without virtio-fs /files mounts; cannot attach bundle after boot",
+                self.cfg.name
+            );
+        }
         let bundles_dir = self
             .cfg
             .config
@@ -5187,8 +5231,15 @@ impl LiveNode {
                 )
             })?;
         let bundle_path = crate::virtio_fs::bundle_path_in_dir(bundles_dir, &bundle_hash);
-        // Validate bundle eagerly before mutating live or reboot config state.
-        let _ = crate::virtio_fs::load_bundle_file(&bundle_path, Some(bundle_hash))?;
+        // Validate bundle and prior-boot read-set compatibility eagerly before
+        // mutating live or reboot config state.
+        let tree = crate::virtio_fs::load_bundle_file(&bundle_path, Some(bundle_hash))?;
+        if !self.prior_boots_read_set.matches(&tree) {
+            bail!(
+                "cannot swap virtio-fs /files bundle on node {}: earlier boot already observed paths that differ in the new bundle",
+                self.cfg.name
+            );
+        }
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(m) = opt.as_mut() {
@@ -5211,13 +5262,37 @@ impl LiveNode {
                 }
             }
         }
-        self.cfg.config.virtio_fs_files = true;
         self.cfg.config.virtio_fs_bundle = Some(bundle_path);
         self.cfg.config.virtio_fs_bundle_hash = Some(bundle_hash);
+        self.restart_template.invalidate_if_template_mismatch(
+            self.cfg.config.sched_fuzz_ppm,
+            self.cfg.config.virtio_fs_bundle_hash,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            if self
+                .restart_worker
+                .as_ref()
+                .is_some_and(|(_, m)| m.virtio_fs_bundle_hash != Some(bundle_hash))
+            {
+                self.restart_worker = None;
+            }
+            if self
+                .restart_worker_meta
+                .is_some_and(|m| m.virtio_fs_bundle_hash != Some(bundle_hash))
+            {
+                self.restart_worker_meta = None;
+            }
+        }
         Ok(())
     }
 
-    fn virtio_fs_state(&mut self) -> Result<Option<(crate::virtio_fs::FuseReadSet, Option<[u8; 32]>)>> {
+    fn live_virtio_fs_state(
+        &mut self,
+    ) -> Result<Option<(crate::virtio_fs::FuseReadSet, Option<[u8; 32]>)>> {
+        if !self.cfg.config.virtio_fs_files {
+            return Ok(None);
+        }
         match &mut self.backend {
             NodeBackend::Local(opt) => Ok(opt.as_ref().and_then(|m| {
                 m.virtio_fs_read_set()
@@ -5237,6 +5312,21 @@ impl LiveNode {
                 }
             }
         }
+    }
+
+    fn virtio_fs_state(&mut self) -> Result<Option<(crate::virtio_fs::FuseReadSet, Option<[u8; 32]>)>> {
+        if !self.cfg.config.virtio_fs_files {
+            return Ok(None);
+        }
+        let mut combined = self.prior_boots_read_set.clone();
+        let mut bundle_hash = self.cfg.config.virtio_fs_bundle_hash;
+        if let Some((live_rs, live_hash)) = self.live_virtio_fs_state()? {
+            combined.merge_from(&live_rs);
+            if live_hash.is_some() {
+                bundle_hash = live_hash;
+            }
+        }
+        Ok(Some((combined, bundle_hash)))
     }
 
     fn advance_idle_to(&mut self, target_local: u64) -> Result<()> {
@@ -5308,6 +5398,7 @@ impl LiveNode {
     fn crash(&mut self) -> Result<Option<crate::disk::PowerLossOutcome>> {
         let next_carry = self.coverage()?.map(Box::new);
         let next_sched_fuzz_carry = self.sched_fuzz_events()?;
+        let live_fs_read_set = self.live_virtio_fs_state()?.map(|(rs, _)| rs);
         let (steps, power_loss) = match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let power_loss = if let Some(d) = &self.disk {
@@ -5345,6 +5436,9 @@ impl LiveNode {
         self.carry_gen = self.carry_gen.wrapping_add(1);
         self.sched_fuzz_carry = next_sched_fuzz_carry;
         self.sched_fuzz_boot_base = 0;
+        if let Some(rs) = live_fs_read_set {
+            self.prior_boots_read_set.merge_from(&rs);
+        }
         self.step_base = self.step_base.saturating_add(steps).saturating_add(1);
         self.meta = None;
         self.paused = false;
@@ -6305,7 +6399,9 @@ impl LiveNode {
                         return Ok(true);
                     }
                     if self.restart_worker.as_ref().is_some_and(|(_, m)| {
-                        m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                        m.disk_cap == disk_cap
+                            && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                            && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
                     }) {
                         return Ok(true);
                     }
@@ -6320,6 +6416,7 @@ impl LiveNode {
                         None
                     };
                     let template_sched_fuzz_ppm = template_cfg.sched_fuzz_ppm;
+                    let template_bundle_hash = template_cfg.virtio_fs_bundle_hash;
                     let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
                     w.send(WorkerReq::InitPreMountTemplate {
                         config: Box::new(template_cfg),
@@ -6353,6 +6450,7 @@ impl LiveNode {
                                     template_now: t_now,
                                     disk_cap,
                                     sched_fuzz_ppm: template_sched_fuzz_ppm,
+                                    virtio_fs_bundle_hash: template_bundle_hash,
                                 },
                             ));
                             Ok(true)
@@ -6427,11 +6525,14 @@ impl LiveNode {
                             && self.meta.is_none()
                             && m.disk_cap == disk_cap
                             && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                            && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
                     }) {
                         return Ok(true);
                     }
                     if self.restart_worker.as_ref().is_some_and(|(_, m)| {
-                        m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                        m.disk_cap == disk_cap
+                            && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                            && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
                     }) {
                         return Ok(true);
                     }
@@ -6446,6 +6547,7 @@ impl LiveNode {
                         None
                     };
                     let template_sched_fuzz_ppm = template_cfg.sched_fuzz_ppm;
+                    let template_bundle_hash = template_cfg.virtio_fs_bundle_hash;
                     let w = NodeWorker::spawn(self.node_idx, self.cfg.name.clone())?;
                     w.send(WorkerReq::InitPreMountTemplate {
                         config: Box::new(template_cfg),
@@ -6479,6 +6581,7 @@ impl LiveNode {
                                     template_now: t_now,
                                     disk_cap,
                                     sched_fuzz_ppm: template_sched_fuzz_ppm,
+                                    virtio_fs_bundle_hash: template_bundle_hash,
                                 },
                             ));
                             Ok(true)
@@ -6529,6 +6632,7 @@ impl LiveNode {
         #[cfg(not(target_os = "macos"))]
         let _ = has_cluster_checkpoints;
         let next_sched_fuzz_carry = self.sched_fuzz_events()?;
+        let live_fs_read_set = self.live_virtio_fs_state()?.map(|(rs, _)| rs);
         let effective_carry = carry_override.or_else(|| self.coverage_carry.clone());
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
@@ -6545,6 +6649,9 @@ impl LiveNode {
                     coverage_carry: effective_carry,
                 },
             )?;
+            if let Some(rs) = live_fs_read_set {
+                self.prior_boots_read_set.merge_from(&rs);
+            }
             self.incarnation = next_incarnation;
             self.cold_restarts += 1;
             return Ok(());
@@ -6565,7 +6672,9 @@ impl LiveNode {
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
             if let Some((rw, tpl_meta)) = self.restart_worker.take().filter(|(_, m)| {
-                m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                m.disk_cap == disk_cap
+                    && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                    && m.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
             }) {
                 let clear_disk = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
@@ -6820,6 +6929,7 @@ impl LiveNode {
                             && self.meta.is_none()
                             && tpl_meta.disk_cap == disk_cap
                             && tpl_meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                            && tpl_meta.virtio_fs_bundle_hash == template_cfg.virtio_fs_bundle_hash
                         {
                             let restart_local = tpl_meta
                                 .template_now
@@ -6877,6 +6987,8 @@ impl LiveNode {
                             let parked_tpl = self.restart_worker.take().filter(|(_, meta)| {
                                 meta.disk_cap == disk_cap
                                     && meta.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
+                                    && meta.virtio_fs_bundle_hash
+                                        == template_cfg.virtio_fs_bundle_hash
                             });
                             let tpl = if let Some(p) = parked_tpl {
                                 Some(p)
@@ -6929,6 +7041,8 @@ impl LiveNode {
                                             template_now: t_now,
                                             disk_cap,
                                             sched_fuzz_ppm: template_cfg.sched_fuzz_ppm,
+                                            virtio_fs_bundle_hash: template_cfg
+                                                .virtio_fs_bundle_hash,
                                         },
                                     )),
                                     WorkerResp::PreMountTemplate(Ok(
@@ -7067,6 +7181,9 @@ impl LiveNode {
                     next_sched_fuzz_carry,
                     sched_fuzz_boot_base,
                 );
+                if let Some(rs) = live_fs_read_set {
+                    self.prior_boots_read_set.merge_from(&rs);
+                }
                 self.incarnation = next_incarnation;
                 self.fast_restarts += 1;
                 Ok(())
@@ -7086,6 +7203,9 @@ impl LiveNode {
                         coverage_carry: effective_carry,
                     },
                 )?;
+                if let Some(rs) = live_fs_read_set {
+                    self.prior_boots_read_set.merge_from(&rs);
+                }
                 self.incarnation = next_incarnation;
                 self.cold_restarts += 1;
                 Ok(())
@@ -7404,6 +7524,7 @@ impl LiveNode {
                     template_now: tpl.template_now,
                     disk_cap: tpl.disk_cap,
                     sched_fuzz_ppm: tpl.sched_fuzz_ppm,
+                    virtio_fs_bundle_hash: tpl.virtio_fs_bundle_hash,
                     active_vm_gen: Some(self.vm_gen),
                 };
             }
@@ -8000,6 +8121,7 @@ impl Cluster {
                     last_stop: None,
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
+                    prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
@@ -8077,6 +8199,7 @@ impl Cluster {
                     last_stop: None,
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
+                    prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
@@ -8230,6 +8353,25 @@ impl Cluster {
                 if let Some(&bs) = last.node_base_seeds.get(idx) {
                     live_cfg.base_seed = bs;
                 }
+                let restored_bundle_hash = last_nk.virtio_fs_bundle_hash.or_else(|| {
+                    last_nk
+                        .keyframe
+                        .as_ref()
+                        .and_then(|kf| kf.virtio_state().fs.as_ref())
+                        .and_then(|fs| fs.mounted_bundle_hash())
+                });
+                if let Some(hash) = restored_bundle_hash {
+                    live_cfg.config.virtio_fs_files = true;
+                    live_cfg.config.virtio_fs_bundle_hash = Some(hash);
+                    live_cfg.config.virtio_fs_bundle = live_cfg
+                        .config
+                        .virtio_fs_bundles_dir
+                        .as_deref()
+                        .map(|dir| crate::virtio_fs::bundle_path_in_dir(dir, &hash));
+                } else {
+                    live_cfg.config.virtio_fs_bundle_hash = None;
+                    live_cfg.config.virtio_fs_bundle = None;
+                }
                 let active_schedule = last
                     .node_schedules
                     .get(idx)
@@ -8272,6 +8414,7 @@ impl Cluster {
                         .iter()
                         .cloned()
                         .collect(),
+                    prior_boots_read_set: last_nk.virtio_fs_prior_read_set.clone(),
                     coverage_carry: last_nk.coverage_carry.clone(),
                     carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                     syscall_clear_gen: 0,
@@ -8411,6 +8554,25 @@ impl Cluster {
             if let Some(&bs) = last.node_base_seeds.get(idx) {
                 live_cfg.base_seed = bs;
             }
+            let restored_bundle_hash = last_nk.virtio_fs_bundle_hash.or_else(|| {
+                last_nk
+                    .keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.mounted_bundle_hash())
+            });
+            if let Some(hash) = restored_bundle_hash {
+                live_cfg.config.virtio_fs_files = true;
+                live_cfg.config.virtio_fs_bundle_hash = Some(hash);
+                live_cfg.config.virtio_fs_bundle = live_cfg
+                    .config
+                    .virtio_fs_bundles_dir
+                    .as_deref()
+                    .map(|dir| crate::virtio_fs::bundle_path_in_dir(dir, &hash));
+            } else {
+                live_cfg.config.virtio_fs_bundle_hash = None;
+                live_cfg.config.virtio_fs_bundle = None;
+            }
             let active_schedule = last
                 .node_schedules
                 .get(idx)
@@ -8454,6 +8616,7 @@ impl Cluster {
                 last_stop: None,
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
+                prior_boots_read_set: last_nk.virtio_fs_prior_read_set.clone(),
                 coverage_carry: last_nk.coverage_carry.clone(),
                 carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                 syscall_clear_gen: 0,
@@ -8818,6 +8981,9 @@ impl Cluster {
                 sched_fuzz_boot_base: node.sched_fuzz_boot_base,
                 base_seed: node.cfg.base_seed,
                 active_schedule: node.active_schedule.clone(),
+                virtio_fs_bundle: node.cfg.config.virtio_fs_bundle.clone(),
+                virtio_fs_bundle_hash: node.cfg.config.virtio_fs_bundle_hash,
+                prior_boots_read_set: node.prior_boots_read_set.clone(),
             });
         }
         let id = ClusterCheckpointId(self.next_checkpoint_id);
@@ -9767,8 +9933,28 @@ impl Cluster {
             node.sched_fuzz_boot_base = ncp.sched_fuzz_boot_base;
             node.cfg.base_seed = node_base_seeds[idx];
             node.cfg.config.sched_fuzz_ppm = cp_sched_fuzz_ppm;
-            node.restart_template
-                .invalidate_if_sched_fuzz_mismatch(cp_sched_fuzz_ppm);
+            node.cfg.config.virtio_fs_bundle = ncp.virtio_fs_bundle.clone();
+            node.cfg.config.virtio_fs_bundle_hash = ncp.virtio_fs_bundle_hash;
+            node.prior_boots_read_set = ncp.prior_boots_read_set.clone();
+            node.restart_template.invalidate_if_template_mismatch(
+                cp_sched_fuzz_ppm,
+                ncp.virtio_fs_bundle_hash,
+            );
+            #[cfg(target_os = "macos")]
+            {
+                if node.restart_worker.as_ref().is_some_and(|(_, m)| {
+                    m.sched_fuzz_ppm != cp_sched_fuzz_ppm
+                        || m.virtio_fs_bundle_hash != ncp.virtio_fs_bundle_hash
+                }) {
+                    node.restart_worker = None;
+                }
+                if node.restart_worker_meta.is_some_and(|m| {
+                    m.sched_fuzz_ppm != cp_sched_fuzz_ppm
+                        || m.virtio_fs_bundle_hash != ncp.virtio_fs_bundle_hash
+                }) {
+                    node.restart_worker_meta = None;
+                }
+            }
             node.active_schedule = node_schedules[idx]
                 .clone()
                 .unwrap_or_else(|| ncp.active_schedule.clone());
@@ -11283,8 +11469,31 @@ impl Cluster {
             node.sched_fuzz_carry = 0;
             node.sched_fuzz_boot_base = 0;
             node.cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
-            node.restart_template
-                .invalidate_if_sched_fuzz_mismatch(restore_sched_fuzz_ppm);
+            let restored_bundle_hash = last_nk.virtio_fs_bundle_hash.or_else(|| {
+                last_nk
+                    .keyframe
+                    .as_ref()
+                    .and_then(|kf| kf.virtio_state().fs.as_ref())
+                    .and_then(|fs| fs.mounted_bundle_hash())
+            });
+            if let Some(hash) = restored_bundle_hash {
+                node.cfg.config.virtio_fs_files = true;
+                node.cfg.config.virtio_fs_bundle_hash = Some(hash);
+                node.cfg.config.virtio_fs_bundle = node
+                    .cfg
+                    .config
+                    .virtio_fs_bundles_dir
+                    .as_deref()
+                    .map(|dir| crate::virtio_fs::bundle_path_in_dir(dir, &hash));
+            } else {
+                node.cfg.config.virtio_fs_bundle_hash = None;
+                node.cfg.config.virtio_fs_bundle = None;
+            }
+            node.prior_boots_read_set = last_nk.virtio_fs_prior_read_set.clone();
+            node.restart_template.invalidate_if_template_mismatch(
+                restore_sched_fuzz_ppm,
+                node.cfg.config.virtio_fs_bundle_hash,
+            );
             node.cfg.base_seed = last
                 .node_base_seeds
                 .get(idx)
@@ -11586,6 +11795,8 @@ impl Cluster {
                 pending_vsock_responses: node.pending_vsock_responses.iter().cloned().collect(),
                 coverage_carry: node.coverage_carry.clone(),
                 incarnation: node.incarnation,
+                virtio_fs_bundle_hash: node.cfg.config.virtio_fs_bundle_hash,
+                virtio_fs_prior_read_set: node.prior_boots_read_set.clone(),
             });
         }
         Ok(ClusterKeyframe {
@@ -13756,6 +13967,11 @@ impl Cluster {
             FaultAction::MountFiles(idx, bundle_hash) => {
                 if idx < self.nodes.len() {
                     self.nodes[idx].mount_files(bundle_hash)?;
+                    events.push(NetEvent::FilesMounted {
+                        ns: at_ns,
+                        node: idx,
+                        bundle_hash,
+                    });
                 }
             }
         }
@@ -14228,6 +14444,7 @@ mod tests {
             last_stop: None,
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
+            prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
@@ -14669,6 +14886,7 @@ mod tests {
             last_stop: None,
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
+            prior_boots_read_set: crate::virtio_fs::FuseReadSet::default(),
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
@@ -16138,6 +16356,8 @@ mod tests {
                     pending_rx: Vec::new(),
                     pending_vsock_responses: Vec::new(),
                     coverage_carry: None,
+                    virtio_fs_bundle_hash: None,
+                    virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet::default(),
                 },
                 ClusterNodeKeyframe {
                     keyframe: None,
@@ -16158,6 +16378,8 @@ mod tests {
                     pending_rx: Vec::new(),
                     pending_vsock_responses: Vec::new(),
                     coverage_carry: None,
+                    virtio_fs_bundle_hash: None,
+                    virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet::default(),
                 },
             ],
             switch_config: Some(bad_net),
@@ -16227,6 +16449,7 @@ mod tests {
             template_now: 10,
             disk_cap: None,
             sched_fuzz_ppm: 0,
+            virtio_fs_bundle_hash: None,
             active_vm_gen: None,
         };
         let mut cluster = dummy_two_node_cluster(n0, n1);
@@ -16253,6 +16476,8 @@ mod tests {
                 pending_rx: Vec::new(),
                 pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_prior_read_set: crate::virtio_fs::FuseReadSet::default(),
             };
             ClusterKeyframe {
                 cluster_step: 1,
@@ -16290,6 +16515,7 @@ mod tests {
             template_now: 20,
             disk_cap: None,
             sched_fuzz_ppm: 250_000,
+            virtio_fs_bundle_hash: None,
             active_vm_gen: None,
         };
         let kf_disabled = make_crashed_kf(0, cluster.switch.snapshot(), cluster.switch.config());

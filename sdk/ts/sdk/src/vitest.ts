@@ -488,6 +488,22 @@ function hashPathInto(hash: crypto.Hash, targetPath: string, label: string): voi
   }
 }
 
+function hashExplicitMountContents(
+  hash: crypto.Hash,
+  baseDir: string,
+  nodeMap: Record<string, Partial<NodeDefinition> | undefined>,
+): void {
+  for (const nodeName of Object.keys(nodeMap).sort()) {
+    const nodeDef = nodeMap[nodeName];
+    if (!nodeDef || !Array.isArray(nodeDef.mounts)) continue;
+    for (const mount of nodeDef.mounts) {
+      if (!mount || typeof mount.source !== "string" || !mount.source.trim()) continue;
+      const absSource = path.resolve(baseDir, mount.source);
+      hashPathInto(hash, absSource, `mount:${nodeName}:${mount.target}`);
+    }
+  }
+}
+
 function collectComposeInputPaths(
   composePath: string,
   opts: { skipReadOnlyDirMounts?: boolean } = {},
@@ -525,6 +541,9 @@ function collectComposeInputPaths(
           volumes?: Array<string | { type?: string; source?: string; read_only?: boolean }>;
           env_file?: string | Array<string | { path?: string }>;
           environment?: string[] | Record<string, string | number | boolean | null | undefined>;
+          "x-falsim"?: {
+            mounts?: Array<{ source?: string; target?: string; read_only?: boolean }>;
+          };
         }
       >;
     } | null;
@@ -565,6 +584,19 @@ function collectComposeInputPaths(
           } else if (ef && typeof ef === "object" && typeof ef.path === "string") {
             paths.add(path.resolve(baseDir, ef.path));
           }
+        }
+      }
+      if (Array.isArray(svc["x-falsim"]?.mounts)) {
+        for (const m of svc["x-falsim"].mounts) {
+          if (typeof m?.source !== "string" || !m.source.trim()) continue;
+          const resolvedMount = path.resolve(baseDir, m.source);
+          if (opts.skipReadOnlyDirMounts) {
+            // Served over virtio-fs `/files` and validated exactly by
+            // `FuseReadSet` per fork stage; compose.yaml still hashes the
+            // structural mount declaration.
+            continue;
+          }
+          paths.add(resolvedMount);
         }
       }
       if (Array.isArray(svc.volumes)) {
@@ -747,15 +779,30 @@ export function resolveSnapshotCacheSpec(
     hash.update(`composeEnv:${JSON.stringify(composeInputs.envVars)}\0`);
     if (isComposeRef(def.compose) && def.compose.overrides) {
       hash.update(`composeRefOverrides:${JSON.stringify(def.compose.overrides)}\0`);
+      if (!extraOpts.readSetValidated) {
+        hashExplicitMountContents(hash, path.dirname(absCompose), def.compose.overrides);
+      }
     }
     if (def.services) {
       hash.update(`serviceOverrides:${JSON.stringify(def.services)}\0`);
+      if (!extraOpts.readSetValidated) {
+        hashExplicitMountContents(hash, path.dirname(absCompose), def.services);
+      }
     }
     if (def.links) {
       hash.update(`links:${JSON.stringify(def.links)}\0`);
     }
   } else {
     hash.update(`def:${JSON.stringify(def)}\0`);
+    if (!extraOpts.readSetValidated) {
+      if ("nodes" in def && def.nodes && typeof def.nodes === "object") {
+        hashExplicitMountContents(hash, process.cwd(), def.nodes);
+      } else if ("node" in def && def.node && typeof def.node === "object") {
+        hashExplicitMountContents(hash, process.cwd(), { main: def.node });
+      } else {
+        hashExplicitMountContents(hash, process.cwd(), { main: def as Partial<NodeDefinition> });
+      }
+    }
   }
 
   for (const step of setupChain) {

@@ -919,6 +919,11 @@ impl VirtioDevicesSnapshot {
             }
         }
         push(&mut fields, "virtio-fs", &self.fs);
+        if let Some(files_st) = self.fs.as_ref().and_then(|fs| fs.files_state())
+            && let Ok(bytes) = bincode::serialize(&files_st)
+        {
+            fields.push(("virtio-fs-files".to_string(), bytes));
+        }
         push(&mut fields, "virtio-vsock", &self.vsock);
         push(&mut fields, "virtio-net", &self.net);
         push(&mut fields, "virtio-gpu", &self.gpu);

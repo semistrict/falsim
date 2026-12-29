@@ -72,12 +72,21 @@ export interface NetworkSpecFile {
   links?: LinkSpecFile[];
 }
 
+export interface NodeMountSpec {
+  source: string;
+  target: string;
+  read_only?: boolean;
+}
+
 export interface FaultSpecFile {
   at_ms: number;
   kind: string;
   groups?: string[][];
   blocked?: [string, string][];
   node?: string | null;
+  until_ms?: number | null;
+  io_error_ppm?: number | null;
+  mounts?: NodeMountSpec[];
 }
 
 export interface NemesisSpecFile {
@@ -125,6 +134,7 @@ export interface NodeSpecFile {
   disk_mount?: string | null;
   nested_kvm?: boolean;
   files?: NodeFileSpec[];
+  mounts?: NodeMountSpec[];
 }
 
 export interface ClusterSpecFile {

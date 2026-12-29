@@ -79,6 +79,11 @@ fn full_cluster_spec() -> ClusterSpecFile {
             node: Some("n1".to_string()),
             until_ms: Some(2_400),
             io_error_ppm: Some(50_000),
+            mounts: vec![falsim_trace::cluster::NodeMountSpec {
+                source: PathBuf::from("/workspace/tests"),
+                target: "/build/tests".to_string(),
+                read_only: true,
+            }],
         }],
         nemesis: Some(NemesisSpecFile {
             tick_ms: 80,

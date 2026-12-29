@@ -346,6 +346,11 @@ export interface GuestForkOptions {
   maxWorkers?: number;
   /** Request timeout in milliseconds (default: `null`, no timeout). */
   timeoutMs?: number | null;
+  /**
+   * Marks this single-branch fork as an intermediate setup stage along the
+   * linear cache spine (never overridden by host `branchesOverride`).
+   */
+  stage?: boolean;
 }
 
 export interface GuestForkResult<T = unknown> {
@@ -660,6 +665,7 @@ export class GuestSimClient {
     const reqBody: Record<string, unknown> = { branches: [...branches] };
     if (opts.name !== undefined) reqBody.name = opts.name;
     if (opts.maxWorkers !== undefined) reqBody.max_workers = Math.trunc(opts.maxWorkers);
+    if (opts.stage !== undefined) reqBody.stage = Boolean(opts.stage);
 
     const res = await httpRequest(this.baseUrl, "POST", "/fork", {
       body: Buffer.from(JSON.stringify(reqBody), "utf8"),

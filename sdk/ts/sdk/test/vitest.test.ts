@@ -298,6 +298,37 @@ describe("falsim/vitest helpers", () => {
     expect(strict1?.key).not.toBe(strict2?.key);
     expect(readSet1?.key).toBe(readSet2?.key);
 
+    // Non-fork `ready()` snapshots MUST also hash explicit `x-falsim.mounts`
+    // and programmatic `node.mounts` / `services[s].mounts` contents (#8644).
+    const xFalsimCompose = path.join(dir, "x-falsim.compose.yaml");
+    fs.writeFileSync(
+      xFalsimCompose,
+      "services:\n  driver:\n    image: node:22-alpine\n    x-falsim:\n      mounts:\n        - source: ./tests\n          target: /build/tests\n",
+    );
+    const xf1 = resolveSnapshotCacheSpec(
+      { compose: xFalsimCompose } as never,
+      [],
+      { dir: cacheDir },
+      false,
+    );
+    const progDef = {
+      name: "prog-mounts",
+      image: "node:22-alpine",
+      command: ["/bin/true"],
+      mounts: [{ source: testsDir, target: "/build/tests" }],
+    } as never;
+    const prog1 = resolveSnapshotCacheSpec(progDef, [], { dir: cacheDir }, false);
+    fs.writeFileSync(specFile, "export const v = 3;\n");
+    const xf2 = resolveSnapshotCacheSpec(
+      { compose: xFalsimCompose } as never,
+      [],
+      { dir: cacheDir },
+      false,
+    );
+    const prog2 = resolveSnapshotCacheSpec(progDef, [], { dir: cacheDir }, false);
+    expect(xf1?.key).not.toBe(xf2?.key);
+    expect(prog1?.key).not.toBe(prog2?.key);
+
     const leaves = leafBranches({
       verdict: "passed",
       cache_hit: true,

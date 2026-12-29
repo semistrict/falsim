@@ -100,6 +100,13 @@ pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<Cluster
                     }
                 }
             }
+            for fault in &mut spec.faults {
+                for m in &mut fault.mounts {
+                    if !m.source.is_absolute() {
+                        m.source = abs_compose_dir.join(&m.source);
+                    }
+                }
+            }
         }
         write_cluster_spec_json(&spec, out)?;
     }
@@ -708,7 +715,7 @@ fn convert_service(
             xr.mounts
                 .iter()
                 .map(|m| NodeMountSpec {
-                    source: join_clean(base_dir, &expand_tilde_path(&m.source.to_string_lossy())),
+                    source: expand_tilde_path(&m.source.to_string_lossy()),
                     target: m.target.clone(),
                     read_only: m.read_only,
                 })
@@ -1231,7 +1238,7 @@ fn apply_volume(
                     );
                 }
                 mounts.push(NodeMountSpec {
-                    source: resolved,
+                    source: src_path,
                     target,
                     read_only: true,
                 });
@@ -1786,5 +1793,15 @@ services:
             join_clean(Path::new("/work/sim"), Path::new("./cfgdir/app.conf")),
             PathBuf::from("/work/sim/cfgdir/app.conf")
         );
+
+        // #8643: relative Compose base_dir keeps bind-mount sources spec-relative
+        // so preparation does not double-join `base_dir`.
+        fs::create_dir_all(dir.path().join("sub/tests")).unwrap();
+        fs::write(dir.path().join("sub/tests/a.txt"), "hello").unwrap();
+        let rel_yaml = "services:\n  driver:\n    image: node:22-alpine\n    volumes:\n      - ./tests:/build/tests:ro\n    x-falsim:\n      mounts:\n        - source: ./tests\n          target: /build/extra\n";
+        let rel_spec = parse_compose_str(rel_yaml, &dir.path().join("sub"), "rel").unwrap();
+        assert_eq!(rel_spec.nodes[0].mounts.len(), 2);
+        assert_eq!(rel_spec.nodes[0].mounts[0].source, PathBuf::from("./tests"));
+        assert_eq!(rel_spec.nodes[0].mounts[1].source, PathBuf::from("./tests"));
     }
 }

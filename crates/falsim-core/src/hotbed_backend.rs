@@ -191,6 +191,15 @@ pub fn explore_via_hotbed(
             node.name
         );
     }
+    if spec
+        .faults
+        .iter()
+        .any(|f| f.kind == "mount_files" || !f.mounts.is_empty())
+    {
+        bail!(
+            "Hotbed remote backend does not support scripted `mount_files` faults; use `backend=local`"
+        );
+    }
     let base = base_url.trim_end_matches('/');
     let endpoint = format!("{base}/explore");
     let override_val = overrides.cloned().unwrap_or_default();

@@ -1701,8 +1701,9 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
 /// cluster snapshot file, sharing [`parse_and_validate_saved_snapshot`] with
 /// restore so `falsim gc` validates identically and fails closed on corrupt or
 /// unsupported snapshots.
-pub(crate) fn decode_saved_snapshot_live_assets(
+pub(crate) fn decode_saved_snapshot_live_assets_with_home(
     bytes: &[u8],
+    home: Option<&Home>,
 ) -> Result<crate::cluster::ClusterLiveAssets> {
     let validated = parse_and_validate_saved_snapshot(bytes)?;
     let mut hashes = Vec::new();
@@ -1720,7 +1721,15 @@ pub(crate) fn decode_saved_snapshot_live_assets(
     }
     match &validated.keyframes {
         DecodedSavedKeyframes::Current(kfs) => {
+            let mut bundle_cache = HashMap::new();
             for ckf in kfs {
+                if let Some(h) = home {
+                    crate::cluster::validate_keyframe_virtio_fs_bundles(
+                        h,
+                        ckf,
+                        &mut bundle_cache,
+                    )?;
+                }
                 crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
                 crate::cluster::collect_keyframe_bundle_hashes(ckf, &mut bundles);
             }
@@ -1732,6 +1741,13 @@ pub(crate) fn decode_saved_snapshot_live_assets(
         }
     }
     Ok((hashes, images, bundles))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_saved_snapshot_live_assets(
+    bytes: &[u8],
+) -> Result<crate::cluster::ClusterLiveAssets> {
+    decode_saved_snapshot_live_assets_with_home(bytes, None)
 }
 
 /// Per-node live snapshot returned by `status` / `advance`.
@@ -3097,11 +3113,53 @@ fn recover_legacy_disk_mounted(
     /// attaches it to `node`'s `virtio-fs` `/files` subtree via a step-pinned
     /// [`FaultKind::MountFiles`] so `replay --machine every` reproduces it
     /// bit-for-bit.
+    ///
+    /// Enforces that `node` was initialized with `virtio-fs` mounts at boot
+    /// (`-o dax=inode`) and that `mounts` matches the exact initialized guest
+    /// bind-mount targets and file/directory kinds.
     pub fn mount_files(
         &mut self,
         node: &str,
         mounts: &[crate::files_bundle::HostMountSpec],
     ) -> Result<[u8; 32]> {
+        let idx = self.node_index(node)?;
+        let expected = &self.prepared.manifest.nodes[idx].spec.job.virtio_mounts;
+        if expected.is_empty() {
+            bail!(
+                "node {node:?} was booted without virtio-fs mounts (configure `mounts` in the node spec before calling mount_files)"
+            );
+        }
+        let mut expected_targets: Vec<(String, bool)> = expected
+            .iter()
+            .map(|jm| (jm.source.clone(), jm.is_dir))
+            .collect();
+        expected_targets.sort();
+
+        let mut actual_targets: Vec<(String, bool)> = Vec::with_capacity(mounts.len());
+        for m in mounts {
+            let norm = crate::files_bundle::normalize_guest_mount_path(&m.guest_path)?;
+            let meta = fs::metadata(&m.host_path).with_context(|| {
+                format!("mount_files source {} does not exist", m.host_path.display())
+            })?;
+            actual_targets.push((norm, meta.is_dir()));
+        }
+        actual_targets.sort();
+        if actual_targets != expected_targets {
+            let exp_desc: Vec<String> = expected_targets
+                .iter()
+                .map(|(p, d)| format!("/{p} ({})", if *d { "dir" } else { "file" }))
+                .collect();
+            let act_desc: Vec<String> = actual_targets
+                .iter()
+                .map(|(p, d)| format!("/{p} ({})", if *d { "dir" } else { "file" }))
+                .collect();
+            bail!(
+                "mount_files targets for node {node:?} ({}) must match initialized boot mount targets ({})",
+                act_desc.join(", "),
+                exp_desc.join(", ")
+            );
+        }
+
         let (_, hash) = crate::files_bundle::seal_mounts_to_bundle(&self.home, mounts)?;
         self.mount_files_bundle(node, hash)?;
         Ok(hash)
@@ -3112,6 +3170,34 @@ fn recover_legacy_disk_mounted(
     /// [`FaultKind::MountFiles`].
     pub fn mount_files_bundle(&mut self, node: &str, bundle_hash: [u8; 32]) -> Result<()> {
         let idx = self.node_index(node)?;
+        let expected = &self.prepared.manifest.nodes[idx].spec.job.virtio_mounts;
+        if expected.is_empty() {
+            bail!(
+                "node {node:?} was booted without virtio-fs mounts (configure `mounts` in the node spec before calling mount_files)"
+            );
+        }
+        let tree = crate::files_bundle::load_bundle(&self.home, &bundle_hash)?;
+        for jm in expected {
+            let Some(entry) = tree.get_path(&jm.source) else {
+                bail!(
+                    "mount_files bundle {} for node {node:?} is missing initialized mount target {:?}",
+                    crate::files_bundle::format_bundle_hash(&bundle_hash),
+                    jm.target
+                );
+            };
+            let entry_is_dir = matches!(
+                entry.kind,
+                falsim_vmm::virtio_fs::MountedEntryKind::Dir { .. }
+            );
+            if entry_is_dir != jm.is_dir {
+                bail!(
+                    "mount_files bundle {} target {:?} on node {node:?} has wrong entry kind (expected {})",
+                    crate::files_bundle::format_bundle_hash(&bundle_hash),
+                    jm.target,
+                    if jm.is_dir { "directory" } else { "file" }
+                );
+            }
+        }
         self.apply_interactive_fault(FaultKind::MountFiles {
             node: idx,
             bundle_hash,
@@ -5063,6 +5149,8 @@ mod saved_snapshot_tests {
             pending_rx: Vec::new(),
             pending_vsock_responses: Vec::new(),
             coverage_carry: carry,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
         }
     }
 
@@ -5772,6 +5860,8 @@ mod saved_snapshot_tests {
                 pending_rx: Vec::new(),
                 pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
             }
         };
 
@@ -5992,6 +6082,8 @@ mod saved_snapshot_tests {
             pending_rx: Vec::new(),
             pending_vsock_responses: Vec::new(),
             coverage_carry: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
         }]);
         let switch_cfg = NetSwitchConfig {
             node_count: 1,
@@ -6565,6 +6657,8 @@ mod saved_snapshot_tests {
             pending_rx: Vec::new(),
             pending_vsock_responses: Vec::new(),
             coverage_carry: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
         };
         let mut snap = sample_snapshot(vec![node]);
         snap.keyframes[0].switch.stalled_disks.insert(0, 90_000_000);
@@ -6693,6 +6787,8 @@ mod saved_snapshot_tests {
             pending_rx: Vec::new(),
             pending_vsock_responses: Vec::new(),
             coverage_carry: None,
+            virtio_fs_bundle_hash: None,
+            virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
         };
         let mut snap = sample_snapshot(vec![node]);
         snap.guest_reports_json = Some(r#"[{"step":"setup","ok":true}]"#.into());

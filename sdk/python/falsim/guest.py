@@ -505,6 +505,7 @@ class GuestSimClient:
         *,
         name: Optional[str] = None,
         max_workers: Optional[int] = None,
+        stage: bool = False,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         branch_list = list(branches)
@@ -515,6 +516,8 @@ class GuestSimClient:
             req["name"] = name
         if max_workers is not None:
             req["max_workers"] = int(max_workers)
+        if stage:
+            req["stage"] = True
         status, _, resp_body = await _http_request(
             self.base_url,
             "POST",

@@ -332,7 +332,7 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut cdirs = cluster_dirs(home)?;
     cdirs.sort();
     for dir in cdirs {
-        match scan_cluster_dir_assets(&dir) {
+        match scan_cluster_dir_assets(&dir, Some(home)) {
             Ok((hashes, images, bundles)) => {
                 named.extend(images);
                 used_bundles.extend(bundles);
@@ -377,7 +377,11 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
                 continue;
             }
         };
-        match crate::cluster_session::decode_saved_snapshot_live_assets(&bytes).with_context(|| {
+        match crate::cluster_session::decode_saved_snapshot_live_assets_with_home(
+            &bytes,
+            Some(home),
+        )
+        .with_context(|| {
             format!(
                 "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
                 snap_path.display()
@@ -423,17 +427,15 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
         }
     }
     // Validate every referenced live virtio-fs file bundle fail-closed so GC
-    // catches corrupt or missing bundles before deleting anything.
+    // catches corrupt, missing, or inaccessible bundles before deleting anything.
     for hash in &used_bundles {
         let path = crate::files_bundle::bundle_path(home, hash);
-        if path.exists() {
-            crate::files_bundle::validate_bundle_file(&path, Some(*hash)).with_context(|| {
-                format!(
-                    "validating referenced virtio-fs file bundle {} before gc",
-                    path.display()
-                )
-            })?;
-        }
+        crate::files_bundle::validate_bundle_file(&path, Some(*hash)).with_context(|| {
+            format!(
+                "validating referenced virtio-fs file bundle {} before gc",
+                path.display()
+            )
+        })?;
     }
 
     Ok(LiveAssets {
@@ -1036,7 +1038,10 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
 
 /// Authoritative single-pass cluster live-asset scanner shared by `falsim gc`
 /// and `falsim cluster prune --invalid`.
-pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<crate::cluster::ClusterLiveAssets> {
+pub(crate) fn scan_cluster_dir_assets(
+    dir: &Path,
+    home: Option<&Home>,
+) -> Result<crate::cluster::ClusterLiveAssets> {
     let nodes_dir = dir.join(falsim_trace::cluster::CLUSTER_NODES_DIR);
     let mut images = Vec::new();
     let mut bundles = Vec::new();
@@ -1055,17 +1060,15 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<crate::cluster::Clus
     let manifest_path = dir.join(falsim_trace::cluster::CLUSTER_MANIFEST);
     match fs::read(&manifest_path) {
         Ok(bytes) => {
-            images.extend(
-                crate::cluster::extract_cluster_manifest_images(&bytes).with_context(|| {
+            let (m_images, m_bundles) =
+                crate::cluster::extract_cluster_manifest_assets(&bytes).with_context(|| {
                     format!(
-                        "{} does not say which images the cluster uses; remove the cluster or the file",
+                        "{} does not say which images or bundles the cluster uses; remove the cluster or the file",
                         manifest_path.display()
                     )
-                })?,
-            );
-            if let Ok(manifest) = crate::cluster::parse_cluster_manifest(&bytes) {
-                bundles.extend(crate::cluster::collect_manifest_bundle_hashes(&manifest)?);
-            }
+                })?;
+            images.extend(m_images);
+            bundles.extend(m_bundles);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -1087,8 +1090,10 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<crate::cluster::Clus
         Err(e) => return Err(e).with_context(|| format!("opening {}", net_log_path.display())),
     }
     // Also mark any `disk.base_image` and `.fbundle` referenced directly inside
-    // recorded `.ckf` keyframes while validating RAM chains against `cluster.json`.
-    let (hashes, ckf_images, ckf_bundles) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
+    // recorded `.ckf` keyframes while validating RAM chains and virtio-fs
+    // extensions against `cluster.json`.
+    let (hashes, ckf_images, ckf_bundles) =
+        crate::cluster::scan_cluster_dir_keyframes(dir, home)?;
     images.extend(ckf_images);
     bundles.extend(ckf_bundles);
     Ok((hashes, images, bundles))
@@ -1720,6 +1725,8 @@ mod tests {
                 pending_rx: Vec::new(),
                 pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
+                virtio_fs_bundle_hash: None,
+                virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
             }],
             switch_config: None,
             node_schedules: Vec::new(),
@@ -1961,6 +1968,8 @@ mod tests {
                     pending_rx: Vec::new(),
                     pending_vsock_responses: Vec::new(),
                     coverage_carry: None,
+                    virtio_fs_bundle_hash: None,
+                    virtio_fs_prior_read_set: falsim_vmm::virtio_fs::FuseReadSet::default(),
                 }],
                 switch_config: None,
                 node_schedules: Vec::new(),
@@ -2165,6 +2174,46 @@ mod tests {
         assert!(live_stage.exists());
         assert!(legacy_other.exists());
 
+        let _ = fs::remove_dir_all(h.root());
+    }
+
+    #[test]
+    fn gc_fails_closed_on_missing_bundle_and_bad_manifest_network_json() {
+        let h = home("missing-bundle-and-bad-manifest");
+        let cdir = h.clusters().join("aaaa000000000001");
+        fs::create_dir_all(&cdir).unwrap();
+        let orphan_img = h.images().join("orphan.erofs");
+        fs::create_dir_all(h.images()).unwrap();
+        fs::write(&orphan_img, b"orphan").unwrap();
+
+        // #8646: cluster manifest referencing a missing `.fbundle` must fail closed
+        // and leave unrelated orphan images untouched.
+        let mut manifest = crate::cluster_session::test_cluster_manifest(&["n1"]);
+        manifest.nodes[0].files_bundle = Some("a".repeat(64));
+        fs::write(
+            cdir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            collect(&h, Act::Remove).is_err(),
+            "gc must fail closed when a referenced .fbundle is missing"
+        );
+        assert!(orphan_img.exists(), "orphan image must survive failed gc");
+
+        // #8645: malformed `network_json` in a manifest without keyframes must fail closed.
+        manifest.nodes[0].files_bundle = None;
+        manifest.network_json = serde_json::json!({ "not_a_valid_switch": 123 });
+        fs::write(
+            cdir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            collect(&h, Act::Remove).is_err(),
+            "gc must fail closed on malformed network_json in cluster.json"
+        );
+        assert!(orphan_img.exists(), "orphan image must survive failed gc");
         let _ = fs::remove_dir_all(h.root());
     }
 }

@@ -793,6 +793,16 @@ impl Machine {
         validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
     ) -> Result<()> {
         self.validate_state(cpu, irqchips, devices)?;
+        // Stage and validate any virtio-fs `/files` bundle BEFORE mutating
+        // vCPU registers or hypervisor DAX memslots (stage-then-commit).
+        let staged_vfs = if self.virtio_fs.is_some() {
+            crate::virtio_fs::stage_live_from_snapshot(
+                devices.virtio.fs.as_ref(),
+                self.virtio_fs_bundles_dir.as_deref(),
+            )?
+        } else {
+            None
+        };
         // The vCPU, in the order Firecracker restores it: the MSRs after
         // the local APIC, the pending events last. Of the MSRs, the ones
         // this host's KVM can hold (see [`msrs_to_restore`]).
@@ -984,11 +994,10 @@ impl Machine {
         }
         let fast_virtio = self.dev.fast_virtio;
         if let Some(vfs) = self.virtio_fs.as_mut() {
-            crate::virtio_fs::restore_live_from_snapshot(
-                vfs,
-                d.virtio.fs.as_ref(),
-                self.virtio_fs_bundles_dir.as_deref(),
-            )?;
+            match staged_vfs {
+                Some(next) => *vfs = next,
+                None => vfs.reset(),
+            }
             self.vm
                 .set_irq_line(
                     crate::layout::VIRTIO_FS_IRQ,
