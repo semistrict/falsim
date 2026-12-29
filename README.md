@@ -50,7 +50,8 @@ $ nix profile install github:semistrict/falsim
 
 ### Prebuilt releases
 
-Download the platform archive from [GitHub Releases](https://github.com/semistrict/falsim/releases/latest).
+Download stable platform archives from [GitHub Releases](https://github.com/semistrict/falsim/releases/latest).
+Every push to `main` also publishes an immutable Linux (`x86_64` and `aarch64`) prerelease tagged `sha-<short12>` with flat `falsim`, guest kernel, `initrd`, tarballs, `SHA256SUMS`, and `manifest.json`; see [Prebuilt releases and commit snapshots](docs/releases.md) for the exact download URL and SHA-256 verification contract.
 The v0.1.0 archives came out before the project was renamed, so their files and the binary in them are called `falsum`.
 
 On Linux, `/dev/kvm` must be readable and writable by your user. On AMD Ryzen and EPYC, run `sudo falsim pmu enable` once after each boot so virtual time can follow retired branches; see [Time inside the VM](docs/pmu.md).

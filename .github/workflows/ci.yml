@@ -30,6 +30,7 @@ jobs:
       web_ui: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web_ui == 'true' }}
       vm_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.python_sdk == 'true' || steps.filter.outputs.go_sdk == 'true' }}
       arm64_initrd: ${{ github.event_name == 'pull_request' && steps.filter.outputs.arm64_initrd == 'true' }}
+      release_tools: ${{ github.event_name != 'pull_request' || steps.filter.outputs.release_tools == 'true' }}
     steps:
       - uses: dorny/paths-filter@v3
         if: github.event_name == 'pull_request'
@@ -72,6 +73,11 @@ jobs:
               - 'sdk/c/libvoidstar.c'
               - 'nix/guest.nix'
               - 'flake.lock'
+            release_tools:
+              - '.github/workflows/release.yml'
+              - '.github/workflows/ci.yml'
+              - 'tools/publish_release.py'
+              - 'tools/test_publish_release.py'
 
   # Runs on every pull request and push, including docs-only edits.
   prose-lint:
@@ -82,6 +88,17 @@ jobs:
 
       - name: Prose lint
         run: python3 tools/check-prose.py
+
+  release-tools:
+    needs: [changes]
+    if: needs.changes.outputs.release_tools == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Release script unit tests
+        run: python3 -m unittest -v tools/test_publish_release.py
 
   # Builds the x86_64 guest kernel, initrd, and stock VM at most once per
   # content hash and stores them in actions/cache so the five VM jobs restore
