@@ -6921,6 +6921,11 @@ pub struct Cluster {
     /// Monotone deterministic coordinator step counter (bumped on every
     /// execution round and every applied fault).
     cluster_step: u64,
+    /// Tracks whether a timed fault batch already flushed an earlier prefix
+    /// before failing mid-batch (e.g. scripted `Partition` before a failing
+    /// nemesis `ReplaceNode`), so retrying the batch commits a single
+    /// coordinator step matching clean replay (#8341).
+    pending_timed_batch_step: bool,
     min_skew_ns: i64,
     checkpoints: BTreeMap<ClusterCheckpointId, ClusterCheckpoint>,
     next_checkpoint_id: u64,
@@ -7375,6 +7380,7 @@ impl Cluster {
             switch,
             cluster_ns: 0,
             cluster_step: 0,
+            pending_timed_batch_step: false,
             min_skew_ns,
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
@@ -7570,6 +7576,7 @@ impl Cluster {
                 switch,
                 cluster_ns: last.cluster_ns,
                 cluster_step: last.cluster_step,
+                pending_timed_batch_step: false,
                 min_skew_ns,
                 checkpoints: BTreeMap::new(),
                 next_checkpoint_id: 0,
@@ -7739,6 +7746,7 @@ impl Cluster {
             switch,
             cluster_ns: last.cluster_ns,
             cluster_step: last.cluster_step,
+            pending_timed_batch_step: false,
             min_skew_ns,
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
@@ -9020,6 +9028,7 @@ impl Cluster {
         self.switch.set_coverage(cp_switch_coverage);
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
+        self.pending_timed_batch_step = false;
         if let Some(b) = branch {
             let mut any_irreversible = true;
             if let Err(err) = self.branch_switch(b, obs, None, &mut any_irreversible) {
@@ -9146,6 +9155,7 @@ impl Cluster {
         let prev_dynamic_faults = self.switch.dynamic_faults().to_vec();
         let prev_switch_cov = self.switch.coverage().cloned();
         let prev_cluster_step = self.cluster_step;
+        let prev_pending_timed_batch_step = self.pending_timed_batch_step;
         let prev_node_state: Vec<(bool, u64, i32)> = self
             .nodes
             .iter()
@@ -9182,6 +9192,7 @@ impl Cluster {
             self.switch.set_dynamic_faults(prev_dynamic_faults);
             self.switch.set_coverage(prev_switch_cov);
             self.cluster_step = prev_cluster_step;
+            self.pending_timed_batch_step = prev_pending_timed_batch_step;
             for (idx, node) in self.nodes.iter_mut().enumerate() {
                 node.cfg.base_seed = prev_base_seeds[idx];
                 node.active_schedule = prev_active_schedules[idx].clone();
@@ -10497,6 +10508,7 @@ impl Cluster {
         self.switch.set_dynamic_faults(last.dynamic_faults.clone());
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
+        self.pending_timed_batch_step = false;
         // Invalidate prior in-RAM checkpoints because restored machines have
         // reset their checkpoint trees (#1163). Monotonic `next_checkpoint_id`
         // ensures old `ClusterCheckpointId`s never alias newly created ones.
@@ -12755,15 +12767,19 @@ impl Cluster {
             };
             let batch_fired = !net_events.is_empty() || !fault_actions.is_empty();
             self.flush_net_events(net_events, obs);
+            if batch_fired {
+                self.pending_timed_batch_step = true;
+            }
             for (at_ns, action) in fault_actions {
                 self.apply_fault_action(action, at_ns, net_events)?;
             }
             self.flush_net_events(net_events, obs);
-            if batch_fired {
+            fire_res?;
+            if self.pending_timed_batch_step {
+                self.pending_timed_batch_step = false;
                 any_fired = true;
                 self.cluster_step += 1;
             }
-            fire_res?;
             if let Some(branch) = self.switch.peek_next_due_timed_apply_branch(up_to_ns) {
                 self.branch_in_place_inner(&branch, Some(obs), None)?;
                 self.switch.consume_next_timed_fault();
@@ -13324,6 +13340,7 @@ mod tests {
             switch: NetSwitch::new(net_cfg),
             cluster_ns: 500,
             cluster_step: 7,
+            pending_timed_batch_step: false,
             min_skew_ns: 0,
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
@@ -13702,6 +13719,7 @@ mod tests {
             switch: NetSwitch::new(net_cfg),
             cluster_ns: 500,
             cluster_step: 7,
+            pending_timed_batch_step: false,
             min_skew_ns: 0,
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,

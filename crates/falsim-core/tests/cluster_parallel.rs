@@ -4853,6 +4853,96 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         "failed branch_in_place rollback must preserve prior replacement count"
     );
     assert_eq!(br_cl.node_incarnation(0), 1);
+
+    // Regression test (#8341): retrying a mixed timed batch where a scripted
+    // Partition commits before a nemesis ReplaceNode fails (missing kernel)
+    // must commit a single coordinator step so CompareMachine::Every replay
+    // matches bit-for-bit.
+    let tmp_retry = TempHome::new("replace-mixed-batch-retry-replay");
+    let retry_kernel = tmp_retry.dir.join("kernel-ephemeral");
+    fs::copy(&guest.kernel, &retry_kernel).expect("copy retry kernel");
+    let retry_guest = Guest {
+        kernel: retry_kernel.clone(),
+        initrd: guest.initrd.clone(),
+        kernel_debug: None,
+    };
+    let retry_spec = ClusterSpecFile {
+        name: "replace-mixed-retry".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("all".into()),
+        max_virtual_ms: Some(4_000),
+        slice_us: None,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: vec![FaultSpecFile {
+            at_ms: 80,
+            kind: "partition".into(),
+            groups: vec![vec!["n0".into()], vec!["n1".into()]],
+            blocked: Vec::new(),
+            node: None,
+        }],
+        nemesis: Some(falsim_trace::cluster::NemesisSpecFile {
+            tick_ms: 80,
+            partition_prob_ppm: 0,
+            asymmetric_partition_prob_ppm: 0,
+            heal_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            restart_prob_ppm: 0,
+            replace_prob_ppm: 1_000_000,
+            max_crashed: 1,
+            clog_prob_ppm: 0,
+            pause_prob_ppm: 0,
+            clock_step_prob_ppm: 0,
+            max_clock_step_ms: 0,
+            clock_drift_prob_ppm: 0,
+            max_clock_drift_ppm: 0,
+            protect_nodes: Vec::new(),
+        }),
+        corpus_in: None,
+        corpus_out: None,
+        nodes: vec![
+            node_spec("n0", "10.0.0.1", "service", "sleep 2", 0, 0),
+            node_spec("n1", "10.0.0.2", "service", "sleep 2", 0, 0),
+        ],
+    };
+    let mut retry_opts = cold_opts.clone();
+    retry_opts.nemesis_enabled = true;
+    let mut retry_sess = ClusterSession::start(
+        tmp_retry.home.clone(),
+        &retry_guest,
+        &retry_spec,
+        PathBuf::from(".").as_path(),
+        &retry_opts,
+    )
+    .expect("start mixed-batch retry session");
+    let _ = retry_sess
+        .advance(Some(40_000_000), None, None)
+        .expect("advance before 80ms batch");
+    fs::remove_file(&retry_kernel).expect("remove kernel before 80ms batch");
+    assert!(
+        retry_sess.advance(Some(80_000_000), None, None).is_err(),
+        "80ms mixed Partition + nemesis ReplaceNode batch must fail without kernel"
+    );
+    fs::copy(&guest.kernel, &retry_kernel).expect("restore kernel for retry");
+    let _ = retry_sess
+        .advance(Some(120_000_000), None, None)
+        .expect("retry advance after restoring kernel");
+    let retry_run = retry_sess.finish(None, None).expect("finish retried run");
+    let retry_replayed = retry_run
+        .replay(&tmp_retry.home, CompareMachine::Every)
+        .expect("replay retried mixed-batch run");
+    assert!(
+        retry_replayed.identical,
+        "retried mixed-batch run must replay bit-for-bit: {retry_replayed:?}"
+    );
+    let retry_net = retry_run.net_events().expect("retry net events");
+    assert!(retry_net.iter().any(|e| matches!(e, NetEvent::Partition { ns: 80_000_000, .. })));
+    assert!(retry_net.iter().any(|e| matches!(e, NetEvent::NodeReplace { ns: 80_000_000, .. })));
 }
 
 /// Verifies first-class heterogeneous / mixed-version per-node rootfs clusters:

@@ -1258,6 +1258,8 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
         name: Option<String>,
         spec: serde_json::Map<String, serde_json::Value>,
         #[serde(default)]
+        root_blk: bool,
+        #[serde(default)]
         disk_image: Option<PathBuf>,
         #[serde(default)]
         disk_image_hash: Option<String>,
@@ -1278,9 +1280,22 @@ pub(crate) fn extract_cluster_manifest_images(bytes: &[u8]) -> Result<Vec<PathBu
             .spec
             .get("image")
             .context("cluster node spec is missing required `image` field")?;
-        if let Some(img) = serde_json::from_value::<Option<PathBuf>>(image_val.clone())
-            .context("decoding cluster node `spec.image`")?
-        {
+        let image = serde_json::from_value::<Option<PathBuf>>(image_val.clone())
+            .context("decoding cluster node `spec.image`")?;
+        let job_val = node
+            .spec
+            .get("job")
+            .context("cluster node spec is missing required `job` field")?;
+        let job_obj = job_val
+            .as_object()
+            .context("cluster node `spec.job` must be a JSON object")?;
+        let job_root_blk = match job_obj.get("root_blk") {
+            Some(v) => serde_json::from_value::<bool>(v.clone())
+                .context("decoding cluster node `spec.job.root_blk`")?,
+            None => false,
+        };
+        validate_manifest_node_root_fields(&label, node.root_blk, job_root_blk, image.is_some())?;
+        if let Some(img) = image {
             images.push(img);
         }
         if let Some((disk_img, _)) = validate_manifest_disk_image_pair(
@@ -1587,22 +1602,31 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
     Ok((hashes, images))
 }
 
-fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
-    if node.root_blk != node.spec.job.root_blk {
+fn validate_manifest_node_root_fields(
+    label: &str,
+    manifest_root_blk: bool,
+    job_root_blk: bool,
+    has_image: bool,
+) -> Result<()> {
+    if manifest_root_blk != job_root_blk {
         bail!(
-            "cluster node {:?} manifest root_blk ({}) disagrees with spec.job.root_blk ({})",
-            node.name,
-            node.root_blk,
-            node.spec.job.root_blk
+            "cluster node {label} manifest root_blk ({manifest_root_blk}) disagrees with spec.job.root_blk ({job_root_blk})"
         );
     }
-    if node.root_blk && node.spec.image.is_none() {
-        bail!(
-            "cluster node {:?} manifest enables root_blk without spec.image",
-            node.name
-        );
+    if manifest_root_blk && !has_image {
+        bail!("cluster node {label} manifest enables root_blk without spec.image");
     }
     Ok(())
+}
+
+fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
+    let label = format!("{:?}", node.name);
+    validate_manifest_node_root_fields(
+        &label,
+        node.root_blk,
+        node.spec.job.root_blk,
+        node.spec.image.is_some(),
+    )
 }
 
 /// Validates the pure-data manifest invariants enforced by
@@ -9693,12 +9717,23 @@ mod keyframe_file_tests {
             "unexpected cladefs-snap local error: {snap_err}"
         );
 
-        // Both validate_manifest_and_collect_images AND config_from_manifest (used by
-        // ClusterRun::replay) must reject mismatched root_blk or root_blk without spec.image (#8334).
+        // validate_manifest_and_collect_images, config_from_manifest (replay),
+        // extract_cluster_manifest_images, and GC scan_cluster_dir_assets on a
+        // Keyframes::Skip recording (no `.ckf` files) must ALL reject mismatched
+        // root_blk or root_blk without spec.image (#8334, #8342).
         let mut bad_mismatch = p_mixed.manifest.clone();
         bad_mismatch.nodes[0].root_blk = !bad_mismatch.nodes[0].spec.job.root_blk;
         assert!(validate_manifest_and_collect_images(&bad_mismatch).is_err());
         assert!(config_from_manifest(&home, &bad_mismatch).is_err());
+        let bad_mismatch_bytes = serde_json::to_vec(&bad_mismatch).unwrap();
+        assert!(extract_cluster_manifest_images(&bad_mismatch_bytes).is_err());
+        let skip_kf_dir = dir.join("gc-skip-kf-mismatch");
+        fs::create_dir_all(&skip_kf_dir).unwrap();
+        fs::write(skip_kf_dir.join(CLUSTER_MANIFEST), &bad_mismatch_bytes).unwrap();
+        assert!(
+            crate::gc::scan_cluster_dir_assets(&skip_kf_dir).is_err(),
+            "GC must reject mismatched root_blk even without keyframes"
+        );
 
         let mut bad_no_img = p_mixed.manifest.clone();
         bad_no_img.nodes[0].root_blk = true;
@@ -9706,6 +9741,15 @@ mod keyframe_file_tests {
         bad_no_img.nodes[0].spec.image = None;
         assert!(validate_manifest_and_collect_images(&bad_no_img).is_err());
         assert!(config_from_manifest(&home, &bad_no_img).is_err());
+        let bad_no_img_bytes = serde_json::to_vec(&bad_no_img).unwrap();
+        assert!(extract_cluster_manifest_images(&bad_no_img_bytes).is_err());
+        let skip_kf_no_img_dir = dir.join("gc-skip-kf-no-img");
+        fs::create_dir_all(&skip_kf_no_img_dir).unwrap();
+        fs::write(skip_kf_no_img_dir.join(CLUSTER_MANIFEST), &bad_no_img_bytes).unwrap();
+        assert!(
+            crate::gc::scan_cluster_dir_assets(&skip_kf_no_img_dir).is_err(),
+            "GC must reject root_blk without spec.image even without keyframes"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
