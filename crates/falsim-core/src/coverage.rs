@@ -239,6 +239,11 @@ impl Virgin {
         novelty
     }
 
+    /// Iterates every reached `(node, point)` and its 8-bit AFL bucket mask.
+    pub fn iter(&self) -> impl Iterator<Item = (&(u16, Point), u8)> {
+        self.seen.iter().map(|(k, &v)| (k, v))
+    }
+
     /// Whether any of `features` is unseen, without noting them.
     pub fn has_new(&self, features: &[Feature]) -> bool {
         features.iter().any(|f| {

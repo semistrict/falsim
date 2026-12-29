@@ -23,6 +23,10 @@ if TYPE_CHECKING:
         discover_app_socket,
         find_falsim_bin,
     )
+    from .hotbed import (
+        HotbedBackend,
+        extract_probe_sites_from_elf,
+    )
     from .hid import (
         ABS_X,
         ABS_Y,
@@ -58,6 +62,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "default_app_socket": (".grpc_client", "default_app_socket"),
     "discover_app_socket": (".grpc_client", "discover_app_socket"),
     "find_falsim_bin": (".grpc_client", "find_falsim_bin"),
+    "HotbedBackend": (".hotbed", "HotbedBackend"),
+    "extract_probe_sites_from_elf": (".hotbed", "extract_probe_sites_from_elf"),
     "NodeHandle": (".node", "NodeHandle"),
     "BranchConfig": (".types", "BranchConfig"),
     "ClusterError": (".types", "ClusterError"),
@@ -112,6 +118,8 @@ __all__ = [
     "default_app_socket",
     "discover_app_socket",
     "find_falsim_bin",
+    "HotbedBackend",
+    "extract_probe_sites_from_elf",
     "guest",
     "EV_SYN",
     "EV_KEY",

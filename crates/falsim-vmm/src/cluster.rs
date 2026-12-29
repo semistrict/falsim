@@ -1964,17 +1964,24 @@ mod proc_worker {
     /// monitor idle state across `bincode` serialization while keeping
     /// [`Keyframe`]'s v1 bincode body frozen.
     #[derive(Serialize, Deserialize)]
-    pub(super) struct IpcKeyframe(Keyframe, crate::virtio_mmio::VirtioDevicesSnapshot, bool);
+    pub(super) struct IpcKeyframe(
+        Keyframe,
+        crate::virtio_mmio::VirtioDevicesSnapshot,
+        Option<crate::virtio_blk::VirtioBlkSnapshot>,
+        bool,
+    );
 
     impl IpcKeyframe {
         fn pack(kf: Keyframe) -> Self {
             let virtio = kf.virtio_state().clone();
+            let root_blk = virtio.root_blk.clone();
             let idle = kf.monitor_idle();
-            Self(kf, virtio, idle)
+            Self(kf, virtio, root_blk, idle)
         }
         fn unpack(mut self) -> Keyframe {
+            self.1.root_blk = self.2;
             self.0.set_virtio_state(self.1);
-            self.0.set_monitor_idle(self.2);
+            self.0.set_monitor_idle(self.3);
             self.0
         }
     }
@@ -1983,18 +1990,21 @@ mod proc_worker {
     pub(super) struct IpcPreparedKeyframe(
         PreparedKeyframe,
         crate::virtio_mmio::VirtioDevicesSnapshot,
+        Option<crate::virtio_blk::VirtioBlkSnapshot>,
         bool,
     );
 
     impl IpcPreparedKeyframe {
         fn pack(pkf: PreparedKeyframe) -> Self {
             let virtio = pkf.virtio_state().clone();
+            let root_blk = virtio.root_blk.clone();
             let idle = pkf.monitor_idle();
-            Self(pkf, virtio, idle)
+            Self(pkf, virtio, root_blk, idle)
         }
         fn unpack(mut self) -> PreparedKeyframe {
+            self.1.root_blk = self.2;
             self.0.set_virtio_state(self.1);
-            self.0.set_monitor_idle(self.2);
+            self.0.set_monitor_idle(self.3);
             self.0
         }
     }
@@ -10498,6 +10508,8 @@ mod tests {
                 virtio_devices_v2: true,
                 fast_cluster_exits: false,
                 virtio_fast_path: false,
+                root_blk: None,
+                root_blk_hash: None,
             },
             base_seed: 1,
             clock_skew_ns: 0,

@@ -37,6 +37,8 @@ pub struct BootSpec<'a> {
     pub net: bool,
     /// Whether `virtio-blk` is attached.
     pub disk: bool,
+    /// Whether the read-only root `virtio-blk` device is attached.
+    pub root_blk: bool,
     /// Whether standard VirtIO-MMIO devices are enabled (2 MiB coverage alignment,
     /// VirtIO FDT nodes, omitting `simple-framebuffer` in favor of `virtio-gpu`).
     pub virtio_devices: bool,
@@ -158,6 +160,10 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         virtio_net: spec.virtio_devices && spec.net,
         virtio_fb: spec.virtio_devices && spec.fb.is_some(),
         virtio_blk: spec.virtio_devices && spec.virtio_devices_v2 && spec.disk && spec.gic.is_some(),
+        virtio_root_blk: spec.virtio_devices
+            && spec.virtio_devices_v2
+            && spec.root_blk
+            && spec.gic.is_some(),
         virtio_console: spec.virtio_devices && spec.virtio_devices_v2 && spec.gic.is_some(),
         virtio_rng: spec.virtio_devices && spec.virtio_devices_v2 && spec.gic.is_some(),
     });

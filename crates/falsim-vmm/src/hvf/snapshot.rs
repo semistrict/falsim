@@ -503,6 +503,10 @@ impl Machine {
                     .virtio_blk
                     .as_ref()
                     .map(crate::virtio_blk::VirtioBlk::snapshot),
+                root_blk: self
+                    .virtio_root_blk
+                    .as_ref()
+                    .map(crate::virtio_blk::VirtioBlk::snapshot),
                 console: self
                     .virtio_console
                     .as_ref()
@@ -964,6 +968,14 @@ impl Machine {
             self.dev.virtio_blk_enabled = false;
             self.virtio_blk.take().is_some()
         };
+        if let Some(snap) = d.virtio.root_blk.as_ref() {
+            let Some(blk) = self.virtio_root_blk.as_mut() else {
+                bail!("cannot restore virtio-root-blk snapshot onto a VM without root_blk");
+            };
+            blk.restore(snap);
+        } else if let Some(blk) = self.virtio_root_blk.as_mut() {
+            blk.reset();
+        }
         if let Some(con) = self.virtio_console.as_mut() {
             if let Some(snap) = d.virtio.console.as_ref() {
                 con.restore(snap);
@@ -1065,6 +1077,14 @@ impl Machine {
             } else if had_blk {
                 self.vm
                     .set_gic_spi(crate::hvf::layout::VIRTIO_BLK_SPI_INTID, false)?;
+            }
+            if let Some(blk) = self.virtio_root_blk.as_ref() {
+                sync_spi(
+                    &self.vm,
+                    &mut self.asserted_virtio_spis,
+                    crate::hvf::layout::VIRTIO_ROOT_BLK_SPI_INTID,
+                    blk.irq_pending(),
+                )?;
             }
             if let Some(con) = self.virtio_console.as_ref() {
                 sync_spi(

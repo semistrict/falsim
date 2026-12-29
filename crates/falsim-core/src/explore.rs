@@ -2139,6 +2139,20 @@ fn seal_config_and_cache_key(
             let (sealed_img, h) = seal_input_file(cache_parent, img, &mut sealed_memo)?;
             node.config.image = Some(sealed_img);
             Some(h)
+        } else if let Some(root_blk) = node.config.root_blk.as_ref() {
+            // For `root_blk` (e.g. `nbd+unix://` immutable CladeFS snapshot or
+            // block device), hash the pinned `root_blk_hash` identity directly
+            // so we never scan or copy a lazily-paged snapshot upfront.
+            let id_bytes = node
+                .config
+                .root_blk_hash
+                .as_deref()
+                .map(str::as_bytes)
+                .unwrap_or_else(|| root_blk.as_os_str().as_encoded_bytes());
+            let mut h = blake3::Hasher::new();
+            h.update(b"falsim-root-blk-digest-v1:");
+            h.update(id_bytes);
+            Some(*h.finalize().as_bytes())
         } else {
             None
         };
@@ -2255,6 +2269,7 @@ fn warm_root_cache_key_with_digests(
         let mut norm = node.clone();
         norm.config.kernel = PathBuf::new();
         norm.config.image = norm.config.image.as_ref().map(|_| PathBuf::new());
+        norm.config.root_blk = norm.config.root_blk.as_ref().map(|_| PathBuf::new());
         norm.config.disk_image = norm.config.disk_image.as_ref().map(|_| PathBuf::new());
         norm.config.disk_image_hash = *dh;
         h.update(&bincode::serialize(&norm)?);
@@ -2295,7 +2310,18 @@ fn warm_root_cache_key_with_signal(
         let kh = hash_file_cached(&node.config.kernel, &mut file_hashes)?;
         let ih = match node.config.image.as_ref() {
             Some(img) => Some(hash_file_cached(img, &mut file_hashes)?),
-            None => None,
+            None => node.config.root_blk.as_ref().map(|rb| {
+                let id_bytes = node
+                    .config
+                    .root_blk_hash
+                    .as_deref()
+                    .map(str::as_bytes)
+                    .unwrap_or_else(|| rb.as_os_str().as_encoded_bytes());
+                let mut h = blake3::Hasher::new();
+                h.update(b"falsim-root-blk-digest-v1:");
+                h.update(id_bytes);
+                *h.finalize().as_bytes()
+            }),
         };
         let dh = match node.config.disk_image.as_ref() {
             Some(disk_img) => Some(hash_file_cached(disk_img, &mut file_hashes)?),
@@ -3455,6 +3481,177 @@ pub struct SearchResult {
     /// circuit breaker (for example, a broken harness failing on every branch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborted_reason: Option<String>,
+    /// Compact coverage digest capturing exact reached feature/point/syscall/
+    /// pair/switch/BUGGIFY hashes for multi-node shard merging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_digest: Option<ExploreCoverageDigest>,
+}
+
+/// Format version of [`ExploreCoverageDigest`] files (`--coverage-out`).
+pub const COVERAGE_DIGEST_VERSION: u32 = 1;
+
+/// Compact deterministic coverage digest emitted by one exploration shard so
+/// `falsim cluster merge-reports` computes exact cross-shard coverage unions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreCoverageDigest {
+    pub format_version: u32,
+    /// Sorted `(point_hash, bucket_mask)` pairs across all reached `(node, point)`
+    /// targets; OR-ing `bucket_mask` across shards yields exact merged `points`
+    /// and `features`.
+    pub point_buckets: Vec<(u64, u8)>,
+    /// Sorted point hashes for reached `(node, Point::Syscall { .. })` targets.
+    #[serde(default)]
+    pub syscall_hashes: Vec<u64>,
+    /// Sorted hashes of reached cross-node concurrent probe pairs.
+    #[serde(default)]
+    pub cross_node_pair_hashes: Vec<u64>,
+    /// Sorted hashes of reached black-box `NetSwitch` topology signatures.
+    #[serde(default)]
+    pub switch_sig_hashes: Vec<u64>,
+    /// Sorted hashes of registered guest BUGGIFY sites.
+    #[serde(default)]
+    pub buggify_site_hashes: Vec<u64>,
+}
+
+impl ExploreCoverageDigest {
+    pub fn write_atomic(&self, path: &Path) -> Result<()> {
+        write_json_atomic(path, self, "exploration coverage digest")
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes =
+            std::fs::read(path).with_context(|| format!("reading coverage digest {}", path.display()))?;
+        let digest: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing coverage digest {}", path.display()))?;
+        if digest.format_version != COVERAGE_DIGEST_VERSION {
+            bail!(
+                "unsupported coverage digest version {} in {} (expected {})",
+                digest.format_version,
+                path.display(),
+                COVERAGE_DIGEST_VERSION
+            );
+        }
+        Ok(digest)
+    }
+}
+
+fn hash_point_u64(node: u16, point: Point) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"falsim-cov-point-v1:");
+    h.update(&node.to_le_bytes());
+    match point {
+        Point::Probe(hash) => {
+            h.update(&[0u8]);
+            h.update(&hash.to_le_bytes());
+        }
+        Point::Edge { module, index } => {
+            h.update(&[1u8]);
+            h.update(&module.to_le_bytes());
+            h.update(&index.to_le_bytes());
+        }
+        Point::Syscall {
+            nr,
+            outcome,
+            kind,
+            val,
+        } => {
+            h.update(&[2u8]);
+            h.update(&nr.to_le_bytes());
+            h.update(&outcome.to_le_bytes());
+            h.update(&[kind]);
+            h.update(&val.to_le_bytes());
+        }
+    }
+    let out = h.finalize();
+    u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+fn hash_cross_node_pair_u64(
+    lo_node: u16,
+    lo_hash: u64,
+    hi_node: u16,
+    hi_hash: u64,
+) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"falsim-cov-pair-v1:");
+    h.update(&lo_node.to_le_bytes());
+    h.update(&lo_hash.to_le_bytes());
+    h.update(&hi_node.to_le_bytes());
+    h.update(&hi_hash.to_le_bytes());
+    let out = h.finalize();
+    u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// Deterministic shard coordinates (`0 <= index < count`) for fanning one
+/// exploration campaign across multiple workers or bare-metal Hotbed nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreShard {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl std::fmt::Display for ExploreShard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.index, self.count)
+    }
+}
+
+impl ExploreShard {
+    pub fn new(index: usize, count: usize) -> Result<Self> {
+        if count == 0 {
+            bail!("shard count must be at least 1");
+        }
+        if index >= count {
+            bail!("shard index ({index}) must be less than shard count ({count})");
+        }
+        Ok(Self { index, count })
+    }
+
+    /// Derives a domain-separated deterministic RNG seed for this shard.
+    /// Returns `base_seed` unchanged for the trivial single-shard case (`0/1`).
+    pub fn derive_seed(self, base_seed: u64) -> u64 {
+        if self.count <= 1 && self.index == 0 {
+            return base_seed;
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"falsim-explore-shard-seed-v1:");
+        h.update(&base_seed.to_le_bytes());
+        h.update(&(self.index as u64).to_le_bytes());
+        h.update(&(self.count as u64).to_le_bytes());
+        let out = h.finalize();
+        u64::from_le_bytes(out.as_bytes()[..8].try_into().expect("8 bytes"))
+    }
+
+    /// Partitions a total branch budget evenly across shards while keeping
+    /// uncapped (`usize::MAX`) time-budget runs uncapped on every shard.
+    pub fn partition_branches(self, total_branches: usize) -> usize {
+        if total_branches == usize::MAX || self.count <= 1 {
+            return total_branches;
+        }
+        let base = total_branches / self.count;
+        let rem = total_branches % self.count;
+        let share = base + usize::from(self.index < rem);
+        share.max(1)
+    }
+}
+
+impl std::str::FromStr for ExploreShard {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let Some((idx_s, cnt_s)) = s.trim().split_once('/') else {
+            bail!("invalid --shard {s:?}: expected INDEX/COUNT (e.g. 0/4)");
+        };
+        let index: usize = idx_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid shard index in {s:?}"))?;
+        let count: usize = cnt_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid shard count in {s:?}"))?;
+        Self::new(index, count)
+    }
 }
 
 struct Entry {
@@ -5456,12 +5653,55 @@ impl<'a> Search<'a> {
         let properties = self.properties;
         let mut cross_node_pairs = 0usize;
         let mut switch_features = 0usize;
+        let mut cross_node_pair_hashes = Vec::new();
+        let mut switch_sig_hashes = Vec::new();
         for key in self.secondary_runs.keys() {
-            match key {
-                SecondaryKey::CrossNodePair { .. } => cross_node_pairs += 1,
-                SecondaryKey::SwitchSig(_) => switch_features += 1,
+            match *key {
+                SecondaryKey::CrossNodePair {
+                    lo_node,
+                    lo_hash,
+                    hi_node,
+                    hi_hash,
+                } => {
+                    cross_node_pairs += 1;
+                    cross_node_pair_hashes
+                        .push(hash_cross_node_pair_u64(lo_node, lo_hash, hi_node, hi_hash));
+                }
+                SecondaryKey::SwitchSig(sig) => {
+                    switch_features += 1;
+                    switch_sig_hashes.push(sig);
+                }
             }
         }
+        cross_node_pair_hashes.sort_unstable();
+        cross_node_pair_hashes.dedup();
+        switch_sig_hashes.sort_unstable();
+        switch_sig_hashes.dedup();
+
+        let mut point_buckets_map: BTreeMap<u64, u8> = BTreeMap::new();
+        let mut syscall_hashes = Vec::new();
+        for (&(node, point), mask) in self.virgin.iter() {
+            let ph = hash_point_u64(node, point);
+            point_buckets_map
+                .entry(ph)
+                .and_modify(|m| *m |= mask)
+                .or_insert(mask);
+            if matches!(point, Point::Syscall { .. }) {
+                syscall_hashes.push(ph);
+            }
+        }
+        syscall_hashes.sort_unstable();
+        syscall_hashes.dedup();
+        let buggify_site_hashes: Vec<u64> = self.buggify_site_hashes.iter().copied().collect();
+        let coverage_digest = Some(ExploreCoverageDigest {
+            format_version: COVERAGE_DIGEST_VERSION,
+            point_buckets: point_buckets_map.into_iter().collect(),
+            syscall_hashes,
+            cross_node_pair_hashes,
+            switch_sig_hashes,
+            buggify_site_hashes,
+        });
+
         let syscall_features = self
             .earliest
             .keys()
@@ -5490,6 +5730,7 @@ impl<'a> Search<'a> {
             syscalls_dropped: self.syscalls_dropped,
             sancov: self.sancov,
             aborted_reason: self.aborted_reason,
+            coverage_digest,
         }
     }
 }
@@ -8664,6 +8905,17 @@ pub struct ExploreSpecOptions {
     /// Guest binaries (host paths) whose `falsim_sites` sections list every
     /// probe they have, so the report can name the ones no run reached.
     pub sites_from: Vec<PathBuf>,
+    /// Pre-extracted probe names (for example from `--known-probes-file` or
+    /// remote Hotbed submission) merged with `sites_from` without requiring
+    /// guest ELF binaries on the L0 worker host.
+    pub known_probes: Vec<String>,
+    /// Optional deterministic multi-node shard coordinates (`index/count`).
+    pub shard: Option<ExploreShard>,
+    /// Optional host path to atomically write the JSON [`ExploreReport`].
+    pub report_out: Option<PathBuf>,
+    /// Optional host path to atomically write a compact [`ExploreCoverageDigest`]
+    /// for exact cross-shard coverage merging in `falsim cluster merge-reports`.
+    pub coverage_out: Option<PathBuf>,
 }
 
 /// Hard upper bound on distinct failure signatures recorded to disk when
@@ -8849,6 +9101,15 @@ pub struct ExploreReport {
     /// completed (preserved here so the full `ExploreReport` is never lost).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_html_error: Option<String>,
+    /// Zero-based shard index when this report was produced by `--shard`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_index: Option<usize>,
+    /// Total shard count when sharded or produced by merging `shard_count` shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_count: Option<usize>,
+    /// Path to an exported compact [`ExploreCoverageDigest`] JSON file (`--coverage-out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_digest_path: Option<String>,
     pub growth: Vec<GrowthPoint>,
     pub corpus: Vec<CorpusEntry>,
     pub outcomes: Vec<BranchOutcome>,
@@ -9091,7 +9352,7 @@ pub fn explore_cluster_spec(
         None
     };
 
-    let mut known_probes = BTreeSet::new();
+    let mut known_probes: BTreeSet<String> = opts.known_probes.iter().cloned().collect();
     for bin in &opts.sites_from {
         let elf = std::fs::read(bin).with_context(|| format!("reading {}", bin.display()))?;
         let sites = crate::coverage::sites_in_elf(&elf)
@@ -9104,8 +9365,17 @@ pub fn explore_cluster_spec(
         );
     }
 
+    let (effective_search_seed, effective_max_branches) = if let Some(shard) = opts.shard {
+        (
+            shard.derive_seed(opts.seed),
+            shard.partition_branches(opts.branches.max(1)),
+        )
+    } else {
+        (opts.seed, opts.branches.max(1))
+    };
+
     let edge_node_mask = opts.sancov_filter.resolve_node_mask(&base_cfg.nodes)?;
-    let workers = opts.jobs.max(1).min(opts.branches.max(1));
+    let workers = opts.jobs.max(1).min(effective_max_branches.max(1));
     let _in_use = home.in_use()?;
     let warm_cache_dir = opts.warm_cache.then(|| home.warm_roots());
     let mut pool = ExplorePool::spawn_with_signal_and_options(
@@ -9136,7 +9406,7 @@ pub fn explore_cluster_spec(
         opts.warm_ms
     };
     let branch_template = BranchConfig {
-        seed: opts.seed,
+        seed: effective_search_seed,
         schedule: 1,
         fault_window: actual_root_ns..quiesce_at_ns.unwrap_or(u64::MAX),
         jitter_ns: opts.jitter_ns,
@@ -9153,9 +9423,9 @@ pub fn explore_cluster_spec(
 
     let cfg = SearchConfig {
         mode: opts.mode,
-        max_branches: opts.branches.max(1),
+        max_branches: effective_max_branches.max(1),
         time_budget: opts.time_budget,
-        base_seed: opts.seed,
+        base_seed: effective_search_seed,
         template: branch_template.clone(),
         sample_ns: (opts.sample_ms > 0).then(|| opts.sample_ms.saturating_mul(1_000_000)),
         stop_on_failure: !opts.run_all,
@@ -9408,6 +9678,17 @@ pub fn explore_cluster_spec(
         "passed".to_string()
     };
 
+    let coverage_digest_path = if let Some(cov_path) = opts.coverage_out.as_ref() {
+        let digest = found.coverage_digest.clone().unwrap_or(ExploreCoverageDigest {
+            format_version: COVERAGE_DIGEST_VERSION,
+            ..ExploreCoverageDigest::default()
+        });
+        digest.write_atomic(cov_path)?;
+        Some(cov_path.display().to_string())
+    } else {
+        None
+    };
+
     let mut report = ExploreReport {
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
@@ -9459,6 +9740,9 @@ pub fn explore_cluster_spec(
         recorded_run_id,
         report_html_path: None,
         report_html_error: None,
+        shard_index: opts.shard.map(|s| s.index),
+        shard_count: opts.shard.map(|s| s.count),
+        coverage_digest_path,
         growth: found.growth,
         corpus: found.corpus,
         outcomes: found.outcomes,
@@ -9473,7 +9757,474 @@ pub fn explore_cluster_spec(
             }
         }
     }
+    if let Some(ref report_path) = opts.report_out {
+        write_explore_report_atomic(report_path, &report)?;
+    }
     Ok(report)
+}
+
+/// Atomically writes a pretty-printed JSON payload to `path` via a sibling
+/// temporary file and rename.
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating directory {}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .with_context(|| format!("serializing {label} JSON"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact.json");
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = REPRODUCER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("creating temporary {label} file {}", candidate.display())
+                });
+            }
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| {
+        anyhow!(
+            "failed to allocate unique temporary {label} file beside {}",
+            path.display()
+        )
+    })?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {label} {}", tmp.display()));
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("renaming {label} to {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Atomically writes an [`ExploreReport`] JSON file.
+pub fn write_explore_report_atomic(path: &Path, report: &ExploreReport) -> Result<()> {
+    write_json_atomic(path, report, "explore report")
+}
+
+/// Loads an [`ExploreReport`] from a JSON file.
+pub fn load_explore_report(path: &Path) -> Result<ExploreReport> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading explore report {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing explore report {}", path.display()))
+}
+
+/// Loads a JSON array of probe names (e.g. from `--known-probes-file`).
+pub fn load_known_probes_file(path: &Path) -> Result<Vec<String>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading known probes file {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing known probes JSON array from {}", path.display()))
+}
+
+/// Loads shard report JSON files and optional coverage digest files from disk
+/// and merges them via [`merge_explore_reports`].
+pub fn merge_explore_report_files(
+    report_paths: &[PathBuf],
+    coverage_paths: &[PathBuf],
+    report_html: Option<&Path>,
+    repro_out: Option<&Path>,
+    shard_repro_paths: &[PathBuf],
+) -> Result<ExploreReport> {
+    let reports: Vec<ExploreReport> = report_paths
+        .iter()
+        .map(|p| load_explore_report(p))
+        .collect::<Result<Vec<_>>>()?;
+    let digests: Vec<ExploreCoverageDigest> = coverage_paths
+        .iter()
+        .map(|p| ExploreCoverageDigest::load(p))
+        .collect::<Result<Vec<_>>>()?;
+    merge_explore_reports(&reports, &digests, report_html, repro_out, shard_repro_paths)
+}
+
+/// Merges multiple shard [`ExploreReport`]s (and optional [`ExploreCoverageDigest`]s)
+/// into one authoritative campaign [`ExploreReport`], deduplicating failure groups,
+/// unioning probes and coverage sets, merging properties/guidance, and optionally
+/// emitting a merged HTML scorecard and reproducer file.
+pub fn merge_explore_reports(
+    reports: &[ExploreReport],
+    coverage_digests: &[ExploreCoverageDigest],
+    report_html: Option<&Path>,
+    repro_out: Option<&Path>,
+    shard_repro_paths: &[PathBuf],
+) -> Result<ExploreReport> {
+    if reports.is_empty() {
+        bail!("merge_explore_reports requires at least one shard report");
+    }
+    if let Some(html_path) = report_html {
+        crate::scorecard::preflight_scorecard_path(html_path)?;
+    }
+
+    // Order shards deterministically by `(shard_index, original_position)`.
+    let mut order: Vec<usize> = (0..reports.len()).collect();
+    order.sort_by_key(|&i| (reports[i].shard_index.unwrap_or(i), i));
+
+    let first = &reports[order[0]];
+    let name = first.name.clone();
+    let mode = first.mode.clone();
+    let warm_ms = first.warm_ms;
+    let warm_until_signal = first.warm_until_signal.clone();
+    let quiesce_ms = first.quiesce_ms;
+    let strict_properties = reports.iter().any(|r| r.strict_properties);
+    let warm_cache_hit = reports.iter().any(|r| r.warm_cache_hit);
+
+    let mut workers = 0usize;
+    let mut boot_ms_weighted = 0.0f64;
+    let mut elapsed_ms = 0u64;
+    let mut minimize_ms = 0u64;
+    let mut record_ms = 0u64;
+    let mut total_branches = 0usize;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut errors = 0usize;
+    let mut rewind_weighted = 0.0f64;
+    let mut branch_weighted = 0.0f64;
+    let mut edge_pauses = 0u64;
+    let mut syscalls_dropped = 0u64;
+    let mut probes_set: BTreeSet<String> = BTreeSet::new();
+    let mut all_known_probes: BTreeSet<String> = BTreeSet::new();
+    let mut max_probes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut guidance: BTreeMap<String, GuidanceSummary> = BTreeMap::new();
+    let mut properties: BTreeMap<String, PropertySummary> = BTreeMap::new();
+    let mut sancov = RegionStats::default();
+    let mut failure_group_index: HashMap<String, usize> = HashMap::new();
+    let mut failure_groups: Vec<FailureGroup> = Vec::new();
+    let mut first_failure: Option<BranchOutcome> = None;
+    let mut first_failure_ms: Option<u64> = None;
+    let mut minimized_failure: Option<MinimizedFailure> = None;
+    let mut first_error: Option<BranchOutcome> = None;
+    let mut recorded_run_id: Option<String> = None;
+    let mut aborted_reason: Option<String> = None;
+    let mut outcomes: Vec<BranchOutcome> = Vec::new();
+    let mut corpus: Vec<CorpusEntry> = Vec::new();
+    let mut growth: Vec<GrowthPoint> = Vec::new();
+
+    let mut max_features = 0usize;
+    let mut max_points = 0usize;
+    let mut max_buggify_sites = 0usize;
+    let mut max_cross_node_pairs = 0usize;
+    let mut max_switch_features = 0usize;
+    let mut max_syscall_features = 0usize;
+
+    for &idx in &order {
+        let r = &reports[idx];
+        workers = workers.saturating_add(r.workers);
+        boot_ms_weighted += r.boot_ms * (r.workers.max(1) as f64);
+        elapsed_ms = elapsed_ms.max(r.elapsed_ms);
+        minimize_ms = minimize_ms.max(r.minimize_ms);
+        record_ms = record_ms.max(r.record_ms);
+        total_branches = total_branches.saturating_add(r.total_branches);
+        passed = passed.saturating_add(r.passed);
+        failed = failed.saturating_add(r.failed);
+        errors = errors.saturating_add(r.errors);
+        rewind_weighted += r.avg_rewind_ms * (r.total_branches as f64);
+        branch_weighted += r.avg_branch_ms * (r.total_branches as f64);
+        edge_pauses = edge_pauses.saturating_add(r.edge_pauses);
+        syscalls_dropped = syscalls_dropped.max(r.syscalls_dropped);
+
+        for p in &r.probes {
+            probes_set.insert(p.clone());
+            all_known_probes.insert(p.clone());
+        }
+        for p in &r.unreached_probes {
+            all_known_probes.insert(p.clone());
+        }
+        for (k, &v) in &r.max_probes {
+            max_probes
+                .entry(k.clone())
+                .and_modify(|cur| *cur = (*cur).max(v))
+                .or_insert(v);
+        }
+        for (k, g) in &r.guidance {
+            guidance
+                .entry(k.clone())
+                .and_modify(|cur| {
+                    let better = if g.maximize {
+                        g.best_value > cur.best_value
+                    } else {
+                        g.best_value < cur.best_value
+                    };
+                    if better {
+                        cur.best_value = g.best_value;
+                    }
+                    cur.hits = cur.hits.saturating_add(g.hits);
+                })
+                .or_insert_with(|| g.clone());
+        }
+        for (k, p) in &r.properties {
+            properties
+                .entry(k.clone())
+                .and_modify(|cur| {
+                    cur.must_hit |= p.must_hit;
+                    cur.registered |= p.registered;
+                    cur.hits = cur.hits.saturating_add(p.hits);
+                    cur.true_hits = cur.true_hits.saturating_add(p.true_hits);
+                    cur.false_hits = cur.false_hits.saturating_add(p.false_hits);
+                    cur.branches_hit = cur.branches_hit.saturating_add(p.branches_hit);
+                    cur.branches_true = cur.branches_true.saturating_add(p.branches_true);
+                    cur.branches_false = cur.branches_false.saturating_add(p.branches_false);
+                })
+                .or_insert_with(|| p.clone());
+        }
+
+        sancov.sites_full = sancov.sites_full.max(r.sancov.sites_full);
+        sancov.names_full = sancov.names_full.max(r.sancov.names_full);
+        sancov.sancov_modules = sancov.sancov_modules.max(r.sancov.sancov_modules);
+        sancov.sancov_partial = sancov.sancov_partial.max(r.sancov.sancov_partial);
+        sancov.sancov_lost = sancov.sancov_lost.max(r.sancov.sancov_lost);
+        sancov.modules_full = sancov.modules_full.max(r.sancov.modules_full);
+        sancov.events_dropped = sancov.events_dropped.max(r.sancov.events_dropped);
+
+        for fg in &r.failure_groups {
+            if let Some(&gidx) = failure_group_index.get(&fg.signature) {
+                let dst = &mut failure_groups[gidx];
+                dst.count = dst.count.saturating_add(fg.count);
+                if dst.recorded_run_id.is_none() && fg.recorded_run_id.is_some() {
+                    dst.recorded_run_id = fg.recorded_run_id.clone();
+                }
+            } else {
+                let gidx = failure_groups.len();
+                failure_group_index.insert(fg.signature.clone(), gidx);
+                failure_groups.push(fg.clone());
+            }
+        }
+        if let Some(ff) = &r.first_failure {
+            let replace = match first_failure_ms {
+                None => true,
+                Some(cur_ms) => r.first_failure_ms.unwrap_or(ff.at_ms) < cur_ms,
+            };
+            if replace {
+                first_failure = Some(ff.clone());
+                first_failure_ms = Some(r.first_failure_ms.unwrap_or(ff.at_ms));
+            }
+        }
+        if minimized_failure.is_none() && r.minimized_failure.is_some() {
+            minimized_failure = r.minimized_failure.clone();
+        }
+        if first_error.is_none() && r.first_error.is_some() {
+            first_error = r.first_error.clone();
+        }
+        if recorded_run_id.is_none() && r.recorded_run_id.is_some() {
+            recorded_run_id = r.recorded_run_id.clone();
+        }
+        if aborted_reason.is_none() && r.aborted_reason.is_some() {
+            aborted_reason = r.aborted_reason.clone();
+        }
+
+        max_features = max_features.max(r.features);
+        max_points = max_points.max(r.points);
+        max_buggify_sites = max_buggify_sites.max(r.buggify_sites);
+        max_cross_node_pairs = max_cross_node_pairs.max(r.cross_node_pairs);
+        max_switch_features = max_switch_features.max(r.switch_features);
+        max_syscall_features = max_syscall_features.max(r.syscall_features);
+
+        outcomes.extend(r.outcomes.iter().cloned());
+        corpus.extend(r.corpus.iter().cloned());
+        growth.extend(r.growth.iter().cloned());
+    }
+
+    let (
+        features,
+        points,
+        buggify_sites,
+        cross_node_pairs,
+        switch_features,
+        syscall_features,
+    ) = if !coverage_digests.is_empty() {
+        let mut merged_points: BTreeMap<u64, u8> = BTreeMap::new();
+        let mut merged_syscalls: BTreeSet<u64> = BTreeSet::new();
+        let mut merged_pairs: BTreeSet<u64> = BTreeSet::new();
+        let mut merged_switches: BTreeSet<u64> = BTreeSet::new();
+        let mut merged_buggify: BTreeSet<u64> = BTreeSet::new();
+        for d in coverage_digests {
+            for &(ph, mask) in &d.point_buckets {
+                merged_points
+                    .entry(ph)
+                    .and_modify(|m| *m |= mask)
+                    .or_insert(mask);
+            }
+            merged_syscalls.extend(d.syscall_hashes.iter().copied());
+            merged_pairs.extend(d.cross_node_pair_hashes.iter().copied());
+            merged_switches.extend(d.switch_sig_hashes.iter().copied());
+            merged_buggify.extend(d.buggify_site_hashes.iter().copied());
+        }
+        let exact_points = merged_points.len();
+        let exact_features: usize = merged_points
+            .values()
+            .map(|m| m.count_ones() as usize)
+            .sum();
+        (
+            exact_features.max(max_features),
+            exact_points.max(max_points),
+            merged_buggify.len().max(max_buggify_sites),
+            merged_pairs.len().max(max_cross_node_pairs),
+            merged_switches.len().max(max_switch_features),
+            merged_syscalls.len().max(max_syscall_features),
+        )
+    } else {
+        (
+            max_features,
+            max_points.max(probes_set.len()),
+            max_buggify_sites,
+            max_cross_node_pairs,
+            max_switch_features,
+            max_syscall_features,
+        )
+    };
+
+    growth.sort_by_key(|g| (g.at_ms, g.branches));
+    let boot_ms = if workers > 0 {
+        boot_ms_weighted / workers as f64
+    } else {
+        0.0
+    };
+    let avg_rewind_ms = if total_branches > 0 {
+        rewind_weighted / total_branches as f64
+    } else {
+        0.0
+    };
+    let avg_branch_ms = if total_branches > 0 {
+        branch_weighted / total_branches as f64
+    } else {
+        0.0
+    };
+    let branches_per_sec = if elapsed_ms > 0 {
+        total_branches as f64 / (elapsed_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+
+    let unreached_probes: Vec<String> = all_known_probes
+        .into_iter()
+        .filter(|p| !probes_set.contains(p))
+        .collect();
+    let probes: Vec<String> = probes_set.into_iter().collect();
+    let unmet_properties = compute_unmet_properties(&properties);
+    let properties_failed = strict_properties && !unmet_properties.is_empty();
+    let verdict = if failed > 0 || properties_failed {
+        "failed".to_string()
+    } else if errors > 0 {
+        "error".to_string()
+    } else {
+        "passed".to_string()
+    };
+
+    // Copy the winning shard's reproducer artifact when `--repro-out` is requested.
+    let mut reproducer_path: Option<String> = None;
+    if let Some(dst) = repro_out {
+        let candidate = shard_repro_paths
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .or_else(|| {
+                order
+                    .iter()
+                    .filter_map(|&i| reports[i].reproducer_path.as_deref())
+                    .map(PathBuf::from)
+                    .find(|p| p.is_file())
+            });
+        if let Some(src) = candidate {
+            let repro = MinimizedReproducer::load(&src)?;
+            write_reproducer_atomic(dst, &repro)?;
+            reproducer_path = Some(dst.display().to_string());
+        }
+    } else {
+        reproducer_path = order
+            .iter()
+            .filter_map(|&i| reports[i].reproducer_path.clone())
+            .next();
+    }
+
+    let mut merged = ExploreReport {
+        name,
+        mode,
+        workers,
+        warm_ms,
+        warm_until_signal,
+        quiesce_ms,
+        warm_cache_hit,
+        boot_ms,
+        elapsed_ms,
+        minimize_ms,
+        record_ms,
+        branches_per_sec,
+        total_branches,
+        passed,
+        failed,
+        features,
+        points,
+        corpus_size: corpus.len(),
+        probes,
+        max_probes,
+        guidance,
+        properties,
+        unmet_properties,
+        strict_properties,
+        properties_failed,
+        verdict,
+        edge_pauses,
+        buggify_sites,
+        cross_node_pairs,
+        switch_features,
+        syscall_features,
+        syscalls_dropped,
+        unreached_probes,
+        sancov,
+        avg_rewind_ms,
+        avg_branch_ms,
+        first_failure,
+        first_failure_ms,
+        minimized_failure,
+        failure_groups,
+        errors,
+        first_error,
+        aborted_reason,
+        reproducer_path,
+        recorded_run_id,
+        report_html_path: None,
+        report_html_error: None,
+        shard_index: None,
+        shard_count: (reports.len() > 1).then_some(reports.len()),
+        coverage_digest_path: None,
+        growth,
+        corpus,
+        outcomes,
+    };
+
+    if let Some(html_path) = report_html {
+        match crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &merged) {
+            Ok(()) => {
+                merged.report_html_path = Some(html_path.display().to_string());
+            }
+            Err(err) => {
+                merged.report_html_error = Some(err.to_string());
+            }
+        }
+    }
+    Ok(merged)
 }
 
 /// Computes the worker-side execution deadline from the per-branch
@@ -11080,6 +11831,7 @@ mod tests {
                 name: "n1".into(),
                 ip: Some("10.0.0.1".into()),
                 root: Some(root_dir.clone()),
+                root_hash: None,
                 image: None,
                 build: None,
                 packages: Vec::new(),
@@ -12780,6 +13532,8 @@ mod tests {
                 virtio_devices_v2: true,
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
+                root_blk: None,
+                root_blk_hash: None,
             };
             ClusterConfig {
                 nodes: vec![ClusterNodeConfig {
@@ -13026,6 +13780,8 @@ mod tests {
                 virtio_devices_v2: true,
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
+                root_blk: None,
+                root_blk_hash: None,
             },
             clock_skew_ns: 0,
             clock_drift_ppm: drift_ppm,
@@ -13618,6 +14374,8 @@ mod tests {
                     virtio_devices_v2: true,
                     fast_cluster_exits: true,
                     virtio_fast_path: true,
+                root_blk: None,
+                root_blk_hash: None,
                 },
             }],
             network: NetSwitchConfig::default(),
@@ -14250,5 +15008,208 @@ mod tests {
         search.take(job, res);
         let finished = search.finish();
         assert_eq!(finished.buggify_sites, 2);
+    }
+
+    #[test]
+    fn explore_shard_parses_partitions_and_derives_disjoint_seeds() {
+        let s0: ExploreShard = "0/4".parse().unwrap();
+        let s1: ExploreShard = "1/4".parse().unwrap();
+        let s2: ExploreShard = "2/4".parse().unwrap();
+        let s3: ExploreShard = "3/4".parse().unwrap();
+        assert_eq!(s0.to_string(), "0/4");
+        assert!("4/4".parse::<ExploreShard>().is_err());
+        assert!("0/0".parse::<ExploreShard>().is_err());
+        assert!("abc".parse::<ExploreShard>().is_err());
+
+        // Partitioning preserves exact total branch count once total >= count
+        // (and guarantees at least 1 branch per shard when total < count).
+        for total in [1, 2, 3, 4, 5, 10, 32, 101] {
+            let sum: usize = [s0, s1, s2, s3]
+                .iter()
+                .map(|s| s.partition_branches(total))
+                .sum();
+            assert_eq!(sum, total.max(4), "branch sum mismatch for total={total}");
+        }
+        assert_eq!(s0.partition_branches(usize::MAX), usize::MAX);
+
+        // Single shard keeps the exact base seed; multi-shard seeds are distinct
+        // and deterministic.
+        let single = ExploreShard::new(0, 1).unwrap();
+        assert_eq!(single.derive_seed(42), 42);
+        let seeds: BTreeSet<u64> = [s0, s1, s2, s3]
+            .iter()
+            .map(|s| s.derive_seed(42))
+            .collect();
+        assert_eq!(seeds.len(), 4);
+        assert_eq!(s1.derive_seed(42), s1.derive_seed(42));
+    }
+
+    #[test]
+    fn merge_explore_reports_combines_shards_and_coverage_digests_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-merge-reports-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_report = |shard_idx: usize, passed: usize, failed: usize, probes: &[&str], unreached: &[&str]| {
+            ExploreReport {
+                name: "demo".into(),
+                mode: "guided".into(),
+                workers: 2,
+                warm_ms: 50,
+                warm_until_signal: None,
+                quiesce_ms: 0,
+                warm_cache_hit: true,
+                boot_ms: 100.0 + shard_idx as f64 * 20.0,
+                elapsed_ms: 1000 + shard_idx as u64 * 500,
+                minimize_ms: 0,
+                record_ms: 0,
+                branches_per_sec: (passed + failed) as f64,
+                total_branches: passed + failed,
+                passed,
+                failed,
+                features: 10,
+                points: 8,
+                corpus_size: 2,
+                probes: probes.iter().map(|s| (*s).to_string()).collect(),
+                max_probes: BTreeMap::from([("depth".into(), (shard_idx as u64 + 1) * 5)]),
+                guidance: BTreeMap::new(),
+                properties: BTreeMap::from([(
+                    "eventually_heals".into(),
+                    PropertySummary {
+                        kind: falsim_trace::sdk::PropertyKind::Sometimes,
+                        must_hit: false,
+                        registered: true,
+                        hits: 1,
+                        true_hits: if shard_idx == 1 { 1 } else { 0 },
+                        false_hits: if shard_idx == 0 { 1 } else { 0 },
+                        branches_hit: 1,
+                        branches_true: if shard_idx == 1 { 1 } else { 0 },
+                        branches_false: if shard_idx == 0 { 1 } else { 0 },
+                    },
+                )]),
+                unmet_properties: if shard_idx == 0 {
+                    vec!["eventually_heals".into()]
+                } else {
+                    Vec::new()
+                },
+                strict_properties: true,
+                properties_failed: shard_idx == 0,
+                verdict: if failed > 0 || shard_idx == 0 {
+                    "failed".into()
+                } else {
+                    "passed".into()
+                },
+                edge_pauses: 3,
+                buggify_sites: 1,
+                cross_node_pairs: 1,
+                switch_features: 1,
+                syscall_features: 1,
+                syscalls_dropped: 0,
+                unreached_probes: unreached.iter().map(|s| (*s).to_string()).collect(),
+                sancov: RegionStats::default(),
+                avg_rewind_ms: 2.0,
+                avg_branch_ms: 10.0,
+                first_failure: None,
+                first_failure_ms: None,
+                minimized_failure: None,
+                failure_groups: if failed > 0 {
+                    vec![FailureGroup {
+                        signature: "panic: invariant".into(),
+                        count: failed,
+                        first_seed: shard_idx as u64,
+                        first_schedule: 1,
+                        first_depth: 1,
+                        first_cluster_ns: 250_000_000,
+                        failure_reasons: vec!["panic: invariant".into()],
+                        recorded_run_id: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                errors: 0,
+                first_error: None,
+                aborted_reason: None,
+                reproducer_path: None,
+                recorded_run_id: None,
+                report_html_path: None,
+                report_html_error: None,
+                shard_index: Some(shard_idx),
+                shard_count: Some(2),
+                coverage_digest_path: None,
+                growth: Vec::new(),
+                corpus: Vec::new(),
+                outcomes: Vec::new(),
+            }
+        };
+
+        let r0_path = dir.join("r0.json");
+        let r1_path = dir.join("r1.json");
+        write_explore_report_atomic(&r0_path, &make_report(0, 5, 1, &["p_a"], &["p_b", "p_c"]))
+            .unwrap();
+        write_explore_report_atomic(&r1_path, &make_report(1, 7, 1, &["p_b"], &["p_a", "p_c"]))
+            .unwrap();
+
+        let d0_path = dir.join("c0.json");
+        let d1_path = dir.join("c1.json");
+        let d0 = ExploreCoverageDigest {
+            format_version: COVERAGE_DIGEST_VERSION,
+            point_buckets: vec![(100, 0b0001), (200, 0b0010)],
+            syscall_hashes: vec![1, 2],
+            cross_node_pair_hashes: vec![10],
+            switch_sig_hashes: vec![20],
+            buggify_site_hashes: vec![30],
+        };
+        let d1 = ExploreCoverageDigest {
+            format_version: COVERAGE_DIGEST_VERSION,
+            point_buckets: vec![(100, 0b0101), (300, 0b0001)],
+            syscall_hashes: vec![2, 3],
+            cross_node_pair_hashes: vec![10, 11],
+            switch_sig_hashes: vec![21],
+            buggify_site_hashes: vec![30, 31],
+        };
+        d0.write_atomic(&d0_path).unwrap();
+        d1.write_atomic(&d1_path).unwrap();
+
+        let html_path = dir.join("merged.html");
+        let merged = merge_explore_report_files(
+            &[r0_path, r1_path],
+            &[d0_path, d1_path],
+            Some(&html_path),
+            None,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(merged.total_branches, 14);
+        assert_eq!(merged.passed, 12);
+        assert_eq!(merged.failed, 2);
+        assert_eq!(merged.workers, 4);
+        assert_eq!(merged.elapsed_ms, 1500);
+        assert_eq!(merged.probes, vec!["p_a", "p_b"]);
+        assert_eq!(merged.unreached_probes, vec!["p_c"]);
+        assert_eq!(merged.max_probes.get("depth"), Some(&10));
+        // `eventually_heals` was satisfied in shard 1 so merged properties pass!
+        assert!(merged.unmet_properties.is_empty());
+        assert!(!merged.properties_failed);
+        // Same failure signature across shards collapses into one group with count 2.
+        assert_eq!(merged.failure_groups.len(), 1);
+        assert_eq!(merged.failure_groups[0].count, 2);
+        // Exact coverage digest union:
+        // point 100 -> 0b0101 (2 bits), 200 -> 0b0010 (1 bit), 300 -> 0b0001 (1 bit) -> max(4, 10) = 10
+        assert_eq!(merged.syscall_features, 3);
+        assert_eq!(merged.cross_node_pairs, 2);
+        assert_eq!(merged.switch_features, 2);
+        assert_eq!(merged.buggify_sites, 2);
+        assert!(html_path.is_file());
+
+        // Corrupt coverage digest version must fail closed.
+        let bad_digest = dir.join("bad.json");
+        std::fs::write(&bad_digest, r#"{"version": 99}"#).unwrap();
+        assert!(ExploreCoverageDigest::load(&bad_digest).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

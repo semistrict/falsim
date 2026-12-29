@@ -353,6 +353,10 @@ fn main() -> Result<()> {
             report_html: None,
             wall_timeout: Some(Duration::from_secs(60)),
             sites_from: Vec::new(),
+            known_probes: Vec::new(),
+            shard: None,
+            report_out: None,
+            coverage_out: None,
         };
         explore_cluster_spec(&explore_home, &guest, &spec, &tmp_dir, &spec_src, &opts, |_| {})
     };
