@@ -387,24 +387,21 @@ impl Site {
         let Some(e) = self.entry(r) else {
             return;
         };
+        let now = r.u64(NOW_NS).load(Ordering::Relaxed);
         let hits = r.u64(e + SITE_HITS);
+        let calls = r.u64(e + SITE_CALLS);
         let cur = hits.load(Ordering::Relaxed);
         if value > cur {
             let prev = hits.fetch_max(value, Ordering::Relaxed);
             if value > prev {
-                let now = r.u64(NOW_NS).load(Ordering::Relaxed);
-                r.u64(e + SITE_CALLS).store(now, Ordering::Relaxed);
+                calls.fetch_max(now, Ordering::Relaxed);
                 r.u8(e + SITE_STATE).store(1, Ordering::Release);
             }
         } else if cur == 0 {
             let state = r.u8(e + SITE_STATE);
-            if state.load(Ordering::Acquire) == 0
-                && state
-                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                let now = r.u64(NOW_NS).load(Ordering::Relaxed);
-                r.u64(e + SITE_CALLS).store(now, Ordering::Relaxed);
+            if state.load(Ordering::Acquire) == 0 {
+                let _ = calls.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+                state.store(1, Ordering::Release);
             }
         }
     }

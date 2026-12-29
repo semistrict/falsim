@@ -17,6 +17,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/kprobes.h>
 #include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
@@ -104,7 +105,7 @@ noinstr void falsim_poll_irq(void)
  * (cleared atomically via xchg in the SPI handler) pins IRQ entry to this
  * exact instruction boundary across record, replay, and snapshot/restore.
  */
-void falsim_sync_irq(void)
+notrace void falsim_sync_irq(void)
 {
 	if (falsim_deferred_pending) {
 		falsim_poll_irq();
@@ -115,6 +116,7 @@ void falsim_sync_irq(void)
 			cpu_relax();
 	}
 }
+NOKPROBE_SYMBOL(falsim_sync_irq);
 
 static inline void falsim_hvc_emit(u64 pa)
 {
@@ -165,12 +167,13 @@ static inline void falsim_hvc_serial(u8 ch)
 	writeq_relaxed(ch, falsim_io_base() + FALSIM_MMIO_SERIAL);
 }
 
-void falsim_arch_emit(u64 pa)
+notrace void falsim_arch_emit(u64 pa)
 {
 	falsim_hvc_emit(pa);
 }
+NOKPROBE_SYMBOL(falsim_arch_emit);
 
-void falsim_arch_after_emit(void)
+notrace void falsim_arch_after_emit(void)
 {
 	/*
 	 * On ARM64, MSR DAIF is not context-synchronizing; force any pending
@@ -180,16 +183,19 @@ void falsim_arch_after_emit(void)
 	isb();
 	falsim_sync_irq();
 }
+NOKPROBE_SYMBOL(falsim_arch_after_emit);
 
-void falsim_arch_clock_exit(void)
+notrace void falsim_arch_clock_exit(void)
 {
 	falsim_hvc_clock();
 }
+NOKPROBE_SYMBOL(falsim_arch_clock_exit);
 
-void falsim_arch_yield(void)
+notrace void falsim_arch_yield(void)
 {
 	falsim_hvc_clock();
 }
+NOKPROBE_SYMBOL(falsim_arch_yield);
 
 void falsim_arch_on_switch(struct task_struct *next)
 {

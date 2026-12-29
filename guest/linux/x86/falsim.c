@@ -12,6 +12,7 @@
 #include <linux/clocksource.h>
 #include <linux/console.h>
 #include <linux/init.h>
+#include <linux/kprobes.h>
 #include <linux/pm.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
@@ -53,24 +54,28 @@
  */
 #define FALSIM_PT_REGS_WORDS	21
 
-void falsim_arch_emit(u64 pa)
+notrace void falsim_arch_emit(u64 pa)
 {
 	outl(pa, FALSIM_PORT_EMIT);
 }
+NOKPROBE_SYMBOL(falsim_arch_emit);
 
-void falsim_arch_after_emit(void)
+notrace void falsim_arch_after_emit(void)
 {
 }
+NOKPROBE_SYMBOL(falsim_arch_after_emit);
 
-void falsim_arch_clock_exit(void)
-{
-	inl(FALSIM_PORT_CLOCK);
-}
-
-void falsim_arch_yield(void)
+notrace void falsim_arch_clock_exit(void)
 {
 	inl(FALSIM_PORT_CLOCK);
 }
+NOKPROBE_SYMBOL(falsim_arch_clock_exit);
+
+notrace void falsim_arch_yield(void)
+{
+	inl(FALSIM_PORT_CLOCK);
+}
+NOKPROBE_SYMBOL(falsim_arch_yield);
 
 void falsim_arch_on_switch(struct task_struct *next)
 {

@@ -2158,3 +2158,339 @@ fn sancov_counters_excluded_from_dirty_log_keyframes_and_zeroed_on_rewind() {
         "SanCov recording must replay bit-for-bit with CompareMachine::Every: {replayed:?}"
     );
 }
+
+/// Builds `ebpf_cov.bpf.o` (via `clang -O2 -g -target bpf`) and static
+/// `ebpf_cov_guest` into `root`. Returns `false` if `clang` is unavailable.
+fn build_ebpf_guest(root: &Path) -> bool {
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".into());
+    if Command::new(&clang).arg("--version").output().is_err() {
+        eprintln!("skipped: {clang} unavailable for BPF compilation");
+        return false;
+    }
+    let sdk = repo().join("sdk/c");
+    let guest_dir = repo().join("crates/falsim-core/tests/guest");
+
+    let bpf_status = Command::new(&clang)
+        .args(["-O2", "-g", "-target", "bpf", "-c", "-I"])
+        .arg(&sdk)
+        .arg(guest_dir.join("ebpf_cov.bpf.c"))
+        .arg("-o")
+        .arg(root.join("ebpf_cov.bpf.o"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {clang} -target bpf: {e}"));
+    assert!(
+        bpf_status.success(),
+        "{clang} -target bpf failed to build ebpf_cov.bpf.o: {bpf_status}"
+    );
+
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let cc_status = Command::new(&cc)
+        .args(["-static", "-O2", "-pthread", "-I"])
+        .arg(&sdk)
+        .arg(guest_dir.join("ebpf_cov_guest.c"))
+        .arg("-o")
+        .arg(root.join("ebpf_cov_guest"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {cc}: {e}"));
+    assert!(
+        cc_status.success(),
+        "{cc} failed to build ebpf_cov_guest: {cc_status}"
+    );
+    true
+}
+
+fn ebpf_spec(root: &Path, mode: &str) -> ClusterSpecFile {
+    let mut s = spec(root, &[]);
+    s.name = format!("ebpf-cov-{mode}");
+    s.nodes[0].command = vec!["/ebpf_cov_guest".into(), mode.into()];
+    s
+}
+
+fn node_state_slots(c: &Cluster) -> Option<(u64, [u64; coverage::STATE_SLOTS])> {
+    let mut out = None;
+    c.visit_node_coverage_raw(|meta, region, _syscalls, _carry| {
+        if meta.node_idx == 0 {
+            out = region.and_then(Coverage::read_raw_state_slots);
+        }
+    })
+    .expect("visit_node_coverage_raw");
+    out
+}
+
+fn run_to_end_ok(c: &mut Cluster) -> ClusterOutcome {
+    struct ExitWatcher {
+        marks: falsim_trace::InitMarks,
+        status: Option<i32>,
+    }
+    impl ClusterObserver for ExitWatcher {
+        fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+            if node == 0
+                && let Ok(ev) = falsim_trace::Event::decode(step, record)
+                && let Some(falsim_init::Mark::Exit { status }) = self.marks.mark(&ev)
+            {
+                self.status = Some(status);
+            }
+        }
+    }
+    let mut obs = ExitWatcher {
+        marks: falsim_trace::InitMarks::default(),
+        status: None,
+    };
+    let out = c.run(&mut obs, None, None).expect("running the cluster");
+    assert_eq!(out.stop, ClusterStop::Completed, "expected Completed stop");
+    assert_eq!(
+        obs.status,
+        Some(0),
+        "guest driver exited with non-zero wait status {:?}",
+        obs.status
+    );
+    out
+}
+
+/// End-to-end verification of the guest kernel's eBPF JIT, BTF, fentry/raw_tp
+/// attachments, and lockless `/dev/falsim-cov` BPF kfunc bridge:
+/// - `fentry/ksys_sync` and `raw_tp/sys_enter` call `bpf_falsim_probe`,
+///   `bpf_falsim_probe_buf`, `bpf_falsim_probe_max`, `bpf_falsim_probe_max_buf`,
+///   `bpf_falsim_state_set`, `bpf_falsim_state_clear`, and `bpf_falsim_point`.
+/// - Concurrent userspace `/dev/falsim-cov` mmap updates and kernel eBPF kfuncs
+///   share the exact same site table and sum hits atomically with zero loss.
+/// - Snapshot/rewind restores active JIT'd BPF programs and trampolines cleanly
+///   with zero reload overhead and identical post-rewind execution.
+/// - Recorded runs replay bit-for-bit identically under `CompareMachine::Every`.
+#[test]
+fn ebpf_kfunc_bridge_and_replay_determinism() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let dir = TempDir::new("ebpf-kfunc");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).expect("root dir");
+    if !build_ebpf_guest(&root) {
+        return;
+    }
+    let home = Home::at(dir.0.join("home")).expect("home");
+
+    let make_prep = |mode: &str, keyframes: Keyframes| {
+        let s = ebpf_spec(&root, mode);
+        let src = serde_json::to_string(&s).unwrap();
+        let opts = ClusterRunOptions {
+            seed: 19,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes,
+            ..ClusterRunOptions::default()
+        };
+        let mut prep =
+            prepare_cluster(&home, &guest, &s, Path::new("."), &src, &opts).expect("prepare");
+        prep.cluster_config.parallel = false;
+        prep
+    };
+
+    // 1. Basic mode: fentry + raw_tp + probe + probe_buf + probe_max + probe_max_buf
+    //    + state_set + concurrent userspace probe/state_tag + CompareMachine::Every replay.
+    let basic_steps;
+    {
+        let prep = make_prep("basic", Keyframes::Take);
+        let mut c = Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot basic");
+        let basic_out = run_to_end_ok(&mut c);
+        basic_steps = basic_out.nodes[0].steps;
+
+        let cov = node_coverage(&c);
+        let probes = cov.probes();
+        assert_eq!(probes.get("ebpf_guest_checks_ok"), Some(&1), "probes={probes:?}");
+        assert_eq!(probes.get("ebpf_fentry_sync"), Some(&3), "probes={probes:?}");
+        assert_eq!(probes.get("ebpf_buf_sync"), Some(&3), "probes={probes:?}");
+        assert!(
+            probes.get("ebpf_raw_tp_sys_enter").copied().unwrap_or(0) >= 3,
+            "raw_tp/sys_enter must record >= 3 hits: {probes:?}"
+        );
+        assert_eq!(probes.get("user_probe_basic"), Some(&1), "probes={probes:?}");
+
+        let max_h = coverage::max_hash(b"ebpf_sync_depth");
+        let max_site = cov.sites.get(&max_h).expect("ebpf_sync_depth KIND_MAX site");
+        assert_ne!(max_site.kind & coverage::KIND_MAX, 0);
+        assert_eq!(max_site.state, 1);
+        assert_eq!(max_site.hits, 30);
+
+        let max_buf_h = coverage::max_hash(b"ebpf_buf_max_depth");
+        let max_buf_site = cov
+            .sites
+            .get(&max_buf_h)
+            .expect("ebpf_buf_max_depth KIND_MAX site");
+        assert_ne!(max_buf_site.kind & coverage::KIND_MAX, 0);
+        assert_eq!(max_buf_site.state, 1);
+        assert_eq!(max_buf_site.hits, 300);
+
+        let (mask, vals) = node_state_slots(&c).expect("active semantic state slots");
+        assert_ne!(mask & (1u64 << 0), 0, "userspace slot 0 must be active");
+        assert_eq!(vals[0], 42);
+        assert_ne!(mask & (1u64 << 24), 0, "kernel BPF slot 24 must be active");
+        assert_eq!(vals[24], 3);
+
+        let sync_hash = coverage::name_hash(b"ebpf_fentry_sync");
+        assert!(
+            cov.events.iter().any(|ev| ev.hash == sync_hash && ev.bucket == 1),
+            "bucket-1 event for ebpf_fentry_sync must be logged"
+        );
+
+        // Bit-for-bit CompareMachine::Every replay with active JIT'd eBPF programs.
+        let recorded =
+            ClusterRun::record(&home, &prep, Keyframes::Take, false, None).expect("record basic");
+        let replayed = recorded
+            .replay(&home, CompareMachine::Every)
+            .expect("replay basic");
+        assert!(
+            replayed.identical,
+            "eBPF basic run must replay bit-for-bit with CompareMachine::Every: {replayed:?}"
+        );
+    }
+
+    // 2. State clear: kernel bpf_falsim_state_clear(24) clears slot 24 without disturbing slot 0.
+    {
+        let prep = make_prep("clear_state", Keyframes::Skip);
+        let mut c =
+            Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot clear_state");
+        run_to_end_ok(&mut c);
+
+        assert_eq!(node_coverage(&c).probes().get("ebpf_guest_checks_ok"), Some(&1));
+        let (mask, vals) = node_state_slots(&c).expect("userspace slot 0 active");
+        assert_ne!(mask & (1u64 << 0), 0);
+        assert_eq!(vals[0], 42);
+        assert_eq!(mask & (1u64 << 24), 0, "kernel slot 24 must be cleared");
+    }
+
+    // 3. Concurrent userspace mmap + kernel eBPF kfunc race on the same probe name.
+    {
+        let prep = make_prep("concurrent_race", Keyframes::Take);
+        let mut c =
+            Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot race");
+        run_to_end_ok(&mut c);
+
+        let cov = node_coverage(&c);
+        let probes = cov.probes();
+        assert_eq!(probes.get("ebpf_guest_checks_ok"), Some(&1), "probes={probes:?}");
+        assert_eq!(probes.get("ebpf_fentry_sync"), Some(&20), "probes={probes:?}");
+        assert_eq!(probes.get("user_race_only"), Some(&50), "probes={probes:?}");
+        assert_eq!(
+            probes.get("ebpf_shared_race"),
+            Some(&70),
+            "userspace (50) + kernel eBPF (20) hits on shared site must sum cleanly"
+        );
+
+        let recorded =
+            ClusterRun::record(&home, &prep, Keyframes::Take, false, None).expect("record race");
+        let replayed = recorded
+            .replay(&home, CompareMachine::Every)
+            .expect("replay race");
+        assert!(
+            replayed.identical,
+            "concurrent eBPF+userspace race must replay bit-for-bit: {replayed:?}"
+        );
+    }
+
+    // 4. Synchronous mid-syscall schedule point kfunc (`bpf_falsim_point`):
+    //    must execute counted VM exits (strictly more steps than identical basic mode)
+    //    and replay bit-for-bit identically.
+    {
+        let prep = make_prep("point", Keyframes::Take);
+        let mut c =
+            Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot point");
+        let point_out = run_to_end_ok(&mut c);
+        assert_eq!(node_coverage(&c).probes().get("ebpf_guest_checks_ok"), Some(&1));
+        assert!(
+            point_out.nodes[0].steps >= basic_steps + 3,
+            "3 bpf_falsim_point() calls must produce >= 3 extra VM steps: point={} basic={}",
+            point_out.nodes[0].steps,
+            basic_steps
+        );
+
+        let recorded =
+            ClusterRun::record(&home, &prep, Keyframes::Take, false, None).expect("record point");
+        let replayed = recorded
+            .replay(&home, CompareMachine::Every)
+            .expect("replay point");
+        assert!(
+            replayed.identical,
+            "bpf_falsim_point run must replay bit-for-bit: {replayed:?}"
+        );
+    }
+
+    // 4b. Probe name length boundary: 256-byte name succeeds, while 257-byte name
+    //     sharing the 256-byte prefix returns -ENAMETOOLONG and never merges into it.
+    {
+        let prep = make_prep("name_limit", Keyframes::Skip);
+        let mut c = Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot name_limit");
+        run_to_end_ok(&mut c);
+
+        let cov = node_coverage(&c);
+        assert_eq!(cov.probes().get("ebpf_guest_checks_ok"), Some(&1));
+        let mut expected_256 = "a".repeat(255);
+        expected_256.push('1');
+        assert_eq!(
+            cov.probes().get(&expected_256),
+            Some(&1),
+            "256-byte probe must be recorded once without merging 257-byte overlong call"
+        );
+    }
+
+    // 5. Snapshot and rewind with active JIT'd eBPF programs & ftrace trampolines.
+    {
+        struct StopOnSetup(bool);
+        impl ClusterObserver for StopOnSetup {
+            fn node_record(&mut self, _node: usize, step: u64, record: &[u8]) {
+                if let Ok(ev) = falsim_trace::Event::decode(step, record)
+                    && let Some((sig, _)) = ev.antithesis_signal()
+                    && sig == "setup_complete"
+                {
+                    self.0 = true;
+                }
+            }
+            fn stop(&self) -> bool {
+                self.0
+            }
+        }
+
+        let prep = make_prep("warm_explore", Keyframes::Skip);
+        let mut c = Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot warm");
+        let mut obs = StopOnSetup(false);
+        let warm_out = c.run(&mut obs, None, None).expect("warm run");
+        assert!(obs.0, "guest must emit setup_complete after attaching eBPF programs");
+        assert_eq!(warm_out.stop, ClusterStop::Paused);
+
+        // Before root snapshot: BPF programs are attached, no post-root sync() yet.
+        let warm_cov = node_coverage(&c);
+        assert_eq!(warm_cov.probes().get("ebpf_fentry_sync"), None);
+        let root_cp = c.checkpoint().expect("warm root checkpoint");
+        let root_ram = c.ram_hashes().expect("root ram hash");
+
+        // Branch 1: run to completion.
+        run_to_end_ok(&mut c);
+        let cov1 = node_coverage(&c);
+        let end_ram1 = c.ram_hashes().expect("end ram hash 1");
+        assert_eq!(cov1.probes().get("ebpf_guest_checks_ok"), Some(&1));
+        assert_eq!(cov1.probes().get("ebpf_fentry_sync"), Some(&4));
+        assert_eq!(cov1.probes().get("user_after_root"), Some(&1));
+        let (_, vals1) = node_state_slots(&c).expect("state slots 1");
+        assert_eq!(vals1[0], 77);
+        assert_eq!(vals1[24], 4);
+
+        // Rewind to the warm root snapshot: JIT'd BPF programs remain attached,
+        // post-root probes vanish, and RAM hash matches the checkpoint verbatim.
+        c.rewind(root_cp).expect("rewind to warm root");
+        assert_eq!(c.ram_hashes().expect("post-rewind ram hash"), root_ram);
+        assert_eq!(node_coverage(&c).probes().get("ebpf_fentry_sync"), None);
+
+        // Branch 2: re-executing from the snapshot produces identical probes and RAM.
+        run_to_end_ok(&mut c);
+        let cov2 = node_coverage(&c);
+        assert_eq!(cov2.probes().get("ebpf_guest_checks_ok"), Some(&1));
+        assert_eq!(cov2.probes().get("ebpf_fentry_sync"), Some(&4));
+        assert_eq!(cov2.probes().get("user_after_root"), Some(&1));
+        assert_eq!(
+            c.ram_hashes().expect("end ram hash 2"),
+            end_ram1,
+            "post-rewind eBPF execution must produce bit-for-bit identical guest RAM"
+        );
+    }
+}

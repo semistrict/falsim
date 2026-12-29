@@ -232,6 +232,10 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_COV_MODULES_FULL 68
 #define FALSIM_COV_NOW_NS 72
 #define FALSIM_COV_EVENTS_USED 80
+#define FALSIM_COV_NODE_INCARNATION 116
+#define FALSIM_COV_STATE_SLOTS 32u
+#define FALSIM_COV_STATE_ACTIVE 128u
+#define FALSIM_COV_STATE_SLOTS_OFFSET 160u
 #define FALSIM_COV_EVENTS_OFFSET 0x10000u
 #define FALSIM_COV_EVENT_SIZE 24u
 #define FALSIM_COV_EVENTS 4096u
@@ -502,30 +506,31 @@ static inline void falsim_probe_max_at(unsigned char **cached, const char *name,
 
 	if (!e)
 		return;
+	uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS), __ATOMIC_RELAXED);
 	uint64_t *hits = falsim_cov_u64(e, FALSIM_SITE_HITS);
+	uint64_t *calls = falsim_cov_u64(e, FALSIM_SITE_CALLS);
 	uint64_t cur = __atomic_load_n(hits, __ATOMIC_RELAXED);
 
 	while (value > cur) {
 		if (__atomic_compare_exchange_n(hits, &cur, value, 0, __ATOMIC_RELAXED,
 						__ATOMIC_RELAXED)) {
-			uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS),
-						       __ATOMIC_RELAXED);
-			__atomic_store_n(falsim_cov_u64(e, FALSIM_SITE_CALLS), now,
-					 __ATOMIC_RELAXED);
+			uint64_t ts = __atomic_load_n(calls, __ATOMIC_RELAXED);
+
+			while (now > ts &&
+			       !__atomic_compare_exchange_n(calls, &ts, now, 0, __ATOMIC_RELAXED,
+							    __ATOMIC_RELAXED))
+				;
 			__atomic_store_n(e + FALSIM_SITE_STATE, 1u, __ATOMIC_RELEASE);
 			return;
 		}
 	}
 	if (cur == 0 && __atomic_load_n(e + FALSIM_SITE_STATE, __ATOMIC_ACQUIRE) == 0) {
-		unsigned char zero = 0;
+		uint64_t ts = __atomic_load_n(calls, __ATOMIC_RELAXED);
 
-		if (__atomic_compare_exchange_n(e + FALSIM_SITE_STATE, &zero, 1u, 0,
-						__ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-			uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS),
-						       __ATOMIC_RELAXED);
-			__atomic_store_n(falsim_cov_u64(e, FALSIM_SITE_CALLS), now,
-					 __ATOMIC_RELAXED);
-		}
+		if (ts == 0)
+			(void)__atomic_compare_exchange_n(calls, &ts, now, 0, __ATOMIC_RELAXED,
+							  __ATOMIC_RELAXED);
+		__atomic_store_n(e + FALSIM_SITE_STATE, 1u, __ATOMIC_RELEASE);
 	}
 }
 
@@ -574,6 +579,20 @@ static inline int falsim_buggify_at(unsigned char **cached, const char *name, ui
 }
 
 /*
+ * Returns this node's permanent replacement incarnation counter from
+ * /dev/falsim-cov (0 outside Falsim, on initial boot, or after ordinary
+ * crash-restarts; incremented by 1 on each ReplaceNode). No exit.
+ */
+static inline uint32_t falsim_node_incarnation(void)
+{
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return 0;
+	return __atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_NODE_INCARNATION), __ATOMIC_RELAXED);
+}
+
+/*
  * Each site's kind and name, also kept in the binary's falsim_sites section
  * (NUL-terminated, after a byte of the kind), so a host can list every site
  * a program has, the ones no run reached included, from the binary alone.
@@ -595,6 +614,42 @@ static inline int falsim_buggify_at(unsigned char **cached, const char *name, ui
 		static unsigned char *falsim_site_;                                    \
 		falsim_probe_at(&falsim_site_, id, falsim_hash(id));                   \
 	} while (0)
+
+/*
+ * Tags semantic state `slot` (0..FALSIM_COV_STATE_SLOTS) with `value` in the
+ * coverage region header using plain atomic stores (zero VM exits).
+ */
+static inline void falsim_state_tag(unsigned slot, uint64_t value)
+{
+	if (slot >= FALSIM_COV_STATE_SLOTS)
+		return;
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return;
+	__atomic_store_n(falsim_cov_u64(cov, FALSIM_COV_STATE_SLOTS_OFFSET + slot * 8u), value,
+			 __ATOMIC_RELEASE);
+	__atomic_store_n(cov + FALSIM_COV_STATE_ACTIVE + slot, (unsigned char)1u, __ATOMIC_RELEASE);
+}
+
+/*
+ * Clears semantic state `slot` (0..FALSIM_COV_STATE_SLOTS) by clearing only its
+ * per-slot active byte (leaving the inactive payload untouched so concurrent
+ * writers never publish an invented zero state). Zero VM exits.
+ */
+static inline void falsim_state_clear(unsigned slot)
+{
+	if (slot >= FALSIM_COV_STATE_SLOTS)
+		return;
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return;
+	__atomic_store_n(cov + FALSIM_COV_STATE_ACTIVE + slot, (unsigned char)0u, __ATOMIC_RELEASE);
+}
+
+#define FALSIM_STATE_TAG(slot, val) falsim_state_tag((unsigned)(slot), (uint64_t)(val))
+#define FALSIM_STATE_CLEAR(slot) falsim_state_clear((unsigned)(slot))
 
 /* Tracks the maximum u64 value reached at probe `id`, a string literal. No exit. */
 #define FALSIM_PROBE_MAX(id, val)                                                      \
