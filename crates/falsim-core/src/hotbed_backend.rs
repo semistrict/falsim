@@ -107,7 +107,7 @@ enum NdjsonEvent {
     Result {
         #[serde(default)]
         run_id: String,
-        report: ExploreReport,
+        report: Box<ExploreReport>,
         #[serde(default)]
         artifacts: HotbedArtifacts,
     },
@@ -256,7 +256,7 @@ pub fn explore_via_hotbed(
                 if !rid.is_empty() {
                     run_id = rid;
                 }
-                final_report = Some(report);
+                final_report = Some(*report);
                 final_artifacts = artifacts;
             }
             NdjsonEvent::Error { code, message } => {
