@@ -1038,6 +1038,11 @@ enum WorkerReq {
         schedule: falsim_trace::schedule::Schedule,
         disk_faults: Option<DiskFaultConfig>,
     },
+    SetSchedFuzz {
+        seed: u64,
+        ppm: u32,
+    },
+    SchedFuzzEvents,
     RamHash,
     #[cfg(not(target_os = "macos"))]
     TakeMachine,
@@ -1119,6 +1124,7 @@ enum WorkerResp {
     Unit,
     ResultUnit(Result<()>),
     ResultBool(Result<bool>),
+    ResultU64(Result<u64>),
     #[cfg(not(target_os = "macos"))]
     Machine(Option<Box<TakenMachine>>),
     #[cfg(not(target_os = "macos"))]
@@ -2415,6 +2421,20 @@ fn worker_loop(
                 }
                 WorkerResp::Unit
             }
+            WorkerReq::SetSchedFuzz { seed, ppm } => {
+                let res = match machine.as_mut() {
+                    Some(m) => m.set_sched_fuzz(seed, ppm),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
+            WorkerReq::SchedFuzzEvents => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.sched_fuzz_events(),
+                    None => Ok(0),
+                };
+                WorkerResp::ResultU64(res)
+            }
             WorkerReq::RamHash => WorkerResp::RamHash(machine.as_ref().map(Machine::ram_hash)),
             WorkerReq::TakeMachine => {
                 if let Ok(mut g) = shared_intr.lock() {
@@ -2687,6 +2707,11 @@ mod proc_worker {
             schedule: falsim_trace::schedule::Schedule,
             disk_faults: Option<DiskFaultConfig>,
         },
+        SetSchedFuzz {
+            seed: u64,
+            ppm: u32,
+        },
+        SchedFuzzEvents,
         RamHash,
         InitPreMountTemplate {
             config: Box<Config>,
@@ -2738,6 +2763,7 @@ mod proc_worker {
         Unit,
         ResultUnit(std::result::Result<(), String>),
         ResultBool(std::result::Result<bool, String>),
+        ResultU64(std::result::Result<u64, String>),
         PreMountTemplate(std::result::Result<TemplateBootWire, String>),
         FastRestarted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
         Crashed(std::result::Result<(u64, Option<crate::disk::PowerLossOutcome>), String>),
@@ -2897,6 +2923,9 @@ mod proc_worker {
                                     }
                                     WireResp::ResultBool(r) => {
                                         WorkerResp::ResultBool(r.map_err(|e| anyhow!(e)))
+                                    }
+                                    WireResp::ResultU64(r) => {
+                                        WorkerResp::ResultU64(r.map_err(|e| anyhow!(e)))
                                     }
                                     WireResp::PreMountTemplate(r) => {
                                         WorkerResp::PreMountTemplate(r.map_err(|e| anyhow!(e)))
@@ -3108,6 +3137,8 @@ mod proc_worker {
                     schedule,
                     disk_faults,
                 },
+                WorkerReq::SetSchedFuzz { seed, ppm } => WireReq::SetSchedFuzz { seed, ppm },
+                WorkerReq::SchedFuzzEvents => WireReq::SchedFuzzEvents,
                 WorkerReq::RamHash => WireReq::RamHash,
                 WorkerReq::InitPreMountTemplate {
                     config,
@@ -4007,6 +4038,28 @@ mod proc_worker {
                         g.set_faults(df);
                     }
                     WireResp::Unit
+                }
+                WireReq::SetSchedFuzz { seed, ppm } => {
+                    let res = if vm_live {
+                        match machine.as_mut() {
+                            Some(m) => m.set_sched_fuzz(seed, ppm).map_err(|e| format!("{e:#}")),
+                            None => Ok(()),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    WireResp::ResultUnit(res)
+                }
+                WireReq::SchedFuzzEvents => {
+                    let res = if vm_live {
+                        match machine.as_ref() {
+                            Some(m) => m.sched_fuzz_events().map_err(|e| format!("{e:#}")),
+                            None => Ok(0),
+                        }
+                    } else {
+                        Ok(0)
+                    };
+                    WireResp::ResultU64(res)
                 }
                 WireReq::RamHash => {
                     let h = if vm_live {
@@ -4979,6 +5032,57 @@ impl LiveNode {
             crate::coverage::HDR_EDGE_PAUSE_MODE,
             &mode.to_le_bytes(),
         )
+    }
+
+    /// Updates the guest kernel's deterministic scheduler perturbation seed
+    /// and rate directly in `falsim_shared` with zero extra VM exits.
+    fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        match &mut self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref_mut() {
+                Some(m) => m.set_sched_fuzz(seed, ppm),
+                None => Ok(()),
+            },
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SetSchedFuzz { seed, ppm })?;
+                match w.recv()? {
+                    WorkerResp::ResultUnit(r) => r.with_context(|| {
+                        format!(
+                            "updating sched_fuzz on node {}",
+                            self.cfg.name
+                        )
+                    }),
+                    _ => bail!(
+                        "unexpected response to SetSchedFuzz from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Reads cumulative guest scheduler perturbation events from `falsim_shared`.
+    fn sched_fuzz_events(&self) -> Result<u64> {
+        match &self.backend {
+            NodeBackend::Local(opt) => match opt.as_deref() {
+                Some(m) => m.sched_fuzz_events(),
+                None => Ok(0),
+            },
+            NodeBackend::Worker(w) => {
+                w.send(WorkerReq::SchedFuzzEvents)?;
+                match w.recv()? {
+                    WorkerResp::ResultU64(r) => r.with_context(|| {
+                        format!(
+                            "reading sched_fuzz_events on node {}",
+                            self.cfg.name
+                        )
+                    }),
+                    _ => bail!(
+                        "unexpected response to SchedFuzzEvents from node {}",
+                        self.cfg.name
+                    ),
+                }
+            }
+        }
     }
 
     fn disk_stats(&self) -> Result<Option<crate::disk::DiskStats>> {
@@ -8765,6 +8869,7 @@ impl Cluster {
         }
         self.push_buggify()?;
         self.push_edge_pause_ppm()?;
+        self.push_sched_fuzz_for_branch(b)?;
         self.bump_active_lease_generations()?;
         for &(hash, active) in &b.force_buggify {
             if any_live_vm {
@@ -10669,6 +10774,37 @@ impl Cluster {
             if let Some(region) = node.read_coverage_region()? {
                 total = total.saturating_add(crate::coverage::edge_pauses(&region));
             }
+        }
+        Ok(total)
+    }
+
+    /// Updates each live node's `SHARED_SCHED_FUZZ_SEED` and
+    /// `SHARED_SCHED_FUZZ_PPM` for `branch` when guest kernel scheduler
+    /// perturbation is enabled (`sched_fuzz_ppm > 0`), leaving default runs
+    /// untouched with zero RAM writes.
+    fn push_sched_fuzz_for_branch(&mut self, branch: &BranchConfig) -> Result<()> {
+        let ppm = self.switch.config().sched_fuzz_ppm;
+        if ppm == 0 {
+            return Ok(());
+        }
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            let node_seed = mix64(branch.seed ^ (idx as u64).wrapping_add(1));
+            let node_sched = mix64(
+                branch.schedule
+                    ^ ((idx as u64).wrapping_add(1)).wrapping_mul(0x517c_c1b7_2722_0a95),
+            );
+            let fuzz_seed = crate::pv::derive_sched_fuzz_seed(node_seed, node_sched);
+            node.set_sched_fuzz(fuzz_seed, ppm)?;
+        }
+        Ok(())
+    }
+
+    /// Sums cumulative guest kernel scheduler/wakeup perturbations applied
+    /// across all live nodes.
+    pub fn total_sched_fuzz_events(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for node in &self.nodes {
+            total = total.saturating_add(node.sched_fuzz_events()?);
         }
         Ok(total)
     }
@@ -12681,6 +12817,7 @@ mod tests {
                 fast_cluster_exits: false,
                 virtio_fast_path: false,
                 fast_restart: false,
+                sched_fuzz_ppm: 0,
                 root_blk: None,
                 root_blk_hash: None,
             },

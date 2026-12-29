@@ -308,6 +308,9 @@ struct RunCoverage {
     /// Deterministic `libvoidstar.so` edge pauses injected during this branch.
     #[serde(default)]
     edge_pauses: u64,
+    /// Deterministic guest kernel scheduler perturbations applied during this branch.
+    #[serde(default)]
+    sched_fuzz_events: u64,
     /// The region stats, summed over nodes.
     stats: RegionStats,
 }
@@ -595,6 +598,7 @@ enum ExploreResp {
         root_guidance: Vec<GuidanceBranchObs>,
         root_properties: Vec<(String, PropertyBranchObs)>,
         root_edge_pauses: u64,
+        root_sched_fuzz_events: u64,
     },
     Run(Box<std::result::Result<RunResult, String>>),
     /// Warm-root cache restoration failed (missing, corrupt, mismatched key/digest,
@@ -1172,6 +1176,7 @@ impl Sampler {
             .map(|sc| sc.entries().collect())
             .unwrap_or_default();
         let edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
+        let sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
         Ok(RunCoverage {
             features,
             point_first_ns: point_first.into_iter().collect(),
@@ -1185,6 +1190,7 @@ impl Sampler {
             guidance: Vec::new(),
             properties: Vec::new(),
             edge_pauses,
+            sched_fuzz_events,
             stats,
         })
     }
@@ -1305,6 +1311,8 @@ struct WarmCluster {
     /// Cumulative `libvoidstar.so` edge pauses injected before `self.root`,
     /// subtracted per branch so warm-up pauses are counted once per campaign.
     root_edge_pauses: u64,
+    /// Cumulative guest kernel scheduler perturbations applied before `self.root`.
+    root_sched_fuzz_events: u64,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
@@ -1871,6 +1879,9 @@ impl WarmCluster {
         let t_finish = falsim_vmm::profile_stats::enabled().then(Instant::now);
         let mut coverage = sampler.finish(&self.cluster, &observer.lifecycle_resets)?;
         coverage.edge_pauses = coverage.edge_pauses.saturating_sub(self.root_edge_pauses);
+        coverage.sched_fuzz_events = coverage
+            .sched_fuzz_events
+            .saturating_sub(self.root_sched_fuzz_events);
         for g in observer.guidance.values() {
             coverage
                 .max_values
@@ -1941,6 +1952,8 @@ struct WarmRootMeta {
     properties: BTreeMap<String, PropertyBranchObs>,
     #[serde(default)]
     edge_pauses: u64,
+    #[serde(default)]
+    sched_fuzz_events: u64,
 }
 
 /// On-disk envelope for `meta.json`, verifying that observer metadata was not
@@ -2261,6 +2274,9 @@ fn warm_root_cache_key_with_digests(
     h.update(&falsim_vmm::pv::TRACE_FLAG_FAST_VIRTIO.to_le_bytes());
     h.update(&falsim_vmm::pv::TRACE_FLAG_SHARED_TIMER.to_le_bytes());
     h.update(&falsim_vmm::pv::TRACE_FLAG_BUFFER_EVENTS.to_le_bytes());
+    if base_config.network.sched_fuzz_ppm > 0 {
+        h.update(&falsim_vmm::pv::TRACE_FLAG_SCHED_FUZZ.to_le_bytes());
+    }
     #[cfg(target_arch = "aarch64")]
     h.update(&falsim_vmm::pv::TRACE_FLAG_DEFERRED_IRQ.to_le_bytes());
     if base_config
@@ -2404,6 +2420,7 @@ fn save_warm_root(
             guidance: root_observer.guidance.values().cloned().collect(),
             properties: root_observer.properties.clone(),
             edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
+            sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
         };
         let meta_bytes = WarmRootEnvelope::seal(&meta)?;
         std::fs::write(tmp_dir.join(WARM_ROOT_META_FILE), &meta_bytes)
@@ -2717,6 +2734,7 @@ fn load_warm_root(
             root_vm_gens,
             root_observer,
             root_edge_pauses: meta.edge_pauses,
+            root_sched_fuzz_events: meta.sched_fuzz_events,
             node_meta,
             stop_when,
             forks: ForkCache::default(),
@@ -2806,6 +2824,7 @@ impl WarmCluster {
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
         let root_edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
+        let root_sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
         let boot_ms = boot_started.elapsed().as_millis() as u64;
         if falsim_vmm::profile_stats::enabled() {
             eprintln!(
@@ -2826,6 +2845,7 @@ impl WarmCluster {
                 root_vm_gens,
                 root_observer,
                 root_edge_pauses,
+                root_sched_fuzz_events,
                 node_meta,
                 stop_when,
                 forks: ForkCache::default(),
@@ -2972,6 +2992,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             root_edge_pauses: warm.root_edge_pauses,
+            root_sched_fuzz_events: warm.root_sched_fuzz_events,
         },
     )?;
 
@@ -3040,6 +3061,7 @@ struct WorkerHandle {
     root_guidance: Vec<GuidanceBranchObs>,
     root_properties: Vec<(String, PropertyBranchObs)>,
     root_edge_pauses: u64,
+    root_sched_fuzz_events: u64,
 }
 
 enum WorkerInitError {
@@ -3117,6 +3139,7 @@ impl WorkerHandle {
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
+            root_sched_fuzz_events: 0,
         };
         let network_json = serde_json::to_string(&base_config.network)
             .context("encoding explore network config")
@@ -3146,6 +3169,7 @@ impl WorkerHandle {
                 root_guidance,
                 root_properties,
                 root_edge_pauses,
+                root_sched_fuzz_events,
                 ..
             }) => {
                 handle.ready = true;
@@ -3154,6 +3178,7 @@ impl WorkerHandle {
                 handle.root_guidance = root_guidance;
                 handle.root_properties = root_properties;
                 handle.root_edge_pauses = root_edge_pauses;
+                handle.root_sched_fuzz_events = root_sched_fuzz_events;
                 Ok(handle)
             }
             Some(ExploreResp::WarmRootError(e)) => Err(WorkerInitError::WarmRootCorrupt(anyhow!(
@@ -3475,6 +3500,9 @@ pub struct SearchResult {
     /// Cumulative deterministic `libvoidstar.so` edge pauses across all branches.
     #[serde(default)]
     pub edge_pauses: u64,
+    /// Cumulative deterministic guest kernel scheduler perturbations across all branches.
+    #[serde(default)]
+    pub sched_fuzz_events: u64,
     /// Distinct BUGGIFY site hashes registered by guests across all branches.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub buggify_sites: usize,
@@ -3972,6 +4000,7 @@ struct Search<'a> {
     guidance: BTreeMap<String, (u64, GuidanceSummary)>,
     properties: BTreeMap<String, PropertySummary>,
     edge_pauses: u64,
+    sched_fuzz_events: u64,
     buggify_site_hashes: BTreeSet<u64>,
     syscall_arches: BTreeMap<u16, u32>,
     syscalls_dropped: u64,
@@ -4025,6 +4054,7 @@ impl<'a> Search<'a> {
             guidance: BTreeMap::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
+            sched_fuzz_events: 0,
             buggify_site_hashes: BTreeSet::new(),
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
@@ -5129,10 +5159,14 @@ impl<'a> Search<'a> {
         root_guidance: &[GuidanceBranchObs],
         root_properties: &[(String, PropertyBranchObs)],
         root_edge_pauses: u64,
+        root_sched_fuzz_events: u64,
     ) {
         self.merge_guidance(root_guidance);
         self.merge_properties(root_properties, false);
         self.edge_pauses = self.edge_pauses.saturating_add(root_edge_pauses);
+        self.sched_fuzz_events = self
+            .sched_fuzz_events
+            .saturating_add(root_sched_fuzz_events);
     }
 
     /// Takes a finished run in: its features into the virgin map, and the
@@ -5167,6 +5201,9 @@ impl<'a> Search<'a> {
         self.merge_guidance(&coverage.guidance);
         self.merge_properties(&coverage.properties, true);
         self.edge_pauses = self.edge_pauses.saturating_add(coverage.edge_pauses);
+        self.sched_fuzz_events = self
+            .sched_fuzz_events
+            .saturating_add(coverage.sched_fuzz_events);
         for site in &coverage.buggify_sites {
             self.buggify_site_hashes.insert(site.hash);
         }
@@ -5738,6 +5775,7 @@ impl<'a> Search<'a> {
             guidance,
             properties,
             edge_pauses: self.edge_pauses,
+            sched_fuzz_events: self.sched_fuzz_events,
             buggify_sites: self.buggify_site_hashes.len(),
             cross_node_pairs,
             switch_features,
@@ -6228,6 +6266,7 @@ impl ExplorePool {
                 &w0.root_guidance,
                 &w0.root_properties,
                 w0.root_edge_pauses,
+                w0.root_sched_fuzz_events,
             );
         }
         let budget_deadline_mono_ns = cfg.time_budget.map(|b| {
@@ -6763,6 +6802,8 @@ pub struct MinimizedReproducer {
     pub edge_pause_ppm: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_pause_adaptive: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub sched_fuzz_ppm: u32,
     pub root_ns: u64,
     pub seed: u64,
     /// Exact resolved guest boot epoch (seconds since Unix epoch) used to
@@ -6997,6 +7038,7 @@ fn prepare_verified_reproducer_template(
         echo: false,
         wall_timeout: effective_timeout,
         fast_restart: Some(repro.fast_restart),
+        sched_fuzz_ppm: Some(repro.sched_fuzz_ppm),
         ..ClusterRunOptions::default()
     };
     let spec_dir = Path::new(&repro.spec_dir);
@@ -8895,6 +8937,10 @@ pub struct ExploreSpecOptions {
     pub edge_pause_ppm: u32,
     /// Uniform vs adaptive rare-edge decay + MOpt-guided per-fork pausing.
     pub edge_pause_mode: EdgePauseMode,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`; `0` falls back to
+    /// `spec.sched_fuzz_ppm`).
+    pub sched_fuzz_ppm: u32,
     pub record_failure: bool,
     /// Maximum number of distinct failure groups to record with full keyframes
     /// (`None` defaults to `1` when `record_failure` is true; `Some(0)` records
@@ -9067,6 +9113,10 @@ pub struct ExploreReport {
     /// all explored branches.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub edge_pauses: u64,
+    /// Cumulative deterministic guest kernel scheduler perturbations applied
+    /// across all explored branches.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sched_fuzz_events: u64,
     /// Distinct BUGGIFY site hashes registered by guests across all branches.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub buggify_sites: usize,
@@ -9308,6 +9358,23 @@ pub fn explore_cluster_spec(
             opts.edge_pause_ppm
         );
     }
+    if opts.sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+            opts.sched_fuzz_ppm
+        );
+    }
+    if spec.sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "spec.sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+            spec.sched_fuzz_ppm
+        );
+    }
+    let effective_sched_fuzz_ppm = if opts.sched_fuzz_ppm > 0 {
+        opts.sched_fuzz_ppm
+    } else {
+        spec.sched_fuzz_ppm
+    };
     if let Some(ref html_path) = opts.report_html {
         crate::scorecard::preflight_scorecard_path(html_path)?;
     }
@@ -9325,6 +9392,7 @@ pub fn explore_cluster_spec(
         keyframes: Keyframes::Skip,
         echo: false,
         wall_timeout: opts.wall_timeout,
+        sched_fuzz_ppm: Some(effective_sched_fuzz_ppm),
         ..ClusterRunOptions::default()
     };
     let template =
@@ -9523,6 +9591,7 @@ pub fn explore_cluster_spec(
                     quiesce_ms: opts.quiesce_ms,
                     edge_pause_ppm: opts.edge_pause_ppm,
                     edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
+                    sched_fuzz_ppm: effective_sched_fuzz_ppm,
                     root_ns: pool.root_ns(),
                     seed: opts.seed,
                     epoch: template.base_manifest().epoch,
@@ -9591,6 +9660,7 @@ pub fn explore_cluster_spec(
                 quiesce_ms: opts.quiesce_ms,
                 edge_pause_ppm: opts.edge_pause_ppm,
                 edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
+                sched_fuzz_ppm: effective_sched_fuzz_ppm,
                 root_ns: actual_root_ns,
                 seed: opts.seed,
                 epoch: template.base_manifest().epoch,
@@ -9752,6 +9822,7 @@ pub fn explore_cluster_spec(
         properties_failed,
         verdict,
         edge_pauses: found.edge_pauses,
+        sched_fuzz_events: found.sched_fuzz_events,
         buggify_sites: found.buggify_sites,
         cross_node_pairs: found.cross_node_pairs,
         switch_features: found.switch_features,
@@ -9934,6 +10005,7 @@ pub fn merge_explore_reports(
     let mut rewind_weighted = 0.0f64;
     let mut branch_weighted = 0.0f64;
     let mut edge_pauses = 0u64;
+    let mut sched_fuzz_events = 0u64;
     let mut syscalls_dropped = 0u64;
     let mut probes_set: BTreeSet<String> = BTreeSet::new();
     let mut all_known_probes: BTreeSet<String> = BTreeSet::new();
@@ -9974,6 +10046,7 @@ pub fn merge_explore_reports(
         rewind_weighted += r.avg_rewind_ms * (r.total_branches as f64);
         branch_weighted += r.avg_branch_ms * (r.total_branches as f64);
         edge_pauses = edge_pauses.saturating_add(r.edge_pauses);
+        sched_fuzz_events = sched_fuzz_events.saturating_add(r.sched_fuzz_events);
         syscalls_dropped = syscalls_dropped.max(r.syscalls_dropped);
 
         for p in &r.probes {
@@ -10217,6 +10290,7 @@ pub fn merge_explore_reports(
         properties_failed,
         verdict,
         edge_pauses,
+        sched_fuzz_events,
         buggify_sites,
         cross_node_pairs,
         switch_features,
@@ -10335,6 +10409,7 @@ mod tests {
                 root_guidance: Vec::new(),
                 root_properties: Vec::new(),
                 root_edge_pauses: 0,
+                root_sched_fuzz_events: 0,
             },
         )
         .expect("writing a frame");
@@ -11704,6 +11779,7 @@ mod tests {
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
+            root_sched_fuzz_events: 0,
         };
         assert!(read_frame::<_, ExploreResp>(&mut handle_eof.stdout).unwrap().is_none());
         drop(handle_eof);
@@ -11735,6 +11811,7 @@ mod tests {
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
+            root_sched_fuzz_events: 0,
         };
         let t0 = Instant::now();
         drop(handle_hung);
@@ -11845,6 +11922,7 @@ mod tests {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(10_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: falsim_trace::cluster::NetworkSpecFile {
                 subnet: Some("10.0.0.0/24".into()),
@@ -13085,6 +13163,7 @@ mod tests {
             stop_when: Some("all".into()),
             max_virtual_ms: Some(500),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: Default::default(),
             faults: Vec::new(),
@@ -13106,6 +13185,7 @@ mod tests {
             quiesce_ms: 0,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
             root_ns: 50_000_000,
             seed: 7,
             epoch: 1_700_000_000,
@@ -13565,6 +13645,7 @@ mod tests {
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
                 fast_restart: true,
+                sched_fuzz_ppm: 0,
                 root_blk: None,
                 root_blk_hash: None,
             };
@@ -13622,6 +13703,7 @@ mod tests {
             guidance: Vec::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
+            sched_fuzz_events: 0,
         };
         let reset_entry = |meta: &WarmRootMeta, kf: Option<&[u8]>| {
             std::fs::write(
@@ -13814,6 +13896,7 @@ mod tests {
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
                 fast_restart: true,
+                sched_fuzz_ppm: 0,
                 root_blk: None,
                 root_blk_hash: None,
             },
@@ -14409,6 +14492,7 @@ mod tests {
                     fast_cluster_exits: true,
                     virtio_fast_path: true,
                     fast_restart: true,
+                    sched_fuzz_ppm: 0,
                     root_blk: None,
                     root_blk_hash: None,
                 },
@@ -14696,6 +14780,7 @@ mod tests {
             spec: ClusterSpecFile {
                 name: "legacy".into(),
                 slice_us: None,
+                sched_fuzz_ppm: 0,
                 max_virtual_ms: None,
                 mem_mib: None,
                 cores: None,
@@ -14713,6 +14798,7 @@ mod tests {
             quiesce_ms: 0,
             edge_pause_ppm: 50_000,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
             root_ns: 10_000_000,
             seed: 1,
             epoch: 1_700_000_000,
@@ -15143,6 +15229,7 @@ mod tests {
                     "passed".into()
                 },
                 edge_pauses: 3,
+                sched_fuzz_events: 0,
                 buggify_sites: 1,
                 cross_node_pairs: 1,
                 switch_features: 1,

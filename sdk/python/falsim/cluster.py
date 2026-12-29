@@ -435,6 +435,7 @@ class Cluster:
         stop_when: str = "driver",
         max_virtual_ms: int = 60_000,
         slice_us: Optional[int] = None,
+        sched_fuzz_ppm: int = 0,
         packages: Optional[Sequence[str]] = None,
         seed: Optional[int] = None,
         schedule: Optional[int] = None,
@@ -478,6 +479,12 @@ class Cluster:
         self._stop_when = stop_when
         self._max_virtual_ms = max_virtual_ms
         self._slice_us = slice_us
+        sched_fuzz_val = int(sched_fuzz_ppm)
+        if not (0 <= sched_fuzz_val <= 1_000_000):
+            raise ValueError(
+                f"sched_fuzz_ppm ({sched_fuzz_val}) must be in 0..=1_000_000"
+            )
+        self._sched_fuzz_ppm = sched_fuzz_val
         self._packages = list(packages) if packages is not None else []
         self._seed = seed
         self._schedule = schedule
@@ -800,6 +807,8 @@ class Cluster:
         }
         if self._slice_us is not None:
             spec["slice_us"] = int(self._slice_us)
+        if getattr(self, "_sched_fuzz_ppm", 0) > 0:
+            spec["sched_fuzz_ppm"] = int(self._sched_fuzz_ppm)
         if self._faults:
             spec["faults"] = list(self._faults)
         if self._nemesis is not None:
@@ -838,6 +847,7 @@ class Cluster:
         strict_properties: bool = False,
         edge_pause_ppm: int = 0,
         edge_pause_mode: str = "uniform",
+        sched_fuzz_ppm: Optional[int] = None,
         record_failure: bool = False,
         record_max_groups: Optional[int] = None,
         minimize: bool = False,
@@ -861,6 +871,15 @@ class Cluster:
             spec_dict = self.to_spec(
                 mem_mib=mem_mib, cores=cores, max_virtual_ms=max_virtual_ms
             )
+        eff_sched_fuzz_ppm = (
+            int(sched_fuzz_ppm)
+            if sched_fuzz_ppm is not None
+            else (getattr(self, "_sched_fuzz_ppm", 0) if spec_path is None else 0)
+        )
+        if not (0 <= eff_sched_fuzz_ppm <= 1_000_000):
+            raise ClusterError(
+                f"sched_fuzz_ppm ({eff_sched_fuzz_ppm}) must be in 0..=1_000_000"
+            )
         options: Dict[str, Any] = {
             "mode": mode,
             "sample_ms": int(sample_ms),
@@ -877,6 +896,7 @@ class Cluster:
             "strict_properties": bool(strict_properties),
             "edge_pause_ppm": int(edge_pause_ppm),
             "edge_pause_mode": edge_pause_mode,
+            "sched_fuzz_ppm": eff_sched_fuzz_ppm,
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
             "want_report_html": bool(want_report_html),
@@ -957,6 +977,8 @@ class Cluster:
         }
         if self._slice_us is not None:
             params["slice_us"] = self._slice_us
+        if getattr(self, "_sched_fuzz_ppm", 0) > 0:
+            params["sched_fuzz_ppm"] = self._sched_fuzz_ppm
         if self._seed is not None:
             params["seed"] = self._seed
         if self._schedule is not None:
@@ -2423,6 +2445,7 @@ class Cluster:
         strict_properties: bool = False,
         edge_pause_ppm: int = 0,
         edge_pause_mode: str = "uniform",
+        sched_fuzz_ppm: Optional[int] = None,
         record_failure: bool = False,
         record_max_groups: Optional[int] = None,
         minimize: bool = False,
@@ -2468,6 +2491,15 @@ class Cluster:
         if edge_pause_mode not in ("uniform", "adaptive"):
             raise ClusterError(
                 f"unknown edge_pause_mode {edge_pause_mode!r} (expected 'uniform' or 'adaptive')"
+            )
+        eff_sched_fuzz_ppm = (
+            int(sched_fuzz_ppm)
+            if sched_fuzz_ppm is not None
+            else (getattr(self, "_sched_fuzz_ppm", 0) if spec_path is None else 0)
+        )
+        if not (0 <= eff_sched_fuzz_ppm <= 1_000_000):
+            raise ClusterError(
+                f"sched_fuzz_ppm ({eff_sched_fuzz_ppm}) must be in 0..=1_000_000"
             )
         if sancov not in ("all", "services", "service", "none"):
             raise ClusterError(
@@ -2524,6 +2556,7 @@ class Cluster:
                 strict_properties=strict_properties,
                 edge_pause_ppm=edge_pause_ppm,
                 edge_pause_mode=edge_pause_mode,
+                sched_fuzz_ppm=eff_sched_fuzz_ppm,
                 record_failure=record_failure,
                 record_max_groups=record_max_groups,
                 minimize=minimize,
@@ -2568,6 +2601,7 @@ class Cluster:
             "strict_properties": bool(strict_properties),
             "edge_pause_ppm": int(edge_pause_ppm),
             "edge_pause_mode": edge_pause_mode,
+            "sched_fuzz_ppm": eff_sched_fuzz_ppm,
             "record_failure": bool(record_failure),
             "minimize": bool(minimize),
         }

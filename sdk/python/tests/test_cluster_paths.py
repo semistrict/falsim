@@ -40,8 +40,12 @@ def _import_cluster():
         pb2.ForwardSpecMsg = _Msg
         proto_pkg.cluster_pb2 = pb2
 
+        class _StubGrpc:
+            def __init__(self, *args, **kwargs):
+                self.is_local_target = True
+
         grpc_mod = types.ModuleType("falsim.grpc_client")
-        grpc_mod.AsyncGrpcClient = object
+        grpc_mod.AsyncGrpcClient = _StubGrpc
         grpc_mod.TunnelReader = object
         grpc_mod.TunnelWriter = object
 
@@ -86,6 +90,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         sancov: str = "all",
         sancov_nodes=None,
         warm_cache: bool = True,
+        sched_fuzz_ppm=None,
     ):
         captured = {}
 
@@ -115,6 +120,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sancov=sancov,
                 sancov_nodes=sancov_nodes,
                 warm_cache=warm_cache,
+                sched_fuzz_ppm=sched_fuzz_ppm,
             )
         )
         return captured["params"]
@@ -187,6 +193,35 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
         disabled_params = self._run_explore_capture(True, None, warm_cache=False)
         self.assertFalse(disabled_params["warm_cache"])
+
+    def test_sched_fuzz_ppm_spec_explore_and_validation(self) -> None:
+        default_params = self._run_explore_capture(True, None)
+        self.assertEqual(default_params["sched_fuzz_ppm"], 0)
+
+        fuzzed_params = self._run_explore_capture(True, None, sched_fuzz_ppm=250000)
+        self.assertEqual(fuzzed_params["sched_fuzz_ppm"], 250000)
+
+        ClusterError = self.cluster_mod.ClusterError
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, sched_fuzz_ppm=-1)
+        with self.assertRaises(ClusterError):
+            self._run_explore_capture(True, None, sched_fuzz_ppm=1_000_001)
+
+        c0 = self.cluster_mod.Cluster("default-cluster")
+        c0.add_node("n0", command=["/bin/true"])
+        self.assertNotIn("sched_fuzz_ppm", c0.to_spec())
+
+        c1 = self.cluster_mod.Cluster("fuzzed-cluster", sched_fuzz_ppm=75000)
+        c1.add_node("n0", command=["/bin/true"])
+        self.assertEqual(c1.to_spec()["sched_fuzz_ppm"], 75000)
+        req = c1.to_explore_request(branches=4)
+        self.assertEqual(req["spec"]["sched_fuzz_ppm"], 75000)
+        self.assertEqual(req["options"]["sched_fuzz_ppm"], 75000)
+        req_override = c1.to_explore_request(branches=4, sched_fuzz_ppm=0)
+        self.assertEqual(req_override["options"]["sched_fuzz_ppm"], 0)
+
+        with self.assertRaises(ValueError):
+            self.cluster_mod.Cluster("bad-cluster", sched_fuzz_ppm=1_000_001)
 
     def test_oci_image_and_compose_host_path_resolution(self) -> None:
         cwd = os.getcwd()

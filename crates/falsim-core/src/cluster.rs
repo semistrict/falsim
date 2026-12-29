@@ -479,6 +479,10 @@ pub struct ClusterRunOptions {
     /// [`fast_restart_enabled()`]). Used by reproducers and cold-restart tests
     /// so preparation is independent of `FALSIM_FAST_RESTART`.
     pub fast_restart: Option<bool>,
+    /// Optional override for deterministic guest kernel scheduler/wakeup-order
+    /// perturbation rate in parts per million (`0..=1_000_000`). When `None`,
+    /// uses `spec.sched_fuzz_ppm` (which defaults to `0`).
+    pub sched_fuzz_ppm: Option<u32>,
 }
 
 impl Default for ClusterRunOptions {
@@ -506,6 +510,7 @@ impl Default for ClusterRunOptions {
             wall_timeout: None,
             parent: None,
             fast_restart: None,
+            sched_fuzz_ppm: None,
         }
     }
 }
@@ -2391,6 +2396,12 @@ pub fn prepare_cluster(
         None
     };
 
+    let effective_sched_fuzz_ppm = opts.sched_fuzz_ppm.unwrap_or(spec_file.sched_fuzz_ppm);
+    if effective_sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "sched_fuzz_ppm ({effective_sched_fuzz_ppm}) must be in 0..=1_000_000"
+        );
+    }
     let switch_seed = mix64(opts.seed ^ opts.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let net_config = NetSwitchConfig {
         node_count: spec_file.nodes.len(),
@@ -2408,6 +2419,7 @@ pub fn prepare_cluster(
         buggify_enabled: opts.buggify_enabled,
         edge_pause_ppm: 0,
         edge_pause_adaptive: false,
+        sched_fuzz_ppm: effective_sched_fuzz_ppm,
     };
 
     // 3. Build each node's Spec + Config.
@@ -2675,6 +2687,7 @@ pub fn prepare_cluster(
             home,
             node_manifests.last().expect("pushed above"),
             disk_image_hash_bytes,
+            effective_sched_fuzz_ppm,
         )?;
         node_configs.push(ClusterNodeConfig {
             name: n.name.clone(),
@@ -2865,6 +2878,7 @@ fn node_machine_config(
     home: &Home,
     n: &ClusterNodeManifest,
     preverified_disk_hash: Option<[u8; 32]>,
+    sched_fuzz_ppm: u32,
 ) -> Result<falsim_vmm::Config> {
     let mut cfg = n.spec.config()?;
     cfg.net = Some(NetDeviceConfig { mac: n.mac });
@@ -2905,6 +2919,7 @@ fn node_machine_config(
     cfg.fast_cluster_exits = n.fast_cluster_exits;
     cfg.virtio_fast_path = n.virtio_fast_path;
     cfg.fast_restart = n.fast_restart;
+    cfg.sched_fuzz_ppm = sched_fuzz_ppm;
     Ok(cfg)
 }
 
@@ -2913,10 +2928,16 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
     check_cluster_manifest_version(manifest.version)?;
     let network: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
         .context("decoding cluster network configuration from manifest")?;
+    if network.sched_fuzz_ppm > 1_000_000 {
+        bail!(
+            "manifest network.sched_fuzz_ppm ({}) must be in 0..=1_000_000",
+            network.sched_fuzz_ppm
+        );
+    }
     let stop_when = parse_stop_when(Some(&manifest.stop_when), false)?;
     let mut nodes = Vec::with_capacity(manifest.nodes.len());
     for n in &manifest.nodes {
-        let cfg = node_machine_config(home, n, None)?;
+        let cfg = node_machine_config(home, n, None, network.sched_fuzz_ppm)?;
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -4319,7 +4340,7 @@ impl ClusterRun {
             } else {
                 mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
             };
-            let cfg = node_machine_config(home, nm, None)?;
+            let cfg = node_machine_config(home, nm, None, net_cfg.sched_fuzz_ppm)?;
             nodes_cfg.push(ClusterNodeConfig {
                 name: nm.name.clone(),
                 config: cfg,
@@ -8380,13 +8401,13 @@ mod keyframe_file_tests {
         // Legacy x86 manifest with nested_kvm=true and x86_nested_kvm=false must
         // keep cfg.nested_kvm=false on x86_64 so legacy recordings stay replayable.
         let legacy_cfg =
-            node_machine_config(&home, &nested_nodes[0], None).expect("legacy nested config");
+            node_machine_config(&home, &nested_nodes[0], None, 0).expect("legacy nested config");
         #[cfg(target_arch = "x86_64")]
         assert!(!legacy_cfg.nested_kvm);
         #[cfg(not(target_arch = "x86_64"))]
         assert!(legacy_cfg.nested_kvm);
         let x86_cfg =
-            node_machine_config(&home, &x86_nested_nodes[0], None).expect("x86 nested config");
+            node_machine_config(&home, &x86_nested_nodes[0], None, 0).expect("x86 nested config");
         assert!(x86_cfg.nested_kvm);
         assert_eq!(x86_cfg.x86_nested_phys_bits, None, "a recording keeps its CPU's address width");
 
@@ -8405,7 +8426,7 @@ mod keyframe_file_tests {
         );
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
-            node_machine_config(&home, &wide_nodes[0], None)
+            node_machine_config(&home, &wide_nodes[0], None, 0)
                 .expect("wide nested config")
                 .x86_nested_phys_bits,
             Some(falsim_vmm::X86_NESTED_PHYS_BITS)
@@ -8422,6 +8443,43 @@ mod keyframe_file_tests {
             "cold-restart mode must preserve the legacy virtio_fast_path cluster ID"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sched_fuzz_ppm_cluster_id_and_legacy_serde_compatibility() {
+        // Default sched_fuzz_ppm == 0 must be omitted from JSON for legacy
+        // cluster ID and manifest backwards compatibility.
+        let mut net = NetSwitchConfig::default();
+        let net_zero = serde_json::to_value(&net).expect("serialize default net");
+        assert!(
+            net_zero.get("sched_fuzz_ppm").is_none(),
+            "sched_fuzz_ppm == 0 must not appear in serialized NetSwitchConfig: {net_zero}"
+        );
+        let decoded_legacy: NetSwitchConfig =
+            serde_json::from_value(net_zero.clone()).expect("decode legacy net");
+        assert_eq!(decoded_legacy.sched_fuzz_ppm, 0);
+
+        net.sched_fuzz_ppm = 150_000;
+        let net_fuzzed = serde_json::to_value(&net).expect("serialize fuzzed net");
+        assert_eq!(net_fuzzed["sched_fuzz_ppm"], 150_000);
+        assert_ne!(
+            compute_cluster_id(&[], &net_zero, StopWhen::All, None, 50_000),
+            compute_cluster_id(&[], &net_fuzzed, StopWhen::All, None, 50_000),
+            "non-zero sched_fuzz_ppm must produce a distinct cluster ID"
+        );
+
+        let spec_json = serde_json::json!({
+            "name": "legacy-spec",
+            "nodes": []
+        });
+        let spec: ClusterSpecFile =
+            serde_json::from_value(spec_json).expect("decode legacy ClusterSpecFile");
+        assert_eq!(spec.sched_fuzz_ppm, 0);
+        let re_encoded = serde_json::to_value(&spec).expect("encode ClusterSpecFile");
+        assert!(
+            re_encoded.get("sched_fuzz_ppm").is_none(),
+            "zero sched_fuzz_ppm must be omitted from ClusterSpecFile JSON"
+        );
     }
 
     #[test]

@@ -899,6 +899,11 @@ pub struct Config {
     /// so legacy recordings replay with their original cold-boot restarts.
     #[serde(default)]
     pub fast_restart: bool,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`; `0` disables all perturbation
+    /// and preserves exact legacy shared-page bytes).
+    #[serde(default)]
+    pub sched_fuzz_ppm: u32,
     /// Optional read-only block-backed root filesystem path or `nbd+unix://`
     /// URI exposed via the dedicated read-only root `virtio-blk` device
     /// (`VIRTIO_BLK_F_RO`, serial `"falsim-root"`). Mutually exclusive with
@@ -1211,6 +1216,15 @@ pub(crate) struct Devices {
     /// True when `TRACE_FLAG_SHARED_TIMER` was negotiated with the guest during
     /// `PORT_SETUP` (or restored from a keyframe).
     pub shared_timer: bool,
+    /// Configured guest kernel schedule-fuzz rate (`0..=1_000_000`),
+    /// negotiated via `TRACE_FLAG_SCHED_FUZZ` during `PORT_SETUP`.
+    pub sched_fuzz_ppm: u32,
+    /// Initial deterministic 64-bit PRNG seed written into
+    /// `SHARED_SCHED_FUZZ_SEED` when `TRACE_FLAG_SCHED_FUZZ` is negotiated.
+    pub sched_fuzz_seed: u64,
+    /// True when `TRACE_FLAG_SCHED_FUZZ` was negotiated with the guest during
+    /// `PORT_SETUP` (or restored from a keyframe/checkpoint).
+    pub sched_fuzz: bool,
     /// A fast VirtIO shared-page interrupt was written whose callback IRQ was
     /// not yet accepted; retried in `after_step`.
     pub virtio_irq_pending: bool,
@@ -1782,6 +1796,12 @@ impl Machine {
                 deferred_irq: false,
                 fast_virtio: false,
                 shared_timer: false,
+                sched_fuzz_ppm: config.sched_fuzz_ppm.min(1_000_000),
+                sched_fuzz_seed: pv::derive_sched_fuzz_seed_from_bytes(
+                    &config.seed,
+                    config.schedule.seed,
+                ),
+                sched_fuzz: false,
                 virtio_irq_pending: false,
                 swcount_enabled: config.clock
                     == ClockSource::Branches(CounterEvent::SoftwareConditionalBranches),
@@ -4789,9 +4809,34 @@ impl Devices {
                     self.swcount_target_written = u64::MAX;
                     active_flags |= pv::TRACE_FLAG_SWCOUNT;
                 }
+                if self.sched_fuzz_ppm > 0 {
+                    if guest_caps & pv::TRACE_CAP_SCHED_FUZZ == 0 {
+                        bail!(
+                            "sched_fuzz_ppm ({}) is enabled, but this guest kernel does not \
+                             advertise TRACE_CAP_SCHED_FUZZ; rebuild the guest kernel or pass \
+                             --sched-fuzz-ppm 0",
+                            self.sched_fuzz_ppm
+                        );
+                    }
+                    let clamped_ppm = self.sched_fuzz_ppm.min(1_000_000);
+                    self.ram_write(
+                        shared + pv::SHARED_SCHED_FUZZ_SEED,
+                        &self.sched_fuzz_seed.to_le_bytes(),
+                    )?;
+                    self.ram_write(
+                        shared + pv::SHARED_SCHED_FUZZ_PPM,
+                        &clamped_ppm.to_le_bytes(),
+                    )?;
+                    self.ram_write(
+                        shared + pv::SHARED_SCHED_FUZZ_EVENTS,
+                        &0u64.to_le_bytes(),
+                    )?;
+                    active_flags |= pv::TRACE_FLAG_SCHED_FUZZ;
+                }
                 self.deferred_irq = active_flags & pv::TRACE_FLAG_DEFERRED_IRQ != 0;
                 self.fast_virtio = active_flags & pv::TRACE_FLAG_FAST_VIRTIO != 0;
                 self.shared_timer = active_flags & pv::TRACE_FLAG_SHARED_TIMER != 0;
+                self.sched_fuzz = active_flags & pv::TRACE_FLAG_SCHED_FUZZ != 0;
                 if active_flags != 0 || guest_caps != 0 {
                     // Always write both knobs when the guest advertised any
                     // capability bits so unused capability bits are cleared
@@ -4870,6 +4915,55 @@ impl Devices {
         self.deferred_irq = flags & pv::TRACE_FLAG_DEFERRED_IRQ != 0;
         self.fast_virtio = flags & pv::TRACE_FLAG_FAST_VIRTIO != 0;
         self.shared_timer = flags & pv::TRACE_FLAG_SHARED_TIMER != 0;
+        self.sched_fuzz = flags & pv::TRACE_FLAG_SCHED_FUZZ != 0;
+    }
+
+    /// Updates `SHARED_SCHED_FUZZ_SEED` and `SHARED_SCHED_FUZZ_PPM` directly in
+    /// guest RAM with zero extra VM exits. Before `PORT_SETUP` (`shared` is
+    /// `None`), stages the values so `PORT_SETUP` negotiates and writes them.
+    /// After `PORT_SETUP`, no-ops when `ppm == 0` and `TRACE_FLAG_SCHED_FUZZ`
+    /// was not negotiated, and fails closed if `ppm > 0` is requested on a
+    /// guest that did not negotiate `TRACE_FLAG_SCHED_FUZZ`.
+    pub(crate) fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        let clamped = ppm.min(1_000_000);
+        let eff_seed = if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        };
+        let Some(shared) = self.shared else {
+            self.sched_fuzz_ppm = clamped;
+            self.sched_fuzz_seed = eff_seed;
+            return Ok(());
+        };
+        if !self.sched_fuzz {
+            if clamped == 0 {
+                return Ok(());
+            }
+            bail!(
+                "sched_fuzz_ppm ({clamped}) requested on a guest that did not negotiate \
+                 TRACE_FLAG_SCHED_FUZZ at boot"
+            );
+        }
+        self.sched_fuzz_ppm = clamped;
+        self.sched_fuzz_seed = eff_seed;
+        self.ram_write(shared + pv::SHARED_SCHED_FUZZ_SEED, &eff_seed.to_le_bytes())?;
+        self.ram_write(shared + pv::SHARED_SCHED_FUZZ_PPM, &clamped.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Reads cumulative guest scheduler perturbation count from
+    /// `falsim_shared.sched_fuzz_events` (0 when inactive).
+    pub(crate) fn sched_fuzz_events(&self) -> Result<u64> {
+        if !self.sched_fuzz {
+            return Ok(0);
+        }
+        let Some(shared) = self.shared else {
+            return Ok(0);
+        };
+        let mut raw = [0u8; 8];
+        self.ram_read(shared + pv::SHARED_SCHED_FUZZ_EVENTS, &mut raw)?;
+        Ok(u64::from_le_bytes(raw))
     }
 
     /// Refreshes cached negotiated feature flags (`deferred_irq`, `fast_virtio`,
@@ -5364,6 +5458,9 @@ mod tests {
             deferred_irq: false,
             fast_virtio: false,
             shared_timer: false,
+            sched_fuzz_ppm: 0,
+            sched_fuzz_seed: 0,
+            sched_fuzz: false,
             virtio_irq_pending: false,
             swcount_enabled: false,
             swcount_buf: None,
@@ -6003,6 +6100,131 @@ mod tests {
     }
 
     #[test]
+    fn sched_fuzz_capability_negotiation_legacy_fail_closed_and_seed_update() {
+        let caps = pv::TRACE_CAP_SCHED_FUZZ;
+
+        // 1. Default sched_fuzz_ppm == 0 leaves TRACE_FLAG_SCHED_FUZZ unset and
+        //    shared-page sched_fuzz bytes untouched on both legacy and capable guests.
+        for guest_caps in [0u32, caps] {
+            let mut dev = devices(1000);
+            dev.ram_write(
+                RAM_BASE + pv::SHARED_INTERFACE,
+                &pv::INTERFACE_VERSION.to_le_bytes(),
+            )
+            .unwrap();
+            dev.ram_write(
+                RAM_BASE + pv::SHARED_TRACE_FLAGS,
+                &guest_caps.to_le_bytes(),
+            )
+            .unwrap();
+            dev.io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore).unwrap();
+            assert!(!dev.sched_fuzz);
+            assert_eq!(dev.guest_trace_flags(RAM_BASE).unwrap(), 0);
+            let mut raw = [0u8; 24];
+            dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut raw)
+                .unwrap();
+            assert_eq!(raw, [0u8; 24]);
+            // Disabling on a non-negotiated guest is a no-op; enabling fails closed.
+            dev.set_sched_fuzz(42, 0).unwrap();
+            assert!(dev.set_sched_fuzz(42, 50_000).is_err());
+            assert_eq!(dev.sched_fuzz_events().unwrap(), 0);
+        }
+
+        // 2. Enabling sched_fuzz_ppm > 0 on a legacy guest (no TRACE_CAP_SCHED_FUZZ)
+        //    must fail closed during PORT_SETUP.
+        let mut legacy = devices(1000);
+        legacy.sched_fuzz_ppm = 100_000;
+        legacy.sched_fuzz_seed = pv::derive_sched_fuzz_seed(7, 1);
+        legacy
+            .ram_write(
+                RAM_BASE + pv::SHARED_INTERFACE,
+                &pv::INTERFACE_VERSION.to_le_bytes(),
+            )
+            .unwrap();
+        let err = legacy
+            .io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("TRACE_CAP_SCHED_FUZZ"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Staging before PORT_SETUP (e.g. warm_ms == 0 branch) applies on setup.
+        let mut staged = devices(1000);
+        staged.shared = None;
+        staged.set_sched_fuzz(0xdead_beef, 333_000).unwrap();
+        staged
+            .ram_write(
+                RAM_BASE + pv::SHARED_INTERFACE,
+                &pv::INTERFACE_VERSION.to_le_bytes(),
+            )
+            .unwrap();
+        staged
+            .ram_write(RAM_BASE + pv::SHARED_TRACE_FLAGS, &caps.to_le_bytes())
+            .unwrap();
+        staged
+            .io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore)
+            .unwrap();
+        assert!(staged.sched_fuzz);
+        let mut seed_b = [0u8; 8];
+        let mut ppm_b = [0u8; 4];
+        staged
+            .ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut seed_b)
+            .unwrap();
+        staged
+            .ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_PPM, &mut ppm_b)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(seed_b), 0xdead_beef);
+        assert_eq!(u32::from_le_bytes(ppm_b), 333_000);
+
+        // 4. Capable guest negotiates TRACE_FLAG_SCHED_FUZZ, supports zero-exit
+        //    live seed updates with dirty-page tracking, clamps ppm, and restores
+        //    negotiated state via refresh_negotiated_flags().
+        let mut dev = devices(1000);
+        dev.dirty_log_enabled = true;
+        dev.sched_fuzz_ppm = 250_000;
+        dev.sched_fuzz_seed = pv::derive_sched_fuzz_seed(99, 3);
+        dev.ram_write(
+            RAM_BASE + pv::SHARED_INTERFACE,
+            &pv::INTERFACE_VERSION.to_le_bytes(),
+        )
+        .unwrap();
+        dev.ram_write(RAM_BASE + pv::SHARED_TRACE_FLAGS, &caps.to_le_bytes())
+            .unwrap();
+        dev.io_out_u64(pv::PORT_SETUP, RAM_BASE, &mut Ignore).unwrap();
+        assert!(dev.sched_fuzz);
+        assert_eq!(
+            dev.guest_trace_flags(RAM_BASE).unwrap(),
+            pv::TRACE_FLAG_SCHED_FUZZ
+        );
+        dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut seed_b)
+            .unwrap();
+        dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_PPM, &mut ppm_b)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(seed_b), pv::derive_sched_fuzz_seed(99, 3));
+        assert_eq!(u32::from_le_bytes(ppm_b), 250_000);
+
+        dev.monitor_dirty_pages.clear();
+        dev.set_sched_fuzz(0x1234_5678, 2_000_000).unwrap();
+        assert!(dev.monitor_dirty_pages.contains(&0));
+        dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut seed_b)
+            .unwrap();
+        dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_PPM, &mut ppm_b)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(seed_b), 0x1234_5678);
+        assert_eq!(u32::from_le_bytes(ppm_b), 1_000_000);
+
+        // Simulated guest perturbation counter increment reads back cleanly.
+        dev.ram_write(RAM_BASE + pv::SHARED_SCHED_FUZZ_EVENTS, &17u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(dev.sched_fuzz_events().unwrap(), 17);
+
+        dev.sched_fuzz = false;
+        dev.refresh_negotiated_flags().unwrap();
+        assert!(dev.sched_fuzz);
+    }
+
+    #[test]
     fn pv_blk_req_propagates_host_io_errors_and_preserves_guest_and_fault_ioerr() {
         let dir = std::env::temp_dir().join(format!(
             "falsim-pv-blk-host-err-{}",
@@ -6168,6 +6390,7 @@ mod machine_tests {
             fast_cluster_exits: false,
             virtio_fast_path: false,
             fast_restart: false,
+            sched_fuzz_ppm: 0,
             root_blk: None,
             root_blk_hash: None,
         }

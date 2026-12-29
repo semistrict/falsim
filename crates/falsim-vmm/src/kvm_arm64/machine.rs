@@ -655,6 +655,12 @@ impl Machine {
                 deferred_irq: false,
                 fast_virtio: false,
                 shared_timer: false,
+                sched_fuzz_ppm: config.sched_fuzz_ppm.min(1_000_000),
+                sched_fuzz_seed: crate::pv::derive_sched_fuzz_seed_from_bytes(
+                    &config.seed,
+                    config.schedule.seed,
+                ),
+                sched_fuzz: false,
                 virtio_irq_pending: false,
                 swcount_enabled: config.clock
                     == crate::ClockSource::Branches(
@@ -2938,6 +2944,7 @@ mod tests {
             fast_cluster_exits: false,
             virtio_fast_path: false,
             fast_restart: false,
+            sched_fuzz_ppm: 0,
             root_blk: None,
             root_blk_hash: None,
         }

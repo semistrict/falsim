@@ -79,6 +79,9 @@ let
     # present and enabled lists, so every proc and sysfs a job mounts
     # says N, in any user namespace
     ../guest/linux/falsim-cpus.patch
+    # Deterministic scheduler and wakeup-order perturbation (futex, epoll,
+    # userfaultfd) driven from falsim_shared with zero extra VM exits
+    ../guest/linux/falsim-sched-fuzz.patch
   ];
 
   x86Patches = [

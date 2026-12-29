@@ -365,6 +365,10 @@ pub struct NetSwitchConfig {
     /// (`HDR_EDGE_PAUSE_MODE = 1`) instead of uniform edge pausing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_pause_adaptive: bool,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`, `0` disables).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub sched_fuzz_ppm: u32,
 }
 
 impl Default for NetSwitchConfig {
@@ -385,6 +389,7 @@ impl Default for NetSwitchConfig {
             buggify_enabled: false,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
         }
     }
 }
@@ -2825,6 +2830,7 @@ mod tests {
             buggify_enabled: false,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
         };
 
         let mut a = NetSwitch::new(cfg.clone());
@@ -3001,6 +3007,7 @@ mod tests {
             buggify_enabled: false,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
+            sched_fuzz_ppm: 0,
         };
         let mut ab = NetSwitch::new(cfg.clone());
         let mut ba = NetSwitch::new(cfg);

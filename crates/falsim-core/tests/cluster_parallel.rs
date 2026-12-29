@@ -105,6 +105,7 @@ fn three_node_tcp_spec(faults: Vec<FaultSpecFile>, latency_us: u64) -> ClusterSp
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -496,6 +497,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -855,6 +857,7 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(20_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1003,6 +1006,7 @@ fn restore_in_place_failure_preserves_siblings_checkpoints_and_worker_sync() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1162,6 +1166,7 @@ fn local_full_restore_failure_preserves_vm_and_checkpoints() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1243,6 +1248,7 @@ fn session_save_snapshot_on_dir_does_not_block_gc_and_restore_invalidates_checkp
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1332,6 +1338,7 @@ fn restored_two_node_cluster_rewinds_modified_nonzero_origin_pages_cleanly() {
         stop_when: Some("all".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1446,6 +1453,7 @@ fn branched_session_snapshot_preserves_active_switch_config_across_save_reopen()
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1580,6 +1588,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(30_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: NetworkSpecFile {
                 subnet: Some("10.0.0.0/24".into()),
@@ -1759,6 +1768,7 @@ fn virtio_blk_console_rng_end_to_end_and_replay_determinism() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(400_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1855,6 +1865,7 @@ fn interactive_set_disk_faults_records_and_replays_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(30_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2045,6 +2056,7 @@ fn interactive_finish_with_inflight_packet_past_horizon_replays_identically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(30_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2132,6 +2144,7 @@ fn recorded_branch_in_place_replays_and_seeks_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2309,6 +2322,7 @@ fn checkpoint_rewind_with_branch_records_and_replays_deterministically() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2516,6 +2530,7 @@ fn first_rewind_skips_boot_pages_and_preserves_keyframe_dirty_set() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2697,6 +2712,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
             stop_when: Some("driver".into()),
             max_virtual_ms: Some(3_000),
             slice_us: None,
+            sched_fuzz_ppm: 0,
             packages: Vec::new(),
             network: NetworkSpecFile::default(),
             faults: Vec::new(),
@@ -2784,6 +2800,7 @@ fn non_zero_schedule_keyframe_replay_determinism() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -2899,6 +2916,7 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(15_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3036,6 +3054,7 @@ fn hugepage_boot_enable_dirty_log_matches_dirty_on_and_survives_sticky_rewinds()
         stop_when: Some("all".into()),
         max_virtual_ms: Some(5_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3250,6 +3269,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3408,6 +3428,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(8_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -3859,6 +3880,7 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(4_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -4027,6 +4049,7 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -4227,4 +4250,179 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
         .replay(&tmp_a.home, CompareMachine::Every)
         .expect("replay wave2 run");
     assert!(rep.identical, "wave2 replay diverged: {rep:?}");
+}
+
+/// Real multi-threaded concurrency-bug regression test for guest kernel
+/// deterministic schedule/wakeup-order perturbation (`sched_fuzz_ppm`):
+/// - At `sched_fuzz_ppm == 0`, all four subtle 1-vCPU races (`futex-postwake`,
+///   `futex-order`, `epoll-order`, `uffd-race`) stay hidden and pass 100%
+///   deterministically, with `TRACE_FLAG_SCHED_FUZZ` unset in `falsim_shared`.
+/// - With `sched_fuzz_ppm > 0`, direct `ClusterRun::record` catches every race
+///   and replays bit-for-bit identically under `CompareMachine::Every`.
+#[cfg(target_os = "linux")]
+#[test]
+fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("sched-fuzz-race");
+    let root_dir = tmp.dir.join("root");
+    fs::create_dir_all(&root_dir).expect("create guest root");
+
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let src = repo.join("crates/falsim-core/tests/guest/sched_fuzz_race.c");
+    let bin = root_dir.join("sched_fuzz_race");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let output = std::process::Command::new(&cc)
+        .args(["-static", "-O2", "-pthread", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .unwrap_or_else(|e| panic!("running {cc} to compile sched_fuzz_race.c: {e}"));
+    assert!(
+        output.status.success(),
+        "{cc} failed compiling sched_fuzz_race.c:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let make_spec = |name: &str, mode: &str, sched_fuzz_ppm: u32| ClusterSpecFile {
+        name: name.into(),
+        mem_mib: Some(128),
+        cores: Some(2),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(15_000),
+        slice_us: None,
+        sched_fuzz_ppm,
+        packages: Vec::new(),
+        network: NetworkSpecFile::default(),
+        faults: Vec::new(),
+        nemesis: None,
+        nodes: vec![NodeSpecFile {
+            name: "driver".into(),
+            ip: Some("10.0.0.10".into()),
+            root: Some(root_dir.clone()),
+            root_hash: None,
+            image: None,
+            build: None,
+            packages: Vec::new(),
+            entrypoint: None,
+            cwd: None,
+            command: vec!["/sched_fuzz_race".into(), mode.into()],
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(2),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some("driver".into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib: None,
+            disk_image: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
+        }],
+    };
+
+    // 1. Baseline: sched_fuzz_ppm == 0 passes all four checks deterministically.
+    let base_spec = make_spec("sched-fuzz-base", "all", 0);
+    let base_opts = ClusterRunOptions {
+        seed: 7,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        echo: false,
+        wall_timeout: Some(std::time::Duration::from_secs(60)),
+        ..ClusterRunOptions::default()
+    };
+    let prepared = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &base_spec,
+        &tmp.dir,
+        "sched-fuzz-base.json",
+        &base_opts,
+    )
+    .expect("prepare baseline");
+    let base_run = ClusterRun::record(
+        &tmp.home,
+        &prepared,
+        Keyframes::Take,
+        false,
+        base_opts.wall_timeout,
+    )
+    .expect("record baseline");
+    assert!(
+        base_run.manifest.verdict.passed(),
+        "baseline sched_fuzz_ppm=0 must pass all 4 races: {:?}",
+        base_run.manifest.verdict
+    );
+    let base_rep = base_run
+        .replay(&tmp.home, CompareMachine::Every)
+        .expect("replay baseline");
+    assert!(base_rep.identical, "baseline replay diverged: {base_rep:?}");
+
+    // 2. Perturbed runs catch all four hidden concurrency races and replay
+    //    bit-for-bit identically under CompareMachine::Every.
+    for (idx, mode) in ["futex-postwake", "futex-order", "epoll-order", "uffd-race"]
+        .into_iter()
+        .enumerate()
+    {
+        let mode_home = Home::at(tmp.dir.join(format!("home-{mode}"))).expect("create mode home");
+        let spec = make_spec(&format!("sched-fuzz-{mode}"), mode, 500_000);
+        let opts = ClusterRunOptions {
+            seed: 42 + idx as u64,
+            schedule: 1,
+            epoch: Some(1_700_000_000),
+            cpu,
+            clock: ClockSource::Exits,
+            keyframes: Keyframes::Take,
+            echo: false,
+            wall_timeout: Some(std::time::Duration::from_secs(60)),
+            ..ClusterRunOptions::default()
+        };
+        let prep = prepare_cluster(
+            &mode_home,
+            &guest,
+            &spec,
+            &tmp.dir,
+            &format!("sched-fuzz-{mode}.json"),
+            &opts,
+        )
+        .expect("prepare perturbed run");
+        let run = ClusterRun::record(
+            &mode_home,
+            &prep,
+            Keyframes::Take,
+            false,
+            opts.wall_timeout,
+        )
+        .unwrap_or_else(|e| panic!("record perturbed {mode} failed: {e:#}"));
+        assert!(
+            !run.manifest.verdict.passed(),
+            "expected sched_fuzz_ppm=500000 to catch {mode} race, got verdict {:?}",
+            run.manifest.verdict
+        );
+        let rep = run
+            .replay(&mode_home, CompareMachine::Every)
+            .unwrap_or_else(|e| panic!("replay perturbed {mode} failed: {e:#}"));
+        assert!(
+            rep.identical,
+            "perturbed {mode} replay diverged under CompareMachine::Every: {rep:?}"
+        );
+        assert!(
+            rep.keyframes_compared >= 1,
+            "expected >= 1 keyframe compared in perturbed {mode} replay"
+        );
+    }
 }

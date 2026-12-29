@@ -865,6 +865,18 @@ impl Machine {
         self.dev.schedule = schedule;
     }
 
+    /// Updates guest kernel scheduler perturbation seed and rate directly in
+    /// `falsim_shared` with zero extra VM exits.
+    pub fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
+        self.dev.set_sched_fuzz(seed, ppm)
+    }
+
+    /// Returns cumulative guest scheduler perturbation events recorded in
+    /// `falsim_shared.sched_fuzz_events` (0 when inactive).
+    pub fn sched_fuzz_events(&self) -> Result<u64> {
+        self.dev.sched_fuzz_events()
+    }
+
     /// Detaches the host `VirtualDisk` backing handle while preserving the
     /// guest-visible `virtio-blk` device state so a parked pre-mount template
     /// never retains a stale disk handle across restores or crashes.
@@ -1035,6 +1047,16 @@ impl Machine {
         }
         if let Some(shared) = self.dev.shared {
             self.dev.ram_write(shared + crate::pv::SHARED_RESEED, seed)?;
+            if self.dev.sched_fuzz {
+                let fuzz_seed = crate::pv::derive_sched_fuzz_seed_from_bytes(
+                    seed,
+                    self.dev.schedule.seed,
+                );
+                self.dev.ram_write(
+                    shared + crate::pv::SHARED_SCHED_FUZZ_SEED,
+                    &fuzz_seed.to_le_bytes(),
+                )?;
+            }
             let _ = self.inject(crate::pv::PENDING_RESEED)?;
         }
         Ok(())

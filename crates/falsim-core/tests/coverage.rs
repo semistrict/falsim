@@ -93,6 +93,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
         stop_when: Some("driver".into()),
         max_virtual_ms: Some(10_000),
         slice_us: None,
+        sched_fuzz_ppm: 0,
         packages: Vec::new(),
         network: NetworkSpecFile {
             subnet: Some("10.0.0.0/24".into()),
@@ -1463,6 +1464,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         quiesce_ms: 0,
         edge_pause_ppm: 0,
         edge_pause_adaptive: false,
+        sched_fuzz_ppm: 0,
         root_ns: 10_000_000,
         seed: 1,
         epoch: manifest.epoch,

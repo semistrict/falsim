@@ -47,6 +47,10 @@ pub struct ClusterSpecFile {
     /// Virtual-time slice per node turn in microseconds (default 50 µs).
     #[serde(default)]
     pub slice_us: Option<u64>,
+    /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
+    /// in parts per million (`0..=1_000_000`, `0` disables).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub sched_fuzz_ppm: u32,
     /// Cluster-wide default Nix installables or `/nix/store/...` paths mounted
     /// at `/nix/store` on every node (merged with each node's `packages`).
     #[serde(default)]

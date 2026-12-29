@@ -280,6 +280,7 @@ fn config(spec_name: &str, spec_path: &str, opts: &ExploreSpecOptions) -> Value 
             EdgePauseMode::Uniform => "uniform",
             EdgePauseMode::Adaptive => "adaptive",
         },
+        "schedFuzzPpm": opts.sched_fuzz_ppm,
         "strictProperties": opts.strict_properties,
         "all": opts.run_all,
         "maxFailureGroups": opts.max_failure_groups,
