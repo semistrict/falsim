@@ -176,10 +176,40 @@ fn node_coverage(c: &Cluster) -> Coverage {
         .expect("node 1 has a coverage region")
 }
 
+/// Reads `falsim_shared.trace_flags` from node 0's guest RAM via a full
+/// keyframe so tests can branch on negotiated guest capabilities independently
+/// of observed VM-exit counts.
+fn node_trace_flags(c: &mut Cluster, home: &Home) -> u32 {
+    let mut store = falsim_store::Store::open(&home.store()).expect("open page store");
+    let mut pages = falsim_core::keyframes::StorePages(&mut store);
+    let ckf = c
+        .keyframe(&mut pages, None, &[None])
+        .expect("capture post-run keyframe");
+    let kf = ckf.nodes[0].keyframe.as_ref().expect("node 0 keyframe");
+    let shared_gpa = kf.shared_gpa().expect("node 0 completed PORT_SETUP");
+    let page_idx = ((shared_gpa - falsim_vmm::layout::RAM_BASE)
+        / (falsim_vmm::layout::PAGE_SIZE as u64)) as u32;
+    let page_off = ((shared_gpa - falsim_vmm::layout::RAM_BASE)
+        % (falsim_vmm::layout::PAGE_SIZE as u64)) as usize;
+    let mut page_bytes = vec![0u8; falsim_vmm::layout::PAGE_SIZE];
+    if let Some(&(_, hash)) = kf.pages.iter().find(|&&(p, _)| p == page_idx)
+        && hash != falsim_vmm::snapshot::ZERO_PAGE
+    {
+        store.get(&hash, &mut page_bytes).expect("read shared page");
+    }
+    let at = page_off + (falsim_vmm::pv::SHARED_TRACE_FLAGS as usize);
+    u32::from_le_bytes(
+        page_bytes[at..at + 4]
+            .try_into()
+            .expect("4-byte trace_flags"),
+    )
+}
+
 /// A probe is a store, not an exit: a hundred thousand of them make exactly
-/// the steps one makes, and every one is counted. Opening `/dev/falsim-cov`
-/// is buffered when `TRACE_FLAG_BUFFER_EVENTS` is active (zero extra exits)
-/// or costs a file-open exit on legacy kernels.
+/// the steps one makes, and every one is counted. When the guest negotiates
+/// `TRACE_FLAG_BUFFER_EVENTS`, even the first open of `/dev/falsim-cov` is
+/// buffered with zero extra exits (so probed matches plain step-for-step);
+/// legacy unbuffered guests still pay that file-open exit.
 #[test]
 fn probes_make_no_exits_and_are_all_counted() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
@@ -203,13 +233,18 @@ fn probes_make_no_exits_and_are_all_counted() {
 
     assert_eq!(probed_out.nodes[0].steps, once_out.nodes[0].steps);
     assert_eq!(probed_out.cluster_ns, once_out.cluster_ns);
-    assert!(
-        probed_out.nodes[0].steps >= plain_out.nodes[0].steps
-            && probed_out.nodes[0].steps <= plain_out.nodes[0].steps + 2,
-        "probed steps ({}) should match plain ({}) within buffered/unbuffered open cost",
-        probed_out.nodes[0].steps,
-        plain_out.nodes[0].steps
-    );
+    let trace_flags = node_trace_flags(&mut probed, &home);
+    if trace_flags & falsim_vmm::pv::TRACE_FLAG_BUFFER_EVENTS != 0 {
+        assert_eq!(
+            probed_out.nodes[0].steps, plain_out.nodes[0].steps,
+            "with TRACE_FLAG_BUFFER_EVENTS negotiated ({trace_flags:#x}), opening /dev/falsim-cov must add zero exits"
+        );
+    } else {
+        assert!(
+            probed_out.nodes[0].steps > plain_out.nodes[0].steps,
+            "without TRACE_FLAG_BUFFER_EVENTS ({trace_flags:#x}), opening /dev/falsim-cov must pay the file-open exit"
+        );
+    }
 
     let cov = node_coverage(&probed);
     assert_eq!(
