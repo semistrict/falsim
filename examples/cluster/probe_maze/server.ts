@@ -1,5 +1,5 @@
 /**
- * Replica for `examples/cluster/probe_maze.ts`: answers each UDP request after
+ * Replica for `examples/cluster/probeMaze.ts`: answers each UDP request after
  * a delay drawn from the guest kernel's RNG (reseeded on every branch), so
  * which of the two replicas answers first is a fresh race in every branch.
  */

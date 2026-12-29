@@ -11,25 +11,25 @@ FoundationDB 8.0.1 binaries on first run (requires Docker or OrbStack):
 
 ```bash
 # Default: reproduce FDB commit eb5639a90e (PR #13912 / #14050) stale-peer leak
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario stale-peer
+npx falsim run examples/cluster/foundationdbSim.ts --scenario stale-peer
 
 # Reproduce FDB commit f8e1e90a40 (PR #14196) empty \xff/globalConfig/v crash
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario globalconfig-crash
+npx falsim run examples/cluster/foundationdbSim.ts --scenario globalconfig-crash
 
 # Reproduce FDB commit 1915da14fc (PR #14328) stale coordinator DNS hang
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario stale-coordinator-dns
+npx falsim run examples/cluster/foundationdbSim.ts --scenario stale-coordinator-dns
 
 # Reproduce FDB commit 446079cc6a (PR #13248) TLog peek timeout under clogging
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario peek-timeout-clog
+npx falsim run examples/cluster/foundationdbSim.ts --scenario peek-timeout-clog
 
 # Reproduce FDB commit be737227dc invalid --trusted-subnet CIDR prefix bypass
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario subnet-prefix-bypass
+npx falsim run examples/cluster/foundationdbSim.ts --scenario subnet-prefix-bypass
 
 # Multi-AZ fault injection (clogging, pause/resume, clock step, same-IP TLog crash+restart)
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario reboot-chaos
+npx falsim run examples/cluster/foundationdbSim.ts --scenario reboot-chaos
 
 # Run all six scenarios and verify deterministic bit-for-bit replay
-npx falsim run examples/cluster/foundationdb_sim.ts --scenario all --replay
+npx falsim run examples/cluster/foundationdbSim.ts --scenario all --replay
 ```
 
 ## Scenarios
@@ -73,5 +73,5 @@ pause/resume, dynamic clock faults, quiet/settle nemesis, fault-domain locality,
 and `BUGGIFY` + `CODE_PROBE`, plain stores into `/dev/falsim-cov`) using only Python:
 
 ```bash
-npx falsim run examples/cluster/fdb_sim_primitives.ts
+npx falsim run examples/cluster/fdbSimPrimitives.ts
 ```

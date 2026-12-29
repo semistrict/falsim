@@ -9,7 +9,7 @@
  *   6. Two-stage `BUGGIFY` & `CODE_PROBE` via `/dev/falsim-cov` + `replay`
  *
  * Run with:
- *   npx falsim run examples/cluster/fdb_sim_primitives.ts
+ *   npx falsim run examples/cluster/fdbSimPrimitives.ts
  */
 
 import assert from "node:assert/strict";

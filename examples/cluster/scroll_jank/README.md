@@ -42,7 +42,7 @@ multi-arch Playwright and Wayland browser Dockerfile (works on Linux KVM and
 macOS Apple Silicon HVF with no Nix or manual EROFS builds):
 
 ```sh
-npx falsim run examples/cluster/scroll_jank_video.ts
+npx falsim run examples/cluster/scrollJankVideo.ts
 ```
 
 Useful flags:

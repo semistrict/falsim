@@ -3,7 +3,7 @@
  * gRPC `Tunnel` bidirectional streams (HTTP + interactive TCP/SSH mock).
  *
  * Run with:
- *   npx falsim run examples/cluster/inspect_tcp_ssh.ts
+ *   npx falsim run examples/cluster/inspectTcpSsh.ts
  */
 
 import assert from "node:assert/strict";

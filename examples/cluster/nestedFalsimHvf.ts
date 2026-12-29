@@ -5,7 +5,7 @@
  * Run with:
  *   FALSIM_KERNEL=target/arm64-guest/Image-nested \
  *   FALSIM_INITRD=target/arm64-guest/initrd \
- *   npx falsim run examples/cluster/nested_falsim_hvf.ts
+ *   npx falsim run examples/cluster/nestedFalsimHvf.ts
  */
 
 import assert from "node:assert/strict";

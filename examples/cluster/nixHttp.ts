@@ -2,7 +2,7 @@
  * Multi-node workload running real Nix packages (`nixpkgs#python3`, `nixpkgs#curl`).
  *
  * Requires `nix` on PATH. Run with:
- *   npx falsim run examples/cluster/nix_http.ts
+ *   npx falsim run examples/cluster/nixHttp.ts
  */
 
 import assert from "node:assert/strict";

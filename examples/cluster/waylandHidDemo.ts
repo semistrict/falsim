@@ -4,7 +4,7 @@
  * keyboard) loaded from `wayland_hid/compose.yaml` via typed codegen.
  *
  * Run with:
- *   npx falsim run examples/cluster/wayland_hid_demo.ts
+ *   npx falsim run examples/cluster/waylandHidDemo.ts
  */
 
 import assert from "node:assert/strict";

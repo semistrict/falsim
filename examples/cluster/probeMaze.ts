@@ -3,9 +3,9 @@
  * exploration modes. Loaded from `probe_maze/compose.yaml` via typed codegen.
  *
  * Run with:
- *   npx falsim explore examples/cluster/probe_maze.ts --mode guided --branches 2000
- *   npx falsim explore examples/cluster/probe_maze.ts --mode flat --branches 2000
- *   npx falsim run examples/cluster/probe_maze.ts --write-spec /tmp/probe_maze.json
+ *   npx falsim explore examples/cluster/probeMaze.ts --mode guided --branches 2000
+ *   npx falsim explore examples/cluster/probeMaze.ts --mode flat --branches 2000
+ *   npx falsim run examples/cluster/probeMaze.ts --write-spec /tmp/probe_maze.json
  */
 
 import { defineWorkload } from "falsim";

@@ -1,5 +1,5 @@
 /**
- * In-guest workload for `examples/cluster/fdb_sim_primitives.ts`.
+ * In-guest workload for `examples/cluster/fdbSimPrimitives.ts`.
  *
  * Exercises fault-domain metadata (`meta`), clogged UDP burst delivery, vCPU
  * pause/resume and dynamic monotonic clock stepping via `http://falsim`, and

@@ -3,7 +3,7 @@
  * test loaded from `cassandra_accord/compose.yaml` via typed codegen.
  *
  * Run with:
- *   npx falsim run examples/cluster/cassandra_accord.ts
+ *   npx falsim run examples/cluster/cassandraAccord.ts
  */
 
 import assert from "node:assert/strict";

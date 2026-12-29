@@ -5,8 +5,8 @@
  * Requires `nix` on PATH to build `.#quorum` or `.#quorum-plain`.
  *
  * Run with:
- *   npx falsim explore examples/cluster/quorum_explore.ts --bug lease --mode guided --time-budget-s 300
- *   npx falsim run examples/cluster/quorum_explore.ts --bug lease --write-spec /tmp/quorum.json
+ *   npx falsim explore examples/cluster/quorumExplore.ts --bug lease --mode guided --time-budget-s 300
+ *   npx falsim run examples/cluster/quorumExplore.ts --bug lease --write-spec /tmp/quorum.json
  */
 
 import { execFileSync } from "node:child_process";

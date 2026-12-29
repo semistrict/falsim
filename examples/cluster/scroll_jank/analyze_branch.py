@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI wrapper around video_metrics.py invoked by scroll_jank_video.ts."""
+"""CLI wrapper around video_metrics.py invoked by scrollJankVideo.ts."""
 
 from __future__ import annotations
 

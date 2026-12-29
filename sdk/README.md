@@ -355,8 +355,8 @@ directly via the CLI:
 npx falsim codegen examples/cluster/umami_playwright/compose.yaml
 
 # Run a declarative TypeScript workload
-npx falsim run examples/cluster/umami_playwright.ts
+npx falsim run examples/cluster/umamiPlaywright.ts
 
 # Run coverage-guided exploration on a declarative workload
-npx falsim explore examples/cluster/probe_maze.ts --mode guided --branches 2000
+npx falsim explore examples/cluster/probeMaze.ts --mode guided --branches 2000
 ```

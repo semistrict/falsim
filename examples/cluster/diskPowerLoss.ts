@@ -3,7 +3,7 @@
  * demonstration using the declarative TypeScript workload API.
  *
  * Run with:
- *   npx falsim run examples/cluster/disk_power_loss.ts
+ *   npx falsim run examples/cluster/diskPowerLoss.ts
  */
 
 import assert from "node:assert/strict";

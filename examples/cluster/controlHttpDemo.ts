@@ -4,7 +4,7 @@
  * codegen (`control_http/compose.d.yaml.ts`).
  *
  * Run with:
- *   npx falsim run examples/cluster/control_http_demo.ts
+ *   npx falsim run examples/cluster/controlHttpDemo.ts
  */
 
 import assert from "node:assert/strict";

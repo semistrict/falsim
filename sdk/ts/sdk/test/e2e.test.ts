@@ -10,7 +10,7 @@ import { Cluster, defineWorkload, executeWorkload, readRelativeFile } from "../d
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..", "..", "..");
 const GUEST_DIST_DIR = path.join(REPO_ROOT, "sdk", "ts", "guest", "dist");
-const GUEST_SCRIPT = path.join(THIS_DIR, "fixtures", "ts_guest.mjs");
+const GUEST_SCRIPT = path.join(THIS_DIR, "fixtures", "tsGuest.mjs");
 
 function findLiveFalsimEnv(): {
   bin: string;
@@ -48,7 +48,7 @@ function findLiveFalsimEnv(): {
 function collectGuestSdkFiles(): Record<string, string> {
   const files: Record<string, string> = {
     "/build/package.json": JSON.stringify({ type: "module" }),
-    "/build/ts_guest.mjs": fs.readFileSync(GUEST_SCRIPT, "utf8"),
+    "/build/tsGuest.mjs": fs.readFileSync(GUEST_SCRIPT, "utf8"),
   };
   for (const name of fs.readdirSync(GUEST_DIST_DIR)) {
     if (name.endsWith(".js")) {
@@ -87,7 +87,7 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
           buggify: true,
           keyframes: true,
           image: "node:22-alpine",
-          command: ["node", "/build/ts_guest.mjs"],
+          command: ["node", "/build/tsGuest.mjs"],
           files: collectGuestSdkFiles(),
 
           async run({ sim, node }) {

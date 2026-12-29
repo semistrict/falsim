@@ -2,7 +2,7 @@
  * Reactive 3-node distributed TCP workload driven by the TypeScript Falsim SDK.
  *
  * Run with:
- *   npx falsim run examples/cluster/ping_pong.ts
+ *   npx falsim run examples/cluster/pingPong.ts
  */
 
 import assert from "node:assert/strict";

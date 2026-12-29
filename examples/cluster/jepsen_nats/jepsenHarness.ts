@@ -1,21 +1,13 @@
 /**
- * Run real Jepsen (`jepsen 0.3.10` + `jepsen-io/nats`) against unmodified
- * NATS 2.12.1 inside a deterministic Falsim cluster loaded from
- * `jepsen_nats/compose.yaml` via typed codegen.
- *
- * Run with:
- *   npx falsim run examples/cluster/jepsen_nats.ts --scenario healthy
- *   npx falsim run examples/cluster/jepsen_nats.ts --scenario crash-loss
- *   npx falsim run examples/cluster/jepsen_nats.ts --scenario ab --replay
- *   npx falsim run examples/cluster/jepsen_nats.ts --scenario chaos
- *   npx falsim run examples/cluster/jepsen_nats.ts --scenario all --replay
+ * Supporting Jepsen fault dispatcher and scenario runner for
+ * `examples/cluster/jepsenNats.ts`.
  */
 
 import assert from "node:assert/strict";
-import { Cluster, defineWorkload } from "falsim";
-import compose, { type ServiceName } from "./jepsen_nats/compose.yaml";
+import { Cluster } from "falsim";
+import compose, { type ServiceName } from "./compose.yaml";
 
-interface JepsenFaultCmd {
+export interface JepsenFaultCmd {
   op: string;
   src?: ServiceName;
   dst?: ServiceName;
@@ -29,7 +21,21 @@ interface JepsenFaultCmd {
   drift_ppm?: number;
 }
 
-async function applyFault(
+export interface JepsenScenarioOptions {
+  label: string;
+  nemesis: string;
+  dbTargets?: string;
+  timeLimit?: number;
+  finalTimeLimit?: number;
+  rate?: number;
+  nemesisInterval?: number;
+  syncInterval?: string;
+  diskMib?: number;
+  expectValid: boolean;
+  verifyReplay: boolean;
+}
+
+export async function applyJepsenFault(
   sim: Cluster<ServiceName>,
   cmd: JepsenFaultCmd,
   crashed: Set<ServiceName>,
@@ -110,19 +116,7 @@ async function applyFault(
   return `ok:${op}`;
 }
 
-async function runJepsenScenario(opts: {
-  label: string;
-  nemesis: string;
-  dbTargets?: string;
-  timeLimit?: number;
-  finalTimeLimit?: number;
-  rate?: number;
-  nemesisInterval?: number;
-  syncInterval?: string;
-  diskMib?: number;
-  expectValid: boolean;
-  verifyReplay: boolean;
-}) {
+export async function runJepsenScenario(opts: JepsenScenarioOptions) {
   const syncInterval = opts.syncInterval ?? "2m";
   const diskMib = opts.diskMib ?? 64;
   const jepsenCmd = [
@@ -176,7 +170,7 @@ async function runJepsenScenario(opts: {
     assert.ok(sig);
     if (sig.name === "jepsen-fault") {
       const cmd = sig.json<JepsenFaultCmd>();
-      const reply = await applyFault(sim, cmd, crashedNodes, pausedNodes);
+      const reply = await applyJepsenFault(sim, cmd, crashedNodes, pausedNodes);
       if (!reply.startsWith("noop:")) {
         faultsApplied.push({ at_ms: Number(sig.ms.toFixed(1)), ...cmd });
       }
@@ -237,70 +231,3 @@ async function runJepsenScenario(opts: {
     replay: replayOk,
   };
 }
-
-export default defineWorkload({
-  name: "jepsen-nats",
-
-  async run({ args }) {
-    const scenario = args.scenario ?? "ab";
-    const syncInterval =
-      typeof args.flags["sync-interval"] === "string" ? args.flags["sync-interval"] : "2m";
-    const verifyReplay = Boolean(args.flags.replay);
-
-    const summary: Record<string, unknown> = {};
-    if (scenario === "healthy" || scenario === "all") {
-      summary.healthy = await runJepsenScenario({
-        label: "healthy",
-        nemesis: "none",
-        timeLimit: 10,
-        finalTimeLimit: 8,
-        syncInterval,
-        expectValid: true,
-        verifyReplay,
-      });
-    }
-    if (scenario === "crash-loss" || scenario === "ab" || scenario === "all") {
-      summary["crash-loss-2m"] = await runJepsenScenario({
-        label: "sync-2m",
-        nemesis: "kill",
-        dbTargets: "all",
-        timeLimit: 16,
-        finalTimeLimit: 12,
-        nemesisInterval: 4,
-        syncInterval: scenario === "crash-loss" ? syncInterval : "2m",
-        expectValid: scenario === "crash-loss" && syncInterval === "always",
-        verifyReplay,
-      });
-    }
-    if (scenario === "ab" || scenario === "all") {
-      summary["crash-safe-always"] = await runJepsenScenario({
-        label: "sync-always",
-        nemesis: "kill",
-        dbTargets: "all",
-        timeLimit: 16,
-        finalTimeLimit: 12,
-        nemesisInterval: 4,
-        syncInterval: "always",
-        expectValid: true,
-        verifyReplay,
-      });
-    }
-    if (scenario === "chaos" || scenario === "all") {
-      summary.chaos = await runJepsenScenario({
-        label: "chaos",
-        nemesis: "partition,pause,clock,kill",
-        dbTargets: "one,majority,all",
-        timeLimit: 22,
-        finalTimeLimit: 12,
-        nemesisInterval: 3,
-        syncInterval,
-        expectValid: false,
-        verifyReplay,
-      });
-    }
-
-    console.log("\n=== SUMMARY ===");
-    console.log(JSON.stringify(summary, null, 2));
-    return summary;
-  },
-});

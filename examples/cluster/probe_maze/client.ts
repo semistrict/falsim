@@ -1,5 +1,5 @@
 /**
- * Client for `examples/cluster/probe_maze.ts`.
+ * Client for `examples/cluster/probeMaze.ts`.
  *
  * Each round it asks both replicas at once and notes which answered first. The
  * planted bug: if replica 2 wins `DEPTH` rounds in a row, the client exits 1.

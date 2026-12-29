@@ -3,7 +3,7 @@
  * CDP on a read-only in-memory fork backed by gRPC `Tunnel` (`localProxy`).
  *
  * Run with:
- *   npx falsim run examples/cluster/inspect_cdp_playwright.ts <cluster_id> --at-ms 5500
+ *   npx falsim run examples/cluster/inspectCdpPlaywright.ts <cluster_id> --at-ms 5500
  */
 
 import assert from "node:assert/strict";
@@ -38,7 +38,7 @@ export default defineWorkload({
     const clusterId = args.positionals[0];
     if (!clusterId) {
       throw new Error(
-        "usage: npx falsim run examples/cluster/inspect_cdp_playwright.ts <cluster_id> [--at-ms 5500] [--cdp-port 9222]",
+        "usage: npx falsim run examples/cluster/inspectCdpPlaywright.ts <cluster_id> [--at-ms 5500] [--cdp-port 9222]",
       );
     }
     const atMs =

@@ -74,6 +74,7 @@ services:
       - /build/driver.ts
     volumes:
       - ./driver.ts:/build/driver.ts:ro
+      - ./cql.ts:/build/cql.ts:ro
       - ../../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
       - ../../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
       - ../../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro

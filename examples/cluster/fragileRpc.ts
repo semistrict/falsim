@@ -2,7 +2,7 @@
  * Flaky 2-node RPC workload for `falsim cluster check --nemesis`.
  *
  * Run with:
- *   npx falsim run examples/cluster/fragile_rpc.ts
+ *   npx falsim run examples/cluster/fragileRpc.ts
  */
 
 import assert from "node:assert/strict";
