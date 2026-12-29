@@ -41,8 +41,17 @@ struct ebpf_cov_cfg {
 	uint32_t point_on_hit;
 	uint32_t clear_state_on_hit;
 	uint32_t race_mode;
+	uint32_t name_limit_mode;
 	uint32_t sync_hits;
 	uint32_t raw_tp_hits;
+	uint32_t point_hits;
+	int32_t point_ret;
+	int32_t long_ok_ret;
+	int32_t long_over_ret;
+	int32_t long_max_over_ret;
+	char name_256[256];
+	char name_257[257];
+	char pad[3];
 };
 
 static int sys_bpf(enum bpf_cmd cmd, union bpf_attr *attr, unsigned int size)
@@ -457,11 +466,18 @@ int main(int argc, char **argv)
 	else if (strcmp(mode, "fail_buf") == 0)
 		cfg->fail_buf_on_hit = 1;
 	else if (strcmp(mode, "point") == 0)
-		cfg->point_on_hit = 2;
+		cfg->point_on_hit = 1;
 	else if (strcmp(mode, "clear_state") == 0)
 		cfg->clear_state_on_hit = 3;
 	else if (strcmp(mode, "concurrent_race") == 0)
 		cfg->race_mode = 1;
+	else if (strcmp(mode, "name_limit") == 0) {
+		cfg->name_limit_mode = 1;
+		memset(cfg->name_256, 'a', 255);
+		cfg->name_256[255] = '1';
+		memcpy(cfg->name_257, cfg->name_256, 256);
+		cfg->name_257[256] = 'X';
+	}
 
 	union bpf_attr attr;
 	uint32_t key = 0;
@@ -539,14 +555,33 @@ int main(int argc, char **argv)
 			sync();
 	}
 
+	int rc = 0;
+
 	memset(&attr, 0, sizeof(attr));
 	attr.map_fd = (uint32_t)data_map_fd;
 	attr.key = (uint64_t)(uintptr_t)&key;
 	attr.value = (uint64_t)(uintptr_t)data_buf;
 	if (sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)) == 0) {
-		printf("ebpf_done mode=%s sync_hits=%u raw_tp_hits=%u\n",
-		       mode, cfg->sync_hits, cfg->raw_tp_hits);
+		printf("ebpf_done mode=%s sync_hits=%u raw_tp_hits=%u point_hits=%u point_ret=%d long_ok=%d long_over=%d long_max_over=%d\n",
+		       mode, cfg->sync_hits, cfg->raw_tp_hits, cfg->point_hits,
+		       cfg->point_ret, cfg->long_ok_ret, cfg->long_over_ret,
+		       cfg->long_max_over_ret);
 		fflush(stdout);
+		if (strcmp(mode, "point") == 0 &&
+		    (cfg->point_hits != 3 || cfg->point_ret != 0)) {
+			fprintf(stderr, "point mode check failed: hits=%u ret=%d\n",
+				cfg->point_hits, cfg->point_ret);
+			rc = 20;
+		}
+		if (strcmp(mode, "name_limit") == 0 &&
+		    (cfg->long_ok_ret != 0 ||
+		     cfg->long_over_ret != -ENAMETOOLONG ||
+		     cfg->long_max_over_ret != -ENAMETOOLONG)) {
+			fprintf(stderr, "name_limit check failed: ok=%d over=%d max_over=%d\n",
+				cfg->long_ok_ret, cfg->long_over_ret,
+				cfg->long_max_over_ret);
+			rc = 21;
+		}
 	}
 
 	close(raw_tp_link);
@@ -558,5 +593,5 @@ int main(int argc, char **argv)
 	free(data_buf);
 	free(elf);
 	free(vmlinux_btf);
-	return 0;
+	return rc;
 }

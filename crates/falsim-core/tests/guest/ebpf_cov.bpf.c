@@ -23,8 +23,17 @@ struct ebpf_cov_cfg {
 	unsigned int point_on_hit;
 	unsigned int clear_state_on_hit;
 	unsigned int race_mode;
+	unsigned int name_limit_mode;
 	unsigned int sync_hits;
 	unsigned int raw_tp_hits;
+	unsigned int point_hits;
+	int point_ret;
+	int long_ok_ret;
+	int long_over_ret;
+	int long_max_over_ret;
+	char name_256[256];
+	char name_257[257];
+	char pad[3];
 };
 
 /* Non-zero initializer guarantees placement in .data rather than .bss. */
@@ -70,8 +79,22 @@ int on_ksys_sync(unsigned long long *ctx)
 	if (cfg.race_mode)
 		bpf_falsim_probe("ebpf_shared_race");
 
-	if (cfg.point_on_hit && n == cfg.point_on_hit)
-		bpf_falsim_point();
+	if (cfg.name_limit_mode && n == 1) {
+		cfg.long_ok_ret = bpf_falsim_probe_buf(
+			(const char *)cfg.name_256, sizeof(cfg.name_256));
+		cfg.long_over_ret = bpf_falsim_probe_buf(
+			(const char *)cfg.name_257, sizeof(cfg.name_257));
+		cfg.long_max_over_ret = bpf_falsim_probe_max_buf(
+			(const char *)cfg.name_257, sizeof(cfg.name_257), 999ULL);
+	}
+
+	if (cfg.point_on_hit) {
+		int pr = bpf_falsim_point();
+
+		cfg.point_hits = cfg.point_hits + 1;
+		if (pr != 0)
+			cfg.point_ret = pr;
+	}
 
 	if (cfg.fail_on_hit && n == cfg.fail_on_hit)
 		bpf_falsim_fail("ebpf_sync_invariant", "sync threshold exceeded");

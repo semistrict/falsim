@@ -99,18 +99,27 @@ the `__ksym` kfuncs:
 
 - `bpf_falsim_probe(name)` / `bpf_falsim_probe_buf(buf, len)`: record a named
   probe hit in `/dev/falsim-cov` with zero VM exits, feeding directly into
-  guided exploration and `trigger_probes`.
+  guided exploration and `trigger_probes`. Names longer than
+  `FALSIM_BPF_NAME_MAX` (256 bytes) return `-ENAMETOOLONG` rather than
+  truncating.
 - `bpf_falsim_probe_max(name, val)` / `bpf_falsim_probe_max_buf(buf, len, val)`:
   record a continuous maximum `u64` progress value with zero VM exits.
 - `bpf_falsim_state_set(slot, val)` / `bpf_falsim_state_clear(slot)`: update
   a semantic state slot (`0..31`) in `/dev/falsim-cov` with zero VM exits so
   kernel and KVM states pair automatically with userspace `StateScope` slots.
 - `bpf_falsim_fail(id, msg)` / `bpf_falsim_fail_buf(id, buf, len)`: emit a
-  synchronous `always fail <id> <msg>` mark so exploration and `falsim check`
-  fail the branch immediately on kernel-detected invariant violations.
+  synchronous `always fail <id> <msg>` mark on a dedicated mark buffer so
+  exploration and `falsim check` fail the branch immediately on kernel-detected
+  invariant violations.
 - `bpf_falsim_point()`: take a synchronous zero-trace-record schedule point
   exit (matching userspace `falsim_point()`) for mid-syscall preemption or
   fault injection at rare kernel-internal windows.
+
+All `/dev/falsim-cov` kfuncs use lockless hardware atomics matching the C,
+Rust, Go, and `libvoidstar` userspace SDKs. Pure-Python `falsim.guest`
+(`sdk/python/falsim/cov.py`) uses non-atomic read-modify-write for probes and
+events, so avoid firing BPF probe kfuncs from uprobes inside Python's `cov.py`
+helpers (disjoint semantic state slots remain safe even alongside Python).
 
 To avoid per-branch BPF load and JIT overhead during `falsim cluster explore`,
 compile the `.bpf.o` ahead of time (`clang -O2 -g -target bpf`) and load and

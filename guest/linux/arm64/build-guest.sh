@@ -32,6 +32,10 @@ cp "$REPO_ROOT/guest/linux/falsim_bpf.c" "$LINUX_SRC/arch/arm64/kernel/falsim_bp
 cp "$REPO_ROOT/guest/linux/arm64/falsim.c" "$LINUX_SRC/arch/arm64/kernel/falsim.c"
 
 echo "=== 2. Configuring & building ARM64 Linux $LINUX_VERSION Image ==="
+if ! command -v pahole >/dev/null 2>&1; then
+  echo "error: pahole (>= 1.22) is required to build ARM64 guest kernel with CONFIG_DEBUG_INFO_BTF=y" >&2
+  exit 1
+fi
 cd "$LINUX_SRC"
 export KBUILD_BUILD_USER=falsim
 export KBUILD_BUILD_HOST=falsim
@@ -41,9 +45,22 @@ if [ ! -f .config ] || ! grep -qxF "CONFIG_FALSIM_GUEST=y" .config || ! grep -qx
   scripts/kconfig/merge_config.sh -m .config "$REPO_ROOT/guest/linux/config-arm64"
   make olddefconfig
 fi
-grep -qxF "CONFIG_FALSIM_GUEST=y" .config
-grep -qxF "CONFIG_OF_PMEM=y" .config
-grep -qxF "CONFIG_EVENT_TRACING=y" .config
+for sym in \
+  CONFIG_FALSIM_GUEST=y \
+  CONFIG_OF_PMEM=y \
+  CONFIG_EVENT_TRACING=y \
+  CONFIG_BPF_SYSCALL=y \
+  CONFIG_BPF_JIT=y \
+  CONFIG_DEBUG_INFO_BTF=y \
+  CONFIG_BPF_EVENTS=y \
+  CONFIG_KPROBES=y \
+  CONFIG_FUNCTION_TRACER=y \
+  CONFIG_DYNAMIC_FTRACE=y; do
+  if ! grep -qxF "$sym" .config; then
+    echo "error: ARM64 kernel .config missing required $sym (check pahole >= 1.22 and toolchain)" >&2
+    exit 1
+  fi
+done
 make -j"$(nproc)" Image
 cp arch/arm64/boot/Image "$OUT_DIR/Image"
 cp System.map "$OUT_DIR/System.map"

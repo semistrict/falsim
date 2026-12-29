@@ -250,9 +250,11 @@ static notrace int falsim_cov_record_probe(const char *name, size_t max_len)
 		return -ENODEV;
 	if (!name || !max_len)
 		return -EINVAL;
-	len = strnlen(name, min_t(size_t, max_len, FALSIM_BPF_NAME_MAX));
+	len = strnlen(name, min_t(size_t, max_len, FALSIM_BPF_NAME_MAX + 1));
 	if (!len)
 		return -EINVAL;
+	if (len > FALSIM_BPF_NAME_MAX)
+		return -ENAMETOOLONG;
 
 	hash = falsim_cov_hash(name, len);
 	e = falsim_cov_site(cov, hash, name, len, FALSIM_KIND_PROBE);
@@ -272,42 +274,50 @@ static notrace int falsim_cov_record_probe_max(const char *name, size_t max_len,
 {
 	u8 *cov = READ_ONCE(falsim_cov_base);
 	size_t len;
-	u64 hash, cur;
+	u64 hash, cur, now, ts;
 	u8 *e;
 	u64 *hits;
+	u64 *calls;
 
 	if (!cov)
 		return -ENODEV;
 	if (!name || !max_len)
 		return -EINVAL;
-	len = strnlen(name, min_t(size_t, max_len, FALSIM_BPF_NAME_MAX));
+	len = strnlen(name, min_t(size_t, max_len, FALSIM_BPF_NAME_MAX + 1));
 	if (!len)
 		return -EINVAL;
+	if (len > FALSIM_BPF_NAME_MAX)
+		return -ENAMETOOLONG;
 
 	hash = falsim_cov_max_hash(name, len);
 	e = falsim_cov_site(cov, hash, name, len, FALSIM_KIND_MAX);
 	if (!e)
 		return -ENOSPC;
 
+	now = READ_ONCE(*(const u64 *)(cov + FALSIM_COV_HDR_NOW_NS));
 	hits = (u64 *)(e + FALSIM_SITE_HITS);
+	calls = (u64 *)(e + FALSIM_SITE_CALLS);
 	cur = READ_ONCE(*hits);
 	while (val > cur) {
 		if (try_cmpxchg(hits, &cur, val)) {
-			u64 now = READ_ONCE(*(const u64 *)(cov + FALSIM_COV_HDR_NOW_NS));
-
-			WRITE_ONCE(*(u64 *)(e + FALSIM_SITE_CALLS), now);
+			/*
+			 * Advance SITE_CALLS monotonically so an earlier winner
+			 * resuming after a higher peak never regresses the peak
+			 * timestamp backward.
+			 */
+			ts = READ_ONCE(*calls);
+			while (now > ts && !try_cmpxchg(calls, &ts, now))
+				;
 			smp_store_release((u8 *)(e + FALSIM_SITE_STATE), (u8)1);
 			return 0;
 		}
 	}
 	if (cur == 0 && smp_load_acquire((u8 *)(e + FALSIM_SITE_STATE)) == 0) {
-		u8 zero = 0;
-
-		if (try_cmpxchg((u8 *)(e + FALSIM_SITE_STATE), &zero, (u8)1)) {
-			u64 now = READ_ONCE(*(const u64 *)(cov + FALSIM_COV_HDR_NOW_NS));
-
-			WRITE_ONCE(*(u64 *)(e + FALSIM_SITE_CALLS), now);
-		}
+		/* Publish timestamp before flipping SITE_STATE to 1. */
+		ts = READ_ONCE(*calls);
+		if (ts == 0)
+			try_cmpxchg(calls, &ts, now);
+		smp_store_release((u8 *)(e + FALSIM_SITE_STATE), (u8)1);
 	}
 	return 0;
 }
@@ -377,7 +387,7 @@ __bpf_kfunc_start_defs();
  */
 __bpf_kfunc notrace int bpf_falsim_probe(const char *name__str)
 {
-	return falsim_cov_record_probe(name__str, FALSIM_BPF_NAME_MAX);
+	return falsim_cov_record_probe(name__str, FALSIM_BPF_NAME_MAX + 1);
 }
 
 /**
@@ -397,7 +407,8 @@ __bpf_kfunc notrace int bpf_falsim_probe_buf(const char *name, u32 name__sz)
  */
 __bpf_kfunc notrace int bpf_falsim_probe_max(const char *name__str, u64 val)
 {
-	return falsim_cov_record_probe_max(name__str, FALSIM_BPF_NAME_MAX, val);
+	return falsim_cov_record_probe_max(name__str, FALSIM_BPF_NAME_MAX + 1,
+					   val);
 }
 
 /**

@@ -2259,10 +2259,12 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
 
     // 1. Basic mode: fentry + raw_tp + probe + probe_buf + probe_max + probe_max_buf
     //    + state_set + concurrent userspace probe/state_tag + CompareMachine::Every replay.
+    let basic_steps;
     {
         let prep = make_prep("basic", Keyframes::Take);
         let mut c = Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot basic");
-        run_to_end(&mut c);
+        let basic_out = run_to_end(&mut c);
+        basic_steps = basic_out.nodes[0].steps;
 
         let cov = node_coverage(&c);
         let probes = cov.probes();
@@ -2354,9 +2356,21 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         );
     }
 
-    // 4. Synchronous mid-syscall schedule point kfunc (`bpf_falsim_point`) replays cleanly.
+    // 4. Synchronous mid-syscall schedule point kfunc (`bpf_falsim_point`):
+    //    must execute counted VM exits (strictly more steps than identical basic mode)
+    //    and replay bit-for-bit identically.
     {
         let prep = make_prep("point", Keyframes::Take);
+        let mut c =
+            Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot point");
+        let point_out = run_to_end(&mut c);
+        assert!(
+            point_out.nodes[0].steps >= basic_steps + 3,
+            "3 bpf_falsim_point() calls must produce >= 3 extra VM steps: point={} basic={}",
+            point_out.nodes[0].steps,
+            basic_steps
+        );
+
         let recorded =
             ClusterRun::record(&home, &prep, Keyframes::Take, false, None).expect("record point");
         let replayed = recorded
@@ -2365,6 +2379,23 @@ fn ebpf_kfunc_bridge_and_replay_determinism() {
         assert!(
             replayed.identical,
             "bpf_falsim_point run must replay bit-for-bit: {replayed:?}"
+        );
+    }
+
+    // 4b. Probe name length boundary: 256-byte name succeeds, while 257-byte name
+    //     sharing the 256-byte prefix returns -ENAMETOOLONG and never merges into it.
+    {
+        let prep = make_prep("name_limit", Keyframes::Skip);
+        let mut c = Cluster::boot(prep.cluster_config, DirtyLog::On).expect("boot name_limit");
+        run_to_end(&mut c);
+
+        let cov = node_coverage(&c);
+        let mut expected_256 = "a".repeat(255);
+        expected_256.push('1');
+        assert_eq!(
+            cov.probes().get(&expected_256),
+            Some(&1),
+            "256-byte probe must be recorded once without merging 257-byte overlong call"
         );
     }
 
