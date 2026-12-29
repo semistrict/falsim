@@ -955,6 +955,7 @@ impl Machine {
             if let Some(shadow) = &self.shadow {
                 shadow.slots_changed()?;
             }
+            self.checkpoints.dirty_log_synced = false;
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {

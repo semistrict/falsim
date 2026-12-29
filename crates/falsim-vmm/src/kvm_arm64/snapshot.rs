@@ -1263,6 +1263,7 @@ impl Machine {
                 &prev_dax,
                 &next_dax,
             )?;
+            self.checkpoints.dirty_log_synced = false;
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {

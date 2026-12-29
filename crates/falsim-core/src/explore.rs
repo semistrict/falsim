@@ -1785,8 +1785,16 @@ impl WarmCluster {
             }
             // Deliver committed immediate and zero-delay branch fault events to
             // `observer` so both lifecycle tracking (#1560) and divergence
-            // diffing (#1552) observe the exact branching fault.
-            self.cluster.branch_in_place_observed(branch, &mut observer)?;
+            // diffing (#1552) observe the exact branching fault, enforcing the
+            // effective trial/budget wall deadline on any lazy restart template
+            // boot before mutating cluster state.
+            if let Some(timed_out) = self
+                .cluster
+                .branch_in_place_observed_with_deadline(branch, &mut observer, deadline)?
+            {
+                outcome = Some(timed_out);
+                break;
+            }
         }
         let outcome = match outcome {
             Some(o) => o,
@@ -6762,6 +6770,11 @@ pub struct MinimizedReproducer {
     pub cpu: CpuModel,
     #[serde(default)]
     pub clock: ClockSource,
+    /// Whether fast pre-mount checkpoint restarts were enabled when the
+    /// reproducer was exported. Missing in legacy reproducers, which default
+    /// to `false` (cold restart) so their `base_cluster_id` still matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_restart: bool,
     #[serde(default)]
     pub mem_mib_override: Option<u64>,
     #[serde(default)]
@@ -6980,6 +6993,7 @@ fn prepare_verified_reproducer_template(
         keyframes: Keyframes::Skip,
         echo: false,
         wall_timeout: effective_timeout,
+        fast_restart: Some(repro.fast_restart),
         ..ClusterRunOptions::default()
     };
     let spec_dir = Path::new(&repro.spec_dir);
@@ -9511,6 +9525,11 @@ pub fn explore_cluster_spec(
                     epoch: template.base_manifest().epoch,
                     cpu: opts.cpu,
                     clock: opts.clock,
+                    fast_restart: template
+                        .base_manifest()
+                        .nodes
+                        .iter()
+                        .any(|n| n.fast_restart),
                     mem_mib_override: opts.mem_mib_override,
                     cores_override: opts.cores_override,
                     max_virtual_ms_override: opts.max_virtual_ms_override,
@@ -9574,6 +9593,11 @@ pub fn explore_cluster_spec(
                 epoch: template.base_manifest().epoch,
                 cpu: opts.cpu,
                 clock: opts.clock,
+                fast_restart: template
+                    .base_manifest()
+                    .nodes
+                    .iter()
+                    .any(|n| n.fast_restart),
                 mem_mib_override: opts.mem_mib_override,
                 cores_override: opts.cores_override,
                 max_virtual_ms_override: opts.max_virtual_ms_override,
@@ -13084,6 +13108,7 @@ mod tests {
             epoch: 1_700_000_000,
             cpu: CpuModel::V3,
             clock: ClockSource::Exits,
+            fast_restart: true,
             mem_mib_override: Some(256),
             cores_override: Some(2),
             max_virtual_ms_override: Some(1_000),
@@ -13536,6 +13561,7 @@ mod tests {
                 virtio_devices_v2: true,
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
+                fast_restart: true,
                 root_blk: None,
                 root_blk_hash: None,
             };
@@ -13784,6 +13810,7 @@ mod tests {
                 virtio_devices_v2: true,
                 fast_cluster_exits: true,
                 virtio_fast_path: true,
+                fast_restart: true,
                 root_blk: None,
                 root_blk_hash: None,
             },
@@ -14378,8 +14405,9 @@ mod tests {
                     virtio_devices_v2: true,
                     fast_cluster_exits: true,
                     virtio_fast_path: true,
-                root_blk: None,
-                root_blk_hash: None,
+                    fast_restart: true,
+                    root_blk: None,
+                    root_blk_hash: None,
                 },
             }],
             network: NetSwitchConfig::default(),
@@ -14687,6 +14715,7 @@ mod tests {
             epoch: 1_700_000_000,
             cpu: CpuModel::V3,
             clock: ClockSource::Exits,
+            fast_restart: false,
             mem_mib_override: None,
             cores_override: None,
             max_virtual_ms_override: None,
@@ -14701,15 +14730,19 @@ mod tests {
         };
         let mut val = serde_json::to_value(&repro).expect("serialize");
         val.as_object_mut().unwrap().remove("edge_pause_adaptive");
+        val.as_object_mut().unwrap().remove("fast_restart");
         let decoded: MinimizedReproducer =
             serde_json::from_value(val).expect("legacy reproducer JSON must decode");
         assert!(!decoded.edge_pause_adaptive);
+        assert!(!decoded.fast_restart);
         assert_eq!(decoded.edge_pause_ppm, 50_000);
 
         repro.edge_pause_adaptive = true;
+        repro.fast_restart = true;
         let roundtrip: MinimizedReproducer =
             serde_json::from_str(&serde_json::to_string(&repro).unwrap()).unwrap();
         assert!(roundtrip.edge_pause_adaptive);
+        assert!(roundtrip.fast_restart);
 
         let min_json = serde_json::json!({
             "original_steps": 2,

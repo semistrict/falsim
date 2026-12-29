@@ -1427,6 +1427,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         epoch: manifest.epoch,
         cpu,
         clock: ClockSource::Exits,
+        fast_restart: manifest.nodes.iter().any(|n| n.fast_restart),
         mem_mib_override: None,
         cores_override: None,
         max_virtual_ms_override: Some(5_000),

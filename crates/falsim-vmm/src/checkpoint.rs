@@ -648,6 +648,83 @@ pub(crate) struct Checkpoints {
     /// checkpoint is taken or rewound, so no-op rewinds never falsely age or
     /// re-protect unsplit boot huge pages before a branch executes.
     pub(crate) guest_ran_since_sync: bool,
+    /// Set once the hypervisor dirty log has been read since creation,
+    /// dirty-log promotion, or DAX mapping updates. While `true` and
+    /// `!guest_ran_since_sync`, the hypervisor dirty log holds zero new guest
+    /// writes, letting idle/unchanged nodes skip `KVM_GET_DIRTY_LOG` ioctls
+    /// and full-slot bitmap scans on checkpoint and rewind.
+    pub(crate) dirty_log_synced: bool,
+}
+
+/// Kernel command-line token instructing `falsim-init` to emit its pre-mount
+/// mark right before mounting the persistent block device and starting the job.
+pub const PRE_MOUNT_CMDLINE_FLAG: &str = "falsim.pre_mount=1";
+
+/// Maximum virtual time (30 s) allowed for an isolated pre-mount template boot
+/// before falling back cleanly to cold boot.
+const TEMPLATE_BOOT_MAX_NS: u64 = 30_000_000_000;
+/// Maximum exits allowed for an isolated pre-mount template boot.
+const TEMPLATE_BOOT_MAX_STEPS: u64 = 2_000_000;
+/// Exits executed per slice during isolated pre-mount template boot.
+const TEMPLATE_BOOT_SLICE_STEPS: u64 = 16_384;
+
+/// Typed error returned when an isolated pre-mount template boot exceeds the
+/// cluster's host wall-clock deadline so [`crate::cluster::Cluster::run`] can
+/// report [`crate::cluster::ClusterStop::TimedOut`] without caching the guest
+/// as unsupported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TemplateBootTimedOut;
+
+impl std::fmt::Display for TemplateBootTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pre-mount template boot hit wall-clock deadline")
+    }
+}
+
+impl std::error::Error for TemplateBootTimedOut {}
+
+/// Outcome of attempting to boot a reusable pre-mount template VM.
+pub(crate) enum TemplateBootOutcome {
+    Ready(Box<Machine>, CheckpointId, u64),
+    Unsupported,
+    TimedOut,
+}
+
+/// Observer used by [`Machine::boot_pre_mount_template`] to pause right when
+/// PID 1 emits `falsim-pre-mount`, or abort cleanly if an older `initrd`
+/// reaches `falsim-start` / `falsim-exit` without emitting it.
+#[derive(Default)]
+struct PreMountObserver {
+    reached_pre_mount: bool,
+    stop: bool,
+}
+
+impl crate::Observer for PreMountObserver {
+    fn record(&mut self, step: u64, record: &[u8]) {
+        if let Ok(ev) = falsim_trace::Event::decode(step, record)
+            && ev.pid == 1
+            && let falsim_trace::EventKind::Mark { text } = ev.kind
+        {
+            if text == "falsim-pre-mount" {
+                self.reached_pre_mount = true;
+                self.stop = true;
+            } else if text == "falsim-start"
+                || text == "falsum-start"
+                || text.starts_with("falsim-exit ")
+                || text.starts_with("falsum-exit ")
+            {
+                self.stop = true;
+            }
+        }
+    }
+
+    fn stop(&self) -> bool {
+        self.stop
+    }
+
+    fn wants_trace_records(&self) -> bool {
+        false
+    }
 }
 
 /// Number of consecutive unchanged rewinds a proven-hot sticky-writable page
@@ -679,7 +756,14 @@ impl Machine {
         if self.dirty_log == crate::DirtyLog::Off {
             bail!("the machine runs without a dirty log");
         }
-        let mut pages = self.peek_dirty_log()?;
+        let mut pages = if self.checkpoints.dirty_log_synced && !self.checkpoints.guest_ran_since_sync
+        {
+            Vec::new()
+        } else {
+            let p = self.peek_dirty_log()?;
+            self.checkpoints.dirty_log_synced = true;
+            p
+        };
         if !self.dev.monitor_dirty_pages.is_empty() {
             let mut monitor: Vec<usize> = std::mem::take(&mut self.dev.monitor_dirty_pages)
                 .into_iter()
@@ -727,6 +811,7 @@ impl Machine {
             bail!("the machine runs without a dirty log");
         }
         let mut pages = self.drain_dirty_log()?;
+        self.checkpoints.dirty_log_synced = true;
         if !self.dev.monitor_dirty_pages.is_empty() {
             pages.extend(std::mem::take(&mut self.dev.monitor_dirty_pages));
             pages.sort_unstable();
@@ -770,6 +855,181 @@ impl Machine {
     /// (used when branching from a checkpoint with a fresh seed/schedule).
     pub fn set_schedule(&mut self, schedule: falsim_trace::schedule::Schedule) {
         self.dev.schedule = schedule;
+    }
+
+    /// Detaches the host `VirtualDisk` backing handle while preserving the
+    /// guest-visible `virtio-blk` device state so a parked pre-mount template
+    /// never retains a stale disk handle across restores or crashes.
+    pub(crate) fn detach_disk_keep_virtio_blk(&mut self) {
+        self.dev.disk = None;
+    }
+
+    /// Boots an isolated copy of `config` with [`PRE_MOUNT_CMDLINE_FLAG`] and
+    /// an all-zero scratch disk of `disk_capacity_bytes` (never touching the
+    /// real persistent disk) up to PID 1's `falsim-pre-mount` mark, enables
+    /// dirty logging, and captures an in-RAM pre-mount [`CheckpointId`].
+    ///
+    /// Returns [`TemplateBootOutcome::Unsupported`] if the guest `initrd` does
+    /// not emit `falsim-pre-mount` (for example a legacy initrd), allowing
+    /// callers to fall back cleanly to cold boot. Returns
+    /// [`TemplateBootOutcome::TimedOut`] if `deadline` fires first so callers
+    /// discard staging without caching the guest as unsupported.
+    pub(crate) fn boot_pre_mount_template(
+        config: &crate::Config,
+        disk_capacity_bytes: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TemplateBootOutcome> {
+        use std::sync::atomic::Ordering;
+
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(TemplateBootOutcome::TimedOut);
+        }
+
+        let mut tpl_cfg = config.clone();
+        // Trust only the authoritative live disk presence passed by the caller
+        // (so a diskless snapshot restore never re-exposes a boot-time disk).
+        tpl_cfg.disk_attached = disk_capacity_bytes.is_some();
+        tpl_cfg.disk_mib = None;
+        tpl_cfg.disk_image = None;
+        tpl_cfg.disk_image_hash = None;
+        tpl_cfg.schedule = falsim_trace::schedule::Schedule::default();
+        if !tpl_cfg
+            .cmdline
+            .split_whitespace()
+            .any(|tok| tok == PRE_MOUNT_CMDLINE_FLAG)
+        {
+            if !tpl_cfg.cmdline.is_empty() {
+                tpl_cfg.cmdline.push(' ');
+            }
+            tpl_cfg.cmdline.push_str(PRE_MOUNT_CMDLINE_FLAG);
+        }
+
+        let boot_dl = match tpl_cfg.preemption {
+            crate::Preemption::FixedV1 => crate::DirtyLog::On,
+            crate::Preemption::AtExits => crate::DirtyLog::Off,
+        };
+        let mut m = Machine::boot(&tpl_cfg, boot_dl)?;
+        if let Some(cap) = disk_capacity_bytes {
+            let scratch = crate::disk::VirtualDisk::open(crate::disk::DiskOptions {
+                capacity_bytes: cap,
+                base_image: None,
+                expected_base_hash: None,
+                spill_dir: config.disk_dir.clone(),
+            })?;
+            m.set_disk(std::sync::Arc::new(std::sync::Mutex::new(scratch)));
+        }
+        m.set_cluster_mode(true);
+
+        struct TemplateWatchdogGuard {
+            watchdog: Option<crate::watchdog::Watchdog>,
+            intr: crate::Interrupter,
+            expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for TemplateWatchdogGuard {
+            fn drop(&mut self) {
+                drop(self.watchdog.take());
+                self.intr.clear();
+            }
+        }
+        let wd_guard = deadline.map(|d| {
+            let intr = m.interrupter();
+            let list = std::sync::Arc::new(std::sync::Mutex::new(vec![intr.clone()]));
+            let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
+                crate::Deadline::At(d),
+                list,
+            );
+            let expired = watchdog.expired();
+            TemplateWatchdogGuard {
+                watchdog: Some(watchdog),
+                intr,
+                expired,
+            }
+        });
+        let timed_out = || {
+            deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                || wd_guard
+                    .as_ref()
+                    .is_some_and(|g| g.expired.load(Ordering::Acquire))
+        };
+
+        let mut obs = PreMountObserver::default();
+        while !obs.stop && m.now() < TEMPLATE_BOOT_MAX_NS && m.step() < TEMPLATE_BOOT_MAX_STEPS {
+            if timed_out() {
+                return Ok(TemplateBootOutcome::TimedOut);
+            }
+            match m.run_cluster_slice(
+                TEMPLATE_BOOT_MAX_NS,
+                TEMPLATE_BOOT_SLICE_STEPS,
+                true,
+                &mut obs,
+            )? {
+                crate::Outcome::Paused | crate::Outcome::TxReady => {}
+                crate::Outcome::Idle => {
+                    if let Some(dl) = m.timer_deadline()
+                        && dl < TEMPLATE_BOOT_MAX_NS
+                    {
+                        m.advance_idle_to(dl)?;
+                    } else {
+                        break;
+                    }
+                }
+                crate::Outcome::Interrupted => {
+                    if timed_out() {
+                        return Ok(TemplateBootOutcome::TimedOut);
+                    }
+                    break;
+                }
+                crate::Outcome::Stopped(_) | crate::Outcome::Debug(_) => break,
+            }
+        }
+        let expired_now = timed_out();
+        drop(wd_guard);
+        if !obs.reached_pre_mount {
+            if expired_now {
+                return Ok(TemplateBootOutcome::TimedOut);
+            }
+            return Ok(TemplateBootOutcome::Unsupported);
+        }
+
+        let _ = m.take_tx_frames();
+        let _ = m.take_vsock_requests();
+        let _ = m.take_vsock_closed_conns();
+        m.enable_dirty_log()?;
+        let template_now = m.now();
+        let cp = m.checkpoint()?;
+        m.detach_disk_keep_virtio_blk();
+        Ok(TemplateBootOutcome::Ready(Box::new(m), cp, template_now))
+    }
+
+    /// Resets boot-local monitor counters and trace encoders, advances the
+    /// guest virtual clock to `target_local_now`, installs `schedule`, and
+    /// reseeds both `virtio-rng` and the guest kernel CRNG from `seed` right
+    /// after rewinding a pre-mount template VM for a crash-restart.
+    pub(crate) fn prepare_fast_restart(
+        &mut self,
+        target_local_now: u64,
+        seed: &[u8; 32],
+        schedule: falsim_trace::schedule::Schedule,
+    ) -> Result<()> {
+        self.dev.step = 0;
+        self.dev.timer_armed_at = None;
+        self.work_base = 0;
+        if self.dev.io.is_some() {
+            self.dev.io = Some(falsim_trace::io_records::Encoder::new());
+        }
+        if self.dev.switches.is_some() {
+            self.dev.switches = Some(falsim_trace::switches::Encoder::new());
+        }
+        self.dev.schedule = schedule;
+        self.advance_idle_to(target_local_now)?;
+        if let Some(rng) = self.virtio_rng.as_mut() {
+            rng.reseed(seed);
+        }
+        if let Some(shared) = self.dev.shared {
+            self.dev.ram_write(shared + crate::pv::SHARED_RESEED, seed)?;
+            let _ = self.inject(crate::pv::PENDING_RESEED)?;
+        }
+        Ok(())
     }
 
     /// Returns a deterministic 256-bit hash of all snapshotted guest physical

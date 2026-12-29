@@ -17,10 +17,10 @@ use std::process::{Command, Stdio};
 
 use falsim_init::{
     IMAGE_ROOT, INSPECT_ARG, InspectRequest, InspectStatus, JOB_PATH, Job, Listed, ListedAll,
-    ListedKind, Listing, MAX_LISTED, MAX_TREE_NAME, Mark, NetConfig, Output, Placement, Probe,
-    RESIZE_ESCAPE, RESIZE_LEN, RESIZE_TAG, RUNNING_ENV, Root, SECTION_MAPS, SECTION_PID,
-    SELFTEST_ARG, Sandbox, TreeEntry, UID_RANGE_COUNT, UID_RANGE_FIRST, nar_hash, placement,
-    section_header,
+    ListedKind, Listing, MAX_LISTED, MAX_TREE_NAME, Mark, NetConfig, Output,
+    PRE_MOUNT_CMDLINE_FLAG, Placement, Probe, RESIZE_ESCAPE, RESIZE_LEN, RESIZE_TAG, RUNNING_ENV,
+    Root, SECTION_MAPS, SECTION_PID, SELFTEST_ARG, Sandbox, TreeEntry, UID_RANGE_COUNT,
+    UID_RANGE_FIRST, nar_hash, placement, section_header,
 };
 
 /// The image the monitor maps as persistent memory.
@@ -226,8 +226,51 @@ fn run() -> Result<()> {
     };
 
     let (uid, gid) = job.host_ids();
+    let pre_mount_disk_dev = if pre_mount_checkpoint_enabled() {
+        let resolved: Option<String> = if job.disk_mount.is_some() {
+            let disk_dev = if job.root_blk {
+                wait_for_data_disk()?
+            } else {
+                wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?.to_string()
+            };
+            if disk_dev != DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+                let _ = symlink(&disk_dev, DISK_DEVICE);
+            }
+            Some(disk_dev)
+        } else {
+            None
+        };
+        // Raw unmounted disks (`disk_mount == None` with a writable data block
+        // device present) may carry partition tables probed by the kernel at
+        // boot; skip `Mark::PreMount` so they fall back cleanly to cold boot
+        // instead of inheriting an empty scratch-disk partition map.
+        let raw_disk_present = resolved.is_none()
+            && if job.root_blk {
+                find_virtio_blk_by_serial(DATA_BLK_SERIAL).is_some()
+                    || Path::new(DISK_DEVICE).exists()
+            } else {
+                Path::new(VIRTIO_DISK_DEVICE).exists() || Path::new(DISK_DEVICE).exists()
+            };
+        if !raw_disk_present {
+            mark(&Mark::PreMount);
+            if let Some(disk_dev) = resolved.as_deref() {
+                flush_block_cache(disk_dev)?;
+            }
+            drain_hwrng_prefetch()?;
+        }
+        resolved
+    } else {
+        None
+    };
     if let Some(mount_point) = &job.disk_mount {
-        mount_disk(root, mount_point, uid, gid, job.root_blk)?;
+        mount_disk(
+            root,
+            mount_point,
+            uid,
+            gid,
+            job.root_blk,
+            pre_mount_disk_dev.as_deref(),
+        )?;
     }
     for f in &job.files {
         let path = within(root, &f.path);
@@ -467,18 +510,31 @@ fn within(root: &str, path: &str) -> PathBuf {
 /// ext4 on first boot (when the ext4 superblock magic `0xEF53` is absent) and
 /// flushes the formatted filesystem to durable storage, then mounts it at
 /// `mount_point` inside `root`.
-fn mount_disk(root: &str, mount_point: &str, uid: u32, gid: u32, has_root_blk: bool) -> Result<()> {
+fn mount_disk(
+    root: &str,
+    mount_point: &str,
+    uid: u32,
+    gid: u32,
+    has_root_blk: bool,
+    pre_resolved_dev: Option<&str>,
+) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let disk_dev = if has_root_blk {
-        wait_for_data_disk()?
-    } else {
-        wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?.to_string()
+    let owned_dev;
+    let disk_dev = match pre_resolved_dev {
+        Some(dev) => dev,
+        None => {
+            owned_dev = if has_root_blk {
+                wait_for_data_disk()?
+            } else {
+                wait_for_any(&[VIRTIO_DISK_DEVICE, DISK_DEVICE])?.to_string()
+            };
+            if owned_dev != DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
+                let _ = symlink(&owned_dev, DISK_DEVICE);
+            }
+            owned_dev.as_str()
+        }
     };
-    if disk_dev != DISK_DEVICE && !Path::new(DISK_DEVICE).exists() {
-        let _ = symlink(&disk_dev, DISK_DEVICE);
-    }
-    let disk_dev = disk_dev.as_str();
     let mut magic = [0u8; 2];
     {
         let mut dev = File::open(disk_dev).map_err(|e| format!("opening {disk_dev}: {e}"))?;
@@ -2354,13 +2410,58 @@ fn open_terminal(path: &str, job: &Job) -> Result<File> {
     Ok(file)
 }
 
-/// Writes a mark to the timeline. Best effort.
 /// Writes `mark` to /dev/falsim in one write, which the device records as
 /// one mark.
 fn mark(mark: &Mark) {
     if let Ok(mut f) = open_device(MARK_DEVICE) {
         let _ = f.write_all(mark.to_string().as_bytes());
     }
+}
+
+/// Returns `true` when the monitor booted this VM with
+/// [`PRE_MOUNT_CMDLINE_FLAG`] to capture a reusable pre-mount checkpoint.
+fn pre_mount_checkpoint_enabled() -> bool {
+    fs::read_to_string("/proc/cmdline")
+        .map(|s| s.split_whitespace().any(|tok| tok == PRE_MOUNT_CMDLINE_FLAG))
+        .unwrap_or(false)
+}
+
+/// Drops any clean block-device page-cache sectors read during kernel
+/// partition probing so a post-crash persistent disk attached at wakeup is
+/// read fresh from the hypervisor. Fails closed if the device cannot be opened
+/// or `BLKFLSBUF` returns an error, so buffered zeroes from the scratch
+/// template disk can never be mistaken for an unformatted persistent disk.
+fn flush_block_cache(dev_path: &str) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let dev = File::open(dev_path).map_err(|e| format!("opening {dev_path} for BLKFLSBUF: {e}"))?;
+    // SAFETY: an ioctl without arguments on an open block device.
+    let rc = unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as libc::Ioctl, 0) };
+    if rc != 0 {
+        return Err(format!(
+            "BLKFLSBUF on {dev_path} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Consumes any prefetched bytes buffered by Linux's `virtio-rng` driver
+/// during template boot so the first workload `/dev/hwrng` read after a fast
+/// restart draws from the newly reseeded host RNG device.
+fn drain_hwrng_prefetch() -> Result<()> {
+    use std::io::Read;
+
+    const HWRNG_DEVICE: &str = "/dev/hwrng";
+    if !Path::new(HWRNG_DEVICE).exists() {
+        return Ok(());
+    }
+    let mut f = File::open(HWRNG_DEVICE)
+        .map_err(|e| format!("opening {HWRNG_DEVICE} to drain prefetch: {e}"))?;
+    let mut buf = [0u8; 256];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("draining prefetched bytes from {HWRNG_DEVICE}: {e}"))?;
+    Ok(())
 }
 
 fn set_hostname(name: &str) -> Result<()> {
