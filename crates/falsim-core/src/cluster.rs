@@ -8264,7 +8264,7 @@ mod keyframe_file_tests {
         // v10 preserves all 9 VirtIO devices (including blk/console/rng) and
         // legacy v9 files still decode cleanly alongside restore/GC rejection parity.
         let mut v10_kf = keyframe(None);
-        let mut node_kf = falsim_vmm::snapshot::Keyframe::default();
+        let mut node_kf = falsim_vmm::snapshot::Keyframe::blank_for_test();
         let virtio = falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(falsim_vmm::virtio_fs::VirtioFs::new(0x4fc0_0000, 4 << 20)),
             blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
@@ -10357,7 +10357,7 @@ mod keyframe_file_tests {
         let mut ckf = keyframe(None);
         ckf.switch.stalled_disks.insert(0, 90_000_000);
         ckf.switch.disk_errors.insert(0, (250_000, 120_000_000));
-        let mut node_kf = falsim_vmm::snapshot::Keyframe::default();
+        let mut node_kf = falsim_vmm::snapshot::Keyframe::blank_for_test();
         node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
             blk: Some(blk_snap),
             ..Default::default()
