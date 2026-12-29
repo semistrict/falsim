@@ -318,11 +318,19 @@ impl Machine {
                 deferred_irq: false,
                 fast_virtio: false,
                 shared_timer: false,
-                sched_fuzz_ppm: config.sched_fuzz_ppm.min(1_000_000),
-                sched_fuzz_seed: pv::derive_sched_fuzz_seed_from_bytes(
-                    &config.seed,
-                    config.schedule.seed,
-                ),
+                sched_fuzz_ppm: config.sched_fuzz_ppm,
+                sched_fuzz_seed: if config.sched_fuzz_ppm == 0 {
+                    0
+                } else {
+                    match config.sched_fuzz_seed {
+                        Some(0) => 0x9e37_79b9_7f4a_7c15,
+                        Some(s) => s,
+                        None => pv::derive_sched_fuzz_seed_from_bytes(
+                            &config.seed,
+                            config.schedule.seed,
+                        ),
+                    }
+                },
                 sched_fuzz: false,
                 virtio_irq_pending: false,
                 swcount_enabled: config.clock
@@ -2463,6 +2471,7 @@ mod tests {
             virtio_fast_path: false,
             fast_restart: false,
             sched_fuzz_ppm: 0,
+            sched_fuzz_seed: None,
             root_blk: None,
             root_blk_hash: None,
         }

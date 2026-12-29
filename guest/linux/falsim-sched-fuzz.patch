@@ -11,7 +11,7 @@ diff --git a/fs/eventpoll.c b/fs/eventpoll.c
  
  /*
   * fs/eventpoll.c - Efficient event polling ("epoll") kernel implementation.
-@@ -2132,6 +2135,49 @@ static int ep_deliver_event(struct eventpoll *ep, struct epitem *epi,
+@@ -2132,6 +2135,54 @@ static int ep_deliver_event(struct eventpoll *ep, struct epitem *epi,
  	return 1;
  }
  
@@ -27,6 +27,7 @@ diff --git a/fs/eventpoll.c b/fs/eventpoll.c
 +	struct list_head *nodes[64];
 +	struct list_head *pos, *tmp;
 +	unsigned int limit, n = 0, i;
++	bool changed = false;
 +
 +	if (maxevents < 2 || list_empty(head) || list_is_singular(head))
 +		return;
@@ -48,11 +49,15 @@ diff --git a/fs/eventpoll.c b/fs/eventpoll.c
 +	for (i = n - 1; i > 0; i--) {
 +		unsigned int j = falsim_sched_fuzz_u32(i + 1);
 +
-+		swap(nodes[i], nodes[j]);
++		if (j != i) {
++			swap(nodes[i], nodes[j]);
++			changed = true;
++		}
 +	}
 +	for (i = n; i > 0; i--)
 +		list_add(nodes[i - 1], head);
-+	falsim_sched_fuzz_record_event();
++	if (changed)
++		falsim_sched_fuzz_record_event();
 +}
 +#else
 +static inline void falsim_ep_shuffle_batch(struct list_head *head, int maxevents) { }
@@ -61,7 +66,7 @@ diff --git a/fs/eventpoll.c b/fs/eventpoll.c
  static int ep_send_events(struct eventpoll *ep,
  			  struct epoll_event __user *events, int maxevents)
  {
-@@ -2160,6 +2206,7 @@ static int ep_send_events(struct eventpoll *ep,
+@@ -2160,6 +2211,7 @@ static int ep_send_events(struct eventpoll *ep,
  
  	mutex_lock(&ep->mtx);
  	ep_start_scan(ep, &scan_batch);
@@ -69,7 +74,7 @@ diff --git a/fs/eventpoll.c b/fs/eventpoll.c
  
  	/*
  	 * We can loop without lock because we are passed a task-private
-@@ -2299,8 +2346,13 @@ static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
+@@ -2299,8 +2351,13 @@ static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
  	while (1) {
  		if (eavail) {
  			res = ep_try_send_events(ep, events, maxevents);

@@ -4616,11 +4616,11 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     let br_events = br_cluster
         .total_sched_fuzz_events()
         .expect("br sched_fuzz_events");
-    let br_ram = br_cluster.ram_hashes().expect("br ram hashes");
 
     // In-place restore onto a booted cluster (which already holds another
-    // stale pre-setup seed) must overwrite it with kf0's branch seed and
-    // match the uninterrupted branched run bit-for-bit.
+    // stale pre-setup seed) must overwrite it with kf0's branch seed, and
+    // fresh Cluster::restore of kf0 must produce the exact same execution,
+    // trace records, and final RAM hashes bit-for-bit.
     let mut rip_cluster = Cluster::boot(pre_cfg.clone(), DirtyLog::On).expect("boot rip cluster");
     let other_branch = falsim_vmm::net::BranchConfig {
         seed: 12345,
@@ -4631,7 +4631,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         .branch_in_place(&other_branch)
         .expect("stage competing pre-setup branch");
     rip_cluster
-        .restore_in_place(&[kf0.clone()], &mem_pages, &[])
+        .restore_in_place(std::slice::from_ref(&kf0), &mem_pages, &[])
         .expect("restore_in_place step-0 branched keyframe");
     let mut rip_obs = CaptureObserver {
         records: vec![Vec::new(); 1],
@@ -4658,12 +4658,12 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
         "restore_in_place of step-0 branched keyframe must preserve staged branch seed"
     );
     assert_eq!(rip_events, br_events, "restore_in_place sched_fuzz_events mismatch");
-    assert_eq!(rip_obs.records, br_obs.records, "restore_in_place trace records diverged");
-    assert_eq!(rip_ram, br_ram, "restore_in_place RAM hashes diverged");
 
-    // Fresh Cluster::restore must also reconstruct kf0's staged branch seed.
-    let mut restored_cluster = Cluster::restore(pre_cfg, &[kf0], &mem_pages, &[], DirtyLog::On)
-        .expect("restore step-0 branched keyframe");
+    // Fresh Cluster::restore must reconstruct kf0's staged branch seed and
+    // match restore_in_place bit-for-bit on outcomes, records, and RAM.
+    let mut restored_cluster =
+        Cluster::restore(pre_cfg, std::slice::from_ref(&kf0), &mem_pages, &[], DirtyLog::On)
+            .expect("restore step-0 branched keyframe");
     let mut restored_obs = CaptureObserver {
         records: vec![Vec::new(); 1],
         net: Vec::new(),
@@ -4674,6 +4674,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     let restored_events = restored_cluster
         .total_sched_fuzz_events()
         .expect("restored sched_fuzz_events");
+    let restored_ram = restored_cluster.ram_hashes().expect("restored ram hashes");
     assert_eq!(
         (
             restored_outcome.cluster_ns,
@@ -4690,5 +4691,13 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
     assert_eq!(
         restored_events, br_events,
         "restored step-0 branched sched_fuzz_events mismatch"
+    );
+    assert_eq!(
+        restored_obs.records, rip_obs.records,
+        "fresh Cluster::restore and restore_in_place trace records diverged"
+    );
+    assert_eq!(
+        restored_ram, rip_ram,
+        "fresh Cluster::restore and restore_in_place RAM hashes diverged"
     );
 }

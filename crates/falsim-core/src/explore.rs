@@ -3119,6 +3119,10 @@ fn load_warm_root(
         )));
     }
     let root_vm_gens = cluster.node_vm_gens();
+    // Baseline branch deltas against THIS restored cluster's live counter
+    // rather than `meta.sched_fuzz_events` (which includes earlier warm-up
+    // boots that crashed before the snapshot and were dropped on restore).
+    let root_sched_fuzz_events = cluster.total_sched_fuzz_events().unwrap_or(0);
     let root_observer = InMemoryJudgeObserver::from_warm_root(
         meta.statuses,
         meta.failed_assertions,
@@ -3147,7 +3151,7 @@ fn load_warm_root(
             root_vm_gens,
             root_observer,
             root_edge_pauses: meta.edge_pauses,
-            root_sched_fuzz_events: meta.sched_fuzz_events,
+            root_sched_fuzz_events,
             node_meta,
             stop_when,
             forks: ForkCache::default(),
@@ -15085,6 +15089,7 @@ mod tests {
                 virtio_fast_path: true,
                 fast_restart: true,
                 sched_fuzz_ppm: 0,
+                sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
             };
@@ -15336,6 +15341,7 @@ mod tests {
                 virtio_fast_path: true,
                 fast_restart: true,
                 sched_fuzz_ppm: 0,
+                sched_fuzz_seed: None,
                 root_blk: None,
                 root_blk_hash: None,
             },
@@ -15936,6 +15942,7 @@ mod tests {
                     virtio_fast_path: true,
                     fast_restart: true,
                     sched_fuzz_ppm: 0,
+                    sched_fuzz_seed: None,
                     root_blk: None,
                     root_blk_hash: None,
                 },

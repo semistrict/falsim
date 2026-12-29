@@ -75,14 +75,15 @@ class SchedFuzzSdkE2ETest(unittest.TestCase):
                         mode="flat",
                         warm_ms=0,
                         warm_cache=False,
-                        branches=2,
+                        branches=6,
                         jobs=1,
-                        seed=7,
+                        seed=42,
                         epoch=1_700_000_000,
                         sancov="none",
                         sched_fuzz_ppm=0,
                     )
                     self.assertEqual(base_report["failed"], 0, base_report)
+                    self.assertEqual(base_report.get("errors", 0), 0, base_report)
                     self.assertEqual(base_report.get("sched_fuzz_events", 0), 0)
 
                     fuzz_report = await base_cluster.explore(
@@ -96,8 +97,18 @@ class SchedFuzzSdkE2ETest(unittest.TestCase):
                         sancov="none",
                         sched_fuzz_ppm=500_000,
                     )
+                    self.assertEqual(fuzz_report.get("errors", 0), 0, fuzz_report)
                     self.assertGreaterEqual(fuzz_report["failed"], 1, fuzz_report)
                     self.assertGreater(fuzz_report.get("sched_fuzz_events", 0), 0)
+                    groups = fuzz_report.get("failure_groups") or []
+                    self.assertGreaterEqual(len(groups), 1, fuzz_report)
+                    for grp in groups:
+                        reasons = " ".join(grp.get("failure_reasons") or [])
+                        self.assertIn(
+                            "exited with code 1",
+                            reasons,
+                            f"expected RACE_CAUGHT exit 1 (not exit 2 / setup error): {grp}",
+                        )
 
             asyncio.run(_run())
 

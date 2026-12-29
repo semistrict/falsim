@@ -123,6 +123,7 @@ pub(crate) struct StagedInPlaceRestore {
     devices: DeviceState,
     trace: Vec<(u64, Vec<u8>)>,
     pub(crate) schedule: Option<falsim_trace::schedule::Schedule>,
+    pub(crate) pre_setup_sched_fuzz: Option<(u64, u32)>,
     rewritten: usize,
 }
 
@@ -875,11 +876,6 @@ impl Machine {
     /// `falsim_shared` without dedicated fuzz or yield VM exits.
     pub fn set_sched_fuzz(&mut self, seed: u64, ppm: u32) -> Result<()> {
         self.dev.set_sched_fuzz(seed, ppm)
-    }
-
-    /// Stages `(seed, ppm)` only if `PORT_SETUP` has not occurred yet.
-    pub(crate) fn set_sched_fuzz_if_pre_setup(&mut self, seed: u64, ppm: u32) -> Result<()> {
-        self.dev.set_sched_fuzz_if_pre_setup(seed, ppm)
     }
 
     /// Returns cumulative guest scheduler perturbation events recorded in
@@ -2143,6 +2139,7 @@ impl Machine {
             devices: last.devices.clone(),
             trace: trace.to_vec(),
             schedule: None,
+            pre_setup_sched_fuzz: None,
             rewritten,
         })
     }
@@ -2214,6 +2211,11 @@ impl Machine {
         &mut self,
         staged: StagedInPlaceRestore,
     ) -> Result<(usize, InPlaceRollback)> {
+        if let Some((_, ppm)) = staged.pre_setup_sched_fuzz
+            && ppm > 1_000_000
+        {
+            bail!("sched_fuzz_ppm ({ppm}) must be in 0..=1_000_000");
+        }
         self.validate_state(&staged.cpu, &staged.irqchips, &staged.devices)?;
         self.complete_pending_exit()?;
         let (old_cpu, old_irqchips, old_devices) = self.state()?;
@@ -2341,6 +2343,9 @@ impl Machine {
         }
         if let Some(schedule) = staged.schedule {
             self.dev.schedule = schedule;
+        }
+        if let Some((seed, ppm)) = staged.pre_setup_sched_fuzz {
+            self.dev.set_sched_fuzz_pre_setup_infallible(seed, ppm);
         }
         if !staged_has_counter_pages {
             self.reset_coverage_counters(prev_counters_used, None);

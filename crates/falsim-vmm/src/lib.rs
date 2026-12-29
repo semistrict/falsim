@@ -904,6 +904,12 @@ pub struct Config {
     /// and preserves exact legacy shared-page bytes).
     #[serde(default)]
     pub sched_fuzz_ppm: u32,
+    /// Optional explicit initial 64-bit PRNG seed for pre-`PORT_SETUP`
+    /// negotiation (used by cluster boot, cold restart, and pre-setup restore
+    /// so every lifecycle path stages the exact deterministic seed before VM
+    /// publication). When `None`, derived from `seed` and `schedule.seed`.
+    #[serde(default)]
+    pub sched_fuzz_seed: Option<u64>,
     /// Optional read-only block-backed root filesystem path or `nbd+unix://`
     /// URI exposed via the dedicated read-only root `virtio-blk` device
     /// (`VIRTIO_BLK_F_RO`, serial `"falsim-root"`). Mutually exclusive with
@@ -1796,11 +1802,19 @@ impl Machine {
                 deferred_irq: false,
                 fast_virtio: false,
                 shared_timer: false,
-                sched_fuzz_ppm: config.sched_fuzz_ppm.min(1_000_000),
-                sched_fuzz_seed: pv::derive_sched_fuzz_seed_from_bytes(
-                    &config.seed,
-                    config.schedule.seed,
-                ),
+                sched_fuzz_ppm: config.sched_fuzz_ppm,
+                sched_fuzz_seed: if config.sched_fuzz_ppm == 0 {
+                    0
+                } else {
+                    match config.sched_fuzz_seed {
+                        Some(0) => 0x9e37_79b9_7f4a_7c15,
+                        Some(s) => s,
+                        None => pv::derive_sched_fuzz_seed_from_bytes(
+                            &config.seed,
+                            config.schedule.seed,
+                        ),
+                    }
+                },
                 sched_fuzz: false,
                 virtio_irq_pending: false,
                 swcount_enabled: config.clock
@@ -4960,14 +4974,12 @@ impl Devices {
         Ok(())
     }
 
-    /// Stages `(seed, ppm)` ONLY when the guest has not executed `PORT_SETUP`
-    /// yet (`shared` is `None`). After `PORT_SETUP`, returns `Ok(())` without
-    /// modifying restored guest RAM (which already holds the snapshotted shared
-    /// page state).
-    pub(crate) fn set_sched_fuzz_if_pre_setup(&mut self, seed: u64, ppm: u32) -> Result<()> {
-        if ppm > 1_000_000 {
-            bail!("sched_fuzz_ppm ({ppm}) must be in 0..=1_000_000");
-        }
+    /// Infallibly stages `(seed, ppm)` ONLY when the guest has not executed
+    /// `PORT_SETUP` yet (`shared` is `None`). Caller must pre-validate
+    /// `ppm <= 1_000_000`. After `PORT_SETUP`, leaves restored guest RAM
+    /// untouched.
+    pub(crate) fn set_sched_fuzz_pre_setup_infallible(&mut self, seed: u64, ppm: u32) {
+        debug_assert!(ppm <= 1_000_000);
         if self.shared.is_none() {
             let eff_seed = if ppm == 0 {
                 0
@@ -4979,7 +4991,6 @@ impl Devices {
             self.sched_fuzz_ppm = ppm;
             self.sched_fuzz_seed = eff_seed;
         }
-        Ok(())
     }
 
     /// Reads cumulative guest scheduler perturbation count from
@@ -6213,12 +6224,10 @@ mod tests {
         let mut dev = devices(1000);
         dev.shared = None;
         dev.dirty_log_enabled = true;
-        // Before PORT_SETUP, set_sched_fuzz_if_pre_setup stages values and
-        // rejects out-of-range rates fail-closed.
+        // Before PORT_SETUP, set_sched_fuzz rejects out-of-range rates
+        // fail-closed and set_sched_fuzz_pre_setup_infallible stages values.
         assert!(dev.set_sched_fuzz(0x1234_5678, 1_000_001).is_err());
-        assert!(dev.set_sched_fuzz_if_pre_setup(0x1234_5678, 1_000_001).is_err());
-        dev.set_sched_fuzz_if_pre_setup(pv::derive_sched_fuzz_seed(99, 3), 250_000)
-            .unwrap();
+        dev.set_sched_fuzz_pre_setup_infallible(pv::derive_sched_fuzz_seed(99, 3), 250_000);
         dev.ram_write(
             RAM_BASE + pv::SHARED_INTERFACE,
             &pv::INTERFACE_VERSION.to_le_bytes(),
@@ -6239,12 +6248,11 @@ mod tests {
         assert_eq!(u64::from_le_bytes(seed_b), pv::derive_sched_fuzz_seed(99, 3));
         assert_eq!(u32::from_le_bytes(ppm_b), 250_000);
 
-        // After PORT_SETUP, set_sched_fuzz_if_pre_setup leaves guest RAM
-        // untouched while set_sched_fuzz updates RAM directly and rejects
+        // After PORT_SETUP, set_sched_fuzz_pre_setup_infallible leaves guest
+        // RAM untouched while set_sched_fuzz updates RAM directly and rejects
         // values > 1_000_000.
         dev.monitor_dirty_pages.clear();
-        dev.set_sched_fuzz_if_pre_setup(0xdead_beef, 123_456)
-            .unwrap();
+        dev.set_sched_fuzz_pre_setup_infallible(0xdead_beef, 123_456);
         assert!(!dev.monitor_dirty_pages.contains(&0));
         dev.ram_read(RAM_BASE + pv::SHARED_SCHED_FUZZ_SEED, &mut seed_b)
             .unwrap();
@@ -6437,6 +6445,7 @@ mod machine_tests {
             virtio_fast_path: false,
             fast_restart: false,
             sched_fuzz_ppm: 0,
+            sched_fuzz_seed: None,
             root_blk: None,
             root_blk_hash: None,
         }

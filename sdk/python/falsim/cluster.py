@@ -880,6 +880,11 @@ class Cluster:
             raise ClusterError(
                 f"sched_fuzz_ppm ({eff_sched_fuzz_ppm}) must be in 0..=1_000_000"
             )
+        if spec_path is None:
+            if eff_sched_fuzz_ppm > 0:
+                spec_dict["sched_fuzz_ppm"] = eff_sched_fuzz_ppm
+            else:
+                spec_dict.pop("sched_fuzz_ppm", None)
         options: Dict[str, Any] = {
             "mode": mode,
             "sample_ms": int(sample_ms),

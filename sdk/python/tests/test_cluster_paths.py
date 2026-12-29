@@ -222,7 +222,11 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         self.assertEqual(req["spec"]["sched_fuzz_ppm"], 75000)
         self.assertEqual(req["options"]["sched_fuzz_ppm"], 75000)
         req_override = c1.to_explore_request(branches=4, sched_fuzz_ppm=0)
+        self.assertNotIn("sched_fuzz_ppm", req_override["spec"])
         self.assertEqual(req_override["options"]["sched_fuzz_ppm"], 0)
+        req_override_nz = c1.to_explore_request(branches=4, sched_fuzz_ppm=125000)
+        self.assertEqual(req_override_nz["spec"]["sched_fuzz_ppm"], 125000)
+        self.assertEqual(req_override_nz["options"]["sched_fuzz_ppm"], 125000)
 
         with self.assertRaises(ValueError):
             self.cluster_mod.Cluster("bad-cluster", sched_fuzz_ppm=1_000_001)
