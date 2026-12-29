@@ -57,6 +57,14 @@ pub struct ClusterSpecFile {
     pub faults: Vec<FaultSpecFile>,
     #[serde(default)]
     pub nemesis: Option<NemesisSpecFile>,
+    /// Optional default host path (relative to the spec file when not absolute)
+    /// to load a persisted exploration corpus from. Overridden by `--corpus-in`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_in: Option<PathBuf>,
+    /// Optional default host path (relative to the spec file when not absolute)
+    /// to save the exploration corpus to. Overridden by `--corpus-out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_out: Option<PathBuf>,
     pub nodes: Vec<NodeSpecFile>,
 }
 

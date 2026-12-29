@@ -363,6 +363,7 @@ mod tests {
             at_ms: 0,
             budget_cutoff: false,
             error: (!passed).then(|| "the guest did not boot".to_string()),
+            max_probes: std::collections::BTreeMap::new(),
         }
     }
 

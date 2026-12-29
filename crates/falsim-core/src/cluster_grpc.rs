@@ -1043,6 +1043,8 @@ struct ExploreParams {
     shard_count: Option<usize>,
     report_out: Option<PathBuf>,
     coverage_out: Option<PathBuf>,
+    corpus_in: Option<PathBuf>,
+    corpus_out: Option<PathBuf>,
 }
 
 fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
@@ -1134,6 +1136,8 @@ fn handle_worker_op(
                 network,
                 faults: p.faults,
                 nemesis: p.nemesis,
+                corpus_in: None,
+                corpus_out: None,
                 nodes: p
                     .nodes
                     .into_iter()
@@ -2247,6 +2251,8 @@ fn handle_worker_op(
                     network,
                     faults: params.faults,
                     nemesis: params.nemesis,
+                    corpus_in: None,
+                    corpus_out: None,
                     nodes: params
                         .nodes
                         .into_iter()
@@ -2324,6 +2330,8 @@ fn handle_worker_op(
                 shard,
                 report_out: params.report_out.map(|p| resolve_path(p, defaults)),
                 coverage_out: params.coverage_out.map(|p| resolve_path(p, defaults)),
+                corpus_in: params.corpus_in.map(|p| resolve_path(p, defaults)),
+                corpus_out: params.corpus_out.map(|p| resolve_path(p, defaults)),
             };
             let report = explore_cluster_spec(
                 &defaults.home,
