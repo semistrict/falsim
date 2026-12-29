@@ -33,6 +33,11 @@ def main() -> None:
         f'version = "{version}"',
     )
     replace_once(
+        root / "crates" / "falsim-swcount" / "Cargo.toml",
+        r'^version = "[^"]+"',
+        f'version = "{version}"',
+    )
+    replace_once(
         root / "sdk" / "python" / "pyproject.toml",
         r'^version = "[^"]+"',
         f'version = "{version}"',
@@ -47,7 +52,12 @@ def main() -> None:
         )
         crate_toml.write_text(new_text, encoding="utf-8")
 
-    for rel in ("npm/falsim/package.json", "ui/package.json"):
+    for rel in (
+        "npm/falsim/package.json",
+        "ui/package.json",
+        "sdk/ts/guest/package.json",
+        "sdk/ts/sdk/package.json",
+    ):
         path = root / rel
         data = json.loads(path.read_text(encoding="utf-8"))
         data["version"] = version
@@ -57,6 +67,11 @@ def main() -> None:
     subprocess.run(
         ["cargo", "update", "--workspace", "--quiet"],
         cwd=root / "crates" / "falsim-init",
+        check=True,
+    )
+    subprocess.run(
+        ["cargo", "update", "--workspace", "--quiet"],
+        cwd=root / "crates" / "falsim-swcount",
         check=True,
     )
     print(f"Updated release version to {version}")

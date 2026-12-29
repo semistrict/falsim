@@ -18,7 +18,9 @@ use falsim_vmm::{ClockSource, CpuModel};
 use crate::cluster_grpc::{ServeDefaults, decode_explore_params_spec, decode_start_params_spec};
 use crate::compose::{from_compose_file, parse_compose_str};
 use crate::home::{Guest, Home};
-use crate::hotbed_backend::{HotbedExploreRequest, HotbedOverrides};
+use crate::hotbed_backend::{
+    HotbedExploreRequest, HotbedManagedArtifact, HotbedOverrides, estimate_hotbed_mem_bytes,
+};
 
 fn test_defaults() -> ServeDefaults {
     ServeDefaults {
@@ -403,6 +405,7 @@ services:
 #[test]
 fn hotbed_explore_request_preserves_full_cluster_spec() {
     let original = full_cluster_spec();
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let req = HotbedExploreRequest {
         spec: original.clone(),
         options: serde_json::json!({
@@ -412,8 +415,19 @@ fn hotbed_explore_request_preserves_full_cluster_spec() {
         }),
         known_probes: vec!["raft.append_entries".to_string()],
         shards: 2,
+        arch: Some("amd64".to_string()),
+        node: Some("ubu1".to_string()),
+        mem_bytes: Some(estimate_hotbed_mem_bytes(&original, 4)),
+        cpus: Some(4),
+        timeout_seconds: Some(600),
+        want_report_html: true,
+        want_repro: true,
         override_spec: Some(HotbedOverrides {
-            falsim: Some("sha-abc123".to_string()),
+            falsim: Some(HotbedManagedArtifact {
+                url: "https://example.test/falsim".to_string(),
+                sha256: sha.to_string(),
+                version: Some("v0.3.0".to_string()),
+            }),
             kernel: None,
             initrd: None,
         }),
@@ -422,6 +436,15 @@ fn hotbed_explore_request_preserves_full_cluster_spec() {
     let round_tripped: ClusterSpecFile =
         serde_json::from_value(serialized["spec"].clone()).expect("round-trip Hotbed spec");
     assert_eq!(round_tripped, original);
+    assert_eq!(serialized["arch"], "amd64");
+    assert_eq!(serialized["node"], "ubu1");
+    assert_eq!(serialized["cpus"], 4);
+    assert_eq!(serialized["timeout_seconds"], 600);
+    assert_eq!(serialized["want_report_html"], true);
+    assert_eq!(serialized["want_repro"], true);
+    assert_eq!(serialized["override"]["falsim"]["sha256"], sha);
+    assert_eq!(serialized["override"]["falsim"]["url"], "https://example.test/falsim");
+    assert!(serialized.get("override_spec").is_none());
 }
 
 #[test]

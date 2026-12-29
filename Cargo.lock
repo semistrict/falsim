@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "falsim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-init"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "nix-archive",
@@ -526,14 +526,14 @@ dependencies = [
 
 [[package]]
 name = "falsim-mapped"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "falsim-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-trace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "falsim-init",
  "serde",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-vmm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bincode",
