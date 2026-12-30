@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <termios.h>
+#include <unistd.h>
 
 #define LOG "/falsim/mark"
 
@@ -46,6 +48,9 @@ static void fill_log(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "full") == 0) {
+        /* Drain the shell's success line before the last marks. The SysRq
+         * crash that follows can otherwise print over its final newline. */
+        check(tcdrain(STDOUT_FILENO) == 0, "draining the serial console");
         fill_log();
         return 0;
     }
