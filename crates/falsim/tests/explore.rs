@@ -27,6 +27,17 @@ impl TempDir {
         fs::create_dir_all(&dir).expect("creating temp dir");
         TempDir(dir)
     }
+
+    fn falsim(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_falsim"));
+        cmd.current_dir(&self.0)
+            .env("FALSIM_HOME", self.0.join("oci"));
+        cmd
+    }
+
+    fn home(&self) -> Home {
+        Home::at(self.0.clone()).expect("open test project")
+    }
 }
 
 impl Drop for TempDir {
@@ -77,8 +88,6 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
     let root = TempDir::new("root-pwbug");
     build_cov_probes(&root.0);
     let home_dir = TempDir::new("home-pwbug");
-    let home_path = home_dir.0.join("home");
-    fs::create_dir_all(&home_path).expect("create home dir");
 
     let spec = ClusterSpecFile {
         name: "pwbug-test".into(),
@@ -143,8 +152,8 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
     let spec_path = home_dir.0.join("cluster.json");
     fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_falsim"))
-        .env("FALSIM_HOME", &home_path)
+    let output = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -200,8 +209,8 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         .as_deref()
         .expect("--record-failure must publish matching recorded_run_id");
 
-    let home = Home::at(home_path).expect("open home");
-    let run = ClusterRun::open(&home.clusters().join(recorded_id)).expect("open recorded ClusterRun");
+    let home = home_dir.home();
+    let run = ClusterRun::find(&home, recorded_id).expect("open recorded ClusterRun");
     assert_eq!(
         run.manifest.verdict,
         ClusterVerdict::Failed {
@@ -235,8 +244,6 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
     let root = TempDir::new("root-uninst-sc");
     build_syscall_cov_test(&root.0);
     let home_dir = TempDir::new("home-uninst-sc");
-    let home_path = home_dir.0.join("home");
-    fs::create_dir_all(&home_path).expect("create home dir");
 
     let mk_node = |name: &str, ip: &str, role: &str| NodeSpecFile {
         name: name.into(),
@@ -306,8 +313,8 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
     let spec_path = home_dir.0.join("cluster.json");
     fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_falsim"))
-        .env("FALSIM_HOME", &home_path)
+    let output = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -371,8 +378,8 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
     // guest PORT_SETUP, yet successive branches on the same worker must keep
     // periodic sampling enabled and produce identical deterministic lineages.
     let run_cold = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
-            .env("FALSIM_HOME", &home_path)
+        let out = home_dir
+            .falsim()
             .args([
                 "cluster",
                 "explore",
@@ -452,8 +459,6 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
     let root = TempDir::new("root-state-corpus");
     build_cov_probes(&root.0);
     let home_dir = TempDir::new("home-state-corpus");
-    let home_path = home_dir.0.join("home");
-    fs::create_dir_all(&home_path).expect("create home dir");
 
     let mk_node = |name: &str, ip: &str, arg: &str| NodeSpecFile {
         name: name.into(),
@@ -526,8 +531,8 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
 
     // 1. Run with `--corpus-out` and verify semantic state tags, cross-node
     //    state pairs, and per-branch `max_probes` + `max_probes_sum`.
-    let out1 = Command::new(env!("CARGO_BIN_EXE_falsim"))
-        .env("FALSIM_HOME", &home_path)
+    let out1 = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -608,8 +613,8 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         .write_atomic(&stale_corpus_path)
         .expect("write stale corpus");
 
-    let out2 = Command::new(env!("CARGO_BIN_EXE_falsim"))
-        .env("FALSIM_HOME", &home_path)
+    let out2 = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -676,8 +681,6 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     );
 
     let home_dir = TempDir::new("home-sched-fuzz");
-    let home_path = home_dir.0.join("home");
-    fs::create_dir_all(&home_path).expect("create home dir");
 
     let spec = ClusterSpecFile {
         name: "sched-fuzz-explore".into(),
@@ -733,11 +736,9 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     let spec_path = home_dir.0.join("spec.json");
     fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
 
-    let bin = env!("CARGO_BIN_EXE_falsim");
-
     // 1. Baseline explore with --sched-fuzz-ppm 0 passes all branches cleanly.
-    let base_out = Command::new(bin)
-        .env("FALSIM_HOME", &home_path)
+    let base_out = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -775,8 +776,8 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     // 2. Perturbed explore with --sched-fuzz-ppm 500000 catches the race,
     //    records full keyframes, and exports a standalone reproducer.
     let repro_path = home_dir.0.join("repro.json");
-    let fuzz_out = Command::new(bin)
-        .env("FALSIM_HOME", &home_path)
+    let fuzz_out = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -825,9 +826,8 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     // 3. Bit-for-bit whole-machine replay (CompareMachine::Every) and strict
     //    verification that the driver exited specifically with code 1 and
     //    `RACE_CAUGHT:` (not an unrelated setup/syscall error exit 2).
-    let home = Home::at(home_path.clone()).expect("open home");
-    let recorded =
-        ClusterRun::open(&home.clusters().join(run_id)).expect("open recorded failing run");
+    let home = home_dir.home();
+    let recorded = ClusterRun::find(&home, run_id).expect("open recorded failing run");
     let driver_status = recorded
         .manifest
         .outcome
@@ -863,8 +863,8 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     );
 
     // 4. Standalone reproducer replay preserves sched_fuzz_ppm and reproduces.
-    let repro_out = Command::new(bin)
-        .env("FALSIM_HOME", &home_path)
+    let repro_out = home_dir
+        .falsim()
         .args(["cluster", "replay-repro", "--json"])
         .arg(&repro_path)
         .output()
@@ -891,8 +891,6 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
     };
     let root = TempDir::new("root-trigger-window");
     let home_dir = TempDir::new("home-trigger-window");
-    let home_path = home_dir.0.join("home");
-    fs::create_dir_all(&home_path).expect("create home dir");
 
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
@@ -1018,8 +1016,8 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
     let spec_path = home_dir.0.join("cluster.json");
     fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).expect("write spec");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
-        .env("FALSIM_HOME", &home_path)
+    let out = home_dir
+        .falsim()
         .args([
             "cluster",
             "explore",
@@ -1078,7 +1076,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
         .recorded_run_id
         .as_deref()
         .expect("recorded failing run id");
-    let home = Home::at(home_path).expect("open home");
+    let home = home_dir.home();
     let recorded = ClusterRun::find(&home, run_id).expect("open recorded run");
     let rep = recorded
         .replay(&home, CompareMachine::Every)
@@ -1191,13 +1189,12 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
     //    probes, probe_max, and trigger_probes work across rewound branches.
     {
         let home_dir = TempDir::new("ebpf-explore-warm");
-        let home_path = home_dir.0.join("home");
         let spec_path = home_dir.0.join("cluster.json");
         let spec = make_spec("ebpf-warm-explore", "warm_explore");
         fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
 
-        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
-            .env("FALSIM_HOME", &home_path)
+        let out = home_dir
+            .falsim()
             .args([
                 "cluster",
                 "explore",
@@ -1264,13 +1261,12 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         ("fail_buf", "ebpf_buf_invariant", "sync_hit=1"),
     ] {
         let home_dir = TempDir::new(&format!("ebpf-explore-{mode}"));
-        let home_path = home_dir.0.join("home");
         let spec_path = home_dir.0.join("cluster.json");
         let spec = make_spec(&format!("ebpf-{mode}"), mode);
         fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
 
-        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
-            .env("FALSIM_HOME", &home_path)
+        let out = home_dir
+            .falsim()
             .args([
                 "cluster",
                 "explore",
@@ -1315,7 +1311,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             .recorded_run_id
             .as_deref()
             .expect("recorded failing run id");
-        let home = Home::at(home_path).expect("open home");
+        let home = home_dir.home();
         let recorded = ClusterRun::find(&home, run_id).expect("open recorded run");
         let rep = recorded
             .replay(&home, CompareMachine::Every)
@@ -1330,13 +1326,12 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
     //    produce distinct 64-byte hashed IDs (<47-byte prefix>_<16-hex>).
     {
         let home_dir = TempDir::new("ebpf-explore-fail-long-id");
-        let home_path = home_dir.0.join("home");
         let spec_path = home_dir.0.join("cluster.json");
         let spec = make_spec("ebpf-fail-long-id", "fail_long_id");
         fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
 
-        let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
-            .env("FALSIM_HOME", &home_path)
+        let out = home_dir
+            .falsim()
             .args([
                 "cluster",
                 "explore",
@@ -1407,7 +1402,6 @@ fn declarative_ebpf_explore_and_cli_flag() {
         return;
     }
     let tmp = TempDir::new("decl-ebpf-explore");
-    let home_path = tmp.0.join("home");
     let spec_path = tmp.0.join("cluster.json");
     let cli_prog_path = tmp.0.join("sync_probe.json");
 
@@ -1513,8 +1507,8 @@ fn declarative_ebpf_explore_and_cli_flag() {
     };
     fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_falsim"))
-        .env("FALSIM_HOME", &home_path)
+    let out = tmp
+        .falsim()
         .args([
             "cluster",
             "explore",

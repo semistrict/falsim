@@ -514,6 +514,17 @@ services:
     assert.equal(sim.node("api").name, "api");
   });
 
+  test("runSpec uses the resolved spec path as the recording entry point", async (t) => {
+    const expected = path.join(process.cwd(), "suites", "cluster.json");
+    const invoke = t.mock.method(AsyncGrpcClient.prototype, "invokeJson", async () => ({}));
+    const cluster = new Cluster({ entryPoint: "runner.ts", dedicated: true });
+    await cluster.runSpec("suites/cluster.json", { backend: "local" });
+    assert.deepEqual(invoke.mock.calls[0].arguments, [
+      "RunSpec",
+      { path: expected, entry_point: expected, echo: false },
+    ]);
+  });
+
   test("cached snapshots fork by immutable ID and export only on request", async (t) => {
     const calls: Array<[string, Record<string, unknown>]> = [];
     const id = "9007199254740993";

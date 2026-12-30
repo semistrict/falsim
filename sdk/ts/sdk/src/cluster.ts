@@ -3257,8 +3257,10 @@ export class Cluster<TNodeName extends string = string> {
     if (specPath === undefined || specPath === null) {
       throw new RangeError("runSpec requires specPath when using the local backend");
     }
+    const entryPoint = this.hostPath(specPath);
     const req: Record<string, unknown> = {
-      path: this.hostPath(specPath),
+      path: entryPoint,
+      entry_point: entryPoint,
       echo: Boolean(opts.echo ?? false),
     };
     if (opts.seed !== undefined) req.seed = Math.trunc(opts.seed);

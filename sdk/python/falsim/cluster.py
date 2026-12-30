@@ -2416,7 +2416,8 @@ class Cluster:
 
         if path is None:
             raise ValueError("run_spec requires path when using the local backend")
-        req = cluster_pb2.RunSpecRequest(path=self._host_path(path), echo=bool(echo))
+        spec_path = self._host_path(path)
+        req = cluster_pb2.RunSpecRequest(path=spec_path, entry_point=spec_path, echo=bool(echo))
         if seed is not None:
             req.seed = int(seed)
         if schedule is not None:

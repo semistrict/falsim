@@ -305,6 +305,10 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         captured = {}
 
         class _FakeStub:
+            async def RunSpec(self, req):
+                captured["run_spec"] = (req.path, req.entry_point)
+                return SimpleNamespace(json="{}")
+
             async def PullImages(self, req):
                 captured["pull"] = (getattr(req, "spec_path", None), list(req.images))
                 return SimpleNamespace(json=json.dumps({"images": []}))
@@ -349,6 +353,9 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 )
             )
             asyncio.run(c.from_compose("docker-compose.yml", output="out/cluster.json"))
+            asyncio.run(c.run_spec(Path("out/cluster.json"), backend="local"))
+            spec = os.path.join(cwd, "out/cluster.json") if is_local else "out/cluster.json"
+            self.assertEqual(captured["run_spec"], (spec, spec))
             if is_local:
                 self.assertEqual(
                     captured["pull"],
@@ -388,22 +395,10 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
                 return await fn(_Stub())
 
-        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
-        c.name = "demo"
-        c._mem_mib = 256
-        c._cores = 1
-        c._stop_when = "all"
-        c._max_virtual_ms = 5000
-        c._slice_us = None
-        c._seed = None
-        c._epoch = None
-        c._network = {}
-        c._links = []
-        c._faults = []
-        c._nemesis = None
-        c._packages = []
-        c._nodes = []
-        c._started = False
+        c = self.cluster_mod.Cluster(
+            "demo", dedicated=True, entry_point="demo.py", mem_mib=256, cores=1,
+            stop_when="all", max_virtual_ms=5000,
+        )
         c._grpc = _StubGrpc()
         c.add_node(
             "n1",
@@ -427,6 +422,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
         asyncio.run(c.explore(time_budget_ms=5000))
         asyncio.run(c.explore(branches=12, time_budget_ms=5000))
+        self.assertEqual(captured[0]["entry_point"], os.path.abspath("demo.py"))
         self.assertNotIn("branches", captured[0])
         self.assertEqual(captured[0]["time_budget_ms"], 5000)
         self.assertEqual(captured[1]["branches"], 12)
