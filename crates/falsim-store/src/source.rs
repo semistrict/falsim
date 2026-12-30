@@ -36,6 +36,7 @@ use schema::{source_heads as heads, source_objects as objects, source_paths as p
 
 pub struct Objects {
     conn: SqliteConnection,
+    writer: Option<std::fs::File>,
     recording: Option<SqliteConnection>,
     reads: Option<ReadCache>,
     pending: std::collections::HashMap<Hash, Vec<u8>>,
@@ -77,6 +78,16 @@ impl Objects {
     pub fn device(db: &Path) -> Result<Self> {
         use diesel::connection::SimpleConnection;
         let mut store = Self::open(db, true)?;
+        // Avoid making small groups of writers wait on frequent WAL
+        // checkpoints. SQLite still checkpoints automatically at 32 MiB
+        // with the default 4 KiB page size, and on the last close.
+        store.conn.batch_execute("PRAGMA wal_autocheckpoint=8192")?;
+        // Separate from the entry lease and chunk locks, which coordinators
+        // can hold while waiting for a worker. Never open the SQLite file
+        // itself as a lock file, since closing it can release SQLite's locks.
+        store.writer = Some(crate::open_inherited_lock(
+            &db.with_extension("sqlite.source-lock"),
+        )?);
         store.reads = Some(ReadCache::default());
         if crate::durable() {
             store.conn.batch_execute("PRAGMA synchronous=NORMAL")?;
@@ -87,6 +98,7 @@ impl Objects {
     pub fn open(db: &Path, writable: bool) -> Result<Self> {
         Ok(Self {
             conn: connect_sqlite(db, if writable { "rw" } else { "ro" })?,
+            writer: None,
             recording: None,
             reads: None,
             pending: Default::default(),
@@ -318,13 +330,28 @@ impl Objects {
         batch: &[(Hash, Vec<u8>)],
         advance: Option<(i64, Hash, Hash)>,
     ) -> Result<()> {
+        let entries = self.pending.iter().chain(batch.iter().map(|(k, v)| (k, v)));
+        for (key, bytes) in entries.clone() {
+            ensure!(
+                blake3::hash(bytes).as_bytes() == key,
+                "VirtioFS input changed before capture"
+            );
+        }
+        // Let the kernel wake competing devices at commit instead of having
+        // SQLite put each losing worker through its escalating busy sleeps.
+        // Readers and private writes never take this lock.
+        let permit = self
+            .writer
+            .as_ref()
+            .map(std::fs::File::try_clone)
+            .transpose()?
+            .map(crate::LockFile::from);
+        if let Some(lock) = &permit {
+            lock.lock()?;
+        }
         self.conn
             .immediate_transaction::<_, anyhow::Error, _>(|conn| {
-                for (key, bytes) in self.pending.iter().chain(batch.iter().map(|(k, v)| (k, v))) {
-                    ensure!(
-                        blake3::hash(bytes).as_bytes() == key,
-                        "VirtioFS input changed before capture"
-                    );
+                for (key, bytes) in entries {
                     let added = diesel::insert_into(objects::table)
                         .values((objects::hash.eq(key.as_slice()), objects::data.eq(bytes)))
                         .on_conflict_do_nothing()
@@ -349,6 +376,7 @@ impl Objects {
                 }
                 Ok(())
             })?;
+        drop(permit);
         self.pending.clear();
         self.pending_bytes = 0;
         Ok(())

@@ -132,7 +132,10 @@ costs. Exploration uses private in-memory checkpoints and skips the
 persistent warm-root cache when nodes have source mounts.
 
 The device reuses a SQLite connection and its prepared statements. It
-caches up to 512 verified immutable objects or 2 MiB. Guest writes are
+caches up to 512 verified immutable objects or 2 MiB. It also keeps one
+decoded bucket of up to 64 inodes when its encoded size fits in 2 MiB.
+The cache key is the bucket hash from the active root. Rewinding to an
+older version automatically selects the old metadata. Guest writes are
 visible immediately in that branch. A separate buffer holds up to 512
 objects or 2 MiB of private writes. When it fills, the device discards
 superseded versions and commits a batch if space is still tight. Snapshots
@@ -140,9 +143,13 @@ and newly captured host inputs also commit pending writes.
 
 Guest `fsync` and `fsyncdir` acknowledge ordered private writes without
 forcing a host disk sync. Live devices use SQLite WAL with
-`synchronous=NORMAL`. A host power loss can lose recent commits. Writers
-in one entry still take turns committing. Replay opens the recording
-read-only and reconstructs
+`synchronous=NORMAL`. A host power loss can lose recent commits. Devices
+verify batches in parallel, then take turns publishing through a file
+lock next to the entry database. This keeps competing processes from
+sleeping through SQLite retry intervals. Readers and buffered edits do
+not take the lock. WAL checkpoints on the device connection start at
+8,192 pages (normally 32 MiB). They can still delay queued writers.
+Replay opens the recording read-only and reconstructs
 guest writes in a private temporary database. Source files use ordinary
 FUSE reads. Only the coverage device supports DAX.
 
@@ -165,6 +172,12 @@ creation and concurrent writes. The regular test suite also counts actual
 SQLite connection attempts. It fails if 385 requests on one device open
 more than one connection. A second test overwrites and syncs a page 1,024
 times and checks that the final version survives a snapshot flush.
+
+The sustained writer benchmark runs one, four and eight branches against
+the same database. Each branch commits 128 batches of sixteen distinct
+4 KiB pages. Compare end-to-end flush latency and the elapsed time through
+the last database close. The `begin` measurements cover SQLite's
+`BEGIN IMMEDIATE` alone, a subset of a flush.
 
 ```sh
 mkdir -p target/bench-tmp
@@ -202,3 +215,21 @@ python3 tools/bench-virtiofs.py target/playwright --pairs 2 --workers 2
   behavior. The other arm uses the same files as read-only mounts. Timing
   covers the full cluster command, including boot, login, fork and recording.
   Both arms use prebuilt images and skip the optional setup cache.
+
+### Profile the transaction phase
+
+On a Linux machine with permission to sample the benchmark, record the
+command with the same monotonic clock as the host markers. Select each
+arm's process and time window from the samples. This excludes image
+preparation, database initialization and teardown from the CPU profile.
+
+```sh
+perf record --clockid mono -F 997 -e cpu-clock -o target/pg.data -- python3 tools/bench-pgbench.py target/pg-profile --pairs 1
+jq -r '[.pid, .start_monotonic, .end_monotonic] | @tsv' target/pg-profile/samples.jsonl |
+while read -r pid begin end; do
+    perf report -i target/pg.data --stdio --pid "$pid" --time "$begin,$end"
+done
+```
+
+CPU sampling misses time spent asleep while waiting for another writer.
+Use the sustained writer benchmark to measure that delay separately.

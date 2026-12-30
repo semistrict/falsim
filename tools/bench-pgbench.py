@@ -72,7 +72,7 @@ def run(path, arm):
     cmd = command(path, arm)
     print(f"Running {path}", flush=True)
     markers = {}
-    start = time.perf_counter()
+    start = time.monotonic()
     with (
         (path / "log").open("wb") as log,
         subprocess.Popen(
@@ -82,11 +82,11 @@ def run(path, arm):
         for line in proc.stdout:
             for marker in (b"BENCH_START", b"BENCH_END"):
                 if line.strip().endswith(marker):
-                    markers[marker] = time.perf_counter()
+                    markers[marker] = time.monotonic()
             log.write(line)
             log.flush()
         status = proc.wait()
-    total = time.perf_counter() - start
+    total = time.monotonic() - start
     output = (path / "log").read_text()
     if (
         status
@@ -104,6 +104,9 @@ def run(path, arm):
         db_bytes = db.stat().st_size
     return dict(
         arm=arm,
+        pid=proc.pid,
+        start_monotonic=markers[b"BENCH_START"],
+        end_monotonic=markers[b"BENCH_END"],
         seconds=elapsed,
         tps=1000 / elapsed,
         total_s=total,

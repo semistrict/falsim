@@ -8,16 +8,23 @@ use std::time::Instant;
 
 thread_local! {
     static OPENS: Cell<usize> = const { Cell::new(0) };
+    static BEGIN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ACQUIRE_NS: Cell<Option<u128>> = const { Cell::new(None) };
 }
 
 fn count_connections() -> Result<()> {
     // Count real Diesel connection attempts, including accidental opens in
     // helpers below the dispatcher. The counter belongs to the caller thread.
     set_default_instrumentation(|| {
-        Some(Box::new(|event: InstrumentationEvent<'_>| {
-            if matches!(event, InstrumentationEvent::StartEstablishConnection { .. }) {
-                OPENS.set(OPENS.get() + 1);
+        Some(Box::new(|event: InstrumentationEvent<'_>| match event {
+            InstrumentationEvent::StartEstablishConnection { .. } => OPENS.set(OPENS.get() + 1),
+            InstrumentationEvent::BeginTransaction { .. } => BEGIN.set(Some(Instant::now())),
+            InstrumentationEvent::FinishQuery { .. } => {
+                if let Some(start) = BEGIN.take() {
+                    ACQUIRE_NS.set(Some(start.elapsed().as_nanos()));
+                }
             }
+            _ => {}
         }))
     })?;
     OPENS.set(0);
@@ -146,6 +153,85 @@ fn branches(fs: &SourceConfig, label: &str, samples: &mut Samples) -> Result<()>
         samples.time(label, || child.start_branch())?;
         assert_eq!(child.inputs()?, inputs);
         assert_ne!(child.branch, fs.branch);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "disk-backed SQLite writer contention benchmark"]
+fn sustained_writers() -> Result<()> {
+    const ROUNDS: u64 = 128;
+    count_connections()?;
+    for writers in [1, 4, 8] {
+        let dir = Fixture::new("writers")?;
+        let path = dir.0.join("wal");
+        fs::File::create(&path)?;
+        let fs = dir.mount(&path, false)?;
+        let mut root = fs.root;
+        dispatch(&fs, &mut root, &request(3, 3, &[0; 16]), 0)?;
+        let inputs = fs.inputs()?;
+        let mut branches = Vec::new();
+        for _ in 0..writers {
+            let mut child = fs.clone().with_inputs(inputs);
+            child.start_branch()?;
+            dispatch(&child, &mut root, &request(3, 3, &[0; 16]), 0)?;
+            branches.push(child);
+        }
+        let start = Barrier::new(writers);
+        let mut samples = Samples::default();
+        let wall = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut threads = Vec::new();
+            for (worker, child) in branches.iter().enumerate() {
+                let start = &start;
+                threads.push(scope.spawn(move || -> Result<_> {
+                    let mut current = root;
+                    let mut trial = Samples::default();
+                    start.wait();
+                    let begin = Instant::now();
+                    for round in 0..ROUNDS {
+                        for page in 0..16 {
+                            let mut req = io(16, (round * 16 + page) * 4096, 4096);
+                            req[80] = worker as u8 + 1;
+                            dispatch(child, &mut current, &req, 0)?;
+                        }
+                        ACQUIRE_NS.set(None);
+                        trial.time("flush", || child.flush(&current))?;
+                        // Diesel emits BeginTransaction just before BEGIN IMMEDIATE.
+                        let ns = ACQUIRE_NS.take().context("missing SQLite transaction")?;
+                        trial.0.entry("begin".into()).or_default().push(ns);
+                    }
+                    let elapsed = begin.elapsed().as_nanos();
+                    let read = dispatch(child, &mut current, &io(15, 0, 1), 0)?;
+                    assert_eq!(read[16], worker as u8 + 1);
+                    Ok((elapsed, trial))
+                }));
+            }
+            let mut longest = 0;
+            for thread in threads {
+                let (elapsed, trial) = thread.join().unwrap()?;
+                longest = longest.max(elapsed);
+                for (name, values) in trial.0 {
+                    samples
+                        .0
+                        .entry(format!("{name}_{writers}_writers"))
+                        .or_default()
+                        .extend(values);
+                }
+            }
+            println!(
+                "writers={writers} commits={} longest_ns={longest}",
+                writers as u64 * ROUNDS
+            );
+            Ok(())
+        })?;
+        drop(branches);
+        drop(fs);
+        println!(
+            "writers={writers} through_close_ns={}",
+            wall.elapsed().as_nanos()
+        );
+        samples.report();
     }
     Ok(())
 }
@@ -408,6 +494,33 @@ fn repeated_syncs_keep_only_the_live_versions_until_snapshot() -> Result<()> {
 }
 
 #[test]
+fn decoded_bucket_follows_the_selected_root_across_rewind() -> Result<()> {
+    let dir = Fixture::new("rewind")?;
+    let path = dir.0.join("data");
+    fs::File::create(&path)?;
+    let fs = dir.mount(&path, false)?;
+    let mut current = fs.root;
+    let mut write = io(16, 0, 4);
+    let read = io(15, 0, 4);
+    write[80..].copy_from_slice(b"base");
+    dispatch(&fs, &mut current, &write, 0)?;
+    fs.flush(&current)?;
+    let base = current;
+    write[80..].copy_from_slice(b"edit");
+    dispatch(&fs, &mut current, &write, 0)?;
+    fs.flush(&current)?;
+    let edited = current;
+    for (key, expected) in [(base, b"base"), (edited, b"edit"), (base, b"base")] {
+        current = key;
+        assert_eq!(&dispatch(&fs, &mut current, &read, 0)?[16..], expected);
+    }
+    dispatch(&fs, &mut current, &io(16, 4, 1), 0)?;
+    fs.flush(&current)?;
+    assert_eq!(&dispatch(&fs, &mut current, &read, 0)?[16..], b"base");
+    Ok(())
+}
+
+#[test]
 fn failed_flush_keeps_private_pages_and_forks_read_their_own_edits() -> Result<()> {
     let dir = Fixture::new("flush")?;
     let path = dir.0.join("large");
@@ -425,6 +538,10 @@ fn failed_flush_keeps_private_pages_and_forks_read_their_own_edits() -> Result<(
     dispatch(&fs, &mut parent, &request(30, ROOT, &[0; 16]), 0)?;
     assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
     assert!(fs.flush(&parent).is_err());
+    // A failed transaction must not leave other devices blocked.
+    let writer = falsim_store::open_lock(&dir.db().with_extension("sqlite.source-lock"))?;
+    writer.try_lock()?;
+    drop(writer);
     assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
     db.batch_execute("DROP TRIGGER reject_writes")?;
     fs.flush(&parent)?;

@@ -28,7 +28,13 @@ const LINK: u32 = 0o120000;
 // A device owns its SQLite statement cache. Snapshots and worker configs
 // carry hashes only. Cloning a config never shares a connection with a fork.
 #[derive(Debug, Default)]
-struct RequestStore(Mutex<Option<Objects>>);
+struct RequestStore(Mutex<Option<Device>>);
+
+#[derive(Debug)]
+struct Device {
+    store: Objects,
+    bucket: BucketCache,
+}
 
 impl Clone for RequestStore {
     fn clone(&self) -> Self {
@@ -91,6 +97,33 @@ struct Root {
 }
 
 type Bucket = BTreeMap<u64, Inode>;
+
+// Keep one decoded bucket for the current device. A hash mismatch after
+// rewind or a sibling edit always reloads from the selected tree.
+#[derive(Debug, Default)]
+struct BucketCache(Option<(Hash, Bucket)>);
+
+impl BucketCache {
+    fn inode(&mut self, root: &Root, store: &mut Objects, id: u64) -> Result<Inode> {
+        let key = root
+            .buckets
+            .get(&(id / BUCKET))
+            .context("missing inode bucket")?;
+        if let Some((cached, bucket)) = &self.0
+            && key == cached
+        {
+            return bucket.get(&id).cloned().context("missing inode");
+        }
+        let bytes = store.get(key)?.context("missing inode bucket")?;
+        let mut bucket: Bucket = decode(&bytes)?;
+        if bytes.len() > 2 << 20 {
+            return bucket.remove(&id).context("missing inode");
+        }
+        let inode = bucket.get(&id).cloned().context("missing inode")?;
+        self.0 = Some((*key, bucket));
+        Ok(inode)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Inode {
@@ -302,11 +335,15 @@ fn object<T: Serialize>(value: &T, batch: &mut Vec<(Hash, Vec<u8>)>) -> Result<H
 
 fn load<T: serde::de::DeserializeOwned>(store: &mut Objects, key: &Hash) -> Result<T> {
     let bytes = store.get(key)?.context("missing VirtioFS metadata")?;
+    decode(&bytes)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(bytes.len() as u64)
         .reject_trailing_bytes()
-        .deserialize(&bytes)?)
+        .deserialize(bytes)?)
 }
 
 fn bytes(store: &mut Objects, hash: Hash, len: u64) -> Result<Vec<u8>> {
@@ -1325,6 +1362,16 @@ impl Root {
         changes: Bucket,
         batch: &mut Vec<(Hash, Vec<u8>)>,
     ) -> Result<Hash> {
+        self.stage_cached(store, changes, batch, &mut BucketCache::default())
+    }
+
+    fn stage_cached(
+        &mut self,
+        store: &mut Objects,
+        changes: Bucket,
+        batch: &mut Vec<(Hash, Vec<u8>)>,
+        cache: &mut BucketCache,
+    ) -> Result<Hash> {
         let mut dirty = BTreeMap::new();
         for (id, mut inode) in changes {
             if let Data::File(file) = &mut inode.data {
@@ -1334,18 +1381,27 @@ impl Root {
             let bucket = match dirty.entry(num) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let old = self
-                        .buckets
-                        .get(&num)
-                        .map(|key| load::<Bucket>(store, key))
-                        .transpose()?;
-                    entry.insert(old.unwrap_or_default())
+                    let old = match self.buckets.get(&num) {
+                        None => Bucket::new(),
+                        Some(key) => match cache.0.take_if(|(cached, _)| cached == key) {
+                            Some((_, bucket)) => bucket,
+                            None => load(store, key)?,
+                        },
+                    };
+                    entry.insert(old)
                 }
             };
             bucket.insert(id, inode);
         }
         for (num, bucket) in dirty {
-            self.buckets.insert(num, object(&bucket, batch)?);
+            let key = object(&bucket, batch)?;
+            self.buckets.insert(num, key);
+            if batch
+                .last()
+                .is_some_and(|(_, bytes)| bytes.len() <= 2 << 20)
+            {
+                cache.0 = Some((key, bucket));
+            }
         }
         object(self, batch)
     }
@@ -1436,7 +1492,7 @@ fn compact(store: &mut Objects, current: &Hash) -> Result<()> {
 
 impl SourceConfig {
     pub(crate) fn flush(&self, current: &Hash) -> Result<()> {
-        if let Some(store) = self
+        if let Some(Device { store, .. }) = self
             .requests
             .0
             .lock()
@@ -1483,12 +1539,15 @@ impl SourceConfig {
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?;
-        let store = match connection.as_mut() {
-            Some(store) => store,
-            None => connection.insert(if self.branch.is_some() {
-                Objects::device(&self.database)?
-            } else {
-                Objects::replay(&self.database)?
+        let Device { store, bucket } = match connection.as_mut() {
+            Some(device) => device,
+            None => connection.insert(Device {
+                store: if self.branch.is_some() {
+                    Objects::device(&self.database)?
+                } else {
+                    Objects::replay(&self.database)?
+                },
+                bucket: BucketCache::default(),
             }),
         };
         if op == 1
@@ -1500,7 +1559,7 @@ impl SourceConfig {
         if id >= root.next {
             return err(2);
         }
-        let mut inode = root.inode(store, id)?;
+        let mut inode = bucket.inode(&root, store, id)?;
         let mut changes = Bucket::new();
         let mut batch = Vec::new();
         let mut reply = Vec::new();
@@ -1520,7 +1579,7 @@ impl SourceConfig {
                 let Some(child) = entries.entries.get(key) else {
                     return err(2);
                 };
-                let mut target = root.inode(store, *child)?;
+                let mut target = bucket.inode(&root, store, *child)?;
                 self.observe(store, &mut target)?;
                 return ok(&target.entry(*child));
             }
@@ -1783,7 +1842,7 @@ impl SourceConfig {
             _ => return err(38),
         }
         changes.insert(id, inode);
-        let next = root.stage(store, changes, &mut batch)?;
+        let next = root.stage_cached(store, changes, &mut batch, bucket)?;
         store.stage(batch, |s| compact(s, current))?;
         *current = next;
         ok(&reply)
