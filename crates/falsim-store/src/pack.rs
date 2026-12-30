@@ -24,7 +24,6 @@ impl Layout {
         if dir.join("format").try_exists()? || dir.join("index").try_exists()? {
             bail!("unsupported legacy store in {}", dir.display());
         }
-        fs::create_dir_all(&packs)?;
         Ok(Self {
             dir: dir.to_owned(),
             db,
@@ -105,7 +104,7 @@ impl<'a> PackWriter<'a> {
                 writer.open = Some(Pack {
                     id,
                     size,
-                    file: BufWriter::new(file),
+                    file: BufWriter::with_capacity(256 * 1024, file),
                 });
             }
         }
@@ -144,7 +143,7 @@ impl<'a> PackWriter<'a> {
                     self.open = Some(Pack {
                         id,
                         size: 0,
-                        file: BufWriter::new(file),
+                        file: BufWriter::with_capacity(256 * 1024, file),
                     });
                 }
                 // A crash before the first commit left an unindexed file.

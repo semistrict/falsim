@@ -1081,13 +1081,6 @@ fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
     Ok(())
 }
 
-fn seal_tree_db_best_effort(tree_dir: &Path) {
-    let db_path = crate::session_db::cluster_db_path(tree_dir);
-    if let Ok(mut db) = crate::session_db::SessionDb::open_readwrite(&db_path) {
-        let _ = db.seal_single_file();
-    }
-}
-
 fn count_leaves(branch: &ForkBranchResult) -> (usize, usize, usize) {
     if branch.children.is_empty() {
         let passed = usize::from(branch.verdict == "passed");
@@ -1224,7 +1217,6 @@ pub fn try_run_fork_tree_from_cache(
         &sem,
         Some(probe),
     );
-    seal_tree_db_best_effort(&tree_dir);
     drop(read_lease);
     let results = results_res?;
     let wall_ms = t0.elapsed().as_millis() as u64;
@@ -1398,7 +1390,6 @@ pub fn run_fork_tree_in_place(
                 &sem,
                 None,
             );
-            seal_tree_db_best_effort(&tree_dir);
             drop(tree_lease);
             let results = children_res?;
 

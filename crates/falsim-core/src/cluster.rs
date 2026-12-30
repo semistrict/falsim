@@ -4879,9 +4879,6 @@ impl ClusterRun {
             }
             removed.push(run_id.clone());
         }
-        for db in databases.values_mut() {
-            db.seal_single_file()?;
-        }
         Ok(removed)
     }
 }

@@ -259,6 +259,7 @@ impl Store {
 
     pub fn open(dir: &Path) -> Result<Store> {
         let layout = Layout::new(dir)?;
+        fs::create_dir_all(&layout.packs)?;
         let lock = layout.lock()?;
         lock.lock_shared()?;
         let index = catalog::open(&layout, true)?;
@@ -274,8 +275,7 @@ impl Store {
         let layout = Layout::new(dir)?;
         let lock = layout.lock()?;
         lock.lock_shared()?;
-        let mut conn = catalog::connect(&layout.db, "ro")?;
-        let index = catalog::load(&mut conn, &layout, false)?;
+        let index = catalog::open(&layout, false)?;
         Ok(Self::from_index(layout, lock, index))
     }
 
@@ -292,8 +292,7 @@ impl Store {
     /// Refresh once before a scan that expects many misses (e.g. resolving
     /// a mix of local and ancestor pages). No per-page database round trips.
     pub fn refresh(&self) -> Result<()> {
-        self.index()
-            .refresh(&mut catalog::connect(&self.layout.db, "ro")?)
+        self.index().refresh_from(&self.layout.db)
     }
 
     /// Check the current cache without a database lookup. Use after a bulk refresh.
@@ -307,9 +306,10 @@ impl Store {
 
     fn location(&self, hash: &Hash) -> Result<Option<Location>> {
         let mut index = self.index();
-        if !index.pages.contains_key(hash) {
-            index.refresh(&mut catalog::connect(&self.layout.db, "ro")?)?;
+        if let Some(loc) = index.pages.get(hash) {
+            return Ok(Some(*loc));
         }
+        index.refresh_from(&self.layout.db)?;
         Ok(index.pages.get(hash).copied())
     }
 

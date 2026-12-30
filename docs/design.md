@@ -1255,13 +1255,18 @@ its original compression in a whole file under `blobs/sha256/`. Each EROFS
 image is also one whole file so a VM can read it directly. The global
 cache never packs these files as guest memory pages.
 
-The `chunks` table maps each hash to a pack number, offset, compressed
-length, original length and codec. The `packs` table records each pack's
-committed length, creation time and whether it is sealed. Only compressed
-frames go in the numbered pack files. Diesel migrations version the catalog.
+Each row in `chunks` describes up to 1,024 consecutive zstd frames with
+the same original length. It records the pack number, starting offset and
+original length once, then a hash and compressed length for each frame.
+Workers verify the batch checksum, reject duplicate hashes and reconstruct
+offsets in memory. The `packs` table records each pack's committed length,
+creation time and whether it is sealed. Only compressed frames go in the
+numbered pack files. Diesel migrations version the catalog.
 The previous flat index format is unsupported.
 
-Workers cache locations in memory. A writer compresses pages in parallel,
+Shared databases stay in WAL mode so workers can open them concurrently.
+Snapshot export seals its database into a single file before publication.
+A writer compresses pages in parallel,
 then takes the SQLite write lock and checks for pages another worker just
 published. It appends the remaining frames, flushes them and commits their
 locations and pack lengths together. A failed append leaves no visible

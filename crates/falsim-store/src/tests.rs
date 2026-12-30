@@ -467,6 +467,48 @@ fn a_store_only_read_writes_nothing() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn inspection_and_gc_do_not_initialize_a_missing_store() {
+    let dir = tmp("missing-store");
+    fs::create_dir(&dir).unwrap();
+    assert!(Store::inspect(&dir).is_err());
+    assert!(Collector::lock(&dir).is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+    fs::create_dir(dir.join("packs")).unwrap();
+    assert!(Store::inspect(&dir).is_err());
+    let collector = Collector::lock(&dir).unwrap().unwrap();
+    for act in [Act::DryRun, Act::Remove] {
+        assert!(collector.collect(&PageSet::default(), act).is_err());
+    }
+    assert!(files(&dir).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inspection_and_dry_run_leave_an_uncommitted_tail_for_recovery() {
+    let dir = tmp("inspect-tail");
+    let hash = Store::open(&dir).unwrap().put(&page(1)).unwrap();
+    let pack = dir.join("packs/00000000.pack");
+    let committed = files(&dir);
+    OpenOptions::new()
+        .append(true)
+        .open(pack)
+        .unwrap()
+        .write_all(&[42])
+        .unwrap();
+    let before = files(&dir);
+    assert!(Store::inspect(&dir).unwrap().cached(&hash));
+    let collector = Collector::lock(&dir).unwrap().unwrap();
+    let plan = collector.collect(&live(&[hash]), Act::DryRun).unwrap();
+    assert_eq!(plan, Collected { pages: 0, bytes: 1 });
+    drop(collector);
+    assert_eq!(files(&dir), before);
+    assert!(Store::open(&dir).unwrap().cached(&hash));
+    assert_eq!(files(&dir), committed);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn on_disk(dir: &Path) -> u64 {
     on_disk_packs(&dir.join("packs"))
 }
@@ -571,6 +613,7 @@ fn truncated_committed_pack_stops_open_and_collection() {
     let file = dir.join("packs/00000000.pack");
     let original = fs::read(&file).unwrap();
     fs::write(&file, &original[..original.len() - 1]).unwrap();
+    assert!(Store::inspect(&dir).is_err());
     assert!(Store::open(&dir).is_err());
     for act in [Act::DryRun, Act::Remove] {
         assert!(
@@ -648,13 +691,105 @@ fn a_page_that_reads_back_wrong_is_refused() {
 }
 
 #[test]
-fn missing_chunk_row_and_future_schema_block_recovery_and_gc() {
+fn a_clean_wal_store_opens_while_another_worker_holds_the_writer_lock() -> Result<()> {
+    use diesel::connection::SimpleConnection;
+    let dir = tmp("wal-read");
+    let hash = Store::open(&dir)?.put(&page(1))?;
+    let mut writer = catalog::connect(&dir.join(DATABASE), "rw")?;
+    writer.batch_execute("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        let path = &dir;
+        scope.spawn(move || tx.send(Store::open(path)).unwrap());
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(3));
+        writer.batch_execute("ROLLBACK").unwrap();
+        opened
+    });
+    assert!(result??.cached(&hash));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn mixed_frame_sizes_survive_reopen_and_compaction() -> Result<()> {
+    let dir = tmp("mixed-frames");
+    let pages = [page(1), page(2), vec![3; 8192], vec![4; 8192], page(5)];
+    let hashes = Store::open(&dir)?.put_all(&slices(&pages))?;
+    for first in [0, 1] {
+        if first == 1 {
+            let gc = Collector::lock(&dir)?.unwrap();
+            assert_eq!(gc.collect(&live(&hashes[first..]), Act::Remove)?.pages, 1);
+        }
+        let store = Store::inspect(&dir)?;
+        for (hash, page) in hashes.iter().zip(&pages).skip(first) {
+            let mut out = vec![0; page.len()];
+            store.get(hash, &mut out)?;
+            assert_eq!(out, *page);
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn duplicate_hashes_reject_the_entire_refresh_even_with_valid_checksums() -> Result<()> {
+    use diesel::connection::SimpleConnection;
+    let dir = tmp("duplicate-batch");
+    let mut writer = Store::open(&dir)?;
+    let first = writer.put(&page(1))?;
+    let reader = Store::open(&dir)?;
+    let tail = writer.put_all(&[&page(2), &page(3)])?;
+    let second = writer.location(&tail[0])?.unwrap();
+    let third = writer.location(&tail[1])?.unwrap();
+    drop(writer);
+    let mut conn = catalog::connect(&dir.join(DATABASE), "rw")?;
+    for duplicate in [first, tail[0]] {
+        conn.batch_execute("DELETE FROM chunks WHERE offset > 0")?;
+        catalog::record_chunks(&mut conn, &[(tail[0], second), (duplicate, third)])?;
+        assert!(
+            reader
+                .refresh()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        assert!(!reader.cached(&tail[0]));
+        reader.get(&first, &mut [0; PAGE])?;
+        assert!(Store::inspect(&dir).is_err());
+        assert!(Store::open(&dir).is_err());
+    }
+    drop(reader);
+    let gc = Collector::lock(&dir)?.unwrap();
+    assert!(gc.collect(&PageSet::default(), Act::Remove).is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn damaged_catalog_blocks_inspection_recovery_and_gc() {
     use diesel::connection::SimpleConnection;
     for (name, damage) in [
         ("gap", "DELETE FROM chunks WHERE offset = 0"),
         (
+            "bad-hash",
+            "UPDATE chunks SET entries = CAST(zeroblob(1) || substr(entries, 2) AS BLOB)",
+        ),
+        ("bad-size", "UPDATE chunks SET uncompressed_size = 1"),
+        (
+            "short-batch",
+            "PRAGMA ignore_check_constraints=ON; UPDATE chunks SET entries = substr(entries, 1, 35)",
+        ),
+        (
+            "long-batch",
+            "PRAGMA ignore_check_constraints=ON; UPDATE chunks SET entries = CAST(entries || zeroblob(1) AS BLOB)",
+        ),
+        (
             "future",
             "INSERT INTO __diesel_schema_migrations(version) VALUES ('9999')",
+        ),
+        (
+            "missing-migration",
+            "DELETE FROM __diesel_schema_migrations",
         ),
         (
             "size",
@@ -665,15 +800,21 @@ fn missing_chunk_row_and_future_schema_block_recovery_and_gc() {
         let mut store = Store::open(&dir).unwrap();
         put_pages(&mut store, 1, 3);
         drop(store);
-        let before = files(&dir.join("packs"));
         catalog::connect(&dir.join(DATABASE), "rw")
             .unwrap()
             .batch_execute(damage)
             .unwrap();
-        assert!(Store::open(&dir).is_err());
+        let before = files(&dir);
+        assert!(Store::inspect(&dir).is_err(), "inspection accepted {name}");
+        assert!(Store::open(&dir).is_err(), "recovery accepted {name}");
         let collector = Collector::lock(&dir).unwrap().unwrap();
-        assert!(collector.collect(&PageSet::default(), Act::Remove).is_err());
-        assert_eq!(before, files(&dir.join("packs")));
+        for act in [Act::DryRun, Act::Remove] {
+            assert!(
+                collector.collect(&PageSet::default(), act).is_err(),
+                "{act:?} accepted {name}"
+            );
+        }
+        assert_eq!(before, files(&dir));
         fs::remove_dir_all(dir).unwrap();
     }
 }

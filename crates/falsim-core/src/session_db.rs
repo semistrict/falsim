@@ -1415,6 +1415,9 @@ impl<'a> Pages for LayeredPages<'a> {
             out.fill(0);
             return Ok(());
         }
+        if let (Some(store), None) | (None, Some(store)) = (self.local, self.ancestor) {
+            return store.get(hash, out);
+        }
         if let Some(local) = self.local
             && local.cached(hash)
         {

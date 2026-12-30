@@ -6,6 +6,9 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
+#[cfg(test)]
+mod bench;
+
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
 
 #[allow(
@@ -25,28 +28,93 @@ mod schema {
     }
     diesel::table! {
         chunks (pack_id, offset) {
-            hash -> Binary,
             pack_id -> BigInt,
             offset -> BigInt,
-            compressed_size -> BigInt,
             uncompressed_size -> BigInt,
-            compression -> Integer,
+            entries -> Binary,
+            checksum -> Binary,
         }
     }
 }
 use schema::{chunks, packs};
 
-const ZSTD: i32 = 1;
+const BATCH_SIZE: usize = 1024;
+const ENTRY_SIZE: usize = 32 + 4;
 
 #[derive(Insertable, Queryable)]
 #[diesel(table_name = chunks, treat_none_as_default_value = false)]
-struct Chunk {
-    hash: Vec<u8>,
+struct Batch {
     pack_id: i64,
     offset: i64,
-    compressed_size: i64,
     uncompressed_size: i64,
-    compression: i32,
+    entries: Vec<u8>,
+    checksum: Vec<u8>,
+}
+
+impl Batch {
+    fn compute_checksum(&self) -> Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&self.pack_id.to_le_bytes());
+        hash.update(&self.offset.to_le_bytes());
+        hash.update(&self.uncompressed_size.to_le_bytes());
+        hash.update(&self.entries);
+        *hash.finalize().as_bytes()
+    }
+
+    fn encode(group: &[(Hash, Location)]) -> Result<Self> {
+        let first = group[0].1;
+        let mut batch = Self {
+            pack_id: first.pack.into(),
+            offset: first.offset.try_into()?,
+            uncompressed_size: first.raw.try_into()?,
+            entries: Vec::with_capacity(group.len() * ENTRY_SIZE),
+            checksum: Vec::new(),
+        };
+        for (hash, loc) in group {
+            batch.entries.extend_from_slice(hash);
+            batch.entries.extend_from_slice(&loc.len.to_le_bytes());
+        }
+        batch.checksum = batch.compute_checksum().to_vec();
+        Ok(batch)
+    }
+
+    fn decode(&self, known: &Locations, staged: &mut Locations, expected: u64) -> Result<u64> {
+        let pack = u32::try_from(self.pack_id)?;
+        let mut offset = u64::try_from(self.offset)?;
+        let raw = usize::try_from(self.uncompressed_size)?;
+        let (records, tail) = self.entries.as_chunks::<ENTRY_SIZE>();
+        if raw == 0
+            || records.is_empty()
+            || records.len() > BATCH_SIZE
+            || !tail.is_empty()
+            || self.checksum != self.compute_checksum()
+        {
+            bail!("invalid chunk batch at pack {pack} offset {offset}");
+        }
+        if offset != expected {
+            bail!("noncontiguous chunk at pack {pack} offset {offset}");
+        }
+        for record in records {
+            let hash: Hash = record[..32].try_into()?;
+            let len = u32::from_le_bytes(record[32..].try_into()?);
+            if hash == ZERO_PAGE || len == 0 {
+                bail!("invalid chunk at pack {pack} offset {offset}");
+            }
+            let loc = Location {
+                pack,
+                offset,
+                len,
+                raw,
+            };
+            if known.contains_key(&hash) || staged.insert(hash, loc).is_some() {
+                bail!("duplicate chunk {}", hex(&hash));
+            }
+            offset = offset
+                .checked_add(u64::from(len))
+                .context("pack overflow")?;
+        }
+        Ok(offset)
+    }
 }
 
 #[derive(Default)]
@@ -66,65 +134,64 @@ impl Index {
         }
     }
 
+    pub(crate) fn refresh_from(&mut self, db: &Path) -> Result<()> {
+        connect(db, "ro")?.transaction(|conn| self.refresh(conn))
+    }
+
+    // Read pack sizes and directory rows from the same SQLite snapshot.
     pub(crate) fn refresh(&mut self, conn: &mut SqliteConnection) -> Result<()> {
+        let (pack, end) = self.cursor.unwrap_or_default();
+        let id = i64::from(pack);
+        let sizes = packs::table
+            .filter(packs::id.ge(id))
+            .select((packs::id, packs::committed_size))
+            .load::<(i64, i64)>(conn)?;
+        if self.cursor.is_some() && sizes.as_slice() == [(id, i64::try_from(end)?)] {
+            return Ok(());
+        }
+
+        // Validate the entire tail before publishing any of it. GC holds the
+        // directory exclusively, so the cached prefix cannot move underneath us.
+        let mut ends = HashMap::new();
+        if self.cursor.is_some() {
+            ends.insert(id, end);
+        }
+        let mut staged = Locations::default();
+        let mut cursor = self.cursor;
         let mut query = chunks::table.into_boxed();
-        if let Some((pack, end)) = self.cursor {
-            let last = last_pack(conn)?;
-            if last.is_some_and(|(id, size, _)| (id, size) == (pack, end)) {
-                return Ok(());
-            }
-            let id = i64::from(pack);
-            // Keep the common append on one contiguous (pack_id, offset)
-            // range. An OR over all packs can scan the entire ordered index
-            // under the write lock on each handoff between workers.
+        if self.cursor.is_some() {
             let tail = chunks::pack_id
                 .eq(id)
                 .and(chunks::offset.ge(i64::try_from(end)?));
-            query = if last.is_some_and(|(last_id, _, _)| last_id == pack) {
+            query = if sizes.len() == 1 {
                 query.filter(tail)
             } else {
                 query.filter(tail.or(chunks::pack_id.gt(id)))
             };
         }
-        let mut staged = Vec::new();
-        let mut cursor = self.cursor;
         for row in query
             .order((chunks::pack_id, chunks::offset))
-            .load_iter::<Chunk, _>(conn)?
+            .load_iter::<Batch, _>(conn)?
         {
             let row = row?;
-            let hash: Hash = row
-                .hash
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid chunk hash"))?;
-            let loc = Location {
-                pack: row.pack_id.try_into()?,
-                offset: row.offset.try_into()?,
-                len: row.compressed_size.try_into()?,
-                raw: row.uncompressed_size.try_into()?,
-            };
-            if row.compression != ZSTD
-                || hash == ZERO_PAGE
-                || loc.raw == 0
-                || loc.len == 0
-                || loc.offset.checked_add(loc.len.into()).is_none()
-            {
-                bail!("invalid location or codec for chunk {}", hex(&hash));
-            }
-            let expected = cursor
-                .filter(|(pack, _)| *pack == loc.pack)
-                .map_or(0, |(_, end)| end);
-            if loc.offset != expected {
-                bail!(
-                    "noncontiguous chunk at pack {} offset {}",
-                    loc.pack,
-                    loc.offset
-                );
-            }
-            cursor = Some((loc.pack, loc.offset + u64::from(loc.len)));
-            staged.push((hash, loc));
+            let offset = ends.entry(row.pack_id).or_default();
+            *offset = row.decode(&self.pages, &mut staged, *offset)?;
+            cursor = Some((row.pack_id.try_into()?, *offset));
         }
-        self.extend(staged);
+        for (id, size) in sizes {
+            if ends.remove(&id) != Some(size.try_into()?) {
+                bail!("chunk index does not cover committed pack {id}");
+            }
+        }
+        if !ends.is_empty() {
+            bail!("chunk references unknown pack");
+        }
+        if self.pages.is_empty() {
+            self.pages = staged;
+        } else {
+            self.pages.extend(staged);
+        }
+        self.cursor = cursor;
         Ok(())
     }
 }
@@ -145,49 +212,48 @@ pub fn connect(path: &Path, mode: &str) -> Result<SqliteConnection> {
     Ok(conn)
 }
 
-pub(crate) fn open(layout: &Layout, recover: bool) -> Result<Index> {
-    if !layout.pack_ids()?.is_empty() && !layout.db.try_exists()? {
-        bail!("missing chunk catalog for {}", layout.dir.display());
+fn needs_migration(conn: &mut SqliteConnection, layout: &Layout) -> Result<bool> {
+    let applied = conn
+        .applied_migrations()
+        .map_err(|e| anyhow::anyhow!("checking pack catalog: {e}"))?;
+    for version in applied {
+        if !matches!(version.to_string().parse::<u32>(), Ok(1..=STORE_VERSION)) {
+            bail!(
+                "unsupported SQLite migration {version} in {}",
+                layout.db.display()
+            );
+        }
     }
-    let mut conn = connect(&layout.db, "rwc")?;
-    conn.immediate_transaction::<_, anyhow::Error, _>(|conn| {
-        let applied = conn
-            .applied_migrations()
-            .map_err(|e| anyhow::anyhow!("checking pack catalog: {e}"))?;
-        for version in applied {
-            if !matches!(version.to_string().parse::<u32>(), Ok(1..=STORE_VERSION)) {
-                bail!(
-                    "unsupported SQLite migration {version} in {}",
-                    layout.db.display()
-                );
-            }
-        }
-        let pending = conn
-            .has_pending_migration(MIGRATIONS)
-            .map_err(|e| anyhow::anyhow!("checking chunk migrations: {e}"))?;
-        if pending {
-            conn.run_pending_migrations(MIGRATIONS)
-                .map_err(|e| anyhow::anyhow!("migrating pack catalog: {e}"))?;
-            if !layout.pack_ids()?.is_empty() {
-                bail!("missing chunk index for {}", layout.dir.display());
-            }
-        }
-        Ok(())
-    })?;
-    load(&mut conn, layout, recover)
+    conn.has_pending_migration(MIGRATIONS)
+        .map_err(|e| anyhow::anyhow!("checking chunk migrations: {e}"))
 }
 
-pub(crate) fn load(conn: &mut SqliteConnection, layout: &Layout, recover: bool) -> Result<Index> {
+pub(crate) fn open(layout: &Layout, recover: bool) -> Result<Index> {
+    if recover && !layout.db.try_exists()? && !layout.pack_ids()?.is_empty() {
+        bail!("missing chunk catalog for {}", layout.dir.display());
+    }
+    let mut conn = connect(&layout.db, if recover { "rwc" } else { "ro" })?;
+    if recover && needs_migration(&mut conn, layout)? {
+        conn.immediate_transaction::<_, anyhow::Error, _>(|conn| {
+            if needs_migration(conn, layout)? {
+                if !layout.pack_ids()?.is_empty() {
+                    bail!("missing chunk index for {}", layout.dir.display());
+                }
+                conn.run_pending_migrations(MIGRATIONS)
+                    .map_err(|e| anyhow::anyhow!("migrating pack catalog: {e}"))?;
+            }
+            Ok(())
+        })?;
+    }
+
     // Workers can load a large index together. Hold the write lock only
     // for migration and for any actual recovery, never while scanning it.
     let (index, tails) = conn.transaction::<_, anyhow::Error, _>(|conn| {
+        if !recover && needs_migration(conn, layout)? {
+            bail!("missing chunk index for {}", layout.dir.display());
+        }
         let mut index = Index::default();
         index.refresh(conn)?;
-        let mut ends = HashMap::new();
-        for loc in index.pages.values() {
-            let end = ends.entry(loc.pack).or_insert(0u64);
-            *end = (*end).max(loc.offset + u64::from(loc.len));
-        }
         let mut tails = Vec::new();
         for (pack, size) in packs::table
             .select((packs::id, packs::committed_size))
@@ -195,9 +261,6 @@ pub(crate) fn load(conn: &mut SqliteConnection, layout: &Layout, recover: bool) 
         {
             let id = u32::try_from(pack)?;
             let size = u64::try_from(size)?;
-            if ends.remove(&id) != Some(size) {
-                bail!("chunk index does not cover committed pack {id}");
-            }
             let path = layout.pack(id);
             let actual = fs::metadata(&path)
                 .with_context(|| format!("opening pack {}", path.display()))?
@@ -208,9 +271,6 @@ pub(crate) fn load(conn: &mut SqliteConnection, layout: &Layout, recover: bool) 
             if actual > size && recover {
                 tails.push((pack, path));
             }
-        }
-        if !ends.is_empty() {
-            bail!("chunk references unknown pack");
         }
         Ok((index, tails))
     })?;
@@ -264,22 +324,14 @@ pub(crate) fn record_chunks(
     conn: &mut SqliteConnection,
     entries: &[(Hash, Location)],
 ) -> Result<()> {
-    // Stay under SQLite's 999 parameter limit even on older hosts.
-    for group in entries.chunks(128) {
-        let rows: Vec<_> = group
-            .iter()
-            .map(|(hash, loc)| Chunk {
-                hash: hash.to_vec(),
-                pack_id: loc.pack.into(),
-                offset: loc.offset as i64,
-                compressed_size: loc.len.into(),
-                uncompressed_size: loc.raw as i64,
-                compression: ZSTD,
-            })
-            .collect();
-        diesel::insert_into(chunks::table)
-            .values(&rows)
-            .execute(conn)?;
+    // Each run shares a starting offset and raw frame size. A writer
+    // can cross a pack boundary or mix VM pages with larger blobs.
+    for run in entries.chunk_by(|(_, a), (_, b)| a.pack == b.pack && a.raw == b.raw) {
+        for group in run.chunks(BATCH_SIZE) {
+            diesel::insert_into(chunks::table)
+                .values(Batch::encode(group)?)
+                .execute(conn)?;
+        }
     }
     Ok(())
 }
