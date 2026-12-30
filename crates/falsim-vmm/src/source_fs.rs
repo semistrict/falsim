@@ -1,6 +1,8 @@
-//! Immutable VirtioFS trees. An inode number indexes a bucket of 64 inodes.
-//! A checkpoint names one root, regardless of the number of files or forks.
-//! A write publishes its content, affected buckets and root in one transaction.
+//! VirtioFS source mounts. Guest edits and observed inputs have independent
+//! lifetimes. Restart keeps observations and drops guest edits.
+mod sql;
+use falsim_store::source::{EXTENT_PAGE, Head, Layer};
+use sql::{inode as read_inode, save};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -10,14 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use bincode::Options;
+
 use falsim_store::{Hash, source::Objects};
 use rustix::fs::{self as at, OFlags};
 use serde::{Deserialize, Serialize};
 
-const BUCKET: u64 = 64;
-const BLOCK: usize = 64 << 10;
-const EXTENT_PAGE: usize = 4 * BLOCK;
+const BLOCK: usize = EXTENT_PAGE;
 const MAX_FILE: usize = i64::MAX as usize;
 const MAX_INODES: u64 = 1_000_000;
 const ROOT: u64 = 1;
@@ -32,8 +32,34 @@ struct RequestStore(Mutex<Option<Device>>);
 
 #[derive(Debug)]
 struct Device {
-    store: Objects,
-    bucket: BucketCache,
+    guest: Option<Layer>,
+    observations: Observations,
+}
+
+#[derive(Debug)]
+struct Observations {
+    catalog: Objects,
+    input: Option<(Head, Layer)>,
+}
+
+impl Observations {
+    fn inputs(&mut self, config: &SourceConfig) -> Result<&mut Layer> {
+        let head = match config.branch {
+            Some(id) => self.catalog.cursor(id)?,
+            None => Head {
+                root: config.inputs,
+                epoch: 0,
+            },
+        };
+        if self.input.as_ref().is_none_or(|(old, _)| *old != head) {
+            let db = match config.branch {
+                Some(id) => Layer::inputs(&config.database, id, head)?,
+                None => Layer::child(&config.database, head.root, true)?,
+            };
+            self.input = Some((head, db));
+        }
+        Ok(&mut self.input.as_mut().context("missing source inputs")?.1)
+    }
 }
 
 impl Clone for RequestStore {
@@ -66,7 +92,7 @@ struct Branch {
 impl Drop for Branch {
     fn drop(&mut self) {
         if self.pid == std::process::id()
-            && let Ok(mut store) = Objects::open(&self.database, true)
+            && let Ok(store) = Objects::open(&self.database, true)
         {
             let _ = store.release(self.id);
         }
@@ -89,41 +115,7 @@ fn stamp(meta: &fs::Metadata) -> Hash {
     *key.finalize().as_bytes()
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
-struct Root {
-    bindings: Hash,
-    next: u64,
-    buckets: BTreeMap<u64, Hash>,
-}
-
-type Bucket = BTreeMap<u64, Inode>;
-
-// Keep one decoded bucket for the current device. A hash mismatch after
-// rewind or a sibling edit always reloads from the selected tree.
-#[derive(Debug, Default)]
-struct BucketCache(Option<(Hash, Bucket)>);
-
-impl BucketCache {
-    fn inode(&mut self, root: &Root, store: &mut Objects, id: u64) -> Result<Inode> {
-        let key = root
-            .buckets
-            .get(&(id / BUCKET))
-            .context("missing inode bucket")?;
-        if let Some((cached, bucket)) = &self.0
-            && key == cached
-        {
-            return bucket.get(&id).cloned().context("missing inode");
-        }
-        let bytes = store.get(key)?.context("missing inode bucket")?;
-        let mut bucket: Bucket = decode(&bytes)?;
-        if bytes.len() > 2 << 20 {
-            return bucket.remove(&id).context("missing inode");
-        }
-        let inode = bucket.get(&id).cloned().context("missing inode")?;
-        self.0 = Some((*key, bucket));
-        Ok(inode)
-    }
-}
+type Changes = BTreeMap<u64, Inode>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Inode {
@@ -148,6 +140,7 @@ struct Origin {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Directory {
+    id: u64,
     entries: BTreeMap<String, u64>,
     // Negative lookups in the input tree, guest removals in the live tree.
     missing: BTreeSet<String>,
@@ -178,43 +171,18 @@ struct FileData {
     // Shrinking it is irreversible, even if the guest later extends the file.
     base: usize,
     observed: bool,
-    // Sparse index of immutable extent pages. A request only decodes the
-    // pages it overlaps, even when the file has a multi-terabyte tail.
-    pages: BTreeMap<usize, Hash>,
+    id: u64,
+    cut: Option<usize>,
+    #[serde(skip)]
+    local: BTreeMap<usize, Extent>,
+    // Only logical writes affect replay identity. Inherited rows copied
+    // for a first write depend on the physical snapshot schedule.
+    writes: Vec<(usize, Hash)>,
     #[serde(skip)]
     extents: BTreeMap<usize, Extent>,
 }
 
 impl FileData {
-    fn fetch(&mut self, store: &mut Objects, start: usize, end: usize) -> Result<()> {
-        self.extents.clear();
-        for (&page, hash) in self
-            .pages
-            .range(start / EXTENT_PAGE..end.div_ceil(EXTENT_PAGE))
-        {
-            let entries: BTreeMap<usize, Extent> = load(store, hash)?;
-            ensure!(
-                !entries.is_empty()
-                    && entries.iter().all(|(&at, e)| {
-                        at / EXTENT_PAGE == page && e.len <= EXTENT_PAGE - at % EXTENT_PAGE
-                    }),
-                "invalid VirtioFS extent page"
-            );
-            self.extents.extend(entries);
-        }
-        self.validate()
-    }
-
-    fn stage(&mut self, batch: &mut Vec<(Hash, Vec<u8>)>) -> Result<()> {
-        while let Some((&at, _)) = self.extents.first_key_value() {
-            let page = at / EXTENT_PAGE;
-            let suffix = self.extents.split_off(&((page + 1) * EXTENT_PAGE));
-            self.pages.insert(page, object(&self.extents, batch)?);
-            self.extents = suffix;
-        }
-        Ok(())
-    }
-
     fn validate(&self) -> Result<()> {
         ensure!(
             self.base <= self.len && self.len <= MAX_FILE,
@@ -252,7 +220,7 @@ impl FileData {
     fn truncate(&mut self, len: usize) {
         self.split(len);
         self.extents.split_off(&len);
-        self.pages.split_off(&(len / EXTENT_PAGE));
+        self.cut = Some(len / EXTENT_PAGE * EXTENT_PAGE);
         self.base = self.base.min(len);
         self.len = len;
         self.observed = true;
@@ -279,6 +247,7 @@ impl FileData {
                     len: bytes.len(),
                 },
             );
+            self.writes.push((at, hash));
             batch.push((hash, bytes.to_vec()));
             at += n;
         }
@@ -290,7 +259,7 @@ impl FileData {
     // remaining spans that need an underlying input. Sparse tails stay zero.
     fn fill(
         &self,
-        store: &mut Objects,
+        store: &Layer,
         start: usize,
         out: &mut [u8],
     ) -> Result<Vec<std::ops::Range<usize>>> {
@@ -325,28 +294,7 @@ impl FileData {
     }
 }
 
-fn object<T: Serialize>(value: &T, batch: &mut Vec<(Hash, Vec<u8>)>) -> Result<Hash> {
-    let bytes = bincode::serialize(value)?;
-    ensure!(bytes.len() <= 64 << 20, "oversized VirtioFS metadata");
-    let hash = *blake3::hash(&bytes).as_bytes();
-    batch.push((hash, bytes));
-    Ok(hash)
-}
-
-fn load<T: serde::de::DeserializeOwned>(store: &mut Objects, key: &Hash) -> Result<T> {
-    let bytes = store.get(key)?.context("missing VirtioFS metadata")?;
-    decode(&bytes)
-}
-
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(bytes.len() as u64)
-        .reject_trailing_bytes()
-        .deserialize(bytes)?)
-}
-
-fn bytes(store: &mut Objects, hash: Hash, len: u64) -> Result<Vec<u8>> {
+fn bytes(store: &Layer, hash: Hash, len: u64) -> Result<Vec<u8>> {
     let data = store
         .get(&hash)?
         .context("missing recorded VirtioFS content")?;
@@ -390,52 +338,21 @@ type Names = BTreeMap<String, u32>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Listing {
-    pages: Vec<NamePage>,
-    eof: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct NamePage {
+    id: u64,
+    count: usize,
     last: String,
-    end: usize,
-    hash: Hash,
-}
-
-impl Listing {
-    fn last(&self) -> &str {
-        self.pages.last().map_or("", |p| &p.last)
-    }
-
-    fn count(&self) -> usize {
-        self.pages.last().map_or(0, |p| p.end)
-    }
-
-    fn kind(&self, store: &mut Objects, name: &str) -> Result<Option<u32>> {
-        let index = self.pages.partition_point(|p| p.last.as_str() < name);
-        let Some(page) = self.pages.get(index) else {
-            return Ok(None);
-        };
-        let entries: Names = load(store, &page.hash)?;
-        Ok(entries.get(name).copied())
-    }
-
-    fn matches(&self, store: &mut Objects, path: &Path) -> Result<bool> {
-        let mut after = "";
-        for page in &self.pages {
-            let expected: Names = load(store, &page.hash)?;
-            let actual = host_page(path, after, expected.len(), &BTreeSet::new())?;
-            if actual != expected {
-                return Ok(false);
-            }
-            after = &page.last;
-        }
-        Ok(!self.eof || host_page(path, after, 1, &BTreeSet::new())?.is_empty())
-    }
+    eof: bool,
+    added: Names,
 }
 
 // Retain just the lexically first candidates that can fit this reply. A
 // directory scan never opens child files or builds an unbounded sort buffer.
-fn host_page(path: &Path, after: &str, limit: usize, missing: &BTreeSet<String>) -> Result<Names> {
+fn host_page(
+    path: &Path,
+    after: &str,
+    limit: usize,
+    mut missing: impl FnMut(&str) -> Result<bool>,
+) -> Result<Names> {
     let file = open_file(path)?;
     let mut entries = BTreeMap::new();
     for item in at::Dir::read_from(&file)? {
@@ -449,11 +366,11 @@ fn host_page(path: &Path, after: &str, limit: usize, missing: &BTreeSet<String>)
             "invalid source directory"
         );
         if name <= after
-            || missing.contains(name)
             || (entries.len() == limit
                 && entries
                     .last_key_value()
                     .is_some_and(|(last, _): (&String, &u32)| name > last.as_str()))
+            || missing(name)?
         {
             continue;
         }
@@ -497,7 +414,7 @@ impl SourceConfig {
         gid: u32,
     ) -> Result<Self> {
         let mut objects = Objects::open(&database, true)?;
-        let mut tree = Bucket::new();
+        let mut tree = Changes::new();
         let mut paths = Vec::new();
         let mut entries = BTreeMap::new();
         let mut bindings = blake3::Hasher::new();
@@ -535,11 +452,11 @@ impl SourceConfig {
                 },
             );
         }
-        let mut root = Root {
-            bindings: *bindings.finalize().as_bytes(),
-            next: tree.len() as u64 + 3,
-            ..Root::default()
-        };
+        let mut db = Layer::boot(
+            &database,
+            *bindings.finalize().as_bytes(),
+            tree.len() as u64 + 3,
+        )?;
         tree.insert(
             ROOT,
             Inode {
@@ -555,9 +472,9 @@ impl SourceConfig {
                 }),
             },
         );
-        let mut batch = Vec::new();
-        let root = root.stage(&mut objects, tree, &mut batch)?;
-        objects.put(&batch)?;
+        let next = db.state.next;
+        save(&mut db, next, tree, &[])?;
+        let root = db.seal(None)?;
         objects.register(&root, &paths)?;
         let mut config = Self::recorded(database, root);
         config.start_branch()?;
@@ -593,7 +510,7 @@ impl SourceConfig {
 
     pub fn inputs(&self) -> Result<Hash> {
         match self.branch {
-            Some(id) => Objects::open(&self.database, false)?.head(id),
+            Some(id) => Objects::open(&self.database, true)?.head(id),
             None => Ok(self.inputs),
         }
     }
@@ -601,59 +518,60 @@ impl SourceConfig {
     /// Only cached setup selection checks host freshness. Explicit restore
     /// and replay use the saved observations even if the checkout is gone.
     pub fn matches_snapshot(&self, boot: Hash, inputs: Hash) -> Result<bool> {
-        let mut store = Objects::open(&self.database, false)?;
-        let new: Root = load(&mut store, &self.root)?;
-        let saved: Root = load(&mut store, &inputs)?;
-        let old: Root = load(&mut store, &boot)?;
-        if new.bindings != old.bindings || old.next != new.next {
+        let catalog = Objects::open(&self.database, false)?;
+        let store = Layer::child(&self.database, inputs, true)?;
+        let new = Layer::child(&self.database, self.root, true)?;
+        let old = Layer::child(&self.database, boot, true)?;
+        if new.state.bindings != old.state.bindings || new.state.next != old.state.next {
             return Ok(false);
         }
-        for key in saved.buckets.values() {
-            let nodes: Bucket = load(&mut store, key)?;
-            for (id, node) in nodes {
-                if id == ROOT {
-                    continue;
-                }
-                let origin = node.origin.as_ref().context("missing input origin")?;
-                let path = self.input_path(&mut store, &node)?;
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    return Ok(false);
-                };
-                let mode = meta.mode() & if node.read_only { 0o170555 } else { 0o170777 };
-                if mode != node.mode {
-                    return Ok(false);
-                }
-                match node.data {
-                    Data::Directory(dir) => {
-                        if !dir.listing.matches(&mut store, &path)? {
+        for id in 1..store.state.next {
+            if id == 2 {
+                continue;
+            }
+            let node = read_inode(&store, id)?;
+            if id == ROOT {
+                continue;
+            }
+            let origin = node.origin.as_ref().context("missing input origin")?;
+            let path = self.input_path(&catalog, &node)?;
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return Ok(false);
+            };
+            let mode = meta.mode() & if node.read_only { 0o170555 } else { 0o170777 };
+            if mode != node.mode {
+                return Ok(false);
+            }
+            match node.data {
+                Data::Directory(dir) => {
+                    if !dir.listing.matches(&store, &path)? {
+                        return Ok(false);
+                    }
+                    let mut after = String::new();
+                    let parent = open_file(&path)?;
+                    while let Some((name, child)) = dir.next_entry(&store, &after)? {
+                        if child.is_none() && child_stat(&parent, &name)?.is_some() {
                             return Ok(false);
                         }
-                        if !dir.missing.is_empty() {
-                            let parent = open_file(&path)?;
-                            for name in dir.missing {
-                                if child_stat(&parent, &name)?.is_some() {
-                                    return Ok(false);
-                                }
-                            }
-                        }
+                        after = name;
                     }
-                    Data::File(file)
-                        if (file.observed && file.len as u64 != meta.len())
-                            || origin.captured.is_some_and(|old| old != stamp(&meta)) =>
-                    {
-                        return Ok(false);
-                    }
-                    Data::Link(link) if fs::read_link(path)?.as_os_str().as_bytes() != link => {
-                        return Ok(false);
-                    }
-                    _ => {}
                 }
+                Data::File(file)
+                    if (file.observed && file.len as u64 != meta.len())
+                        || origin.captured.is_some_and(|old| old != stamp(&meta)) =>
+                {
+                    return Ok(false);
+                }
+                Data::Link(link) if fs::read_link(path)?.as_os_str().as_bytes() != link => {
+                    return Ok(false);
+                }
+                _ => {}
             }
         }
         Ok(true)
     }
 
-    fn input_path(&self, store: &mut Objects, node: &Inode) -> Result<PathBuf> {
+    fn input_path(&self, store: &Objects, node: &Inode) -> Result<PathBuf> {
         let origin = node.origin.as_ref().context("missing input origin")?;
         ensure!(
             valid_relative(&origin.relative),
@@ -669,19 +587,12 @@ impl SourceConfig {
         Ok(path)
     }
 
-    fn input_root(&self, store: &mut Objects) -> Result<(Hash, Root)> {
-        let key = match self.branch {
-            Some(branch) => store.head(branch)?,
-            None => self.inputs,
-        };
-        Ok((key, load(store, &key)?))
-    }
-
     // A lookup only observes this name. In particular, an ENOENT for one
     // child never freezes the rest of the directory.
     fn discover(
         &self,
-        store: &mut Objects,
+        device: &mut Observations,
+        live: &mut Layer,
         current: &mut Hash,
         parent: u64,
         name: &str,
@@ -689,37 +600,37 @@ impl SourceConfig {
         if name == ".falsim" {
             return Ok(());
         }
-        let mut live: Root = load(store, current)?;
-        if parent >= live.next {
+
+        if parent >= live.state.next {
             return Ok(());
         }
-        let mut dir = live.inode(store, parent)?;
+        let mut dir = read_inode(live, parent)?;
         let (Some(origin), Data::Directory(local)) = (&dir.origin, &mut dir.data) else {
             return Ok(());
         };
+        local.lookup(live, name)?;
         if local.entries.contains_key(name) || local.missing.contains(name) {
             return Ok(());
         }
-        let (key, mut inputs) = self.input_root(store)?;
-        let mut source = inputs.inode(store, origin.input)?;
-        let Data::Directory(saved) = &source.data else {
+        let inputs = device.inputs(self)?;
+        let mut source = read_inode(inputs, origin.input)?;
+        let Data::Directory(saved) = &mut source.data else {
             anyhow::bail!("invalid source directory")
         };
-        let mut batch = Vec::new();
-        let mut advance = None;
+        saved.lookup(inputs, name)?;
         let mut node = if let Some(id) = saved.entries.get(name) {
-            inputs.inode(store, *id)?
+            read_inode(inputs, *id)?
         } else {
-            let listed = saved.listing.kind(store, name)?;
+            let listed = saved.listing.kind(inputs, name)?;
             if saved.missing.contains(name)
-                || (listed.is_none() && (saved.listing.eof || name <= saved.listing.last()))
+                || (listed.is_none() && (saved.listing.eof || name <= saved.listing.last.as_str()))
             {
                 return Ok(());
             }
-            let branch = self
-                .branch
+            self.branch
                 .context("uncaptured VirtioFS input during replay")?;
-            let path = self.input_path(store, &source)?;
+            let path = self.input_path(&device.catalog, &source)?;
+            let inputs = device.inputs(self)?;
             let fd = open_file(&path)
                 .with_context(|| format!("opening source directory {}", path.display()))?;
             let Data::Directory(saved) = &mut source.data else {
@@ -731,9 +642,12 @@ impl SourceConfig {
                     "previously listed source disappeared: {name}"
                 );
                 saved.missing.insert(name.to_owned());
-                let next =
-                    inputs.stage(store, BTreeMap::from([(origin.input, source)]), &mut batch)?;
-                store.publish(&batch, Some((branch, key, next)))?;
+                save(
+                    inputs,
+                    inputs.state.next,
+                    Changes::from([(origin.input, source)]),
+                    &[],
+                )?;
                 return Ok(());
             };
             let relative = if origin.relative.is_empty() {
@@ -742,7 +656,7 @@ impl SourceConfig {
                 format!("{}/{name}", origin.relative)
             };
             ensure!(
-                valid_relative(&relative) && inputs.next < MAX_INODES,
+                valid_relative(&relative) && inputs.state.next < MAX_INODES,
                 "source tree exceeds VirtioFS limits"
             );
             let mode = host_mode(meta.st_mode) & if source.read_only { 0o170555 } else { 0o170777 };
@@ -763,8 +677,8 @@ impl SourceConfig {
                     path.join(name).display()
                 ),
             };
-            let id = inputs.next;
-            inputs.next += 1;
+            let id = inputs.state.next;
+
             let child = Inode {
                 origin: Some(Origin {
                     input: id,
@@ -779,12 +693,12 @@ impl SourceConfig {
                 gid: source.gid,
             };
             saved.entries.insert(name.to_owned(), id);
-            let next = inputs.stage(
-                store,
-                BTreeMap::from([(origin.input, source), (id, child.clone())]),
-                &mut batch,
+            save(
+                inputs,
+                id + 1,
+                Changes::from([(origin.input, source), (id, child.clone())]),
+                &[],
             )?;
-            advance = Some((branch, key, next));
             child
         };
         // Replay may already know future reads. Reveal only the metadata
@@ -801,19 +715,18 @@ impl SourceConfig {
             _ => {}
         }
         ensure!(
-            live.next < MAX_INODES,
+            live.state.next < MAX_INODES,
             "source tree exceeds VirtioFS limits"
         );
-        let id = live.next;
-        live.next += 1;
+        let id = live.state.next;
+
         local.entries.insert(name.to_owned(), id);
-        let next = live.stage(
-            store,
-            BTreeMap::from([(parent, dir), (id, node)]),
-            &mut batch,
+        *current = save(
+            live,
+            id + 1,
+            Changes::from([(parent, dir), (id, node)]),
+            &[],
         )?;
-        store.publish(&batch, advance)?;
-        *current = next;
         Ok(())
     }
 
@@ -822,8 +735,8 @@ impl SourceConfig {
     // shifts a later name behind the cursor.
     fn listing(
         &self,
-        store: &mut Objects,
-        root: &Root,
+        device: &mut Observations,
+        live: &Layer,
         inode: &Inode,
         offset: usize,
         size: usize,
@@ -838,108 +751,88 @@ impl SourceConfig {
         }
         let mut listing = Listing::default();
         if let Some(origin) = &inode.origin {
-            let (key, mut inputs) = self.input_root(store)?;
-            let mut source = inputs.inode(store, origin.input)?;
+            let inputs = device.inputs(self)?;
+            let mut source = read_inode(inputs, origin.input)?;
             let Data::Directory(saved) = &source.data else {
                 anyhow::bail!("invalid source directory")
             };
             listing = saved.listing.clone();
-            let first = listing.pages.partition_point(|page| page.end <= offset);
-            let mut pos = if first == 0 {
-                0
-            } else {
-                listing.pages[first - 1].end
-            };
-            for page in &listing.pages[first..] {
-                let entries: Names = load(store, &page.hash)?;
-                for (name, kind) in entries {
-                    pos += 1;
-                    if pos <= offset || local.missing.contains(&name) {
-                        continue;
-                    }
-                    if !append_entry(&mut reply, size, pos, &name, (local, root), store, kind)? {
-                        return Ok(reply);
-                    }
+            let mut pos = offset;
+            while pos < listing.count {
+                pos += 1;
+                let (name, kind) = listing.entry(inputs, pos)?;
+                if !append_entry(&mut reply, size, pos, &name, local, live, kind)? {
+                    return Ok(reply);
                 }
             }
-            if !listing.eof && offset <= listing.count() && size - reply.len() >= 32 {
-                let branch = self
-                    .branch
+            if !listing.eof && offset <= listing.count && size - reply.len() >= 32 {
+                self.branch
                     .context("uncaptured VirtioFS listing during replay")?;
                 let limit = (size - reply.len()) / 32 + 1;
-                let mut candidates = host_page(
-                    &self.input_path(store, &source)?,
-                    listing.last(),
-                    limit,
-                    &saved.missing,
-                )?;
-                for (name, id) in saved.entries.range::<str, _>((
-                    std::ops::Bound::Excluded(listing.last()),
-                    std::ops::Bound::Unbounded,
-                )) {
+                let path = self.input_path(&device.catalog, &source)?;
+                let inputs = device.inputs(self)?;
+                let mut candidates = host_page(&path, &listing.last, limit, |name| {
+                    let mut dir = Directory {
+                        id: origin.input,
+                        ..Default::default()
+                    };
+                    dir.lookup(inputs, name)?;
+                    Ok(dir.missing.contains(name))
+                })?;
+                let mut after = listing.last.clone();
+                while let Some((name, child)) = saved.next_entry(inputs, &after)? {
                     if candidates.len() >= limit
                         && candidates
                             .last_key_value()
-                            .is_some_and(|(last, _)| name > last)
+                            .is_some_and(|(last, _)| &name > last)
                     {
                         break;
                     }
-                    candidates.insert(name.clone(), inputs.inode(store, *id)?.mode >> 12);
-                    if candidates.len() > limit {
-                        candidates.pop_last();
+                    after = name.clone();
+                    if let Some(id) = child {
+                        candidates.insert(name, read_inode(inputs, id)?.mode >> 12);
+                        if candidates.len() > limit {
+                            candidates.pop_last();
+                        }
                     }
                 }
-                let mut batch = Vec::new();
-                let mut page = Names::new();
-                let mut eof = candidates.len() < limit;
+                listing.eof = candidates.len() < limit;
                 for (name, kind) in candidates {
-                    if !local.missing.contains(&name)
-                        && !append_entry(
-                            &mut reply,
-                            size,
-                            pos + 1,
-                            &name,
-                            (local, root),
-                            store,
-                            kind,
-                        )?
-                    {
-                        eof = false;
+                    if !append_entry(&mut reply, size, pos + 1, &name, local, live, kind)? {
+                        listing.eof = false;
                         break;
                     }
                     pos += 1;
-                    page.insert(name, kind);
+                    listing.last = name.clone();
+                    listing.added.insert(name, kind);
                 }
                 ensure!(pos <= MAX_INODES as usize, "source directory too large");
-                if let Some((last, _)) = page.last_key_value() {
-                    listing.pages.push(NamePage {
-                        last: last.clone(),
-                        end: pos,
-                        hash: object(&page, &mut batch)?,
-                    });
-                }
-                listing.eof = eof;
+                listing.count = pos;
                 let Data::Directory(saved) = &mut source.data else {
                     unreachable!()
                 };
                 saved.listing = listing.clone();
-                let next =
-                    inputs.stage(store, BTreeMap::from([(origin.input, source)]), &mut batch)?;
-                store.publish(&batch, Some((branch, key, next)))?;
+                save(
+                    inputs,
+                    inputs.state.next,
+                    Changes::from([(origin.input, source)]),
+                    &[],
+                )?;
             }
             if !listing.eof {
                 return Ok(reply);
             }
         }
-        let mut added = BTreeMap::new();
-        for (name, id) in &local.entries {
-            let cookie = LOCAL + *id as usize;
-            if cookie > offset && listing.kind(store, name)?.is_none() {
-                added.insert(cookie, name);
+        let mut after = offset.saturating_sub(LOCAL) as u64;
+        while after < MAX_INODES {
+            let Some((name, id)) = local.next_child(live, after)? else {
+                break;
+            };
+            after = id;
+            if inode.origin.is_some() && listing.kind(device.inputs(self)?, &name)?.is_some() {
+                continue;
             }
-        }
-        for (cookie, name) in added {
-            if !append_entry(&mut reply, size, cookie, name, (local, root), store, 0)? {
+            if !append_entry(&mut reply, size, LOCAL + id as usize, &name, local, live, 0)? {
                 break;
             }
         }
@@ -949,25 +842,25 @@ impl SourceConfig {
     // Linux uses the size reported by LOOKUP to bound cached reads. Remember
     // the first size we actually report, even if the guest only calls stat.
     // Replay must answer the same query without consulting the host.
-    fn observe(&self, store: &mut Objects, inode: &mut Inode) -> Result<()> {
+    fn observe(&self, device: &mut Observations, inode: &mut Inode) -> Result<()> {
         let (Some(origin), Data::File(file)) = (&inode.origin, &mut inode.data) else {
             return Ok(());
         };
         if file.observed {
             return Ok(());
         }
-        let (key, mut root) = self.input_root(store)?;
-        let mut input = root.inode(store, origin.input)?;
+        let root = device.inputs(self)?;
+        let mut input = read_inode(root, origin.input)?;
         let Data::File(saved) = &input.data else {
             anyhow::bail!("invalid source input")
         };
         let len = if saved.observed {
             saved.len
         } else {
-            let branch = self
-                .branch
+            self.branch
                 .context("uncaptured VirtioFS metadata during replay")?;
-            let path = self.input_path(store, &input)?;
+            let path = self.input_path(&device.catalog, &input)?;
+            let root = device.inputs(self)?;
             let meta = fs::symlink_metadata(&path)?;
             ensure!(
                 meta.is_file(),
@@ -975,9 +868,12 @@ impl SourceConfig {
                 path.display()
             );
             input.data = input_data(meta.len(), true)?;
-            let mut batch = Vec::new();
-            let next = root.stage(store, BTreeMap::from([(origin.input, input)]), &mut batch)?;
-            store.publish(&batch, Some((branch, key, next)))?;
+            save(
+                root,
+                root.state.next,
+                Changes::from([(origin.input, input)]),
+                &[],
+            )?;
             meta.len() as usize
         };
         file.len = len;
@@ -988,7 +884,8 @@ impl SourceConfig {
 
     fn read(
         &self,
-        store: &mut Objects,
+        device: &mut Observations,
+        store: &Layer,
         node: &Inode,
         offset: usize,
         size: usize,
@@ -1001,22 +898,22 @@ impl SourceConfig {
         }
         let mut out = vec![0; size.min(live.len - offset)];
         let mut live = live.clone();
-        live.fetch(store, offset, offset + out.len())?;
+        live.fetch_range(store, offset, offset + out.len(), false)?;
         let original = live.fill(store, offset, &mut out)?;
         if original.is_empty() {
             return Ok(out);
         }
         let id = node.origin.as_ref().context("missing input origin")?.input;
-        let (key, mut root) = self.input_root(store)?;
-        let mut input = root.inode(store, id)?;
+        let root = device.inputs(self)?;
+        let mut input = read_inode(root, id)?;
         let Data::File(saved) = &mut input.data else {
             anyhow::bail!("invalid source input")
         };
-        saved.fetch(store, offset, offset + out.len())?;
+        saved.fetch(root, offset, offset + out.len())?;
         let mut gaps = Vec::new();
         for span in original {
             gaps.extend(saved.fill(
-                store,
+                root,
                 span.start,
                 &mut out[span.start - offset..span.end - offset],
             )?);
@@ -1025,10 +922,10 @@ impl SourceConfig {
             return Ok(out);
         }
 
-        let branch = self
-            .branch
+        self.branch
             .context("uncaptured VirtioFS input during replay")?;
-        let path = self.input_path(store, &input)?;
+        let path = self.input_path(&device.catalog, &input)?;
+        let root = device.inputs(self)?;
         let host = open_file(&path)
             .with_context(|| format!("opening mounted source {}", path.display()))?;
         let meta = host.metadata()?;
@@ -1069,238 +966,12 @@ impl SourceConfig {
         } else {
             origin.captured = Some(fingerprint);
         }
-        let next = root.stage(store, BTreeMap::from([(id, input)]), &mut batch)?;
-        store.publish(&batch, Some((branch, key, next)))?;
+        save(root, root.state.next, Changes::from([(id, input)]), &batch)?;
         Ok(out)
     }
-
-    /// Validate object names and the inode graph before restore or collection.
-    /// Exports copy the reachable objects into the snapshot's own database.
-    pub fn visit(
-        &self,
-        roots: &BTreeSet<Hash>,
-        read_only: &[bool],
-        mut emit: impl FnMut(Hash, Vec<u8>) -> Result<()>,
-    ) -> Result<()> {
-        let mut src = Objects::open(&self.database, false)?;
-        let mut seen = BTreeSet::new();
-        let mut lengths = BTreeMap::new();
-        ensure!(!read_only.is_empty(), "missing VirtioFS mount targets");
-        let mut all = roots.clone();
-        all.insert(self.inputs);
-        all.remove(&self.root);
-        for key in std::iter::once(&self.root).chain(&all) {
-            let root: Root = load(&mut src, key)?;
-            ensure!(
-                (4..=MAX_INODES).contains(&root.next),
-                "invalid VirtioFS inode count"
-            );
-            let mut keys = vec![*key];
-            let mut count = 0;
-            let mut parents = vec![0; root.next as usize];
-            let mut mounts = vec![0; root.next as usize];
-            for (&num, bucket_key) in &root.buckets {
-                let bucket: Bucket = load(&mut src, bucket_key)?;
-                ensure!(!bucket.is_empty(), "empty VirtioFS inode bucket");
-                keys.push(*bucket_key);
-                for (id, node) in bucket {
-                    ensure!(
-                        id / BUCKET == num && id != 0 && id != 2 && id < root.next,
-                        "invalid VirtioFS inode"
-                    );
-                    count += 1;
-                    if id == ROOT {
-                        ensure!(
-                            node.mount == 0
-                                && node.read_only
-                                && matches!(node.data, Data::Directory(_)),
-                            "invalid VirtioFS root"
-                        );
-                    } else {
-                        ensure!(
-                            node.mount > 0
-                                && read_only.get(node.mount as usize - 1) == Some(&node.read_only),
-                            "invalid VirtioFS mount permissions"
-                        );
-                        if parents[id as usize] == ROOT {
-                            ensure!(
-                                mounts[id as usize] == node.mount,
-                                "VirtioFS mount index mismatch"
-                            );
-                        }
-                        mounts[id as usize] = node.mount;
-                    }
-                    if let Some(origin) = &node.origin {
-                        ensure!(
-                            valid_relative(&origin.relative)
-                                && (3..MAX_INODES).contains(&origin.input),
-                            "invalid VirtioFS input reference"
-                        );
-                        if key == &self.inputs || key == &self.root {
-                            ensure!(
-                                origin.input == id
-                                    && origin.captured.is_some()
-                                        == matches!(&node.data, Data::File(file) if !file.pages.is_empty()),
-                                "invalid captured input"
-                            );
-                        }
-                    } else {
-                        ensure!(
-                            id == ROOT || (key != &self.root && key != &self.inputs),
-                            "missing VirtioFS input"
-                        );
-                    }
-                    let kind = node.mode & 0o170000;
-                    match node.data {
-                        Data::Directory(dir) => {
-                            ensure!(kind == DIR, "invalid VirtioFS directory mode");
-                            ensure!(
-                                dir.missing
-                                    .iter()
-                                    .all(|s| valid_name(s) && !dir.entries.contains_key(s)),
-                                "invalid missing source name"
-                            );
-                            let mut end = 0;
-                            let mut last = "";
-                            for page in &dir.listing.pages {
-                                let list: Names = load(&mut src, &page.hash)?;
-                                ensure!(
-                                    page.end == end + list.len()
-                                        && page.end <= MAX_INODES as usize
-                                        && list
-                                            .last_key_value()
-                                            .is_some_and(|(name, _)| name == &page.last)
-                                        && list.iter().all(|(name, kind)| valid_name(name)
-                                            && name.as_str() > last
-                                            && *kind <= 15),
-                                    "invalid source listing"
-                                );
-                                end = page.end;
-                                last = &page.last;
-                                if seen.insert(page.hash) {
-                                    emit(
-                                        page.hash,
-                                        src.get(&page.hash)?.context("missing directory page")?,
-                                    )?;
-                                }
-                            }
-                            let entries = dir.entries;
-                            if id == ROOT {
-                                ensure!(
-                                    entries.len() == read_only.len(),
-                                    "VirtioFS mount count mismatch"
-                                );
-                            }
-                            for (name, child) in entries {
-                                ensure!(
-                                    valid_name(&name) && (3..root.next).contains(&child),
-                                    "invalid VirtioFS directory entry"
-                                );
-                                let parent = &mut parents[child as usize];
-                                ensure!(*parent == 0, "duplicate VirtioFS child");
-                                *parent = id;
-                                if id == ROOT {
-                                    let index = name
-                                        .strip_prefix("src")
-                                        .context("invalid source name")?
-                                        .parse::<usize>()?;
-                                    ensure!(
-                                        index < read_only.len() && name == format!("src{index}"),
-                                        "invalid VirtioFS mount name"
-                                    );
-                                    mounts[child as usize] = index as u64 + 1;
-                                }
-                            }
-                        }
-                        Data::File(mut file) => {
-                            ensure!(kind == REG, "invalid VirtioFS file mode");
-                            file.validate()?;
-                            if key == &self.inputs || key == &self.root {
-                                ensure!(
-                                    file.base == file.len
-                                        && (file.observed || file.pages.is_empty()),
-                                    "invalid captured file"
-                                );
-                            }
-                            for (page, hash) in file.pages.clone() {
-                                ensure!(
-                                    page < file.len.div_ceil(EXTENT_PAGE),
-                                    "extent page past end of file"
-                                );
-                                file.fetch(&mut src, page * EXTENT_PAGE, (page + 1) * EXTENT_PAGE)?;
-                                if seen.insert(hash) {
-                                    emit(hash, src.get(&hash)?.context("missing extent page")?)?;
-                                }
-                                for extent in file.extents.values() {
-                                    let hash = extent.hash;
-                                    let len = extent.size;
-                                    if let Some(old) = lengths.insert(hash, len) {
-                                        ensure!(old == len, "inconsistent VirtioFS block length");
-                                    } else {
-                                        let bytes =
-                                            src.get(&hash)?.context("missing source file block")?;
-                                        ensure!(
-                                            bytes.len() == len,
-                                            "invalid VirtioFS block length"
-                                        );
-                                        if seen.insert(hash) {
-                                            emit(hash, bytes)?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Data::Link(link) => ensure!(
-                            kind == LINK
-                                && !link.is_empty()
-                                && link.len() <= 4095
-                                && !link.contains(&0)
-                                && parents[id as usize] != ROOT,
-                            "invalid VirtioFS symlink"
-                        ),
-                    }
-                }
-            }
-            ensure!(count == root.next - 2, "VirtioFS inode count mismatch");
-            // A detached inode can still have an open guest descriptor
-            // after unlink. It cannot own children or appear at boot.
-            let mut checked = vec![false; parents.len()];
-            let mut path = Vec::new();
-            for id in 3..parents.len() {
-                if parents[id] == 0 {
-                    ensure!(
-                        key != &self.root
-                            && key != &self.inputs
-                            && !read_only[mounts[id] as usize - 1],
-                        "detached VirtioFS input"
-                    );
-                    continue;
-                }
-                let mut pos = id;
-                while pos > 1 && !checked[pos] {
-                    path.push(pos);
-                    let parent = parents[pos] as usize;
-                    ensure!(
-                        parent == 1 || (parent > 1 && mounts[pos] == mounts[parent]),
-                        "invalid VirtioFS parent"
-                    );
-                    parents[pos] = 0;
-                    pos = parent;
-                }
-                for ancestor in path.drain(..) {
-                    checked[ancestor] = true;
-                    parents[ancestor] = ROOT;
-                }
-            }
-            for h in keys {
-                if seen.insert(h) {
-                    emit(h, src.get(&h)?.context("missing source metadata")?)?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
+
+mod validate;
 
 fn valid_relative(path: &str) -> bool {
     path.is_empty()
@@ -1346,82 +1017,28 @@ impl Inode {
     }
 }
 
-impl Root {
-    fn inode(&self, store: &mut Objects, id: u64) -> Result<Inode> {
-        let key = self
-            .buckets
-            .get(&(id / BUCKET))
-            .context("missing inode bucket")?;
-        let mut bucket: Bucket = load(store, key)?;
-        bucket.remove(&id).context("missing inode")
-    }
-
-    fn stage(
-        &mut self,
-        store: &mut Objects,
-        changes: Bucket,
-        batch: &mut Vec<(Hash, Vec<u8>)>,
-    ) -> Result<Hash> {
-        self.stage_cached(store, changes, batch, &mut BucketCache::default())
-    }
-
-    fn stage_cached(
-        &mut self,
-        store: &mut Objects,
-        changes: Bucket,
-        batch: &mut Vec<(Hash, Vec<u8>)>,
-        cache: &mut BucketCache,
-    ) -> Result<Hash> {
-        let mut dirty = BTreeMap::new();
-        for (id, mut inode) in changes {
-            if let Data::File(file) = &mut inode.data {
-                file.stage(batch)?;
-            }
-            let num = id / BUCKET;
-            let bucket = match dirty.entry(num) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let old = match self.buckets.get(&num) {
-                        None => Bucket::new(),
-                        Some(key) => match cache.0.take_if(|(cached, _)| cached == key) {
-                            Some((_, bucket)) => bucket,
-                            None => load(store, key)?,
-                        },
-                    };
-                    entry.insert(old)
-                }
-            };
-            bucket.insert(id, inode);
-        }
-        for (num, bucket) in dirty {
-            let key = object(&bucket, batch)?;
-            self.buckets.insert(num, key);
-            if batch
-                .last()
-                .is_some_and(|(_, bytes)| bytes.len() <= 2 << 20)
-            {
-                cache.0 = Some((key, bucket));
-            }
-        }
-        object(self, batch)
-    }
-}
-
 fn append_entry(
     reply: &mut Vec<u8>,
     size: usize,
     cookie: usize,
     name: &str,
-    directory: (&Directory, &Root),
-    store: &mut Objects,
+    directory: &Directory,
+    store: &Layer,
     kind: u32,
 ) -> Result<bool> {
     if reply.len() + (24 + name.len()).next_multiple_of(8) > size {
         return Ok(false);
     }
-    let (local, root) = directory;
+    let mut local = Directory {
+        id: directory.id,
+        ..Default::default()
+    };
+    local.lookup(store, name)?;
+    if local.missing.contains(name) {
+        return Ok(true);
+    }
     let (child, kind) = match local.entries.get(name) {
-        Some(id) => (*id, root.inode(store, *id)?.mode >> 12),
+        Some(id) => (*id, read_inode(store, *id)?.mode >> 12),
         None => (0xffff_ffff, kind),
     };
     reply.extend(child.to_le_bytes());
@@ -1444,63 +1061,29 @@ fn opened(id: u64) -> [u8; 16] {
     out
 }
 
-// A device has one unpublished root. Discard superseded versions in its
-// buffer before writing to SQLite. Published subtrees already have all
-// their children in SQLite, so this walk never needs a database read.
-fn compact(store: &mut Objects, current: &Hash) -> Result<()> {
-    let mut keep = falsim_store::PageSet::default();
-    if store.is_pending(current) {
-        keep.insert(*current);
-        let root: Root = load(store, current)?;
-        for key in root.buckets.values() {
-            if !store.is_pending(key) {
-                continue;
-            }
-            keep.insert(*key);
-            let bucket: Bucket = load(store, key)?;
-            for node in bucket.into_values() {
-                match node.data {
-                    Data::Directory(dir) => {
-                        for page in dir.listing.pages {
-                            if store.is_pending(&page.hash) {
-                                keep.insert(page.hash);
-                            }
-                        }
-                    }
-                    Data::File(file) => {
-                        for page in file.pages.values() {
-                            if !store.is_pending(page) {
-                                continue;
-                            }
-                            keep.insert(*page);
-                            let entries: BTreeMap<usize, Extent> = load(store, page)?;
-                            for extent in entries.into_values() {
-                                if store.is_pending(&extent.hash) {
-                                    keep.insert(extent.hash);
-                                }
-                            }
-                        }
-                    }
-                    Data::Link(_) => {}
-                }
-            }
-        }
-    }
-    store.retain_pending(&keep);
-    Ok(())
-}
-
 impl SourceConfig {
     pub(crate) fn flush(&self, current: &Hash) -> Result<()> {
-        if let Some(Device { store, .. }) = self
+        if self.branch.is_none() {
+            return Ok(());
+        }
+        let mut guard = self
             .requests
             .0
             .lock()
-            .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?
-            .as_mut()
+            .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?;
+        if let Some(device) = guard.as_mut()
+            && let Some(db) = &device.guest
         {
-            compact(store, current)?;
-            store.flush()?;
+            if db.key == *current && db.state.parent == Some(*current) {
+                return Ok(());
+            }
+            if db.key == *current {
+                if !db.sql.is_autocommit() {
+                    db.sql.execute_batch("COMMIT")?;
+                }
+                db.seal(Some(*current))?;
+            }
+            device.guest = None;
         }
         Ok(())
     }
@@ -1539,28 +1122,34 @@ impl SourceConfig {
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?;
-        let Device { store, bucket } = match connection.as_mut() {
-            Some(device) => device,
+        let device = match connection.as_mut() {
+            Some(d) => d,
             None => connection.insert(Device {
-                store: if self.branch.is_some() {
-                    Objects::device(&self.database)?
-                } else {
-                    Objects::replay(&self.database)?
+                guest: None,
+                observations: Observations {
+                    catalog: Objects::open(&self.database, false)?,
+                    input: None,
                 },
-                bucket: BucketCache::default(),
             }),
         };
+        if device.guest.as_ref().is_none_or(|g| g.key != *current) {
+            let layer = Layer::child(&self.database, *current, self.branch.is_none())?;
+            layer.sql.execute_batch("BEGIN")?;
+            device.guest = Some(layer);
+        }
+        let store = device.guest.as_mut().context("missing source device")?;
+        let device = &mut device.observations;
         if op == 1
             && let Some(key) = name(body)
         {
-            self.discover(store, current, id, key)?;
+            self.discover(device, store, current, id, key)?;
         }
-        let mut root: Root = load(store, current)?;
-        if id >= root.next {
+        let mut next = store.state.next;
+        if id >= next {
             return err(2);
         }
-        let mut inode = bucket.inode(&root, store, id)?;
-        let mut changes = Bucket::new();
+        let mut inode = read_inode(store, id)?;
+        let mut changes = Changes::new();
         let mut batch = Vec::new();
         let mut reply = Vec::new();
         if inode.read_only && matches!(op, 4 | 6 | 8..=13 | 16 | 35 | 45) {
@@ -1570,17 +1159,18 @@ impl SourceConfig {
         match op {
             1 => {
                 // LOOKUP
-                let Data::Directory(entries) = &inode.data else {
+                let Data::Directory(entries) = &mut inode.data else {
                     return err(20);
                 };
                 let Some(key) = name(body) else {
                     return err(22);
                 };
+                entries.lookup(store, key)?;
                 let Some(child) = entries.entries.get(key) else {
                     return err(2);
                 };
-                let mut target = bucket.inode(&root, store, *child)?;
-                self.observe(store, &mut target)?;
+                let mut target = read_inode(store, *child)?;
+                self.observe(device, &mut target)?;
                 return ok(&target.entry(*child));
             }
             3 | 4 => {
@@ -1604,7 +1194,7 @@ impl SourceConfig {
                         if size > MAX_FILE as u64 {
                             return err(27);
                         }
-                        self.observe(store, &mut inode)?;
+                        self.observe(device, &mut inode)?;
                         let Data::File(file) = &mut inode.data else {
                             return err(21);
                         };
@@ -1613,7 +1203,7 @@ impl SourceConfig {
                         file.truncate(len);
                     }
                 }
-                self.observe(store, &mut inode)?;
+                self.observe(device, &mut inode)?;
                 reply.resize(16, 0);
                 reply.extend(inode.attr(id));
                 if op == 3 {
@@ -1668,14 +1258,15 @@ impl SourceConfig {
                     _ => return err(22),
                 };
                 let Some(key) = key else { return err(22) };
+                entries.lookup(store, key)?;
                 if entries.entries.contains_key(key) {
                     return err(17);
                 }
-                let child = root.next;
+                let child = next;
                 if child >= MAX_INODES {
                     return err(28);
                 }
-                root.next += 1;
+                next += 1;
                 let node = Inode {
                     origin: None,
                     mode,
@@ -1701,15 +1292,16 @@ impl SourceConfig {
                 let Some(key) = name(body) else {
                     return err(22);
                 };
+                entries.lookup(store, key)?;
                 let Some(child) = entries.entries.remove(key) else {
                     return err(2);
                 };
                 entries.missing.insert(key.to_string());
-                let removed = root.inode(store, child)?;
+                let removed = read_inode(store, child)?;
                 match &removed.data {
                     Data::Directory(_) if op == 10 => return err(21),
                     Data::Directory(_)
-                        if !self.listing(store, &root, &removed, 0, 280)?.is_empty() =>
+                        if !self.listing(device, store, &removed, 0, 280)?.is_empty() =>
                     {
                         return err(39);
                     }
@@ -1742,17 +1334,18 @@ impl SourceConfig {
                 let Data::Directory(entries) = &mut inode.data else {
                     return err(20);
                 };
+                entries.lookup(store, old)?;
                 let Some(child) = entries.entries.remove(old) else {
                     return err(2);
                 };
                 entries.missing.insert(old.to_owned());
-                if new_id < 3 || new_id >= root.next {
+                if new_id < 3 || new_id >= next {
                     return err(18);
                 }
                 let mut target = if new_id == id {
                     None
                 } else {
-                    Some(root.inode(store, new_id)?)
+                    Some(read_inode(store, new_id)?)
                 };
                 let dest = if let Some(other) = &mut target {
                     if other.mount != inode.mount || other.read_only {
@@ -1765,16 +1358,20 @@ impl SourceConfig {
                 } else {
                     entries
                 };
+                if id == new_id && old == new {
+                    return ok(&[]);
+                }
+                dest.lookup(store, new)?;
                 if let Some(existing) = dest.entries.get(new) {
                     if flags == 1 {
                         return err(17);
                     }
-                    let is_dir = matches!(root.inode(store, child)?.data, Data::Directory(_));
-                    let replaced = root.inode(store, *existing)?;
+                    let is_dir = matches!(read_inode(store, child)?.data, Data::Directory(_));
+                    let replaced = read_inode(store, *existing)?;
                     match &replaced.data {
                         Data::Directory(_) if !is_dir => return err(21),
                         Data::Directory(_)
-                            if !self.listing(store, &root, &replaced, 0, 280)?.is_empty() =>
+                            if !self.listing(device, store, &replaced, 0, 280)?.is_empty() =>
                         {
                             return err(39);
                         }
@@ -1810,7 +1407,7 @@ impl SourceConfig {
                     if !matches!(inode.data, Data::Directory(_)) {
                         return err(20);
                     }
-                    reply = self.listing(store, &root, &inode, offset, size)?;
+                    reply = self.listing(device, store, &inode, offset, size)?;
                     return ok(&reply);
                 }
                 if !matches!(inode.data, Data::File(_)) {
@@ -1820,8 +1417,8 @@ impl SourceConfig {
                     if size == 0 {
                         return ok(&[]);
                     }
-                    self.observe(store, &mut inode)?;
-                    return ok(&self.read(store, &inode, offset, size)?);
+                    self.observe(device, &mut inode)?;
+                    return ok(&self.read(device, store, &inode, offset, size)?);
                 }
                 if offset.checked_add(size).is_none_or(|end| end > MAX_FILE) {
                     return err(27);
@@ -1830,7 +1427,7 @@ impl SourceConfig {
                     return err(22);
                 }
                 if size != 0 {
-                    self.observe(store, &mut inode)?;
+                    self.observe(device, &mut inode)?;
                     let Data::File(file) = &mut inode.data else {
                         unreachable!()
                     };
@@ -1842,9 +1439,7 @@ impl SourceConfig {
             _ => return err(38),
         }
         changes.insert(id, inode);
-        let next = root.stage_cached(store, changes, &mut batch, bucket)?;
-        store.stage(batch, |s| compact(s, current))?;
-        *current = next;
+        *current = save(store, next, changes, &batch)?;
         ok(&reply)
     }
 }
@@ -1914,12 +1509,11 @@ mod tests {
         let mut live = config.root;
         assert_eq!(io(&config, &mut live, 4, 1, None)?, b"4");
         let snapshot = config.inputs()?;
-        let mut store = Objects::open(&db, false)?;
-        let root: Root = load(&mut store, &snapshot)?;
-        let Data::File(mut saved) = root.inode(&mut store, 3)?.data else {
+        let store = Layer::child(&db, snapshot, true)?;
+        let Data::File(mut saved) = read_inode(&store, 3)?.data else {
             unreachable!()
         };
-        saved.fetch(&mut store, 0, 10)?;
+        saved.fetch(&store, 0, 10)?;
         assert_eq!(saved.extents.len(), 1);
         let one = &saved.extents[&4];
         assert_eq!(store.get(&one.hash)?.unwrap(), b"4");
@@ -1929,11 +1523,11 @@ mod tests {
         io(&config, &mut live, 6, 2, Some(b"XY"))?;
         assert_eq!(io(&config, &mut live, 3, 6, None)?, b"d4fXYi");
         let after = config.inputs()?;
-        let root: Root = load(&mut store, &after)?;
-        let Data::File(mut saved) = root.inode(&mut store, 3)?.data else {
+        let store = Layer::child(&db, after, true)?;
+        let Data::File(mut saved) = read_inode(&store, 3)?.data else {
             unreachable!()
         };
-        saved.fetch(&mut store, 0, 10)?;
+        saved.fetch(&store, 0, 10)?;
         assert_eq!(
             saved.extents.keys().copied().collect::<Vec<_>>(),
             [3, 4, 5, 8]
@@ -1961,7 +1555,9 @@ mod tests {
         let mut child = parent.clone();
         batch.clear();
         child.write(BLOCK - 1, b"ab", &mut batch);
-        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].1, b"a");
+        assert_eq!(batch[1].1, b"b");
         assert_eq!(child.extents[&0].hash, parent.extents[&0].hash);
         assert_eq!(
             child.extents[&(BLOCK + 1)].hash,

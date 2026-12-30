@@ -102,6 +102,9 @@ def report(samples, events):
             "arm": arm,
             "trials": len(rows),
             "tps": round(tps, 1),
+            "end_to_end_tps": round(statistics.median(r["all_tps"] for r in rows), 1)
+            if "all_tps" in rows[0]
+            else None,
             "efficiency_pct": round(100 * tps / (base * n), 1) if base else None,
             **timings(rows, events),
             **{

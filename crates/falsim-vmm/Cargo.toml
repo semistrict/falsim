@@ -23,6 +23,7 @@ anyhow = "1"
 bincode = "1"
 blake3 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
+rusqlite = "0.32.1"
 
 [dev-dependencies]
 diesel = { version = "2", default-features = false, features = ["sqlite"] }

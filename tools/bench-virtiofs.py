@@ -2,6 +2,7 @@
 """Compare inline files and read-only VirtioFS mounts in the Umami Playwright example."""
 
 import argparse
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -102,10 +103,16 @@ def run(directory, spec, arm, workers):
             f"invalid Playwright run in {directory}, see run.log and report.json"
         )
     (db,) = (directory / ".falsim").glob("*/falsim.sqlite")
-    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
-        count, size = conn.execute(
-            "SELECT count(*), coalesce(sum(length(data)),0) FROM source_objects"
-        ).fetchone()
+    count = size = 0
+    for layer in db.with_suffix(".sqlite.sources").glob("*.sqlite"):
+        with closing(
+            sqlite3.connect(layer.as_uri() + "?mode=ro&immutable=1", uri=True)
+        ) as conn:
+            objects, length = conn.execute(
+                "SELECT count(*), coalesce(sum(length(data)),0) FROM source_objects"
+            ).fetchone()
+            count += objects
+            size += length
     if (arm == "virtiofs") != bool(count):
         raise RuntimeError(f"unexpected source store in {directory}")
     return dict(

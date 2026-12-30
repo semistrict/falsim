@@ -6154,11 +6154,21 @@ fn source_mount_forks_reopen_without_the_checkout() {
     let home = tmp.home.with_entry_point("interactive".as_ref()).unwrap();
     let db = home.entry_dir().unwrap().join(falsim_store::DATABASE);
     let captured = |bytes: &[u8]| {
-        falsim_store::source::Objects::open(&db, false)
+        fs::read_dir(db.with_extension("sqlite.sources"))
             .unwrap()
-            .get(blake3::hash(bytes).as_bytes())
-            .unwrap()
-            .is_some()
+            .any(|entry| {
+                let path = entry.unwrap().path();
+                let mut conn = falsim_store::connect_sqlite(&path, "ro").unwrap();
+                diesel::select(
+                    diesel::dsl::sql::<diesel::sql_types::Bool>(
+                        "EXISTS (SELECT 1 FROM source_objects WHERE hash = ",
+                    )
+                    .bind::<diesel::sql_types::Binary, _>(blake3::hash(bytes).as_bytes().as_slice())
+                    .sql(")"),
+                )
+                .get_result::<bool>(&mut conn)
+                .unwrap()
+            })
     };
     assert!(!captured(b"initial"));
     session.advance(Some(200_000_000), None, None).unwrap();
@@ -6230,13 +6240,13 @@ fn source_mount_forks_reopen_without_the_checkout() {
     let imported = falsim_core::export::import(&dest.home, &archive).unwrap();
     check_replay(&ClusterRun::open(&imported.dir).unwrap(), &dest.home);
     let imported_db = imported.dir.join(falsim_store::DATABASE);
-    let garbage = *blake3::hash(b"discarded").as_bytes();
-    let mut objects = falsim_store::source::Objects::open(&imported_db, true).unwrap();
-    objects.put(&[(garbage, b"discarded".to_vec())]).unwrap();
+    let garbage =
+        falsim_store::source::layer_path(&imported_db, blake3::hash(b"discarded").as_bytes());
+    fs::write(&garbage, b"discarded").unwrap();
     falsim_core::gc::collect(&dest.home, falsim_core::gc::Act::DryRun).unwrap();
-    assert!(objects.get(&garbage).unwrap().is_some());
+    assert!(garbage.exists());
     falsim_core::gc::collect(&dest.home, falsim_core::gc::Act::Remove).unwrap();
-    assert!(objects.get(&garbage).unwrap().is_none());
+    assert!(!garbage.exists());
     check_replay(&ClusterRun::open(&imported.dir).unwrap(), &dest.home);
     let view = tmp.dir.join("view.fls");
     falsim_core::export::export(

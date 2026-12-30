@@ -65,18 +65,23 @@ pub(super) fn write_replay<W: Write>(
         }
     }
     let frames = load_cluster_keyframes(&cluster.dir, &cluster.manifest)?;
-    let mut sent = BTreeSet::new();
-    crate::cluster::walk_sources(
-        &cluster_db_path(&cluster.dir),
-        &cluster.manifest,
-        &frames,
-        |hash, bytes| {
-            if sent.insert(hash) {
-                append_bytes(tar, &format!("inputs/sources/{}", hex(&hash)), &bytes)?;
-            }
-            Ok(())
-        },
-    )?;
+    if cluster
+        .manifest
+        .nodes
+        .iter()
+        .any(|n| n.spec.job.sources.is_some())
+    {
+        let staging = falsim_store::source::Objects::temporary()?;
+        let path = staging.path().join("sources.sqlite");
+        SessionDb::create(&path, "snapshot")?;
+        crate::cluster::visit_sources(
+            &cluster_db_path(&cluster.dir),
+            &cluster.manifest,
+            &frames,
+            Some(&path),
+        )?;
+        tar.append_path_with_name(&path, "inputs/sources.sqlite")?;
+    }
     let mut hashes = Vec::new();
     for (i, frame) in frames.iter().enumerate() {
         collect_keyframe_live_assets(frame, &mut hashes, &mut Vec::new())?;
@@ -131,10 +136,7 @@ pub(super) fn place(
     }
     let replayable = staging.join(INPUTS_DIR).exists();
     let mut frames = Vec::new();
-    let source_db = staging
-        .parent()
-        .context("missing import workdir")?
-        .join("sources.sqlite");
+    let source_db = staging.join("inputs/sources.sqlite");
     let has_sources = manifest.nodes.iter().any(|n| n.spec.job.sources.is_some());
     manifest.source_inputs_omitted = has_sources && !replayable;
     let mut hashes = Vec::new();
@@ -148,18 +150,6 @@ pub(super) fn place(
         }
         validate_cluster_keyframe_ram(&frames, &manifest)?;
         if has_sources {
-            SessionDb::create(&source_db, "snapshot")?;
-            let mut objects = falsim_store::source::Objects::open(&source_db, true)?;
-            for file in fs::read_dir(staging.join("inputs/sources"))? {
-                let file = file?;
-                let key = blake3::Hash::from_hex(
-                    file.file_name().to_str().context("invalid source digest")?,
-                )?;
-                if file.metadata()?.len() > 64 << 20 {
-                    bail!("oversized VirtioFS object");
-                }
-                objects.put(&[(*key.as_bytes(), fs::read(file.path())?)])?;
-            }
             crate::cluster::visit_sources(&source_db, &manifest, &frames, None)?;
         }
         if !hashes.is_empty() {

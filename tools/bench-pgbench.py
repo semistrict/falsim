@@ -101,7 +101,10 @@ def run(path, arm):
     db_bytes = None
     if arm != "docker":
         (db,) = (path / ".falsim").glob("*/falsim.sqlite")
-        db_bytes = db.stat().st_size
+        db_bytes = db.stat().st_size + sum(
+            layer.stat().st_size
+            for layer in db.with_suffix(".sqlite.sources").glob("*.sqlite")
+        )
     return dict(
         arm=arm,
         pid=proc.pid,

@@ -24,4 +24,5 @@ case "$mode" in
 esac
 barrier "done" >/dev/null
 test "$(psql -XAt -d postgres -c 'SELECT count(*) FROM pgbench_history')" = "$expected"
+psql -XAt -v ON_ERROR_STOP=1 -d postgres -c "select 'history=' || md5(string_agg(concat_ws(',',aid,bid,tid,delta),'|' order by aid,bid,tid,delta)) from pgbench_history"
 barrier verified >/dev/null

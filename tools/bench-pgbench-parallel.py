@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -27,13 +28,18 @@ OPTIONS = {
 }
 
 
-async def prepare(folder, mem):
+async def prepare(folder, mem, binary=BIN):
     folder.mkdir()
     with chdir(folder):
         Path(ENTRY).touch()
         Path("src").mkdir()
         cluster = Cluster(
-            "pgbench", mem_mib=mem, seed=42, epoch=1780000000, echo=True, **OPTIONS
+            "pgbench",
+            mem_mib=mem,
+            seed=42,
+            epoch=1780000000,
+            echo=True,
+            **dict(OPTIONS, falsim_bin=str(binary)),
         )
         cluster.add_node(
             "db",
@@ -99,6 +105,12 @@ async def verify(c, mode):
     marker, count = ("100/100", 10) if mode == "snapshot" else ("1000/1000", 1)
     if logs.count(marker) != count:
         raise RuntimeError(f"missing {count} pgbench completions in {logs[-1000:]}")
+
+    if mode != "read":
+        match = re.search(r"history=([0-9a-f]{32})", logs)
+        if not match:
+            raise RuntimeError(f"missing history checksum in {logs[-1000:]}")
+        return match[1]
 
 
 def resources():
@@ -170,10 +182,89 @@ async def trial(out, template, n, arm, pair, modes, log):
         raise RuntimeError("a guest wrote to the host mount")
 
 
+async def compare(out, templates, args, log):
+    # Both binaries restore concurrent VMs in a single entry. The storage
+    # schema may differ, so each binary initializes its own matching template.
+    async def run(pair, mode, n, arm):
+        binary, template = templates[arm]
+        folder = out / f"{pair}-{mode}-{n}-{arm}"
+        shutil.copytree(template, folder)
+        snap = (template / "snap").read_text()
+        clients = []
+
+        async def boot():
+            c = await Cluster.from_snapshot(
+                tree_snapshot_id=snap, **dict(OPTIONS, falsim_bin=str(binary))
+            )
+            clients.append(c)
+            return c
+
+        start = time.monotonic()
+        try:
+            with chdir(folder):
+                ordered = await asyncio.gather(*(boot() for _ in range(n)))
+            ready = time.monotonic()
+            check_store(folder, n)
+            before = resources()
+            forks = await asyncio.gather(
+                *(worker(c, mode, pair * 1000 + i + 42) for i, c in enumerate(ordered))
+            )
+            after = resources()
+            hashes = await asyncio.gather(*(verify(c, mode) for c in ordered))
+            if mode != "read" and len(set(hashes)) != n:
+                raise RuntimeError("expected a distinct history in every fork")
+        finally:
+            await asyncio.gather(*(c.close() for c in clients))
+        elapsed = time.monotonic() - start
+        duration = (
+            max(f["end_ns"] for f in forks) - min(f["start_ns"] for f in forks)
+        ) / 1e9
+        if any((folder / "src").iterdir()):
+            raise RuntimeError("a fork modified the host mount")
+        row = dict(
+            pair=pair,
+            workers=n,
+            arm=arm,
+            mode=mode,
+            seconds=duration,
+            setup=ready - start,
+            elapsed=elapsed,
+            tps=n * 1000 / duration,
+            all_tps=n * 1000 / elapsed,
+            before=before,
+            after=after,
+            forks=forks,
+            hashes=hashes,
+        )
+        print(json.dumps(row), file=log, flush=True)
+        print(
+            f"{n} {arm} {mode} {duration:.3f}s {row['tps']:.1f} TPS total {elapsed:.3f}s",
+            flush=True,
+        )
+        return hashes
+
+    for pair in range(1, args.pairs + 1):
+        for i, n in enumerate(args.workers):
+            for j, mode in enumerate(args.modes):
+                arms = list(templates)
+                if (pair + i + j) % 2 == 0:
+                    arms.reverse()
+                a, b = [await run(pair, mode, n, arm) for arm in arms]
+                if a != b:
+                    raise RuntimeError(
+                        "pgbench transaction histories differ across binaries"
+                    )
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--template", type=Path)
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="compare a second binary with the same workload and entry layout",
+    )
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 2, 4, 8, 16])
     parser.add_argument(
         "--modes",
@@ -190,6 +281,17 @@ async def main():
         parser.error("worker counts must be unique")
     out = args.out.resolve()
     out.mkdir(parents=True)
+    if args.baseline:
+        if args.template:
+            parser.error("--baseline prepares both templates")
+        templates = {}
+        for arm, binary in [("baseline", args.baseline.resolve()), ("candidate", BIN)]:
+            folder = out / f"template-{arm}"
+            await prepare(folder, args.mem, binary)
+            templates[arm] = (binary, folder)
+        with (out / "samples.jsonl").open("w") as log:
+            await compare(out, templates, args, log)
+        return
     if args.template:
         if out.is_relative_to(args.template.resolve()):
             parser.error("output must be outside the template directory")

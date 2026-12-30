@@ -1,3 +1,9 @@
+DROP TABLE source_cuts;
+DROP TABLE source_extents;
+DROP TABLE source_listing;
+DROP TABLE source_dirents;
+DROP TABLE source_inodes;
 DROP TABLE source_heads;
 DROP TABLE source_paths;
 DROP TABLE source_objects;
+DROP TABLE source_branches;

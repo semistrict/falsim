@@ -1779,9 +1779,8 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         )
     })?;
     let mut sources = falsim_store::PageSet::default();
-    let mut mark = |key, _| {
+    let mut mark = |key| {
         sources.insert(key);
-        Ok(())
     };
     let mut runs_by_id: HashMap<String, ClusterManifest> = HashMap::new();
     let mut images = validate_manifest_and_collect_images(&primary_manifest)
@@ -1793,7 +1792,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         )
     })? {
         if !m.source_inputs_omitted {
-            walk_sources(&db_path, &m, &[], &mut mark)?;
+            walk_sources(&db_path, &m, &[], None, &mut mark)?;
         }
         images.extend(
             validate_manifest_and_collect_images(&m)
@@ -1807,7 +1806,13 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
     if db.session_kind()? == "fork_tree" {
         for saved in db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)? {
             let snapshot = crate::cluster_session::decode_tree_snapshot(dir, saved.snap_id)?;
-            walk_sources(&db_path, &snapshot.manifest, &snapshot.keyframes, &mut mark)?;
+            walk_sources(
+                &db_path,
+                &snapshot.manifest,
+                &snapshot.keyframes,
+                None,
+                &mut mark,
+            )?;
             images.extend(validate_manifest_and_collect_images(&snapshot.manifest)?);
             runs_by_id.insert(
                 crate::session_db::snap_stream_id(saved.snap_id),
@@ -1861,7 +1866,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         for kf in decoded {
             match kf {
                 DecodedKeyframeFile::Current(c) => {
-                    walk_sources(&db_path, manifest, std::slice::from_ref(c), &mut mark)?;
+                    walk_sources(&db_path, manifest, std::slice::from_ref(c), None, &mut mark)?;
                     validate_cluster_keyframe_virtio(std::slice::from_ref(c), manifest)
                         .with_context(|| {
                             format!(
@@ -3526,36 +3531,18 @@ pub(crate) fn visit_sources(
     frames: &[ClusterKeyframe],
     destination: Option<&Path>,
 ) -> Result<()> {
-    let mut out = destination
+    let out = destination
         .map(|path| falsim_store::source::Objects::open(path, true))
         .transpose()?;
-    let mut batch = Vec::new();
-    let mut size = 0;
-    walk_sources(db, manifest, frames, |key, bytes| {
-        if let Some(store) = &mut out {
-            size += bytes.len();
-            batch.push((key, bytes));
-            if size >= 8 << 20 {
-                store.put(&batch)?;
-                batch.clear();
-                size = 0;
-            }
-        }
-        Ok(())
-    })?;
-    if let Some(store) = &mut out
-        && !batch.is_empty()
-    {
-        store.put(&batch)?;
-    }
-    Ok(())
+    walk_sources(db, manifest, frames, out.as_ref(), |_| {})
 }
 
-pub(crate) fn walk_sources(
+fn walk_sources(
     db: &Path,
     manifest: &ClusterManifest,
     frames: &[ClusterKeyframe],
-    mut emit: impl FnMut([u8; 32], Vec<u8>) -> Result<()>,
+    destination: Option<&falsim_store::source::Objects>,
+    mut mark: impl FnMut([u8; 32]),
 ) -> Result<()> {
     for (i, node) in manifest.nodes.iter().enumerate() {
         if let Some(tree) = &node.spec.job.sources {
@@ -3576,7 +3563,7 @@ pub(crate) fn walk_sources(
             let read_only: Vec<_> = tree.mounts.iter().map(|m| m.read_only).collect();
             falsim_vmm::source_fs::SourceConfig::recorded(db.to_owned(), tree.root)
                 .with_inputs(node.source_inputs.context("missing VirtioFS input root")?)
-                .visit(&roots, &read_only, &mut emit)?;
+                .visit(&roots, &read_only, destination, &mut mark)?;
         }
     }
     Ok(())

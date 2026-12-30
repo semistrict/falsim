@@ -1,35 +1,10 @@
-//! Run the production FUSE dispatcher against a disk-backed WAL database.
+//! Run the production FUSE dispatcher against a disk-backed SQLite databases.
 //! See docs/source-mounts.md for the commands and the guest comparison.
 use super::*;
-use diesel::connection::{InstrumentationEvent, SimpleConnection, set_default_instrumentation};
-use std::cell::Cell;
+use diesel::connection::SimpleConnection;
+use falsim_store::source::layer_path;
 use std::sync::Barrier;
 use std::time::Instant;
-
-thread_local! {
-    static OPENS: Cell<usize> = const { Cell::new(0) };
-    static BEGIN: Cell<Option<Instant>> = const { Cell::new(None) };
-    static ACQUIRE_NS: Cell<Option<u128>> = const { Cell::new(None) };
-}
-
-fn count_connections() -> Result<()> {
-    // Count real Diesel connection attempts, including accidental opens in
-    // helpers below the dispatcher. The counter belongs to the caller thread.
-    set_default_instrumentation(|| {
-        Some(Box::new(|event: InstrumentationEvent<'_>| match event {
-            InstrumentationEvent::StartEstablishConnection { .. } => OPENS.set(OPENS.get() + 1),
-            InstrumentationEvent::BeginTransaction { .. } => BEGIN.set(Some(Instant::now())),
-            InstrumentationEvent::FinishQuery { .. } => {
-                if let Some(start) = BEGIN.take() {
-                    ACQUIRE_NS.set(Some(start.elapsed().as_nanos()));
-                }
-            }
-            _ => {}
-        }))
-    })?;
-    OPENS.set(0);
-    Ok(())
-}
 
 struct Fixture(PathBuf);
 
@@ -95,7 +70,7 @@ fn dispatch(fs: &SourceConfig, root: &mut Hash, req: &[u8], errno: i32) -> Resul
 }
 
 #[test]
-fn repeated_requests_reuse_one_sqlite_connection() -> Result<()> {
+fn repeated_requests_reuse_sqlite_connections() -> Result<()> {
     let dir = Fixture::new("reuse")?;
     let path = dir.0.join("data");
     fs::write(&path, b"input")?;
@@ -104,7 +79,7 @@ fn repeated_requests_reuse_one_sqlite_connection() -> Result<()> {
     let read = io(15, 0, 5);
     let write = io(16, 0, 5);
     let stat = request(3, 3, &[0; 16]);
-    count_connections()?;
+    let opens = Objects::connection_count();
     assert_eq!(&dispatch(&fs, &mut root, &read, 0)?[16..], b"input");
     for _ in 0..128 {
         dispatch(&fs, &mut root, &stat, 0)?;
@@ -112,9 +87,9 @@ fn repeated_requests_reuse_one_sqlite_connection() -> Result<()> {
         assert_eq!(&dispatch(&fs, &mut root, &read, 0)?[16..], &write[80..]);
     }
     assert_eq!(
-        OPENS.get(),
-        1,
-        "one SQLite connection per device across 385 requests"
+        Objects::connection_count() - opens,
+        3,
+        "one catalog, one input and one guest connection across 385 requests"
     );
     assert_eq!(fs::read(path)?, b"input");
     Ok(())
@@ -161,7 +136,6 @@ fn branches(fs: &SourceConfig, label: &str, samples: &mut Samples) -> Result<()>
 #[ignore = "disk-backed SQLite writer contention benchmark"]
 fn sustained_writers() -> Result<()> {
     const ROUNDS: u64 = 128;
-    count_connections()?;
     for writers in [1, 4, 8] {
         let dir = Fixture::new("writers")?;
         let path = dir.0.join("wal");
@@ -195,11 +169,7 @@ fn sustained_writers() -> Result<()> {
                             req[80] = worker as u8 + 1;
                             dispatch(child, &mut current, &req, 0)?;
                         }
-                        ACQUIRE_NS.set(None);
                         trial.time("flush", || child.flush(&current))?;
-                        // Diesel emits BeginTransaction just before BEGIN IMMEDIATE.
-                        let ns = ACQUIRE_NS.take().context("missing SQLite transaction")?;
-                        trial.0.entry("begin".into()).or_default().push(ns);
                     }
                     let elapsed = begin.elapsed().as_nanos();
                     let read = dispatch(child, &mut current, &io(15, 0, 1), 0)?;
@@ -304,7 +274,7 @@ fn requests() -> Result<()> {
         let fs = dir.mount(&path, true)?;
         let mut root = fs.root;
         dispatch(&fs, &mut root, &request(3, 3, &[0; 16]), 0)?;
-        count_connections()?;
+        let opens = Objects::connection_count();
         for (i, bytes) in data.chunks(size as usize).enumerate() {
             let req = io(15, base + (i * bytes.len()) as u64, size);
             for phase in ["first", "repeat"] {
@@ -314,13 +284,16 @@ fn requests() -> Result<()> {
                 assert_eq!(&reply[16..], bytes);
             }
         }
-        assert_eq!(OPENS.get(), 0, "read loop reopened SQLite");
-        let mut store = Objects::open(&dir.db(), false)?;
-        let saved: Root = load(&mut store, &fs.inputs()?)?;
-        let Data::File(mut data_file) = saved.inode(&mut store, 3)?.data else {
+        assert_eq!(
+            Objects::connection_count() - opens,
+            0,
+            "read loop reopened SQLite"
+        );
+        let store = Layer::child(&dir.db(), fs.inputs()?, true)?;
+        let Data::File(mut data_file) = read_inode(&store, 3)?.data else {
             unreachable!()
         };
-        data_file.fetch(&mut store, base as usize, 1 << 40)?;
+        data_file.fetch(&store, base as usize, 1 << 40)?;
         assert_eq!(
             data_file.extents.values().map(|e| e.len).sum::<usize>(),
             data.len()
@@ -431,12 +404,11 @@ fn partial_directory_pages_survive_removal_and_replay() -> Result<()> {
     let first = dispatch(&fs, &mut root, &io(28, 0, 32), 0)?;
     assert_eq!(first[40], b'a');
     let inputs = fs.inputs()?;
-    let mut store = Objects::open(&dir.db(), false)?;
-    let saved: Root = load(&mut store, &inputs)?;
-    let Data::Directory(names) = saved.inode(&mut store, 3)?.data else {
+    let store = Layer::child(&dir.db(), inputs, true)?;
+    let Data::Directory(names) = read_inode(&store, 3)?.data else {
         unreachable!()
     };
-    assert_eq!(names.listing.count(), 1);
+    assert_eq!(names.listing.count, 1);
     assert!(!names.listing.eof);
     fs::remove_file(path.join("b"))?;
     fs::write(path.join("c"), "c")?;
@@ -467,19 +439,18 @@ fn repeated_syncs_keep_only_the_live_versions_until_snapshot() -> Result<()> {
     let sync = request(20, 3, &[0; 16]);
     let tail = io(16, EXTENT_PAGE as u64, 4096);
     dispatch(&fs, &mut current, &tail, 0)?;
-    let mut db = Objects::open(&dir.db(), false)?;
+
     for i in 0..1024u32 {
         write[80..84].copy_from_slice(&i.to_le_bytes());
         dispatch(&fs, &mut current, &write, 0)?;
         dispatch(&fs, &mut current, &sync, 0)?;
     }
-    // Multiple passes through the buffer limit should never write a history
-    // of every version of this page. A snapshot publishes the last version.
+    // A snapshot only publishes the last version.
     let first = *blake3::hash(&[0; 4096]).as_bytes();
     let last = *blake3::hash(&write[80..]).as_bytes();
-    assert!(db.get(&current)?.is_none());
-    assert!(db.get(&last)?.is_none());
+    assert!(!layer_path(&dir.db(), &current).exists());
     fs.flush(&current)?;
+    let db = Layer::child(&dir.db(), current, true)?;
     assert!(db.get(&first)?.is_none());
     assert!(db.get(&last)?.is_some());
     let reopened = fs.clone();
@@ -494,7 +465,7 @@ fn repeated_syncs_keep_only_the_live_versions_until_snapshot() -> Result<()> {
 }
 
 #[test]
-fn decoded_bucket_follows_the_selected_root_across_rewind() -> Result<()> {
+fn private_database_follows_the_selected_root_across_rewind() -> Result<()> {
     let dir = Fixture::new("rewind")?;
     let path = dir.0.join("data");
     fs::File::create(&path)?;
@@ -531,19 +502,15 @@ fn failed_flush_keeps_private_pages_and_forks_read_their_own_edits() -> Result<(
     let write = io(16, offset, 4);
     let read = io(15, offset, 4);
     dispatch(&fs, &mut parent, &write, 0)?;
-    let mut db = falsim_store::connect_sqlite(&dir.db(), "rw")?;
-    db.batch_execute("CREATE TRIGGER reject_writes BEFORE INSERT ON source_objects BEGIN SELECT RAISE(ABORT,'flush failure'); END")?;
+    let blocked = layer_path(&dir.db(), &parent);
+    fs::create_dir(&blocked)?;
     // Guest syncs must stay local even when publishing a snapshot would fail.
     dispatch(&fs, &mut parent, &request(20, 3, &[0; 16]), 0)?;
     dispatch(&fs, &mut parent, &request(30, ROOT, &[0; 16]), 0)?;
     assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
     assert!(fs.flush(&parent).is_err());
-    // A failed transaction must not leave other devices blocked.
-    let writer = falsim_store::open_lock(&dir.db().with_extension("sqlite.source-lock"))?;
-    writer.try_lock()?;
-    drop(writer);
     assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
-    db.batch_execute("DROP TRIGGER reject_writes")?;
+    fs::remove_dir(blocked)?;
     fs.flush(&parent)?;
     let mut sibling = fs.clone().with_inputs(fs.inputs()?);
     sibling.start_branch()?;
@@ -563,5 +530,147 @@ fn failed_flush_keeps_private_pages_and_forks_read_their_own_edits() -> Result<(
         dispatch(&sibling, &mut child, &request(4, 3, &truncate), 0)?;
     }
     assert_eq!(&dispatch(&sibling, &mut child, &read, 0)?[16..], b"f\0\0\0");
+    Ok(())
+}
+
+#[test]
+fn deep_snapshots_preserve_private_edits_and_replay_identity() -> Result<()> {
+    let dir = Fixture::new("ancestry")?;
+    let path = dir.0.join("a ?#% file");
+    fs::write(&path, [42; 64])?;
+    let source = dir.mount(&path, false)?;
+    let mut root = source.root;
+    let mut steps = Vec::new();
+    for i in 0..20 {
+        let read = io(15, 63 - i, 1);
+        let mut write = io(16, i, 1);
+        write[80] = i as u8;
+        assert_eq!(dispatch(&source, &mut root, &read, 0)?[16], 42);
+        dispatch(&source, &mut root, &write, 0)?;
+        source.flush(&root)?;
+        let inputs = source.inputs()?;
+        steps.push((read, write, root, inputs));
+    }
+    fs::remove_file(path)?;
+    let replay = SourceConfig::recorded(dir.db(), source.root).with_inputs(source.inputs()?);
+    let mut replay_root = replay.root;
+    for (read, write, key, inputs) in &steps {
+        assert_eq!(dispatch(&replay, &mut replay_root, read, 0)?[16], 42);
+        dispatch(&replay, &mut replay_root, write, 0)?;
+        assert_eq!(replay_root, *key);
+        let saved = SourceConfig::recorded(dir.db(), source.root).with_inputs(*inputs);
+        saved.visit(&BTreeSet::from([*key]), &[false], None, |_| {})?;
+        let mut current = *key;
+        assert_eq!(dispatch(&saved, &mut current, read, 0)?[16], 42);
+        let offset = le_u64(&write[48..]);
+        assert_eq!(
+            dispatch(&saved, &mut current, &io(15, offset, 1), 0)?[16],
+            offset as u8
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn private_writes_and_seals_do_not_wait_for_catalog_writer() -> Result<()> {
+    let dir = Fixture::new("busy")?;
+    let path = dir.0.join("input");
+    fs::write(&path, b"abc")?;
+    let source = dir.mount(&path, false)?;
+    let mut root = source.root;
+    let mut catalog = falsim_store::connect_sqlite(&dir.db(), "rw")?;
+    catalog.batch_execute("BEGIN IMMEDIATE")?;
+    let write = io(16, 0, 1);
+    dispatch(&source, &mut root, &write, 0)?;
+    source.flush(&root)?;
+    assert_eq!(
+        dispatch(&source, &mut root, &io(15, 0, 1), 0)?[16],
+        write[80]
+    );
+    catalog.batch_execute("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn rejected_edit_rolls_back_its_bytes_and_keeps_prior_writes() -> Result<()> {
+    let dir = Fixture::new("rollback")?;
+    let path = dir.0.join("file");
+    fs::write(&path, b"host")?;
+    let source = dir.mount(&path, false)?;
+    let mut root = source.root;
+    let mut write = io(16, 0, 4);
+    write[80..].copy_from_slice(b"kept");
+    dispatch(&source, &mut root, &write, 0)?;
+    let before = root;
+    let sql = |statement: &str| -> Result<()> {
+        let guard = source.requests.0.lock().unwrap();
+        let layer = guard.as_ref().unwrap().guest.as_ref().unwrap();
+        layer.sql.execute_batch(statement)?;
+        Ok(())
+    };
+    sql(
+        "CREATE TEMP TRIGGER reject BEFORE INSERT ON source_inodes BEGIN SELECT RAISE(ABORT, 'write failed'); END",
+    )?;
+    write[80..].copy_from_slice(b"lost");
+    assert!(source.request(&mut root, &write).is_err());
+    assert_eq!(root, before);
+    sql("DROP TRIGGER reject")?;
+    assert_eq!(
+        &dispatch(&source, &mut root, &io(15, 0, 4), 0)?[16..],
+        b"kept"
+    );
+    source.flush(&root)?;
+    let db = Layer::child(&dir.db(), root, true)?;
+    assert!(db.get(blake3::hash(b"lost").as_bytes())?.is_none());
+    dispatch(&source, &mut root, &write, 0)?;
+    assert_eq!(
+        &dispatch(&source, &mut root, &io(15, 0, 4), 0)?[16..],
+        b"lost"
+    );
+    Ok(())
+}
+
+#[test]
+fn consolidation_keeps_the_base_and_masks_truncated_pages() -> Result<()> {
+    let dir = Fixture::new("cut")?;
+    let path = dir.0.join("file");
+    fs::File::create(&path)?;
+    let source = dir.mount(&path, false)?;
+    let mut root = source.root;
+    let mut first = io(16, 0, 4);
+    first[80..].copy_from_slice(b"base");
+    dispatch(&source, &mut root, &first, 0)?;
+    let tail = EXTENT_PAGE as u64;
+    dispatch(&source, &mut root, &io(16, tail, 4), 0)?;
+    source.flush(&root)?;
+    let base = root;
+    let path = layer_path(&dir.db(), &base);
+    let original = fs::read(&path)?;
+    for size in [4, tail + 4] {
+        let mut body = [0; 88];
+        body[0] = 8;
+        body[16..24].copy_from_slice(&size.to_le_bytes());
+        dispatch(&source, &mut root, &request(4, 3, &body), 0)?;
+        source.flush(&root)?;
+    }
+    for i in 0..17 {
+        dispatch(&source, &mut root, &io(16, 8 + i, 1), 0)?;
+        source.flush(&root)?;
+        assert_eq!(
+            &dispatch(&source, &mut root, &io(15, 0, 4), 0)?[16..],
+            b"base"
+        );
+        assert_eq!(
+            &dispatch(&source, &mut root, &io(15, tail, 4), 0)?[16..],
+            &[0; 4]
+        );
+    }
+    assert_eq!(fs::read(path)?, original);
+    let saved = SourceConfig::recorded(dir.db(), source.root).with_inputs(source.inputs()?);
+    let mut layers = BTreeSet::new();
+    saved.visit(&BTreeSet::from([root]), &[false], None, |k| {
+        layers.insert(k);
+    })?;
+    assert!(layers.contains(&base));
     Ok(())
 }

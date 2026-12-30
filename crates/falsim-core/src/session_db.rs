@@ -1613,7 +1613,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("falsim-source-db-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let db_path = cluster_db_path(&dir);
-        let mut db = SessionDb::create(&db_path, "fork_tree").unwrap();
+        let db = SessionDb::create(&db_path, "fork_tree").unwrap();
         let input = dir.join("input");
         let bytes = vec![0x81; 65536];
         let hash = *blake3::hash(&bytes).as_bytes();
@@ -1621,7 +1621,7 @@ mod tests {
         let prepare =
             || SourceConfig::prepare(db_path.clone(), &[(input.clone(), true)], 1, 2).unwrap();
         let tree = prepare();
-        let mut objects = Objects::open(&db_path, true).unwrap();
+        let objects = falsim_store::source::Layer::child(&db_path, tree.root, true).unwrap();
         assert!(objects.get(&hash).unwrap().is_none());
         assert_eq!(tree.inputs().unwrap(), tree.root);
         let cached = prepare();
@@ -1641,33 +1641,23 @@ mod tests {
         assert_eq!(tree.inputs().unwrap(), hash);
         drop((tree, cached, changed));
         let tree = SourceConfig::recorded(db_path.clone(), hash);
-        let bytes = objects.get(&hash).unwrap().unwrap();
-        let visit = |ro| tree.visit(&Default::default(), &[ro], |_, _| Ok(()));
+        let visit = |ro| tree.visit(&Default::default(), &[ro], None, |_| {});
         visit(true).unwrap();
         assert!(visit(false).is_err());
-
-        // A rejected transaction must leave no prefix of its block batch.
-        let first = *blake3::hash(b"new").as_bytes();
-        assert!(
-            objects
-                .put(&[(first, b"new".to_vec()), (hash, b"wrong".to_vec())])
-                .is_err()
-        );
-        assert!(objects.get(&first).unwrap().is_none());
-        visit(true).unwrap();
-        for sql in [
-            "UPDATE source_objects SET data = zeroblob(length(data)) WHERE hash = ?",
-            "DELETE FROM source_objects WHERE hash = ?",
-        ] {
-            diesel::sql_query(sql)
-                .bind::<diesel::sql_types::Binary, _>(hash.as_slice())
-                .execute(&mut db.conn)
-                .unwrap();
-            assert!(visit(true).is_err());
-        }
-        objects.put(&[(hash, bytes)]).unwrap();
-        visit(true).unwrap();
         drop(objects);
+        let layer = falsim_store::source::layer_path(&db_path, &hash);
+        let bytes = fs::read(&layer).unwrap();
+        for sql in [
+            "UPDATE source_inodes SET uid = 77 WHERE inode = 3",
+            "DELETE FROM source_inodes WHERE inode = 3",
+        ] {
+            let mut conn = connect_sqlite(&layer, "rw").unwrap();
+            assert_eq!(diesel::sql_query(sql).execute(&mut conn).unwrap(), 1);
+            drop(conn);
+            assert!(visit(true).is_err());
+            fs::write(&layer, &bytes).unwrap();
+        }
+        visit(true).unwrap();
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

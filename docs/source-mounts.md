@@ -119,39 +119,39 @@ entries, permissions, mount bindings and sizes already seen by the guest
 still match. Falsim checks the device, inode, size and modification and
 change times of previously read files to detect edits.
 
-Each branch keeps two root hashes in the entry's `falsim.sqlite`. One
-tracks the original inputs the guest observed. The other tracks its
-writable tree. New data goes into objects of up to 64 KiB without padding
-short requests. Overwrites can reuse slices of an older object. A standalone
-snapshot contains the objects needed by that snapshot in its own database.
+The entry catalog keeps local host bindings and a pointer to each live
+node's observed inputs. The device carries a second root for guest edits.
+Each node in each fork writes private SQLite databases under
+`falsim.sqlite.sources/`. Inputs and edits have separate lifetimes because
+a restart keeps only the inputs. Inodes, directory entries, listing cookies
+and extent mappings are indexed rows. Only file bytes go into the content
+store, in pieces up to 64 KiB. A split extent can reuse part of an older
+piece without copying its bytes.
 
-Starting a filesystem branch adds a SQLite row that points at the saved
-input root. The device carries the writable root. Neither step copies the
-files. VM state capture, validation and standalone export have separate
-costs. Exploration uses private in-memory checkpoints and skips the
-persistent warm-root cache when nodes have source mounts.
+Starting a filesystem branch inserts a pointer and copies no files or
+metadata rows. On first use, the device attaches sealed parent databases
+read-only. It checks the newest layer first. A deleted name or truncated
+tail hides inherited data, including after a file grows again. A first
+write to an inherited 64 KiB page copies just its extent mappings. Devices
+reuse connections and prepared statements across requests.
 
-The device reuses a SQLite connection and its prepared statements. It
-caches up to 512 verified immutable objects or 2 MiB. It also keeps one
-decoded bucket of up to 64 inodes when its encoded size fits in 2 MiB.
-The cache key is the bucket hash from the active root. Rewinding to an
-older version automatically selects the old metadata. Guest writes are
-visible immediately in that branch. A separate buffer holds up to 512
-objects or 2 MiB of private writes. When it fills, the device discards
-superseded versions and commits a batch if space is still tight. Snapshots
-and newly captured host inputs also commit pending writes.
+Guest edits use a private transaction with a savepoint per request. Guest
+`fsync` and `fsyncdir` acknowledge ordered writes without forcing a host
+disk sync. Private SQLite writers use memory journals and disabled syncs.
+Host failure can lose or damage these databases. A snapshot seals changed
+layers and publishes them by hard link on the same filesystem. Recording
+new input roots and creating branches still require short catalog writes.
+With eight attached parents, sealing combines newer edits into a new
+database. The boot layer and first snapshot stay shared. The cost of that
+snapshot grows with the accumulated edits.
+Existing snapshots retain their original files until garbage collection.
 
-Guest `fsync` and `fsyncdir` acknowledge ordered private writes without
-forcing a host disk sync. Live devices use SQLite WAL with
-`synchronous=NORMAL`. A host power loss can lose recent commits. Devices
-verify batches in parallel, then take turns publishing through a file
-lock next to the entry database. This keeps competing processes from
-sleeping through SQLite retry intervals. Readers and buffered edits do
-not take the lock. WAL checkpoints on the device connection start at
-8,192 pages (normally 32 MiB). They can still delay queued writers.
-Replay opens the recording read-only and reconstructs
-guest writes in a private temporary database. Source files use ordinary
-FUSE reads. Only the coverage device supports DAX.
+VM restore, validation and portable export have costs separate from
+creating a filesystem branch. Standalone snapshots and replayable exports
+copy selected layers into one SQLite database, without local paths.
+Replay reconstructs guest edits in temporary databases. Exploration skips
+the persistent warm-root cache when nodes have source mounts. Source files
+use ordinary FUSE reads. Only the coverage device supports DAX.
 
 Sources must be existing regular files or directories. Falsim preserves
 symlinks inside directories for the guest to resolve. It rejects a symlink
@@ -169,15 +169,14 @@ the cost of SQLite commits. The request benchmark sends FUSE messages
 directly to the production source handler. It checks the byte count captured
 from a sparse 1 TiB file and measures directory pages, metadata, branch
 creation and concurrent writes. The regular test suite also counts actual
-SQLite connection attempts. It fails if 385 requests on one device open
-more than one connection. A second test overwrites and syncs a page 1,024
+SQLite connection attempts. Across 385 requests it expects exactly one
+catalog connection, one input connection and one guest connection. A second test overwrites and syncs a page 1,024
 times and checks that the final version survives a snapshot flush.
 
-The sustained writer benchmark runs one, four and eight branches against
-the same database. Each branch commits 128 batches of sixteen distinct
+The sustained writer benchmark runs one, four and eight branches from
+the same parent. Each branch commits 128 batches of sixteen distinct
 4 KiB pages. Compare end-to-end flush latency and the elapsed time through
-the last database close. The `begin` measurements cover SQLite's
-`BEGIN IMMEDIATE` alone, a subset of a flush.
+the last database close. Flushes include periodic consolidation.
 
 ```sh
 mkdir -p target/bench-tmp
@@ -220,46 +219,29 @@ python3 tools/bench-virtiofs.py target/playwright --pairs 2 --workers 2
 
 Use the same PostgreSQL image and guest artifacts as above, with Python
 3.11 or newer and the Python SDK dependencies installed. Run on Linux
-with room for all the workers in memory. To trace lock waits, use a
-private copy of an unstripped release build with SQLite symbols. In a
-separate terminal, start the optional tracer and wait for `ready` in
-the trace file. Stop it with Ctrl-C after the run.
+with room for all the workers in memory. To compare two builds, save the
+previous release binary as `target/pg-baseline` before rebuilding.
 
 ```sh
-CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p falsim
-cp target/release/falsim target/pg-falsim
-sudo bpftrace -q -B line tools/bench-pgbench-locks.bt "$PWD/target/pg-falsim" > target/pg.trace
+export FALSIM_BIN="$PWD/target/release/falsim"
+PYTHONPATH=sdk/python python3 tools/bench-pgbench-parallel.py target/pg-forks --baseline target/pg-baseline --workers 1 8 16 --pairs 3 --modes write
+python3 tools/bench-pgbench-report.py target/pg-forks/samples.jsonl
 ```
 
-In the benchmark terminal, use the same binary. For an untraced run
-keep the original `FALSIM_BIN` and omit `--trace target/pg.trace`.
+Each build prepares its own PostgreSQL snapshot. Both arms restore
+concurrent VMs from a single recording entry. The runner alternates order,
+matches seeds across builds and checks transaction counts, distinct
+histories across forks and identical history checksums for each matched
+pair. The report separates workload throughput from end-to-end throughput.
+The latter includes VM restore, verification and shutdown. Both exclude
+template preparation. Swap counters are host-wide.
 
-```sh
-export FALSIM_BIN="$PWD/target/pg-falsim"
-PYTHONPATH=sdk/python python3 tools/bench-pgbench-parallel.py target/pg-forks --pairs 2
-python3 tools/bench-pgbench-report.py target/pg-forks/samples.jsonl --trace target/pg.trace
-```
-
-Each worker restores a private PostgreSQL VM from the same initialized
-snapshot. One arm shares a recording database across workers. The other
-copies it per worker before timing. The runner checks the SQLite files,
-branch counts and initial roots, then validates transaction counts in
-every VM. Use `--workers 1 2 4` to limit memory use.
-
-Each mode starts from the same guest state. The read and write modes
-run 1,000 transactions per VM. Snapshot mode runs ten batches of 100,
-each followed by a live snapshot. Its throughput includes ten pgbench
-launches and barrier round trips. Compare arms within a mode. The report
-uses median aggregate TPS and pools individual latency samples across
-trials. Efficiency compares each arm to its own one-worker rate.
-
-Flush timing starts at the source writer lock request and ends at release.
-It excludes preparation before the lock and includes any SQLite checkpoint
-inside the transaction path. Lock waits and SQLite busy callbacks are
-reported as percentages of summed worker time and can overlap. The
-checkpoint overlap column gives the fraction of shared lock wait time
-that coincided with a checkpoint inside a writer's critical section.
-Swap counts are host-wide pages during the timed windows.
+Use `--modes read write snapshot` to include read-only and snapshot controls.
+Each VM runs 1,000 transactions across four clients. Snapshot mode runs
+ten batches of 100 with a live snapshot after each. Its timing includes ten
+pgbench launches and barrier round trips. Without `--baseline`, the runner
+compares a shared recording entry with a separate copy per worker on one
+build. The optional lock tracer targets the older shared WAL implementation.
 
 ### Profile the transaction phase
 

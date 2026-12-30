@@ -1,20 +1,91 @@
--- Immutable VirtioFS metadata and content, shared by all forks in this entry.
--- Append blobs in rowid order. Only the small hash index needs random inserts.
-CREATE TABLE source_objects (
-    hash BLOB PRIMARY KEY NOT NULL CHECK (typeof(hash) = 'blob' AND length(hash) = 32),
-    data BLOB NOT NULL CHECK (typeof(data) = 'blob')
-);
+-- Shared by private node databases and portable snapshots. A NULL root
+-- belongs to a writable delta. Only sealed rows can be parents.
+CREATE TABLE source_branches (
+    branch_id INTEGER PRIMARY KEY CHECK (branch_id > 0),
+    root BLOB UNIQUE CHECK (length(root) = 32),
+    parent BLOB CHECK (length(parent) = 32),
+    bindings BLOB NOT NULL CHECK (length(bindings) = 32),
+    next_inode INTEGER NOT NULL CHECK (next_inode BETWEEN 4 AND 1000000),
+    checksum BLOB CHECK (length(checksum) = 32),
+    CHECK ((root IS NULL) = (checksum IS NULL))
+) STRICT;
 
--- Only locally prepared trees can resolve host paths. Neither table is exported.
+CREATE TABLE source_objects (
+    hash BLOB PRIMARY KEY NOT NULL CHECK (length(hash) = 32),
+    data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 65536)
+) STRICT;
+
 CREATE TABLE source_paths (
-    root BLOB NOT NULL CHECK (length(root) = 32),
+    root BLOB NOT NULL,
     inode INTEGER NOT NULL,
     path BLOB NOT NULL,
     PRIMARY KEY (root, inode)
-) WITHOUT ROWID;
+) STRICT, WITHOUT ROWID;
 
--- One mutable pointer per live node, shared with its VMM worker.
 CREATE TABLE source_heads (
-    id INTEGER PRIMARY KEY,
-    root BLOB NOT NULL REFERENCES source_objects(hash)
-);
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root BLOB NOT NULL CHECK (length(root) = 32),
+    epoch INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+-- Private databases have one branch. Portable snapshots can hold many.
+CREATE TABLE source_inodes (
+    branch_id INTEGER NOT NULL REFERENCES source_branches ON DELETE CASCADE,
+    inode INTEGER NOT NULL,
+    mount INTEGER NOT NULL,
+    read_only INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+    mode INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    gid INTEGER NOT NULL,
+    origin INTEGER,
+    relative TEXT,
+    captured BLOB CHECK (length(captured) = 32),
+    size INTEGER NOT NULL CHECK (size >= 0),
+    base INTEGER NOT NULL CHECK (base BETWEEN 0 AND size),
+    observed INTEGER NOT NULL CHECK (observed IN (0, 1)),
+    target BLOB,
+    listed INTEGER NOT NULL CHECK (listed BETWEEN 0 AND 1000000),
+    last_name TEXT NOT NULL,
+    eof INTEGER NOT NULL CHECK (eof IN (0, 1)),
+    PRIMARY KEY (branch_id, inode)
+) STRICT, WITHOUT ROWID;
+
+-- A NULL child records a negative lookup or hides an inherited name.
+CREATE TABLE source_dirents (
+    branch_id INTEGER NOT NULL REFERENCES source_branches ON DELETE CASCADE,
+    parent INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    child INTEGER,
+    PRIMARY KEY (branch_id, parent, name)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX source_cookies ON source_dirents(branch_id, parent, child);
+
+CREATE TABLE source_listing (
+    branch_id INTEGER NOT NULL REFERENCES source_branches ON DELETE CASCADE,
+    parent INTEGER NOT NULL,
+    cookie INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 15),
+    PRIMARY KEY (branch_id, parent, cookie),
+    UNIQUE (branch_id, parent, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE source_extents (
+    branch_id INTEGER NOT NULL REFERENCES source_branches ON DELETE CASCADE,
+    inode INTEGER NOT NULL,
+    offset INTEGER NOT NULL CHECK (offset >= 0),
+    hash BLOB NOT NULL CHECK (length(hash) = 32),
+    blob_size INTEGER NOT NULL CHECK (blob_size BETWEEN 1 AND 65536),
+    blob_offset INTEGER NOT NULL CHECK (blob_offset >= 0),
+    length INTEGER NOT NULL CHECK (length > 0 AND length <= blob_size - blob_offset),
+    PRIMARY KEY (branch_id, inode, offset)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX source_content ON source_extents(hash);
+
+-- Truncation hides inherited pages even after a subsequent extension.
+CREATE TABLE source_cuts (
+    branch_id INTEGER NOT NULL REFERENCES source_branches ON DELETE CASCADE,
+    inode INTEGER NOT NULL,
+    stop INTEGER NOT NULL CHECK (stop >= 0),
+    PRIMARY KEY (branch_id, inode)
+) STRICT, WITHOUT ROWID;
