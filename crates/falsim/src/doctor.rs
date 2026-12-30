@@ -327,17 +327,29 @@ fn on_path(topic: &'static str, program: &str, without: &str) -> Finding {
 
 /// What the home takes on disk, and what its file system has left.
 fn disk(home: &Home) -> Finding {
+    let mut runs = 0;
+    let mut pages = 0;
+    for entry in std::fs::read_dir(home.clusters()).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !falsim_core::session_db::has_cluster_db(&path) {
+            continue;
+        }
+        let chunks = bytes_under(&falsim_core::session_db::cluster_chunks_dir(&path));
+        pages += chunks;
+        runs += bytes_under(&path).saturating_sub(chunks);
+    }
     let usage = Usage {
-        runs: bytes_under(&home.runs()),
+        runs,
         images: bytes_under(&home.images()),
-        pages: bytes_under(&home.store()),
+        pages,
         other: bytes_under(&home.inputs())
             + bytes_under(&home.source_cache())
             + bytes_under(&home.source_lists())
             + bytes_under(&home.debuginfod_cache()),
-        free: free_bytes(home.root()),
+        // A new project has no staging directory yet.
+        free: home.root().ancestors().find_map(free_bytes),
     };
-    usage.finding(home.root())
+    usage.finding(&home.clusters())
 }
 
 /// The bytes the home's parts take, and the bytes free beside them.

@@ -32,7 +32,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use falsim_store::LockFile;
 use falsim_trace::cluster::{ClusterSpecFile, ClusterVerdict};
 use falsim_trace::verdict::Verdict;
 use falsim_vmm::cluster::{
@@ -59,6 +58,7 @@ use crate::coverage::{
 };
 use crate::home::{Guest, Home};
 use crate::run::Keyframes;
+use crate::session_db::{SessionDb, cluster_chunks_dir, cluster_db_path};
 
 const FRAME_MAGIC: [u8; 4] = *b"FLE5";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
@@ -1197,11 +1197,11 @@ enum ExploreReq {
         /// Per-node mask enabling SanCov edge scoring (`empty` = all nodes).
         edge_node_mask: Vec<bool>,
         /// Optional `(entry_dir, expected_cache_key)` for a pre-warmed root
-        /// snapshot directory to restore directly instead of cold-booting
+        /// snapshot to restore directly instead of cold-booting
         /// through `[0, root_until_ns]`.
         #[serde(default)]
         warm_root: Option<(PathBuf, String)>,
-        /// Optional `(cache_parent_dir, cache_key)` where a cold-booting worker
+        /// Optional `(entry_dir, cache_key)` where a cold-booting worker
         /// should atomically stage and publish its warm-root snapshot for
         /// sibling workers and future exploration runs.
         #[serde(default)]
@@ -3053,18 +3053,17 @@ impl WarmCluster {
     }
 }
 
-const WARM_ROOT_CACHE_VERSION: u32 = 1;
-const WARM_ROOT_META_FILE: &str = "meta.json";
-const WARM_ROOT_KF_FILE: &str = "root.kf";
-const WARM_ROOT_STORE_DIR: &str = "store";
+mod warm_cache;
+pub(crate) use warm_cache::{has_warm_roots, scan_warm_roots};
 
+const WARM_ROOT_CACHE_VERSION: u32 = 1;
 static WARM_ROOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WarmRootMeta {
     version: u32,
     cache_key: String,
-    /// BLAKE3 hex digest of `root.kf`, cryptographically binding the persisted
+    /// BLAKE3 hex digest of the keyframe, cryptographically binding the persisted
     /// observer metadata and cluster keyframe together (#3001).
     kf_blake3: String,
     root_ns: u64,
@@ -3083,7 +3082,7 @@ struct WarmRootMeta {
     sched_fuzz_events: u64,
 }
 
-/// On-disk envelope for `meta.json`, verifying that observer metadata was not
+/// Envelope for the observer column, verifying that observer metadata was not
 /// truncated or corrupted before trusting verdict/status fields (#3001).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WarmRootEnvelope {
@@ -3486,105 +3485,41 @@ fn warm_root_cache_key_with_signal(
     warm_root_cache_key_with_digests(base_config, root_until_ns, warm_until_signal, &digests)
 }
 
-fn warm_root_entry_looks_ready(dir: &Path) -> bool {
-    dir.join(WARM_ROOT_META_FILE).is_file()
-        && dir.join(WARM_ROOT_KF_FILE).is_file()
-        && dir.join(WARM_ROOT_STORE_DIR).is_dir()
-}
-
-/// Atomically saves a freshly-warmed cluster root into `cache_parent/<key>`
-/// using a self-contained `falsim-store` plus the canonical `ClusterKeyframe`
-/// codec (`crate::cluster::encode_keyframe`), staged in a sibling `.tmp-*` dir
-/// before rename.
+/// Publish the observer state and keyframe atomically after flushing all
+/// referenced pages to the shared store.
 fn save_warm_root(
     cluster: &mut Cluster,
     root_observer: &InMemoryJudgeObserver,
     always_sample: bool,
-    cache_parent: &Path,
+    dir: &Path,
     cache_key: &str,
-) -> Result<PathBuf> {
-    ensure_private_dir(cache_parent)
-        .with_context(|| format!("creating warm-root cache dir {}", cache_parent.display()))?;
-    let final_dir = cache_parent.join(cache_key);
-    if warm_root_entry_looks_ready(&final_dir) {
-        return Ok(final_dir);
-    }
-    let tmp_dir = create_private_unique_dir(cache_parent, &format!(".tmp-{cache_key}"))
-        .with_context(|| {
-            format!(
-                "creating warm-root staging dir under {}",
-                cache_parent.display()
-            )
-        })?;
-
-    let write_res: Result<()> = (|| {
-        let mut store = falsim_store::Store::open(&tmp_dir.join(WARM_ROOT_STORE_DIR))
-            .context("opening warm-root page store")?;
-        let node_parents = vec![None; root_observer.statuses.len()];
-        let mut pages = crate::keyframes::StorePages(&mut store);
-        let kf = cluster
-            .keyframe(&mut pages, None, &node_parents)
-            .context("capturing warm-root cluster keyframe")?;
-        store.sync().context("syncing warm-root page store")?;
-        drop(store);
-
-        let kf_bytes = crate::cluster::encode_keyframe(&kf)
-            .context("encoding warm-root cluster keyframe")?;
-        let kf_blake3 = blake3::hash(&kf_bytes).to_hex().to_string();
-        std::fs::write(tmp_dir.join(WARM_ROOT_KF_FILE), &kf_bytes)
-            .context("writing warm-root cluster keyframe")?;
-
-        let meta = WarmRootMeta {
-            version: WARM_ROOT_CACHE_VERSION,
-            cache_key: cache_key.to_string(),
-            kf_blake3,
-            root_ns: cluster.cluster_ns(),
-            always_sample,
-            statuses: root_observer.statuses.clone(),
-            failed_assertions: root_observer.failed_assertions.clone(),
-            lifecycle_resets: root_observer.lifecycle_resets.clone(),
-            node_slice_ns: root_observer.node_slice_ns().to_vec(),
-            guidance: root_observer.guidance.values().cloned().collect(),
-            properties: root_observer.properties.clone(),
-            edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
-            sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
-        };
-        let meta_bytes = WarmRootEnvelope::seal(&meta)?;
-        std::fs::write(tmp_dir.join(WARM_ROOT_META_FILE), &meta_bytes)
-            .context("writing warm-root metadata")?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-    match std::fs::rename(&tmp_dir, &final_dir) {
-        Ok(()) => Ok(final_dir),
-        Err(_) if warm_root_entry_looks_ready(&final_dir) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            Ok(final_dir)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            Err(e).with_context(|| {
-                format!(
-                    "publishing warm-root cache entry {}",
-                    final_dir.display()
-                )
-            })
-        }
-    }
-}
-
-#[cfg(unix)]
-fn dir_inode(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-}
-
-#[cfg(not(unix))]
-fn dir_inode(_path: &Path) -> Option<(u64, u64)> {
-    None
+) -> Result<()> {
+    let mut store = falsim_store::Store::open(&cluster_chunks_dir(dir))
+        .context("opening warm-root page store")?;
+    let node_parents = vec![None; root_observer.statuses.len()];
+    let mut pages = crate::keyframes::StorePages(&mut store);
+    let kf = cluster
+        .keyframe(&mut pages, None, &node_parents)
+        .context("capturing warm-root cluster keyframe")?;
+    store.sync().context("syncing warm-root page store")?;
+    let keyframe =
+        crate::cluster::encode_keyframe(&kf).context("encoding warm-root cluster keyframe")?;
+    let meta = WarmRootMeta {
+        version: WARM_ROOT_CACHE_VERSION,
+        cache_key: cache_key.to_string(),
+        kf_blake3: blake3::hash(&keyframe).to_hex().to_string(),
+        root_ns: cluster.cluster_ns(),
+        always_sample,
+        statuses: root_observer.statuses.clone(),
+        failed_assertions: root_observer.failed_assertions.clone(),
+        lifecycle_resets: root_observer.lifecycle_resets.clone(),
+        node_slice_ns: root_observer.node_slice_ns().to_vec(),
+        guidance: root_observer.guidance.values().cloned().collect(),
+        properties: root_observer.properties.clone(),
+        edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
+        sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
+    };
+    warm_cache::publish(dir, cache_key, &WarmRootEnvelope::seal(&meta)?, &keyframe)
 }
 
 enum WarmRootLoadError {
@@ -3700,7 +3635,7 @@ impl falsim_vmm::snapshot::Pages for TrackingReadPages<'_> {
 fn load_warm_root(
     config: ClusterConfig,
     entry_dir: &Path,
-    expected_key: Option<&str>,
+    expected_key: &str,
     edge_buckets: EdgeBuckets,
     edge_node_mask: Vec<bool>,
 ) -> std::result::Result<(WarmCluster, u64), WarmRootLoadError> {
@@ -3712,57 +3647,11 @@ fn load_warm_root(
         .map(|n| (n.name.clone(), n.role))
         .collect();
 
-    let meta_bytes = std::fs::read(entry_dir.join(WARM_ROOT_META_FILE))
-        .with_context(|| format!("reading warm-root metadata in {}", entry_dir.display()))
-        .map_err(classify_cache_io_err)?;
-    let meta = WarmRootEnvelope::open(&meta_bytes).map_err(WarmRootLoadError::Corrupt)?;
-    if meta.version != WARM_ROOT_CACHE_VERSION {
-        return Err(WarmRootLoadError::Corrupt(anyhow!(
-            "warm-root cache version {} does not match {}",
-            meta.version,
-            WARM_ROOT_CACHE_VERSION
-        )));
-    }
-    if let Some(key) = expected_key
-        && meta.cache_key != key
-    {
-        return Err(WarmRootLoadError::Corrupt(anyhow!(
-            "warm-root cache key mismatch"
-        )));
-    }
-    if meta.statuses.len() != node_meta.len()
-        || meta.failed_assertions.len() != node_meta.len()
-        || meta.node_slice_ns.len() != node_meta.len()
-    {
-        return Err(WarmRootLoadError::Corrupt(anyhow!(
-            "warm-root metadata node count mismatch"
-        )));
-    }
-
-    let kf_bytes = std::fs::read(entry_dir.join(WARM_ROOT_KF_FILE))
-        .with_context(|| format!("reading warm-root keyframe in {}", entry_dir.display()))
-        .map_err(classify_cache_io_err)?;
-    let actual_kf_blake3 = blake3::hash(&kf_bytes).to_hex().to_string();
-    if actual_kf_blake3 != meta.kf_blake3 {
-        return Err(WarmRootLoadError::Corrupt(anyhow!(
-            "warm-root keyframe digest mismatch"
-        )));
-    }
-    let mut kf = crate::cluster::decode_keyframe(&kf_bytes)
-        .context("decoding warm-root cluster keyframe")
-        .map_err(WarmRootLoadError::Corrupt)?;
-    if kf.nodes.len() != node_meta.len() {
-        return Err(WarmRootLoadError::Corrupt(anyhow!(
-            "warm-root keyframe node count mismatch"
-        )));
-    }
-    if kf.cluster_ns != meta.root_ns {
-        return Err(WarmRootLoadError::Corrupt(anyhow!(
-            "warm-root keyframe cluster_ns {} does not match metadata {}",
-            kf.cluster_ns,
-            meta.root_ns
-        )));
-    }
+    let (observer, keyframe) =
+        warm_cache::read(entry_dir, expected_key).map_err(classify_cache_io_err)?;
+    let (meta, mut kf) =
+        warm_cache::decode(expected_key, &observer, &keyframe, Some(node_meta.len()))
+            .map_err(WarmRootLoadError::Corrupt)?;
     // Rebind cached disk snapshots from the publisher's original path to the
     // caller's current verified base disk path after confirming matching BLAKE3
     // digests (#3035).
@@ -3785,7 +3674,7 @@ fn load_warm_root(
             }
         }
     }
-    let store = falsim_store::Store::open(&entry_dir.join(WARM_ROOT_STORE_DIR))
+    let store = falsim_store::Store::open(&cluster_chunks_dir(entry_dir))
         .context("opening warm-root page store")
         .map_err(classify_cache_io_err)?;
     for nk in &kf.nodes {
@@ -3895,14 +3784,8 @@ impl WarmCluster {
         save_warm_root_target: Option<(&Path, &str)>,
     ) -> Result<(WarmCluster, u64)> {
         if let Some((dir, expected_key)) = warm_root {
-            return load_warm_root(
-                config,
-                dir,
-                Some(expected_key),
-                edge_buckets,
-                edge_node_mask,
-            )
-            .map_err(WarmRootLoadError::into_anyhow);
+            return load_warm_root(config, dir, expected_key, edge_buckets, edge_node_mask)
+                .map_err(WarmRootLoadError::into_anyhow);
         }
         let stop_when = config.stop_when;
         let node_meta: Vec<(String, NodeRole)> = config
@@ -4081,7 +3964,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             load_warm_root(
                 config,
                 dir,
-                Some(expected_key.as_str()),
+                expected_key.as_str(),
                 edge_buckets,
                 edge_node_mask,
             )
@@ -9207,12 +9090,8 @@ impl ExplorePool {
 
         let pin_for = |wid: usize| (!pin_cpus.is_empty()).then(|| pin_cpus[wid % pin_cpus.len()]);
 
-        // Share a single warm root across sibling workers (and across
-        // invocations when `warm_cache_dir` is provided) whenever
-        // `root_until_ns > 0` or `warm_until_signal` is set. Seal mutable
-        // external kernel/image files once into `<cache_parent>/.inputs/<blake3>`
-        // and compute the key from those exact bytes so publishers and cache-hit
-        // restorers always open the identical immutable files (#3022).
+        // Only the database and packs persist. Keep sealed input files in a
+        // private directory until every worker has exited, including reboots.
         let mut ephemeral_dir: Option<EphemeralWarmDir> = None;
         let mut effective_config: Option<ClusterConfig> = None;
         let can_key_host_cpu = !base_config
@@ -9224,30 +9103,28 @@ impl ExplorePool {
             && can_key_host_cpu
             && (warm_cache_dir.is_some() || count > 1)
         {
-            let target_parent = match warm_cache_dir {
-                Some(dir) => Some((dir, true)),
-                None => create_private_unique_dir(&std::env::temp_dir(), "falsim-warm-root")
-                    .ok()
-                    .map(|tmp| {
-                        ephemeral_dir = Some(EphemeralWarmDir(tmp.clone()));
-                        (tmp, false)
-                    }),
-            };
-            match target_parent {
-                Some((parent, is_persistent)) => {
-                    // Propagate input sealing / pinned disk digest mismatch
-                    // errors fail-closed rather than silently bypassing (#3034).
-                    let (sealed_cfg, key) = seal_config_and_cache_key(
-                        &parent,
-                        base_config,
-                        root_until_ns,
-                        warm_until_signal.as_deref(),
-                    )?;
-                    effective_config = Some(sealed_cfg);
-                    Some((parent, key, is_persistent))
-                }
-                None => None,
-            }
+            let scratch_parent = base_config
+                .nodes
+                .iter()
+                .find_map(|n| n.config.disk_dir.clone())
+                .unwrap_or_else(std::env::temp_dir);
+            let scratch = EphemeralWarmDir(create_private_unique_dir(
+                &scratch_parent,
+                "falsim-warm-root",
+            )?);
+            let (sealed_cfg, key) = seal_config_and_cache_key(
+                &scratch.0,
+                base_config,
+                root_until_ns,
+                warm_until_signal.as_deref(),
+            )?;
+            let persistent = warm_cache_dir.is_some();
+            let dir = warm_cache_dir.unwrap_or_else(|| scratch.0.clone());
+            ensure_private_dir(&dir)?;
+            SessionDb::create(&cluster_db_path(&dir), "fork_tree")?;
+            effective_config = Some(sealed_cfg);
+            ephemeral_dir = Some(scratch);
+            Some((dir, key, persistent))
         } else {
             None
         };
@@ -9343,103 +9220,56 @@ impl ExplorePool {
                 .map_err(WorkerInitError::into_anyhow)
             };
 
-        let (workers, warm_cache_hit) = if let Some((cache_parent, cache_key, is_persistent)) =
-            cache_plan
-        {
-            ensure_private_dir(&cache_parent)?;
-            let lock_path = cache_parent.join(format!("{cache_key}.lock"));
-            let open_lock = || -> Result<LockFile> {
-                falsim_store::open_lock(&lock_path)
-                    .with_context(|| format!("opening warm-root lock {}", lock_path.display()))
+        let (workers, warm_cache_hit) = if let Some((dir, key, persistent)) = cache_plan {
+            // The entry directory lock serializes competing cold boots. The
+            // store locks chunks/ separately, so workers can publish while the
+            // coordinator holds this lock. Readers restore in parallel.
+            let gate = std::fs::File::open(&dir)?;
+            gate.lock_shared()?;
+            let try_restore = || -> Result<Option<Vec<WorkerHandle>>> {
+                match spawn_parallel(0..count, Some((dir.clone(), key.clone()))) {
+                    Ok(ws) => Ok(Some(ws)),
+                    Err(WorkerInitError::WarmRootCorrupt(_)) => Ok(None),
+                    Err(WorkerInitError::Fatal(e)) => Err(e),
+                }
             };
-            let entry_dir = cache_parent.join(&cache_key);
-
-            // Phase 1: shared reader fast-path. Concurrent pools restore from
-            // the same cache key in parallel while blocking any concurrent
-            // recovery/removal of `entry_dir` (#3003).
-            let mut failed_inode: Option<(u64, u64)> = None;
-            let reader_hit = {
-                let shared_guard = open_lock()?;
-                shared_guard
-                    .lock_shared()
-                    .with_context(|| format!("locking warm-root {}", lock_path.display()))?;
-                if warm_root_entry_looks_ready(&entry_dir) {
-                    let seen_inode = dir_inode(&entry_dir);
-                    match spawn_parallel(0..count, Some((entry_dir.clone(), cache_key.clone()))) {
-                        Ok(ws) => Some(ws),
-                        Err(WorkerInitError::WarmRootCorrupt(_)) => {
-                            failed_inode = seen_inode;
-                            None
-                        }
-                        Err(WorkerInitError::Fatal(e)) => return Err(e),
-                    }
+            let observed = warm_cache::generation(&dir, &key)?;
+            let hit = if observed.is_some() {
+                try_restore()?
+            } else {
+                None
+            };
+            if let Some(ws) = hit {
+                (ws, persistent)
+            } else {
+                gate.unlock()?;
+                gate.lock()?;
+                // Another coordinator may have replaced the row while we
+                // waited. Do not evict that repair or disturb other roots.
+                let current = warm_cache::generation(&dir, &key)?;
+                let repaired = if current.is_some() && current != observed {
+                    try_restore()?
                 } else {
                     None
-                }
-            };
-
-            if let Some(ws) = reader_hit {
-                (ws, is_persistent)
-            } else {
-                // Phase 2: exclusive writer / recovery path. Re-check after
-                // acquiring the exclusive lock in case a concurrent pool just
-                // published or repaired this key while we waited (#3003).
-                enum Phase2 {
-                    Replaced(Vec<WorkerHandle>),
-                    Booted(WorkerHandle),
-                }
-                let phase2 = {
-                    let excl_guard = open_lock()?;
-                    excl_guard.lock().with_context(|| {
-                        format!("exclusively locking warm-root {}", lock_path.display())
-                    })?;
-                    let replacement_ready = warm_root_entry_looks_ready(&entry_dir)
-                        && (failed_inode.is_none() || dir_inode(&entry_dir) != failed_inode);
-                    let replaced_ws = if replacement_ready {
-                        match spawn_parallel(
-                            0..count,
-                            Some((entry_dir.clone(), cache_key.clone())),
-                        ) {
-                            Ok(ws) => Some(ws),
-                            Err(WorkerInitError::WarmRootCorrupt(_)) => None,
-                            Err(WorkerInitError::Fatal(e)) => return Err(e),
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(ws) = replaced_ws {
-                        Phase2::Replaced(ws)
-                    } else {
-                        // Remove any incomplete or corrupt directory under the
-                        // exclusive lock so atomic rename succeeds cleanly.
-                        if entry_dir.exists() {
-                            let _ = std::fs::remove_dir_all(&entry_dir);
-                        }
-                        Phase2::Booted(spawn_cold_publisher(
-                            cache_parent.clone(),
-                            cache_key.clone(),
-                        )?)
-                    }
                 };
-                match phase2 {
-                    Phase2::Replaced(ws) => (ws, is_persistent),
-                    Phase2::Booted(w0) => {
-                        let mut ws = Vec::with_capacity(count);
-                        ws.push(w0);
-                        if count > 1 {
-                            let shared_guard = open_lock()?;
-                            shared_guard.lock_shared().with_context(|| {
-                                format!("re-locking warm-root {}", lock_path.display())
-                            })?;
-                            let rest_spec = warm_root_entry_looks_ready(&entry_dir)
-                                .then(|| (entry_dir.clone(), cache_key.clone()));
-                            ws.extend(
-                                spawn_parallel(1..count, rest_spec)
-                                    .map_err(WorkerInitError::into_anyhow)?,
-                            );
-                        }
-                        (ws, false)
+                if let Some(ws) = repaired {
+                    (ws, persistent)
+                } else {
+                    let mut workers = vec![spawn_cold_publisher(dir.clone(), key.clone())?];
+                    if count > 1 {
+                        // A failed best-effort publication leaves the old
+                        // generation intact. In that case boot siblings cold.
+                        let published = warm_cache::generation(&dir, &key)?;
+                        let warm = if published.is_some() && published != current {
+                            Some((dir, key))
+                        } else {
+                            None
+                        };
+                        workers.extend(
+                            spawn_parallel(1..count, warm).map_err(WorkerInitError::into_anyhow)?,
+                        );
                     }
+                    (workers, false)
                 }
             }
         } else {
@@ -9459,7 +9289,7 @@ impl ExplorePool {
     }
 
     /// True when this pool restored its workers from a pre-existing persistent
-    /// warm-root cache entry under `$FALSIM_HOME/cache/warm-roots`.
+    /// warm-root cache entry in the entry point database.
     pub fn warm_cache_hit(&self) -> bool {
         self.warm_cache_hit
     }
@@ -10690,7 +10520,9 @@ pub fn minimize_reproducer_artifact_with_progress(
         workers,
         EdgeBuckets::default(),
         Vec::new(),
-        Some(home.warm_roots()),
+        (boot_until_ns > 0 || repro.warm_until_signal.is_some())
+            .then(|| warm_cache::prepare(home, &template))
+            .transpose()?,
     )?;
     let actual_root_ns = pool.root_ns();
     if let Some(q) = quiesce_at_ns
@@ -12234,8 +12066,8 @@ pub struct ExploreSpecOptions {
     /// Optional final quiet/recovery tail (ms) at the end of `max_virtual_ms`
     /// where nemesis faults stop and partitions/clogs/pauses/crashes heal.
     pub quiesce_ms: u64,
-    /// Reuse and populate the persistent warm-root snapshot cache under
-    /// `$FALSIM_HOME/cache/warm-roots` when `warm_ms > 0` or
+    /// Reuse and populate the persistent warm-root snapshot cache in
+    /// the entry point database when `warm_ms > 0` or
     /// `warm_until_signal` is set.
     pub warm_cache: bool,
     pub branches: usize,
@@ -12414,7 +12246,7 @@ pub struct ExploreReport {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub quiesce_ms: u64,
     /// True when workers restored from a pre-existing persistent warm-root
-    /// cache entry under `$FALSIM_HOME/cache/warm-roots`.
+    /// cache entry in the entry point database.
     #[serde(default)]
     pub warm_cache_hit: bool,
     pub boot_ms: f64,
@@ -12924,7 +12756,9 @@ pub fn explore_cluster_spec(
     let edge_node_mask = opts.sancov_filter.resolve_node_mask(&base_cfg.nodes)?;
     let workers = opts.jobs.max(1).min(effective_max_branches.max(1));
     let _in_use = home.in_use()?;
-    let warm_cache_dir = opts.warm_cache.then(|| home.warm_roots());
+    let warm_cache_dir = (opts.warm_cache && has_warm_prefix)
+        .then(|| warm_cache::prepare(home, &template))
+        .transpose()?;
     let mut pool = ExplorePool::spawn_with_signal_and_options(
         &base_cfg,
         boot_until_ns,
@@ -12934,8 +12768,7 @@ pub fn explore_cluster_spec(
         edge_node_mask,
         warm_cache_dir,
     )?;
-    // Keep `_in_use` held while `pool` is alive so `falsim gc` cannot remove
-    // sealed `.inputs/` files used if a worker reboots a crashed node (#3022).
+    // Keep the project in use while workers read and publish pages.
     let actual_root_ns = pool.root_ns();
     if let Some(q) = quiesce_at_ns
         && actual_root_ns >= q
@@ -17304,11 +17137,10 @@ mod tests {
         let k_disk = warm_root_cache_key(&cfg, 50_000_000).unwrap();
         assert_ne!(k_img, k_disk);
 
-        // Fail-closed load_warm_root checks: each test case resets to a clean
-        // directory with valid meta + matching root.kf bytes and asserts the
-        // exact guard error so removing any single guard fails the test (#3027).
+        // Each case changes one part of the entry and verifies that restore
+        // and GC reject it before using any page references.
         let bad = dir.join("bad-entry");
-        std::fs::create_dir_all(bad.join(WARM_ROOT_STORE_DIR)).unwrap();
+        SessionDb::create(&cluster_db_path(&bad), "fork_tree").unwrap();
         let bad_kf_bytes = b"not-a-ckf";
         let good_meta = WarmRootMeta {
             version: WARM_ROOT_CACHE_VERSION,
@@ -17325,25 +17157,14 @@ mod tests {
             edge_pauses: 0,
             sched_fuzz_events: 0,
         };
-        let reset_entry = |meta: &WarmRootMeta, kf: Option<&[u8]>| {
-            std::fs::write(
-                bad.join(WARM_ROOT_META_FILE),
-                WarmRootEnvelope::seal(meta).unwrap(),
-            )
-            .unwrap();
-            let kf_path = bad.join(WARM_ROOT_KF_FILE);
-            match kf {
-                Some(bytes) => std::fs::write(kf_path, bytes).unwrap(),
-                None => {
-                    let _ = std::fs::remove_file(kf_path);
-                }
-            }
+        let reset_entry = |meta: &WarmRootMeta, kf: &[u8]| {
+            warm_cache::publish(&bad, &k_disk, &WarmRootEnvelope::seal(meta).unwrap(), kf).unwrap();
         };
-        let expect_corrupt = |expected_substr: &str, exp_key: Option<&str>| {
+        let expect_corrupt = |expected_substr: &str| {
             let err = match load_warm_root(
                 cfg.clone(),
                 &bad,
-                exp_key,
+                &k_disk,
                 EdgeBuckets::Presence,
                 Vec::new(),
             ) {
@@ -17359,42 +17180,66 @@ mod tests {
             );
         };
 
-        // 1. Missing root.kf
-        reset_entry(&good_meta, None);
-        expect_corrupt("reading warm-root keyframe", Some(&k_disk));
+        // An absent row is a miss. The empty table contributes no GC roots.
+        expect_corrupt("reading warm-root keyframe");
+        assert!(!has_warm_roots(&bad).unwrap());
+        assert!(scan_warm_roots(&bad).unwrap().0.is_empty());
 
-        // 2. Tampered meta.json envelope digest (#3001)
-        reset_entry(&good_meta, Some(bad_kf_bytes));
+        let reject = |expected: &str| {
+            expect_corrupt(expected);
+            let err = scan_warm_roots(&bad).unwrap_err();
+            assert!(format!("{err:#}").contains(expected));
+        };
         let mut tampered_env = WarmRootEnvelope::seal(&good_meta).unwrap();
         let last = tampered_env.len() - 10;
-        tampered_env[last] ^= 0x01;
-        std::fs::write(bad.join(WARM_ROOT_META_FILE), &tampered_env).unwrap();
-        expect_corrupt("warm-root metadata digest mismatch", Some(&k_disk));
+        tampered_env[last] = if tampered_env[last] == b'a' {
+            b'b'
+        } else {
+            b'a'
+        };
+        warm_cache::publish(&bad, &k_disk, &tampered_env, bad_kf_bytes).unwrap();
+        reject("warm-root metadata digest mismatch");
 
-        // 3. Wrong version
         let mut wrong_ver = good_meta.clone();
         wrong_ver.version = 999;
-        reset_entry(&wrong_ver, Some(bad_kf_bytes));
-        expect_corrupt("warm-root cache version", Some(&k_disk));
+        reset_entry(&wrong_ver, bad_kf_bytes);
+        reject("warm-root cache version");
 
-        // 4. Key mismatch (#3000)
-        reset_entry(&good_meta, Some(bad_kf_bytes));
-        expect_corrupt("warm-root cache key mismatch", Some("other-key"));
+        let mut wrong_key = good_meta.clone();
+        wrong_key.cache_key = "other-key".into();
+        reset_entry(&wrong_key, bad_kf_bytes);
+        reject("warm-root cache key mismatch");
 
-        // 5. Node count mismatch
         let mut wrong_nodes = good_meta.clone();
         wrong_nodes.statuses = vec![None, None];
-        reset_entry(&wrong_nodes, Some(bad_kf_bytes));
-        expect_corrupt("warm-root metadata node count mismatch", Some(&k_disk));
+        reset_entry(&wrong_nodes, bad_kf_bytes);
+        reject("warm-root metadata node count mismatch");
 
-        // 6. Keyframe digest mismatch (#3001)
-        reset_entry(&good_meta, Some(b"other-kf-bytes"));
-        expect_corrupt("warm-root keyframe digest mismatch", Some(&k_disk));
+        reset_entry(&good_meta, b"other-kf-bytes");
+        reject("warm-root keyframe digest mismatch");
 
-        // 7. Corrupted/truncated root.kf (passes digest, fails decoder)
-        reset_entry(&good_meta, Some(bad_kf_bytes));
-        expect_corrupt("decoding warm-root cluster keyframe", Some(&k_disk));
+        reset_entry(&good_meta, bad_kf_bytes);
+        reject("decoding warm-root cluster keyframe");
 
+        // A failed replacement must preserve the previous generation and
+        // every other key in the shared database.
+        use diesel::connection::SimpleConnection;
+        let mut db = falsim_store::connect_sqlite(&cluster_db_path(&bad), "rw").unwrap();
+        warm_cache::publish(&bad, "sibling", b"other", b"snapshot").unwrap();
+        let previous = warm_cache::generation(&bad, &k_disk).unwrap().unwrap();
+        let original = warm_cache::read(&bad, &k_disk).unwrap();
+        db.batch_execute("CREATE TRIGGER fail_root BEFORE INSERT ON warm_roots BEGIN SELECT RAISE(ABORT, 'failed publish'); END;").unwrap();
+        assert!(warm_cache::publish(&bad, &k_disk, b"new", b"bad").is_err());
+        assert_eq!(
+            warm_cache::generation(&bad, &k_disk).unwrap(),
+            Some(previous)
+        );
+        assert_eq!(warm_cache::read(&bad, &k_disk).unwrap(), original);
+        db.batch_execute("DROP TRIGGER fail_root").unwrap();
+        reset_entry(&good_meta, bad_kf_bytes);
+        assert!(warm_cache::generation(&bad, &k_disk).unwrap().unwrap() > previous);
+        assert_eq!(warm_cache::read(&bad, "sibling").unwrap().1, b"snapshot");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

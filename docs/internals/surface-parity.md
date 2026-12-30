@@ -41,3 +41,7 @@ An exemption covers only the platform-bound or absent piece; the rest of the cha
 ## The Surfaces section
 
 Every PR that touches a command, proto/spec contract, SDK, backend, UI, or hypervisor fills in `.github/pull_request_template.md`'s **Surfaces** section: one line per surface saying "done" or naming the specific exemption from the list above. "N/A", a follow-up link, "deferred", or deleting the section for a multi-surface change is not a valid reason.
+
+### Regenerating cluster bindings
+
+Run `PATH=/work/protobuf/bin:$PATH cargo run --locked --manifest-path tools/protobuf/Cargo.toml` from the project root on Hotbed. The generator uses `protoc`, `grpcio-tools` and `grpclib` to write the Rust server and Python bindings. The TypeScript SDK stages the proto during `pnpm run build:sdk`.

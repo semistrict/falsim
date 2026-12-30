@@ -792,7 +792,7 @@ impl Symbols {
         server: Server,
     ) -> Result<Symbols> {
         let session = Session::new(home)?;
-        let answer = falsim_core::inspect::running_on(home, machine, step, Some(pid));
+        let answer = falsim_core::inspect::running_on(&run.store_path(home), machine, step, Some(pid));
         let process = debugged_process(answer, home, run, step, Some(pid), &session.dir, say);
         let debuginfod = server.for_session(home);
         Ok(Symbols {

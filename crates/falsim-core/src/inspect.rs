@@ -85,7 +85,9 @@ impl Extras {
                 .as_bytes(),
         )
         .to_hex();
-        let image = home.images().join(format!("extras-{}.erofs", &key[..32]));
+        let image = home
+            .images_for_write()?
+            .join(format!("extras-{}.erofs", &key[..32]));
         if !image.exists() {
             eprintln!("falsim: packing {} store paths for --with", closure.len());
             let tmp = crate::image::temp_beside(&image);
@@ -228,19 +230,19 @@ pub fn tree(
 /// inspection runs on it, and the machine is put back, as for
 /// [`running_on`]. A caller can therefore send several trees from one
 /// machine, as a build with several outputs does, and go on with the
-/// machine after. Pages the machine was restored with come from `home`'s
+/// machine after. Pages the machine was restored with come from the recording's
 /// page store.
 pub fn tree_on(
-    home: &Home,
+    store: &std::path::Path,
     machine: &mut Machine,
     step: u64,
     pid: Option<u32>,
     path: &str,
     sink: &mut dyn TreeSink,
 ) -> Result<Sent> {
+    let pages = crate::debug::StorePages(falsim_store::Store::open(store)?);
     let kept = machine.checkpoint()?;
     let sent = send_tree(machine, step, pid, path, sink);
-    let pages = crate::debug::StorePages(falsim_store::Store::open(&home.store())?);
     machine.rewind(kept, &pages)?;
     sent
 }
@@ -307,19 +309,19 @@ pub fn running(home: &Home, run: &Run, step: u64, pid: Option<u32>) -> Result<In
 /// the inspection runs on it, and the machine is put back, so a caller
 /// that has a machine at the step for something else saves bringing a
 /// second one there. Pages the machine was restored with come from
-/// `home`'s page store.
+/// the recording's page store.
 pub fn running_on(
-    home: &Home,
+    store: &std::path::Path,
     machine: &mut Machine,
     step: u64,
     pid: Option<u32>,
 ) -> Result<Inspection> {
+    let pages = crate::debug::StorePages(falsim_store::Store::open(store)?);
     let kept = machine.checkpoint()?;
     let asked = machine.request_inspection(&InspectRequest::Running { pid }.args());
     let mut answer = Answer::default();
     let status =
         asked.and_then(|()| finish(machine, step, &mut answer, "the memory map could be read"));
-    let pages = crate::debug::StorePages(falsim_store::Store::open(&home.store())?);
     machine.rewind(kept, &pages)?;
     Ok(answer.into_inspection(status?))
 }
@@ -335,7 +337,7 @@ pub fn files(
     paths: &[String],
 ) -> Result<Inspection> {
     let (mut machine, step) = fork_at(home, run, step)?;
-    let pages = crate::debug::StorePages(falsim_store::Store::open(&home.store())?);
+    let pages = crate::debug::StorePages(falsim_store::Store::open(&run.store_path(home))?);
 
     // The list goes in as typing, in parts the VM's console holds whole:
     // typing can arrive before the inspection reads any, and the console

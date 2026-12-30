@@ -10,7 +10,6 @@ import type {
   OciCachedImage,
   PcapSummary,
   ReplayReport,
-  StandaloneRunEntry,
   WorkspaceSpecEntry,
 } from "@/lib/types";
 
@@ -20,7 +19,7 @@ import type {
 
 export const getHostEnvironmentFn = createServerFn({ method: "GET", strict: false }).handler(
   async (): Promise<HostEnvironment> => {
-    const [{ getFalsimPaths }, { runDoctor, computeDiskBreakdown, listOciCache, listStandaloneRuns }, { getGrpcBridge }] =
+    const [{ getFalsimPaths, computeDiskBreakdown }, { runDoctor, listOciCache }, { getGrpcBridge }] =
       await Promise.all([
         import("./falsim-env"),
         import("./cli-runner"),
@@ -28,16 +27,14 @@ export const getHostEnvironmentFn = createServerFn({ method: "GET", strict: fals
       ]);
 
     const paths = getFalsimPaths();
-    const [doctor, standaloneRuns] = await Promise.all([
-      runDoctor(),
-      listStandaloneRuns().catch(() => [] as StandaloneRunEntry[]),
-    ]);
-    const disk = computeDiskBreakdown();
+    const doctor = await runDoctor();
+    const disk = computeDiskBreakdown(paths);
     const ociImages = listOciCache();
 
     let grpcOk = false;
     let grpcAddress: string | null = null;
     let clusterCount = 0;
+    let singleNodeCount = 0;
 
     try {
       const bridge = getGrpcBridge();
@@ -45,7 +42,10 @@ export const getHostEnvironmentFn = createServerFn({ method: "GET", strict: fals
       grpcOk = ping.ok;
       grpcAddress = ping.address;
       const listRes = await bridge.callJson<{ clusters: ClusterManifest[] }>("ListClusters");
-      clusterCount = Array.isArray(listRes.clusters) ? listRes.clusters.length : 0;
+      if (Array.isArray(listRes.clusters)) {
+        clusterCount = listRes.clusters.length;
+        singleNodeCount = listRes.clusters.filter((cluster) => cluster.nodes.length === 1).length;
+      }
     } catch {
       grpcOk = false;
     }
@@ -64,7 +64,7 @@ export const getHostEnvironmentFn = createServerFn({ method: "GET", strict: fals
       disk,
       ociImages,
       clusterCount,
-      standaloneRunCount: standaloneRuns.length,
+      singleNodeCount,
     };
   },
 );
@@ -189,7 +189,6 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
       keyframes?: boolean;
       wallTimeoutSecs?: number | null;
       forkWorkers?: number | null;
-      forkCacheDir?: string | null;
       forkCacheKey?: string | null;
     }) => d,
   )
@@ -226,6 +225,7 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
 
     const req: Record<string, unknown> = {
       path: resolvedPath,
+      entry_point: data.specPath?.trim() || "studio.json",
       seed: data.seed ?? 0,
       schedule: data.schedule ?? 0,
       nemesis_enabled: Boolean(data.nemesis),
@@ -241,9 +241,6 @@ export const runSpecOnceFn = createServerFn({ method: "POST", strict: false })
     }
     if (data.forkWorkers && data.forkWorkers > 0) {
       req.fork_workers = Math.trunc(data.forkWorkers);
-    }
-    if (data.forkCacheDir && data.forkCacheDir.trim()) {
-      req.fork_cache_dir = data.forkCacheDir.trim();
     }
     if (data.forkCacheKey && data.forkCacheKey.trim()) {
       req.fork_cache_key = data.forkCacheKey.trim();
@@ -376,6 +373,7 @@ export const startLiveClusterFn = createServerFn({ method: "POST", strict: false
 
     const startParams: Record<string, unknown> = {
       ...specObj,
+      entry_point: data.specPath?.trim() || "live.json",
       seed: data.seed ?? 0,
       schedule: data.schedule ?? 0,
       nemesis_enabled: Boolean(data.nemesis),
@@ -408,7 +406,7 @@ export const startFromSnapshotFn = createServerFn({ method: "POST", strict: fals
     const bridge = getGrpcBridge();
     bridge.checkpoints = [];
     bridge.snapshots = [];
-    const req: Record<string, unknown> = { path: data.path, keyframes: true, echo: false };
+    const req: Record<string, unknown> = { path: data.path, entry_point: data.path, keyframes: true, echo: false };
     if (data.name && data.name.trim()) req.name = data.name.trim();
     const raw = await bridge.callJson<Record<string, unknown>>("StartFromSnapshot", req, 120_000);
     return normalizeLiveStatus(raw, bridge.checkpoints, bridge.snapshots, bridge.sessionNemesisEnabled, bridge.getAddress());
@@ -834,7 +832,7 @@ export const minimizeReproducerFn = createServerFn({ method: "POST", strict: fal
   });
 
 // ============================================================================
-// 5. Time-Travel Forensics & Verification (Clusters + Standalone Runs)
+// 5. Time-Travel Forensics & Verification
 // ============================================================================
 
 export const listClustersFn = createServerFn({ method: "GET", strict: false }).handler(
@@ -1273,27 +1271,6 @@ export const exportVideoFn = createServerFn({ method: "POST", strict: false })
     return { ...res, url: `/api/artifact?path=${encodeURIComponent(outPath)}` };
   });
 
-export const listStandaloneRunsFn = createServerFn({ method: "GET", strict: false }).handler(
-  async (): Promise<StandaloneRunEntry[]> => {
-    const { listStandaloneRuns } = await import("./cli-runner");
-    return listStandaloneRuns();
-  },
-);
-
-export const showStandaloneRunFn = createServerFn({ method: "POST", strict: false })
-  .validator((d: { runId: string }) => d)
-  .handler(async ({ data }) => {
-    const { showStandaloneRun } = await import("./cli-runner");
-    return showStandaloneRun(data.runId);
-  });
-
-export const replayStandaloneRunFn = createServerFn({ method: "POST", strict: false })
-  .validator((d: { runId: string; machine?: "every" | "last" | "none" }) => d)
-  .handler(async ({ data }) => {
-    const { replayStandaloneRun } = await import("./cli-runner");
-    return replayStandaloneRun(data.runId, data.machine ?? "every");
-  });
-
 export const diffRunsFn = createServerFn({ method: "POST", strict: false })
   .validator(
     (d: { left: string; right: string; file?: string | null; outputs?: boolean }) => d,
@@ -1308,15 +1285,4 @@ export const blameFileFn = createServerFn({ method: "POST", strict: false })
   .handler(async ({ data }) => {
     const { blameFile } = await import("./cli-runner");
     return blameFile(data);
-  });
-
-export const resolveClusterNodeDirFn = createServerFn({ method: "POST", strict: false })
-  .validator((d: { cluster: string; node: string }) => d)
-  .handler(async ({ data }) => {
-    const path = await import("node:path");
-    const { getFalsimPaths } = await import("./falsim-env");
-    const paths = getFalsimPaths();
-    return {
-      nodeDir: path.join(paths.falsimHome, "clusters", data.cluster, "nodes", data.node),
-    };
   });

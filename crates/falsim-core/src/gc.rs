@@ -163,25 +163,54 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     if !executing.is_empty() {
         return Err(Refusal::Executing(executing).into());
     }
-    let Some(collector) = Collector::lock(&home.store())? else {
-        return Err(Refusal::StoreOpen.into());
+    let collector = if home.store().is_dir() {
+        Some(Collector::lock(&home.store())?.ok_or(Refusal::StoreOpen)?)
+    } else {
+        None
     };
+    // Hold each entry through validation and collection. Store::inspect takes
+    // a shared pack lock, so acquire exclusive pack locks only after scanning.
+    let mut entry_leases = Vec::new();
+    for dir in cluster_dirs(home)? {
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid store path")?;
+        let lease = crate::cluster_session::try_lock_cluster_exclusive(home, name)?
+            .ok_or(Refusal::StoreOpen)?;
+        entry_leases.push(lease);
+    }
 
     // Every check has passed: find the garbage, then remove the pages,
     // then the images, the source caches and the leftovers, then the
     // debuginfod caches, each of which a session may be holding until the
     // moment it is locked.
     let assets = scan_live_assets(home, true)?;
-    let images = unused_images_with_used(home, &assets.used_images)?;
-    let source_caches = orphan_source_caches(home)?;
+    let mut images = unused_images_with_used(home, &assets.used_images)?;
+    let source_caches = orphan_source_caches(home, &assets.run_ids)?;
     let leftovers = leftovers(home, &assets.used_images)?;
     let store_act = match act {
         Act::DryRun => falsim_store::Act::DryRun,
         Act::Remove => falsim_store::Act::Remove,
     };
-    let pages = collector
-        .collect(&assets.live_pages, store_act)
-        .context("collecting the page store")?;
+    let mut stores = Vec::new();
+    for (dir, live) in assets.entries {
+        let chunks = crate::session_db::cluster_chunks_dir(&dir);
+        if chunks.is_dir() {
+            stores.push((Collector::lock(&chunks)?.ok_or(Refusal::StoreOpen)?, live));
+        }
+    }
+    if let Some(collector) = collector {
+        stores.push((collector, assets.live_pages));
+    }
+    let mut pages = Collected::default();
+    for (collector, live) in stores {
+        let collected = collector
+            .collect(&live, store_act)
+            .context("collecting the page store")?;
+        pages.pages += collected.pages;
+        pages.bytes += collected.bytes;
+    }
     if act == Act::Remove {
         for image in &images {
             fs::remove_file(&image.path)
@@ -201,6 +230,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
             removed.with_context(|| format!("removing {}", path.display()))?;
         }
     }
+    images.extend(crate::oci::cache::evict(home, act)?);
     let debuginfod_caches = crate::debuginfod_cache::collect(&home.debuginfod_cache(), act)?;
     Ok(Garbage {
         images,
@@ -214,7 +244,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
 
 /// The source file caches whose run is not in the home, removed or
 /// imported elsewhere before `falsim remove` took its cache with it.
-fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
+fn orphan_source_caches(home: &Home, run_ids: &HashSet<String>) -> Result<Vec<SourceCacheOrphan>> {
     let entries = match fs::read_dir(home.source_cache()) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -223,7 +253,11 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
     let mut orphans = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if home.runs().join(entry.file_name()).is_dir() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|id| run_ids.contains(id))
+        {
             continue;
         }
         let path = entry.path();
@@ -239,10 +273,14 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
 /// it takes no lock, so the answer is as of now.
 pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
     let assets = scan_live_assets(home, false)?;
-    unused_images_with_used(home, &assets.used_images)
+    let mut images = unused_images_with_used(home, &assets.used_images)?;
+    images.extend(crate::oci::cache::evict(home, Act::DryRun)?);
+    Ok(images)
 }
 
 struct LiveAssets {
+    run_ids: HashSet<String>,
+    entries: Vec<(PathBuf, PageSet)>,
     used_images: HashSet<(u64, u64)>,
     live_pages: PageSet,
     unreadable_keyframes: usize,
@@ -307,12 +345,16 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut live_pages = PageSet::default();
     let mut issues: Vec<ScanIssue> = Vec::new();
 
+    let mut run_ids = HashSet::new();
     // 1. Standalone runs.
     let mut rdirs = run_dirs(home)?;
     rdirs.sort();
     for dir in rdirs {
         match scan_standalone_run_dir(&dir, collect_pages) {
             Ok((images, hashes)) => {
+                if let Some(id) = dir.file_name().and_then(|id| id.to_str()) {
+                    run_ids.insert(id.to_owned());
+                }
                 named.extend(images);
                 if collect_pages {
                     live_pages.extend(hashes);
@@ -327,14 +369,16 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     }
 
     // 2. Recorded clusters.
+    let mut entries = Vec::new();
     let mut cdirs = cluster_dirs(home)?;
     cdirs.sort();
     for dir in cdirs {
-        match scan_cluster_dir_assets(&dir) {
-            Ok((hashes, images)) => {
-                named.extend(images);
+        match crate::cluster::scan_cluster_dir_assets(&dir) {
+            Ok(assets) => {
+                named.extend(assets.images);
+                run_ids.extend(assets.run_ids);
                 if collect_pages {
-                    live_pages.extend(hashes);
+                    entries.push((dir, assets.hashes.into_iter().collect()));
                 }
             }
             Err(err) => issues.push(ScanIssue {
@@ -358,28 +402,16 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
                 continue;
             }
         };
-        let bytes = match fs::read(&snap_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                let err = anyhow::Error::from(e).context(format!(
-                    "reading registered cluster snapshot {} (fix permissions or remove the file before running gc)",
+        if !snap_path.is_file() {
+            continue;
+        }
+        match crate::cluster_session::decode_saved_snapshot_file_live_assets(&snap_path)
+            .with_context(|| {
+                format!(
+                    "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
                     snap_path.display()
-                ));
-                issues.push(ScanIssue {
-                    is_cluster: false,
-                    newer_format: false,
-                    message: format!("{err:#}"),
-                });
-                continue;
-            }
-        };
-        match crate::cluster_session::decode_saved_snapshot_live_assets(&bytes).with_context(|| {
-            format!(
-                "decoding registered cluster snapshot {} (remove corrupt snapshot before running gc)",
-                snap_path.display()
-            )
-        }) {
+                )
+            }) {
             Ok((hashes, images)) => {
                 named.extend(images);
                 if collect_pages {
@@ -419,6 +451,8 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
         }
     }
     Ok(LiveAssets {
+        run_ids,
+        entries,
         used_images,
         live_pages,
         unreadable_keyframes: 0,
@@ -555,18 +589,6 @@ fn read_uses(dir: &Path) -> Result<Option<UsesSpec>> {
     Ok(Some(uses.spec))
 }
 
-/// The images the run in `dir` boots, its image and its layers. A
-/// directory with no manifest names none. A manifest that does not say is
-/// an error, since collecting could otherwise remove an image the run
-/// needs.
-fn named_images(dir: &Path) -> Result<Vec<PathBuf>> {
-    let Some(spec) = read_uses(dir)? else {
-        return Ok(Vec::new());
-    };
-    let layers = spec.layers.into_iter().map(|l| l.path);
-    Ok(spec.image.into_iter().chain(layers).collect())
-}
-
 /// Whether a process with id `pid` is alive.
 pub(crate) fn alive(pid: u32) -> bool {
     falsim_vmm::process_alive(pid)
@@ -585,7 +607,11 @@ pub(crate) fn alive(pid: u32) -> bool {
 /// are strictly ASCII decimal integers. Rejects any unrelated user entry (#1069).
 fn parse_spill_temp_pid(name: &str, is_dir: bool) -> Option<u32> {
     let (rest, suffix) = if is_dir {
-        (name.strip_prefix("falsim-xfer-")?, ".d")
+        (
+            name.strip_prefix("falsim-xfer-")
+                .or_else(|| name.strip_prefix("falsim-session-"))?,
+            ".d",
+        )
     } else {
         (
             name.strip_prefix("falsim-xfer-")
@@ -640,29 +666,8 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         found.push(Leftover { path, bytes });
     }
 
-    // Cached warm-root snapshots for `falsim cluster explore` (rebuilt on
-    // demand on the next exploration run; GC holds `home.alone()` so no
-    // explore process is actively reading or writing them).
-    match fs::read_dir(home.warm_roots()) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-                let bytes = if entry.file_type()?.is_dir() {
-                    crate::home::bytes_under(&path)
-                } else {
-                    entry.metadata()?.len()
-                };
-                found.push(Leftover { path, bytes });
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("reading {}", home.warm_roots().display())),
-    }
-
-    // Stale OCI staging directories and orphaned OCI metadata under
-    // `$FALSIM_HOME/cache/oci/`.
-    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images, alive)? {
+    // Abandoned OCI pulls and builds in runtime scratch.
+    for (path, bytes) in crate::oci::collect_oci_leftovers(home, alive)? {
         found.push(Leftover { path, bytes });
     }
 
@@ -797,8 +802,12 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(e)
-                .with_context(|| format!("reading cluster staging directory {}", cluster_staging.display()));
+            return Err(e).with_context(|| {
+                format!(
+                    "reading cluster staging directory {}",
+                    cluster_staging.display()
+                )
+            });
         }
     }
 
@@ -890,8 +899,13 @@ fn dir_contains_used_image(dir: &Path, used_images: &HashSet<(u64, u64)>) -> Res
 /// first way of building images kept them, and the directory of each way
 /// since.
 fn image_dirs(home: &Home) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(home.image_cache()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
     let mut dirs = vec![home.image_cache()];
-    for entry in fs::read_dir(home.image_cache())? {
+    for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             dirs.push(entry.path());
@@ -1000,48 +1014,6 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(dirs)
-}
-
-/// Authoritative single-pass cluster live-asset scanner shared by `falsim gc`
-/// and `falsim cluster prune --invalid`.
-pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
-    let nodes_dir = dir.join(falsim_trace::cluster::CLUSTER_NODES_DIR);
-    let mut images = Vec::new();
-    match fs::read_dir(&nodes_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    images.extend(named_images(&entry.path())?);
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let manifest_path = dir.join(falsim_trace::cluster::CLUSTER_MANIFEST);
-    match fs::read(&manifest_path) {
-        Ok(bytes) => {
-            images.extend(
-                crate::cluster::extract_cluster_manifest_images(&bytes).with_context(|| {
-                    format!(
-                        "{} does not say which images the cluster uses; remove the cluster or the file",
-                        manifest_path.display()
-                    )
-                })?,
-            );
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", manifest_path.display()));
-        }
-    }
-    // Also mark any `disk.base_image` referenced directly inside recorded `.ckf`
-    // keyframes so base images stay protected even if manifest JSON omitted them (#1012),
-    // while validating the keyframe sequence's RAM chains against `cluster.json` (#1422).
-    let (hashes, ckf_images) = crate::cluster::scan_cluster_dir_keyframes(dir)?;
-    images.extend(ckf_images);
-    Ok((hashes, images))
 }
 
 #[cfg(test)]
@@ -1307,7 +1279,10 @@ mod tests {
         let err = collect(&home, Act::Remove).expect_err(
             "GC must fail closed on 1-byte corrupt v3 VirtIO trailer without trailing garbage",
         );
-        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("decoding standalone keyframe"),
+            "{err:#}"
+        );
         let store = Store::open(&home.store()).unwrap();
         assert!(store.contains(&hashes[0]));
         assert!(store.contains(&hashes[1]));
@@ -1321,7 +1296,10 @@ mod tests {
         fs::write(&kf_path, &trailing).unwrap();
         let err = collect(&home, Act::Remove)
             .expect_err("GC must fail closed when a standalone keyframe has trailing garbage");
-        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("decoding standalone keyframe"),
+            "{err:#}"
+        );
         let store = Store::open(&home.store()).unwrap();
         assert!(store.contains(&hashes[0]));
         assert!(store.contains(&hashes[1]));
@@ -1387,6 +1365,42 @@ mod tests {
         crate::keyframes::save(&dir, &good_kf).unwrap();
         assert!(collect(&home, Act::DryRun).is_err());
 
+        fs::remove_dir_all(home.root()).unwrap();
+    }
+
+    #[test]
+    fn gc_keeps_source_caches_for_every_entry_recording() {
+        use crate::source_cache::{Entry, SourceCache, Version};
+        let home = home("entry-source-caches");
+        let store = home.clusters().join("test.ts-0123456789abcdef");
+        let path = crate::session_db::cluster_db_path(&store);
+        let ids = ["deadbeef00000001", "deadbeef00000002"];
+        let source = Entry::File(b"int x;".to_vec());
+        {
+            let mut db = crate::session_db::SessionDb::create(&path, "fork_tree").unwrap();
+            for id in ids {
+                let mut manifest = crate::cluster_session::test_cluster_manifest(&["n0"]);
+                manifest.id = falsim_trace::manifest::RunId::parse(id).unwrap();
+                db.write_run_recording(&manifest, None, &[], &[], &[vec![]], true)
+                    .unwrap();
+                SourceCache::of(&home, id)
+                    .put(Version::Original, "/src/a.c", &source)
+                    .unwrap();
+            }
+        }
+        assert!(settled(&home, Act::DryRun).source_caches.is_empty());
+        crate::cluster::ClusterRun::remove_many(&home, &[ids[1].into()]).unwrap();
+        let gone = home.source_cache().join(ids[1]);
+        for act in [Act::DryRun, Act::Remove] {
+            let collected = settled(&home, act);
+            assert_eq!(collected.source_caches.len(), 1);
+            assert_eq!(collected.source_caches[0].path, gone);
+            assert_eq!(gone.exists(), act == Act::DryRun);
+            assert_eq!(
+                SourceCache::of(&home, ids[0]).get(Version::Original, "/src/a.c"),
+                Some(source.clone())
+            );
+        }
         fs::remove_dir_all(home.root()).unwrap();
     }
 
@@ -1480,166 +1494,129 @@ mod tests {
     }
 
     #[test]
-    fn cluster_v3_keyframes_disk_images_and_exported_snapshots_are_protected() {
+    fn cluster_sqlite_keyframes_disk_images_and_exported_snapshots_are_protected() {
+        use crate::session_db::{
+            SNAPSHOT_KIND_KEYFRAME, SNAPSHOT_KIND_SAVED, SessionDb, cluster_chunks_dir,
+            cluster_db_path, snapshot_chunks_dir,
+        };
         use falsim_vmm::cluster::{ClusterKeyframe, ClusterNodeKeyframe};
         use falsim_vmm::disk::{DiskFaultConfig, DiskSnapshot, DiskStats};
-        use falsim_vmm::net::{NetSwitch, NetSwitchConfig, NetSwitchState};
-
-        let empty_switch = || NetSwitch::new(NetSwitchConfig::default()).snapshot();
+        use falsim_vmm::net::{NetSwitch, NetSwitchConfig};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
 
         let home = home("cluster-gc-roots");
-        // Pages:
-        // 0: RAM page referenced only by a legacy v3 cluster keyframe (.ckf)
-        // 1: disk page referenced only by an exported v4 cluster snapshot
-        // 2: unreferenced garbage page (should be swept)
-        let hashes = pages(&home, &[11, 22, 33]);
+        // Global home.store() holds only standalone run pages; unreferenced
+        // page should be swept by GC.
+        let global_hashes = pages(&home, &[33]);
 
         // Images in home.images():
         // - disk_base.erofs: referenced only as a cluster node's `disk_image`
         // - kf_only_base.erofs: referenced ONLY by `DiskSnapshot.base_image` in an
-        //   exported snapshot whose manifest node omits `disk_image` (#1012)
+        //   exported SQLite snapshot whose manifest node omits `disk_image` (#1012)
         // - unused.erofs: unreferenced (should be swept)
         let disk_base = image(&home.images().join("disk-base.erofs"), 64);
         let kf_only_base = image(&home.images().join("kf-only-base.erofs"), 64);
         let unused_img = image(&home.images().join("unused.erofs"), 64);
 
-        // Create a recorded cluster with a manifest naming `disk_image` and a legacy v3 .ckf.
+        // Create a recorded cluster dir with `falsim.sqlite` + local `chunks/`.
         let cdir = home.clusters().join("c1");
-        let ckf_dir = cdir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR);
-        fs::create_dir_all(&ckf_dir).unwrap();
-        let disk_base_hash =
-            blake3::Hash::from(falsim_vmm::disk::hash_file(&disk_base).unwrap()).to_hex().to_string();
+        fs::create_dir_all(&cdir).unwrap();
+        let disk_base_hash = blake3::Hash::from(falsim_vmm::disk::hash_file(&disk_base).unwrap())
+            .to_hex()
+            .to_string();
         let mut cluster_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         cluster_manifest.nodes[0].disk_image = Some(disk_base.clone());
         cluster_manifest.nodes[0].disk_image_hash = Some(disk_base_hash);
-        fs::write(
-            cdir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
-            serde_json::to_string(&cluster_manifest).unwrap(),
-        )
-        .unwrap();
 
-        // Hand-serialize a v3 ClusterKeyframe whose node 0 holds RAM page `hashes[0]`
-        // and a v3 inline DiskSnapshot (no `backing_file_bytes` field).
-        #[derive(serde::Serialize)]
-        struct V3DiskStats {
-            capacity_bytes: u64,
-            reads: u64,
-            writes: u64,
-            fua_writes: u64,
-            flushes: u64,
-            bytes_read: u64,
-            bytes_written: u64,
-            committed_blocks: u64,
-            dirty_sectors: u64,
-            dirty_dropped_on_crash: u64,
-            power_losses: u64,
-            partial_flushed_on_crash: u64,
-            torn_sectors_on_crash: u64,
-            io_errors_injected: u64,
-            total_delay_ns: u64,
-        }
-        #[derive(serde::Serialize)]
-        struct V3DiskSnap {
-            capacity_bytes: u64,
-            committed: Vec<(u64, Vec<u8>)>,
-            dirty: Vec<(u64, Vec<u8>)>,
-            stats: V3DiskStats,
-            #[serde(with = "falsim_vmm::disk::disk_fault_v14")]
-            faults: DiskFaultConfig,
-            rng_state: u64,
-        }
-        #[derive(serde::Serialize)]
-        struct V3NodeKf {
-            keyframe: Option<Keyframe>,
-            idle: bool,
-            net_rx_pending: bool,
-            cluster_ns: u64,
-            boot_cluster_ns: u64,
-            local_base_ns: u64,
-            boot_count: u32,
-            step_base: u64,
-            exited: bool,
-            paused: bool,
-            clock_drift_ppm: Option<i32>,
-            reset_switches_next: bool,
-            reset_io_next: bool,
-            disk: Option<V3DiskSnap>,
-            pending_rx: Vec<falsim_vmm::net::InFlightFrame>,
-        }
-        #[derive(serde::Serialize)]
-        struct V3Ckf {
-            cluster_step: u64,
-            cluster_ns: u64,
-            parent: Option<u64>,
-            switch: NetSwitchState,
-            nodes: Vec<V3NodeKf>,
-        }
-
-        let mut v3_kf = Keyframe::default();
-        v3_kf.pages = vec![(0, hashes[0])];
-        let v3_ckf = V3Ckf {
+        let cluster_page_hash = {
+            let mut local = Store::open(&cluster_chunks_dir(&cdir)).unwrap();
+            let h = local.put(&[11u8; 4096]).unwrap();
+            local.sync().unwrap();
+            h
+        };
+        let mut node_kf = Keyframe::default();
+        node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
+            ..Default::default()
+        });
+        node_kf.pages = vec![(0, cluster_page_hash)];
+        let cluster_ckf = ClusterKeyframe {
             cluster_step: 10,
             cluster_ns: 1000,
             parent: None,
-            switch: empty_switch(),
-            nodes: vec![V3NodeKf {
-                keyframe: Some(v3_kf),
+            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+            nodes: vec![ClusterNodeKeyframe {
+                keyframe: Some(node_kf),
                 idle: false,
                 net_rx_pending: false,
                 cluster_ns: 1000,
                 boot_cluster_ns: 0,
                 local_base_ns: 0,
                 boot_count: 1,
+                incarnation: 0,
                 step_base: 0,
                 exited: false,
                 paused: false,
                 clock_drift_ppm: None,
                 reset_switches_next: false,
                 reset_io_next: false,
-                disk: Some(V3DiskSnap {
-                    capacity_bytes: 4096,
-                    committed: Vec::new(),
-                    dirty: Vec::new(),
-                    stats: V3DiskStats {
-                        capacity_bytes: 4096,
-                        reads: 0,
-                        writes: 0,
-                        fua_writes: 0,
-                        flushes: 0,
-                        bytes_read: 0,
-                        bytes_written: 0,
-                        committed_blocks: 0,
-                        dirty_sectors: 0,
-                        dirty_dropped_on_crash: 0,
-                        power_losses: 0,
-                        partial_flushed_on_crash: 0,
-                        torn_sectors_on_crash: 0,
-                        io_errors_injected: 0,
-                        total_delay_ns: 0,
-                    },
-                    faults: DiskFaultConfig::default(),
-                    rng_state: 0,
-                }),
+                disk: None,
                 pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
+                coverage_carry: None,
             }],
+            switch_config: None,
+            node_schedules: Vec::new(),
+            node_base_seeds: Vec::new(),
+            dynamic_faults: Vec::new(),
+            has_disk_fault_ext: true,
         };
-        let mut v3_bytes = b"flckeyf\0".to_vec();
-        v3_bytes.extend_from_slice(&3u32.to_le_bytes());
-        v3_bytes.extend_from_slice(&bincode::serialize(&v3_ckf).unwrap());
-        fs::write(ckf_dir.join("0000000000000010.ckf"), v3_bytes).unwrap();
+        let encoded_cluster_ckf = crate::cluster::encode_keyframe(&cluster_ckf).unwrap();
+        let write_cluster_db = |kf_payload: &[u8]| {
+            let db_path = cluster_db_path(&cdir);
+            let mut db = SessionDb::create(&db_path, "cluster").unwrap();
+            if let Some(row) = db
+                .load_all_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME)
+                .unwrap()
+                .first()
+            {
+                db.update_snapshot_payload(row.snap_id, kf_payload).unwrap();
+                db.seal_single_file().unwrap();
+                return;
+            }
+            db.write_cluster_manifest(&cluster_manifest).unwrap();
+            db.insert_snapshot(
+                None,
+                None,
+                SNAPSHOT_KIND_KEYFRAME,
+                None,
+                1000,
+                10,
+                kf_payload,
+            )
+            .unwrap();
+            db.seal_single_file().unwrap();
+        };
+        write_cluster_db(&encoded_cluster_ckf);
 
-        // Create an exported v4 cluster snapshot with a trailing space in its
+        // Create an exported SQLite cluster snapshot with a trailing space in its
         // filename (verifying #854 exact path bytes without trimming) referencing
-        // disk page `hashes[1]`, and register it under `home.snapshot_roots()`.
-        use std::collections::BTreeSet;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
+        // disk page in its sibling `<path>.chunks/` store, and register it under
+        // `home.snapshot_roots()`.
         let exported_snap = home.root().join("exported snapshot ");
+        let snap_page_hash = {
+            let mut sc = Store::open(&snapshot_chunks_dir(&exported_snap)).unwrap();
+            let h = sc.put(&[22u8; 4096]).unwrap();
+            sc.sync().unwrap();
+            h
+        };
         let exported_ckf = ClusterKeyframe {
             cluster_step: 20,
             cluster_ns: 2000,
             parent: None,
-            switch: empty_switch(),
+            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes: vec![ClusterNodeKeyframe {
                 keyframe: None,
                 idle: false,
@@ -1659,7 +1636,7 @@ mod tests {
                     capacity_bytes: 4096,
                     base_image: Some(kf_only_base.clone()),
                     base_image_hash: Some(falsim_vmm::disk::hash_file(&kf_only_base).unwrap()),
-                    committed_hashes: vec![(0, hashes[1])],
+                    committed_hashes: vec![(0, snap_page_hash)],
                     dirty_hashes: Vec::new(),
                     stats: DiskStats::default(),
                     faults: DiskFaultConfig::default(),
@@ -1678,33 +1655,54 @@ mod tests {
             has_disk_fault_ext: true,
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
-        let exported = crate::cluster_session::SavedClusterSnapshot {
-            manifest_json: serde_json::to_string(&exported_manifest).unwrap(),
-            keyframes: vec![exported_ckf],
-            node_encoders: vec![None],
-            node_kf_parents: vec![None],
-            node_kf_boots: vec![1],
-            next_kf_ns: 0,
-            recorded_faults_json: "[]".into(),
-            node_records: vec![Vec::new()],
-            net_events_json: "[]".into(),
-            statuses: vec![None],
-            buffers: vec![crate::cluster_session::NodeBuffers::default()],
-            signals: Vec::new(),
-            consumed_signals: BTreeSet::new(),
-            cluster_ns: 2000,
-            cluster_step: 20,
-            guest_reports_json: None,
-            pending_guest_fork: Vec::new(),
+        let write_exported_snap = |manifest: &falsim_trace::cluster::ClusterManifest,
+                                   faults_json: &str,
+                                   extra_tail: &[u8]| {
+            let mut db = SessionDb::create(&exported_snap, "snapshot").unwrap();
+            let mut state_bytes =
+                crate::cluster_session::test_encode_saved_session_state(1, faults_json);
+            state_bytes.extend_from_slice(extra_tail);
+            if let Some(row) = db
+                .load_all_snapshots_by_kind(SNAPSHOT_KIND_SAVED)
+                .unwrap()
+                .first()
+            {
+                db.update_snapshot_payload(row.snap_id, &state_bytes)
+                    .unwrap();
+                db.seal_single_file().unwrap();
+                return;
+            }
+            db.write_cluster_manifest(manifest).unwrap();
+            db.write_net_events(crate::session_db::SNAPSHOT_STREAM_RUN_ID, &[])
+                .unwrap();
+            db.write_node_traces(crate::session_db::SNAPSHOT_STREAM_RUN_ID, &[Vec::new()])
+                .unwrap();
+            let kf_bytes = crate::cluster::encode_keyframe(&exported_ckf).unwrap();
+            let kf_id = db
+                .insert_snapshot(
+                    None,
+                    None,
+                    SNAPSHOT_KIND_KEYFRAME,
+                    None,
+                    2000,
+                    20,
+                    &kf_bytes,
+                )
+                .unwrap();
+            db.insert_snapshot(
+                Some(kf_id),
+                None,
+                SNAPSHOT_KIND_SAVED,
+                Some("snap-1"),
+                2000,
+                20,
+                &state_bytes,
+            )
+            .unwrap();
+            db.seal_single_file().unwrap();
         };
-        let encode_v4 = |snap: &crate::cluster_session::SavedClusterSnapshot| {
-            let mut out = crate::cluster_session::SAVED_SNAP_MAGIC.to_vec();
-            out.extend_from_slice(&crate::cluster_session::SAVED_SNAP_VERSION_V4.to_le_bytes());
-            out.extend_from_slice(&bincode::serialize(snap).unwrap());
-            out
-        };
-        let snap_bytes = encode_v4(&exported);
-        fs::write(&exported_snap, &snap_bytes).unwrap();
+        write_exported_snap(&exported_manifest, "[]", &[]);
+
         let path_bytes = exported_snap.as_os_str().as_bytes();
         let root_file = home
             .snapshot_roots()
@@ -1713,7 +1711,7 @@ mod tests {
         fs::write(&root_file, path_bytes).unwrap();
 
         // Removing read permission on a live exported snapshot must make GC
-        // fail closed instead of sweeping its pages (#853).
+        // fail closed instead of sweeping its referenced images (#853).
         fs::set_permissions(&exported_snap, fs::Permissions::from_mode(0o000)).unwrap();
         assert!(
             collect(&home, Act::DryRun).is_err(),
@@ -1730,73 +1728,60 @@ mod tests {
         );
         fs::write(&root_file, path_bytes).unwrap();
 
-        // Damaging 1 byte of a recorded .ckf header must make GC fail closed (#861).
-        let ckf_path = ckf_dir.join("0000000000000010.ckf");
-        let orig_ckf = fs::read(&ckf_path).unwrap();
-        let mut damaged_ckf = orig_ckf.clone();
+        // Damaging 1 byte of a recorded keyframe payload inside `falsim.sqlite`
+        // must make GC fail closed (#861).
+        let mut damaged_ckf = encoded_cluster_ckf.clone();
         damaged_ckf[0] ^= 0xFF;
-        fs::write(&ckf_path, &damaged_ckf).unwrap();
+        write_cluster_db(&damaged_ckf);
         assert!(
             collect(&home, Act::DryRun).is_err(),
-            "GC must fail closed when a recorded .ckf keyframe is unreadable"
+            "GC must fail closed when a recorded keyframe payload is unreadable"
         );
-        fs::write(&ckf_path, &orig_ckf).unwrap();
+        write_cluster_db(&encoded_cluster_ckf);
 
-        // Damaging embedded manifest_json inside an exported snapshot (invalid
-        // JSON, missing `nodes`, typo in required `spec` / `image` key, or
-        // `disk_image_hash` without `disk_image`) must fail closed (#859, #1012, #1068, #1134, #1357).
-        let mut half_pair_manifest = exported_manifest.clone();
-        half_pair_manifest.nodes[0].disk_image = Some(PathBuf::from("/tmp/x"));
-        half_pair_manifest.nodes[0].disk_image_hash = None;
-        let half_pair_json = serde_json::to_string(&half_pair_manifest).unwrap();
-        for bad_json in [
-            "{not-json",
-            "{}",
-            r#"{"nodes":[{"spex":{"image":null}}]}"#,
-            r#"{"nodes":[{"spec":{"imagx":null}}]}"#,
-            r#"{"nodes":[{"spec":{"image":null},"disk_imagx":"/tmp/x","disk_image_hash":"abc"}]}"#,
-            r#"{"nodes":[{"spec":{"image":null},"disk_image":"/tmp/x"}]}"#,
-            half_pair_json.as_str(),
-        ] {
-            let mut bad_manifest_snap = exported.clone();
-            bad_manifest_snap.manifest_json = bad_json.into();
-            fs::write(&exported_snap, encode_v4(&bad_manifest_snap)).unwrap();
-            assert!(
-                collect(&home, Act::DryRun).is_err(),
-                "GC must fail closed when an exported snapshot has manifest_json={bad_json}"
-            );
-        }
         // Corrupt recorded_faults_json in an exported snapshot must fail closed (#1357).
-        let mut bad_faults_snap = exported.clone();
-        bad_faults_snap.recorded_faults_json = "{]".into();
-        fs::write(&exported_snap, encode_v4(&bad_faults_snap)).unwrap();
+        write_exported_snap(&exported_manifest, "{]", &[]);
         assert!(
             collect(&home, Act::DryRun).is_err(),
             "GC must fail closed when an exported snapshot has corrupt recorded_faults_json"
         );
-        // Trailing bytes on a keyframe/snapshot (e.g. damaged node count) must fail closed (#1135).
-        let mut trailing_snap = snap_bytes.clone();
-        trailing_snap.push(0x42);
-        fs::write(&exported_snap, &trailing_snap).unwrap();
+        // Trailing bytes on SavedSessionState must fail closed (#1135).
+        write_exported_snap(&exported_manifest, "[]", &[0x42]);
         assert!(
             collect(&home, Act::DryRun).is_err(),
             "GC must fail closed when an exported snapshot has trailing bytes"
         );
-        fs::write(&exported_snap, &snap_bytes).unwrap();
+        write_exported_snap(&exported_manifest, "[]", &[]);
 
-        // Interrupted dead-PID disk transfer/spill files and root-marker temp file
-        // must be swept by GC (#1013, #1020), while unrelated user files in the
-        // spill directory must NEVER be deleted (#1069).
+        // Missing sibling `.chunks/` directory on an exported snapshot referencing
+        // non-zero pages must fail closed.
+        let snap_chunks = snapshot_chunks_dir(&exported_snap);
+        let moved_chunks = home.root().join("moved-snap-chunks");
+        fs::rename(&snap_chunks, &moved_chunks).unwrap();
+        assert!(
+            collect(&home, Act::DryRun).is_err(),
+            "GC must fail closed when an exported snapshot's sibling .chunks/ dir is missing"
+        );
+        fs::rename(&moved_chunks, &snap_chunks).unwrap();
+
+        // Interrupted dead-PID disk transfer/spill files, dead-PID session
+        // workdir, and root-marker temp file must be swept by GC (#1013, #1020),
+        // while unrelated user files in the spill directory must NEVER be deleted (#1069).
         fs::create_dir_all(home.disks()).unwrap();
         let stale_xfer = home.disks().join(format!("falsim-xfer-{NO_PROCESS}-0.bin"));
         let stale_disk = home.disks().join(format!("falsim-disk-{NO_PROCESS}-0.bin"));
         let stale_base = home.disks().join(format!("falsim-base-{NO_PROCESS}-0.bin"));
+        let stale_session = home
+            .disks()
+            .join(format!("falsim-session-{NO_PROCESS}-0.d"));
         let user_backup = home
             .disks()
             .join(format!("falsim-xfer-{NO_PROCESS}-my-backup.img"));
         fs::write(&stale_xfer, vec![0xAAu8; 128]).unwrap();
         fs::write(&stale_disk, vec![0xBBu8; 128]).unwrap();
         fs::write(&stale_base, vec![0xCCu8; 128]).unwrap();
+        fs::create_dir_all(&stale_session).unwrap();
+        fs::write(stale_session.join("orphan.bin"), vec![0xEEu8; 128]).unwrap();
         fs::write(&user_backup, vec![0xDDu8; 128]).unwrap();
         let stale_xfer_dir = home.disks().join(format!("falsim-xfer-{NO_PROCESS}-10.d"));
         fs::create_dir_all(&stale_xfer_dir).unwrap();
@@ -1807,17 +1792,14 @@ mod tests {
         fs::create_dir_all(&protected_xfer_dir).unwrap();
         let protected_link = protected_xfer_dir.join("live-base-link.img");
         fs::hard_link(&disk_base, &protected_link).unwrap();
-        let stale_root_tmp = home
-            .snapshot_roots()
-            .join(format!(".tmp-{NO_PROCESS}-0"));
+        let stale_root_tmp = home.snapshot_roots().join(format!(".tmp-{NO_PROCESS}-0"));
         fs::write(&stale_root_tmp, b"partial").unwrap();
 
         // First GC pass:
-        // - hashes[0] (v3 ckf) and hashes[1] (exported snap disk block) STAY
-        // - hashes[2] (unreferenced) GOES
+        // - global_hashes[0] (unreferenced in global home.store()) GOES
         // - disk_base.erofs and kf_only_base.erofs STAY, unused.erofs GOES
         // - root_file STAYS (even though filename ends in a space!)
-        // - stale_xfer, stale_disk, stale_base, stale_xfer_dir, and stale_root_tmp GO
+        // - stale_xfer, stale_disk, stale_base, stale_session, stale_xfer_dir, stale_root_tmp GO
         // - user_backup (#1069) and protected_xfer_dir (#1156) STAY
         let collected = settled(&home, Act::Remove);
         assert_eq!(collected.unreadable_keyframes, 0);
@@ -1829,6 +1811,7 @@ mod tests {
         assert!(!stale_xfer.exists());
         assert!(!stale_disk.exists());
         assert!(!stale_base.exists());
+        assert!(!stale_session.exists());
         assert!(!stale_xfer_dir.exists());
         assert!(!stale_root_tmp.exists());
         assert!(user_backup.exists());
@@ -1836,24 +1819,18 @@ mod tests {
         assert!(protected_link.exists());
         {
             let store = Store::open(&home.store()).unwrap();
-            assert!(store.contains(&hashes[0]));
-            assert!(store.contains(&hashes[1]));
-            assert!(!store.contains(&hashes[2]));
+            assert!(!store.contains(&global_hashes[0]));
         }
 
-        // Delete the exported snapshot file; next GC pass should clean up the stale
-        // `.root` registration and reclaim `hashes[1]` and `kf_only_base`, while keeping `hashes[0]`.
-        fs::remove_file(&exported_snap).unwrap();
+        // Delete the exported snapshot artifacts; next GC pass cleans up the
+        // stale `.root` registration and reclaims `kf_only_base`, while keeping
+        // `disk_base`.
+        crate::session_db::remove_snapshot_artifacts(&exported_snap);
         let collected2 = settled(&home, Act::Remove);
-        assert_eq!(collected2.pages.pages, 1);
+        assert_eq!(collected2.pages.pages, 0);
         assert!(!root_file.exists());
         assert!(!kf_only_base.exists());
         assert!(disk_base.exists());
-        {
-            let store = Store::open(&home.store()).unwrap();
-            assert!(store.contains(&hashes[0]));
-            assert!(!store.contains(&hashes[1]));
-        }
 
         fs::remove_dir_all(home.root()).unwrap();
     }
@@ -1867,17 +1844,19 @@ mod tests {
         use falsim_vmm::net::{NetSwitch, NetSwitchConfig};
 
         let make_home = |label: &str, kf: Keyframe| {
+            use crate::session_db::{
+                SNAPSHOT_KIND_KEYFRAME, SessionDb, cluster_chunks_dir, cluster_db_path,
+            };
             let h = home(label);
-            let hashes = pages(&h, &[41, 42]);
             let cdir = h.clusters().join("c-bad-ram");
-            let ckf_dir = cdir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR);
-            fs::create_dir_all(&ckf_dir).unwrap();
+            fs::create_dir_all(&cdir).unwrap();
+            let local_hash = {
+                let mut local = Store::open(&cluster_chunks_dir(&cdir)).unwrap();
+                let hash = local.put(&[41u8; 4096]).unwrap();
+                local.sync().unwrap();
+                hash
+            };
             let manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
-            fs::write(
-                cdir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
-                serde_json::to_string(&manifest).unwrap(),
-            )
-            .unwrap();
             let mut node_kf = kf;
             node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
                 console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
@@ -1885,7 +1864,7 @@ mod tests {
                 ..Default::default()
             });
             if let Some((_, hash)) = node_kf.pages.first_mut() {
-                *hash = hashes[0];
+                *hash = local_hash;
             }
             let ckf = ClusterKeyframe {
                 cluster_step: 10,
@@ -1918,7 +1897,12 @@ mod tests {
                 dynamic_faults: Vec::new(),
                 has_disk_fault_ext: true,
             };
-            crate::cluster::save_cluster_keyframe(&cdir, &ckf).unwrap();
+            let encoded = crate::cluster::encode_keyframe(&ckf).unwrap();
+            let mut db = SessionDb::create(&cluster_db_path(&cdir), "cluster").unwrap();
+            db.write_cluster_manifest(&manifest).unwrap();
+            db.insert_snapshot(None, None, SNAPSHOT_KIND_KEYFRAME, None, 1000, 10, &encoded)
+                .unwrap();
+            db.seal_single_file().unwrap();
             h
         };
 
@@ -1952,91 +1936,73 @@ mod tests {
     }
 
     #[test]
-    fn gc_reclaims_cached_warm_roots_and_staging_dirs() {
-        let h = home("gc-warm-roots");
-        let cached = h.warm_roots().join("deadbeef");
-        let tmp = h.warm_roots().join(".tmp-deadbeef-1-0");
-        fs::create_dir_all(&cached).unwrap();
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(cached.join("root.kf"), vec![0xaa; 2048]).unwrap();
-        fs::write(tmp.join("partial"), vec![0xbb; 1024]).unwrap();
-
-        let planned = collect(&h, Act::DryRun).unwrap();
-        assert!(planned.leftovers.iter().any(|l| l.path == cached));
-        assert!(planned.leftovers.iter().any(|l| l.path == tmp));
-        assert!(cached.exists());
-
-        let removed = collect(&h, Act::Remove).unwrap();
-        assert!(removed.leftover_bytes() >= 3072);
-        assert!(!cached.exists());
-        assert!(!tmp.exists());
-        let _ = fs::remove_dir_all(h.root());
-    }
-
-    #[test]
     fn gc_aggregates_multiple_invalid_clusters_and_distinguishes_newer_versions() {
+        use crate::session_db::{SNAPSHOT_KIND_KEYFRAME, SessionDb, cluster_db_path};
+
         let h = home("gc-multi-issues");
         let hashes = pages(&h, &[10, 20]);
 
-        // Valid cluster holding page hashes[0] in a minimal v3 keyframe.
+        // Valid cluster recording.
         let good_dir = h.clusters().join("1111111111111111");
         fs::create_dir_all(&good_dir).unwrap();
         let mut manifest = crate::cluster_session::test_cluster_manifest(&["n0"]);
         manifest.id = falsim_trace::manifest::RunId::parse("1111111111111111").unwrap();
-        fs::write(
-            good_dir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
-            serde_json::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
+        {
+            let mut db = SessionDb::create(&cluster_db_path(&good_dir), "cluster").unwrap();
+            db.write_cluster_manifest(&manifest).unwrap();
+            db.seal_single_file().unwrap();
+        }
 
-        // Cluster with obsolete legacy v2 .ckf header.
+        // Cluster with obsolete legacy v2 keyframe payload inside falsim.sqlite.
         let legacy_dir = h.clusters().join("2222222222222222");
-        fs::create_dir_all(legacy_dir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR)).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
         let mut legacy_m = manifest.clone();
         legacy_m.id = falsim_trace::manifest::RunId::parse("2222222222222222").unwrap();
-        fs::write(
-            legacy_dir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
-            serde_json::to_string(&legacy_m).unwrap(),
-        )
-        .unwrap();
         let mut v2_bytes = b"flckeyf\0".to_vec();
         v2_bytes.extend_from_slice(&2u32.to_le_bytes());
         v2_bytes.extend_from_slice(&[0u8; 16]);
-        fs::write(
-            legacy_dir
-                .join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR)
-                .join("0000000000000001.ckf"),
-            &v2_bytes,
-        )
-        .unwrap();
+        {
+            let mut db = SessionDb::create(&cluster_db_path(&legacy_dir), "cluster").unwrap();
+            db.write_cluster_manifest(&legacy_m).unwrap();
+            db.insert_snapshot(None, None, SNAPSHOT_KIND_KEYFRAME, None, 100, 1, &v2_bytes)
+                .unwrap();
+            db.seal_single_file().unwrap();
+        }
 
-        // Cluster with newer v99 .ckf header (simulates newer falsim build).
+        // Cluster with newer v99 keyframe payload (simulates newer falsim build).
         let newer_dir = h.clusters().join("3333333333333333");
-        fs::create_dir_all(newer_dir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR)).unwrap();
+        fs::create_dir_all(&newer_dir).unwrap();
         let mut newer_m = manifest.clone();
         newer_m.id = falsim_trace::manifest::RunId::parse("3333333333333333").unwrap();
-        fs::write(
-            newer_dir.join(falsim_trace::cluster::CLUSTER_MANIFEST),
-            serde_json::to_string(&newer_m).unwrap(),
-        )
-        .unwrap();
         let mut v99_bytes = b"flckeyf\0".to_vec();
         v99_bytes.extend_from_slice(&99u32.to_le_bytes());
         v99_bytes.extend_from_slice(&[0u8; 16]);
-        fs::write(
-            newer_dir
-                .join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR)
-                .join("0000000000000001.ckf"),
-            &v99_bytes,
-        )
-        .unwrap();
+        {
+            let mut db = SessionDb::create(&cluster_db_path(&newer_dir), "cluster").unwrap();
+            db.write_cluster_manifest(&newer_m).unwrap();
+            db.insert_snapshot(None, None, SNAPSHOT_KIND_KEYFRAME, None, 100, 1, &v99_bytes)
+                .unwrap();
+            db.seal_single_file().unwrap();
+        }
 
         let err = collect(&h, Act::Remove).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("2 artifact(s) failed validation"), "got: {msg}");
-        assert!(msg.contains("2222222222222222"), "missing legacy cluster in: {msg}");
-        assert!(msg.contains("3333333333333333"), "missing newer cluster in: {msg}");
-        assert!(msg.contains("upgrade falsim"), "missing upgrade hint in: {msg}");
+        assert!(
+            msg.contains("2 artifact(s) failed validation"),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("2222222222222222"),
+            "missing legacy cluster in: {msg}"
+        );
+        assert!(
+            msg.contains("3333333333333333"),
+            "missing newer cluster in: {msg}"
+        );
+        assert!(
+            msg.contains("upgrade falsim"),
+            "missing upgrade hint in: {msg}"
+        );
         assert!(
             msg.contains("falsim cluster prune --invalid --dry-run"),
             "missing prune hint in: {msg}"
@@ -2057,6 +2023,8 @@ mod tests {
 
     #[test]
     fn gc_reclaims_cluster_staging_dirs_orphaned_locks_and_legacy_staging() {
+        use crate::session_db::{SessionDb, cluster_db_path};
+
         let h = home("gc-cluster-staging");
         let staging = h.clusters().join(".staging");
         fs::create_dir_all(&staging).unwrap();
@@ -2064,6 +2032,13 @@ mod tests {
         // Live cluster directory whose lock must be preserved.
         let alive_cluster = h.clusters().join("aaaa000000000001");
         fs::create_dir_all(&alive_cluster).unwrap();
+        {
+            let mut m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+            m.id = falsim_trace::manifest::RunId::parse("aaaa000000000001").unwrap();
+            let mut db = SessionDb::create(&cluster_db_path(&alive_cluster), "cluster").unwrap();
+            db.write_cluster_manifest(&m).unwrap();
+            db.seal_single_file().unwrap();
+        }
         let alive_lock = staging.join("aaaa000000000001.lock");
         fs::write(&alive_lock, b"").unwrap();
 

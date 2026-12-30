@@ -26,7 +26,6 @@ export default defineWorkload({
     const useCache = Boolean(args.flags.cache);
     const cacheSpec = useCache ? resolveSnapshotCacheSpec({ compose }, [], true, false) : null;
     const report = await sim.runForkTree<SpecBranch>({
-      cacheDir: cacheSpec?.cacheDir,
       cacheKey: cacheSpec?.key,
     });
     for (const branch of report.branches) {

@@ -673,7 +673,7 @@ fn script_command(path: &Path, home: &Home, run: &Run, base_id: &str, end: u64) 
         .env(ENV_RUN, run.manifest.id.to_string())
         .env(ENV_BASE, base_id)
         .env(ENV_END, end.to_string())
-        .env(falsim_core::home::ENV_HOME, home.root())
+        .env(falsim_core::home::ENV_HOME, home.oci_cache())
         .stdin(Stdio::null());
 
     // This falsim's directory first on PATH.

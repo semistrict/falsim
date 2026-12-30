@@ -7,6 +7,7 @@ Skips cleanly unless `/dev/kvm`, `FALSIM_BIN`, `FALSIM_KERNEL`, and
 
 import asyncio
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -36,13 +37,18 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
 
         from falsim import Cluster
 
+        falsim_bin = str(Path(falsim_bin).resolve())
+
         async def _run() -> None:
             with tempfile.TemporaryDirectory(prefix="falsim-sdk-warm-cache-") as tmp:
                 prev_home = os.environ.get("FALSIM_HOME")
-                os.environ["FALSIM_HOME"] = tmp
+                prev_cwd = Path.cwd()
+                os.environ["FALSIM_HOME"] = str(Path(tmp) / "images")
                 try:
+                    os.chdir(tmp)
                     c = Cluster(
                         "sdk-warm-cache",
+                        entry_point="campaign.py",
                         mem_mib=128,
                         cores=1,
                         stop_when="driver",
@@ -77,11 +83,18 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             jobs=1,
                         )
                         self.assertFalse(cold.get("warm_cache_hit"))
-                        warm_roots_dir = Path(tmp) / "cache" / "warm-roots"
-                        self.assertFalse(
-                            warm_roots_dir.exists() and any(warm_roots_dir.iterdir()),
-                            "warm_cache=False must not populate persistent warm-roots cache",
-                        )
+                        def warm_count() -> int:
+                            databases = list(Path(".falsim").glob("campaign.py-*/falsim.sqlite"))
+                            if not databases:
+                                return 0
+                            self.assertEqual(len(databases), 1)
+                            db = sqlite3.connect(f"file:{databases[0]}?mode=rw", uri=True)
+                            try:
+                                return db.execute("SELECT count(*) FROM warm_roots").fetchone()[0]
+                            finally:
+                                db.close()
+
+                        self.assertEqual(warm_count(), 0)
 
                         # Compare identical `jobs=1` guided searches across cold
                         # (`warm_cache=False`), persistent cache populate, and
@@ -97,10 +110,10 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             jobs=1,
                         )
                         self.assertFalse(populate.get("warm_cache_hit"))
-                        self.assertTrue(
-                            warm_roots_dir.exists() and any(warm_roots_dir.iterdir()),
-                            "warm_cache=True must populate persistent warm-roots cache",
-                        )
+                        self.assertEqual(warm_count(), 1)
+                        entry = next(Path(".falsim").glob("campaign.py-*"))
+                        self.assertTrue(any((entry / "chunks").glob("*.pack")))
+                        self.assertFalse(any(path.is_dir() and path.name != "chunks" for path in entry.iterdir()))
 
                         cached = await c.explore(
                             mode="guided",
@@ -132,6 +145,8 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             f"expected persistent warm-root cache hit for jobs=2, got: {cached_multi}",
                         )
 
+                    self.assertEqual(warm_count(), 1)
+                    self.assertEqual({p.name for p in entry.iterdir()}, {"falsim.sqlite", "chunks"})
                     for label, rep in (
                         ("cold", cold),
                         ("populate", populate),
@@ -187,6 +202,7 @@ class ExploreWarmCacheE2ETest(unittest.TestCase):
                             f"cold vs cached mismatch on {key}: {cold} vs {cached}",
                         )
                 finally:
+                    os.chdir(prev_cwd)
                     if prev_home is None:
                         os.environ.pop("FALSIM_HOME", None)
                     else:

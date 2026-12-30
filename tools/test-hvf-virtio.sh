@@ -57,7 +57,7 @@ if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] || [ ! -f "$FALSIM_LIN
     for cmd in sh cat echo test ls stat dd od tr ping mkdir rm grep sed sleep basename; do
       ln -sf busybox /work/hvf-busybox-root/bin/$cmd
     done
-    mkfs.erofs /work/hvf-busybox.erofs /work/hvf-busybox-root >/dev/null 2>&1
+    mkfs.erofs -b4096 /work/hvf-busybox.erofs /work/hvf-busybox-root >/dev/null 2>&1
     TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
     cp "$TARGET_DIR/aarch64-unknown-linux-musl/release/falsim" /work/falsim-linux-aarch64
     strip /work/falsim-linux-aarch64 2>/dev/null || true
@@ -65,7 +65,7 @@ if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] || [ ! -f "$FALSIM_LIN
     mkdir -p /work/hvf-det-root/{dev,proc,sys,tmp}
     cc -O2 -static crates/falsim-core/tests/guest/determinism_probe.c -o /work/hvf-det-root/determinism_probe
     chmod 0755 /work/hvf-det-root/determinism_probe
-    mkfs.erofs /work/determinism_probe.erofs /work/hvf-det-root >/dev/null 2>&1
+    mkfs.erofs -b4096 /work/determinism_probe.erofs /work/hvf-det-root >/dev/null 2>&1
     tar -chzf /work/hvf-artifacts.tar.gz \
       -C /work/hvf-arm64-kernel Image \
       -C /work/hvf-arm64-initrd initrd \

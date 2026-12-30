@@ -13,6 +13,7 @@ recordings/
 .ci-artifacts/
 .ci-bins/
 .ci-guest/
+.falsim/
 .falsim-cache/
 result
 result-*

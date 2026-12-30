@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -285,14 +286,31 @@ class OciAndComposeE2ETest(unittest.TestCase):
             self.assertEqual(spec_obj["nodes"][0]["aliases"], ["probe-host.local", "probe.alias"])
             self.assertEqual(spec_obj["nodes"][0]["extra_hosts"], ["peer.ext:10.0.0.99"])
 
-            # 4. CLI: `pull` pre-caches the OCI archive into $FALSIM_HOME/images/oci-*.erofs.
+            # 4. Pull the archive and verify the shared catalog preserves the original layer files.
             pull_out = _run_cmd(
                 [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
                 env=env,
             )
             pulled = json.loads(pull_out.stdout)["images"]
             self.assertEqual(len(pulled), 1)
-            self.assertTrue(Path(pulled[0]["erofs_path"]).is_file())
+            erofs = Path(pulled[0]["erofs_path"])
+            blobs = home / "blobs" / "sha256"
+            self.assertEqual(erofs.parent, blobs)
+            self.assertEqual(erofs.name, hashlib.sha256(erofs.read_bytes()).hexdigest())
+            self.assertEqual({p.name for p in home.iterdir()}, {"blobs", "falsim.sqlite"})
+            catalog = sqlite3.connect(f"file:{home / 'falsim.sqlite'}?mode=ro", uri=True)
+            try:
+                layer_ids = catalog.execute("SELECT blob_digest FROM layers ORDER BY ordinal").fetchall()
+                self.assertEqual(len(layer_ids), 2)
+                with tarfile.open(archive_path) as archive:
+                    for (digest,) in layer_ids:
+                        name = digest.removeprefix("sha256:")
+                        original = archive.extractfile(f"blobs/sha256/{name}")
+                        self.assertIsNotNone(original)
+                        self.assertEqual((blobs / name).read_bytes(), original.read())
+                self.assertEqual(len(list(blobs.iterdir())), 3)
+            finally:
+                catalog.close()
 
             # 5. CLI: `run docker-compose.yml` directly + verify guest output & replay.
             run_out = _run_cmd(
@@ -301,6 +319,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             )
             manifest = json.loads(run_out.stdout)
             self.assertEqual(manifest["verdict"]["state"], "passed", f"manifest={manifest}")
+            self.assertEqual(manifest["nodes"][0]["oci_digest"], pulled[0]["digest"])
             run_id = manifest["id"]
 
             logs_out = _run_cmd(

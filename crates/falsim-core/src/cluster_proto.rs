@@ -97,6 +97,10 @@ pub struct StartFromSnapshotRequest {
     pub keyframes: ::core::option::Option<bool>,
     #[prost(bool, tag = "4")]
     pub echo: bool,
+    #[prost(string, optional, tag = "5")]
+    pub tree_snapshot_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "6")]
+    pub entry_point: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -201,12 +205,14 @@ pub struct WaitExitRequest {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RunForkTreeRequest {
+    /// Optional JSON-encoded StartRequest params when starting a fresh cluster
+    /// directly inside RunForkTree (enables skipping root boot on disk cache hit).
     #[prost(string, optional, tag = "1")]
     pub start_params_json: ::core::option::Option<::prost::alloc::string::String>,
-    #[prost(string, optional, tag = "2")]
-    pub cache_dir: ::core::option::Option<::prost::alloc::string::String>,
+    /// Optional content-addressed cache key computed by the host caller.
     #[prost(string, optional, tag = "3")]
     pub cache_key: ::core::option::Option<::prost::alloc::string::String>,
+    /// Optional JSON array overriding which branches to run from a cached fork.
     #[prost(string, optional, tag = "4")]
     pub branches_override_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(uint32, optional, tag = "5")]
@@ -597,12 +603,12 @@ pub struct RunSpecRequest {
     pub echo: bool,
     #[prost(uint64, optional, tag = "12")]
     pub wall_timeout_ms: ::core::option::Option<u64>,
-    #[prost(string, optional, tag = "13")]
-    pub fork_cache_dir: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "14")]
     pub fork_cache_key: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(uint32, optional, tag = "15")]
     pub fork_workers: ::core::option::Option<u32>,
+    #[prost(string, optional, tag = "16")]
+    pub entry_point: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -661,6 +667,10 @@ pub struct ForkRequest {
 pub struct SnapshotRequest {
     #[prost(string, optional, tag = "1")]
     pub name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "2")]
+    pub cache_key: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, optional, tag = "3")]
+    pub persist: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -671,6 +681,8 @@ pub struct SnapshotResponse {
     pub cluster_ns: u64,
     #[prost(uint64, tag = "3")]
     pub cluster_step: u64,
+    #[prost(string, optional, tag = "4")]
+    pub tree_snapshot_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -679,6 +691,8 @@ pub struct SaveSnapshotRequest {
     pub path: ::prost::alloc::string::String,
     #[prost(string, optional, tag = "2")]
     pub name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, optional, tag = "3")]
+    pub persist: ::core::option::Option<bool>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -691,6 +705,8 @@ pub struct SaveSnapshotResponse {
     pub cluster_ns: u64,
     #[prost(uint64, tag = "4")]
     pub cluster_step: u64,
+    #[prost(string, optional, tag = "5")]
+    pub tree_snapshot_id: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -796,7 +812,7 @@ pub struct ExploreRequest {
     /// `quiesce_ms`, `warm_cache`, `seed`, `jobs`, `nemesis`, `buggify`,
     /// `jitter_ms`/`jitter_us`, `disk_faults`, `all`, `max_failure_groups`,
     /// `abort_on_systematic_failure`, `record_failure`, `minimize`,
-    /// `minimize_out`, `repro_out`, etc.
+    /// `minimize_out`, `repro_out`, `corpus_in`, `corpus_out`, etc.
     #[prost(string, tag = "1")]
     pub params_json: ::prost::alloc::string::String,
 }
@@ -4021,8 +4037,7 @@ pub mod cluster_service_server {
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
                             let fut = async move {
-                                <T as ClusterService>::merge_reports(&inner, request)
-                                    .await
+                                <T as ClusterService>::merge_reports(&inner, request).await
                             };
                             Box::pin(fut)
                         }

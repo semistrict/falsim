@@ -5,7 +5,6 @@ resolver = "3"
 members = [
     "crates/falsim",
     "crates/falsim-core",
-    "crates/falsim-mapped",
     "crates/falsim-store",
     "crates/falsim-trace",
     "crates/falsim-vmm",

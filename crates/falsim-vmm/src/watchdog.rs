@@ -54,7 +54,7 @@ pub enum Deadline {
 
 impl Deadline {
     /// The instant the run stops at, once known.
-    fn when(&self) -> Option<Instant> {
+    pub(crate) fn when(&self) -> Option<Instant> {
         match self {
             Deadline::At(at) => Some(*at),
             Deadline::Late { from, limit } => limit.get().map(|l| *from + l),

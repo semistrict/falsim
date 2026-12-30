@@ -68,7 +68,7 @@ const READY: &str = "\x02\n";
 const SYSTEM_PREFIX: &str = "x86_64-falsim-";
 
 /// The directory, in the build's scratch directory, the build's run is
-/// kept in when FALSIM_HOME names no other.
+/// kept in when FALSIM_HOME is unset.
 const SCRATCH_HOME: &str = "falsim";
 
 /// The CPU vendors a build can be for.
@@ -145,7 +145,7 @@ pub(crate) fn build(args: BuildArgs) -> Result<ExitCode> {
     refuse_other_vendor(vendor, &Vendor::detect()?)?;
 
     // The run, with the builder's output as the build's log.
-    let home = home_for(&description)?;
+    let home = home_for(&description)?.with_entry_point(&path)?;
     let _in_use = home.in_use()?;
     let guest = Guest {
         kernel: runtime.join(RUNTIME_KERNEL),
@@ -212,7 +212,9 @@ impl AtExit for CopyAtExit<'_> {
         // starts no second inspection while the first one's process is
         // still there.
         let copied = each_output(self.description, |in_vm, unpack| {
-            inspect::tree_on(self.home, machine, step, None, in_vm, unpack)
+            let dir = self.home.entry_dir().context("build requires an entry point")?;
+            let store = falsim_core::session_db::cluster_chunks_dir(dir);
+            inspect::tree_on(&store, machine, step, None, in_vm, unpack)
         });
 
         // A run pauses at one exit, so no earlier copy is kept here.
@@ -343,11 +345,8 @@ fn refuse_other_vendor(asked: VendorArg, host: &Vendor) -> Result<()> {
     )
 }
 
-/// The home a build's run is kept in: FALSIM_HOME when set, as for any
-/// command, and otherwise a directory in the build's scratch directory,
-/// which nix-daemon removes with the build. Never the user's own home: a
-/// build under nix-daemon runs as a build user, or in a sandbox, that has
-/// none.
+/// Use project storage when the caller configures an OCI cache. Otherwise
+/// use Nix scratch space, since sandboxed build users may have no home.
 fn home_for(description: &Description) -> Result<Home> {
     if std::env::var_os(falsim_core::home::ENV_HOME).is_some() {
         return Home::open();
@@ -356,7 +355,7 @@ fn home_for(description: &Description) -> Result<Home> {
     // loses the whole home and no file in it needs to reach the disk in
     // order. With `--keep-failed`, or when you run `falsim build` by hand,
     // the scratch stays, and a power loss can leave its home damaged. Set
-    // `FALSIM_HOME` to keep a home that must stay correct.
+    // `FALSIM_HOME` to use durable project storage.
     falsim_core::skip_syncs();
     Home::at(description.scratch.join(SCRATCH_HOME))
 }

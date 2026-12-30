@@ -603,8 +603,6 @@ export interface ForkRunReport<TBranch = unknown> {
 }
 
 export interface RunForkTreeOptions {
-  /** Host directory for opt-in pre-fork `.rwcsnap` caching. */
-  cacheDir?: PathInput;
   /** Content-addressed cache key computed by the host caller. */
   cacheKey?: string;
   /** Optional branch filter/override applied when resuming a cached root fork. */
@@ -1303,6 +1301,9 @@ export interface ClusterNetStats {
 
 /** Live cluster status returned by `Cluster.start()` and `Cluster.status()` (`ClusterStatus`). */
 export interface ClusterStartResult {
+  /** True when start restored a snapshot instead of booting the nodes. */
+  cache_hit?: boolean;
+  tree_snapshot_id?: string;
   id: string;
   name: string;
   seed: number;

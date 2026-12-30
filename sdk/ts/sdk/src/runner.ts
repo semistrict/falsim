@@ -482,9 +482,11 @@ async function executeWorkloadInternal(
   wl: DefinedWorkload,
   mode: "run" | "explore",
   rawArgs: readonly string[] = [],
+  entryPoint?: string,
 ): Promise<{ value: unknown; verdictFailed: boolean }> {
   const args = parseWorkloadArgs(rawArgs);
-  const def = await resolveWorkloadDefinition(wl, args);
+  const definition = await resolveWorkloadDefinition(wl, args);
+  const def = { ...definition, entryPoint: definition.entryPoint ?? entryPoint };
 
   // Support `--write-spec <path>` on any declarative workload.
   const writeSpecPath = strFlag(args.flags, "write-spec");
@@ -766,7 +768,7 @@ export async function runCli(
   }
 
   const wl = await loadWorkloadModule(filePath);
-  const { verdictFailed } = await executeWorkloadInternal(wl, subcommand, argv.slice(1));
+  const { verdictFailed } = await executeWorkloadInternal(wl, subcommand, argv.slice(1), filePath);
   if (verdictFailed) {
     process.exitCode = 1;
   }

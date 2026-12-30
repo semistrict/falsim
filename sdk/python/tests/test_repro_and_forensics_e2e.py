@@ -108,8 +108,10 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
         async def _run() -> None:
             with tempfile.TemporaryDirectory(prefix="falsim-sdk-repro-") as tmp:
                 prev_home = os.environ.get("FALSIM_HOME")
-                os.environ["FALSIM_HOME"] = tmp
+                prev_cwd = os.getcwd()
+                os.environ["FALSIM_HOME"] = os.path.join(tmp, "oci")
                 try:
+                    os.chdir(tmp)
                     repro_path = os.path.join(tmp, "raw-repro.json")
                     min_path = os.path.join(tmp, "min-repro.json")
 
@@ -160,12 +162,18 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                         # Show reports branch coordinates alongside base seed/schedule.
                         show = subprocess.run(
                             [falsim_bin, "cluster", "show", rec_id],
-                            env={**os.environ, "FALSIM_HOME": tmp},
                             capture_output=True,
                             text=True,
                             check=True,
                         )
                         self.assertIn("branch:", show.stdout)
+
+                        # Capture the original store while the run ID is unique.
+                        # A replay in another store can have the same deterministic ID.
+                        stores = list(Path(".falsim").glob("*/falsim.sqlite"))
+                        self.assertEqual(len(stores), 1)
+                        original_store = str(stores[0].parent.resolve())
+                        self.assertEqual((await c.show(original_store))["id"], rec_id)
 
                         # Standalone replay_reproducer via gRPC + SDK reproduces and records.
                         rep = await c.replay_reproducer(repro_path, record=True)
@@ -182,7 +190,6 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                         # CLI replay-repro on minimized file exits 0.
                         cli_rep = subprocess.run(
                             [falsim_bin, "cluster", "replay-repro", min_path, "--json"],
-                            env={**os.environ, "FALSIM_HOME": tmp},
                             capture_output=True,
                             text=True,
                             check=False,
@@ -193,17 +200,19 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
                     # 2. inspect(keep_alive=True) keeps service nodes alive even
                     #    past driver exit at 250ms VT (at_ms=240 + 200ms wall wait).
                     async with Cluster.inspect(
-                        rec_id,
+                        original_store,
                         at_ms=240,
                         keep_alive=True,
                         falsim_bin=falsim_bin,
                     ) as insp:
+                        self.assertEqual(insp.cluster, rec_id)
                         await asyncio.sleep(0.2)
                         reader, writer = await insp.open_connection("svc", 8080)
                         line = await asyncio.wait_for(reader.readline(), timeout=15.0)
                         self.assertEqual(line, b"pong-keepalive\n")
                         writer.close()
                 finally:
+                    os.chdir(prev_cwd)
                     if prev_home is None:
                         os.environ.pop("FALSIM_HOME", None)
                     else:

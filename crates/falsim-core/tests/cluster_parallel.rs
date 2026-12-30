@@ -16,7 +16,7 @@ use falsim_core::cluster_session::ClusterSession;
 use falsim_core::run::{CompareMachine, Keyframes};
 use falsim_core::{Guest, Home, pmu};
 use falsim_trace::cluster::{
-    CLUSTER_NODES_DIR, ClusterSpecFile, FaultSpecFile, NetworkSpecFile, NodeSpecFile,
+    ClusterSpecFile, FaultSpecFile, NetworkSpecFile, NodeSpecFile,
 };
 use falsim_vmm::cluster::{Cluster, ClusterObserver, ClusterStop};
 use falsim_vmm::net::NetEvent;
@@ -180,22 +180,22 @@ fn assert_runs_bit_for_bit_equal(a: &ClusterRun, b: &ClusterRun) {
         b.net_events().expect("net events b"),
         "network.jsonl diverged"
     );
-    for n in &a.manifest.nodes {
-        let ta = fs::read(
-            a.dir
-                .join(CLUSTER_NODES_DIR)
-                .join(&n.name)
-                .join(falsim_trace::manifest::TRACE),
+    for (idx, n) in a.manifest.nodes.iter().enumerate() {
+        let mut db_a = falsim_core::session_db::SessionDb::open_readonly(
+            &falsim_core::session_db::cluster_db_path(&a.dir),
         )
-        .expect("trace a");
-        let tb = fs::read(
-            b.dir
-                .join(CLUSTER_NODES_DIR)
-                .join(&n.name)
-                .join(falsim_trace::manifest::TRACE),
+        .expect("open cluster db a");
+        let mut db_b = falsim_core::session_db::SessionDb::open_readonly(
+            &falsim_core::session_db::cluster_db_path(&b.dir),
         )
-        .expect("trace b");
-        assert_eq!(ta, tb, "trace.bin diverged for node {}", n.name);
+        .expect("open cluster db b");
+        let ta = db_a
+            .load_node_trace(a.manifest.id.as_str(), idx)
+            .expect("trace a");
+        let tb = db_b
+            .load_node_trace(b.manifest.id.as_str(), idx)
+            .expect("trace b");
+        assert_eq!(ta, tb, "trace diverged for node {}", n.name);
     }
 }
 
@@ -274,18 +274,23 @@ fn parallel_vs_sequential_bit_for_bit_equivalence() {
         assert_eq!(replayed_last.keyframes_compared, 1);
 
         // Negative control: corrupt 1 guest RAM page hash in the final recorded
-        // `.ckf` file and verify both CompareMachine::Every and CompareMachine::Last
-        // catch the divergence rather than silently passing.
-        let kf_dir = run_par.dir.join("keyframes");
-        let mut ckf_files: Vec<PathBuf> = fs::read_dir(&kf_dir)
-            .expect("read keyframes dir")
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "ckf"))
-            .collect();
-        ckf_files.sort();
-        let last_ckf_path = ckf_files.pop().expect("at least one .ckf");
-        let orig_bytes = fs::read(&last_ckf_path).expect("read .ckf");
-        let mut mutated = falsim_core::cluster::decode_keyframe(&orig_bytes).expect("decode .ckf");
+        // keyframe inside `falsim.sqlite` and verify both CompareMachine::Every
+        // and CompareMachine::Last catch the divergence rather than silently passing.
+        let db_path = falsim_core::session_db::cluster_db_path(&run_par.dir);
+        let (last_snap_id, orig_bytes) = {
+            let mut db = falsim_core::session_db::SessionDb::open_readonly(&db_path)
+                .expect("open cluster db");
+            let mut kfs = db
+                .load_snapshots_by_kind(
+                    falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME,
+                    Some(run_par.manifest.id.as_str()),
+                )
+                .expect("load keyframes");
+            let last = kfs.pop().expect("at least one cluster keyframe");
+            (last.snap_id, last.payload)
+        };
+        let mut mutated =
+            falsim_core::cluster::decode_keyframe(&orig_bytes).expect("decode keyframe");
         let target_kf = mutated
             .nodes
             .iter_mut()
@@ -296,11 +301,16 @@ fn parallel_vs_sequential_bit_for_bit_equivalence() {
         } else {
             target_kf.pages.push((0, [0xfe; 32]));
         }
-        fs::write(
-            &last_ckf_path,
-            falsim_core::cluster::encode_keyframe(&mutated).expect("encode mutated .ckf"),
-        )
-        .expect("write mutated .ckf");
+        {
+            let mut db = falsim_core::session_db::SessionDb::create(&db_path, "cluster")
+                .expect("open cluster db rw");
+            db.update_snapshot_payload(
+                last_snap_id,
+                &falsim_core::cluster::encode_keyframe(&mutated).expect("encode mutated keyframe"),
+            )
+            .expect("write mutated keyframe");
+            db.seal_single_file().expect("seal mutated db");
+        }
 
         let neg_every = run_par
             .replay(&tmp_par.home, CompareMachine::Every)
@@ -333,7 +343,13 @@ fn parallel_vs_sequential_bit_for_bit_equivalence() {
             "expected guest RAM diff under Last, got {:?}",
             neg_last.machine_diff
         );
-        fs::write(&last_ckf_path, &orig_bytes).expect("restore .ckf");
+        {
+            let mut db = falsim_core::session_db::SessionDb::create(&db_path, "cluster")
+                .expect("open cluster db rw");
+            db.update_snapshot_payload(last_snap_id, &orig_bytes)
+                .expect("restore original keyframe");
+            db.seal_single_file().expect("seal restored db");
+        }
     }
 }
 
@@ -4104,17 +4120,8 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
 }
 
 fn node_stdout_text(run: &ClusterRun, node_name: &str) -> String {
-    let trace_path = run
-        .dir
-        .join(CLUSTER_NODES_DIR)
-        .join(node_name)
-        .join(falsim_trace::manifest::TRACE);
-    let bytes = fs::read(&trace_path).expect("read node trace");
-    let records = falsim_trace::Records::new(std::io::Cursor::new(&bytes))
-        .expect("records")
-        .collect::<std::io::Result<Vec<_>>>()
-        .expect("collect records");
-    let trace = falsim_trace::Trace::decode(&records).expect("decode trace");
+    let node_run = run.node_run(node_name).expect("open node run");
+    let trace = node_run.trace().expect("decode trace");
     let mut out = Vec::new();
     for ev in &trace.events {
         if let falsim_trace::EventKind::Output { fd: 1, bytes } = &ev.kind {
@@ -4293,22 +4300,21 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
     }
 
     // Verify all Wave 2 trace_flags were actually negotiated in falsim_shared
-    // by inspecting n0's cluster keyframe chain under `run_a.dir/keyframes/*.ckf`.
-    let kf_dir = run_a.dir.join(falsim_trace::cluster::CLUSTER_KEYFRAMES_DIR);
-    let mut ckf_files: Vec<PathBuf> = fs::read_dir(&kf_dir)
-        .expect("read cluster keyframes dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension()
-                .is_some_and(|e| e == falsim_trace::cluster::CLUSTER_KEYFRAME_EXT)
-        })
-        .collect();
-    ckf_files.sort();
-    assert!(!ckf_files.is_empty(), "expected at least one cluster .ckf");
+    // by inspecting n0's cluster keyframe chain in `run_a.dir/falsim.sqlite`.
+    let mut db = falsim_core::session_db::SessionDb::open_readonly(
+        &falsim_core::session_db::cluster_db_path(&run_a.dir),
+    )
+    .expect("open cluster db");
+    let kf_rows = db
+        .load_snapshots_by_kind(
+            falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME,
+            Some(run_a.manifest.id.as_str()),
+        )
+        .expect("load keyframes");
+    assert!(!kf_rows.is_empty(), "expected at least one cluster keyframe");
     let mut chain = Vec::new();
-    for path in &ckf_files {
-        let bytes = fs::read(path).expect("read .ckf");
-        let ckf = falsim_core::cluster::decode_keyframe(&bytes).expect("decode .ckf");
+    for row in &kf_rows {
+        let ckf = falsim_core::cluster::decode_keyframe(&row.payload).expect("decode keyframe");
         if let Some(kf) = ckf.nodes.into_iter().next().and_then(|n| n.keyframe) {
             chain.push(kf);
         }
@@ -4326,7 +4332,10 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
     let mut page_bytes = vec![0u8; falsim_vmm::layout::PAGE_SIZE];
     let hash = mem.hash_of(page_idx);
     if hash != falsim_vmm::snapshot::ZERO_PAGE {
-        let store = falsim_store::Store::open(&tmp_a.home.store()).expect("open page store");
+        let store = falsim_store::Store::open(
+            &falsim_core::session_db::cluster_chunks_dir(&run_a.dir),
+        )
+        .expect("open local cluster chunks store");
         store.get(&hash, &mut page_bytes).expect("read shared page");
     }
     let flags_at = page_off + (falsim_vmm::pv::SHARED_TRACE_FLAGS as usize);

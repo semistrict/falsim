@@ -74,7 +74,13 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
       }
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-ts-e2e-"));
       try {
+        const entryPoint = path.join(tmpDir, "dispatch.test.ts");
+        fs.writeFileSync(entryPoint, "");
+        const snapshotCacheKey = "dispatch-v1";
+        let cachedId: string | undefined;
         const wl = defineWorkload({
+          entryPoint,
+          autoStart: false,
           name: "ts-sdk-e2e",
           falsimBin: liveEnv.bin,
           maxVirtual: "30s",
@@ -88,6 +94,19 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
           files: collectGuestSdkFiles(),
 
           async run({ sim, node }) {
+            const status = await sim.start({ snapshotCacheKey });
+            assert.equal(sim.node().name, node.name);
+            assert.equal(status.cache_hit, cachedId !== undefined);
+            if (cachedId) {
+              assert.equal(status.tree_snapshot_id, cachedId);
+              await node.release("dispatch", { branch: "cached", count: 3 });
+              const done = await node.waitSignal("guest-done", { timeout: "10s" });
+              assert.deepEqual(done?.json<{ cmd: unknown }>().cmd, { branch: "cached", count: 3 });
+              assert.equal((await node.waitExit({ timeout: "10s" })).exit_code, 0);
+              assert.equal((await sim.finish()).verdict, "passed");
+              assert.equal((await sim.replay({ machine: "every" })).identical, true);
+              return;
+            }
             const ready = await node.waitSignal("guest-ready", { timeout: "20s" });
             assert.ok(ready, "expected guest-ready signal");
             const payload = ready.json<{
@@ -119,7 +138,9 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
 
             // Park at barrier, snapshot, branch A vs branch B.
             await node.waitBarrier("dispatch", { timeout: "10s" });
-            const snap = await sim.snapshot("at-dispatch");
+            const snap = await sim.snapshot("at-dispatch", { cacheKey: snapshotCacheKey });
+            cachedId = (await snap.persist()).treeSnapshotId;
+            assert.ok(cachedId);
 
             // Branch A: release with alpha payload.
             await node.release("dispatch", { branch: "alpha", count: 1 });
@@ -151,6 +172,7 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
         });
 
         await executeWorkload(wl, "run");
+        await executeWorkload(wl, "run");
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
@@ -168,10 +190,13 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
       if (liveEnv.initrd && !process.env.FALSIM_INITRD) {
         process.env.FALSIM_INITRD = liveEnv.initrd;
       }
-      const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-fork-cache-"));
+      const suite = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-fork-suite-"));
+      const entryPoint = path.join(suite, "fork.test.ts");
+      fs.writeFileSync(entryPoint, "");
       try {
         const makeCluster = () => {
           const cluster = new Cluster({
+            entryPoint,
             name: "ts-guest-control-fork",
             falsimBin: liveEnv.bin,
             maxVirtual: "30s",
@@ -202,7 +227,6 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
         let leafClusterId: string | null = null;
         try {
           const report = await cold.runForkTree<string>({
-            cacheDir,
             cacheKey: "nested-e2e-v1",
             keyframes: true,
           });
@@ -228,7 +252,6 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
         const warm = makeCluster();
         try {
           const report2 = await warm.runForkTree<string>({
-            cacheDir,
             cacheKey: "nested-e2e-v1",
             keyframes: true,
           });
@@ -240,7 +263,7 @@ describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
           await warm.close();
         }
       } finally {
-        fs.rmSync(cacheDir, { recursive: true, force: true });
+        fs.rmSync(suite, { recursive: true, force: true });
       }
     },
   );

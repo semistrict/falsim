@@ -10,6 +10,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -31,6 +32,10 @@ def _import_cluster():
                 for k, v in kwargs.items():
                     setattr(self, k, v)
 
+        pb2.StartRequest = _Msg
+        pb2.SnapshotRequest = _Msg
+        pb2.SaveSnapshotRequest = _Msg
+        pb2.StartFromSnapshotRequest = _Msg
         pb2.ExploreRequest = _Msg
         pb2.PullImagesRequest = _Msg
         pb2.FromComposeRequest = _Msg
@@ -79,6 +84,72 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = prev
+
+    def test_direct_clusters_use_the_current_pytest_file(self) -> None:
+        root = Path.cwd() / "suite"
+        modules = {
+            "pytest": types.ModuleType("pytest"),
+            "falsim_sdk.pytest_plugin": SimpleNamespace(root_path=root),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(os.environ):
+            plugin = modules["falsim_sdk.pytest_plugin"]
+            plugin.collecting_file = root / "test_import.py"
+            imported = self.cluster_mod.Cluster(dedicated=True)
+            self.assertEqual(imported.entry_point, str(plugin.collecting_file))
+            plugin.collecting_file = None
+            for filename in ("api/test_app.py", "db/test_app.py"):
+                os.environ["PYTEST_CURRENT_TEST"] = f"{filename}::TestApp::test_read[a::b] (call)"
+                cluster = self.cluster_mod.Cluster(dedicated=True)
+                self.assertEqual(cluster.entry_point, str(root / filename))
+            explicit = self.cluster_mod.Cluster(entry_point="runner.py", dedicated=True)
+            self.assertEqual(explicit.entry_point, os.path.abspath("runner.py"))
+
+    def test_subprocess_uses_its_script_even_with_inherited_pytest_env(self) -> None:
+        script = os.path.abspath("runner.py")
+        with patch.dict(sys.modules, {"__main__": SimpleNamespace(__file__=script)}), patch.dict(
+            os.environ, PYTEST_CURRENT_TEST="tests/test_app.py::test_read (call)"
+        ):
+            sys.modules.pop("pytest", None)
+            self.assertEqual(self.cluster_mod.Cluster(dedicated=True).entry_point, script)
+
+    def test_snapshot_cache_uses_the_entry_point_and_no_export_path(self) -> None:
+        requests = {}
+
+        class Stub:
+            async def Start(self, req):
+                requests["start"] = json.loads(req.params_json)
+                return SimpleNamespace(json=json.dumps({"cache_hit": False}))
+
+            async def Snapshot(self, req):
+                requests["snapshot"] = req
+                return SimpleNamespace(snapshot="ready", tree_snapshot_id="42")
+
+            async def SaveSnapshot(self, req):
+                requests["save"] = req
+                return SimpleNamespace(tree_snapshot_id="42")
+
+        async def invoke(fn):
+            return await fn(Stub())
+
+        cluster = self.cluster_mod.Cluster(entry_point=Path("workloads") / "api.py", dedicated=True)
+        cluster._grpc.invoke = invoke
+        cluster.add_node("api", ["/bin/true"])
+        self.assertEqual(cluster.node().name, "api")
+        with self.assertRaises(ValueError):
+            asyncio.run(cluster.start(clear_snapshot_cache=True))
+        self.assertEqual(requests, {})
+        result = asyncio.run(cluster.start(snapshot_cache_key="v1", clear_snapshot_cache=True))
+        self.assertFalse(result["cache_hit"])
+        self.assertEqual(requests["start"]["entry_point"], os.path.join(os.getcwd(), "workloads", "api.py"))
+        self.assertEqual(requests["start"]["snapshot_cache_key"], "v1")
+        self.assertTrue(requests["start"]["clear_snapshot_cache"])
+        self.assertEqual(asyncio.run(cluster.snapshot("ready", cache_key="v1")), "ready")
+        self.assertEqual(requests["snapshot"].cache_key, "v1")
+        self.assertEqual(asyncio.run(cluster.persist_snapshot("ready")), "42")
+        self.assertTrue(requests["save"].persist)
+        self.assertFalse(getattr(requests["save"], "path", ""))
+        with self.assertRaises(ValueError):
+            asyncio.run(self.cluster_mod.Cluster.from_snapshot("out.snap", tree_snapshot_id="42"))
 
     def _run_explore_capture(
         self,
@@ -146,6 +217,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 "/abs/path/bin",
             ],
         )
+        self.assertEqual(params["entry_point"], os.path.join(cwd, "cluster.json"))
         self.assertTrue(params["minimize"])
         self.assertEqual(params["minimize_out"], os.path.join(cwd, "out/repro.json"))
 
@@ -261,6 +333,10 @@ class ExploreSitesFromPathTest(unittest.TestCase):
         captured = {}
 
         class _FakeStub:
+            async def RunSpec(self, req):
+                captured["run_spec"] = (req.path, req.entry_point)
+                return SimpleNamespace(json="{}")
+
             async def PullImages(self, req):
                 captured["pull"] = (getattr(req, "spec_path", None), list(req.images))
                 return SimpleNamespace(json=json.dumps({"images": []}))
@@ -305,6 +381,9 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 )
             )
             asyncio.run(c.from_compose("docker-compose.yml", output="out/cluster.json"))
+            asyncio.run(c.run_spec(Path("out/cluster.json"), backend="local"))
+            spec = os.path.join(cwd, "out/cluster.json") if is_local else "out/cluster.json"
+            self.assertEqual(captured["run_spec"], (spec, spec))
             if is_local:
                 self.assertEqual(
                     captured["pull"],
@@ -344,22 +423,10 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
                 return await fn(_Stub())
 
-        c = self.cluster_mod.Cluster.__new__(self.cluster_mod.Cluster)
-        c.name = "demo"
-        c._mem_mib = 256
-        c._cores = 1
-        c._stop_when = "all"
-        c._max_virtual_ms = 5000
-        c._slice_us = None
-        c._seed = None
-        c._epoch = None
-        c._network = {}
-        c._links = []
-        c._faults = []
-        c._nemesis = None
-        c._packages = []
-        c._nodes = []
-        c._started = False
+        c = self.cluster_mod.Cluster(
+            "demo", dedicated=True, entry_point="demo.py", mem_mib=256, cores=1,
+            stop_when="all", max_virtual_ms=5000,
+        )
         c._grpc = _StubGrpc()
         c.add_node(
             "n1",
@@ -383,6 +450,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
 
         asyncio.run(c.explore(time_budget_ms=5000))
         asyncio.run(c.explore(branches=12, time_budget_ms=5000))
+        self.assertEqual(captured[0]["entry_point"], os.path.abspath("demo.py"))
         self.assertNotIn("branches", captured[0])
         self.assertEqual(captured[0]["time_budget_ms"], 5000)
         self.assertEqual(captured[1]["branches"], 12)

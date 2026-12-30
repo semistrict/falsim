@@ -82,6 +82,10 @@ fn tar_command() -> Command {
 
 /// An image of a directory tree, which becomes the job's root.
 pub fn from_dir(dir: &Path, out: &Path) -> Result<()> {
+    pack_directory(dir, out, &std::env::current_dir()?.join(".falsim"))
+}
+
+fn pack_directory(dir: &Path, out: &Path, store: &Path) -> Result<()> {
     if !dir.is_dir() {
         bail!("{} is not a directory", dir.display());
     }
@@ -90,7 +94,17 @@ pub fn from_dir(dir: &Path, out: &Path) -> Result<()> {
     // image to rebuild from, a symlink to a directory included, so the
     // directory goes in by its own path.
     let dir = fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
-    let status = mkfs_erofs()
+    // A project can be its own guest root. Never pack recordings or the
+    // image being written into that image. Keep this in sync with hash_tree.
+    let mut cmd = mkfs_erofs();
+    if let Ok(relative) = store.strip_prefix(&dir)
+        && !relative.as_os_str().is_empty()
+    {
+        let mut option = std::ffi::OsString::from("--exclude-path=");
+        option.push(relative);
+        cmd.arg(option);
+    }
+    let status = cmd
         .arg(out)
         .arg(&dir)
         .status()
@@ -292,6 +306,10 @@ const DIR_KEY_CONTEXT: &str = "falsum 2026-11-21 directory image key";
 /// images of the same trees, so it comes with a new images directory, as
 /// for the tarball and store path keys.
 pub fn dir_key(dir: &Path) -> Result<String> {
+    directory_key(dir, &std::env::current_dir()?.join(".falsim"))
+}
+
+fn directory_key(dir: &Path, store: &Path) -> Result<String> {
     let dir = fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
     let mut hasher = blake3::Hasher::new_derive_key(DIR_KEY_CONTEXT);
     let mut first_paths = HashMap::new();
@@ -299,7 +317,7 @@ pub fn dir_key(dir: &Path) -> Result<String> {
     // The root directory's own mode goes in the image too.
     let meta = fs::metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
     hasher.update(&meta.mode().to_le_bytes());
-    hash_tree(&dir, Path::new(""), &mut hasher, &mut first_paths)?;
+    hash_tree(&dir, Path::new(""), store, &mut hasher, &mut first_paths)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -310,6 +328,7 @@ pub fn dir_key(dir: &Path) -> Result<String> {
 fn hash_tree(
     root: &Path,
     rel: &Path,
+    store: &Path,
     hasher: &mut blake3::Hasher,
     first_paths: &mut HashMap<(u64, u64), PathBuf>,
 ) -> Result<()> {
@@ -324,6 +343,9 @@ fn hash_tree(
     for name in names {
         let rel = rel.join(&name);
         let path = root.join(&rel);
+        if path == store {
+            continue;
+        }
         let meta =
             fs::symlink_metadata(&path).with_context(|| format!("reading {}", path.display()))?;
 
@@ -334,7 +356,7 @@ fn hash_tree(
 
         let kind = meta.file_type();
         if kind.is_dir() {
-            hash_tree(root, &rel, hasher, first_paths)?;
+            hash_tree(root, &rel, store, hasher, first_paths)?;
             continue;
         }
         if kind.is_symlink() {
@@ -683,6 +705,28 @@ Size: 61  On-disk size: 61  directory
             }
         }
         fs::hard_link(root.join("bin/data"), root.join("bin/data2")).unwrap();
+    }
+
+    #[test]
+    fn project_store_stays_out_of_guest_root_and_key() {
+        let temp = std::env::temp_dir().join(format!("falsim-root-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir(&temp).unwrap();
+        let root = temp.canonicalize().unwrap();
+        let store = root.join(".falsim");
+        fs::write(root.join("input"), b"data").unwrap();
+        let key = directory_key(&root, &store).unwrap();
+        fs::create_dir(&store).unwrap();
+        let first = store.join("first.erofs");
+        let second = store.join("second.erofs");
+        pack_directory(&root, &first, &store).unwrap();
+        fs::write(store.join("recording"), b"private").unwrap();
+        pack_directory(&root, &second, &store).unwrap();
+        assert_eq!(fs::read(first).unwrap(), fs::read(second).unwrap());
+        assert_eq!(directory_key(&root, &store).unwrap(), key);
+        fs::write(root.join("input"), b"changed").unwrap();
+        assert_ne!(directory_key(&root, &store).unwrap(), key);
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

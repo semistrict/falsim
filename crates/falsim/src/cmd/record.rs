@@ -564,13 +564,18 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     let label = |seed: u64, key: u64, schedule: u64| run_label(varies, seed, key, schedule);
     let name = |seed: u64, key: u64, schedule: u64| run_name(varies, seed, key, schedule);
 
-    // The page store every other run restores its start out of, opened
-    // once, before the unperturbed run, which the first batch of other runs
-    // starts beside. The unperturbed run's keyframes are past the store's
-    // sorted segments, so a store of each run's own read the index's
-    // unsorted tail into a map of its own: 160 ms and 49 MiB a run on this
-    // project's laptop.
-    let store = Store::open(&home.store())?;
+    // All workers restore from the same entry point's committed pages.
+    let selected = run.as_deref().map(|id| Run::find(home, id)).transpose()?;
+    let scoped = if let Some(base) = &selected {
+        home.for_recording(&base.dir)?
+    } else if let Some(installable) = installable.as_deref() {
+        home.with_entry_point(Path::new(installable))?
+    } else {
+        home.with_entry_point(&image.entry_point())?
+    };
+    let home = &scoped;
+    let tree = home.entry_dir().context("run has no entry point")?;
+    let store = Store::open(&falsim_core::session_db::cluster_chunks_dir(tree))?;
 
     // A property that reads a run's files where its job exited forks the
     // run there, so each other run takes a keyframe there, which the
@@ -585,9 +590,8 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     // run is the unperturbed run, and each schedule forks it.
     let guest;
     let prepared;
-    let (base, subject, inputs, mut first_batch) = match run {
-        Some(what) => {
-            let base = Run::find(home, &what)?;
+    let (base, subject, inputs, mut first_batch) = match selected {
+        Some(base) => {
             if base.manifest.outcome.is_none() {
                 bail!("run {} has not finished", base.manifest.id);
             }
@@ -602,7 +606,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                 ));
             }
             let subject = Subject::Run {
-                run: Box::new(Run::open(&base.dir)?),
+                run: Box::new(base.reopen()?),
                 reseed: None,
             };
             (base, subject, None, None)
@@ -874,7 +878,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                         until: u64::MAX,
                     };
                     let subject = Subject::Run {
-                        run: Box::new(Run::open(&run.dir)?),
+                        run: Box::new(run.reopen()?),
                         reseed: Some(reseed.clone()),
                     };
 
@@ -1225,10 +1229,13 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
         "{} replaying {base_side_words} and {found_words}, each of which must replay exactly",
         color::stderr().prefix()
     ));
-    let replayed = replays_exactly(&[
-        (base_side_words.as_str(), &seeded[base_side].base),
-        (found_words.as_str(), found_run),
-    ]);
+    let replayed = replays_exactly(
+        home,
+        &[
+            (base_side_words.as_str(), &seeded[base_side].base),
+            (found_words.as_str(), found_run),
+        ],
+    );
     clear_status();
     replayed?;
 
@@ -1572,14 +1579,14 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
 /// recording again, naming it and saying why: another build recorded it,
 /// or it is not deterministic on this host. Either way no schedule, seed
 /// or directory order decides how it ends.
-fn replays_exactly(runs: &[(&str, &Run)]) -> Result<()> {
+fn replays_exactly(home: &Home, runs: &[(&str, &Run)]) -> Result<()> {
     let replays: Vec<_> = if cfg!(target_os = "macos") {
-        runs.iter().map(|(_, run)| run.replay()).collect()
+        runs.iter().map(|(_, run)| run.replay(home)).collect()
     } else {
         std::thread::scope(|scope| {
             let handles: Vec<_> = runs
                 .iter()
-                .map(|(_, run)| scope.spawn(move || run.replay()))
+                .map(|(_, run)| scope.spawn(move || run.replay(home)))
                 .collect();
             handles
                 .into_iter()
@@ -1968,6 +1975,7 @@ pub(crate) fn fork(home: &Home, args: ForkArgs) -> Result<ExitCode> {
         timeout,
     } = args;
     let parent = Run::find(home, &run)?;
+    let home = &home.for_recording(&parent.dir)?;
     let step = parent.check_step(step)?;
     let m = &parent.manifest;
     let schedule = schedule.unwrap_or(if seed.is_some() { 0 } else { 1 });
@@ -2439,6 +2447,16 @@ pub(crate) struct ImageArgs {
 }
 
 impl ImageArgs {
+    fn entry_point(&self) -> PathBuf {
+        self.dockerfile.clone()
+            .or_else(|| self.build_context.as_ref().map(|p| p.join("Dockerfile")))
+            .or_else(|| self.root.clone())
+            .or_else(|| self.image.as_ref().map(PathBuf::from))
+            .or_else(|| self.argv.first().map(PathBuf::from))
+            .filter(|path| path != Path::new("/"))
+            .unwrap_or_else(|| "run".into())
+    }
+
     fn has_oci_or_dockerfile(&self) -> bool {
         self.image.is_some()
             || self.dockerfile.is_some()
@@ -2567,6 +2585,12 @@ pub(super) fn run_workload(
     at_exit: Option<&dyn AtExit>,
 ) -> Result<Run> {
     refuse_unscheduled_stall_max(machine.schedule, machine.stall_max)?;
+    let entry = match workload {
+        Workload::Image { args, .. } => args.entry_point(),
+        Workload::Nix { installable, .. } => PathBuf::from(installable),
+        Workload::Described { path, .. } => path.clone(),
+    };
+    let home = &home.with_entry_point(&entry)?;
     let mut machine = machine.clone();
     let prepared = prepare(home, guest, workload, &mut machine)?;
     let announce = match report {
@@ -3095,7 +3119,9 @@ fn store_image(home: &Home, store: &Path, paths: &[PathBuf], name: &str) -> Resu
         names.push(store.to_string_lossy().into_owned());
     }
     let key = blake3::hash(names.join("\n").as_bytes()).to_hex();
-    let image = home.images().join(format!("store-{}.erofs", &key[..32]));
+    let image = home
+        .images_for_write()?
+        .join(format!("store-{}.erofs", &key[..32]));
     if image.exists() {
         return Ok(image);
     }
@@ -3504,11 +3530,15 @@ fn root_image(home: &Home, root: &Path) -> Result<(PathBuf, bool)> {
     // command under many schedules, or running it again, packs it once.
     let (path, root_kind) = if root.is_dir() {
         let key = image::dir_key(root)?;
-        let path = home.images().join(format!("dir-{}.erofs", &key[..32]));
+        let path = home
+            .images_for_write()?
+            .join(format!("dir-{}.erofs", &key[..32]));
         (path, RootKind::Dir)
     } else if root.is_file() {
         let key = image::hash_file(root)?;
-        let path = home.images().join(format!("tar-{}.erofs", &key[..32]));
+        let path = home
+            .images_for_write()?
+            .join(format!("tar-{}.erofs", &key[..32]));
         (path, RootKind::Tar)
     } else {
         bail!("{} is neither a directory nor a file", root.display());

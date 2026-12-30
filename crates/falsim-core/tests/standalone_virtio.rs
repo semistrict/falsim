@@ -187,6 +187,15 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
         )
         .expect("execute standalone virtio run");
         assert!(run.manifest.spec.virtio_devices);
+        let cluster = falsim_core::cluster::ClusterRun::find(&tmp.home, run.manifest.id.as_str())
+            .expect("command has a cluster recording");
+        assert_eq!(cluster.manifest.nodes.len(), 1);
+        assert_eq!(cluster.node_run("").unwrap().manifest, run.manifest);
+        assert_eq!(Run::find(&tmp.home, "@").unwrap().manifest, run.manifest);
+        assert!(run.dir.join("falsim.sqlite").is_file());
+        assert!(run.dir.join("chunks").is_dir());
+        assert!(!run.dir.join("manifest.json").exists());
+        assert!(!run.dir.join("trace.bin").exists());
         let rng_hex = extract_rng_hex(&run);
         (tmp, run, rng_hex)
     };
@@ -206,8 +215,11 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
     assert!(!kf_steps.is_empty(), "expected at least one keyframe");
     for step in &kf_steps {
         let kf = layers.load(*step).expect("load keyframe");
-        falsim_core::keyframes::validate_standalone_virtio(true, &kf)
-            .expect("validate standalone keyframe virtio state");
+        let devices = kf.virtio_state();
+        devices.validate().expect("valid command devices");
+        assert!(devices.fs.is_some(), "coverage uses virtio-fs");
+        assert!(devices.vsock.is_some() && devices.console.is_some() && devices.rng.is_some());
+        assert!(devices.net.is_none() && devices.gpu.is_none() && devices.blk.is_none());
     }
 
     let replayed = run_a
@@ -309,6 +321,22 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
     let garbage = falsim_core::gc::collect(&tmp_a.home, falsim_core::gc::Act::DryRun)
         .expect("gc dry-run on standalone virtio home");
     assert_eq!(garbage.unreadable_keyframes, 0);
+
+    let archive = tmp_a.dir.join("command.fls");
+    falsim_core::export::export(
+        &tmp_a.home,
+        &run_a,
+        falsim_core::export::Contents::Replayable,
+        &archive,
+    ).expect("export command");
+    let destination = TempHome::new("command-import");
+    let imported = falsim_core::export::import(&destination.home, &archive).expect("import command");
+    assert_eq!(imported.manifest.id, run_a.manifest.id);
+    assert_eq!(imported.records().unwrap(), run_a.records().unwrap());
+    let replay = imported.replay_machine(&destination.home, None, CompareMachine::Every)
+        .expect("replay imported command");
+    assert!(replay.divergence.is_none() && replay.machine.first.is_none());
+    assert_eq!(replay.machine.compared, replayed.machine.compared);
 }
 
 fn encode_b64(data: &[u8]) -> String {

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { AsyncGrpcClient } from "../dist/grpcClient.js";
 
 import {
   BranchConfig,
@@ -116,7 +117,7 @@ describe("paths & duration normalization", () => {
     const dir = makeTempDir("falsim-sel-");
     const runDir = path.join(dir, "my-run");
     fs.mkdirSync(runDir);
-    fs.writeFileSync(path.join(runDir, "cluster.json"), "{}");
+    fs.writeFileSync(path.join(runDir, "falsim.sqlite"), "");
 
     // Symbolic name with slash stays unchanged.
     assert.equal(resolveLocalClusterSelector("nightly/network", true), "nightly/network");
@@ -501,6 +502,93 @@ services:
       },
     });
     assert.ok(isDefinedWorkload(namedShorthand));
+  });
+
+  test("node selection requires a name only when ambiguous", () => {
+    const sim = new Cluster();
+    assert.throws(() => sim.node(), /specify a node/);
+    sim.addNode("db", ["true"]);
+    assert.equal(sim.node().name, "db");
+    sim.addNode("api", ["true"]);
+    assert.throws(() => sim.node(), /specify a node/);
+    assert.equal(sim.node("api").name, "api");
+  });
+
+  test("direct clusters default to the running script outside Vitest", () => {
+    assert.equal(new Cluster({ dedicated: true }).entryPoint, process.argv[1]);
+  });
+
+  test("runSpec uses the resolved spec path as the recording entry point", async (t) => {
+    const expected = path.join(process.cwd(), "suites", "cluster.json");
+    const invoke = t.mock.method(AsyncGrpcClient.prototype, "invokeJson", async () => ({}));
+    const cluster = new Cluster({ entryPoint: "runner.ts", dedicated: true });
+    await cluster.runSpec("suites/cluster.json", { backend: "local" });
+    assert.deepEqual(invoke.mock.calls[0].arguments, [
+      "RunSpec",
+      { path: expected, entry_point: expected, echo: false },
+    ]);
+  });
+
+  test("cached snapshots fork by immutable ID and export only on request", async (t) => {
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const id = "9007199254740993";
+    t.mock.method(
+      AsyncGrpcClient.prototype,
+      "invoke",
+      async (rpc: string, req: Record<string, unknown>) => {
+        calls.push([rpc, req]);
+        if (rpc === "Start") return { json: JSON.stringify({ cache_hit: false }) };
+        if (rpc === "Snapshot") return { snapshot: "ready", tree_snapshot_id: id };
+        if (rpc === "SaveSnapshot") return { path: req.path };
+        if (rpc === "StartFromSnapshot")
+          return { json: JSON.stringify({ nodes: [{ name: "api" }] }) };
+        throw new Error(`unexpected request ${rpc}`);
+      },
+    );
+    const cluster = new Cluster({ entryPoint: "suites/api.ts", dedicated: true });
+    cluster.addNode("api", ["/bin/true"]);
+    await assert.rejects(() => cluster.start({ clearSnapshotCache: true }), /requires/);
+    assert.equal(calls.length, 0);
+    const status = await cluster.start({ snapshotCacheKey: "v1", clearSnapshotCache: true });
+    assert.equal(status.cache_hit, false);
+    const params = JSON.parse(String(calls[0][1].params_json));
+    assert.equal(params.entry_point, path.join(process.cwd(), "suites", "api.ts"));
+    assert.equal(params.snapshot_cache_key, "v1");
+    assert.equal(params.clear_snapshot_cache, true);
+    const snap = await cluster.snapshot("ready", { cacheKey: "v1" });
+    assert.deepEqual(calls[1], ["Snapshot", { name: "ready", cache_key: "v1" }]);
+    const fork = await snap.fork();
+    assert.equal(fork.node().name, "api");
+    assert.equal(calls[2][0], "StartFromSnapshot");
+    assert.equal(calls[2][1].entry_point, params.entry_point);
+    assert.equal(calls[2][1].tree_snapshot_id, id);
+    assert.equal(calls[2][1].path, undefined);
+    const out = await snap.save("out.rwcsnap");
+    assert.equal(out, path.join(process.cwd(), "out.rwcsnap"));
+    assert.deepEqual(calls[3], ["SaveSnapshot", { name: "ready", path: out }]);
+  });
+
+  test("concurrent snapshot users share publication and can retry after failure", async (t) => {
+    const cluster = new Cluster({ dedicated: true });
+    let saves = 0;
+    t.mock.method(
+      AsyncGrpcClient.prototype,
+      "invoke",
+      async (rpc: string, req: Record<string, unknown>) => {
+        if (rpc === "Snapshot") return { snapshot: "ready" };
+        assert.equal(rpc, "SaveSnapshot");
+        assert.deepEqual(req, { name: "ready", persist: true });
+        saves++;
+        if (saves === 1) throw new Error("out of space");
+        return { tree_snapshot_id: "73" };
+      },
+    );
+    const snap = await cluster.snapshot("ready");
+    await assert.rejects(() => snap.persist(), /out of space/);
+    const refs = await Promise.all([snap.persist(), snap.persist()]);
+    assert.equal(saves, 2);
+    assert.equal(refs[0].treeSnapshotId, "73");
+    assert.deepEqual(refs[0], refs[1]);
   });
 
   test("Cluster.fanOut rejects invalid maxWorkers and Hotbed runSpec rejects fork options", async () => {

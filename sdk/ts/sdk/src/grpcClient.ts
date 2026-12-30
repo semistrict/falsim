@@ -43,14 +43,6 @@ type ClusterServiceClient = grpc.Client & {
   Tunnel: BidiTunnelMethod;
 } & Record<string, UnaryMethod>;
 
-function falsimHome(): string {
-  const envHome = process.env.FALSIM_HOME;
-  if (envHome) return envHome;
-  const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return path.join(xdg, "falsim");
-  return path.join(os.homedir(), ".local", "share", "falsim");
-}
-
 function releaseCacheDirs(): string[] {
   const dirs: string[] = [];
   if (process.env.FALSIM_CACHE_DIR) {
@@ -354,12 +346,12 @@ async function socketRespondsToPing(sockPath: string): Promise<boolean> {
 
 /**
  * Returns the live Unix socket path from `FALSIM_CLUSTER_SOCK` or
- * `<FALSIM_HOME>/falsim.sock`, or `null` if none is reachable.
+ * `<project>/.falsim/.staging/falsim.sock`, or `null` if none is reachable.
  */
 export async function defaultAppSocket(): Promise<string | null> {
   const envSock = process.env.FALSIM_CLUSTER_SOCK;
   if (envSock) return envSock;
-  const sock = path.join(falsimHome(), "falsim.sock");
+  const sock = path.join(process.cwd(), ".falsim", ".staging", "falsim.sock");
   if (await unixSocketConnectable(sock)) {
     return sock;
   }
@@ -372,7 +364,7 @@ export async function defaultAppSocket(): Promise<string | null> {
 export async function discoverAppSocket(): Promise<string | null> {
   const envSock = process.env.FALSIM_CLUSTER_SOCK;
   if (envSock) return envSock;
-  const sock = path.join(falsimHome(), "falsim.sock");
+  const sock = path.join(process.cwd(), ".falsim", ".staging", "falsim.sock");
   if (await socketRespondsToPing(sock)) {
     return sock;
   }

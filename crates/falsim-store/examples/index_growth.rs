@@ -1,16 +1,6 @@
-//! How the page store's index costs as it grows.
-//!
-//! Grows a store's index to `--entries` entries, a million at a time, as
-//! keyframes would, and opens the store after each million, which sorts
-//! the entries past the sorted copies into the copies as a `falsim run`
-//! or `check` opening the store would. Each open reports how long it took,
-//! how many bytes it wrote, and the most anonymous memory it held. Then
-//! it times looking up pages the store has, and pages it does not.
-//!
-//! The entries are written straight into the index file, in its format
-//! (hash, pack, offset, length), with random hashes and no packs behind
-//! them: opening and looking up read only the index, and writing real
-//! pages to reach millions of entries would take most of an hour.
+//! Measure the SQLite page index as it grows. Insert deterministic small
+//! chunks through the real pack writer. Reopen after each million entries
+//! and measure database size, time to open, peak memory and cache lookups.
 //!
 //! ```text
 //! cargo run --release -p falsim-store --example index_growth -- \
@@ -20,8 +10,7 @@
 //! `--lookups-only` times only the lookups, in a store the benchmark grew
 //! before.
 
-use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,17 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use falsim_store::{Hash, Store};
 
-/// How many entries each round adds: as many as the store reads into
-/// memory past its sorted copies before it sorts them.
 const ROUND: u64 = 1 << 20;
-
-/// How many lookups each of the two lookup timings makes.
 const LOOKUPS: u64 = 1 << 20;
-
-/// Cache files counted by the benchmark, excluding the index's generation
-/// link, which shares the log's storage.
-const SORTED: &str = "index.sorted";
-const SEGMENT: &str = "index.segment.";
 
 /// splitmix64, so every run of the benchmark writes the same hashes.
 fn mix(mut x: u64) -> u64 {
@@ -50,8 +30,8 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// The hash of entry `i`, or for `absent`, a hash no entry has.
-fn hash(i: u64, absent: bool) -> Hash {
+/// Small deterministic chunks keep the focus on index cost.
+fn sample(i: u64, absent: bool) -> [u8; 32] {
     let salt = if absent { 0x5bd1_e995_u64 } else { 0 };
     let mut out = [0u8; 32];
     for (n, chunk) in out.chunks_mut(8).enumerate() {
@@ -103,36 +83,16 @@ fn peak_anon<T>(work: impl FnOnce() -> T) -> (T, u64) {
     (out, peak.load(Ordering::Relaxed).saturating_sub(start))
 }
 
-/// The index's files besides the log: their count and size.
-fn sorted_files(dir: &Path) -> Result<(usize, u64)> {
-    let mut count = 0;
-    let mut bytes = 0;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == SORTED || name.starts_with(SEGMENT) {
-            count += 1;
-            bytes += entry.metadata()?.len();
-        }
-    }
-    Ok((count, bytes))
-}
-
 fn append(dir: &Path, from: u64, to: u64) -> Result<()> {
-    let index = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("index"))?;
-    let mut out = BufWriter::with_capacity(1 << 20, index);
-    for i in from..to {
-        out.write_all(&hash(i, false))?;
-        out.write_all(&0u32.to_le_bytes())?;
-        out.write_all(&(i * 2048).to_le_bytes())?;
-        out.write_all(&2048u32.to_le_bytes())?;
+    let mut store = Store::open(dir)?;
+    for start in (from..to).step_by(16384) {
+        let pages: Vec<_> = (start..(start + 16384).min(to))
+            .map(|i| sample(i, false))
+            .collect();
+        let slices: Vec<_> = pages.iter().map(|p| p.as_slice()).collect();
+        store.put_all(&slices)?;
     }
-    out.flush()?;
-    Ok(())
+    store.sync()
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -152,16 +112,14 @@ fn main() -> Result<()> {
             other => bail!("unknown argument {other}"),
         }
     }
+    if entries == 0 {
+        bail!("--entries must be positive");
+    }
     if lookups_only {
         return lookups(&dir, entries);
     }
-    if dir.exists() {
-        fs::remove_dir_all(&dir)?;
-    }
-    fs::create_dir_all(dir.join("packs"))?;
-    fs::write(dir.join("format"), "1\n")?;
-
-    println!("entries   open_ms  written_MiB  peak_anon_MiB  files  files_MiB");
+    fs::create_dir(&dir).context("choose a new directory for the index growth run")?;
+    println!("entries   open_ms  written_MiB  peak_anon_MiB  sqlite_MiB");
     let mut total_ms = 0.0;
     let mut total_written = 0;
     let mut worst_peak = 0;
@@ -177,9 +135,9 @@ fn main() -> Result<()> {
         let ms = start.elapsed().as_secs_f64() * 1e3;
         drop(store?);
         let wrote = written()? - before;
-        let (files, bytes) = sorted_files(&dir)?;
+        let bytes = fs::metadata(dir.join(falsim_store::DATABASE))?.len();
         println!(
-            "{at:>9} {ms:>9.1} {:>12.1} {:>14.1} {files:>6} {:>10.1}",
+            "{at:>9} {ms:>9.1} {:>12.1} {:>14.1} {:>10.1}",
             mib(wrote),
             mib(peak),
             mib(bytes)
@@ -202,15 +160,15 @@ fn main() -> Result<()> {
 /// entries, with its files in the page cache from the rounds before.
 fn lookups(dir: &Path, entries: u64) -> Result<()> {
     let store = Store::open(dir)?;
-    let present = |n: u64| hash(mix(n) % entries, false);
+    let present = |n: u64| Store::hash(&sample(mix(n) % entries, false));
     for (name, of) in [
         ("present", &present as &dyn Fn(u64) -> Hash),
-        ("absent", &|n| hash(n, true)),
+        ("absent", &|n| Store::hash(&sample(n, true))),
     ] {
         let start = Instant::now();
         let mut found = 0u64;
         for n in 0..LOOKUPS {
-            found += u64::from(store.contains(&of(n)));
+            found += u64::from(store.cached(&of(n)));
         }
         let ns = start.elapsed().as_nanos() as f64 / LOOKUPS as f64;
         println!("lookup {name}: {ns:.0} ns each, {found} of {LOOKUPS} found");

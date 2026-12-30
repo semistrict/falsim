@@ -8,9 +8,7 @@ import {
   GitCompare,
   History,
   RefreshCw,
-  RotateCcw,
   Search,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -19,16 +17,12 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { FieldLabel, Input, Select } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatMs, formatNs, formatTimestamp, shortHash } from "@/lib/utils";
-import type { ClusterManifest, StandaloneRunEntry } from "@/lib/types";
+import type { ClusterManifest } from "@/lib/types";
 import {
   blameFileFn,
   diffRunsFn,
   listClustersFn,
-  listStandaloneRunsFn,
   removeClustersFn,
-  replayStandaloneRunFn,
-  resolveClusterNodeDirFn,
-  showStandaloneRunFn,
 } from "@/server/functions";
 
 export const Route = createFileRoute("/forensics/")({
@@ -45,7 +39,6 @@ function colorizeDiffLine(line: string): string {
 
 function ForensicsIndexPage() {
   const [clusters, setClusters] = React.useState<ClusterManifest[]>([]);
-  const [standaloneRuns, setStandaloneRuns] = React.useState<StandaloneRunEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -54,8 +47,7 @@ function ForensicsIndexPage() {
   const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
   const [removing, setRemoving] = React.useState(false);
 
-  const [standaloneOutput, setStandaloneOutput] = React.useState<string | null>(null);
-  const [standaloneBusy, setStandaloneBusy] = React.useState(false);
+  const [sizeFilter, setSizeFilter] = React.useState("all");
 
   const [activeTab, setActiveTab] = React.useState("clusters");
   const [copiedDiff, setCopiedDiff] = React.useState(false);
@@ -76,12 +68,8 @@ function ForensicsIndexPage() {
     setLoading(true);
     setError(null);
     try {
-      const [cl, sr] = await Promise.all([
-        listClustersFn(),
-        listStandaloneRunsFn().catch(() => [] as StandaloneRunEntry[]),
-      ]);
+      const cl = await listClustersFn();
       setClusters(cl);
-      setStandaloneRuns(sr);
       if (cl.length > 0 && !diffClusterLeft) {
         setDiffClusterLeft(cl[0]!.id);
         setDiffNodeLeft(cl[0]!.nodes[0]?.name ?? "");
@@ -101,6 +89,8 @@ function ForensicsIndexPage() {
   }, [refresh]);
 
   const filteredClusters = clusters.filter((c) => {
+    if (sizeFilter === "one" && c.nodes.length !== 1) return false;
+    if (sizeFilter === "many" && c.nodes.length < 2) return false;
     if (verdictFilter !== "all" && c.verdict?.state !== verdictFilter) return false;
     if (query.trim()) {
       const q = query.trim().toLowerCase();
@@ -131,20 +121,18 @@ function ForensicsIndexPage() {
     }
   };
 
-  const handleFillNodePaths = async (
+  const selectClusterNodes = (
     leftCid = diffClusterLeft,
     leftNode = diffNodeLeft,
     rightCid = diffClusterRight,
     rightNode = diffNodeRight,
   ) => {
     if (!leftCid || !leftNode || !rightCid || !rightNode) return null;
-    const [l, r] = await Promise.all([
-      resolveClusterNodeDirFn({ data: { cluster: leftCid, node: leftNode } }),
-      resolveClusterNodeDirFn({ data: { cluster: rightCid, node: rightNode } }),
-    ]);
-    setDiffLeft(l.nodeDir);
-    setDiffRight(r.nodeDir);
-    return { leftDir: l.nodeDir, rightDir: r.nodeDir };
+    const left = `${leftCid}:${leftNode}`;
+    const right = `${rightCid}:${rightNode}`;
+    setDiffLeft(left);
+    setDiffRight(right);
+    return { left, right };
   };
 
   const handleRunDiffOrBlame = async (leftOverride?: string, rightOverride?: string) => {
@@ -198,9 +186,9 @@ function ForensicsIndexPage() {
     setDiffClusterRight(rightC.id);
     setDiffNodeRight(rightNode);
     setActiveTab("diff");
-    const resolved = await handleFillNodePaths(leftC.id, commonNode, rightC.id, rightNode);
+    const resolved = selectClusterNodes(leftC.id, commonNode, rightC.id, rightNode);
     if (resolved) {
-      await handleRunDiffOrBlame(resolved.leftDir, resolved.rightDir);
+      await handleRunDiffOrBlame(resolved.left, resolved.right);
     }
   };
 
@@ -215,7 +203,7 @@ function ForensicsIndexPage() {
             Time-Travel Forensics &amp; Verification
           </h1>
           <p className="mt-1 font-mono text-xs text-muted-foreground">
-            Inspect recorded clusters and standalone runs, verify bit-for-bit replay, trace faults, capture PCAPs, fork timelines, diff, and blame.
+            Inspect recordings, verify replay, trace faults, capture packets, and compare branches.
           </p>
         </div>
         <Button
@@ -242,10 +230,6 @@ function ForensicsIndexPage() {
             <History className="h-3.5 w-3.5" />
             Recorded Clusters ({clusters.length})
           </TabsTrigger>
-          <TabsTrigger value="standalone">
-            <Terminal className="h-3.5 w-3.5" />
-            Standalone Runs ({standaloneRuns.length})
-          </TabsTrigger>
           <TabsTrigger value="diff">
             <GitCompare className="h-3.5 w-3.5" />
             Diff &amp; Blame
@@ -265,6 +249,16 @@ function ForensicsIndexPage() {
                   onChange={(e) => setQuery(e.target.value)}
                 />
               </div>
+              <Select
+                aria-label="Node count"
+                className="w-36"
+                value={sizeFilter}
+                onChange={(e) => setSizeFilter(e.target.value)}
+              >
+                <option value="all">all sizes</option>
+                <option value="one">single node</option>
+                <option value="many">multiple nodes</option>
+              </Select>
               <Select
                 className="w-36"
                 value={verdictFilter}
@@ -421,94 +415,6 @@ function ForensicsIndexPage() {
           </Card>
         </TabsContent>
 
-        {/* Standalone Runs */}
-        <TabsContent value="standalone" className="space-y-3">
-          <Card>
-            <CardContent className="p-0 overflow-auto">
-              {standaloneRuns.length === 0 ? (
-                <div className="p-8 text-center font-mono text-xs text-muted-foreground">
-                  No standalone single-VM runs in the local store.
-                </div>
-              ) : (
-                <table className="w-full text-left font-mono text-[11px]">
-                  <thead className="border-b border-border bg-[#0e1118] text-[10px] uppercase text-muted-foreground">
-                    <tr>
-                      <th className="px-3 py-2.5">ID</th>
-                      <th className="px-3 py-2.5">Name</th>
-                      <th className="px-3 py-2.5">Status</th>
-                      <th className="px-3 py-2.5 text-right">Steps</th>
-                      <th className="px-3 py-2.5 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/60">
-                    {standaloneRuns.map((r) => (
-                      <tr key={r.id} className="hover:bg-secondary/40">
-                        <td className="px-3 py-2">{shortHash(r.id, 16)}</td>
-                        <td className="px-3 py-2 font-semibold text-foreground">{r.name}</td>
-                        <td className="px-3 py-2">
-                          <Badge variant={r.status === "passed" ? "pass" : "warn"}>
-                            {String(r.status ?? r.ending ?? "-")}
-                          </Badge>
-                        </td>
-                        <td className="px-3 py-2 text-right tabular-nums">{r.steps ?? "-"}</td>
-                        <td className="px-3 py-2 text-right space-x-1.5">
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={standaloneBusy}
-                            onClick={async () => {
-                              setStandaloneBusy(true);
-                              try {
-                                const res = await showStandaloneRunFn({ data: { runId: r.id } });
-                                setStandaloneOutput(JSON.stringify(res, null, 2));
-                              } catch (err) {
-                                setStandaloneOutput(String(err));
-                              } finally {
-                                setStandaloneBusy(false);
-                              }
-                            }}
-                          >
-                            Show
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            disabled={standaloneBusy}
-                            onClick={async () => {
-                              setStandaloneBusy(true);
-                              try {
-                                const res = await replayStandaloneRunFn({
-                                  data: { runId: r.id, machine: "every" },
-                                });
-                                setStandaloneOutput(
-                                  `${res.identical ? "IDENTICAL" : "DIVERGED"} (exit ${res.code})\n\n${res.output}`,
-                                );
-                              } catch (err) {
-                                setStandaloneOutput(String(err));
-                              } finally {
-                                setStandaloneBusy(false);
-                              }
-                            }}
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                            Replay
-                          </Button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </CardContent>
-          </Card>
-
-          {standaloneOutput ? (
-            <pre className="max-h-72 overflow-auto rounded-md border border-border bg-[#08090d] p-3 font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
-              {standaloneOutput}
-            </pre>
-          ) : null}
-        </TabsContent>
-
         {/* Diff & Blame */}
         <TabsContent value="diff" className="space-y-4">
           <Card>
@@ -524,7 +430,7 @@ function ForensicsIndexPage() {
                 <div className="rounded-md border border-border bg-[#0b0d13] p-3.5 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                      Quick-pick Cluster Node Directories
+                      Quick-pick Cluster Nodes
                     </span>
                     <div className="flex items-center gap-2">
                       <Button
@@ -542,8 +448,8 @@ function ForensicsIndexPage() {
                         <ArrowLeftRight className="h-3 w-3" />
                         Swap
                       </Button>
-                      <Button size="xs" variant="secondary" onClick={() => void handleFillNodePaths()}>
-                        Fill Node Paths
+                      <Button size="xs" variant="secondary" onClick={() => selectClusterNodes()}>
+                        Use Selected Nodes
                       </Button>
                     </div>
                   </div>
@@ -621,19 +527,19 @@ function ForensicsIndexPage() {
 
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <div>
-                  <FieldLabel>Left Run ID or Node Directory</FieldLabel>
+                  <FieldLabel>Left Run ID or Cluster Node</FieldLabel>
                   <Input
                     value={diffLeft}
                     onChange={(e) => setDiffLeft(e.target.value)}
-                    placeholder="run id or /path/to/clusters/<id>/nodes/<node>"
+                    placeholder="run id or <cluster-id>:<node>"
                   />
                 </div>
                 <div>
-                  <FieldLabel>Right Run ID or Node Directory</FieldLabel>
+                  <FieldLabel>Right Run ID or Cluster Node</FieldLabel>
                   <Input
                     value={diffRight}
                     onChange={(e) => setDiffRight(e.target.value)}
-                    placeholder="run id or /path/to/clusters/<id>/nodes/<node>"
+                    placeholder="run id or <cluster-id>:<node>"
                   />
                 </div>
               </div>
@@ -667,9 +573,8 @@ function ForensicsIndexPage() {
                   size="sm"
                   onClick={() => {
                     if (!diffLeft.trim() || !diffRight.trim()) {
-                      void handleFillNodePaths().then((res) => {
-                        if (res) void handleRunDiffOrBlame(res.leftDir, res.rightDir);
-                      });
+                      const selection = selectClusterNodes();
+                      if (selection) void handleRunDiffOrBlame(selection.left, selection.right);
                     } else {
                       void handleRunDiffOrBlame();
                     }

@@ -2,13 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type {
-  DiskBreakdown,
   DoctorFinding,
   OciCachedImage,
-  StandaloneRunEntry,
   WorkspaceSpecEntry,
 } from "@/lib/types";
-import { buildFalsimEnv, dirSizeBytes, getFalsimPaths, isPathWithin } from "./falsim-env";
+import imageQuery from "./oci-cache.sql?raw";
+import { buildFalsimEnv, getFalsimPaths, isPathWithin } from "./falsim-env";
 
 export interface CliResult {
   code: number;
@@ -77,120 +76,47 @@ export async function runDoctor(): Promise<{
   return { version, findings, canRecord };
 }
 
-export function computeDiskBreakdown(): DiskBreakdown {
-  const paths = getFalsimPaths();
-  const home = paths.falsimHome;
-  const runsBytes = dirSizeBytes(path.join(home, "runs"));
-  const clustersBytes = dirSizeBytes(path.join(home, "clusters"));
-  const imagesBytes = dirSizeBytes(path.join(home, "images"));
-  const storeBytes = dirSizeBytes(path.join(home, "store"));
-  const warmRootsBytes = dirSizeBytes(path.join(home, "cache", "warm-roots"));
-  const ociCacheBytes = dirSizeBytes(path.join(home, "cache", "oci"));
-  const totalBytes = runsBytes + clustersBytes + imagesBytes + storeBytes + warmRootsBytes + ociCacheBytes;
-
-  return {
-    homePath: home,
-    runsBytes,
-    clustersBytes,
-    imagesBytes,
-    storeBytes,
-    warmRootsBytes,
-    ociCacheBytes,
-    totalBytes,
-  };
-}
-
 export function listOciCache(): OciCachedImage[] {
-  const paths = getFalsimPaths();
-  const ociDir = path.join(paths.falsimHome, "cache", "oci");
-  if (!fs.existsSync(ociDir)) return [];
+  const { falsimHome } = getFalsimPaths();
+  const catalog = path.join(falsimHome, "falsim.sqlite");
+  if (!fs.existsSync(catalog)) return [];
 
-  const images: OciCachedImage[] = [];
-  const walk = (dir: string) => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
+  // Older Node installations can still run the UI without the image browser.
+  const sqlite = process.getBuiltinModule?.("node:sqlite");
+  if (!sqlite) return [];
+  const db = new sqlite.DatabaseSync(catalog, { readOnly: true });
+  try {
+    const images: OciCachedImage[] = [];
+    for (const row of db.prepare(imageQuery).all()) {
+      const digest = String(row.erofs_digest);
+      if (!/^sha256:[0-9a-f]{64}$/.test(digest)) continue;
+      const erofsPath = path.join(falsimHome, "blobs", "sha256", digest.slice(7));
+      if (!fs.existsSync(erofsPath)) continue;
+      const cfg = JSON.parse(String(row.runtime_json)) as Record<string, unknown>;
+      images.push({
+        reference: String(row.name ?? row.source_digest),
+        digest: String(row.source_digest),
+        platform: `linux/${String(row.arch)}`,
+        erofsPath,
+        erofsBytes: Number(row.byte_len),
+        entrypoint: Array.isArray(cfg.entrypoint) ? cfg.entrypoint.map(String) : [],
+        cmd: Array.isArray(cfg.cmd) ? cfg.cmd.map(String) : [],
+        env: Array.isArray(cfg.env) ? cfg.env.map(String) : [],
+        workingDir: cfg.working_dir ? String(cfg.working_dir) : null,
+        user: cfg.user ? String(cfg.user) : null,
+        cachedAt: new Date(Number(row.last_access) * 1000).toISOString(),
+      });
     }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile() && entry.name.endsWith(".json")) {
-        try {
-          const raw = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
-          const erofsPath = String(raw.erofs_path ?? raw.image_path ?? raw.path ?? "");
-          if (!erofsPath && !raw.digest && !raw.reference) continue;
-          let erofsBytes = 0;
-          if (erofsPath && fs.existsSync(erofsPath)) {
-            erofsBytes = fs.statSync(erofsPath).size;
-          }
-          const cfg = (raw.config ?? raw) as Record<string, unknown>;
-          const st = fs.statSync(full);
-          images.push({
-            reference: String(raw.reference ?? raw.ref ?? entry.name.replace(/\.json$/, "")),
-            digest: String(raw.digest ?? raw.manifest_digest ?? raw.config_digest ?? "-"),
-            platform: String(raw.platform ?? raw.arch ?? `${process.arch}/linux`),
-            erofsPath,
-            erofsBytes,
-            entrypoint: Array.isArray(cfg.entrypoint) ? cfg.entrypoint.map(String) : [],
-            cmd: Array.isArray(cfg.cmd) ? cfg.cmd.map(String) : [],
-            env: Array.isArray(cfg.env) ? cfg.env.map(String) : [],
-            workingDir: cfg.working_dir ? String(cfg.working_dir) : null,
-            user: cfg.user ? String(cfg.user) : null,
-            cachedAt: st.mtime.toISOString(),
-          });
-        } catch {
-          // Skip non-metadata JSON files.
-        }
-      }
-    }
-  };
-  walk(ociDir);
-  return images;
+    return images;
+  } finally {
+    db.close();
+  }
 }
 
 export async function runGc(): Promise<{ ok: boolean; output: string }> {
   const res = await runFalsimCli(["gc"], 60_000);
   const output = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n") || "GC completed.";
   return { ok: res.code === 0, output };
-}
-
-export async function listStandaloneRuns(): Promise<StandaloneRunEntry[]> {
-  const res = await runFalsimCli(["ls", "--json"], 20_000);
-  if (res.code !== 0) return [];
-  const runs: StandaloneRunEntry[] = [];
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      runs.push(JSON.parse(trimmed) as StandaloneRunEntry);
-    } catch {
-      // Ignore malformed line.
-    }
-  }
-  return runs;
-}
-
-export async function showStandaloneRun(runId: string): Promise<Record<string, unknown>> {
-  const res = await runFalsimCli(["show", runId, "--json"], 20_000);
-  if (res.code !== 0) {
-    throw new Error(res.stderr.trim() || `falsim show failed with code ${res.code}`);
-  }
-  return JSON.parse(res.stdout) as Record<string, unknown>;
-}
-
-export async function replayStandaloneRun(
-  runId: string,
-  machine: "every" | "last" | "none" = "every",
-): Promise<{ identical: boolean; output: string; code: number }> {
-  const res = await runFalsimCli(["replay", runId, "--machine", machine], 180_000);
-  return {
-    identical: res.code === 0,
-    output: [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n"),
-    code: res.code,
-  };
 }
 
 export async function diffRuns(params: {
@@ -258,7 +184,7 @@ export function listWorkspaceSpecs(): WorkspaceSpecEntry[] {
     }
   }
 
-  // 2. Saved specs in $FALSIM_HOME/ui-specs/ (ignore any legacy ephemeral files)
+  // 2. Saved specs in the project (ignore any legacy ephemeral files)
   if (fs.existsSync(paths.uiSpecsDir)) {
     for (const file of fs.readdirSync(paths.uiSpecsDir).sort()) {
       if (

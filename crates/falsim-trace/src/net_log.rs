@@ -323,6 +323,22 @@ fn get_string(slice: &mut &[u8]) -> io::Result<String> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Encodes a single standalone [`NetEvent`] (with `prev_ns = 0`) for row-level
+/// storage in SQLite.
+pub fn encode_single_event(ev: &NetEvent) -> Vec<u8> {
+    let mut prev_ns = 0u64;
+    let mut out = Vec::new();
+    encode_event_body(ev, &mut prev_ns, &mut out);
+    out
+}
+
+/// Decodes a single standalone [`NetEvent`] produced by [`encode_single_event`],
+/// rejecting trailing bytes fail-closed.
+pub fn decode_single_event(bytes: &[u8]) -> io::Result<NetEvent> {
+    let mut prev_ns = 0u64;
+    decode_event_body(bytes, &mut prev_ns)
+}
+
 fn encode_event_body(ev: &NetEvent, prev_ns: &mut u64, out: &mut Vec<u8>) {
     out.clear();
     let ns = ev.ns();

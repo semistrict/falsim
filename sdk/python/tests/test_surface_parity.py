@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from google.protobuf.descriptor import FieldDescriptor
+from google.protobuf.descriptor_pb2 import FileDescriptorProto
 
 from falsim import BranchConfig, Cluster, ClusterError, DiskFaults, Nemesis, ebpf, types as falsim_types
 from falsim._proto import cluster_grpc, cluster_pb2
@@ -95,6 +96,12 @@ class ProtoField:
     label: str  # "singular", "optional", "repeated", "map"
 
 
+@dataclass(frozen=True)
+class ProtoMessage:
+    fields: list[ProtoField]
+    reserved_numbers: list[int]
+
+
 def _strip_proto_comments(proto_text: str) -> str:
     text = re.sub(r"/\*.*?\*/", "", proto_text, flags=re.DOTALL)
     return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
@@ -127,12 +134,12 @@ def _parse_proto_rpcs(proto_text: str) -> dict[str, ProtoRpc]:
     return rpcs
 
 
-def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
+def _parse_proto_messages(proto_text: str) -> dict[str, ProtoMessage]:
     """Parses all top-level proto3 messages fail-closed (including single-line
     bodies and field options `[...]`; raises AssertionError on unparsed
     constructs such as `oneof` or nested blocks so nothing is silently dropped)."""
     clean = _strip_proto_comments(proto_text)
-    messages: dict[str, list[ProtoField]] = {}
+    messages: dict[str, ProtoMessage] = {}
     for m in re.finditer(r"\bmessage\s+(\w+)\s*\{", clean):
         msg_name = m.group(1)
         start = m.end()
@@ -151,9 +158,14 @@ def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
                 "that must be explicitly handled by the parity descriptor checker"
             )
         fields: list[ProtoField] = []
+        reserved_numbers: list[int] = []
         for stmt in body.split(";"):
             stmt = stmt.strip()
             if not stmt:
+                continue
+            # Retired field numbers stay in the descriptor, outside the SDK request fields.
+            if reserved := re.fullmatch(r"reserved\s+(\d+(?:\s*,\s*\d+)*)", stmt):
+                reserved_numbers.extend(int(n) for n in reserved.group(1).split(","))
                 continue
             # Allow trailing proto3 field options `[key = value, ...]`.
             map_m = re.match(
@@ -188,7 +200,7 @@ def _parse_proto_messages(proto_text: str) -> dict[str, list[ProtoField]]:
                 f"message {msg_name} has unparsed proto declaration {stmt!r}; "
                 "update the parity parser rather than silently skipping it"
             )
-        messages[msg_name] = fields
+        messages[msg_name] = ProtoMessage(fields=fields, reserved_numbers=reserved_numbers)
     return messages
 
 
@@ -354,7 +366,16 @@ class SurfaceParityTests(unittest.TestCase):
             set(pb2_messages.keys()),
             "cluster.proto messages and cluster_pb2.py drifted; regenerate _proto",
         )
-        for msg_name, expected_fields in proto_messages.items():
+        descriptor = FileDescriptorProto.FromString(cluster_pb2.DESCRIPTOR.serialized_pb)
+        by_name = {msg.name: msg for msg in descriptor.message_type}
+        for msg_name, expected in proto_messages.items():
+            # Protobuf stores reservations as half-open ranges.
+            self.assertEqual(
+                sorted((n, n + 1) for n in expected.reserved_numbers),
+                sorted((r.start, r.end) for r in by_name[msg_name].reserved_range),
+                f"{msg_name} reserved field numbers drifted; regenerate _proto",
+            )
+            expected_fields = expected.fields
             desc = pb2_messages[msg_name]
             actual_fields = {f.name: f for f in desc.fields}
             self.assertEqual(
@@ -408,12 +429,15 @@ class SurfaceParityTests(unittest.TestCase):
 
     def test_proto_parser_handles_inline_fields_options_and_rejects_oneof(self) -> None:
         parsed = _parse_proto_messages(
-            "message InlineReq { string forgotten = 1 [deprecated = true]; }"
+            "message InlineReq { reserved 2, 5; string forgotten = 1 [deprecated = true]; }"
         )
         self.assertEqual(
-            parsed["InlineReq"],
+            parsed["InlineReq"].fields,
             [ProtoField(name="forgotten", number=1, proto_type="string", label="singular")],
         )
+        self.assertEqual(parsed["InlineReq"].reserved_numbers, [2, 5])
+        with self.assertRaises(AssertionError):
+            _parse_proto_messages("message Invalid { reserved 2 unexpected; }")
         with self.assertRaises(AssertionError):
             _parse_proto_messages(
                 "message WithOneof { oneof kind { string extra = 1; } }"
@@ -475,7 +499,7 @@ class SurfaceParityTests(unittest.TestCase):
         missing: list[str] = []
         for msg_name in sorted(request_types):
             seen = wired_fields.get(msg_name, set())
-            for field in messages.get(msg_name, []):
+            for field in messages[msg_name].fields:
                 if (msg_name, field.name) in EXEMPT_REQUEST_FIELDS:
                     continue
                 if field.name not in seen:

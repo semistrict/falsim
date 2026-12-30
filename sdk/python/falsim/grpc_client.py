@@ -22,16 +22,6 @@ from .types import ClusterError
 T = TypeVar("T")
 
 
-def _falsim_home() -> Path:
-    env_home = os.environ.get("FALSIM_HOME")
-    if env_home:
-        return Path(env_home)
-    xdg = os.environ.get("XDG_DATA_HOME")
-    if xdg:
-        return Path(xdg) / "falsim"
-    return Path.home() / ".local" / "share" / "falsim"
-
-
 def find_falsim_bin(explicit: Optional[str] = None) -> str:
     """Locates the ``falsim`` CLI binary.
 
@@ -106,13 +96,13 @@ async def _falsim_socket_responds_to_ping(path: Path) -> bool:
 
 def default_app_socket() -> Optional[str]:
     """Returns the live Unix domain socket exposed by a running ``falsim cluster
-    serve`` daemon (``FALSIM_CLUSTER_SOCK``, or ``<FALSIM_HOME>/falsim.sock``
+    serve`` daemon (``FALSIM_CLUSTER_SOCK``, or ``<project>/.falsim/.staging/falsim.sock``
     owned by a Falsim server), or ``None`` if no live Falsim socket is found."""
     env_sock = os.environ.get("FALSIM_CLUSTER_SOCK")
     if env_sock:
         return env_sock
 
-    default_sock = _falsim_home() / "falsim.sock"
+    default_sock = Path.cwd() / ".falsim" / ".staging" / "falsim.sock"
     if _lock_held_by_falsim(default_sock) and _unix_socket_live(default_sock):
         return str(default_sock)
     return None
@@ -125,7 +115,7 @@ async def discover_app_socket() -> Optional[str]:
     if env_sock:
         return env_sock
 
-    default_sock = _falsim_home() / "falsim.sock"
+    default_sock = Path.cwd() / ".falsim" / ".staging" / "falsim.sock"
     if await _falsim_socket_responds_to_ping(default_sock):
         return str(default_sock)
     return None

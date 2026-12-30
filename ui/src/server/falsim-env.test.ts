@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
-import { buildFalsimEnv, getFalsimPaths } from "./falsim-env.ts";
+import { buildFalsimEnv, computeDiskBreakdown, getFalsimPaths } from "./falsim-env.ts";
 
 const ENV_KEYS = [
   "FALSIM_BIN",
@@ -90,10 +90,28 @@ test("packaged mode resolves assets, release guest, and bundled tools outside a 
   const paths = getFalsimPaths();
   assert.equal(paths.repoRoot, fs.realpathSync(workdir));
   assert.equal(paths.protoPath, protoFile);
+  assert.equal(paths.storesDir, path.join(workdir, ".falsim"));
+  assert.equal(paths.uiInfoPath, path.join(paths.storesDir, ".staging", "ui.json"));
+  assert.ok(paths.uiSpecsDir.startsWith(paths.storesDir + path.sep));
+  assert.ok(paths.uiTmpDir.startsWith(paths.storesDir + path.sep));
+  assert.equal(fs.existsSync(homeDir), false);
   assert.equal(paths.presetsDir, path.join(assetsDir, "presets"));
   assert.equal(paths.falsimBin, falsimBin);
   assert.equal(paths.kernelPath, kernelFile);
   assert.equal(paths.initrdPath, initrdFile);
+
+  const store = path.join(paths.storesDir, "app.ts-acbd");
+  fs.mkdirSync(path.join(store, "chunks"), { recursive: true });
+  fs.writeFileSync(path.join(store, "falsim.sqlite"), "recording");
+  fs.writeFileSync(path.join(store, "chunks", "1.pack"), "pages");
+  fs.mkdirSync(path.join(homeDir, "blobs", "sha256"), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, "blobs", "sha256", "1234"), "whole image");
+  fs.writeFileSync(path.join(homeDir, "falsim.sqlite"), "catalog");
+  const disk = computeDiskBreakdown(paths);
+  assert.ok(disk.clustersBytes > 0 && disk.storeBytes > 0);
+  assert.ok(disk.imagesBytes > 0 && disk.ociCacheBytes > 0);
+  assert.equal(disk.stagingBytes, 0);
+  assert.equal(disk.totalBytes, disk.clustersBytes + disk.storeBytes + disk.imagesBytes + disk.ociCacheBytes);
 
   const env = buildFalsimEnv(paths);
   const toolsDir = path.join(releaseDir, "libexec", "falsim-tools");

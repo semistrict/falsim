@@ -813,7 +813,7 @@ enum WorkerOp {
     ExportPcap(ExportPcapRequest),
     ExportVideo(ExportVideoRequest),
     ExportFrames(ExportFramesRequest),
-    LastFinishedDir,
+    LastRecording,
 }
 
 enum WorkerResp {
@@ -835,7 +835,7 @@ enum WorkerResp {
     SaveSnapshot(SaveSnapshotResponse),
     Checkpoint(CheckpointResponse),
     Falsim(RewindResponse),
-    LastFinishedDir(Option<PathBuf>),
+    LastRecording(Option<(PathBuf, String)>),
 }
 
 struct WorkerTask {
@@ -851,15 +851,10 @@ fn spawn_session_worker(
         .name("falsim-cluster-session".into())
         .spawn(move || {
             let mut session: Option<ClusterSession> = None;
-            let mut last_finished_dir: Option<PathBuf> = None;
+            let mut last_recording: Option<(PathBuf, String)> = None;
             while let Ok(task) = rx.recv() {
                 let is_shutdown = matches!(task.op, WorkerOp::Shutdown);
-                let res = handle_worker_op(
-                    task.op,
-                    &mut session,
-                    &mut last_finished_dir,
-                    &defaults,
-                );
+                let res = handle_worker_op(task.op, &mut session, &mut last_recording, &defaults);
                 let _ = task.reply.send(res);
                 if is_shutdown {
                     break;
@@ -873,6 +868,10 @@ fn spawn_session_worker(
 
 #[derive(Deserialize)]
 struct StartParams {
+    entry_point: Option<PathBuf>,
+    snapshot_cache_key: Option<String>,
+    #[serde(default)]
+    clear_snapshot_cache: bool,
     #[serde(default = "default_cluster_name")]
     name: String,
     seed: Option<u64>,
@@ -976,6 +975,7 @@ fn default_explore_sample_ms() -> u64 {
 
 #[derive(Deserialize)]
 struct ExploreParams {
+    entry_point: Option<PathBuf>,
     spec_path: Option<PathBuf>,
     #[serde(default = "default_cluster_name")]
     name: String,
@@ -1174,12 +1174,18 @@ fn start_params_into_spec(
     (spec, meta)
 }
 
+fn entry_home(defaults: &ServeDefaults, entry: Option<PathBuf>) -> Result<Home> {
+    let entry = resolve_path(entry.unwrap_or_else(|| "interactive".into()), defaults);
+    defaults.home.with_entry_point(&entry)
+}
+
 fn start_session_from_params(
-    params_json: &str,
+    mut parsed: StartParams,
     defaults: &ServeDefaults,
+    home: Home,
 ) -> Result<ClusterSession> {
-    let parsed: StartParams =
-        serde_json::from_str(params_json).context("invalid params_json for Start")?;
+    let cache_key = parsed.snapshot_cache_key.take();
+    let clear = parsed.clear_snapshot_cache;
     let (spec, p) = start_params_into_spec(parsed, defaults);
 
     let seed = env_u64("FALSIM_SEED").or(p.seed).unwrap_or(0);
@@ -1221,13 +1227,37 @@ fn start_session_from_params(
         sched_fuzz_ppm: None,
     };
 
-    ClusterSession::start(
-        defaults.home.clone(),
-        &defaults.guest,
-        &spec,
-        &defaults.workdir,
-        &opts,
-    )
+    if clear && cache_key.is_none() {
+        bail!("clear_snapshot_cache requires snapshot_cache_key");
+    }
+    if let Some(key) = cache_key {
+        if key.is_empty() {
+            bail!("empty snapshot cache key");
+        }
+        let dir = home.entry_dir().context("missing entry point")?.to_owned();
+        let _lease = crate::cluster_session::entry_lease(&home, &dir)?;
+        let path = crate::session_db::cluster_db_path(&dir);
+        if path.try_exists()? {
+            let mut db = crate::session_db::SessionDb::open_readwrite(&path)?;
+            if clear {
+                db.clear_cache("setup", &key)?;
+            } else if let Some((id, _)) = db.cached_snapshot("setup", &key)?
+                && let Some(saved) =
+                    crate::cluster_session::decode_cached_tree_snapshot(&mut db, id)?
+            {
+                return ClusterSession::start_from_tree_snapshot(
+                    home,
+                    dir,
+                    id,
+                    &saved,
+                    Some(spec.name),
+                    opts.keyframes,
+                    opts.echo,
+                );
+            }
+        }
+    }
+    ClusterSession::start(home, &defaults.guest, &spec, &defaults.workdir, &opts)
 }
 
 struct StartParamsMeta {
@@ -1407,25 +1437,32 @@ pub(crate) fn decode_explore_params_spec(
 fn handle_worker_op(
     op: WorkerOp,
     session: &mut Option<ClusterSession>,
-    last_finished_dir: &mut Option<PathBuf>,
+    last_recording: &mut Option<(PathBuf, String)>,
     defaults: &ServeDefaults,
 ) -> Result<WorkerResp> {
     match op {
         WorkerOp::Shutdown => {
             *session = None;
-            *last_finished_dir = None;
+            *last_recording = None;
             Ok(WorkerResp::Empty)
         }
-        WorkerOp::LastFinishedDir => Ok(WorkerResp::LastFinishedDir(last_finished_dir.clone())),
+        WorkerOp::LastRecording => Ok(WorkerResp::LastRecording(last_recording.clone())),
         WorkerOp::Start(req) => {
             if session.is_some() {
                 bail!(
                     "a cluster session is already active on this server; call Finish before starting another cluster, or connect to a dedicated server"
                 );
             }
-            *last_finished_dir = None;
-            let s = start_session_from_params(&req.params_json, defaults)?;
-            let status = s.status()?;
+            *last_recording = None;
+            let mut parsed: StartParams =
+                serde_json::from_str(&req.params_json).context("invalid params_json for Start")?;
+            let home = entry_home(defaults, parsed.entry_point.take())?;
+            let s = start_session_from_params(parsed, defaults, home)?;
+            let mut status = serde_json::to_value(s.status()?)?;
+            status["cache_hit"] = json!(s.parent_snap_id().is_some());
+            if let Some(id) = s.parent_snap_id() {
+                status["tree_snapshot_id"] = json!(id.to_string());
+            }
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
         }
@@ -1443,7 +1480,6 @@ fn handle_worker_op(
                 );
             }
 
-            let cache_dir = req.cache_dir.map(|p| resolve_path(PathBuf::from(p), defaults));
             let branches_override = match req.branches_override_json {
                 Some(raw) => {
                     let parsed: Vec<Value> = serde_json::from_str(&raw)
@@ -1459,7 +1495,6 @@ fn handle_worker_op(
                 .or(req.keyframes)
                 .unwrap_or(true);
             let fork_opts = crate::guest_control::ForkRunOptions {
-                cache_dir,
                 cache_key: req.cache_key,
                 branches_override,
                 max_workers: req.max_workers.map(|w| w as usize),
@@ -1477,31 +1512,34 @@ fn handle_worker_op(
             };
 
             if let Some(params) = req.start_params_json.as_deref() {
+                let mut parsed: StartParams = serde_json::from_str(params)
+                    .context("invalid start_params_json for RunForkTree")?;
+                let home = entry_home(defaults, parsed.entry_point.take())?;
                 if let Some(report) =
-                    crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
+                    crate::guest_control::try_run_fork_tree_from_cache(&home, &fork_opts)?
                 {
-                    *last_finished_dir = None;
+                    *last_recording = None;
                     return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
                 }
-                let fresh = start_session_from_params(params, defaults)?;
-                *last_finished_dir = None;
+                let fresh = start_session_from_params(parsed, defaults, home)?;
+                *last_recording = None;
                 let report = crate::guest_control::run_fork_tree(fresh, &fork_opts)?;
-                *last_finished_dir = report
+                *last_recording = report
                     .root_run
                     .as_ref()
                     .filter(|r| r.dir.exists())
-                    .map(|r| r.dir.clone());
+                    .map(|r| (r.dir.clone(), r.manifest.id.as_str().to_owned()));
                 return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
             }
 
             // Active-session mode: keep `*session` alive through validation,
             // finish, and snapshot persistence so any failure leaves it usable.
             let report = crate::guest_control::run_fork_tree_in_place(session, &fork_opts)?;
-            *last_finished_dir = report
+            *last_recording = report
                 .root_run
                 .as_ref()
                 .filter(|r| r.dir.exists())
-                .map(|r| r.dir.clone());
+                .map(|r| (r.dir.clone(), r.manifest.id.as_str().to_owned()));
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
         WorkerOp::StartFromSnapshot(p) => {
@@ -1510,7 +1548,7 @@ fn handle_worker_op(
                     "a cluster session is already active on this server; call Finish before starting another cluster, or connect to a dedicated server"
                 );
             }
-            let resolved = resolve_path(PathBuf::from(p.path), defaults);
+            let home = entry_home(defaults, p.entry_point.map(PathBuf::from))?;
             let take_kf = env_bool("FALSIM_KEYFRAMES")
                 .or(p.keyframes)
                 .unwrap_or(true);
@@ -1519,14 +1557,22 @@ fn handle_worker_op(
             } else {
                 Keyframes::Skip
             };
-            *last_finished_dir = None;
-            let s = ClusterSession::start_from_snapshot(
-                defaults.home.clone(),
-                &resolved,
-                p.name,
-                kf_mode,
-                p.echo,
-            )?;
+            *last_recording = None;
+            let s = if let Some(id) = p.tree_snapshot_id {
+                if !p.path.is_empty() {
+                    bail!("provide either a snapshot path or a tree snapshot ID");
+                }
+                let id: i64 = id.parse().context("invalid snapshot ID")?;
+                let dir = home.entry_dir().context("missing entry point")?.to_owned();
+                let _lease = crate::cluster_session::entry_lease(&home, &dir)?;
+                let saved = crate::cluster_session::decode_tree_snapshot(&dir, id)?;
+                ClusterSession::start_from_tree_snapshot(
+                    home, dir, id, &saved, p.name, kf_mode, p.echo,
+                )?
+            } else {
+                let resolved = resolve_path(PathBuf::from(p.path), defaults);
+                ClusterSession::start_from_snapshot(home, &resolved, p.name, kf_mode, p.echo)?
+            };
             let status = s.status()?;
             *session = Some(s);
             Ok(WorkerResp::Json(serde_json::to_string(&status)?))
@@ -1901,12 +1947,8 @@ fn handle_worker_op(
         }
         WorkerOp::Probes(p) => {
             let probes = if p.cluster.is_some() || session.is_none() {
-                let run = resolve_cluster_run(
-                    p.cluster.as_deref(),
-                    last_finished_dir,
-                    defaults,
-                    "Probes",
-                )?;
+                let run =
+                    resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Probes")?;
                 run.manifest.probes.into_iter().collect()
             } else {
                 let s = require_session(session)?;
@@ -1918,7 +1960,7 @@ fn handle_worker_op(
             let sites = if p.cluster.is_some() || session.is_none() {
                 let run = resolve_cluster_run(
                     p.cluster.as_deref(),
-                    last_finished_dir,
+                    last_recording,
                     defaults,
                     "BuggifySites",
                 )?;
@@ -1959,12 +2001,8 @@ fn handle_worker_op(
         WorkerOp::Logs(p) => {
             let since = usize::try_from(p.since).unwrap_or(usize::MAX);
             if p.cluster.is_some() || session.is_none() {
-                let run = resolve_cluster_run(
-                    p.cluster.as_deref(),
-                    last_finished_dir,
-                    defaults,
-                    "Logs",
-                )?;
+                let run =
+                    resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Logs")?;
                 let node_run = run.node_run(&p.node)?;
                 let mut all_lines = Vec::new();
                 node_run.output_lines(p.step, &mut |line| {
@@ -1994,7 +2032,7 @@ fn handle_worker_op(
                 if p.cluster.is_some() || session.is_none() {
                     let run = resolve_cluster_run(
                         p.cluster.as_deref(),
-                        last_finished_dir,
+                        last_recording,
                         defaults,
                         "NetEvents",
                     )?;
@@ -2023,12 +2061,8 @@ fn handle_worker_op(
         }
         WorkerOp::Ps(p) => {
             let val = if p.cluster.is_some() || session.is_none() {
-                let run = resolve_cluster_run(
-                    p.cluster.as_deref(),
-                    last_finished_dir,
-                    defaults,
-                    "Ps",
-                )?;
+                let run =
+                    resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Ps")?;
                 let node_run = run.node_run(&p.node)?;
                 let trace = node_run.trace()?;
                 crate::guest_control::processes_json(trace, p.step, p.all)
@@ -2043,12 +2077,8 @@ fn handle_worker_op(
             let from = p.from_step.unwrap_or(0);
             let to = p.to_step.unwrap_or(u64::MAX);
             let val = if p.cluster.is_some() || session.is_none() {
-                let run = resolve_cluster_run(
-                    p.cluster.as_deref(),
-                    last_finished_dir,
-                    defaults,
-                    "Events",
-                )?;
+                let run =
+                    resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Events")?;
                 let node_run = run.node_run(&p.node)?;
                 let trace = node_run.trace()?;
                 let events: Vec<_> = trace
@@ -2071,12 +2101,8 @@ fn handle_worker_op(
         }
         WorkerOp::Cat(p) => {
             let insp = if p.cluster.is_some() || p.step.is_some() || session.is_none() {
-                let run = resolve_cluster_run(
-                    p.cluster.as_deref(),
-                    last_finished_dir,
-                    defaults,
-                    "Cat",
-                )?;
+                let run =
+                    resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Cat")?;
                 let target_step = match p.step {
                     Some(st) => st,
                     None => run.node_run(&p.node)?.trace()?.last_step(),
@@ -2140,12 +2166,8 @@ fn handle_worker_op(
         }
         WorkerOp::Files(p) => {
             let val = if p.cluster.is_some() || p.step.is_some() || session.is_none() {
-                let run = resolve_cluster_run(
-                    p.cluster.as_deref(),
-                    last_finished_dir,
-                    defaults,
-                    "Files",
-                )?;
+                let run =
+                    resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Files")?;
                 let target_step = match p.step {
                     Some(st) => st,
                     None => run.node_run(&p.node)?.trace()?.last_step(),
@@ -2177,7 +2199,7 @@ fn handle_worker_op(
             };
             let run = resolve_cluster_run(
                 p.cluster.as_deref(),
-                last_finished_dir,
+                last_recording,
                 defaults,
                 "ExportVideo",
             )?;
@@ -2199,7 +2221,7 @@ fn handle_worker_op(
         WorkerOp::ExportFrames(p) => {
             let run = resolve_cluster_run(
                 p.cluster.as_deref(),
-                last_finished_dir,
+                last_recording,
                 defaults,
                 "ExportFrames",
             )?;
@@ -2220,12 +2242,8 @@ fn handle_worker_op(
             {
                 std::fs::create_dir_all(parent)?;
             }
-            let run = resolve_cluster_run(
-                p.cluster.as_deref(),
-                last_finished_dir,
-                defaults,
-                "ExportPcap",
-            )?;
+            let run =
+                resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "ExportPcap")?;
             let file = std::fs::File::create(&resolved)
                 .with_context(|| format!("creating {}", resolved.display()))?;
             let mut out = std::io::BufWriter::new(file);
@@ -2254,6 +2272,12 @@ fn handle_worker_op(
                 );
             }
             let resolved = resolve_path(PathBuf::from(p.path), defaults);
+            let home = entry_home(
+                defaults,
+                p.entry_point
+                    .map(PathBuf::from)
+                    .or_else(|| Some(resolved.clone())),
+            )?;
             let spec_file = parse_spec_file(&resolved)?;
             let spec_dir = resolved
                 .parent()
@@ -2297,9 +2321,6 @@ fn handle_worker_op(
                 sched_fuzz_ppm: None,
             };
             let fork_opts = crate::guest_control::ForkRunOptions {
-                cache_dir: p
-                    .fork_cache_dir
-                    .map(|raw| resolve_path(PathBuf::from(raw), defaults)),
                 cache_key: p.fork_cache_key,
                 branches_override: None,
                 max_workers: p.fork_workers.map(|w| w as usize),
@@ -2310,26 +2331,21 @@ fn handle_worker_op(
                 echo: p.echo,
             };
 
-            *last_finished_dir = None;
+            *last_recording = None;
             let report = if let Some(cached) =
-                crate::guest_control::try_run_fork_tree_from_cache(&defaults.home, &fork_opts)?
+                crate::guest_control::try_run_fork_tree_from_cache(&home, &fork_opts)?
             {
                 cached
             } else {
-                let sess = ClusterSession::start(
-                    defaults.home.clone(),
-                    &defaults.guest,
-                    &spec_file,
-                    &spec_dir,
-                    &opts,
-                )?;
+                let sess =
+                    ClusterSession::start(home, &defaults.guest, &spec_file, &spec_dir, &opts)?;
                 crate::guest_control::run_fork_tree(sess, &fork_opts)?
             };
 
             if let Some(run) = report.root_run {
                 let outcome = run.manifest.outcome.clone();
                 if run.dir.exists() {
-                    *last_finished_dir = Some(run.dir);
+                    *last_recording = Some((run.dir, run.manifest.id.as_str().to_owned()));
                 }
                 return Ok(WorkerResp::Json(
                     json!({
@@ -2384,7 +2400,7 @@ fn handle_worker_op(
         WorkerOp::ShowCluster(p) => {
             let run = resolve_cluster_run(
                 p.cluster.as_deref(),
-                last_finished_dir,
+                last_recording,
                 defaults,
                 "ShowCluster",
             )?;
@@ -2395,12 +2411,10 @@ fn handle_worker_op(
                 bail!("RemoveClusters requires at least one cluster id");
             }
             let removed = ClusterRun::remove_many(&defaults.home, &p.clusters)?;
-            if let Some(last_dir) = last_finished_dir.as_deref()
-                && removed
-                    .iter()
-                    .any(|id| defaults.home.clusters().join(id) == last_dir)
+            if let Some((_, last_id)) = last_recording.as_ref()
+                && removed.contains(last_id)
             {
-                *last_finished_dir = None;
+                *last_recording = None;
             }
             Ok(WorkerResp::RemoveClusters(RemoveClustersResponse {
                 removed,
@@ -2437,13 +2451,10 @@ fn handle_worker_op(
             };
             let report = prune_clusters(&defaults.home, &filter, p.dry_run)?;
             if !p.dry_run
-                && let Some(last_dir) = last_finished_dir.as_deref()
-                && report
-                    .removed
-                    .iter()
-                    .any(|r| defaults.home.clusters().join(&r.id) == last_dir)
+                && let Some((_, last_id)) = last_recording.as_ref()
+                && report.removed.iter().any(|r| &r.id == last_id)
             {
-                *last_finished_dir = None;
+                *last_recording = None;
             }
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
@@ -2456,12 +2467,8 @@ fn handle_worker_op(
                     bail!("unknown machine check mode {other:?} (expected every, last, or none)")
                 }
             };
-            let run = resolve_cluster_run(
-                p.cluster.as_deref(),
-                last_finished_dir,
-                defaults,
-                "Replay",
-            )?;
+            let run =
+                resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Replay")?;
             let replayed = run.replay(&defaults.home, compare)?;
             Ok(WorkerResp::Json(
                 json!({
@@ -2483,20 +2490,10 @@ fn handle_worker_op(
             } else {
                 Keyframes::Skip
             };
-            let parent = resolve_cluster_run(
-                p.cluster.as_deref(),
-                last_finished_dir,
-                defaults,
-                "Fork",
-            )?;
-            let forked = parent.fork(
-                &defaults.home,
-                p.at_ms,
-                p.schedule,
-                p.seed,
-                kf_mode,
-                p.echo,
-            )?;
+            let parent =
+                resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Fork")?;
+            let forked =
+                parent.fork(&defaults.home, p.at_ms, p.schedule, p.seed, kf_mode, p.echo)?;
             let outcome = forked.manifest.outcome.clone();
             Ok(WorkerResp::Json(
                 json!({
@@ -2512,28 +2509,49 @@ fn handle_worker_op(
         }
         WorkerOp::Snapshot(p) => {
             let s = require_session(session)?;
-            let (snapshot, cluster_ns, cluster_step) = s.snapshot(p.name)?;
+            let (snapshot, cluster_ns, cluster_step, tree_snapshot_id) =
+                if p.cache_key.is_some() || p.persist.unwrap_or(false) {
+                    let (label, ns, step, id) =
+                        s.persist_snapshot(p.name, p.cache_key.as_deref(), false)?;
+                    (label, ns, step, Some(id.to_string()))
+                } else {
+                    let (label, ns, step) = s.snapshot(p.name)?;
+                    (label, ns, step, None)
+                };
             Ok(WorkerResp::Snapshot(SnapshotResponse {
                 snapshot,
                 cluster_ns,
                 cluster_step,
+                tree_snapshot_id,
             }))
         }
         WorkerOp::SaveSnapshot(p) => {
-            let resolved = resolve_path(PathBuf::from(p.path), defaults);
             let s = require_session(session)?;
-            let (snapshot, cluster_ns, cluster_step) = s.save_snapshot(p.name, &resolved)?;
+            let (snapshot, cluster_ns, cluster_step, path, tree_snapshot_id) =
+                if p.persist.unwrap_or(false) {
+                    if !p.path.is_empty() {
+                        bail!("persist cannot be combined with a snapshot export path");
+                    }
+                    let (label, ns, step, id) = s.persist_snapshot(p.name, None, true)?;
+                    (label, ns, step, String::new(), Some(id.to_string()))
+                } else {
+                    let resolved = resolve_path(PathBuf::from(p.path), defaults);
+                    let (label, ns, step) = s.save_snapshot(p.name, &resolved)?;
+                    (label, ns, step, resolved.display().to_string(), None)
+                };
             Ok(WorkerResp::SaveSnapshot(SaveSnapshotResponse {
                 snapshot,
-                path: resolved.display().to_string(),
+                path,
                 cluster_ns,
                 cluster_step,
+                tree_snapshot_id,
             }))
         }
         WorkerOp::Restore(p) => {
             let s = require_session(session)?;
             let (cluster_ns, cluster_step) = s.restore(&p.snapshot)?;
             Ok(WorkerResp::Snapshot(SnapshotResponse {
+                tree_snapshot_id: None,
                 snapshot: p.snapshot,
                 cluster_ns,
                 cluster_step,
@@ -2566,11 +2584,15 @@ fn handle_worker_op(
             }))
         }
         WorkerOp::Explore(p) => {
-            let params: ExploreParams = serde_json::from_str(&p.params_json)
-                .context("invalid params_json for Explore")?;
+            let params: ExploreParams =
+                serde_json::from_str(&p.params_json).context("invalid params_json for Explore")?;
+            let home = entry_home(
+                defaults,
+                params.spec_path.clone().or(params.entry_point.clone()),
+            )?;
             let plan = build_explore_plan(params, defaults)?;
             let report = explore_cluster_spec(
-                &defaults.home,
+                &home,
                 &defaults.guest,
                 &plan.spec_file,
                 &plan.spec_dir,
@@ -2664,7 +2686,7 @@ fn handle_worker_op(
             let s = require_session(session)?;
             let run = s.finish(verdict_override, p.reason)?;
             let outcome = run.manifest.outcome.clone();
-            *last_finished_dir = Some(run.dir);
+            *last_recording = Some((run.dir, run.manifest.id.as_str().to_owned()));
             *session = None;
             Ok(WorkerResp::Json(
                 json!({
@@ -3326,8 +3348,8 @@ impl ClusterService for ClusterGrpcService {
         req: Request<OpenInspectionRequest>,
     ) -> std::result::Result<Response<OpenInspectionResponse>, Status> {
         let p = req.into_inner();
-        let last_finished_dir = match self.call_worker(WorkerOp::LastFinishedDir).await? {
-            WorkerResp::LastFinishedDir(d) => d,
+        let last_recording = match self.call_worker(WorkerOp::LastRecording).await? {
+            WorkerResp::LastRecording(d) => d,
             _ => None,
         };
         let bind_ip: IpAddr = match p.bind.as_deref() {
@@ -3373,7 +3395,7 @@ impl ClusterService for ClusterGrpcService {
                 let prepared = (|| -> Result<_> {
                     let run = resolve_cluster_run(
                         cluster_query.as_deref(),
-                        &last_finished_dir,
+                        &last_recording,
                         &defaults,
                         "OpenInspection",
                     )?;
@@ -3565,17 +3587,24 @@ fn resolve_path(path: PathBuf, defaults: &ServeDefaults) -> PathBuf {
 
 fn resolve_cluster_run(
     cluster: Option<&str>,
-    last_finished_dir: &Option<PathBuf>,
+    last_recording: &Option<(PathBuf, String)>,
     defaults: &ServeDefaults,
     method: &str,
 ) -> Result<ClusterRun> {
     if let Some(q) = cluster {
         ClusterRun::find(&defaults.home, q)
     } else {
-        let dir = last_finished_dir
-            .as_deref()
+        let (dir, id) = last_recording
+            .as_ref()
             .with_context(|| format!("call Finish() or pass `cluster` before {method}()"))?;
-        ClusterRun::open(dir)
+        let path = crate::session_db::cluster_db_path(dir);
+        let manifest = crate::session_db::SessionDb::open_readonly(&path)?
+            .read_run_manifest(id)?
+            .context("recording no longer exists")?;
+        Ok(ClusterRun {
+            dir: dir.clone(),
+            manifest,
+        })
     }
 }
 
