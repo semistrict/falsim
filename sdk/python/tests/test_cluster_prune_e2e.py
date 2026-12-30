@@ -1,5 +1,4 @@
-"""Unit and end-to-end Python SDK tests for Cluster.prune() and unreadable
-Cluster.remove() over `falsim cluster serve`.
+"""Unit and end-to-end SDK tests for pruning and safe run removal over gRPC.
 """
 
 import asyncio
@@ -168,7 +167,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
         if falsim_bin is None:
             self.skipTest("requires built falsim binary or FALSIM_BIN")
 
-        from falsim import Cluster
+        from falsim import Cluster, ClusterError
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory(prefix="falsim-sdk-prune-") as tmp:
@@ -213,12 +212,11 @@ class ClusterPruneSdkTest(unittest.TestCase):
                 )
 
                 # Check incomplete stores and keyframe format boundaries.
-                no_manifest = clusters_dir / "2000000000000001"
+                no_manifest = clusters_dir / "example.py-0123456789abcdef"
                 no_manifest.mkdir(parents=True, exist_ok=True)
                 (no_manifest / "network.bin").write_bytes(b"partial")
 
-                no_manifest_for_rm = clusters_dir / "2000000000000009"
-                no_manifest_for_rm.mkdir(parents=True, exist_ok=True)
+                removable = write_cluster("2000000000000009", "removable", now)
 
                 def insert_keyframe(cdir: Path, version: int) -> None:
                     payload = b"flckeyf\x00" + struct.pack("<I", version) + b"\x00" * 8
@@ -250,10 +248,16 @@ class ClusterPruneSdkTest(unittest.TestCase):
                     os.chdir(tmp)
                     c = Cluster("sdk-prune-test", falsim_bin=falsim_bin, dedicated=True)
                     async with c:
-                        # 1. Remove an unreadable (manifest-less) cluster directly by prefix.
-                        removed_ids = await c.remove("2000000000000009")
-                        self.assertEqual(removed_ids, ["2000000000000009"])
-                        self.assertFalse(no_manifest_for_rm.exists())
+                        # 1. An unreadable store cannot identify a run. Reject the
+                        # entire batch and leave cleanup to explicit invalid pruning.
+                        for selector in ("example", no_manifest.name):
+                            with self.assertRaisesRegex(ClusterError, "no cluster run matching"):
+                                await c.remove(removable.name, selector)
+                            self.assertTrue(removable.exists())
+                            self.assertEqual((no_manifest / "network.bin").read_bytes(), b"partial")
+                        removed_ids = await c.remove(removable.name)
+                        self.assertEqual(removed_ids, [removable.name])
+                        self.assertFalse(removable.exists())
 
                         # 2. Dry-run prune(invalid=True) detects missing manifest + legacy v2
                         #    and skips newer v99.
@@ -261,7 +265,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                         self.assertTrue(dry["dry_run"])
                         self.assertEqual(
                             [r["id"] for r in dry["removed"]],
-                            ["2000000000000001", "2000000000000002"],
+                            ["2000000000000002", no_manifest.name],
                         )
                         self.assertEqual(
                             [s["id"] for s in dry["skipped_newer"]],
