@@ -194,7 +194,9 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
         Act::Remove => falsim_store::Act::Remove,
     };
     let mut stores = Vec::new();
-    for (dir, live) in assets.entries {
+    let mut sources = Vec::new();
+    for (dir, live, reachable) in assets.entries {
+        sources.push((crate::session_db::cluster_db_path(&dir), reachable));
         let chunks = crate::session_db::cluster_chunks_dir(&dir);
         if chunks.is_dir() {
             stores.push((Collector::lock(&chunks)?.ok_or(Refusal::StoreOpen)?, live));
@@ -212,6 +214,9 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
         pages.bytes += collected.bytes;
     }
     if act == Act::Remove {
+        for (db, live) in sources {
+            falsim_store::source::Objects::sweep(&db, &live)?;
+        }
         for image in &images {
             fs::remove_file(&image.path)
                 .with_context(|| format!("removing {}", image.path.display()))?;
@@ -280,7 +285,7 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
 
 struct LiveAssets {
     run_ids: HashSet<String>,
-    entries: Vec<(PathBuf, PageSet)>,
+    entries: Vec<(PathBuf, PageSet, PageSet)>,
     used_images: HashSet<(u64, u64)>,
     live_pages: PageSet,
     unreadable_keyframes: usize,
@@ -378,7 +383,7 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
                 named.extend(assets.images);
                 run_ids.extend(assets.run_ids);
                 if collect_pages {
-                    entries.push((dir, assets.hashes.into_iter().collect()));
+                    entries.push((dir, assets.hashes.into_iter().collect(), assets.sources));
                 }
             }
             Err(err) => issues.push(ScanIssue {

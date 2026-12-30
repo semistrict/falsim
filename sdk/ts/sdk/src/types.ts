@@ -659,6 +659,18 @@ export interface DockerBuildConfig {
 
 export type DockerBuildInput = PathInput | DockerBuildConfig;
 
+export interface SourceMount {
+  source: PathInput;
+  target: string;
+  readOnly?: boolean;
+}
+
+export interface SourceMountSpec {
+  source: string;
+  target: string;
+  read_only?: boolean;
+}
+
 export type NodeFileEntry =
   | string
   | readonly [string, number]
@@ -717,6 +729,7 @@ export interface NodeOptions {
   diskMount?: string;
   nestedKvm?: boolean;
   files?: Record<string, NodeFileEntry>;
+  mounts?: readonly SourceMount[];
   aliases?: readonly string[];
   extraHosts?: Record<string, string> | readonly string[];
   ebpf?: import("./ebpf.js").EbpfInput;
@@ -868,6 +881,7 @@ export interface NodeSpecFile {
   disk_mount?: string;
   nested_kvm?: boolean;
   files?: NodeFileSpec[];
+  mounts?: SourceMountSpec[];
   aliases?: string[];
   extra_hosts?: string[];
   ebpf?: import("./ebpf.js").EbpfSpec[];

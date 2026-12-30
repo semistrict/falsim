@@ -440,6 +440,9 @@ pub struct Job {
     pub root: Root,
     /// Files init writes before the job starts, owned by the job's user.
     pub files: Vec<JobFile>,
+    /// Immutable input identity and ordered bind destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SourceTree>,
     /// Paths the job produces. After it succeeds, init hashes each with
     /// [`nar_hash`] and reports the hash as a mark, so two runs can be
     /// compared by what they built.
@@ -557,6 +560,18 @@ pub enum Output {
     /// Devices that are not a terminal, as `docker run` gives a container
     /// without -t.
     Plain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTree {
+    pub root: [u8; 32],
+    pub mounts: Vec<BindMount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindMount {
+    pub target: String,
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1315,6 +1330,7 @@ mod tests {
             hostname: "localhost".into(),
             root: Root::Store,
             files: Vec::new(),
+            sources: None,
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox,

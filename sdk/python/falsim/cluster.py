@@ -668,6 +668,25 @@ class Cluster:
                 return run_id
         return None
 
+    def _source_mounts(
+        self, mounts: Sequence[Dict[str, Any]], base_dir: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        result = []
+        for mount in mounts:
+            if not isinstance(mount, dict) or not {"source", "target"} <= mount.keys():
+                raise ClusterError("mounts require a source and a target")
+            if set(mount) - {"source", "target", "read_only"}:
+                raise ClusterError("unknown source mount field")
+            if not isinstance(mount.get("read_only", False), bool):
+                raise ClusterError("mount read_only must be a boolean")
+            path = mount["source"]
+            if not isinstance(path, (str, os.PathLike)) or not path:
+                raise ClusterError("mount source must be a non-empty host path")
+            if base_dir:
+                path = _rebase_relative_path(str(path), base_dir)
+            result.append({**mount, "source": self._host_path(path)})
+        return result
+
     def add_node(
         self,
         name: str,
@@ -697,6 +716,7 @@ class Cluster:
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
         disk_image: Optional[Union[str, os.PathLike[str]]] = None,
+        mounts: Optional[Sequence[Dict[str, Any]]] = None,
         disk_mount: Optional[str] = None,
         nested_kvm: bool = False,
         files: Optional[
@@ -801,6 +821,8 @@ class Cluster:
             node["display_height"] = display_height
         if disk_mib is not None:
             node["disk_mib"] = disk_mib
+        if mounts:
+            node["mounts"] = self._source_mounts(mounts)
         if disk_image is not None:
             node["disk_image"] = self._host_path(disk_image)
         if disk_mount is not None:
@@ -2539,6 +2561,8 @@ class Cluster:
                     node["disk_image"] = _rebase_relative_path(
                         node["disk_image"], base_dir
                     )
+            if "mounts" in node:
+                node["mounts"] = self._source_mounts(node["mounts"], base_dir)
             staged_nodes.append(node)
 
         staged_name = (
@@ -2695,6 +2719,7 @@ class Cluster:
         display_width: Optional[int] = None,
         display_height: Optional[int] = None,
         disk_mib: Optional[int] = None,
+        mounts: Optional[Sequence[Dict[str, Any]]] = None,
         mem_mib: Optional[int] = None,
         ebpf: Optional[EbpfInput] = None,
     ) -> NodeHandle:
@@ -2706,6 +2731,8 @@ class Cluster:
             raise ClusterError(f"unknown node {name!r}")
 
         staged = dict(target)
+        if mounts is not None:
+            staged["mounts"] = self._source_mounts(mounts)
         if command is not None:
             staged["command"] = (
                 shlex.split(command) if isinstance(command, str) else list(command)

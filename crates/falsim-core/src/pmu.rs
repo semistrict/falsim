@@ -839,6 +839,7 @@ fn selftest_spec(guest: &Guest) -> Spec {
             hostname: "localhost".into(),
             root: Root::Initramfs,
             files: Vec::new(),
+            sources: None,
             outputs: Vec::new(),
             output: falsim_init::Output::Plain,
             sandbox: falsim_init::Sandbox::Shared,

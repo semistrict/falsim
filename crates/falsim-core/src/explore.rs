@@ -3420,6 +3420,9 @@ fn warm_root_cache_key_with_digests(
         // because exact content digests (`kh`, `ih`, `dh`) uniquely identify
         // those inputs independently of sealed path location.
         let mut norm = node.clone();
+        if let Some(sources) = &mut norm.config.sources {
+            *sources = falsim_vmm::source_fs::SourceConfig::recorded(PathBuf::new(), sources.root);
+        }
         norm.config.kernel = PathBuf::new();
         norm.config.image = norm.config.image.as_ref().map(|_| PathBuf::new());
         norm.config.root_blk = norm.config.root_blk.as_ref().map(|_| PathBuf::new());
@@ -3775,7 +3778,7 @@ impl WarmCluster {
     /// optionally publishing the warm root to `save_warm_root_target`, and takes
     /// the shared in-RAM root checkpoint (#1365).
     fn boot(
-        config: ClusterConfig,
+        mut config: ClusterConfig,
         root_until_ns: u64,
         warm_until_signal: Option<&str>,
         edge_buckets: EdgeBuckets,
@@ -3787,6 +3790,7 @@ impl WarmCluster {
             return load_warm_root(config, dir, expected_key, edge_buckets, edge_node_mask)
                 .map_err(WarmRootLoadError::into_anyhow);
         }
+        crate::cluster_session::branch_sources(&mut config)?;
         let stop_when = config.stop_when;
         let node_meta: Vec<(String, NodeRole)> = config
             .nodes
@@ -12756,7 +12760,10 @@ pub fn explore_cluster_spec(
     let edge_node_mask = opts.sancov_filter.resolve_node_mask(&base_cfg.nodes)?;
     let workers = opts.jobs.max(1).min(effective_max_branches.max(1));
     let _in_use = home.in_use()?;
-    let warm_cache_dir = (opts.warm_cache && has_warm_prefix)
+    // The exploration cache stores VM state but has no observed input roots.
+    // Keep in-memory checkpoints and warm each worker from its own checkout.
+    let has_sources = base_cfg.nodes.iter().any(|node| node.config.sources.is_some());
+    let warm_cache_dir = (opts.warm_cache && has_warm_prefix && !has_sources)
         .then(|| warm_cache::prepare(home, &template))
         .transpose()?;
     let mut pool = ExplorePool::spawn_with_signal_and_options(
@@ -15408,6 +15415,7 @@ mod tests {
                 disk_mount: None,
                 nested_kvm: false,
                 files: Vec::new(),
+                mounts: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
                 ebpf: Vec::new(),
@@ -17089,6 +17097,7 @@ mod tests {
                 disk_image_hash: None,
                 disk_dir: None,
                 disk_attached: false,
+                sources: None,
                 nested_kvm: false,
                 x86_nested_phys_bits: None,
                 coverage: false,
@@ -17353,6 +17362,7 @@ mod tests {
                 disk_image_hash: None,
                 disk_dir: None,
                 disk_attached: disk_mib.is_some(),
+                sources: None,
                 nested_kvm: false,
                 x86_nested_phys_bits: None,
                 coverage: false,
@@ -17960,6 +17970,7 @@ mod tests {
                     disk_image_hash: None,
                     disk_dir: None,
                     disk_attached: false,
+                    sources: None,
                     nested_kvm: false,
                     x86_nested_phys_bits: None,
                     coverage: false,
@@ -20065,6 +20076,7 @@ mod tests {
                 disk_image_hash: None,
                 disk_dir: None,
                 disk_attached: disk_mib.is_some(),
+                sources: None,
                 nested_kvm: false,
                 x86_nested_phys_bits: None,
                 coverage: false,

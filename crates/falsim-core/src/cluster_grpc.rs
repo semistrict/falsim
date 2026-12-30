@@ -866,7 +866,7 @@ fn spawn_session_worker(
     (tx, handle)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct StartParams {
     entry_point: Option<PathBuf>,
     snapshot_cache_key: Option<String>,
@@ -906,7 +906,7 @@ struct StartParams {
     nodes: Vec<NodeStartParams>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct NodeStartParams {
     name: String,
     ip: Option<String>,
@@ -945,6 +945,8 @@ struct NodeStartParams {
     nested_kvm: bool,
     #[serde(default)]
     files: Vec<NodeFileSpec>,
+    #[serde(default)]
+    mounts: Vec<falsim_trace::cluster::SourceMount>,
     #[serde(default)]
     aliases: Vec<String>,
     #[serde(default)]
@@ -1113,6 +1115,16 @@ fn node_start_to_spec(n: NodeStartParams, defaults: &ServeDefaults) -> NodeSpecF
         disk_mount: n.disk_mount,
         nested_kvm: n.nested_kvm,
         files: n.files,
+        mounts: n
+            .mounts
+            .into_iter()
+            .map(|mut m| {
+                if !m.source.as_os_str().is_empty() {
+                    m.source = resolve_path(m.source, defaults);
+                }
+                m
+            })
+            .collect(),
         aliases: n.aliases,
         extra_hosts: n.extra_hosts,
         ebpf: n.ebpf,
@@ -1244,6 +1256,7 @@ fn start_session_from_params(
             } else if let Some((id, _)) = db.cached_snapshot("setup", &key)?
                 && let Some(saved) =
                     crate::cluster_session::decode_cached_tree_snapshot(&mut db, id)?
+                && crate::cluster::sources_match(&home, &spec, &defaults.workdir, &saved.manifest)?
             {
                 return ClusterSession::start_from_tree_snapshot(
                     home,
@@ -1515,8 +1528,15 @@ fn handle_worker_op(
                 let mut parsed: StartParams = serde_json::from_str(params)
                     .context("invalid start_params_json for RunForkTree")?;
                 let home = entry_home(defaults, parsed.entry_point.take())?;
-                if let Some(report) =
-                    crate::guest_control::try_run_fork_tree_from_cache(&home, &fork_opts)?
+                if fork_opts.cache_key.is_some()
+                    && let Some(report) = crate::guest_control::try_run_fork_tree_for_spec(
+                        &home,
+                        &fork_opts,
+                        Some((
+                            &start_params_into_spec(parsed.clone(), defaults).0,
+                            &defaults.workdir,
+                        )),
+                    )?
                 {
                     *last_recording = None;
                     return Ok(WorkerResp::Json(serde_json::to_string(&report)?));
@@ -2332,9 +2352,11 @@ fn handle_worker_op(
             };
 
             *last_recording = None;
-            let report = if let Some(cached) =
-                crate::guest_control::try_run_fork_tree_from_cache(&home, &fork_opts)?
-            {
+            let report = if let Some(cached) = crate::guest_control::try_run_fork_tree_for_spec(
+                &home,
+                &fork_opts,
+                Some((&spec_file, &spec_dir)),
+            )? {
                 cached
             } else {
                 let sess =

@@ -7,6 +7,7 @@
 mod catalog;
 mod collect;
 mod pack;
+pub mod source;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 
-pub const STORE_VERSION: u32 = 4;
+pub const STORE_VERSION: u32 = 5;
 pub const DATABASE: &str = "falsim.sqlite";
 pub const CHUNKS: &str = "chunks";
 pub type Hash = [u8; 32];

@@ -303,7 +303,8 @@ fn verify_applied_migrations(conn: &mut SqliteConnection, path: &Path) -> Result
             path.display()
         );
     }
-    if applied != known {
+    // Read-only recordings made before source mounts have no source objects.
+    if applied != known && !(applied.len() == 4 && known.starts_with(&applied)) {
         bail!(
             "incomplete or unsupported SQLite migrations in {}",
             path.display()
@@ -1603,6 +1604,73 @@ fn hex_hash(h: &Hash) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_metadata_is_lazy_and_invalid_objects_fail_closed() {
+        use falsim_store::source::Objects;
+        use falsim_vmm::source_fs::SourceConfig;
+
+        let dir = std::env::temp_dir().join(format!("falsim-source-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = cluster_db_path(&dir);
+        let mut db = SessionDb::create(&db_path, "fork_tree").unwrap();
+        let input = dir.join("input");
+        let bytes = vec![0x81; 65536];
+        let hash = *blake3::hash(&bytes).as_bytes();
+        fs::write(&input, &bytes).unwrap();
+        let prepare =
+            || SourceConfig::prepare(db_path.clone(), &[(input.clone(), true)], 1, 2).unwrap();
+        let tree = prepare();
+        let mut objects = Objects::open(&db_path, true).unwrap();
+        assert!(objects.get(&hash).unwrap().is_none());
+        assert_eq!(tree.inputs().unwrap(), tree.root);
+        let cached = prepare();
+        assert_eq!(cached.root, tree.root);
+        fs::write(dir.join("replacement"), vec![0x82; bytes.len() + 1]).unwrap();
+        fs::rename(dir.join("replacement"), &input).unwrap();
+        let changed = prepare();
+        assert_ne!(changed.root, tree.root);
+        fs::remove_file(input).unwrap();
+        assert!(objects.get(&hash).unwrap().is_none());
+        let hash = tree.root;
+        let branch = tree.branch.unwrap();
+        let failed: Result<()> = Objects::restore_heads(&db_path, &[(branch, changed.root)], || {
+            anyhow::bail!("simulated restore failure")
+        });
+        assert!(failed.is_err());
+        assert_eq!(tree.inputs().unwrap(), hash);
+        drop((tree, cached, changed));
+        let tree = SourceConfig::recorded(db_path.clone(), hash);
+        let bytes = objects.get(&hash).unwrap().unwrap();
+        let visit = |ro| tree.visit(&Default::default(), &[ro], |_, _| Ok(()));
+        visit(true).unwrap();
+        assert!(visit(false).is_err());
+
+        // A rejected transaction must leave no prefix of its block batch.
+        let first = *blake3::hash(b"new").as_bytes();
+        assert!(
+            objects
+                .put(&[(first, b"new".to_vec()), (hash, b"wrong".to_vec())])
+                .is_err()
+        );
+        assert!(objects.get(&first).unwrap().is_none());
+        visit(true).unwrap();
+        for sql in [
+            "UPDATE source_objects SET data = zeroblob(length(data)) WHERE hash = ?",
+            "DELETE FROM source_objects WHERE hash = ?",
+        ] {
+            diesel::sql_query(sql)
+                .bind::<diesel::sql_types::Binary, _>(hash.as_slice())
+                .execute(&mut db.conn)
+                .unwrap();
+            assert!(visit(true).is_err());
+        }
+        objects.put(&[(hash, bytes)]).unwrap();
+        visit(true).unwrap();
+        drop(objects);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn session_db_diesel_migrations_roundtrip_and_newer_version_fail_closed() {

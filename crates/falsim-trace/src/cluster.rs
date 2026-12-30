@@ -347,6 +347,9 @@ pub struct NodeSpecFile {
     pub nested_kvm: bool,
     #[serde(default)]
     pub files: Vec<NodeFileSpec>,
+    /// Host inputs mounted through VirtioFS. Writes belong to this branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<SourceMount>,
     /// Extra hostnames added for this node's IP in every node's `/etc/hosts`
     /// (for example Compose `hostname:` and `networks.<net>.aliases`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,6 +362,16 @@ pub struct NodeSpecFile {
     /// before this node's command starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ebpf: Vec<EbpfSpec>,
+}
+
+/// A host file or directory bound at an absolute guest path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceMount {
+    pub source: PathBuf,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// An inline file written into a node's filesystem before its command starts.
@@ -374,6 +387,9 @@ pub struct NodeFileSpec {
 /// Resolved cluster manifest persisted in `clusters/<id>/cluster.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterManifest {
+    /// A trace-only import intentionally lacks the mounted inputs needed for replay.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_inputs_omitted: bool,
     pub version: u32,
     pub id: RunId,
     pub name: String,
@@ -436,6 +452,10 @@ pub struct CommandMetadata {
 /// Per-node resolved inputs inside a [`ClusterManifest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterNodeManifest {
+    /// The immutable input tree after capturing files demanded by this node.
+    /// Kept outside the boot job so replay starts with identical guest bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_inputs: Option<[u8; 32]>,
     /// Immutable OCI source for this image, even when selected via a moving tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_digest: Option<String>,

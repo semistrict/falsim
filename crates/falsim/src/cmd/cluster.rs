@@ -53,6 +53,9 @@ pub(crate) enum ClusterAction {
     #[command(name = "merge-reports")]
     MergeReports(ClusterMergeReportsArgs),
     /// Boot and run a cluster from a JSON spec or Docker Compose YAML file.
+    ///
+    /// Bind source files or directories with Compose volumes or JSON node mounts.
+    /// Guest writes to writable mounts stay in the simulation branch.
     Run(ClusterRunArgs),
     /// Convert a `docker-compose.yml` / `compose.yaml` file into a Falsim JSON cluster spec.
     #[command(name = "from-compose")]
@@ -2432,9 +2435,11 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         echo,
     };
 
-    let report = if let Some(cached) =
-        falsim_core::guest_control::try_run_fork_tree_from_cache(home, &fork_opts)?
-    {
+    let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
+        home,
+        &fork_opts,
+        Some((&spec_file, &spec_dir)),
+    )? {
         cached
     } else {
         let session = falsim_core::cluster_session::ClusterSession::start(

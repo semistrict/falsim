@@ -97,6 +97,7 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
         virtio_devices: true,
         cmdline: BASE_CMDLINE.to_string(),
         job: Job {
+            sources: None,
             program: None,
             argv: vec!["/bin/sh".into(), "/tmp/standalone_virtio_e2e.sh".into()],
             env: vec![(

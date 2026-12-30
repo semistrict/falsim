@@ -1,0 +1,450 @@
+//! Run the production FUSE dispatcher against a disk-backed WAL database.
+//! See docs/source-mounts.md for the commands and the guest comparison.
+use super::*;
+use diesel::connection::{InstrumentationEvent, SimpleConnection, set_default_instrumentation};
+use std::cell::Cell;
+use std::sync::Barrier;
+use std::time::Instant;
+
+thread_local! {
+    static OPENS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_connections() -> Result<()> {
+    // Count real Diesel connection attempts, including accidental opens in
+    // helpers below the dispatcher. The counter belongs to the caller thread.
+    set_default_instrumentation(|| {
+        Some(Box::new(|event: InstrumentationEvent<'_>| {
+            if matches!(event, InstrumentationEvent::StartEstablishConnection { .. }) {
+                OPENS.set(OPENS.get() + 1);
+            }
+        }))
+    })?;
+    OPENS.set(0);
+    Ok(())
+}
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(label: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("falsim-fs-{label}-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        let fixture = Self(path);
+        let mut db = falsim_store::connect_sqlite(&fixture.db(), "rwc")?;
+        db.batch_execute("PRAGMA journal_mode=WAL")?;
+        db.batch_execute(include_str!(
+            "../../../falsim-core/migrations/0005_source_objects/up.sql"
+        ))?;
+        Ok(fixture)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join(falsim_store::DATABASE)
+    }
+
+    fn mount(&self, path: &Path, read_only: bool) -> Result<SourceConfig> {
+        SourceConfig::prepare(self.db(), &[(path.to_owned(), read_only)], 0, 0)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn request(op: u32, id: u64, body: &[u8]) -> Vec<u8> {
+    let mut req = vec![0; 40];
+    req[..4].copy_from_slice(&(40 + body.len() as u32).to_le_bytes());
+    req[4..8].copy_from_slice(&op.to_le_bytes());
+    req[16..24].copy_from_slice(&id.to_le_bytes());
+    req.extend(body);
+    req
+}
+
+fn io(op: u32, offset: u64, size: u32) -> Vec<u8> {
+    let mut body = vec![0; 40];
+    body[8..16].copy_from_slice(&offset.to_le_bytes());
+    body[16..20].copy_from_slice(&size.to_le_bytes());
+    if op == 16 {
+        body.resize(40 + size as usize, 0);
+        blake3::hash(&offset.to_le_bytes())
+            .as_bytes()
+            .iter()
+            .cycle()
+            .zip(&mut body[40..])
+            .for_each(|(a, b)| *b = *a);
+    }
+    request(op, 3, &body)
+}
+
+fn dispatch(fs: &SourceConfig, root: &mut Hash, req: &[u8], errno: i32) -> Result<Vec<u8>> {
+    let result = fs
+        .request(root, req)?
+        .context("request bypassed source device")?;
+    assert_eq!(le_u32(&result[4..]) as i32, -errno);
+    Ok(result)
+}
+
+#[test]
+fn repeated_requests_reuse_one_sqlite_connection() -> Result<()> {
+    let dir = Fixture::new("reuse")?;
+    let path = dir.0.join("data");
+    fs::write(&path, b"input")?;
+    let fs = dir.mount(&path, false)?;
+    let mut root = fs.root;
+    let read = io(15, 0, 5);
+    let write = io(16, 0, 5);
+    let stat = request(3, 3, &[0; 16]);
+    count_connections()?;
+    assert_eq!(&dispatch(&fs, &mut root, &read, 0)?[16..], b"input");
+    for _ in 0..128 {
+        dispatch(&fs, &mut root, &stat, 0)?;
+        dispatch(&fs, &mut root, &write, 0)?;
+        assert_eq!(&dispatch(&fs, &mut root, &read, 0)?[16..], &write[80..]);
+    }
+    assert_eq!(
+        OPENS.get(),
+        1,
+        "one SQLite connection per device across 385 requests"
+    );
+    assert_eq!(fs::read(path)?, b"input");
+    Ok(())
+}
+
+#[derive(Default)]
+struct Samples(BTreeMap<String, Vec<u128>>);
+
+impl Samples {
+    fn time<T>(&mut self, name: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let result = action()?;
+        let ns = start.elapsed().as_nanos();
+        self.0.entry(name.to_owned()).or_default().push(ns);
+        Ok(result)
+    }
+
+    fn report(self) {
+        for (name, mut values) in self.0 {
+            let n = values.len();
+            println!("samples,{name},{values:?}");
+            values.sort_unstable();
+            println!(
+                "{name} n={n} p50={}ns p95={}ns",
+                values[(n - 1) / 2],
+                values[(95 * n).div_ceil(100) - 1]
+            );
+        }
+    }
+}
+
+fn branches(fs: &SourceConfig, label: &str, samples: &mut Samples) -> Result<()> {
+    let inputs = fs.inputs()?;
+    for _ in 0..32 {
+        let mut child = fs.clone().with_inputs(inputs);
+        samples.time(label, || child.start_branch())?;
+        assert_eq!(child.inputs()?, inputs);
+        assert_ne!(child.branch, fs.branch);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "disk-backed VirtioFS latency benchmark"]
+fn requests() -> Result<()> {
+    let dir = Fixture::new("bench")?;
+    let mut samples = Samples::default();
+    let folder = dir.0.join("src");
+    fs::create_dir(&folder)?;
+    for count in [0, 10_000] {
+        for i in 0..count {
+            fs::File::create(folder.join(format!("{i:05}")))?;
+        }
+        for _ in 0..32 {
+            samples.time(&format!("mount_{count}"), || dir.mount(&folder, true))?;
+        }
+        let fs = dir.mount(&folder, true)?;
+        let mut root = fs.root;
+        branches(&fs, &format!("fork_{count}_unread"), &mut samples)?;
+        if count == 0 {
+            continue;
+        }
+        for i in 0..64 {
+            for (kind, name, err) in [
+                ("lookup", format!("{i:05}\0"), 0),
+                ("missing", format!("missing{i}\0"), 2),
+            ] {
+                let req = request(1, 3, name.as_bytes());
+                let first = samples.time(kind, || dispatch(&fs, &mut root, &req, err))?;
+                let again = samples.time(&format!("{kind}_repeat"), || {
+                    dispatch(&fs, &mut root, &req, err)
+                })?;
+                assert_eq!(first, again);
+                if err == 0 {
+                    let stat = request(3, le_u64(&first[16..]), &[0; 16]);
+                    samples.time("getattr", || dispatch(&fs, &mut root, &stat, 0))?;
+                }
+            }
+        }
+        let mut offset = 0;
+        loop {
+            let req = io(28, offset, 4096);
+            let page = samples.time("readdir_4k", || dispatch(&fs, &mut root, &req, 0))?;
+            if page.len() == 16 {
+                break;
+            }
+            let mut pos = 16;
+            while pos < page.len() {
+                offset += 1;
+                assert_eq!(le_u64(&page[pos + 8..]), offset);
+                pos += (24 + le_u32(&page[pos + 16..]) as usize).next_multiple_of(8);
+            }
+        }
+        assert_eq!(offset, count);
+        branches(&fs, "fork_10000_listed", &mut samples)?;
+    }
+    let path = dir.0.join("sparse");
+    let file = fs::File::create(&path)?;
+    file.set_len(1 << 40)?;
+    for size in [1u32, 4096, 65536] {
+        let mut data = vec![0; size as usize * 64];
+        blake3::Hasher::new()
+            .update(&size.to_le_bytes())
+            .finalize_xof()
+            .fill(&mut data);
+        let base = (1u64 << 40) - data.len() as u64;
+        file.write_all_at(&data, base)?;
+        let fs = dir.mount(&path, true)?;
+        let mut root = fs.root;
+        dispatch(&fs, &mut root, &request(3, 3, &[0; 16]), 0)?;
+        count_connections()?;
+        for (i, bytes) in data.chunks(size as usize).enumerate() {
+            let req = io(15, base + (i * bytes.len()) as u64, size);
+            for phase in ["first", "repeat"] {
+                let reply = samples.time(&format!("read_{size}_{phase}"), || {
+                    dispatch(&fs, &mut root, &req, 0)
+                })?;
+                assert_eq!(&reply[16..], bytes);
+            }
+        }
+        assert_eq!(OPENS.get(), 0, "read loop reopened SQLite");
+        let mut store = Objects::open(&dir.db(), false)?;
+        let saved: Root = load(&mut store, &fs.inputs()?)?;
+        let Data::File(mut data_file) = saved.inode(&mut store, 3)?.data else {
+            unreachable!()
+        };
+        data_file.fetch(&mut store, base as usize, 1 << 40)?;
+        assert_eq!(
+            data_file.extents.values().map(|e| e.len).sum::<usize>(),
+            data.len()
+        );
+    }
+    for writers in [1, 4] {
+        let fs = dir.mount(&path, false)?;
+        let start = Barrier::new(writers);
+        let elapsed = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut threads = Vec::new();
+            for worker in 0..writers {
+                let mut child = fs.clone().with_inputs(fs.inputs()?);
+                child.start_branch()?;
+                let start = &start;
+                threads.push(scope.spawn(move || -> Result<_> {
+                    let mut root = child.root;
+                    let mut samples = Samples::default();
+                    dispatch(&child, &mut root, &request(3, 3, &[0; 16]), 0)?;
+                    start.wait();
+                    let begin = Instant::now();
+                    for i in 0..64 {
+                        let mut req = io(16, i * 4096, 4096);
+                        req[80] = worker as u8 + 1;
+                        let reply =
+                            samples.time("write", || dispatch(&child, &mut root, &req, 0))?;
+                        assert_eq!(le_u32(&reply[16..]), 4096);
+                    }
+                    samples.time("flush", || child.flush(&root))?;
+                    let duration = begin.elapsed().as_nanos();
+                    let read = dispatch(&child, &mut root, &io(15, 0, 1), 0)?;
+                    assert_eq!(read[16], worker as u8 + 1);
+                    Ok((samples, duration))
+                }));
+            }
+            let mut longest = 0;
+            for thread in threads {
+                let (trial, duration) = thread.join().unwrap()?;
+                longest = longest.max(duration);
+                for (name, values) in trial.0 {
+                    samples
+                        .0
+                        .entry(format!("{name}_4k_{writers}_writers"))
+                        .or_default()
+                        .extend(values);
+                }
+            }
+            println!(
+                "writers={writers} writes={} through_flush_ns={longest}",
+                writers * 64
+            );
+            Ok(())
+        })?;
+        println!("writers={writers} total_with_setup={:?}", elapsed.elapsed());
+        let mut root = fs.root;
+        assert_eq!(dispatch(&fs, &mut root, &io(15, 0, 1), 0)?[16], 0);
+    }
+    // Keep the same hot input on a separate device as another branch
+    // publishes dirty pages. The reader still queries its own input head.
+    let reader = dir.mount(&path, true)?;
+    let mut root = reader.root;
+    let read = io(15, 0, 4096);
+    let expected = dispatch(&reader, &mut root, &read, 0)?;
+    for busy in [false, true] {
+        let writer = dir.mount(&path, false)?;
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let thread = scope.spawn(|| -> Result<()> {
+                let mut current = writer.root;
+                start.wait();
+                if busy {
+                    for i in 0..256 {
+                        dispatch(&writer, &mut current, &io(16, i * 4096, 4096), 0)?;
+                        if i % 16 == 15 {
+                            writer.flush(&current)?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            start.wait();
+            let label = if busy {
+                "read_with_writer"
+            } else {
+                "read_idle"
+            };
+            for _ in 0..1024 {
+                let reply = samples.time(label, || dispatch(&reader, &mut root, &read, 0))?;
+                assert_eq!(reply, expected);
+            }
+            thread.join().unwrap()
+        })?;
+    }
+    samples.report();
+    Ok(())
+}
+
+#[test]
+fn partial_directory_pages_survive_removal_and_replay() -> Result<()> {
+    let dir = Fixture::new("page")?;
+    let path = dir.0.join("src");
+    fs::create_dir(&path)?;
+    for name in ["a", "b", "d"] {
+        fs::write(path.join(name), name)?;
+    }
+    let fs = dir.mount(&path, false)?;
+    let mut root = fs.root;
+    let first = dispatch(&fs, &mut root, &io(28, 0, 32), 0)?;
+    assert_eq!(first[40], b'a');
+    let inputs = fs.inputs()?;
+    let mut store = Objects::open(&dir.db(), false)?;
+    let saved: Root = load(&mut store, &inputs)?;
+    let Data::Directory(names) = saved.inode(&mut store, 3)?.data else {
+        unreachable!()
+    };
+    assert_eq!(names.listing.count(), 1);
+    assert!(!names.listing.eof);
+    fs::remove_file(path.join("b"))?;
+    fs::write(path.join("c"), "c")?;
+    dispatch(&fs, &mut root, &request(1, 3, b"a\0"), 0)?;
+    dispatch(&fs, &mut root, &request(10, 3, b"a\0"), 0)?;
+    let next = dispatch(&fs, &mut root, &io(28, 1, 32), 0)?;
+    assert_eq!(next[40], b'c');
+    let replay = SourceConfig::recorded(dir.db(), fs.root).with_inputs(inputs);
+    let mut replay_root = replay.root;
+    fs::remove_dir_all(&path)?;
+    assert_eq!(
+        dispatch(&replay, &mut replay_root, &io(28, 0, 32), 0)?,
+        first
+    );
+    assert!(replay.request(&mut replay_root, &io(28, 1, 32)).is_err());
+    Ok(())
+}
+
+#[test]
+fn repeated_syncs_keep_only_the_live_versions_until_snapshot() -> Result<()> {
+    let dir = Fixture::new("sync")?;
+    let path = dir.0.join("wal");
+    fs::File::create(&path)?;
+    let fs = dir.mount(&path, false)?;
+    let mut current = fs.root;
+    let mut write = io(16, 0, 4096);
+    write[80..].fill(0);
+    let sync = request(20, 3, &[0; 16]);
+    let tail = io(16, EXTENT_PAGE as u64, 4096);
+    dispatch(&fs, &mut current, &tail, 0)?;
+    let mut db = Objects::open(&dir.db(), false)?;
+    for i in 0..1024u32 {
+        write[80..84].copy_from_slice(&i.to_le_bytes());
+        dispatch(&fs, &mut current, &write, 0)?;
+        dispatch(&fs, &mut current, &sync, 0)?;
+    }
+    // Multiple passes through the buffer limit should never write a history
+    // of every version of this page. A snapshot publishes the last version.
+    let first = *blake3::hash(&[0; 4096]).as_bytes();
+    let last = *blake3::hash(&write[80..]).as_bytes();
+    assert!(db.get(&current)?.is_none());
+    assert!(db.get(&last)?.is_none());
+    fs.flush(&current)?;
+    assert!(db.get(&first)?.is_none());
+    assert!(db.get(&last)?.is_some());
+    let reopened = fs.clone();
+    for req in [write, tail] {
+        let read = io(15, le_u64(&req[48..]), 4096);
+        assert_eq!(
+            &dispatch(&reopened, &mut current, &read, 0)?[16..],
+            &req[80..]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_flush_keeps_private_pages_and_forks_read_their_own_edits() -> Result<()> {
+    let dir = Fixture::new("flush")?;
+    let path = dir.0.join("large");
+    fs::File::create(&path)?.set_len(1 << 40)?;
+    let fs = dir.mount(&path, false)?;
+    let mut parent = fs.root;
+    let offset = (1u64 << 40) - EXTENT_PAGE as u64 - 1;
+    let write = io(16, offset, 4);
+    let read = io(15, offset, 4);
+    dispatch(&fs, &mut parent, &write, 0)?;
+    let mut db = falsim_store::connect_sqlite(&dir.db(), "rw")?;
+    db.batch_execute("CREATE TRIGGER reject_writes BEFORE INSERT ON source_objects BEGIN SELECT RAISE(ABORT,'flush failure'); END")?;
+    // Guest syncs must stay local even when publishing a snapshot would fail.
+    dispatch(&fs, &mut parent, &request(20, 3, &[0; 16]), 0)?;
+    dispatch(&fs, &mut parent, &request(30, ROOT, &[0; 16]), 0)?;
+    assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
+    assert!(fs.flush(&parent).is_err());
+    assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
+    db.batch_execute("DROP TRIGGER reject_writes")?;
+    fs.flush(&parent)?;
+    let mut sibling = fs.clone().with_inputs(fs.inputs()?);
+    sibling.start_branch()?;
+    let mut child = parent;
+    let mut edit = write.clone();
+    edit[80..].copy_from_slice(b"fork");
+    dispatch(&sibling, &mut child, &edit, 0)?;
+    assert_eq!(&dispatch(&sibling, &mut child, &read, 0)?[16..], b"fork");
+    assert_eq!(&dispatch(&fs, &mut parent, &read, 0)?[16..], &write[80..]);
+    let mut host = [1; 4];
+    fs::File::open(&path)?.read_exact_at(&mut host, offset)?;
+    assert_eq!(host, [0; 4]);
+    let mut truncate = [0; 88];
+    truncate[0] = 8;
+    for len in [offset + 1, offset + 4] {
+        truncate[16..24].copy_from_slice(&len.to_le_bytes());
+        dispatch(&sibling, &mut child, &request(4, 3, &truncate), 0)?;
+    }
+    assert_eq!(&dispatch(&sibling, &mut child, &read, 0)?[16..], b"f\0\0\0");
+    Ok(())
+}

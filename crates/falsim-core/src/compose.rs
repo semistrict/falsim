@@ -12,25 +12,23 @@
 //!   `env_file`, `working_dir`, numeric `user`, `mem_limit` /
 //!   `deploy.resources.limits.memory`, `networks.<name>.ipv4_address`,
 //!   `volumes` (named/anonymous volumes map to crash-consistent ext4 disks;
-//!   relative UTF-8 file bind mounts map to inline `files`), `labels`
+//!   host files and directories map to VirtioFS mounts), `labels`
 //!   (`falsim.*`), and per-service `x-falsim`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use falsim_trace::cluster::{
     ClusterSpecFile, DockerBuildSpec, FaultSpecFile, NemesisSpecFile, NetworkSpecFile,
-    NodeFileSpec, NodeSpecFile,
+    NodeFileSpec, NodeSpecFile, SourceMount,
 };
 use falsim_trace::ebpf::EbpfSpec;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 
 const DEFAULT_VOLUME_DISK_MIB: u64 = 64;
-const MAX_BIND_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Parses a `docker-compose.yml` / `compose.yaml` file into a [`ClusterSpecFile`].
 pub fn parse_compose_file(path: &Path) -> Result<ClusterSpecFile> {
@@ -78,6 +76,9 @@ pub fn from_compose_file(path: &Path, out_path: Option<&Path>) -> Result<Cluster
                 spec.corpus_out = Some(abs_compose_dir.join(corpus_out));
             }
             for node in &mut spec.nodes {
+                for mount in &mut node.mounts {
+                    mount.source = abs_compose_dir.join(&mount.source);
+                }
                 if let Some(img) = &node.image {
                     node.image = Some(crate::oci::rebase_local_oci_ref(img, &abs_compose_dir));
                 }
@@ -447,6 +448,8 @@ struct ComposeNodeFalsim {
     #[serde(default)]
     files: Vec<NodeFileSpec>,
     #[serde(default)]
+    mounts: Vec<SourceMount>,
+    #[serde(default)]
     ebpf: Vec<EbpfSpec>,
 }
 
@@ -695,13 +698,14 @@ fn convert_service(
         None => (None, None),
     };
 
-    // Parse volumes -> persistent ext4 disk + bind-mounted UTF-8 config files.
+    // Parse volumes -> persistent ext4 disk + VirtioFS source mounts.
     let mut disk_mount: Option<String> = x.and_then(|xr| xr.disk_mount.clone());
     let mut disk_mib: Option<u64> = x
         .and_then(|xr| xr.disk_mib)
         .or(label_parse(&labels, "falsim.disk_mib")?);
     let disk_image: Option<PathBuf> = x.and_then(|xr| xr.disk_image.clone());
-    let mut files: Vec<NodeFileSpec> = x.map(|xr| xr.files.clone()).unwrap_or_default();
+    let mut mounts = x.map(|xr| xr.mounts.clone()).unwrap_or_default();
+    let files: Vec<NodeFileSpec> = x.map(|xr| xr.files.clone()).unwrap_or_default();
 
     for vol in &svc.volumes {
         apply_volume(
@@ -711,7 +715,7 @@ fn convert_service(
             dotenv,
             &mut disk_mount,
             &mut disk_mib,
-            &mut files,
+            &mut mounts,
         )?;
     }
 
@@ -825,6 +829,7 @@ fn convert_service(
         disk_mount,
         nested_kvm: x.and_then(|xr| xr.nested_kvm).unwrap_or(false),
         files,
+        mounts,
         aliases,
         extra_hosts,
         ebpf: x.map(|xr| xr.ebpf.clone()).unwrap_or_default(),
@@ -1126,7 +1131,7 @@ fn apply_volume(
     dotenv: &HashMap<String, String>,
     disk_mount: &mut Option<String>,
     disk_mib: &mut Option<u64>,
-    files: &mut Vec<NodeFileSpec>,
+    mounts: &mut Vec<SourceMount>,
 ) -> Result<()> {
     let (kind, source, target, read_only) = match vol {
         ComposeVolume::Short(raw) => {
@@ -1205,36 +1210,16 @@ fn apply_volume(
                     resolved.display()
                 )
             })?;
-            if !meta.is_file() {
+            if !meta.is_file() && !meta.is_dir() {
                 bail!(
-                    "service {svc_name:?}: directory bind mount {}:{} is not supported directly; \
-                     bind-mount individual config files or pack directories into an OCI image / disk image",
-                    resolved.display(),
-                    target
-                );
-            }
-            if meta.len() > MAX_BIND_FILE_BYTES {
-                bail!(
-                    "service {svc_name:?}: bind-mounted file {} is {} bytes (max {} bytes)",
-                    resolved.display(),
-                    meta.len(),
-                    MAX_BIND_FILE_BYTES
-                );
-            }
-            let contents = fs::read_to_string(&resolved).with_context(|| {
-                format!(
-                    "service {svc_name:?}: bind-mounted file {} must be UTF-8 text",
+                    "service {svc_name:?}: expected a regular file or directory at {}",
                     resolved.display()
-                )
-            })?;
-            let mut mode = meta.permissions().mode() & 0o7777;
-            if read_only {
-                mode &= !0o222;
+                );
             }
-            files.push(NodeFileSpec {
-                path: target,
-                contents,
-                mode: Some(mode),
+            mounts.push(SourceMount {
+                source: src_path,
+                target,
+                read_only,
             });
             Ok(())
         }
@@ -1518,9 +1503,9 @@ mod tests {
         assert_eq!(n1.disk_mib, Some(128));
         assert_eq!(n1.mem_mib, Some(384));
         assert_eq!(n1.cores, Some(2));
-        assert_eq!(n1.files.len(), 1);
-        assert_eq!(n1.files[0].path, "/etc/valkey/valkey.conf");
-        assert_eq!(n1.files[0].contents, "appendonly yes\n");
+        assert_eq!(n1.mounts.len(), 1);
+        assert_eq!(n1.mounts[0].target, "/etc/valkey/valkey.conf");
+        assert!(n1.mounts[0].source.ends_with("valkey.conf"));
         assert!(n1.env.contains(&"VALKEY_MODE=cluster".to_string()));
         assert!(n1.env.contains(&"PORT=6379".to_string()));
     }
@@ -1618,7 +1603,7 @@ services:
     }
 
     #[test]
-    fn rejects_invalid_build_combo_dir_bind_mount_and_bad_disk_mib_label() {
+    fn directory_bind_mount_and_invalid_build_or_disk_label() {
         let dir = TestDir::new("rejects");
         let bad_combo = "services:\n  app:\n    build: .\n    image: oci-archive:./a.tar\n";
         let err = parse_compose_str(bad_combo, dir.path(), "x").unwrap_err();
@@ -1628,8 +1613,9 @@ services:
         assert!(parse_compose_str(no_source, dir.path(), "x").is_err());
 
         let dir_mount = "services:\n  app:\n    image: alpine:3.21\n    volumes:\n      - .:/app\n";
-        let err = parse_compose_str(dir_mount, dir.path(), "x").unwrap_err();
-        assert!(err.to_string().contains("directory bind mount"));
+        let mounted = parse_compose_str(dir_mount, dir.path(), "x").unwrap();
+        assert_eq!(mounted.nodes[0].mounts[0].target, "/app");
+        assert!(!mounted.nodes[0].mounts[0].read_only);
 
         let bad_disk_mib = "services:\n  app:\n    image: alpine:3.21\n    labels:\n      falsim.disk_mib: not-a-number\n";
         assert!(parse_compose_str(bad_disk_mib, dir.path(), "x").is_err());
@@ -1720,15 +1706,15 @@ services:
         assert_eq!(n1.clock_skew_ms, -25);
         assert_eq!(n1.clock_drift_ppm, 40);
         assert_eq!(n1.disk_mib, Some(64));
-        let by_path: HashMap<&str, Option<u32>> = n1
-            .files
+        let by_path: HashMap<_, _> = n1
+            .mounts
             .iter()
-            .map(|f| (f.path.as_str(), f.mode))
+            .map(|m| (m.target.as_str(), m.read_only))
             .collect();
-        assert_eq!(by_path.get("/app/run.sh"), Some(&Some(0o755)));
-        assert_eq!(by_path.get("/app/secret.key"), Some(&Some(0o600)));
-        assert_eq!(by_path.get("/etc/app.conf"), Some(&Some(0o444)));
-        assert_eq!(by_path.get("/app/ro-script.sh"), Some(&Some(0o555)));
+        assert!(!by_path["/app/run.sh"]);
+        assert!(!by_path["/app/secret.key"]);
+        assert!(by_path["/etc/app.conf"]);
+        assert!(by_path["/app/ro-script.sh"]);
 
         // Enabling `debug` profile includes `debug_tool`.
         let debug_profiles: HashSet<String> = ["debug".to_string()].into_iter().collect();

@@ -1147,6 +1147,16 @@ pub fn try_run_fork_tree_from_cache(
     home: &Home,
     opts: &ForkRunOptions,
 ) -> Result<Option<ForkRunReport>> {
+    try_run_fork_tree_for_spec(home, opts, None)
+}
+
+/// A source edit invalidates a named fork snapshot even when the user
+/// chooses to keep the cache key and application image.
+pub fn try_run_fork_tree_for_spec(
+    home: &Home,
+    opts: &ForkRunOptions,
+    inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
+) -> Result<Option<ForkRunReport>> {
     if let Some(over) = &opts.branches_override
         && over.is_empty()
     {
@@ -1181,6 +1191,11 @@ pub fn try_run_fork_tree_from_cache(
         return Ok(None);
     };
     drop(db);
+    if let Some((spec, base)) = inputs
+        && !crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
+    {
+        return Ok(None);
+    }
     let decoded = Arc::new(snapshot);
 
     // Derive the exact same guest-visible cluster name for branch 0 as a cold

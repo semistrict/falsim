@@ -827,6 +827,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
 /// whichever branch ran last (#1427).
 #[derive(Clone, Debug)]
 struct SessionBranchState {
+    source_inputs: Vec<Option<falsim_store::Hash>>,
     keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
@@ -1101,7 +1102,7 @@ struct ValidatedSavedSnapshot {
 #[derive(Clone)]
 pub(crate) struct DecodedSavedSnapshot {
     pub(crate) manifest: falsim_trace::cluster::ClusterManifest,
-    keyframes: Vec<ClusterKeyframe>,
+    pub(crate) keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
     node_kf_boots: Vec<u32>,
@@ -1834,6 +1835,12 @@ fn parse_and_validate_saved_snapshot_sqlite(
         pending_guest_fork: state.pending_guest_fork,
     };
     let validated = validate_saved_snapshot_fields(raw)?;
+    crate::cluster::visit_sources(
+        path,
+        &validated.manifest,
+        validated.keyframes.current_slice(),
+        None,
+    )?;
 
     let mut page_hashes = Vec::new();
     let mut images = validated.manifest_images.clone();
@@ -1943,6 +1950,13 @@ fn read_tree_snapshot(db: &mut SessionDb, snap_id: i64) -> Result<DecodedSavedSn
         pending_guest_fork: state.pending_guest_fork,
     };
     let validated = validate_saved_snapshot_fields(raw).context(payload)?;
+    crate::cluster::visit_sources(
+        db.path(),
+        &validated.manifest,
+        validated.keyframes.current_slice(),
+        None,
+    )
+    .context(payload)?;
     let mut keyframes = validated.keyframes.into_current();
     for ckf in &mut keyframes {
         crate::cluster::hydrate_node_monitor_idle(ckf);
@@ -2282,6 +2296,15 @@ impl std::fmt::Debug for ClusterSession {
     }
 }
 
+pub(crate) fn branch_sources(config: &mut falsim_vmm::cluster::ClusterConfig) -> Result<()> {
+    for node in &mut config.nodes {
+        if let Some(source) = &mut node.config.sources {
+            source.start_branch()?;
+        }
+    }
+    Ok(())
+}
+
 impl ClusterSession {
     /// Boots a new interactive multi-node cluster from `spec_file` and `opts`.
     pub fn start(
@@ -2300,10 +2323,11 @@ impl ClusterSession {
     /// prepared [`PreparedCluster`].
     pub(crate) fn start_prepared(
         home: Home,
-        prepared: PreparedCluster,
+        mut prepared: PreparedCluster,
         keyframes_mode: Keyframes,
         echo: bool,
     ) -> Result<ClusterSession> {
+        branch_sources(&mut prepared.cluster_config)?;
         // Always enable KVM dirty logging in interactive sessions so `snapshot()`
         // and periodic keyframes work seamlessly on demand.
         let dirty_log = DirtyLog::On;
@@ -2485,7 +2509,13 @@ impl ClusterSession {
         if let Some(name) = name_override {
             manifest.name = name;
         }
-        let cluster_config = config_from_manifest(&home, &manifest)?;
+        if manifest.nodes.iter().any(|n| n.spec.job.sources.is_some()) {
+            let db = cluster_db_path(&recording_dir(&home)?);
+            SessionDb::create(&db, "fork_tree")?;
+            crate::cluster::visit_sources(path, &manifest, &saved.keyframes, Some(&db))?;
+        }
+        let mut cluster_config = config_from_manifest(&home, &manifest)?;
+        branch_sources(&mut cluster_config)?;
         let pages = LayeredPages {
             local: None,
             ancestor: ancestor_store.as_ref(),
@@ -2597,7 +2627,8 @@ impl ClusterSession {
         if let Some(name) = name_override {
             manifest.name = name;
         }
-        let cluster_config = config_from_manifest(&home, &manifest)?;
+        let mut cluster_config = crate::cluster::config_from_recording(&home, &manifest, &tree_dir)?;
+        branch_sources(&mut cluster_config)?;
         let chunks_dir = cluster_chunks_dir(&tree_dir);
         let store = Store::open(&chunks_dir).with_context(|| {
             format!(
@@ -4390,8 +4421,39 @@ impl ClusterSession {
         files_result_from_inspection(path, list_on_machine(&mut cloned, step, pid, path)?)
     }
 
-    fn capture_branch_state(&self) -> SessionBranchState {
-        SessionBranchState {
+    fn source_inputs(&self) -> Result<Vec<Option<falsim_store::Hash>>> {
+        self.prepared
+            .cluster_config
+            .nodes
+            .iter()
+            .map(|node| node.config.sources.as_ref().map(|fs| fs.inputs()).transpose())
+            .collect()
+    }
+
+    fn source_updates(&self, branch: &SessionBranchState) -> Vec<(i64, falsim_store::Hash)> {
+        self.prepared
+            .cluster_config
+            .nodes
+            .iter()
+            .zip(&branch.source_inputs)
+            .filter_map(|(node, input)| Some((node.config.sources.as_ref()?.branch?, (*input)?)))
+            .collect()
+    }
+
+    fn manifest_with_inputs(
+        &self,
+        inputs: &[Option<falsim_store::Hash>],
+    ) -> falsim_trace::cluster::ClusterManifest {
+        let mut manifest = self.prepared.manifest.clone();
+        for (node, input) in manifest.nodes.iter_mut().zip(inputs) {
+            node.source_inputs = *input;
+        }
+        manifest
+    }
+
+    fn capture_branch_state(&self) -> Result<SessionBranchState> {
+        Ok(SessionBranchState {
+            source_inputs: self.source_inputs()?,
             keyframes: self.keyframes.clone(),
             node_encoders: self.cluster.node_encoders(),
             node_kf_parents: self.node_kf_parents.clone(),
@@ -4409,7 +4471,7 @@ impl ClusterSession {
             last_stop: self.last_stop,
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
-        }
+        })
     }
 
     fn apply_branch_state(&mut self, branch: SessionBranchState) {
@@ -4454,7 +4516,7 @@ impl ClusterSession {
             format!("snap-{id}")
         });
         let snap = SessionSnapshot {
-            branch: self.capture_branch_state(),
+            branch: self.capture_branch_state()?,
         };
         Ok((label, snap))
     }
@@ -4534,7 +4596,14 @@ impl ClusterSession {
 
         {
             let mut db = SessionDb::create(&staged_db, "snapshot")?;
-            db.write_cluster_manifest(&self.prepared.manifest)?;
+            let manifest = self.manifest_with_inputs(&b.source_inputs);
+            crate::cluster::visit_sources(
+                &cluster_db_path(&self.tree_dir),
+                &manifest,
+                &b.keyframes,
+                Some(&staged_db),
+            )?;
+            db.write_cluster_manifest(&manifest)?;
             db.write_net_events(SNAPSHOT_STREAM_RUN_ID, &b.net_events)?;
             db.write_node_traces(SNAPSHOT_STREAM_RUN_ID, &b.node_records)?;
             let mut parent_snap_id: Option<i64> = None;
@@ -4583,7 +4652,7 @@ impl ClusterSession {
         cache: Option<crate::session_db::CacheEntry<'_>>,
     ) -> Result<(i64, DecodedSavedSnapshot)> {
         self.capture_keyframe_now()?;
-        self.write_tree_branch(label, self.capture_branch_state(), cache)
+        self.write_tree_branch(label, self.capture_branch_state()?, cache)
     }
 
     /// Persist either the current state or a previously captured handle without
@@ -4624,11 +4693,12 @@ impl ClusterSession {
         branch: SessionBranchState,
         cache: Option<crate::session_db::CacheEntry<'_>>,
     ) -> Result<(i64, DecodedSavedSnapshot)> {
+        let manifest = self.manifest_with_inputs(&branch.source_inputs);
         let parent_snap_id = self.parent_snap_id;
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
         }
-        let manifest_json = serde_json::to_string(&self.prepared.manifest)?;
+        let manifest_json = serde_json::to_string(&manifest)?;
         let state = SavedSessionState {
             manifest_json: Some(manifest_json),
             node_encoders: branch.node_encoders.clone(),
@@ -4670,7 +4740,7 @@ impl ClusterSession {
             crate::cluster::hydrate_node_monitor_idle(ckf);
         }
         let decoded = DecodedSavedSnapshot {
-            manifest: self.prepared.manifest.clone(),
+            manifest,
             keyframes,
             node_encoders: branch.node_encoders,
             node_kf_parents: branch.node_kf_parents,
@@ -4749,10 +4819,14 @@ impl ClusterSession {
             local: self.store.as_ref(),
             ancestor: None,
         };
-        let _stats = self.cluster.restore_in_place(
-            &snap.branch.keyframes,
-            &pages,
-            &snap.branch.node_records,
+        falsim_store::source::Objects::restore_heads(
+            &cluster_db_path(&self.tree_dir),
+            &self.source_updates(&snap.branch),
+            || self.cluster.restore_in_place(
+                &snap.branch.keyframes,
+                &pages,
+                &snap.branch.node_records,
+            ),
         )?;
         self.cluster.set_node_encoders(&snap.branch.node_encoders);
 
@@ -4771,13 +4845,13 @@ impl ClusterSession {
     /// (vCPUs, dirty-tracked RAM pages, CoW disks, switch state, and session
     /// recorder) for sub-millisecond [`ClusterSession::rewind`] branching.
     pub fn checkpoint(&mut self, name: Option<String>) -> Result<(String, u64, u64)> {
+        let branch = self.capture_branch_state()?;
         let cp_id = self.cluster.checkpoint()?;
         let label = name.unwrap_or_else(|| {
             let id = self.next_cp_id;
             self.next_cp_id += 1;
             format!("cp-{id}")
         });
-        let branch = self.capture_branch_state();
         let ns = branch.cluster_ns;
         let step = branch.cluster_step;
         self.checkpoints
@@ -4807,11 +4881,9 @@ impl ClusterSession {
         }
         let mut branch_events = BranchNetCollector(Vec::new());
         let stats = match branch {
-            Some(b) => self
-                .cluster
-                .rewind_with_branch_observed(cp.id, b, &mut branch_events)?,
-            None => self.cluster.rewind(cp.id)?,
-        };
+            Some(b) => self.cluster.rewind_with_branch_observed(cp.id, b, &mut branch_events),
+            None => self.cluster.rewind(cp.id),
+        }?;
         // Nodes that rebooted or were replaced inline during `branch` already
         // hold fresh encoders with `reset_switches_next`/`reset_io_next` armed;
         // do not overwrite them with the pre-reboot checkpoint's encoders (#8298).
@@ -4925,18 +4997,24 @@ impl ClusterSession {
         let network_json = serde_json::to_value(&net_cfg)?;
 
         let stop_when = parse_stop_when(Some(&self.prepared.manifest.stop_when), false)?;
+        let mut manifest = self.manifest_with_inputs(&self.source_inputs()?);
         let id = if (prepared_run
             || (self.prepared.manifest.nodes.len() == 1
                 && self.prepared.manifest.nodes[0].command.is_some()))
             && self.recorded_faults.is_empty()
+            && manifest.nodes.iter().all(|node| node.source_inputs.is_none())
         {
             self.prepared.id.clone()
         } else {
             compute_cluster_id(
-                &self.prepared.manifest.nodes,
+                &manifest.nodes,
                 &network_json,
                 stop_when,
-                Some(final_ns),
+                if prepared_run && self.recorded_faults.is_empty() {
+                    manifest.max_virtual_ns
+                } else {
+                    Some(final_ns)
+                },
                 self.prepared.manifest.slice_ns,
             )
         };
@@ -5063,9 +5141,9 @@ impl ClusterSession {
             ))
         };
 
-        let mut manifest = self.prepared.manifest.clone();
         manifest.id = id.clone();
-        manifest.max_virtual_ns = Some(final_ns);
+        // Keep the configured budget for future forks. The outcome records
+        // the exact stop time paired with stop_at_step for replay.
         manifest.stop_at_step = Some(final_step);
         manifest.network_json = network_json;
         manifest.outcome = Some(ClusterRunOutcome {
@@ -5291,15 +5369,19 @@ fn cluster_staging_root(home: &Home) -> PathBuf {
     home.clusters().join(".staging")
 }
 
-fn recording_store(home: &Home, prepared: &PreparedCluster) -> Result<(PathBuf, Option<LockFile>)> {
-    let dir = match home.entry_dir() {
+pub(crate) fn recording_dir(home: &Home) -> Result<PathBuf> {
+    Ok(match home.entry_dir() {
         Some(path) => path.to_owned(),
         None => home
             .with_entry_point(Path::new("interactive"))?
             .entry_dir()
             .context("missing entry directory")?
             .to_owned(),
-    };
+    })
+}
+
+fn recording_store(home: &Home, prepared: &PreparedCluster) -> Result<(PathBuf, Option<LockFile>)> {
+    let dir = recording_dir(home)?;
     let lease = entry_lease(home, &dir)?;
     create_dir_all_and_sync(&cluster_chunks_dir(&dir))?;
     let mut db = SessionDb::create(&cluster_db_path(&dir), "fork_tree")?;
@@ -5414,6 +5496,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
         .iter()
         .enumerate()
         .map(|(idx, &name)| ClusterNodeManifest {
+            source_inputs: None,
             oci_digest: None,
             command: None,
             name: name.to_string(),
@@ -5476,6 +5559,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
                     hostname: name.to_string(),
                     root: Root::Initramfs,
                     files: Vec::new(),
+                    sources: None,
                     outputs: Vec::new(),
                     output: Output::Plain,
                     sandbox: Sandbox::Shared,
@@ -5492,6 +5576,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
         .collect();
 
     ClusterManifest {
+        source_inputs_omitted: false,
         version: CLUSTER_MANIFEST_VERSION,
         id: RunId::parse("0123456789abcdef").expect("valid run id"),
         name: "test-cluster".to_string(),
@@ -6374,6 +6459,7 @@ mod saved_snapshot_tests {
         };
         let make_state =
             |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| SessionBranchState {
+                source_inputs: vec![None],
                 keyframes: kfs.to_vec(),
                 node_encoders: vec![None],
                 node_kf_parents: vec![None],

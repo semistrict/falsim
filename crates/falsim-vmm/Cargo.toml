@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 # Content-addressed page store, opened directly by cluster workers during
 # parallel snapshot capture and restore instead of copying raw pages over IPC.
 falsim-store = { version = "0.3.0", path = "../falsim-store" }
@@ -21,7 +22,10 @@ falsim-trace = { version = "0.3.0", path = "../falsim-trace" }
 anyhow = "1"
 bincode = "1"
 blake3 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+
+[dev-dependencies]
+diesel = { version = "2", default-features = false, features = ["sqlite"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The KVM ioctls and the structures they pass, from rust-vmm.

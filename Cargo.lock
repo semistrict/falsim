@@ -679,6 +679,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "blake3",
+ "diesel",
  "falsim-store",
  "falsim-trace",
  "iced-x86",
@@ -686,6 +687,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "object",
+ "rustix",
  "serde",
  "zstd",
 ]

@@ -523,30 +523,8 @@ function collectComposeInputPaths(composePath: string): {
           }
         }
       }
-      if (Array.isArray(svc.volumes)) {
-        for (const vol of svc.volumes) {
-          let hostSource: string | null = null;
-          if (typeof vol === "string") {
-            const firstColon = vol.indexOf(":");
-            if (firstColon > 0) {
-              const candidate = vol.slice(0, firstColon);
-              if (candidate.startsWith(".") || candidate.startsWith("/")) {
-                hostSource = candidate;
-              }
-            }
-          } else if (
-            vol &&
-            typeof vol === "object" &&
-            vol.type === "bind" &&
-            typeof vol.source === "string"
-          ) {
-            hostSource = vol.source;
-          }
-          if (hostSource !== null) {
-            paths.add(path.resolve(baseDir, hostSource));
-          }
-        }
-      }
+      // The server checks only inputs observed by the saved guest. Walking
+      // bind mounts here would read the whole checkout before the first boot.
     }
   } catch {
     // Compose content itself is still hashed via absCompose.

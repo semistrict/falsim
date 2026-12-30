@@ -224,7 +224,10 @@ impl Machine {
         let virtio_fs = (config.virtio_devices && vm.gic_enabled())
             .then_some(())
             .and(top.coverage)
-            .map(|(info, _)| crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+            .map(|(info, _)| {
+                crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size))
+                    .with_sources(config)
+            });
         let virtio_vsock = (config.virtio_devices && vm.gic_enabled())
             .then(crate::virtio_vsock::VirtioVsock::default);
         let virtio_net = (config.virtio_devices && vm.gic_enabled())
@@ -2550,6 +2553,7 @@ mod tests {
             disk_image_hash: None,
             disk_dir: None,
             disk_attached: false,
+            sources: None,
             nested_kvm: false,
             x86_nested_phys_bits: None,
             coverage: false,

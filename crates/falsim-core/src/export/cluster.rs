@@ -65,6 +65,18 @@ pub(super) fn write_replay<W: Write>(
         }
     }
     let frames = load_cluster_keyframes(&cluster.dir, &cluster.manifest)?;
+    let mut sent = BTreeSet::new();
+    crate::cluster::walk_sources(
+        &cluster_db_path(&cluster.dir),
+        &cluster.manifest,
+        &frames,
+        |hash, bytes| {
+            if sent.insert(hash) {
+                append_bytes(tar, &format!("inputs/sources/{}", hex(&hash)), &bytes)?;
+            }
+            Ok(())
+        },
+    )?;
     let mut hashes = Vec::new();
     for (i, frame) in frames.iter().enumerate() {
         collect_keyframe_live_assets(frame, &mut hashes, &mut Vec::new())?;
@@ -119,6 +131,12 @@ pub(super) fn place(
     }
     let replayable = staging.join(INPUTS_DIR).exists();
     let mut frames = Vec::new();
+    let source_db = staging
+        .parent()
+        .context("missing import workdir")?
+        .join("sources.sqlite");
+    let has_sources = manifest.nodes.iter().any(|n| n.spec.job.sources.is_some());
+    manifest.source_inputs_omitted = has_sources && !replayable;
     let mut hashes = Vec::new();
     let mut inputs = Vec::new();
     if replayable {
@@ -129,6 +147,21 @@ pub(super) fn place(
             frames.push(frame);
         }
         validate_cluster_keyframe_ram(&frames, &manifest)?;
+        if has_sources {
+            SessionDb::create(&source_db, "snapshot")?;
+            let mut objects = falsim_store::source::Objects::open(&source_db, true)?;
+            for file in fs::read_dir(staging.join("inputs/sources"))? {
+                let file = file?;
+                let key = blake3::Hash::from_hex(
+                    file.file_name().to_str().context("invalid source digest")?,
+                )?;
+                if file.metadata()?.len() > 64 << 20 {
+                    bail!("oversized VirtioFS object");
+                }
+                objects.put(&[(*key.as_bytes(), fs::read(file.path())?)])?;
+            }
+            crate::cluster::visit_sources(&source_db, &manifest, &frames, None)?;
+        }
         if !hashes.is_empty() {
             let pages = staged_pages.context("recording archive is missing its pages")?;
             verify_pages_present_in_chunks_dir(&hashes, pages.path())?;
@@ -230,6 +263,9 @@ pub(super) fn place(
         if db.get_blob(&key, Some(&store))?.is_none() {
             db.put_blob(&key, &fs::read(staging.join(BOOKMARKS))?, &mut store)?;
         }
+    }
+    if has_sources && replayable {
+        crate::cluster::visit_sources(&source_db, &manifest, &frames, Some(db.path()))?;
     }
     db.write_run_recording(&manifest, None, &encoded, &events, &records, false)?;
     ClusterRun { dir, manifest }.node_run(&name)
