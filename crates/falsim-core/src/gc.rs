@@ -637,7 +637,9 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("reading {}", home.warm_roots().display())),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading {}", home.warm_roots().display()));
+        }
     }
 
     // Stale OCI staging directories and orphaned OCI metadata under
@@ -777,8 +779,12 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(e)
-                .with_context(|| format!("reading cluster staging directory {}", cluster_staging.display()));
+            return Err(e).with_context(|| {
+                format!(
+                    "reading cluster staging directory {}",
+                    cluster_staging.display()
+                )
+            });
         }
     }
 
@@ -1251,7 +1257,10 @@ mod tests {
         let err = collect(&home, Act::Remove).expect_err(
             "GC must fail closed on 1-byte corrupt v3 VirtIO trailer without trailing garbage",
         );
-        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("decoding standalone keyframe"),
+            "{err:#}"
+        );
         let store = Store::open(&home.store()).unwrap();
         assert!(store.contains(&hashes[0]));
         assert!(store.contains(&hashes[1]));
@@ -1265,7 +1274,10 @@ mod tests {
         fs::write(&kf_path, &trailing).unwrap();
         let err = collect(&home, Act::Remove)
             .expect_err("GC must fail closed when a standalone keyframe has trailing garbage");
-        assert!(format!("{err:#}").contains("decoding standalone keyframe"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("decoding standalone keyframe"),
+            "{err:#}"
+        );
         let store = Store::open(&home.store()).unwrap();
         assert!(store.contains(&hashes[0]));
         assert!(store.contains(&hashes[1]));
@@ -1452,10 +1464,9 @@ mod tests {
         // Create a recorded cluster dir with `falsim.sqlite` + local `chunks/`.
         let cdir = home.clusters().join("c1");
         fs::create_dir_all(&cdir).unwrap();
-        let disk_base_hash =
-            blake3::Hash::from(falsim_vmm::disk::hash_file(&disk_base).unwrap())
-                .to_hex()
-                .to_string();
+        let disk_base_hash = blake3::Hash::from(falsim_vmm::disk::hash_file(&disk_base).unwrap())
+            .to_hex()
+            .to_string();
         let mut cluster_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         cluster_manifest.nodes[0].disk_image = Some(disk_base.clone());
         cluster_manifest.nodes[0].disk_image_hash = Some(disk_base_hash);
@@ -1507,11 +1518,27 @@ mod tests {
         let encoded_cluster_ckf = crate::cluster::encode_keyframe(&cluster_ckf).unwrap();
         let write_cluster_db = |kf_payload: &[u8]| {
             let db_path = cluster_db_path(&cdir);
-            let _ = fs::remove_file(&db_path);
             let mut db = SessionDb::create(&db_path, "cluster").unwrap();
+            if let Some(row) = db
+                .load_all_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME)
+                .unwrap()
+                .first()
+            {
+                db.update_snapshot_payload(row.snap_id, kf_payload).unwrap();
+                db.seal_single_file().unwrap();
+                return;
+            }
             db.write_cluster_manifest(&cluster_manifest).unwrap();
-            db.insert_snapshot(None, SNAPSHOT_KIND_KEYFRAME, None, 1000, 10, kf_payload)
-                .unwrap();
+            db.insert_snapshot(
+                None,
+                None,
+                SNAPSHOT_KIND_KEYFRAME,
+                None,
+                1000,
+                10,
+                kf_payload,
+            )
+            .unwrap();
             db.seal_single_file().unwrap();
         };
         write_cluster_db(&encoded_cluster_ckf);
@@ -1573,22 +1600,40 @@ mod tests {
         let write_exported_snap = |manifest: &falsim_trace::cluster::ClusterManifest,
                                    faults_json: &str,
                                    extra_tail: &[u8]| {
-            let _ = fs::remove_file(&exported_snap);
             let mut db = SessionDb::create(&exported_snap, "snapshot").unwrap();
+            let mut state_bytes =
+                crate::cluster_session::test_encode_saved_session_state(1, faults_json);
+            state_bytes.extend_from_slice(extra_tail);
+            if let Some(row) = db
+                .load_all_snapshots_by_kind(SNAPSHOT_KIND_SAVED)
+                .unwrap()
+                .first()
+            {
+                db.update_snapshot_payload(row.snap_id, &state_bytes)
+                    .unwrap();
+                db.seal_single_file().unwrap();
+                return;
+            }
             db.write_cluster_manifest(manifest).unwrap();
-            db.write_net_events(&[]).unwrap();
-            db.write_node_traces(&[Vec::new()]).unwrap();
+            db.write_net_events(crate::session_db::SNAPSHOT_STREAM_RUN_ID, &[])
+                .unwrap();
+            db.write_node_traces(crate::session_db::SNAPSHOT_STREAM_RUN_ID, &[Vec::new()])
+                .unwrap();
             let kf_bytes = crate::cluster::encode_keyframe(&exported_ckf).unwrap();
             let kf_id = db
-                .insert_snapshot(None, SNAPSHOT_KIND_KEYFRAME, None, 2000, 20, &kf_bytes)
+                .insert_snapshot(
+                    None,
+                    None,
+                    SNAPSHOT_KIND_KEYFRAME,
+                    None,
+                    2000,
+                    20,
+                    &kf_bytes,
+                )
                 .unwrap();
-            let mut state_bytes = crate::cluster_session::test_encode_saved_session_state(
-                1,
-                faults_json,
-            );
-            state_bytes.extend_from_slice(extra_tail);
             db.insert_snapshot(
                 Some(kf_id),
+                None,
                 SNAPSHOT_KIND_SAVED,
                 Some("snap-1"),
                 2000,
@@ -1689,9 +1734,7 @@ mod tests {
         fs::create_dir_all(&protected_xfer_dir).unwrap();
         let protected_link = protected_xfer_dir.join("live-base-link.img");
         fs::hard_link(&disk_base, &protected_link).unwrap();
-        let stale_root_tmp = home
-            .snapshot_roots()
-            .join(format!(".tmp-{NO_PROCESS}-0"));
+        let stale_root_tmp = home.snapshot_roots().join(format!(".tmp-{NO_PROCESS}-0"));
         fs::write(&stale_root_tmp, b"partial").unwrap();
 
         // First GC pass:
@@ -1799,7 +1842,7 @@ mod tests {
             let encoded = crate::cluster::encode_keyframe(&ckf).unwrap();
             let mut db = SessionDb::create(&cluster_db_path(&cdir), "cluster").unwrap();
             db.write_cluster_manifest(&manifest).unwrap();
-            db.insert_snapshot(None, SNAPSHOT_KIND_KEYFRAME, None, 1000, 10, &encoded)
+            db.insert_snapshot(None, None, SNAPSHOT_KIND_KEYFRAME, None, 1000, 10, &encoded)
                 .unwrap();
             db.seal_single_file().unwrap();
             h
@@ -1885,7 +1928,7 @@ mod tests {
         {
             let mut db = SessionDb::create(&cluster_db_path(&legacy_dir), "cluster").unwrap();
             db.write_cluster_manifest(&legacy_m).unwrap();
-            db.insert_snapshot(None, SNAPSHOT_KIND_KEYFRAME, None, 100, 1, &v2_bytes)
+            db.insert_snapshot(None, None, SNAPSHOT_KIND_KEYFRAME, None, 100, 1, &v2_bytes)
                 .unwrap();
             db.seal_single_file().unwrap();
         }
@@ -1901,17 +1944,29 @@ mod tests {
         {
             let mut db = SessionDb::create(&cluster_db_path(&newer_dir), "cluster").unwrap();
             db.write_cluster_manifest(&newer_m).unwrap();
-            db.insert_snapshot(None, SNAPSHOT_KIND_KEYFRAME, None, 100, 1, &v99_bytes)
+            db.insert_snapshot(None, None, SNAPSHOT_KIND_KEYFRAME, None, 100, 1, &v99_bytes)
                 .unwrap();
             db.seal_single_file().unwrap();
         }
 
         let err = collect(&h, Act::Remove).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("2 artifact(s) failed validation"), "got: {msg}");
-        assert!(msg.contains("2222222222222222"), "missing legacy cluster in: {msg}");
-        assert!(msg.contains("3333333333333333"), "missing newer cluster in: {msg}");
-        assert!(msg.contains("upgrade falsim"), "missing upgrade hint in: {msg}");
+        assert!(
+            msg.contains("2 artifact(s) failed validation"),
+            "got: {msg}"
+        );
+        assert!(
+            msg.contains("2222222222222222"),
+            "missing legacy cluster in: {msg}"
+        );
+        assert!(
+            msg.contains("3333333333333333"),
+            "missing newer cluster in: {msg}"
+        );
+        assert!(
+            msg.contains("upgrade falsim"),
+            "missing upgrade hint in: {msg}"
+        );
         assert!(
             msg.contains("falsim cluster prune --invalid --dry-run"),
             "missing prune hint in: {msg}"

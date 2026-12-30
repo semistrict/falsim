@@ -1241,68 +1241,29 @@ therefore stores each 4 KiB page once, named by its BLAKE3 hash and compressed
 with zstd at its fastest level. The all-zero page is never stored. A keyframe
 hashes its pages, and compresses the new ones, on up to eight threads, then
 writes them in order on the monitor's thread, so the store's files hold what
-one thread would have written. Pages go into append-only pack files with an
-append-only index. A crash can leave at most a torn last index entry, which is
-dropped when the store opens. Pages no keyframe names any more stay until
-`falsim gc` removes them (see [Removing runs](#removing-runs)).
+one thread would have written. Each cluster recording or fork tree has one
+`falsim.sqlite` database alongside a `chunks/` directory. An exported
+snapshot uses its own SQLite file and a sibling `<filename>.chunks/`.
+Standalone recordings keep their catalog in `store/falsim.sqlite`.
 
-The index can also name a page that is not in its pack. Each writer appends
-pages to a pack of its own and entries to the shared index, and syncing the
-index makes every writer's entries durable, including ones whose pages are
-still in the page cache; a power loss then leaves entries without pages. A
-disk that fills while an entry is written leaves part of one, and every entry
-any writer appends after it is shifted and reads as nothing. Recording the
-same run again does not mend either: the run is deterministic, it puts the
-same pages, and the store skips them as already there. So an opener with the
-store to itself, or `falsim gc`, verifies the entries written since the index
-was last marked verified: an entry whose page lies past its pack's end, or
-whose bytes do not decompress and hash to its name, is dropped, with every
-entry after a shifted one, and the segments covering the dropped entries go.
-The dropped pages are absent, and the next keyframe that has them puts them
-again. The last store to close marks the whole index verified once every
-pack is synced, so a session that ends well leaves nothing to verify; a
-writer whose index write came up short raises a flag that keeps every close
-from marking. Verifying the whole index at every open would be too slow: on
-a store of 20.7 million pages, 18.5 GB of packs, reading every page took 55
-s on eight threads, and checking only that each page lies within its pack,
-which reads the 1 GB index alone, 1.8 s.
+The `chunks` table maps each hash to a pack number, offset, compressed
+length, original length and codec. The `packs` table records each pack's
+committed length, creation time and whether it is sealed. Only compressed
+frames go in the numbered pack files. Diesel migrations version the catalog.
+The previous flat index format is unsupported.
 
-A store with many runs has millions of index entries, too many to read into
-memory every time it opens. The index's entries are also kept in a few sorted
-segments: files of entries sorted by hash, mapped into memory and searched with
-an interpolation search, each covering a stretch of the index from where the
-one before ends. An opener reads into memory only the entries after the last
-segment. Once a million have gathered there, it sorts them into a new segment,
-and the new segment takes in the segments before it, merged as it is written,
-while the newest of them covers at most twice what the new one does. So each
-segment covers more than twice the one after it, a store has about log2 of its
-millions of entries' segments, and an entry is rewritten about that many times.
-Before, a single sorted copy of the whole index was read into memory, sorted
-and rewritten for every million entries added. Growing an index to 16.8 million
-entries a million at a time, opening the store after each million (the
-`index_growth` example of `falsim-store`, on a 4-core cloud VM):
+Workers cache locations in memory. A writer compresses pages in parallel,
+then takes the SQLite write lock and checks for pages another worker just
+published. It appends the remaining frames, flushes them and commits their
+locations and pack lengths together. A failed append leaves no visible
+reference. Recovery trims an uncommitted tail under the same write lock
+and rejects a pack shorter than its committed length. Each read checks the
+decompressed length and BLAKE3 hash.
 
-| Index files              | Opening, all 16 | Slowest open | Written | Most memory | Lookup, found | Lookup, missing |
-| ------------------------ | --------------- | ------------ | ------- | ----------- | ------------- | --------------- |
-| One sorted copy (before) | 22.0 s          | 2.4 s        | 6.4 GiB | 864 MiB     | 710 ns        | 2.37 µs         |
-| Sorted segments          | 6.9 s           | 1.4 s        | 2.3 GiB | 72 MiB      | 860 ns        | 2.98 µs         |
-
-A lookup searches the segments oldest first, the oldest holding most pages, so
-it costs another search for each segment past the one that has the page, and a
-page not stored costs one in every segment; at 16.8 million entries there were
-one to three. A missing page also costs rereading the index past the segments,
-most of that column. A store that falsim 0.12 sorted is read with its sorted
-copy as the first segment, until a merge takes it in.
-
-The segments also keep a hard link to the index they describe, named
-`index.segments`. A collector replaces the index by rename, so an opener
-rejects segments whose link names another file, even after a 0.12 collector
-that does not know about segments. Comparing only the entries at a segment's
-ends misses a collection that moves an interior page. The link prevents the
-old index's inode number from being reused; an exclusive opener removes a
-stale link, releasing the old index. Rebinding the cache removes stale
-segments durably before linking the new index. A copied store that loses the
-hard-link relationship rebuilds its segments from the index.
+A saved fork, its keyframes and its trace streams commit together after the
+workers publish the pages. Failed snapshots can leave unreferenced pages.
+Sibling forks reuse their parent's pages directly. Removing the recording
+directory removes its database and all its local packs.
 
 Keyframe memory is a table of page hashes bounded by the VM's allocated RAM.
 Full keyframes and deltas reject out-of-range page numbers before allocating
@@ -1451,14 +1412,12 @@ use something it would remove:
   Every store holds a shared lock on `store/lock`, and `falsim gc` takes it
   exclusively, so a store opened while it runs waits for it to finish.
 
-Removing pages rewrites the store. The pages that stay are copied, as stored,
-out of every pack that holds anything else into new packs, and a new index of
-only those pages replaces the old one with a rename. The old packs are deleted
-after the rename. A crash before it leaves the old index naming every page
-where it was, and one after leaves the new index naming every page where it
-is; either way the next `falsim gc` deletes the packs no entry names. The
-copy needs as much free space as the pages that stay in the packs it
-rewrites.
+For standalone runs, collection copies retained frames from mixed packs
+into new files and syncs them. It commits the replacement locations and
+deletions in one SQLite transaction before removing the old packs. A crash
+on either side of the commit leaves the referenced packs intact. The next
+collection reclaims abandoned packs. The copy needs as much free space as
+the retained frames in the packs it rewrites.
 
 ## Exploring interleavings
 

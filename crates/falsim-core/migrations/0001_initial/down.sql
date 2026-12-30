@@ -1,5 +1,6 @@
 DROP TABLE IF EXISTS blobs;
-DROP TABLE IF EXISTS node_traces;
-DROP TABLE IF EXISTS net_events;
+DROP TABLE IF EXISTS node_trace_chunks;
+DROP TABLE IF EXISTS net_event_chunks;
 DROP TABLE IF EXISTS snapshots;
+DROP TABLE IF EXISTS runs;
 DROP TABLE IF EXISTS session;

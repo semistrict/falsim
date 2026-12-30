@@ -1,13 +1,18 @@
-//! Per-session and per-cluster synchronous SQLite metadata database (`diesel` +
-//! `diesel_migrations` under `crates/falsim-core/migrations/`) paired with a
-//! local content-addressed chunk store (`<dir>/falsim.sqlite` + `<dir>/chunks/`).
+//! Per-session, per-cluster, and per-fork-tree synchronous SQLite metadata
+//! database with Diesel migrations in `falsim-core` and `falsim-store`
+//! paired with a local content-addressed chunk store (`<dir>/falsim.sqlite` +
+//! `<dir>/chunks/`).
 //!
-//! Each live session, fork tree, cluster recording, or exported snapshot owns
-//! its own self-contained SQLite database (typed single-row `session` table,
-//! `snapshots` tree, `net_events`, `node_traces`, and small blobs `<= 4 KiB`
-//! inline) paired with a local `falsim_store::Store` directory (`chunks/`) for
-//! larger blobs and 4 KiB guest RAM / ext4 disk pages. Removing a session,
-//! cache entry, or cluster directory reclaims all of its chunks immediately
+//! Each standalone cluster recording, exported snapshot, or entire forking tree
+//! owns one self-contained SQLite database (single-row `session` header, `runs`
+//! table, `snapshots` tree with `parent_id` pointers, 64 KiB framed
+//! `net_event_chunks` and `node_trace_chunks`, and small blobs `<= 4 KiB`
+//! inline) paired with one local `falsim_store::Store` directory (`chunks/`)
+//! for larger blobs and 4 KiB guest RAM / ext4 disk pages.
+//!
+//! Sibling branches of a `sim.fork()` tree share the tree's single `falsim.sqlite`
+//! and `chunks/` directory directly with zero pre-fork page copying, and
+//! removing a tree or cluster directory reclaims 100% of its chunks immediately
 //! with no global chunk GC pass.
 
 use std::collections::HashSet;
@@ -21,30 +26,40 @@ use diesel::migration::MigrationSource;
 use diesel::prelude::*;
 use diesel::sqlite::{Sqlite, SqliteConnection};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-use falsim_store::{Hash, Store, ZERO_PAGE};
-use falsim_trace::cluster::ClusterManifest;
+use falsim_store::{Hash, Store, ZERO_PAGE, connect_sqlite};
+use falsim_trace::cluster::{ClusterManifest, ClusterVerdict};
 use falsim_trace::net_log::{NetEvent, decode_single_event, encode_single_event};
 use falsim_vmm::snapshot::Pages;
 
 use crate::cluster::{NewerFormatVersionError, parse_cluster_manifest};
 use crate::home::Home;
 
-/// Filename of the per-cluster / per-session SQLite metadata database.
-pub const CLUSTER_DB_FILE: &str = "falsim.sqlite";
+/// Filename of the per-cluster / per-fork-tree SQLite metadata database.
+pub const CLUSTER_DB_FILE: &str = falsim_store::DATABASE;
 
-/// Subdirectory inside a session or cluster directory holding local
+/// Subdirectory inside a session, cluster, or fork-tree directory holding local
 /// content-addressed chunks (`falsim_store::Store`).
-pub const CHUNKS_DIR_NAME: &str = "chunks";
+pub const CHUNKS_DIR_NAME: &str = falsim_store::CHUNKS;
 
 /// Maximum payload size stored inline inside SQLite's `blobs` table.
 /// Payloads strictly larger than this live in the local `chunks/` store.
 pub const INLINE_BLOB_THRESHOLD: usize = 4096;
+
+/// Target payload size per framed chunk row in `node_trace_chunks` and
+/// `net_event_chunks` (~64 KiB keeps B-tree row counts ~1000x smaller than
+/// per-event rows while preserving fast step-range lookups).
+const TRACE_CHUNK_TARGET_BYTES: usize = 64 * 1024;
 
 /// Snapshot row kind for recorded cluster keyframes.
 pub const SNAPSHOT_KIND_KEYFRAME: &str = "keyframe";
 
 /// Snapshot row kind for saved interactive / fork cluster snapshots.
 pub const SNAPSHOT_KIND_SAVED: &str = "saved_snapshot";
+
+/// `run_id` placeholder used for pre-fork / standalone snapshot rows in
+/// `net_event_chunks` and `node_trace_chunks` that do not belong to a finished
+/// `runs` row.
+pub const SNAPSHOT_STREAM_RUN_ID: &str = "";
 
 /// Compile-time embedded Diesel migrations from `crates/falsim-core/migrations/`.
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
@@ -72,9 +87,22 @@ mod schema {
     }
 
     diesel::table! {
+        runs (run_id) {
+            run_id -> Text,
+            parent_snap_id -> Nullable<BigInt>,
+            name -> Text,
+            created -> BigInt,
+            verdict_state -> Text,
+            trace_hash -> Nullable<Text>,
+            manifest_json -> Text,
+        }
+    }
+
+    diesel::table! {
         snapshots (snap_id) {
             snap_id -> BigInt,
             parent_id -> Nullable<BigInt>,
+            run_id -> Nullable<Text>,
             kind -> Text,
             label -> Nullable<Text>,
             cluster_ns -> BigInt,
@@ -84,18 +112,22 @@ mod schema {
     }
 
     diesel::table! {
-        net_events (seq) {
-            seq -> BigInt,
-            ns -> BigInt,
+        net_event_chunks (run_id, chunk_idx) {
+            run_id -> Text,
+            chunk_idx -> BigInt,
+            start_ns -> BigInt,
+            end_ns -> BigInt,
             payload -> Binary,
         }
     }
 
     diesel::table! {
-        node_traces (node_idx, seq) {
+        node_trace_chunks (run_id, node_idx, chunk_idx) {
+            run_id -> Text,
             node_idx -> BigInt,
-            seq -> BigInt,
-            step -> BigInt,
+            chunk_idx -> BigInt,
+            start_step -> BigInt,
+            end_step -> BigInt,
             payload -> Binary,
         }
     }
@@ -123,6 +155,7 @@ mod schema {
 struct DbSnapshotRow {
     snap_id: i64,
     parent_id: Option<i64>,
+    run_id: Option<String>,
     kind: String,
     label: Option<String>,
     cluster_ns: i64,
@@ -134,6 +167,7 @@ struct DbSnapshotRow {
 #[diesel(table_name = schema::snapshots)]
 struct NewSnapshotRow<'a> {
     parent_id: Option<i64>,
+    run_id: Option<&'a str>,
     kind: &'a str,
     label: Option<&'a str>,
     cluster_ns: i64,
@@ -142,19 +176,35 @@ struct NewSnapshotRow<'a> {
 }
 
 #[derive(Insertable)]
-#[diesel(table_name = schema::net_events)]
-struct NewNetEventRow<'a> {
-    seq: i64,
-    ns: i64,
+#[diesel(table_name = schema::runs)]
+struct NewRunRow<'a> {
+    run_id: &'a str,
+    parent_snap_id: Option<i64>,
+    name: &'a str,
+    created: i64,
+    verdict_state: &'a str,
+    trace_hash: Option<&'a str>,
+    manifest_json: &'a str,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = schema::net_event_chunks)]
+struct NewNetEventChunkRow<'a> {
+    run_id: &'a str,
+    chunk_idx: i64,
+    start_ns: i64,
+    end_ns: i64,
     payload: &'a [u8],
 }
 
 #[derive(Insertable)]
-#[diesel(table_name = schema::node_traces)]
-struct NewNodeTraceRow<'a> {
+#[diesel(table_name = schema::node_trace_chunks)]
+struct NewNodeTraceChunkRow<'a> {
+    run_id: &'a str,
     node_idx: i64,
-    seq: i64,
-    step: i64,
+    chunk_idx: i64,
+    start_step: i64,
+    end_step: i64,
     payload: &'a [u8],
 }
 
@@ -181,6 +231,7 @@ impl From<DbSnapshotRow> for SnapshotRow {
         Self {
             snap_id: r.snap_id,
             parent_id: r.parent_id,
+            run_id: r.run_id,
             kind: r.kind,
             label: r.label,
             cluster_ns: r.cluster_ns as u64,
@@ -190,32 +241,13 @@ impl From<DbSnapshotRow> for SnapshotRow {
     }
 }
 
-/// Encodes a filesystem path as a SQLite `file:` URI with query parameters so
-/// arbitrary filenames (including spaces, `?`, `#`, and `%`) open safely in
-/// strict read-only (`mode=ro`) or read-write-create (`mode=rwc`) mode.
-fn sqlite_uri(path: &Path, mode: &str) -> Result<String> {
-    let raw = path
-        .to_str()
-        .with_context(|| format!("non-UTF-8 sqlite path {}", path.display()))?;
-    let mut encoded = String::with_capacity(raw.len() + 24);
-    encoded.push_str("file:");
-    for ch in raw.chars() {
-        match ch {
-            '%' => encoded.push_str("%25"),
-            '?' => encoded.push_str("%3F"),
-            '#' => encoded.push_str("%23"),
-            ' ' => encoded.push_str("%20"),
-            _ => encoded.push(ch),
-        }
-    }
-    encoded.push_str("?mode=");
-    encoded.push_str(mode);
-    Ok(encoded)
-}
-
 fn known_migration_versions() -> Result<Vec<String>> {
-    let migrations = MigrationSource::<Sqlite>::migrations(&MIGRATIONS)
+    let mut migrations = MigrationSource::<Sqlite>::migrations(&MIGRATIONS)
         .map_err(|e| anyhow!("loading embedded diesel migrations: {e}"))?;
+    migrations.extend(
+        MigrationSource::<Sqlite>::migrations(&falsim_store::MIGRATIONS)
+            .map_err(|e| anyhow!("loading chunk migrations: {e}"))?,
+    );
     let mut versions: Vec<String> = migrations
         .into_iter()
         .map(|m| m.name().version().to_string())
@@ -228,23 +260,6 @@ fn parse_migration_number(version: &str) -> Option<u32> {
     version.parse::<u32>().ok()
 }
 
-fn configure_connection(conn: &mut SqliteConnection, read_only: bool) -> Result<()> {
-    conn.batch_execute(
-        "PRAGMA busy_timeout = 30000; \
-         PRAGMA foreign_keys = ON; \
-         PRAGMA cache_size = -16384;",
-    )?;
-    if read_only {
-        conn.batch_execute("PRAGMA query_only = ON;")?;
-    } else {
-        conn.batch_execute(
-            "PRAGMA journal_mode = WAL; \
-             PRAGMA synchronous = NORMAL;",
-        )?;
-    }
-    Ok(())
-}
-
 fn verify_applied_migrations(conn: &mut SqliteConnection, path: &Path) -> Result<()> {
     use schema::__diesel_schema_migrations::dsl as mig;
 
@@ -254,7 +269,10 @@ fn verify_applied_migrations(conn: &mut SqliteConnection, path: &Path) -> Result
         .load(conn)
         .with_context(|| format!("reading migration table from {}", path.display()))?;
     if applied.is_empty() {
-        bail!("sqlite database {} has no applied migrations", path.display());
+        bail!(
+            "sqlite database {} has no applied migrations",
+            path.display()
+        );
     }
 
     let known = known_migration_versions()?;
@@ -289,15 +307,205 @@ fn verify_applied_migrations(conn: &mut SqliteConnection, path: &Path) -> Result
             path.display()
         );
     }
+    if applied != known {
+        bail!(
+            "incomplete or unsupported SQLite migrations in {}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
-/// Returns the SQLite database path inside a cluster or session directory.
+fn verdict_state_str(verdict: &ClusterVerdict) -> &'static str {
+    match verdict {
+        ClusterVerdict::Unfinished => "unfinished",
+        ClusterVerdict::Passed => "passed",
+        ClusterVerdict::Failed { .. } => "failed",
+    }
+}
+
+/// Computes the deterministic BLAKE3 digest over `net_events` and every node's
+/// `node_records` directly in memory (zero SQLite readback).
+pub fn compute_trace_hash_in_memory(
+    net_events: &[NetEvent],
+    node_records: &[Vec<(u64, Vec<u8>)>],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"falsim-sqlite-trace-v1\0");
+    for ev in net_events {
+        let ns = ev.ns() as i64;
+        let payload = encode_single_event(ev);
+        hasher.update(&ns.to_le_bytes());
+        hasher.update(&(payload.len() as u64).to_le_bytes());
+        hasher.update(&payload);
+    }
+    for (node_idx, records) in node_records.iter().enumerate() {
+        hasher.update(&(node_idx as u64).to_le_bytes());
+        for (step, payload) in records {
+            let step_i64 = *step as i64;
+            hasher.update(&step_i64.to_le_bytes());
+            hasher.update(&(payload.len() as u64).to_le_bytes());
+            hasher.update(payload);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn write_net_event_chunks_tx(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    events: &[NetEvent],
+) -> Result<()> {
+    use schema::net_event_chunks::dsl as nec;
+
+    diesel::delete(nec::net_event_chunks.filter(nec::run_id.eq(run_id))).execute(conn)?;
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut chunk_idx = 0i64;
+    let mut buf = Vec::with_capacity(TRACE_CHUNK_TARGET_BYTES);
+    let mut start_ns = events[0].ns() as i64;
+    let mut end_ns = start_ns;
+    for ev in events {
+        let encoded = encode_single_event(ev);
+        let entry_len = 4 + encoded.len();
+        if !buf.is_empty() && buf.len() + entry_len > TRACE_CHUNK_TARGET_BYTES {
+            let row = NewNetEventChunkRow {
+                run_id,
+                chunk_idx,
+                start_ns,
+                end_ns,
+                payload: &buf,
+            };
+            diesel::insert_into(nec::net_event_chunks)
+                .values(&row)
+                .execute(conn)?;
+            chunk_idx += 1;
+            buf.clear();
+            start_ns = ev.ns() as i64;
+        }
+        end_ns = ev.ns() as i64;
+        let len_u32 = u32::try_from(encoded.len())
+            .map_err(|_| anyhow!("net_event record exceeds u32 length"))?;
+        buf.extend_from_slice(&len_u32.to_le_bytes());
+        buf.extend_from_slice(&encoded);
+    }
+    if !buf.is_empty() {
+        let row = NewNetEventChunkRow {
+            run_id,
+            chunk_idx,
+            start_ns,
+            end_ns,
+            payload: &buf,
+        };
+        diesel::insert_into(nec::net_event_chunks)
+            .values(&row)
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
+fn decode_net_event_chunk(bytes: &[u8], out: &mut Vec<NetEvent>) -> Result<()> {
+    let mut cur = bytes;
+    while !cur.is_empty() {
+        if cur.len() < 4 {
+            bail!("truncated net_event_chunk frame header");
+        }
+        let len = u32::from_le_bytes(cur[..4].try_into().expect("4 bytes")) as usize;
+        cur = &cur[4..];
+        if cur.len() < len {
+            bail!("truncated net_event_chunk payload ({} < {len})", cur.len());
+        }
+        out.push(decode_single_event(&cur[..len])?);
+        cur = &cur[len..];
+    }
+    Ok(())
+}
+
+fn write_node_trace_chunks_tx(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    node_records: &[Vec<(u64, Vec<u8>)>],
+) -> Result<()> {
+    use schema::node_trace_chunks::dsl as ntc;
+
+    diesel::delete(ntc::node_trace_chunks.filter(ntc::run_id.eq(run_id))).execute(conn)?;
+    let mut buf = Vec::with_capacity(TRACE_CHUNK_TARGET_BYTES);
+    for (node_idx, records) in node_records.iter().enumerate() {
+        if records.is_empty() {
+            continue;
+        }
+        let node_i64 = node_idx as i64;
+        let mut chunk_idx = 0i64;
+        buf.clear();
+        let mut start_step = records[0].0 as i64;
+        let mut end_step = start_step;
+        for (step, payload) in records {
+            let entry_len = 12 + payload.len();
+            if !buf.is_empty() && buf.len() + entry_len > TRACE_CHUNK_TARGET_BYTES {
+                let row = NewNodeTraceChunkRow {
+                    run_id,
+                    node_idx: node_i64,
+                    chunk_idx,
+                    start_step,
+                    end_step,
+                    payload: &buf,
+                };
+                diesel::insert_into(ntc::node_trace_chunks)
+                    .values(&row)
+                    .execute(conn)?;
+                chunk_idx += 1;
+                buf.clear();
+                start_step = *step as i64;
+            }
+            end_step = *step as i64;
+            let len_u32 = u32::try_from(payload.len())
+                .map_err(|_| anyhow!("trace record exceeds u32 length"))?;
+            buf.extend_from_slice(&step.to_le_bytes());
+            buf.extend_from_slice(&len_u32.to_le_bytes());
+            buf.extend_from_slice(payload);
+        }
+        if !buf.is_empty() {
+            let row = NewNodeTraceChunkRow {
+                run_id,
+                node_idx: node_i64,
+                chunk_idx,
+                start_step,
+                end_step,
+                payload: &buf,
+            };
+            diesel::insert_into(ntc::node_trace_chunks)
+                .values(&row)
+                .execute(conn)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_node_trace_chunk(bytes: &[u8], out: &mut Vec<(u64, Vec<u8>)>) -> Result<()> {
+    let mut cur = bytes;
+    while !cur.is_empty() {
+        if cur.len() < 12 {
+            bail!("truncated node_trace_chunk frame header");
+        }
+        let step = u64::from_le_bytes(cur[..8].try_into().expect("8 bytes"));
+        let len = u32::from_le_bytes(cur[8..12].try_into().expect("4 bytes")) as usize;
+        cur = &cur[12..];
+        if cur.len() < len {
+            bail!("truncated node_trace_chunk payload ({} < {len})", cur.len());
+        }
+        out.push((step, cur[..len].to_vec()));
+        cur = &cur[len..];
+    }
+    Ok(())
+}
+
+/// Returns the SQLite database path inside a cluster or fork-tree directory.
 pub fn cluster_db_path(dir: &Path) -> PathBuf {
     dir.join(CLUSTER_DB_FILE)
 }
 
-/// Returns the local `chunks/` directory inside a cluster or session directory.
+/// Returns the local `chunks/` directory inside a cluster or fork-tree directory.
 pub fn cluster_chunks_dir(dir: &Path) -> PathBuf {
     dir.join(CHUNKS_DIR_NAME)
 }
@@ -310,7 +518,7 @@ pub fn snapshot_chunks_dir(snap_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Returns true when `dir` looks like a SQLite-backed cluster recording dir.
+/// Returns true when `dir` looks like a SQLite-backed cluster or fork-tree dir.
 pub fn has_cluster_db(dir: &Path) -> bool {
     cluster_db_path(dir).is_file()
 }
@@ -330,11 +538,25 @@ pub fn remove_snapshot_artifacts(snap_path: &Path) {
     }
 }
 
+pub(crate) fn snap_stream_id(snap_id: i64) -> String {
+    format!("snap:{snap_id}")
+}
+
+#[derive(Debug)]
+pub(crate) struct ForkSnapshot<'a> {
+    pub(crate) parent_id: Option<i64>,
+    pub(crate) label: Option<&'a str>,
+    pub(crate) ns: u64,
+    pub(crate) step: u64,
+    pub(crate) payload: &'a [u8],
+}
+
 /// A single row from the `snapshots` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRow {
     pub snap_id: i64,
     pub parent_id: Option<i64>,
+    pub run_id: Option<String>,
     pub kind: String,
     pub label: Option<String>,
     pub cluster_ns: u64,
@@ -342,7 +564,7 @@ pub struct SnapshotRow {
     pub payload: Vec<u8>,
 }
 
-/// Synchronous per-session / per-cluster / per-snapshot SQLite metadata
+/// Synchronous per-session / per-cluster / per-fork-tree SQLite metadata
 /// database backed by Diesel and embedded versioned SQL migrations.
 pub struct SessionDb {
     path: PathBuf,
@@ -357,6 +579,39 @@ impl std::fmt::Debug for SessionDb {
     }
 }
 
+fn write_snapshot_stream_tx(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    parent_snap_id: Option<i64>,
+    keyframes: &[(u64, u64, Vec<u8>)],
+    net_events: &[NetEvent],
+    node_records: &[Vec<(u64, Vec<u8>)>],
+) -> Result<()> {
+    use schema::snapshots::dsl as snaps;
+    let mut prev_id = parent_snap_id;
+    for (cluster_ns, cluster_step, payload) in keyframes {
+        let row = NewSnapshotRow {
+            parent_id: prev_id,
+            run_id: Some(run_id),
+            kind: SNAPSHOT_KIND_KEYFRAME,
+            label: None,
+            cluster_ns: *cluster_ns as i64,
+            cluster_step: *cluster_step as i64,
+            payload,
+        };
+        let snap_id: i64 = diesel::insert_into(snaps::snapshots)
+            .values(&row)
+            .returning(snaps::snap_id)
+            .get_result(conn)?;
+        prev_id = Some(snap_id);
+    }
+
+    write_net_event_chunks_tx(conn, run_id, net_events)?;
+    write_node_trace_chunks_tx(conn, run_id, node_records)?;
+
+    Ok(())
+}
+
 impl SessionDb {
     /// Creates (or opens) a read-write [`SessionDb`] at `path`, applies all
     /// embedded Diesel migrations, and initializes the single-row `session` row.
@@ -369,13 +624,15 @@ impl SessionDb {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating parent dir for {}", path.display()))?;
         }
-        let uri = sqlite_uri(path, "rwc")?;
-        let mut conn = SqliteConnection::establish(&uri)
-            .with_context(|| format!("creating sqlite database {}", path.display()))?;
-        configure_connection(&mut conn, false)?;
-        conn.run_pending_migrations(MIGRATIONS)
-            .map_err(|e| anyhow!("running migrations on {}: {e}", path.display()))?;
-        verify_applied_migrations(&mut conn, path)?;
+        let mut conn = connect_sqlite(path, "rwc")?;
+        conn.batch_execute("PRAGMA journal_mode=WAL;")?;
+        conn.immediate_transaction::<_, anyhow::Error, _>(|conn| {
+            for source in [MIGRATIONS, falsim_store::MIGRATIONS] {
+                conn.run_pending_migrations(source)
+                    .map_err(|e| anyhow!("running migrations on {}: {e}", path.display()))?;
+            }
+            verify_applied_migrations(conn, path)
+        })?;
 
         diesel::insert_into(sess::session)
             .values((sess::id.eq(1i64), sess::kind.eq(kind)))
@@ -391,6 +648,37 @@ impl SessionDb {
         })
     }
 
+    /// Opens an existing [`SessionDb`] read-write (WAL mode + 30s busy timeout)
+    /// after verifying applied migrations. Used by parallel fork leaves writing
+    /// their results into a shared fork-tree database.
+    pub fn open_readwrite(path: &Path) -> Result<Self> {
+        use schema::session::dsl as sess;
+
+        if !path.is_file() {
+            bail!("sqlite database {} does not exist", path.display());
+        }
+        let mut conn = connect_sqlite(path, "rw")?;
+        conn.batch_execute("PRAGMA journal_mode=WAL;")?;
+        verify_applied_migrations(&mut conn, path)?;
+
+        let kind: Option<String> = sess::session
+            .filter(sess::id.eq(1i64))
+            .select(sess::kind)
+            .first(&mut conn)
+            .optional()
+            .with_context(|| format!("reading session row from {}", path.display()))?;
+        if kind.is_none() {
+            bail!(
+                "missing session header row in sqlite database {}",
+                path.display()
+            );
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            conn,
+        })
+    }
+
     /// Opens an existing [`SessionDb`] strictly read-only, verifying applied
     /// migrations (failing closed with [`NewerFormatVersionError`] on
     /// databases migrated by a newer build) and the single-row `session` header.
@@ -400,10 +688,7 @@ impl SessionDb {
         if !path.is_file() {
             bail!("sqlite database {} does not exist", path.display());
         }
-        let uri = sqlite_uri(path, "ro")?;
-        let mut conn = SqliteConnection::establish(&uri)
-            .with_context(|| format!("opening sqlite database {}", path.display()))?;
-        configure_connection(&mut conn, true)?;
+        let mut conn = connect_sqlite(path, "ro")?;
         verify_applied_migrations(&mut conn, path)?;
 
         let kind: Option<String> = sess::session
@@ -429,6 +714,18 @@ impl SessionDb {
         &self.path
     }
 
+    /// Returns the `kind` column from the single-row `session` header
+    /// (`'cluster'`, `'snapshot'`, or `'fork_tree'`).
+    pub fn session_kind(&mut self) -> Result<String> {
+        use schema::session::dsl as sess;
+
+        sess::session
+            .filter(sess::id.eq(1i64))
+            .select(sess::kind)
+            .first(&mut self.conn)
+            .with_context(|| format!("reading session kind from {}", self.path.display()))
+    }
+
     /// Checkpoints WAL and switches to `DELETE` journal mode so the database is
     /// sealed into a single portable file with no lingering `-wal`/`-shm`
     /// sidecars before atomic rename/publish.
@@ -439,8 +736,11 @@ impl SessionDb {
         Ok(())
     }
 
-    /// Reads and validates `manifest_json` from the single-row `session` table.
+    /// Reads and validates the primary `manifest_json` from `session` (or the
+    /// latest row in `runs` for a `fork_tree` DB whose `session.manifest_json`
+    /// is null).
     pub fn read_cluster_manifest(&mut self) -> Result<ClusterManifest> {
+        use schema::runs::dsl as r;
         use schema::session::dsl as sess;
 
         let json_opt: Option<Option<String>> = sess::session
@@ -449,44 +749,253 @@ impl SessionDb {
             .first(&mut self.conn)
             .optional()
             .with_context(|| format!("reading manifest_json from {}", self.path.display()))?;
-        let json = json_opt
-            .flatten()
+        if let Some(json) = json_opt.flatten() {
+            return parse_cluster_manifest(json.as_bytes())
+                .with_context(|| format!("parsing manifest_json in {}", self.path.display()));
+        }
+        let run_json: Option<String> = r::runs
+            .order(r::created.desc())
+            .select(r::manifest_json)
+            .first(&mut self.conn)
+            .optional()?;
+        let json = run_json
             .with_context(|| format!("missing manifest_json in {}", self.path.display()))?;
         parse_cluster_manifest(json.as_bytes())
-            .with_context(|| format!("parsing manifest_json in {}", self.path.display()))
+            .with_context(|| format!("parsing run manifest_json in {}", self.path.display()))
+    }
+
+    /// Reads and validates every recorded run manifest in `runs`, falling back
+    /// to `session.manifest_json` when `runs` is empty (for single-run fixtures
+    /// or snapshot DBs).
+    pub fn list_runs(&mut self) -> Result<Vec<ClusterManifest>> {
+        use schema::runs::dsl as r;
+
+        let jsons: Vec<String> = r::runs
+            .order((r::created.desc(), r::run_id.asc()))
+            .select(r::manifest_json)
+            .load(&mut self.conn)?;
+        if jsons.is_empty() {
+            if let Ok(m) = self.read_cluster_manifest() {
+                return Ok(vec![m]);
+            }
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(jsons.len());
+        for json in jsons {
+            out.push(parse_cluster_manifest(json.as_bytes()).with_context(|| {
+                format!("parsing run manifest_json in {}", self.path.display())
+            })?);
+        }
+        Ok(out)
+    }
+
+    /// Reads and validates the manifest for a specific `run_id` in `runs`
+    /// (falling back to `session.manifest_json` if its ID matches `run_id`).
+    pub fn read_run_manifest(&mut self, run_id: &str) -> Result<Option<ClusterManifest>> {
+        use schema::runs::dsl as r;
+
+        let json_opt: Option<String> = r::runs
+            .filter(r::run_id.eq(run_id))
+            .select(r::manifest_json)
+            .first(&mut self.conn)
+            .optional()?;
+        if let Some(json) = json_opt {
+            let m = parse_cluster_manifest(json.as_bytes()).with_context(|| {
+                format!(
+                    "parsing manifest_json for run {run_id} in {}",
+                    self.path.display()
+                )
+            })?;
+            return Ok(Some(m));
+        }
+        if let Ok(m) = self.read_cluster_manifest()
+            && m.id.as_str() == run_id
+        {
+            return Ok(Some(m));
+        }
+        Ok(None)
+    }
+
+    /// Deletes a single run's rows (`runs`, `snapshots`, `net_event_chunks`,
+    /// `node_trace_chunks`) in one transaction and returns how many rows remain
+    /// in `runs`.
+    pub fn delete_run(&mut self, run_id: &str) -> Result<usize> {
+        use schema::net_event_chunks::dsl as nec;
+        use schema::node_trace_chunks::dsl as ntc;
+        use schema::runs::dsl as r;
+        use schema::snapshots::dsl as snaps;
+
+        self.conn.transaction::<_, anyhow::Error, _>(|conn| {
+            diesel::delete(snaps::snapshots.filter(snaps::run_id.eq(Some(run_id))))
+                .execute(conn)?;
+            diesel::delete(nec::net_event_chunks.filter(nec::run_id.eq(run_id))).execute(conn)?;
+            diesel::delete(ntc::node_trace_chunks.filter(ntc::run_id.eq(run_id))).execute(conn)?;
+            diesel::delete(r::runs.filter(r::run_id.eq(run_id))).execute(conn)?;
+            let remaining: i64 = r::runs.count().get_result(conn)?;
+            Ok(usize::try_from(remaining).unwrap_or(0))
+        })
     }
 
     /// Writes `manifest` and its indexed header columns into the single-row
-    /// `session` table.
+    /// `session` table (and upserts the matching `runs` row for `'cluster'` DBs).
     pub fn write_cluster_manifest(&mut self, manifest: &ClusterManifest) -> Result<()> {
+        use schema::runs::dsl as r;
         use schema::session::dsl as sess;
 
         let cluster_id = manifest.id.as_str();
         let created = manifest.created as i64;
-        let verdict_state = match &manifest.verdict {
-            falsim_trace::cluster::ClusterVerdict::Unfinished => "unfinished",
-            falsim_trace::cluster::ClusterVerdict::Passed => "passed",
-            falsim_trace::cluster::ClusterVerdict::Failed { .. } => "failed",
-        };
+        let verdict_state = verdict_state_str(&manifest.verdict);
         let manifest_json = serde_json::to_string(manifest)?;
-        diesel::update(sess::session.filter(sess::id.eq(1i64)))
-            .set((
-                sess::cluster_id.eq(Some(cluster_id)),
-                sess::name.eq(Some(manifest.name.as_str())),
-                sess::created.eq(Some(created)),
-                sess::verdict_state.eq(Some(verdict_state)),
-                sess::trace_hash.eq(manifest.trace_hash.as_deref()),
-                sess::manifest_json.eq(Some(manifest_json.as_str())),
-            ))
-            .execute(&mut self.conn)
-            .with_context(|| format!("updating session manifest in {}", self.path.display()))?;
-        Ok(())
+        let kind: String = sess::session
+            .filter(sess::id.eq(1i64))
+            .select(sess::kind)
+            .first(&mut self.conn)?;
+
+        self.conn
+            .transaction::<_, anyhow::Error, _>(|conn| {
+                diesel::update(sess::session.filter(sess::id.eq(1i64)))
+                    .set((
+                        sess::cluster_id.eq(Some(cluster_id)),
+                        sess::name.eq(Some(manifest.name.as_str())),
+                        sess::created.eq(Some(created)),
+                        sess::verdict_state.eq(Some(verdict_state)),
+                        sess::trace_hash.eq(manifest.trace_hash.as_deref()),
+                        sess::manifest_json.eq(Some(manifest_json.as_str())),
+                    ))
+                    .execute(conn)?;
+                if kind == "cluster" {
+                    let run_row = NewRunRow {
+                        run_id: cluster_id,
+                        parent_snap_id: None,
+                        name: &manifest.name,
+                        created,
+                        verdict_state,
+                        trace_hash: manifest.trace_hash.as_deref(),
+                        manifest_json: &manifest_json,
+                    };
+                    diesel::replace_into(r::runs)
+                        .values(&run_row)
+                        .execute(conn)?;
+                }
+                Ok(())
+            })
+            .with_context(|| format!("updating session manifest in {}", self.path.display()))
+    }
+
+    /// Writes one complete run recording (`runs` row, keyframe `snapshots`,
+    /// chunked `net_event_chunks`, and chunked `node_trace_chunks`) atomically
+    /// in a single transaction. Used for both standalone recordings and
+    /// individual leaves inside a shared fork-tree database.
+    pub fn write_run_recording(
+        &mut self,
+        manifest: &ClusterManifest,
+        parent_snap_id: Option<i64>,
+        keyframes: &[(u64, u64, Vec<u8>)],
+        net_events: &[NetEvent],
+        node_records: &[Vec<(u64, Vec<u8>)>],
+        update_session_header: bool,
+    ) -> Result<()> {
+        use schema::runs::dsl as r;
+        use schema::session::dsl as sess;
+        use schema::snapshots::dsl as snaps;
+
+        let run_id = manifest.id.as_str();
+        let created = manifest.created as i64;
+        let verdict_state = verdict_state_str(&manifest.verdict);
+        let manifest_json = serde_json::to_string(manifest)?;
+
+        self.conn
+            .transaction::<_, anyhow::Error, _>(|conn| {
+                // Replace any prior recording for this exact `run_id` (e.g. a warm
+                // re-run of the same leaf inside a cached fork tree).
+                diesel::delete(snaps::snapshots.filter(snaps::run_id.eq(Some(run_id))))
+                    .execute(conn)?;
+                write_snapshot_stream_tx(
+                    conn,
+                    run_id,
+                    parent_snap_id,
+                    keyframes,
+                    net_events,
+                    node_records,
+                )?;
+                let run_row = NewRunRow {
+                    run_id,
+                    parent_snap_id,
+                    name: &manifest.name,
+                    created,
+                    verdict_state,
+                    trace_hash: manifest.trace_hash.as_deref(),
+                    manifest_json: &manifest_json,
+                };
+                diesel::replace_into(r::runs)
+                    .values(&run_row)
+                    .execute(conn)?;
+
+                if update_session_header {
+                    diesel::update(sess::session.filter(sess::id.eq(1i64)))
+                        .set((
+                            sess::cluster_id.eq(Some(run_id)),
+                            sess::name.eq(Some(manifest.name.as_str())),
+                            sess::created.eq(Some(created)),
+                            sess::verdict_state.eq(Some(verdict_state)),
+                            sess::trace_hash.eq(manifest.trace_hash.as_deref()),
+                            sess::manifest_json.eq(Some(manifest_json.as_str())),
+                        ))
+                        .execute(conn)?;
+                }
+                Ok(())
+            })
+            .with_context(|| {
+                format!(
+                    "writing run recording {run_id} into {}",
+                    self.path.display()
+                )
+            })
+    }
+
+    /// A fork appears only when its state, keyframes and streams are complete.
+    pub(crate) fn write_fork_snapshot(
+        &mut self,
+        saved: ForkSnapshot<'_>,
+        keyframes: &[(u64, u64, Vec<u8>)],
+        events: &[NetEvent],
+        traces: &[Vec<(u64, Vec<u8>)>],
+    ) -> Result<i64> {
+        use schema::snapshots::dsl as snaps;
+        self.conn.transaction::<_, anyhow::Error, _>(|conn| {
+            let id = diesel::insert_into(snaps::snapshots)
+                .values(NewSnapshotRow {
+                    parent_id: saved.parent_id,
+                    run_id: None,
+                    kind: SNAPSHOT_KIND_SAVED,
+                    label: saved.label,
+                    cluster_ns: saved.ns as i64,
+                    cluster_step: saved.step as i64,
+                    payload: saved.payload,
+                })
+                .returning(snaps::snap_id)
+                .get_result::<i64>(conn)?;
+            write_snapshot_stream_tx(
+                conn,
+                &snap_stream_id(id),
+                saved.parent_id,
+                keyframes,
+                events,
+                traces,
+            )?;
+            Ok(id)
+        })
     }
 
     /// Inserts a row into `snapshots`, returning its assigned `snap_id`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the typed columns of the snapshots table"
+    )]
     pub fn insert_snapshot(
         &mut self,
         parent_id: Option<i64>,
+        run_id: Option<&str>,
         kind: &str,
         label: Option<&str>,
         cluster_ns: u64,
@@ -497,6 +1006,7 @@ impl SessionDb {
 
         let row = NewSnapshotRow {
             parent_id,
+            run_id,
             kind,
             label,
             cluster_ns: cluster_ns as i64,
@@ -507,9 +1017,7 @@ impl SessionDb {
             .values(&row)
             .returning(snaps::snap_id)
             .get_result(&mut self.conn)
-            .with_context(|| {
-                format!("inserting snapshot ({kind}) into {}", self.path.display())
-            })?;
+            .with_context(|| format!("inserting snapshot ({kind}) into {}", self.path.display()))?;
         Ok(snap_id)
     }
 
@@ -520,14 +1028,56 @@ impl SessionDb {
         diesel::update(snaps::snapshots.filter(snaps::snap_id.eq(snap_id)))
             .set(snaps::payload.eq(payload))
             .execute(&mut self.conn)
-            .with_context(|| {
-                format!("updating snapshot {snap_id} in {}", self.path.display())
-            })?;
+            .with_context(|| format!("updating snapshot {snap_id} in {}", self.path.display()))?;
         Ok(())
     }
 
-    /// Loads every snapshot row of `kind` ordered by `(cluster_step, snap_id)`.
-    pub fn load_snapshots_by_kind(&mut self, kind: &str) -> Result<Vec<SnapshotRow>> {
+    /// Loads every snapshot row of `kind` scoped to `run_id` (`Some(rid)` for a
+    /// recorded run's keyframes, or `None` for shared pre-fork / standalone
+    /// snapshot rows) ordered by `(cluster_step, snap_id)`.
+    pub fn load_snapshots_by_kind(
+        &mut self,
+        kind: &str,
+        run_id: Option<&str>,
+    ) -> Result<Vec<SnapshotRow>> {
+        use schema::snapshots::dsl as snaps;
+
+        let rows: Vec<DbSnapshotRow> = match run_id {
+            Some(rid) => {
+                let scoped: Vec<DbSnapshotRow> = snaps::snapshots
+                    .filter(snaps::kind.eq(kind).and(snaps::run_id.eq(Some(rid))))
+                    .order((snaps::cluster_step.asc(), snaps::snap_id.asc()))
+                    .select(DbSnapshotRow::as_select())
+                    .load(&mut self.conn)?;
+                if !scoped.is_empty() {
+                    scoped
+                } else {
+                    // Fallback for single-run databases whose keyframes were
+                    // inserted with `run_id = NULL`.
+                    let session_kind = self.session_kind().unwrap_or_default();
+                    if session_kind != "fork_tree" {
+                        snaps::snapshots
+                            .filter(snaps::kind.eq(kind).and(snaps::run_id.is_null()))
+                            .order((snaps::cluster_step.asc(), snaps::snap_id.asc()))
+                            .select(DbSnapshotRow::as_select())
+                            .load(&mut self.conn)?
+                    } else {
+                        scoped
+                    }
+                }
+            }
+            None => snaps::snapshots
+                .filter(snaps::kind.eq(kind).and(snaps::run_id.is_null()))
+                .order((snaps::cluster_step.asc(), snaps::snap_id.asc()))
+                .select(DbSnapshotRow::as_select())
+                .load(&mut self.conn)?,
+        };
+        Ok(rows.into_iter().map(SnapshotRow::from).collect())
+    }
+
+    /// Loads EVERY snapshot row of `kind` across all runs and pre-fork
+    /// snapshots in this database (used by `falsim gc` and validation).
+    pub fn load_all_snapshots_by_kind(&mut self, kind: &str) -> Result<Vec<SnapshotRow>> {
         use schema::snapshots::dsl as snaps;
 
         let rows: Vec<DbSnapshotRow> = snaps::snapshots
@@ -538,16 +1088,23 @@ impl SessionDb {
         Ok(rows.into_iter().map(SnapshotRow::from).collect())
     }
 
-    /// Loads every `cluster_step` for recorded `kind = 'keyframe'` rows in order.
-    pub fn keyframe_steps(&mut self) -> Result<Vec<u64>> {
+    /// Loads a single snapshot row by its primary key `snap_id`.
+    pub fn load_snapshot_by_id(&mut self, snap_id: i64) -> Result<Option<SnapshotRow>> {
         use schema::snapshots::dsl as snaps;
 
-        let steps: Vec<i64> = snaps::snapshots
-            .filter(snaps::kind.eq(SNAPSHOT_KIND_KEYFRAME))
-            .order((snaps::cluster_step.asc(), snaps::snap_id.asc()))
-            .select(snaps::cluster_step)
-            .load(&mut self.conn)?;
-        Ok(steps.into_iter().map(|s| s as u64).collect())
+        let row: Option<DbSnapshotRow> = snaps::snapshots
+            .filter(snaps::snap_id.eq(snap_id))
+            .select(DbSnapshotRow::as_select())
+            .first(&mut self.conn)
+            .optional()?;
+        Ok(row.map(SnapshotRow::from))
+    }
+
+    /// Loads every `cluster_step` for recorded `kind = 'keyframe'` rows in
+    /// order for `run_id` (or all unscoped keyframes when `run_id` is `None`).
+    pub fn keyframe_steps(&mut self, run_id: Option<&str>) -> Result<Vec<u64>> {
+        let rows = self.load_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME, run_id)?;
+        Ok(rows.into_iter().map(|r| r.cluster_step).collect())
     }
 
     /// Loads the latest snapshot row of `kind` (if any).
@@ -563,114 +1120,127 @@ impl SessionDb {
         Ok(row.map(SnapshotRow::from))
     }
 
-    /// Writes all `events` into `net_events` inside one transaction.
-    pub fn write_net_events(&mut self, events: &[NetEvent]) -> Result<()> {
-        use schema::net_events::dsl as net;
-
+    /// Writes `events` as 64 KiB framed chunks under `run_id` inside one
+    /// transaction.
+    pub fn write_net_events(&mut self, run_id: &str, events: &[NetEvent]) -> Result<()> {
         self.conn.transaction::<_, anyhow::Error, _>(|conn| {
-            for (seq, ev) in events.iter().enumerate() {
-                let payload = encode_single_event(ev);
-                let row = NewNetEventRow {
-                    seq: seq as i64,
-                    ns: ev.ns() as i64,
-                    payload: &payload,
-                };
-                diesel::insert_into(net::net_events)
-                    .values(&row)
-                    .execute(conn)?;
-            }
-            Ok(())
+            write_net_event_chunks_tx(conn, run_id, events)
         })
     }
 
-    /// Loads all `net_events` ordered by `seq`.
-    pub fn load_net_events(&mut self) -> Result<Vec<NetEvent>> {
-        use schema::net_events::dsl as net;
+    /// Loads all `net_events` for `run_id` in order.
+    pub fn load_net_events(&mut self, run_id: &str) -> Result<Vec<NetEvent>> {
+        use schema::net_event_chunks::dsl as nec;
 
-        let rows: Vec<Vec<u8>> = net::net_events
-            .order(net::seq.asc())
-            .select(net::payload)
+        let chunks: Vec<Vec<u8>> = nec::net_event_chunks
+            .filter(nec::run_id.eq(run_id))
+            .order(nec::chunk_idx.asc())
+            .select(nec::payload)
             .load(&mut self.conn)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for bytes in rows {
-            out.push(decode_single_event(&bytes).with_context(|| {
-                format!("decoding net_event in {}", self.path.display())
-            })?);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            decode_net_event_chunk(&chunk, &mut out)
+                .with_context(|| format!("decoding net_event_chunk in {}", self.path.display()))?;
         }
         Ok(out)
     }
 
-    /// Writes every node's `(step, record_bytes)` trace stream into `node_traces`
-    /// inside one transaction.
-    pub fn write_node_traces(&mut self, node_records: &[Vec<(u64, Vec<u8>)>]) -> Result<()> {
-        use schema::node_traces::dsl as nt;
-
+    /// Writes every node's `(step, record_bytes)` trace stream under `run_id`
+    /// as 64 KiB framed chunks inside one transaction.
+    pub fn write_node_traces(
+        &mut self,
+        run_id: &str,
+        node_records: &[Vec<(u64, Vec<u8>)>],
+    ) -> Result<()> {
         self.conn.transaction::<_, anyhow::Error, _>(|conn| {
-            for (node_idx, records) in node_records.iter().enumerate() {
-                for (seq, (step, payload)) in records.iter().enumerate() {
-                    let row = NewNodeTraceRow {
-                        node_idx: node_idx as i64,
-                        seq: seq as i64,
-                        step: *step as i64,
-                        payload,
-                    };
-                    diesel::insert_into(nt::node_traces)
-                        .values(&row)
-                        .execute(conn)?;
-                }
-            }
-            Ok(())
+            write_node_trace_chunks_tx(conn, run_id, node_records)
         })
     }
 
-    /// Loads all `(step, record_bytes)` trace records for `node_idx` in order.
-    pub fn load_node_trace(&mut self, node_idx: usize) -> Result<Vec<(u64, Vec<u8>)>> {
-        use schema::node_traces::dsl as nt;
+    /// Loads all `(step, record_bytes)` trace records for `(run_id, node_idx)`.
+    pub fn load_node_trace(
+        &mut self,
+        run_id: &str,
+        node_idx: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>> {
+        use schema::node_trace_chunks::dsl as ntc;
 
-        let rows: Vec<(i64, Vec<u8>)> = nt::node_traces
-            .filter(nt::node_idx.eq(node_idx as i64))
-            .order(nt::seq.asc())
-            .select((nt::step, nt::payload))
+        let chunks: Vec<Vec<u8>> = ntc::node_trace_chunks
+            .filter(
+                ntc::run_id
+                    .eq(run_id)
+                    .and(ntc::node_idx.eq(node_idx as i64)),
+            )
+            .order(ntc::chunk_idx.asc())
+            .select(ntc::payload)
             .load(&mut self.conn)?;
-        Ok(rows.into_iter().map(|(s, p)| (s as u64, p)).collect())
+        let mut out = Vec::new();
+        for chunk in chunks {
+            decode_node_trace_chunk(&chunk, &mut out)
+                .with_context(|| format!("decoding node_trace_chunk in {}", self.path.display()))?;
+        }
+        Ok(out)
     }
 
-    /// Loads `(step, record_bytes)` trace records for `node_idx` up to
-    /// `until_step` (inclusive), plus the first record strictly past
+    /// Loads `(step, record_bytes)` trace records for `(run_id, node_idx)` up
+    /// to `until_step` (inclusive), plus the first record strictly past
     /// `until_step` when one exists so streaming line readers know whether the
     /// run reached `until_step`.
     pub fn load_node_trace_until(
         &mut self,
+        run_id: &str,
         node_idx: usize,
         until_step: u64,
     ) -> Result<Vec<(u64, Vec<u8>)>> {
-        use schema::node_traces::dsl as nt;
+        use schema::node_trace_chunks::dsl as ntc;
 
         if until_step == u64::MAX {
-            return self.load_node_trace(node_idx);
+            return self.load_node_trace(run_id, node_idx);
         }
-        let rows: Vec<(i64, Vec<u8>)> = nt::node_traces
+        let chunks: Vec<Vec<u8>> = ntc::node_trace_chunks
             .filter(
-                nt::node_idx
-                    .eq(node_idx as i64)
-                    .and(nt::step.le(until_step as i64)),
+                ntc::run_id
+                    .eq(run_id)
+                    .and(ntc::node_idx.eq(node_idx as i64))
+                    .and(ntc::start_step.le(until_step as i64)),
             )
-            .order(nt::seq.asc())
-            .select((nt::step, nt::payload))
+            .order(ntc::chunk_idx.asc())
+            .select(ntc::payload)
             .load(&mut self.conn)?;
-        let mut out: Vec<(u64, Vec<u8>)> = rows.into_iter().map(|(s, p)| (s as u64, p)).collect();
-        let after: Option<(i64, Vec<u8>)> = nt::node_traces
-            .filter(
-                nt::node_idx
-                    .eq(node_idx as i64)
-                    .and(nt::step.gt(until_step as i64)),
-            )
-            .order(nt::seq.asc())
-            .select((nt::step, nt::payload))
-            .first(&mut self.conn)
-            .optional()?;
-        if let Some((s, p)) = after {
-            out.push((s as u64, p));
+        let mut decoded = Vec::new();
+        for chunk in chunks {
+            decode_node_trace_chunk(&chunk, &mut decoded)?;
+        }
+        let mut out = Vec::with_capacity(decoded.len() + 1);
+        let mut saw_after = false;
+        for rec in decoded {
+            if rec.0 <= until_step {
+                out.push(rec);
+            } else {
+                out.push(rec);
+                saw_after = true;
+                break;
+            }
+        }
+        if !saw_after {
+            let next_chunk: Option<Vec<u8>> = ntc::node_trace_chunks
+                .filter(
+                    ntc::run_id
+                        .eq(run_id)
+                        .and(ntc::node_idx.eq(node_idx as i64))
+                        .and(ntc::start_step.gt(until_step as i64)),
+                )
+                .order(ntc::chunk_idx.asc())
+                .select(ntc::payload)
+                .first(&mut self.conn)
+                .optional()?;
+            if let Some(chunk) = next_chunk {
+                let mut next_recs = Vec::new();
+                decode_node_trace_chunk(&chunk, &mut next_recs)?;
+                if let Some(first) = next_recs.into_iter().next() {
+                    out.push(first);
+                }
+            }
         }
         Ok(out)
     }
@@ -725,9 +1295,9 @@ impl SessionDb {
             }
             return Ok(Some(bytes));
         }
-        let hash_bytes = blob.chunk_hash.with_context(|| {
-            format!("blob {blob_id:?} has neither inline_data nor chunk_hash")
-        })?;
+        let hash_bytes = blob
+            .chunk_hash
+            .with_context(|| format!("blob {blob_id:?} has neither inline_data nor chunk_hash"))?;
         let hash: Hash = hash_bytes
             .as_slice()
             .try_into()
@@ -774,46 +1344,11 @@ impl SessionDb {
             .execute(&mut self.conn)?;
         Ok(())
     }
-
-    /// Computes a deterministic BLAKE3 digest over `net_events` and every node's
-    /// `node_traces` in `(node_idx, seq)` order.
-    pub fn compute_trace_hash(&mut self, node_count: usize) -> Result<String> {
-        use schema::net_events::dsl as net;
-        use schema::node_traces::dsl as nt;
-
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"falsim-sqlite-trace-v1\0");
-
-        let net_rows: Vec<(i64, Vec<u8>)> = net::net_events
-            .order(net::seq.asc())
-            .select((net::ns, net::payload))
-            .load(&mut self.conn)?;
-        for (ns, payload) in net_rows {
-            hasher.update(&ns.to_le_bytes());
-            hasher.update(&(payload.len() as u64).to_le_bytes());
-            hasher.update(&payload);
-        }
-
-        for node_idx in 0..node_count {
-            hasher.update(&(node_idx as u64).to_le_bytes());
-            let trace_rows: Vec<(i64, Vec<u8>)> = nt::node_traces
-                .filter(nt::node_idx.eq(node_idx as i64))
-                .order(nt::seq.asc())
-                .select((nt::step, nt::payload))
-                .load(&mut self.conn)?;
-            for (step, payload) in trace_rows {
-                hasher.update(&step.to_le_bytes());
-                hasher.update(&(payload.len() as u64).to_le_bytes());
-                hasher.update(&payload);
-            }
-        }
-        Ok(hasher.finalize().to_hex().to_string())
-    }
 }
 
 /// Allocates a unique ephemeral working directory under `home.disks()` for a
-/// live cluster session's local `chunks/` store (cleaned up on drop via
-/// [`SessionWorkdir`], and reclaimed by `falsim gc` if a process is killed).
+/// standalone live cluster session's local `chunks/` store (cleaned up on drop
+/// via [`SessionWorkdir`], and reclaimed by `falsim gc` if a process is killed).
 pub(crate) struct SessionWorkdir {
     dir: PathBuf,
 }
@@ -850,6 +1385,15 @@ impl SessionWorkdir {
         )
     }
 
+    /// Move the whole directory to keep the pack catalog and bytes together.
+    pub(crate) fn move_to(&self, dest: &Path) -> std::io::Result<()> {
+        fs::rename(&self.dir, dest)
+    }
+
+    pub(crate) fn db_path(&self) -> PathBuf {
+        cluster_db_path(&self.dir)
+    }
+
     pub(crate) fn chunks_dir(&self) -> PathBuf {
         cluster_chunks_dir(&self.dir)
     }
@@ -863,8 +1407,7 @@ impl Drop for SessionWorkdir {
 
 /// Read-only [`Pages`] implementation that resolves content-addressed 4 KiB
 /// pages from a session's local `chunks/` store first and falls back to an
-/// optional read-only ancestor snapshot's `chunks/` store (enabling zero-copy
-/// parallel `sim.fork()` startup).
+/// optional read-only ancestor snapshot's `chunks/` store.
 pub(crate) struct LayeredPages<'a> {
     pub(crate) local: Option<&'a Store>,
     pub(crate) ancestor: Option<&'a Store>,
@@ -881,11 +1424,13 @@ impl<'a> Pages for LayeredPages<'a> {
             return Ok(());
         }
         if let Some(local) = self.local
-            && local.contains(hash)
+            && local.cached(hash)
         {
             return local.get(hash, out);
         }
-        if let Some(ancestor) = self.ancestor {
+        if let Some(ancestor) = self.ancestor
+            && ancestor.cached(hash)
+        {
             return ancestor.get(hash, out);
         }
         if let Some(local) = self.local {
@@ -906,35 +1451,51 @@ impl<'a> Pages for LayeredPages<'a> {
 }
 
 /// Exports every unique non-zero 4 KiB page hash in `hashes` from `src` into
-/// `dest_dir` (a fresh local `falsim_store::Store`), skipping creation when
-/// `hashes` contains no non-zero pages.
+/// `dest_dir` (a fresh local `falsim_store::Store`) using raw pack-to-pack
+/// byte copies (zero zstd decompression, zero BLAKE3 re-hashing, zero zstd
+/// re-compression). Skips creation when `hashes` contains no non-zero pages.
 pub(crate) fn export_pages_to_chunks_dir(
     hashes: &[Hash],
     src: &LayeredPages<'_>,
     dest_dir: &Path,
 ) -> Result<()> {
-    let mut unique: Vec<Hash> = Vec::new();
+    for source in [src.local, src.ancestor].into_iter().flatten() {
+        source.refresh()?;
+    }
+    let mut from_local: Vec<Hash> = Vec::new();
+    let mut from_ancestor: Vec<Hash> = Vec::new();
     let mut seen: HashSet<Hash> = HashSet::new();
     for &h in hashes {
-        if h != ZERO_PAGE && seen.insert(h) {
-            unique.push(h);
+        if h == ZERO_PAGE || !seen.insert(h) {
+            continue;
+        }
+        if let Some(local) = src.local
+            && local.cached(&h)
+        {
+            from_local.push(h);
+        } else if let Some(ancestor) = src.ancestor
+            && ancestor.cached(&h)
+        {
+            from_ancestor.push(h);
+        } else {
+            bail!(
+                "page {} is not present in any source chunks store during export",
+                hex_hash(&h)
+            );
         }
     }
-    if unique.is_empty() {
+    if from_local.is_empty() && from_ancestor.is_empty() {
         return Ok(());
     }
     let mut dest = Store::open(dest_dir)
         .with_context(|| format!("opening destination chunks store {}", dest_dir.display()))?;
-    const BATCH: usize = 256;
-    let mut bufs: Vec<[u8; 4096]> = vec![[0u8; 4096]; BATCH];
-    for chunk in unique.chunks(BATCH) {
-        for (i, hash) in chunk.iter().enumerate() {
-            src.get(hash, &mut bufs[i]).with_context(|| {
-                format!("reading page {} during chunk export", hex_hash(hash))
-            })?;
-        }
-        let slices: Vec<&[u8]> = bufs[..chunk.len()].iter().map(|b| b.as_slice()).collect();
-        dest.put_all(&slices)?;
+    if !from_ancestor.is_empty() {
+        let ancestor = src.ancestor.expect("ancestor verified above");
+        dest.copy_raw_from(ancestor, &from_ancestor)?;
+    }
+    if !from_local.is_empty() {
+        let local = src.local.expect("local verified above");
+        dest.copy_raw_from(local, &from_local)?;
     }
     dest.sync()?;
     Ok(())
@@ -942,10 +1503,7 @@ pub(crate) fn export_pages_to_chunks_dir(
 
 /// Verifies that every non-zero page hash in `hashes` exists inside
 /// `chunks_dir` (failing closed if `chunks_dir` is missing or damaged).
-pub(crate) fn verify_pages_present_in_chunks_dir(
-    hashes: &[Hash],
-    chunks_dir: &Path,
-) -> Result<()> {
+pub(crate) fn verify_pages_present_in_chunks_dir(hashes: &[Hash], chunks_dir: &Path) -> Result<()> {
     let mut seen: HashSet<Hash> = HashSet::new();
     let mut needed: Vec<Hash> = Vec::new();
     for &h in hashes {
@@ -963,10 +1521,10 @@ pub(crate) fn verify_pages_present_in_chunks_dir(
             needed.len()
         );
     }
-    let store = Store::open(chunks_dir)
+    let store = Store::inspect(chunks_dir)
         .with_context(|| format!("opening local chunks store {}", chunks_dir.display()))?;
     for hash in &needed {
-        if !store.contains(hash) {
+        if !store.cached(hash) {
             bail!(
                 "local chunks store {} is missing referenced page {}",
                 chunks_dir.display(),
@@ -1063,6 +1621,7 @@ mod tests {
         let db_path = cluster_db_path(&tmp);
         let chunks_dir = cluster_chunks_dir(&tmp);
         let manifest = crate::cluster_session::test_cluster_manifest(&["n0", "n1"]);
+        let run_id = manifest.id.as_str().to_string();
         let events = vec![
             NetEvent::Partition {
                 ns: 100,
@@ -1080,16 +1639,15 @@ mod tests {
 
         {
             let mut db = SessionDb::create(&db_path, "cluster").unwrap();
-            db.write_cluster_manifest(&manifest).unwrap();
-            let s1 = db
-                .insert_snapshot(None, SNAPSHOT_KIND_KEYFRAME, None, 100, 10, b"kf1")
-                .unwrap();
-            let s2 = db
-                .insert_snapshot(Some(s1), SNAPSHOT_KIND_KEYFRAME, None, 200, 20, b"kf2")
-                .unwrap();
-            assert!(s2 > s1);
-            db.write_net_events(&events).unwrap();
-            db.write_node_traces(&traces).unwrap();
+            db.write_run_recording(
+                &manifest,
+                None,
+                &[(100, 10, b"kf1".to_vec()), (200, 20, b"kf2".to_vec())],
+                &events,
+                &traces,
+                true,
+            )
+            .unwrap();
             let mut chunks = Store::open(&chunks_dir).unwrap();
             db.put_blob("small", &small_blob, &mut chunks).unwrap();
             db.put_blob("large", &large_blob, &mut chunks).unwrap();
@@ -1103,15 +1661,18 @@ mod tests {
 
         let mut ro = SessionDb::open_readonly(&db_path).unwrap();
         assert_eq!(ro.read_cluster_manifest().unwrap().id, manifest.id);
-        let kfs = ro.load_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME).unwrap();
+        assert_eq!(ro.list_runs().unwrap().len(), 1);
+        let kfs = ro
+            .load_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME, Some(&run_id))
+            .unwrap();
         assert_eq!(kfs.len(), 2);
         assert_eq!(kfs[0].parent_id, None);
         assert_eq!(kfs[1].parent_id, Some(kfs[0].snap_id));
-        assert_eq!(ro.keyframe_steps().unwrap(), vec![10, 20]);
-        assert_eq!(ro.load_net_events().unwrap(), events);
-        assert_eq!(ro.load_node_trace(0).unwrap(), traces[0]);
-        assert_eq!(ro.load_node_trace_until(0, 1).unwrap(), traces[0]);
-        assert_eq!(ro.load_node_trace(1).unwrap(), traces[1]);
+        assert_eq!(ro.keyframe_steps(Some(&run_id)).unwrap(), vec![10, 20]);
+        assert_eq!(ro.load_net_events(&run_id).unwrap(), events);
+        assert_eq!(ro.load_node_trace(&run_id, 0).unwrap(), traces[0]);
+        assert_eq!(ro.load_node_trace_until(&run_id, 0, 1).unwrap(), traces[0]);
+        assert_eq!(ro.load_node_trace(&run_id, 1).unwrap(), traces[1]);
 
         let chunks = Store::open(&chunks_dir).unwrap();
         assert_eq!(ro.get_blob("small", None).unwrap(), Some(small_blob));
@@ -1127,8 +1688,7 @@ mod tests {
         {
             use schema::__diesel_schema_migrations::dsl as mig;
 
-            let uri = sqlite_uri(&db_path, "rw").unwrap();
-            let mut conn = SqliteConnection::establish(&uri).unwrap();
+            let mut conn = connect_sqlite(&db_path, "rw").unwrap();
             diesel::insert_into(mig::__diesel_schema_migrations)
                 .values(mig::version.eq("9999"))
                 .execute(&mut conn)
@@ -1141,15 +1701,77 @@ mod tests {
     }
 
     #[test]
-    fn layered_pages_and_export_chunks_copy_only_referenced_pages() {
-        let tmp = std::env::temp_dir().join(format!(
-            "falsim-layered-pages-test-{}",
-            std::process::id()
-        ));
+    fn promoted_fork_shares_pages_and_rolls_back_incomplete_streams() {
+        let root = std::env::temp_dir().join(format!("falsim-promote-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = Home::at(root.clone()).unwrap();
+        let work = SessionWorkdir::create(&home).unwrap();
+        let mut store = Store::open(&work.chunks_dir()).unwrap();
+        let hash = store.put(&[7; 4096]).unwrap();
+        let mut db = SessionDb::create(&work.db_path(), "fork_tree").unwrap();
+        let frame = [(42, 1, vec![8])];
+        let save = |db: &mut SessionDb| {
+            db.write_fork_snapshot(
+                ForkSnapshot {
+                    parent_id: None,
+                    label: None,
+                    ns: 42,
+                    step: 1,
+                    payload: b"state",
+                },
+                &frame,
+                &[],
+                &[vec![(1, b"record".to_vec())]],
+            )
+        };
+        db.conn.batch_execute("CREATE TRIGGER reject_trace BEFORE INSERT ON node_trace_chunks BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
+        assert!(save(&mut db).is_err());
+        assert!(
+            db.load_all_snapshots_by_kind(SNAPSHOT_KIND_SAVED)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.load_all_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME)
+                .unwrap()
+                .is_empty()
+        );
+        db.conn.batch_execute("DROP TRIGGER reject_trace").unwrap();
+        let id = save(&mut db).unwrap();
+        db.seal_single_file().unwrap();
+        drop(db);
+        let tree = root.join("published");
+        fs::create_dir(&tree).unwrap();
+        work.move_to(&tree).unwrap();
+        store.relocate_cluster(&tree);
+        drop(work);
+        let mut worker = Store::open(&cluster_chunks_dir(&tree)).unwrap();
+        let mut buf = [0; 4096];
+        worker.get(&hash, &mut buf).unwrap();
+        assert_eq!(buf, [7; 4096]);
+        let new_hash = worker.put(&[9; 4096]).unwrap();
+        store.get(&new_hash, &mut buf).unwrap();
+        assert_eq!(buf, [9; 4096]);
+        assert_eq!(store.stats().pages, 2);
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 2);
+        let mut db = SessionDb::open_readonly(&cluster_db_path(&tree)).unwrap();
+        assert_eq!(
+            db.load_node_trace(&snap_stream_id(id), 0).unwrap(),
+            vec![(1, b"record".to_vec())]
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn layered_pages_and_raw_export_chunks_copy_only_referenced_pages() {
+        let tmp =
+            std::env::temp_dir().join(format!("falsim-layered-pages-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let anc_dir = tmp.join("ancestor");
         let loc_dir = tmp.join("local");
-        let out_dir = tmp.join("out");
+        let staged = tmp.join(".test?.sqlite.tmp");
+        let out_dir = snapshot_chunks_dir(&staged);
 
         let mut anc = Store::open(&anc_dir).unwrap();
         let mut loc = Store::open(&loc_dir).unwrap();
@@ -1169,10 +1791,22 @@ mod tests {
         export_pages_to_chunks_dir(&[ZERO_PAGE, h1, h2, h1], &layered, &out_dir).unwrap();
         verify_pages_present_in_chunks_dir(&[ZERO_PAGE, h1, h2], &out_dir).unwrap();
 
+        let mut db = SessionDb::create(&staged, "snapshot").unwrap();
+        db.seal_single_file().unwrap();
+        drop(db);
+        let target = tmp.join("snapshot #1.rwcsnap");
+        publish_staged_snapshot_files(&staged, Some(&out_dir), &target).unwrap();
+        let out_dir = snapshot_chunks_dir(&target);
+        assert!(SessionDb::open_readonly(&target).is_ok());
         let out = Store::open(&out_dir).unwrap();
         assert!(out.contains(&h1));
         assert!(out.contains(&h2));
         assert!(!out.contains(&h3), "unreferenced page must not be exported");
+        let mut check = [0u8; 4096];
+        out.get(&h1, &mut check).unwrap();
+        assert_eq!(check, p1);
+        out.get(&h2, &mut check).unwrap();
+        assert_eq!(check, p2);
 
         assert!(verify_pages_present_in_chunks_dir(&[h3], &out_dir).is_err());
 

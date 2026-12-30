@@ -1053,9 +1053,9 @@ pub struct Run {
     pub dir: PathBuf,
     pub manifest: Manifest,
     /// When opened as a single-node view of a SQLite-backed cluster recording,
-    /// holds `(cluster_db_path, node_idx)` so trace records stream directly
-    /// from `falsim.sqlite` without per-node files on disk.
-    cluster_node: Option<(PathBuf, usize)>,
+    /// holds `(cluster_db_path, run_id, node_idx)` so trace records stream
+    /// directly from `falsim.sqlite` without per-node files on disk.
+    cluster_node: Option<(PathBuf, String, usize)>,
     /// The trace file's records and the trace decoded from them, read the
     /// first time either is asked for. A Run is opened on a finished run,
     /// or made when its execution has finished writing the file, so this
@@ -1094,6 +1094,7 @@ impl Run {
     /// cluster recording's `falsim.sqlite` database.
     pub(crate) fn from_cluster_node(
         cluster_dir: PathBuf,
+        run_id: String,
         node_idx: usize,
         manifest: Manifest,
     ) -> Run {
@@ -1101,7 +1102,7 @@ impl Run {
         Run {
             dir: cluster_dir,
             manifest,
-            cluster_node: Some((db_path, node_idx)),
+            cluster_node: Some((db_path, run_id, node_idx)),
             records: OnceLock::new(),
             trace: OnceLock::new(),
         }
@@ -1166,9 +1167,9 @@ impl Run {
             self.check_step_by(step, outcome.step)?;
         }
 
-        let reached = if let Some((db_path, node_idx)) = &self.cluster_node {
+        let reached = if let Some((db_path, run_id, node_idx)) = &self.cluster_node {
             let mut db = crate::session_db::SessionDb::open_readonly(db_path)?;
-            let rows = db.load_node_trace_until(*node_idx, until.unwrap_or(u64::MAX))?;
+            let rows = db.load_node_trace_until(run_id, *node_idx, until.unwrap_or(u64::MAX))?;
             falsim_trace::lines::read(rows.into_iter().map(Ok), until.unwrap_or(u64::MAX), emit)
                 .with_context(|| format!("reading node {node_idx} trace from {}", db_path.display()))?
         } else {
@@ -1219,9 +1220,9 @@ impl Run {
         if let Some(records) = self.records.get() {
             return Ok(records);
         }
-        let records = if let Some((db_path, node_idx)) = &self.cluster_node {
+        let records = if let Some((db_path, run_id, node_idx)) = &self.cluster_node {
             let mut db = crate::session_db::SessionDb::open_readonly(db_path)?;
-            db.load_node_trace(*node_idx)?
+            db.load_node_trace(run_id, *node_idx)?
         } else {
             let path = self.dir.join(TRACE);
             falsim_trace::records(&path).with_context(|| format!("reading {}", path.display()))?

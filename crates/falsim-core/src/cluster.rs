@@ -1759,17 +1759,30 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
             db_path.display()
         )
     })?;
-    let manifest = db.read_cluster_manifest().with_context(|| {
+    let primary_manifest = db.read_cluster_manifest().with_context(|| {
         format!(
             "decoding cluster manifest in {} (repair or remove the cluster before running gc)",
             db_path.display()
         )
     })?;
-    let mut images = validate_manifest_and_collect_images(&manifest)
+    let mut runs_by_id: HashMap<String, ClusterManifest> = HashMap::new();
+    let mut images = validate_manifest_and_collect_images(&primary_manifest)
         .with_context(|| format!("validating cluster manifest in {}", db_path.display()))?;
+    for m in db.list_runs().with_context(|| {
+        format!(
+            "listing cluster runs in {} (repair or remove the cluster before running gc)",
+            db_path.display()
+        )
+    })? {
+        images.extend(
+            validate_manifest_and_collect_images(&m)
+                .with_context(|| format!("validating run {} in {}", m.id, db_path.display()))?,
+        );
+        runs_by_id.insert(m.id.as_str().to_string(), m);
+    }
 
-    let rows = db.load_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
-    let mut decoded = Vec::with_capacity(rows.len());
+    let rows = db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
+    let mut grouped: BTreeMap<Option<String>, Vec<DecodedKeyframeFile>> = BTreeMap::new();
     for row in &rows {
         let kf = parse_keyframe_file(&row.payload).with_context(|| {
             format!(
@@ -1778,48 +1791,54 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
                 db_path.display()
             )
         })?;
-        decoded.push(kf);
-    }
-    if !decoded.is_empty() {
-        validate_node_ram_chains(
-            &decoded,
-            &manifest,
-            |kf| match kf {
-                DecodedKeyframeFile::Current(c) => c.nodes.len(),
-                DecodedKeyframeFile::LegacyV3(c) => c.nodes.len(),
-            },
-            |kf, idx| match kf {
-                DecodedKeyframeFile::Current(c) => {
-                    (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
-                }
-                DecodedKeyframeFile::LegacyV3(c) => {
-                    (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
-                }
-            },
-        )
-        .with_context(|| {
-            format!(
-                "validating recorded cluster keyframes in {} (repair or remove the cluster before running gc)",
-                db_path.display()
-            )
-        })?;
+        grouped.entry(row.run_id.clone()).or_default().push(kf);
     }
 
     let mut local_hashes = Vec::new();
-    for kf in &decoded {
-        match kf {
-            DecodedKeyframeFile::Current(c) => {
-                validate_cluster_keyframe_virtio(std::slice::from_ref(c), &manifest)
-                    .with_context(|| {
-                        format!(
-                            "validating recorded cluster VirtIO topology in {} (repair or remove the cluster before running gc)",
-                            db_path.display()
-                        )
-                    })?;
-                collect_keyframe_live_assets(c, &mut local_hashes, &mut images)?;
-            }
-            DecodedKeyframeFile::LegacyV3(c) => {
-                collect_v3_keyframe_live_assets(c, &mut local_hashes);
+    for (run_id_opt, decoded) in &grouped {
+        let manifest = run_id_opt
+            .as_deref()
+            .and_then(|rid| runs_by_id.get(rid))
+            .unwrap_or(&primary_manifest);
+        if !decoded.is_empty() {
+            validate_node_ram_chains(
+                decoded,
+                manifest,
+                |kf| match kf {
+                    DecodedKeyframeFile::Current(c) => c.nodes.len(),
+                    DecodedKeyframeFile::LegacyV3(c) => c.nodes.len(),
+                },
+                |kf, idx| match kf {
+                    DecodedKeyframeFile::Current(c) => {
+                        (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
+                    }
+                    DecodedKeyframeFile::LegacyV3(c) => {
+                        (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
+                    }
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "validating recorded cluster keyframes in {} (repair or remove the cluster before running gc)",
+                    db_path.display()
+                )
+            })?;
+        }
+        for kf in decoded {
+            match kf {
+                DecodedKeyframeFile::Current(c) => {
+                    validate_cluster_keyframe_virtio(std::slice::from_ref(c), manifest)
+                        .with_context(|| {
+                            format!(
+                                "validating recorded cluster VirtIO topology in {} (repair or remove the cluster before running gc)",
+                                db_path.display()
+                            )
+                        })?;
+                    collect_keyframe_live_assets(c, &mut local_hashes, &mut images)?;
+                }
+                DecodedKeyframeFile::LegacyV3(c) => {
+                    collect_v3_keyframe_live_assets(c, &mut local_hashes);
+                }
             }
         }
     }
@@ -3565,7 +3584,8 @@ impl ClusterRun {
         })
     }
 
-    /// Lists all cluster runs in `home`, newest first.
+    /// Lists all cluster runs in `home`, newest first (including every leaf
+    /// recorded inside shared fork-tree directories).
     pub fn list(home: &Home) -> Result<Vec<ClusterRun>> {
         let mut runs = Vec::new();
         let entries = match fs::read_dir(home.clusters()) {
@@ -3578,10 +3598,19 @@ impl ClusterRun {
             if entry.file_name() == ".staging" {
                 continue;
             }
-            if entry.file_type()?.is_dir()
-                && let Ok(run) = ClusterRun::open(&entry.path())
-            {
-                runs.push(run);
+            if entry.file_type()?.is_dir() {
+                let dir = entry.path();
+                let db_path = crate::session_db::cluster_db_path(&dir);
+                if let Ok(mut db) = crate::session_db::SessionDb::open_readonly(&db_path)
+                    && let Ok(manifests) = db.list_runs()
+                {
+                    for manifest in manifests {
+                        runs.push(ClusterRun {
+                            dir: dir.clone(),
+                            manifest,
+                        });
+                    }
+                }
             }
         }
         runs.sort_by_key(|r| std::cmp::Reverse(r.manifest.created));
@@ -3678,7 +3707,12 @@ impl ClusterRun {
             first_difference: None,
             recorded_by: self.manifest.recorded_by.clone(),
         };
-        Ok(Run::from_cluster_node(self.dir.clone(), idx, node_manifest))
+        Ok(Run::from_cluster_node(
+            self.dir.clone(),
+            self.manifest.id.as_str().to_string(),
+            idx,
+            node_manifest,
+        ))
     }
 
     /// Reads all recorded [`NetEvent`]s from `falsim.sqlite`.
@@ -3686,7 +3720,7 @@ impl ClusterRun {
         let mut db = crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(
             &self.dir,
         ))?;
-        db.load_net_events()
+        db.load_net_events(self.manifest.id.as_str())
     }
 
     /// Restores a cluster at the latest recorded keyframe at or before `from_ns`
@@ -3727,7 +3761,7 @@ impl ClusterRun {
             let mut node_traces = Vec::with_capacity(self.manifest.nodes.len());
             let mut traces_ok = true;
             for i in 0..self.manifest.nodes.len() {
-                match db.load_node_trace(i) {
+                match db.load_node_trace(self.manifest.id.as_str(), i) {
                     Ok(recs) => node_traces.push(recs),
                     Err(_) => {
                         traces_ok = false;
@@ -4370,26 +4404,12 @@ impl ClusterRun {
             }
         };
 
-        let mut db = crate::session_db::SessionDb::create(
-            &crate::session_db::cluster_db_path(&stage_dir),
-            "cluster",
-        )?;
-        db.write_net_events(&net_events)?;
-        db.write_node_traces(&node_records)?;
-        let mut prev_snap_id = None;
+        let trace_hash =
+            crate::session_db::compute_trace_hash_in_memory(&net_events, &node_records);
+        let mut encoded_kfs = Vec::with_capacity(recorded_keyframes.len());
         for ckf in &recorded_keyframes {
-            let encoded = encode_keyframe(ckf)?;
-            let sid = db.insert_snapshot(
-                prev_snap_id,
-                crate::session_db::SNAPSHOT_KIND_KEYFRAME,
-                None,
-                ckf.cluster_ns,
-                ckf.cluster_step,
-                &encoded,
-            )?;
-            prev_snap_id = Some(sid);
+            encoded_kfs.push((ckf.cluster_ns, ckf.cluster_step, encode_keyframe(ckf)?));
         }
-        let trace_hash = db.compute_trace_hash(node_names.len())?;
 
         let mut manifest = prepared.manifest.clone();
         manifest.outcome = Some(ClusterRunOutcome {
@@ -4412,7 +4432,18 @@ impl ClusterRun {
         manifest.probes = cluster.probes()?;
         manifest.buggify_sites = cluster.buggify_sites()?;
 
-        db.write_cluster_manifest(&manifest)?;
+        let mut db = crate::session_db::SessionDb::create(
+            &crate::session_db::cluster_db_path(&stage_dir),
+            "cluster",
+        )?;
+        db.write_run_recording(
+            &manifest,
+            None,
+            &encoded_kfs,
+            &net_events,
+            &node_records,
+            true,
+        )?;
         db.seal_single_file()?;
         drop(db);
 
@@ -4436,18 +4467,24 @@ impl ClusterRun {
     /// Replays this cluster run from boot and verifies every node's trace
     /// records and every network/fault event match byte-for-byte.
     pub fn replay(&self, home: &Home, compare: CompareMachine) -> Result<ClusterReplayed> {
-        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
+        let dir_lock_name = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(self.manifest.id.as_str());
+        let _read_lease = crate::cluster_session::lock_cluster_read(home, dir_lock_name)?;
         let cfg = config_from_manifest(home, &self.manifest)?;
         let node_count = self.manifest.nodes.len();
+        let run_id = self.manifest.id.as_str();
 
         let mut db = crate::session_db::SessionDb::open_readonly(
             &crate::session_db::cluster_db_path(&self.dir),
         )?;
         let mut expected_traces: Vec<Vec<(u64, Vec<u8>)>> = Vec::with_capacity(node_count);
         for i in 0..node_count {
-            expected_traces.push(db.load_node_trace(i)?);
+            expected_traces.push(db.load_node_trace(run_id, i)?);
         }
-        let expected_net = db.load_net_events()?;
+        let expected_net = db.load_net_events(run_id)?;
 
         let recorded_keyframes = if compare == CompareMachine::Never {
             Vec::new()
@@ -4744,7 +4781,7 @@ impl ClusterRun {
             };
             let mut node_traces = Vec::with_capacity(self.manifest.nodes.len());
             for i in 0..self.manifest.nodes.len() {
-                node_traces.push(db.load_node_trace(i)?);
+                node_traces.push(db.load_node_trace(self.manifest.id.as_str(), i)?);
             }
             Cluster::restore(cfg, &keyframes[..=idx], &pages, &node_traces, DirtyLog::On)?
         } else {
@@ -4937,39 +4974,92 @@ impl ClusterRun {
     }
 
     /// Transactionally resolves and locks every cluster selector in `queries`
-    /// before removing any directory. Refuses if any selector cannot be
-    /// resolved or is currently in use (recording, publishing, or being read).
+    /// before removing any directory or fork-tree run. Refuses if any selector
+    /// cannot be resolved or is currently in use (recording, publishing, or
+    /// being read). When the last run inside a shared `fork_tree` directory is
+    /// removed, the entire tree directory (including its local `chunks/`) is
+    /// deleted immediately.
     pub fn remove_many(home: &Home, queries: &[String]) -> Result<Vec<String>> {
         let _in_use = home.in_use()?;
-        let mut ids = Vec::with_capacity(queries.len());
+        // Map each resolved run to `(dir_name, run_id, whole_dir_removal)`.
+        let mut targets: Vec<(String, String, bool)> = Vec::with_capacity(queries.len());
+        let mut seen_runs: HashSet<String> = HashSet::new();
         for q in queries {
-            let id = ClusterRun::resolve_for_removal(home, q)?;
-            if !ids.contains(&id) {
-                ids.push(id);
+            match ClusterRun::find(home, q) {
+                Ok(run) => {
+                    let run_id = run.manifest.id.as_str().to_string();
+                    if !seen_runs.insert(run_id.clone()) {
+                        continue;
+                    }
+                    let dir_name = run
+                        .dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| anyhow::anyhow!("invalid cluster path {}", run.dir.display()))?
+                        .to_string();
+                    let whole_dir = dir_name == run_id;
+                    targets.push((dir_name, run_id, whole_dir));
+                }
+                Err(err) => {
+                    let dir_name = ClusterRun::find_unreadable(home, q).ok_or(err)?;
+                    if !seen_runs.insert(dir_name.clone()) {
+                        continue;
+                    }
+                    targets.push((dir_name.clone(), dir_name, true));
+                }
             }
         }
-        let mut locked = Vec::with_capacity(ids.len());
-        for id in &ids {
-            ClusterRun::validate_dir_name(id)?;
-            let dir = home.clusters().join(id);
+        // Acquire exclusive locks in deterministic directory-name order so
+        // multiple runs from the same fork-tree directory share one lock.
+        let mut dir_names: Vec<String> = targets.iter().map(|(d, _, _)| d.clone()).collect();
+        dir_names.sort();
+        dir_names.dedup();
+        let mut locks: HashMap<String, falsim_store::LockFile> = HashMap::new();
+        for dir_name in &dir_names {
+            ClusterRun::validate_dir_name(dir_name)?;
+            let dir = home.clusters().join(dir_name);
             if !dir.is_dir() {
-                bail!("cluster run {id} does not exist");
+                bail!("cluster run {dir_name} does not exist");
             }
-            let Some(lock) = crate::cluster_session::try_lock_cluster_exclusive(home, id)? else {
+            let Some(lock) = crate::cluster_session::try_lock_cluster_exclusive(home, dir_name)?
+            else {
                 bail!(
-                    "cluster {id} is currently in use (recording or being read); try again once it finishes"
+                    "cluster {dir_name} is currently in use (recording or being read); try again once it finishes"
                 );
             };
             if !dir.is_dir() {
-                bail!("cluster run {id} does not exist");
+                bail!("cluster run {dir_name} does not exist");
             }
-            locked.push((id.clone(), dir, lock));
+            locks.insert(dir_name.clone(), lock);
         }
-        let mut removed = Vec::with_capacity(locked.len());
-        for (id, dir, _lock) in locked {
-            fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
-            removed.push(id);
+
+        let mut removed = Vec::with_capacity(targets.len());
+        for (dir_name, run_id, whole_dir) in targets {
+            let dir = home.clusters().join(&dir_name);
+            if !dir.is_dir() {
+                removed.push(run_id);
+                continue;
+            }
+            if whole_dir {
+                fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+            } else {
+                let db_path = crate::session_db::cluster_db_path(&dir);
+                let remaining = {
+                    let mut db = crate::session_db::SessionDb::open_readwrite(&db_path)?;
+                    let rem = db.delete_run(&run_id)?;
+                    if rem > 0 {
+                        db.seal_single_file()?;
+                    }
+                    rem
+                };
+                if remaining == 0 {
+                    fs::remove_dir_all(&dir)
+                        .with_context(|| format!("removing empty fork tree {}", dir.display()))?;
+                }
+            }
+            removed.push(run_id);
         }
+        drop(locks);
         Ok(removed)
     }
 }
@@ -5694,7 +5784,10 @@ fn load_cluster_keyframes(
     manifest: &ClusterManifest,
 ) -> Result<Vec<ClusterKeyframe>> {
     let mut db = crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(dir))?;
-    let rows = db.load_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
+    let rows = db.load_snapshots_by_kind(
+        crate::session_db::SNAPSHOT_KIND_KEYFRAME,
+        Some(manifest.id.as_str()),
+    )?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         out.push(decode_keyframe(&row.payload)?);
@@ -9501,6 +9594,7 @@ mod keyframe_file_tests {
             db.write_cluster_manifest(&legacy_m).unwrap();
             db.insert_snapshot(
                 None,
+                None,
                 crate::session_db::SNAPSHOT_KIND_KEYFRAME,
                 None,
                 100,
@@ -9529,6 +9623,7 @@ mod keyframe_file_tests {
             .unwrap();
             db.write_cluster_manifest(&newer_m).unwrap();
             db.insert_snapshot(
+                None,
                 None,
                 crate::session_db::SNAPSHOT_KIND_KEYFRAME,
                 None,

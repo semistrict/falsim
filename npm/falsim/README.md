@@ -97,7 +97,6 @@ $ python3 tools/check-prose.py
 - `crates/falsim-vmm/`: deterministic virtual machine monitor (Linux KVM x86_64/ARM64 and macOS HVF), VirtIO devices, and checkpoints.
 - `crates/falsim-trace/`: reading and querying run traces, verdicts, and properties.
 - `crates/falsim-store/`: content-addressed page store for keyframes and snapshots.
-- `crates/falsim-mapped/`: read-only memory-mapped store index reader.
 - `crates/falsim-init/`: guest PID 1 initramfs binary (standalone workspace).
 - `guest/linux/`: GPL-2.0-only Linux guest platform patches and configs.
 - `proto/`: gRPC protobuf schema (`falsim.cluster.v1`).

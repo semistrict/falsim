@@ -650,19 +650,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "falsim-mapped"
-version = "0.3.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "falsim-store"
 version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
- "falsim-mapped",
+ "diesel",
+ "diesel_migrations",
+ "libsqlite3-sys",
  "zstd",
 ]
 

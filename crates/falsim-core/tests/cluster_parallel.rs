@@ -189,8 +189,12 @@ fn assert_runs_bit_for_bit_equal(a: &ClusterRun, b: &ClusterRun) {
             &falsim_core::session_db::cluster_db_path(&b.dir),
         )
         .expect("open cluster db b");
-        let ta = db_a.load_node_trace(idx).expect("trace a");
-        let tb = db_b.load_node_trace(idx).expect("trace b");
+        let ta = db_a
+            .load_node_trace(a.manifest.id.as_str(), idx)
+            .expect("trace a");
+        let tb = db_b
+            .load_node_trace(b.manifest.id.as_str(), idx)
+            .expect("trace b");
         assert_eq!(ta, tb, "trace diverged for node {}", n.name);
     }
 }
@@ -277,7 +281,10 @@ fn parallel_vs_sequential_bit_for_bit_equivalence() {
             let mut db = falsim_core::session_db::SessionDb::open_readonly(&db_path)
                 .expect("open cluster db");
             let mut kfs = db
-                .load_snapshots_by_kind(falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME)
+                .load_snapshots_by_kind(
+                    falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME,
+                    Some(run_par.manifest.id.as_str()),
+                )
                 .expect("load keyframes");
             let last = kfs.pop().expect("at least one cluster keyframe");
             (last.snap_id, last.payload)
@@ -4299,7 +4306,10 @@ fn wave2_fast_virtio_shared_timer_and_buffered_events_end_to_end() {
     )
     .expect("open cluster db");
     let kf_rows = db
-        .load_snapshots_by_kind(falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME)
+        .load_snapshots_by_kind(
+            falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME,
+            Some(run_a.manifest.id.as_str()),
+        )
         .expect("load keyframes");
     assert!(!kf_rows.is_empty(), "expected at least one cluster keyframe");
     let mut chain = Vec::new();

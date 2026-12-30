@@ -9,14 +9,14 @@
 //! released: a new format is a new version with a sample of its own, and
 //! the old samples stay, for the code that reads old versions to be tested
 //! against. `FALSIM_WRITE_SAMPLES=1` writes the samples of the current
-//! versions that the tests make up (the keyframe and the store); the
+//! versions that the tests make up (the keyframe). The v1 store is frozen. The
 //! manifest and the trace are copied from a run recorded with the build.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use falsim_core::keyframes::{self, KEYFRAME_VERSION};
-use falsim_store::{STORE_VERSION, Store, hex};
+use falsim_store::{Store, hex};
 use falsim_trace::manifest::{MANIFEST_VERSION, Manifest, OLDEST_MANIFEST_VERSION};
 use falsim_trace::{TRACE_VERSION, TraceWriter};
 use falsim_vmm::snapshot::Keyframe;
@@ -115,7 +115,7 @@ fn keyframe_sample() -> PathBuf {
 }
 
 fn store_sample() -> PathBuf {
-    samples().join(format!("store-{STORE_VERSION}"))
+    samples().join("store-1")
 }
 
 /// The files of the store sample that are its format: the format file,
@@ -138,7 +138,9 @@ fn sample_keyframe() -> Keyframe {
         blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
         console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
         rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([7u8; 32]).snapshot()),
-        root_blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot()),
+        root_blk: Some(
+            falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot(),
+        ),
         ..Default::default()
     });
     kf
@@ -160,23 +162,6 @@ fn write_samples_if_asked() {
 fn write_samples() -> anyhow::Result<()> {
     fs::create_dir_all(samples())?;
     fs::write(keyframe_sample(), keyframes::encode(&sample_keyframe())?)?;
-    let store = store_sample();
-    let _ = fs::remove_dir_all(&store);
-    let mut opened = Store::open(&store)?;
-    for fill in STORE_FILLS {
-        opened.put(&page(fill))?;
-    }
-    drop(opened);
-    for entry in fs::read_dir(&store)? {
-        let path = entry?.path();
-        let keep = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| STORE_FILES.contains(&n));
-        if path.is_file() && !keep {
-            fs::remove_file(&path)?;
-        }
-    }
     Ok(())
 }
 
@@ -309,22 +294,52 @@ fn the_keyframe_sample_reads_and_writes_back() {
     assert_eq!(keyframes::encode(&v4_kf).unwrap(), v4_bytes);
 }
 
-/// A copy of the store sample opens, and gives back every page it holds.
+/// Never create a new empty store over the retired v1 index.
 #[test]
-fn the_store_sample_gives_back_its_pages() {
+fn the_legacy_store_sample_is_rejected_without_modification() {
     write_samples_if_asked();
     let copy = std::env::temp_dir().join(format!("falsim-store-sample-{}", std::process::id()));
     let _ = fs::remove_dir_all(&copy);
     for file in STORE_FILES {
         let to = copy.join(file);
         fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::copy(store_sample().join(file), &to).expect("a store sample of the current version");
+        fs::copy(store_sample().join(file), &to).expect("v1 sample");
     }
-    let store = Store::open(&copy).unwrap();
-    let mut out = vec![0u8; PAGE];
+    assert!(
+        Store::open(&copy)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported legacy")
+    );
+    assert!(!copy.join(falsim_store::DATABASE).exists());
+    for file in STORE_FILES {
+        assert_eq!(
+            fs::read(copy.join(file)).unwrap(),
+            fs::read(store_sample().join(file)).unwrap()
+        );
+    }
+    fs::remove_dir_all(&copy).unwrap();
+}
+
+#[test]
+fn sqlite_store_round_trips_pages_and_keeps_the_pack_encoding() {
+    let dir = std::env::temp_dir().join(format!("falsim-store-roundtrip-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = Store::open(&dir).unwrap();
+    for fill in STORE_FILLS {
+        store.put(&page(fill)).unwrap();
+    }
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.stats().pages, STORE_FILLS.len());
+    assert_eq!(
+        fs::read(dir.join("packs/00000000.pack")).unwrap(),
+        fs::read(store_sample().join("packs/00000000.pack")).unwrap()
+    );
+    let mut out = vec![0; PAGE];
     for fill in STORE_FILLS {
         store.get(&Store::hash(&page(fill)), &mut out).unwrap();
         assert_eq!(out, page(fill));
     }
-    fs::remove_dir_all(&copy).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }

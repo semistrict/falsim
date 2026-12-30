@@ -16,5 +16,6 @@ anyhow = "1"
 blake3 = "1"
 # Per-page compression; guest pages are mostly sparse.
 zstd = "0.13"
-# The sorted copy of the index, mapped into memory.
-falsim-mapped = { version = "0.3.0", path = "../falsim-mapped" }
+diesel = { version = "2", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
+diesel_migrations = { version = "2", default-features = false, features = ["sqlite"] }
+libsqlite3-sys = { version = "0.30", features = ["bundled"] }
