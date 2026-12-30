@@ -147,7 +147,7 @@ enum Command {
     /// --clock all given there, and the CPU vendor in --vendor or system.
     /// The pinned `falsimRuntime` package must match the running package;
     /// the build uses that package's kernel and initrd. The builder's
-    /// output is the build log. The run is kept in FALSIM_HOME, or in the
+    /// output is the build log. With FALSIM_HOME set, the run stays in the project. Otherwise it uses the
     /// build's own temporary directory, which goes when Nix removes it. `inFalsim` in
     /// the flake's lib wraps a derivation's builder in this command.
     Build(cmd::build::BuildArgs),

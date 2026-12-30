@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -811,8 +811,6 @@ pub(crate) fn dispatch_guest_control(
 /// Host options controlling whole-cluster `POST http://falsim/fork` execution.
 #[derive(Clone, Debug)]
 pub struct ForkRunOptions {
-    /// Host-controlled directory for opt-in pre-fork `.rwcsnap` caching.
-    pub cache_dir: Option<PathBuf>,
     /// Host-computed content-addressed cache key for the root fork point.
     pub cache_key: Option<String>,
     /// Optional branch filter/override applied when resuming a cached root fork.
@@ -834,7 +832,6 @@ pub struct ForkRunOptions {
 impl Default for ForkRunOptions {
     fn default() -> Self {
         Self {
-            cache_dir: None,
             cache_key: None,
             branches_override: None,
             max_workers: None,
@@ -906,16 +903,6 @@ struct GuestForkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
-    /// Original unsanitized cache key so distinct keys that sanitize identically
-    /// cannot alias one another.
-    #[serde(default)]
-    cache_key: String,
-    /// Directory name under `home.clusters()` holding the shared fork-tree
-    /// `falsim.sqlite` database and local `chunks/` store.
-    tree_dir_name: String,
-    /// Primary key (`snapshots.snap_id`) of the cached pre-fork snapshot row
-    /// inside `home.clusters()/<tree_dir_name>/falsim.sqlite`.
-    snap_id: i64,
     node: String,
     #[serde(default = "default_fork_barrier_name")]
     barrier_name: String,
@@ -930,7 +917,6 @@ fn default_fork_barrier_name() -> String {
     GUEST_FORK_BARRIER_NAME.to_string()
 }
 
-static CACHE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct WorkerSemaphore {
     state: Mutex<usize>,
@@ -1039,54 +1025,6 @@ fn derive_branch_run_name(fork_name: Option<&str>, index: usize, branch: &Value)
     )
 }
 
-fn cache_key_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('.').replace("..", "_");
-    let slug: String = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.chars().take(40).collect()
-    };
-    let hash = blake3::hash(raw.as_bytes()).to_hex();
-    format!("{slug}-{}", &hash[..16])
-}
-
-fn is_safe_tree_dir_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && name != ".staging"
-        && name.starts_with("ft-")
-}
-
-fn alloc_fork_tree_dir_name(seed_tag: &str) -> String {
-    let pid = std::process::id();
-    let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let h = blake3::hash(format!("{seed_tag}:{pid}:{ts}:{seq}").as_bytes()).to_hex();
-    format!("ft-{}", &h[..16])
-}
-
-fn cache_meta_path(opts: &ForkRunOptions) -> Option<(PathBuf, String, String, PathBuf)> {
-    let dir = opts.cache_dir.as_ref()?.clone();
-    let raw_key = opts.cache_key.as_ref()?.clone();
-    let stem = cache_key_stem(&raw_key);
-    let meta = dir.join(format!("{stem}-fork.meta.json"));
-    Some((dir, raw_key, stem, meta))
-}
-
 fn first_leaf_matching(
     branches: &[ForkBranchResult],
     want_failed: bool,
@@ -1141,22 +1079,6 @@ fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
     crate::image::write_atomic(&dest, &bytes)
         .with_context(|| format!("writing FALSIM_RESULT_FILE {}", dest.display()))?;
     Ok(())
-}
-
-/// Attempts to remove a superseded cached fork-tree directory under
-/// `home.clusters()` only when no process holds a read lease on it.
-fn try_retire_cached_tree(home: &Home, tree_dir_name: &str) {
-    if !is_safe_tree_dir_name(tree_dir_name) {
-        return;
-    }
-    let Ok(Some(_lock)) = crate::cluster_session::try_lock_cluster_exclusive(home, tree_dir_name)
-    else {
-        return;
-    };
-    let dir = home.clusters().join(tree_dir_name);
-    if dir.is_dir() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 fn seal_tree_db_best_effort(tree_dir: &Path) {
@@ -1237,37 +1159,21 @@ pub fn try_run_fork_tree_from_cache(
     {
         bail!("branches_override must not be empty");
     }
-    let Some((_cache_dir, raw_key, _stem, meta_path)) = cache_meta_path(opts) else {
+    let (Some(key), Some(tree_dir)) = (opts.cache_key.as_deref(), home.entry_dir()) else {
         return Ok(None);
     };
-    if !meta_path.exists() {
-        return Ok(None);
-    }
-    let meta_bytes = match std::fs::read(&meta_path) {
-        Ok(b) => b,
-        Err(_) => return Ok(None),
-    };
-    let meta: CachedForkMeta = match serde_json::from_slice::<CachedForkMeta>(&meta_bytes) {
-        Ok(m) if is_safe_tree_dir_name(&m.tree_dir_name) && m.cache_key == raw_key => m,
-        _ => {
-            let _ = std::fs::remove_file(&meta_path);
-            return Ok(None);
-        }
-    };
-    let tree_dir = home.clusters().join(&meta.tree_dir_name);
-    if !crate::session_db::has_cluster_db(&tree_dir) {
-        let _ = std::fs::remove_file(&meta_path);
+    let read_lease = crate::cluster_session::entry_lease(home, tree_dir)?;
+    if !crate::session_db::has_cluster_db(tree_dir) {
         return Ok(None);
     }
-    let read_lease = match crate::cluster_session::lock_cluster_read(home, &meta.tree_dir_name) {
-        Ok(lease) => lease,
-        Err(_) => return Ok(None),
-    };
-    if !crate::session_db::has_cluster_db(&tree_dir) {
-        drop(read_lease);
-        let _ = std::fs::remove_file(&meta_path);
+    let mut db =
+        crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(tree_dir))?;
+    let Some((snap_id, Some(request))) = db.cached_snapshot("fork", key)? else {
         return Ok(None);
-    }
+    };
+    drop(db);
+    let meta: CachedForkMeta = serde_json::from_str(&request)?;
+    let tree_dir = tree_dir.to_owned();
     let branches = opts
         .branches_override
         .clone()
@@ -1276,34 +1182,22 @@ pub fn try_run_fork_tree_from_cache(
         return Ok(None);
     }
 
-    let decoded = match crate::cluster_session::decode_tree_snapshot(&tree_dir, meta.snap_id) {
-        Ok(d) => Arc::new(d),
-        Err(_) => {
-            drop(read_lease);
-            let _ = std::fs::remove_file(&meta_path);
-            return Ok(None);
-        }
-    };
+    let decoded = Arc::new(crate::cluster_session::decode_tree_snapshot(
+        &tree_dir, snap_id,
+    )?);
 
     // Derive the exact same guest-visible cluster name for branch 0 as a cold
     // run so warm cache hits are bit-for-bit identical in `sim.status().name`.
     let first_name = derive_branch_run_name(meta.name.as_deref(), 0, &branches[0]);
-    let probe = match ClusterSession::start_from_tree_snapshot(
+    let probe = ClusterSession::start_from_tree_snapshot(
         home.clone(),
         tree_dir.clone(),
-        meta.snap_id,
+        snap_id,
         &decoded,
         Some(first_name),
         opts.keyframes,
         opts.echo,
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            drop(read_lease);
-            let _ = std::fs::remove_file(&meta_path);
-            return Ok(None);
-        }
-    };
+    )?;
 
     let t0 = Instant::now();
     let host_parallel = std::thread::available_parallelism()
@@ -1314,7 +1208,7 @@ pub fn try_run_fork_tree_from_cache(
     let results_res = fan_out_fork_children(
         home,
         &tree_dir,
-        meta.snap_id,
+        snap_id,
         &decoded,
         &meta.node,
         &meta.barrier_name,
@@ -1328,15 +1222,6 @@ pub fn try_run_fork_tree_from_cache(
     );
     seal_tree_db_best_effort(&tree_dir);
     drop(read_lease);
-    // If another writer superseded this generation while we held the shared
-    // read lease, attempt non-blocking retirement now that our lease is dropped.
-    let superseded = std::fs::read(&meta_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
-        .is_some_and(|cur| cur.tree_dir_name != meta.tree_dir_name);
-    if superseded {
-        try_retire_cached_tree(home, &meta.tree_dir_name);
-    }
     let results = results_res?;
     let wall_ms = t0.elapsed().as_millis() as u64;
     let mut total = 0;
@@ -1511,15 +1396,6 @@ pub fn run_fork_tree_in_place(
             );
             seal_tree_db_best_effort(&tree_dir);
             drop(tree_lease);
-            if let Some((_, _, _, meta_path)) = cache_meta_path(opts) {
-                let superseded = std::fs::read(&meta_path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<CachedForkMeta>(&b).ok())
-                    .is_some_and(|cur| cur.tree_dir_name != tree_dir_name);
-                if superseded {
-                    try_retire_cached_tree(&home, &tree_dir_name);
-                }
-            }
             let results = children_res?;
 
             let mut total = 0;
@@ -1687,84 +1563,32 @@ fn persist_fork_snapshot(
     i64,
     Arc<crate::cluster_session::DecodedSavedSnapshot>,
 )> {
-    let home = session.home().clone();
-
-    // Nested forks reuse the parent fork tree's directory, `falsim.sqlite`,
-    // and `chunks/` store directly (inserting a child `snapshots` row with
-    // `parent_id = session.parent_snap_id()` and zero chunk copying).
-    if let Some(existing_tree) = session.tree_dir().map(Path::to_path_buf) {
-        let dir_name = existing_tree
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("ft-nested")
-            .to_string();
-        let (snap_id, decoded) = session.export_to_tree_dir(
-            &existing_tree,
-            req.name.as_deref(),
-            session.parent_snap_id(),
-        )?;
-        return Ok((existing_tree, dir_name, snap_id, Arc::new(decoded)));
-    }
-
-    let seed_tag = opts
-        .cache_key
-        .as_deref()
-        .or(req.name.as_deref())
-        .unwrap_or("fork");
-    let tree_dir_name = alloc_fork_tree_dir_name(seed_tag);
-    let tree_dir = home.clusters().join(&tree_dir_name);
-
-    let (snap_id, decoded) = match session.export_to_tree_dir(&tree_dir, req.name.as_deref(), None)
-    {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&tree_dir);
-            return Err(err);
-        }
-    };
-
-    if depth == 0
-        && let Some((cache_dir, raw_key, stem, meta_path)) = cache_meta_path(opts)
-    {
-        std::fs::create_dir_all(&cache_dir)
-            .with_context(|| format!("creating fork cache dir {}", cache_dir.display()))?;
-        let prev_tree_dir = std::fs::read(&meta_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<CachedForkMeta>(&bytes).ok())
-            .filter(|m| is_safe_tree_dir_name(&m.tree_dir_name))
-            .map(|m| m.tree_dir_name);
-
-        let pid = std::process::id();
-        let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_meta = cache_dir.join(format!("{stem}-fork.meta.json.tmp-{pid}-{seq}"));
-        let meta = CachedForkMeta {
-            cache_key: raw_key,
-            tree_dir_name: tree_dir_name.clone(),
-            snap_id,
-            node: node_name.to_string(),
-            barrier_name: barrier_name.to_string(),
+    let tree_dir = session.tree_dir().to_owned();
+    let tree_dir_name = tree_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid entry directory")?
+        .to_owned();
+    let request = if depth == 0 && opts.cache_key.is_some() {
+        Some(serde_json::to_string(&CachedForkMeta {
+            node: node_name.to_owned(),
+            barrier_name: barrier_name.to_owned(),
             name: req.name.clone(),
             branches: req.branches.clone(),
             max_workers: req.max_workers,
             reports: prefix_reports.to_vec(),
-        };
-        let save_res = (|| -> Result<()> {
-            std::fs::write(&tmp_meta, serde_json::to_vec_pretty(&meta)?)?;
-            std::fs::rename(&tmp_meta, &meta_path)?;
-            Ok(())
-        })();
-        if let Err(err) = save_res {
-            let _ = std::fs::remove_file(&tmp_meta);
-            let _ = std::fs::remove_dir_all(&tree_dir);
-            return Err(err);
-        }
-        if let Some(old_tree) = prev_tree_dir
-            && old_tree != tree_dir_name
-        {
-            try_retire_cached_tree(&home, &old_tree);
-        }
-    }
-
+        })?)
+    } else {
+        None
+    };
+    let cache = request
+        .as_deref()
+        .zip(opts.cache_key.as_deref())
+        .map(|(request, key)| crate::session_db::CacheEntry {
+            key,
+            fork_request: Some(request),
+        });
+    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), cache)?;
     Ok((tree_dir, tree_dir_name, snap_id, Arc::new(decoded)))
 }
 
@@ -2313,23 +2137,6 @@ mod tests {
             duration_ns_field(&empty, "duration_ns", "duration_ms", Some("duration_us")),
             None
         );
-    }
-
-    #[test]
-    fn cache_key_stem_strips_path_traversal_and_separates_collisions() {
-        let trav = cache_key_stem("../etc/passwd");
-        assert!(trav.starts_with("_etc_passwd-"));
-        assert!(!trav.contains('/'));
-        assert!(!trav.contains(".."));
-        assert!(cache_key_stem("umami-v1_abc.2").starts_with("umami-v1_abc.2-"));
-        assert!(cache_key_stem("...").starts_with("default-"));
-        assert!(cache_key_stem("").starts_with("default-"));
-        // Distinct keys that sanitize to the same slug must never collide (#8563).
-        assert_ne!(cache_key_stem("suite/a"), cache_key_stem("suite_a"));
-        assert!(is_safe_tree_dir_name("ft-0123456789abcdef"));
-        assert!(!is_safe_tree_dir_name("../ft-evil"));
-        assert!(!is_safe_tree_dir_name("subdir/ft-evil"));
-        assert!(!is_safe_tree_dir_name(".staging"));
     }
 
     #[test]

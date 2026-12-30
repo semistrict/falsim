@@ -10,6 +10,8 @@
 //! [`ClusterRun`] that replays bit-for-bit via `falsim cluster replay` without
 //! needing the driving script or SDK.
 
+mod command;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -46,7 +48,7 @@ use crate::keyframes::StorePages;
 use crate::run::Keyframes;
 use crate::session_db::{
     ForkSnapshot, LayeredPages, SNAPSHOT_KIND_KEYFRAME, SNAPSHOT_KIND_SAVED,
-    SNAPSHOT_STREAM_RUN_ID, SessionDb, SessionWorkdir, cluster_chunks_dir, cluster_db_path,
+    SNAPSHOT_STREAM_RUN_ID, SessionDb, cluster_chunks_dir, cluster_db_path,
     compute_trace_hash_in_memory, export_pages_to_chunks_dir, publish_staged_snapshot_files,
     snap_stream_id, snapshot_chunks_dir, verify_pages_present_in_chunks_dir,
 };
@@ -172,6 +174,8 @@ struct SessionRecorder {
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     guest_reports: Vec<serde_json::Value>,
+    command_output: Option<command::CommandOutput>,
+    line_echo: Option<Vec<[String; 2]>>,
     echo: bool,
 }
 
@@ -192,6 +196,8 @@ impl SessionRecorder {
             pending_guest_control: Vec::new(),
             pending_guest_fork: std::collections::VecDeque::new(),
             guest_reports: Vec::new(),
+            command_output: None,
+            line_echo: None,
             echo,
         }
     }
@@ -224,10 +230,23 @@ impl SessionRecorder {
         let Ok(event) = Event::decode(step, record) else {
             return false;
         };
+        if let Some(output) = self.command_output.as_mut() {
+            output.record(&event);
+        }
         match &event.kind {
-            EventKind::Output { bytes, .. } => {
+            EventKind::Output { fd, bytes } => {
                 self.buffers[node].push_output(bytes);
-                if self.echo {
+                if let Some(lines) = self.line_echo.as_mut() {
+                    let name = &self.node_names[node];
+                    let buf = &mut lines[node][usize::from(*fd == 2)];
+                    crate::cluster::push_echo_chunk(buf, &String::from_utf8_lossy(bytes), |line| {
+                        if *fd == 2 {
+                            eprintln!("[{name}] {line}");
+                        } else {
+                            println!("[{name}] {line}");
+                        }
+                    });
+                } else if self.echo {
                     let text = String::from_utf8_lossy(bytes);
                     let name = &self.node_names[node];
                     for line in text.lines() {
@@ -242,9 +261,14 @@ impl SessionRecorder {
             }
             EventKind::Mark { text } => {
                 self.buffers[node].push_mark(text);
-                if let Some(falsim_init::Mark::Exit { status }) = self.init_marks[node].mark(&event)
-                {
-                    self.statuses[node] = Some(status);
+                match self.init_marks[node].mark(&event) {
+                    Some(falsim_init::Mark::Exit { status }) => self.statuses[node] = Some(status),
+                    Some(falsim_init::Mark::Start) => {
+                        if let Some(command) = &mut self.command_output {
+                            command.start.get_or_insert(step);
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some((name, payload)) = event.antithesis_signal() {
                     let seq = self.next_mark_signal_seq;
@@ -356,6 +380,17 @@ impl ClusterObserver for SessionRecorder {
 
     fn stop(&self) -> bool {
         !self.pending_guest_control.is_empty()
+            || self.command_output.as_ref().is_some_and(|command| {
+                (command.wait_start && command.start.is_some())
+                    || command.pause_at.is_some_and(|at| command.through_step >= at)
+                    || (command.wait_exit && self.statuses[0].is_some())
+            })
+    }
+
+    fn node_slice_end(&mut self, _node: usize, through_step: u64) {
+        if let Some(output) = &mut self.command_output {
+            output.through_step = through_step;
+        }
     }
 }
 
@@ -1065,7 +1100,7 @@ struct ValidatedSavedSnapshot {
 /// already migrated into the content-addressed page store.
 #[derive(Clone)]
 pub(crate) struct DecodedSavedSnapshot {
-    manifest: falsim_trace::cluster::ClusterManifest,
+    pub(crate) manifest: falsim_trace::cluster::ClusterManifest,
     keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
@@ -2183,15 +2218,11 @@ pub struct ClusterSession {
     home: Home,
     prepared: PreparedCluster,
     cluster: Cluster,
-    workdir: SessionWorkdir,
-    /// When this session belongs to a shared fork tree (`home.clusters()/<tree-id>/`),
-    /// points to that tree directory so keyframes, post-fork delta pages, and the
-    /// final leaf recording go directly into the tree's shared `falsim.sqlite` +
-    /// `chunks/` with zero page copying.
-    tree_dir: Option<PathBuf>,
+    /// All pages, recordings, and fork handles belong to this entry point.
+    tree_dir: PathBuf,
+    _tree_lease: Option<LockFile>,
     parent_snap_id: Option<i64>,
     store: Option<Store>,
-    ancestor_store: Option<Store>,
     keyframes_mode: Keyframes,
     started: Instant,
     node_names: Vec<String>,
@@ -2248,7 +2279,16 @@ impl ClusterSession {
         // and periodic keyframes work seamlessly on demand.
         let dirty_log = DirtyLog::On;
         let cluster = Cluster::boot(prepared.cluster_config.clone(), dirty_log)?;
+        Self::from_cluster(home, prepared, keyframes_mode, echo, cluster)
+    }
 
+    fn from_cluster(
+        home: Home,
+        prepared: PreparedCluster,
+        keyframes_mode: Keyframes,
+        echo: bool,
+        cluster: Cluster,
+    ) -> Result<Self> {
         let node_names: Vec<String> = prepared
             .manifest
             .nodes
@@ -2262,9 +2302,10 @@ impl ClusterSession {
             .collect();
         let n_count = node_names.len();
 
-        let workdir = SessionWorkdir::create(&home)?;
+        let (tree_dir, lease) = recording_store(&home, &prepared)?;
+        let chunks = cluster_chunks_dir(&tree_dir);
         let store = if keyframes_mode == Keyframes::Take {
-            Some(Store::open(&workdir.chunks_dir())?)
+            Some(Store::open(&chunks)?)
         } else {
             None
         };
@@ -2275,11 +2316,10 @@ impl ClusterSession {
             home,
             prepared,
             cluster,
-            workdir,
-            tree_dir: None,
+            tree_dir,
+            _tree_lease: lease,
             parent_snap_id: None,
             store,
-            ancestor_store: None,
             keyframes_mode,
             started: Instant::now(),
             node_names,
@@ -2303,7 +2343,7 @@ impl ClusterSession {
     fn layered_pages(&self) -> LayeredPages<'_> {
         LayeredPages {
             local: self.store.as_ref(),
-            ancestor: self.ancestor_store.as_ref(),
+            ancestor: None,
         }
     }
 
@@ -2399,9 +2439,8 @@ impl ClusterSession {
     /// Starts a new independent interactive cluster session directly from a
     /// saved SQLite snapshot produced by [`ClusterSession::save_snapshot`].
     ///
-    /// Safe to invoke concurrently from many processes sharing the read-only
-    /// snapshot's sibling `<path>.chunks/` store, enabling parallel fan-out of
-    /// tests or chaos branches from one warm setup with zero upfront page copy.
+    /// Copies the referenced compressed frames into the project store. Future
+    /// restores and forks can then run independently of the exported file.
     pub fn start_from_snapshot(
         home: Home,
         path: &Path,
@@ -2409,7 +2448,6 @@ impl ClusterSession {
         keyframes_mode: Keyframes,
         echo: bool,
     ) -> Result<ClusterSession> {
-        let workdir = SessionWorkdir::create(&home)?;
         let (mut saved, ancestor_store) = decode_saved_snapshot_sqlite(path)?;
         Self::recover_legacy_disk_mounted(&mut saved.keyframes, &saved.node_records);
         let mut manifest = saved.manifest;
@@ -2459,6 +2497,8 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             guest_reports: saved.guest_reports,
+            command_output: None,
+            line_echo: None,
             echo,
         };
         let prepared = PreparedCluster {
@@ -2466,21 +2506,26 @@ impl ClusterSession {
             manifest,
             cluster_config,
         };
-        let store = if keyframes_mode == Keyframes::Take {
-            Some(Store::open(&workdir.chunks_dir())?)
-        } else {
-            None
-        };
+        let (tree_dir, lease) = recording_store(&home, &prepared)?;
+        let chunks = cluster_chunks_dir(&tree_dir);
+        {
+            let mut hashes = Vec::new();
+            let mut images = Vec::new();
+            for kf in &saved.keyframes {
+                crate::cluster::collect_keyframe_live_assets(kf, &mut hashes, &mut images)?;
+            }
+            export_pages_to_chunks_dir(&hashes, &pages, &chunks)?;
+        }
+        let store = Some(Store::open(&chunks)?);
 
         Ok(ClusterSession {
             home,
             prepared,
             cluster,
-            workdir,
-            tree_dir: None,
+            tree_dir,
+            _tree_lease: lease,
             parent_snap_id: None,
             store,
-            ancestor_store,
             keyframes_mode,
             started: Instant::now(),
             node_names,
@@ -2514,7 +2559,7 @@ impl ClusterSession {
         keyframes_mode: Keyframes,
         echo: bool,
     ) -> Result<ClusterSession> {
-        let workdir = SessionWorkdir::create(&home)?;
+        let lease = entry_lease(&home, &tree_dir)?;
         let mut saved = decoded.clone();
         Self::recover_legacy_disk_mounted(&mut saved.keyframes, &saved.node_records);
         let mut manifest = saved.manifest;
@@ -2567,6 +2612,8 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             guest_reports: saved.guest_reports,
+            command_output: None,
+            line_echo: None,
             echo,
         };
         let prepared = PreparedCluster {
@@ -2579,11 +2626,10 @@ impl ClusterSession {
             home,
             prepared,
             cluster,
-            workdir,
-            tree_dir: Some(tree_dir),
+            tree_dir,
+            _tree_lease: lease,
             parent_snap_id: Some(snap_id),
             store: Some(store),
-            ancestor_store: None,
             keyframes_mode,
             started: Instant::now(),
             node_names,
@@ -2604,8 +2650,8 @@ impl ClusterSession {
         })
     }
 
-    pub(crate) fn tree_dir(&self) -> Option<&Path> {
-        self.tree_dir.as_deref()
+    pub(crate) fn tree_dir(&self) -> &Path {
+        &self.tree_dir
     }
 
     pub(crate) fn parent_snap_id(&self) -> Option<i64> {
@@ -2721,6 +2767,9 @@ impl ClusterSession {
     }
 
     pub fn node_index(&self, name: &str) -> Result<usize> {
+        if name.is_empty() && self.node_names.len() == 1 {
+            return Ok(0);
+        }
         self.name_to_idx.get(name).copied().with_context(|| {
             format!(
                 "unknown node {name:?} (nodes: {})",
@@ -2974,10 +3023,7 @@ impl ClusterSession {
             return Ok(());
         }
         if self.store.is_none() {
-            let chunks_dir = match self.tree_dir.as_deref() {
-                Some(td) => cluster_chunks_dir(td),
-                None => self.workdir.chunks_dir(),
-            };
+            let chunks_dir = cluster_chunks_dir(&self.tree_dir);
             self.store = Some(Store::open(&chunks_dir)?);
         }
         let store = self.store.as_mut().expect("store opened above");
@@ -3011,8 +3057,16 @@ impl ClusterSession {
             (Some(d), None) => Some(self.cluster.cluster_ns().saturating_add(d)),
             (None, None) => None,
         };
-        let deadline = wall_timeout.map(|d| Instant::now() + d);
+        let deadline = wall_timeout.map(|d| falsim_vmm::Deadline::At(Instant::now() + d));
+        self.advance_with_hook(target_ns, deadline, |_| Ok(()))
+    }
 
+    fn advance_with_hook(
+        &mut self,
+        target_ns: Option<u64>,
+        deadline: Option<falsim_vmm::Deadline>,
+        mut on_pause: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<AdvanceResult> {
         // Run in keyframe-sized chunks so periodic keyframes are captured cleanly.
         let stop = loop {
             let chunk_target = match (target_ns, self.keyframes_mode) {
@@ -3021,9 +3075,11 @@ impl ClusterSession {
                 (None, Keyframes::Take) => Some(self.next_kf_ns),
                 (None, Keyframes::Skip | Keyframes::AtExit) => None,
             };
-            let out = self
-                .cluster
-                .run(&mut self.recorder, chunk_target, deadline)?;
+            let out = self.cluster.run_with_deadline(
+                &mut self.recorder,
+                chunk_target,
+                deadline.clone(),
+            )?;
             self.last_stop = out.stop;
             if self.service_pending_guest_control()? {
                 continue;
@@ -3032,6 +3088,7 @@ impl ClusterSession {
                 break out.stop;
             }
             self.maybe_capture_periodic_keyframe()?;
+            on_pause(self)?;
             if let Some(t) = target_ns
                 && self.cluster.cluster_ns() >= t
             {
@@ -4489,42 +4546,59 @@ impl ClusterSession {
         Ok((cluster_ns, cluster_step))
     }
 
-    /// Captures the current cluster state directly into a shared fork-tree
-    /// directory (`tree_dir/falsim.sqlite` + `tree_dir/chunks/`), moving the
-    /// session's local `chunks/` store in O(1) via `fs::rename` when this
-    /// session owns a fresh workdir, or copying raw compressed chunks when
-    /// merging from an external snapshot. Returns `(snap_id, decoded_snapshot)`
-    /// so parallel fork branches can start immediately with zero SQLite re-reads
-    /// and zero page copying.
-    pub(crate) fn export_to_tree_dir(
+    /// Publish the snapshot and cache reference together. Returning the decoded
+    /// state lets all branches start without rereading the streams from SQLite.
+    pub(crate) fn persist_fork(
         &mut self,
-        tree_dir: &Path,
         label: Option<&str>,
-        parent_snap_id: Option<i64>,
+        cache: Option<crate::session_db::CacheEntry<'_>>,
     ) -> Result<(i64, DecodedSavedSnapshot)> {
         self.capture_keyframe_now()?;
+        self.write_tree_branch(label, self.capture_branch_state(), cache)
+    }
+
+    /// Persist either the current state or a previously captured handle without
+    /// rewinding a running cluster or exporting a second page store.
+    pub(crate) fn persist_snapshot(
+        &mut self,
+        name: Option<String>,
+        key: Option<&str>,
+        existing: bool,
+    ) -> Result<(String, u64, u64, i64)> {
+        let (label, snap) = if existing {
+            let label = name.context("missing snapshot name")?;
+            let snap = self
+                .snapshots
+                .get(&label)
+                .context("unknown snapshot")?
+                .clone();
+            (label, snap)
+        } else {
+            self.capture_session_snapshot(name)?
+        };
+        let cache = key.map(|key| crate::session_db::CacheEntry {
+            key,
+            fork_request: None,
+        });
+        let ns = snap.branch.cluster_ns;
+        let step = snap.branch.cluster_step;
+        let (id, _) = self.write_tree_branch(Some(&label), snap.branch.clone(), cache)?;
+        if !existing {
+            self.snapshots.insert(label.clone(), snap);
+        }
+        Ok((label, ns, step, id))
+    }
+
+    fn write_tree_branch(
+        &self,
+        label: Option<&str>,
+        branch: SessionBranchState,
+        cache: Option<crate::session_db::CacheEntry<'_>>,
+    ) -> Result<(i64, DecodedSavedSnapshot)> {
+        let parent_snap_id = self.parent_snap_id;
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
         }
-        let branch = self.capture_branch_state();
-        create_dir_all_and_sync(tree_dir)?;
-
-        let target_chunks = cluster_chunks_dir(tree_dir);
-        let new_tree = self.tree_dir.as_deref() != Some(tree_dir);
-        let promote = new_tree
-            && self.ancestor_store.is_none()
-            && self.store.is_some()
-            && self.workdir.chunks_dir().is_dir()
-            && !target_chunks.exists();
-        if new_tree && !promote {
-            let mut page_hashes = Vec::new();
-            let mut images = Vec::new();
-            for ckf in &branch.keyframes {
-                crate::cluster::collect_keyframe_live_assets(ckf, &mut page_hashes, &mut images)?;
-            }
-            export_pages_to_chunks_dir(&page_hashes, &self.layered_pages(), &target_chunks)?;
-        }
-
         let manifest_json = serde_json::to_string(&self.prepared.manifest)?;
         let state = SavedSessionState {
             manifest_json: Some(manifest_json),
@@ -4542,25 +4616,16 @@ impl ClusterSession {
         };
         let state_bytes = bincode::serialize(&state)?;
 
-        let db_path = if promote {
-            self.workdir.db_path()
-        } else {
-            cluster_db_path(tree_dir)
-        };
+        let db_path = cluster_db_path(&self.tree_dir);
         let encoded = branch
             .keyframes
             .iter()
             .map(|ckf| Ok((ckf.cluster_ns, ckf.cluster_step, encode_keyframe(ckf)?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut db = if new_tree {
-            let mut db = SessionDb::create(&db_path, "fork_tree")?;
-            db.write_cluster_manifest(&self.prepared.manifest)?;
-            db
-        } else {
-            SessionDb::open_readwrite(&db_path)?
-        };
+        let mut db = SessionDb::open_readwrite(&db_path)?;
         let snap_id = db.write_fork_snapshot(
             ForkSnapshot {
+                cache,
                 parent_id: parent_snap_id,
                 label,
                 ns: branch.cluster_ns,
@@ -4571,19 +4636,6 @@ impl ClusterSession {
             &branch.net_events,
             &branch.node_records,
         )?;
-        if promote {
-            db.seal_single_file()?;
-        }
-        drop(db);
-        if promote {
-            self.workdir.move_to(tree_dir)?;
-            self.store
-                .as_mut()
-                .expect("promoted store")
-                .relocate_cluster(tree_dir);
-            self.tree_dir = Some(tree_dir.to_path_buf());
-        }
-
         let mut keyframes = branch.keyframes;
         for ckf in &mut keyframes {
             crate::cluster::hydrate_node_monitor_idle(ckf);
@@ -4666,7 +4718,7 @@ impl ClusterSession {
         // replacing the session recorder.
         let pages = LayeredPages {
             local: self.store.as_ref(),
-            ancestor: self.ancestor_store.as_ref(),
+            ancestor: None,
         };
         let _stats = self.cluster.restore_in_place(
             &snap.branch.keyframes,
@@ -4768,6 +4820,26 @@ impl ClusterSession {
         ))
     }
 
+    pub(crate) fn record_to_completion(
+        &mut self,
+        wall_timeout: Option<Duration>,
+    ) -> Result<ClusterRun> {
+        if self.recorder.echo {
+            self.recorder.line_echo = Some(vec![Default::default(); self.node_names.len()]);
+        }
+        self.advance(None, None, wall_timeout)?;
+        if let Some(lines) = self.recorder.line_echo.take() {
+            for (name, mut streams) in self.node_names.iter().zip(lines) {
+                crate::cluster::flush_echo_buf(&mut streams[0], |line| println!("[{name}] {line}"));
+                crate::cluster::flush_echo_buf(&mut streams[1], |line| {
+                    eprintln!("[{name}] {line}")
+                });
+            }
+        }
+        self.finish_recording(None, None, |_, _| true, true)?
+            .context("unconditional recording skipped publication")
+    }
+
     /// Finalizes the session on disk as a standalone, bit-for-bit replayable
     /// [`ClusterRun`].
     pub fn finish(
@@ -4780,14 +4852,23 @@ impl ClusterSession {
     }
 
     /// Evaluates the session's final verdict and stop reason in memory and
-    /// publishes the recording to disk only when `should_publish` returns
-    /// `true`. When `should_publish` returns `false`, no files are written or
-    /// removed under `home.clusters()`.
+    /// publishes a recording only when `should_publish` returns `true`. GC
+    /// can reclaim any staged pages that no other recording references.
     pub fn finish_if(
         &mut self,
         verdict_override: Option<bool>,
         failure_reason: Option<String>,
         should_publish: impl FnOnce(&ClusterVerdict, ClusterStop) -> bool,
+    ) -> Result<Option<ClusterRun>> {
+        self.finish_recording(verdict_override, failure_reason, should_publish, false)
+    }
+
+    fn finish_recording(
+        &mut self,
+        verdict_override: Option<bool>,
+        failure_reason: Option<String>,
+        should_publish: impl FnOnce(&ClusterVerdict, ClusterStop) -> bool,
+        prepared_run: bool,
     ) -> Result<Option<ClusterRun>> {
         if self.finished {
             bail!("cluster session is already finished");
@@ -4815,13 +4896,21 @@ impl ClusterSession {
         let network_json = serde_json::to_value(&net_cfg)?;
 
         let stop_when = parse_stop_when(Some(&self.prepared.manifest.stop_when), false)?;
-        let id = compute_cluster_id(
-            &self.prepared.manifest.nodes,
-            &network_json,
-            stop_when,
-            Some(final_ns),
-            self.prepared.manifest.slice_ns,
-        );
+        let id = if (prepared_run
+            || (self.prepared.manifest.nodes.len() == 1
+                && self.prepared.manifest.nodes[0].command.is_some()))
+            && self.recorded_faults.is_empty()
+        {
+            self.prepared.id.clone()
+        } else {
+            compute_cluster_id(
+                &self.prepared.manifest.nodes,
+                &network_json,
+                stop_when,
+                Some(final_ns),
+                self.prepared.manifest.slice_ns,
+            )
+        };
 
         let dir = self.home.clusters().join(id.as_str());
 
@@ -4837,8 +4926,12 @@ impl ClusterSession {
             let no = &outcome.nodes[idx];
             let status = self.recorder.statuses[idx];
             let role = parse_role(Some(&nm.role))?;
-            let node_verdict =
-                judge_cluster_node(role, stop_when, outcome.stop, status, no.crashed, &trace);
+            let node_verdict = if let Some(stop) = nm.command.as_ref().and_then(|c| c.stop.as_ref())
+            {
+                Verdict::judge(stop, status, &nm.spec.job.outputs, &trace)
+            } else {
+                judge_cluster_node(role, stop_when, outcome.stop, status, no.crashed, &trace)
+            };
             if let Verdict::Failed { reasons } = &node_verdict {
                 for r in reasons {
                     failure_reasons.push(format!("node {}: {}", nm.name, format_reason(r)));
@@ -4897,11 +4990,10 @@ impl ClusterSession {
             };
 
         let mut encoded_kfs: Vec<(u64, u64, Vec<u8>)> = Vec::new();
-        let mut page_hashes = Vec::new();
         let trace_hash = if skip_disk {
             None
         } else {
-            if self.keyframes_mode == Keyframes::Take {
+            if !self.keyframes.is_empty() {
                 let mut pinned_faults: Vec<&ScheduledFault> = net_cfg
                     .faults
                     .iter()
@@ -4909,7 +5001,6 @@ impl ClusterSession {
                     .collect();
                 pinned_faults.sort_by_key(|f| (f.at_step.unwrap_or(0), f.at_ns));
 
-                let mut _images = Vec::new();
                 for ckf in &self.keyframes {
                     // `next_timed_fault_idx` was already tracked live on the switch.
                     // Advance `next_pinned_fault_idx` to the count of interactive
@@ -4930,13 +5021,6 @@ impl ClusterSession {
                         .unwrap_or_else(|| net_cfg.clone());
                     sc.faults = net_cfg.faults.clone();
                     out_ckf.switch_config = Some(sc);
-                    if self.tree_dir.is_none() {
-                        crate::cluster::collect_keyframe_live_assets(
-                            &out_ckf,
-                            &mut page_hashes,
-                            &mut _images,
-                        )?;
-                    }
                     encoded_kfs.push((
                         out_ckf.cluster_ns,
                         out_ckf.cluster_step,
@@ -4977,7 +5061,8 @@ impl ClusterSession {
 
         let final_run_dir = if skip_disk {
             dir
-        } else if let Some(tree_dir) = self.tree_dir.clone() {
+        } else {
+            let tree_dir = self.tree_dir.clone();
             // Shared fork-tree fast path: every RAM/disk chunk is already in
             // `tree_dir/chunks/`; just record this leaf's metadata, keyframes,
             // and chunked traces into `tree_dir/falsim.sqlite` in one short
@@ -4992,47 +5077,6 @@ impl ClusterSession {
                 false,
             )?;
             tree_dir
-        } else {
-            struct StageDirGuard(Option<PathBuf>);
-            impl Drop for StageDirGuard {
-                fn drop(&mut self) {
-                    if let Some(p) = self.0.take() {
-                        let _ = fs::remove_dir_all(p);
-                    }
-                }
-            }
-            let stage_dir = alloc_cluster_stage_dir(&self.home, id.as_str())?;
-            let mut stage_guard = StageDirGuard(Some(stage_dir.clone()));
-
-            if self.keyframes_mode == Keyframes::Take {
-                let stage_chunks = cluster_chunks_dir(&stage_dir);
-                let moved = self.ancestor_store.is_none()
-                    && self.store.is_some()
-                    && self.workdir.chunks_dir().is_dir()
-                    && self.workdir.move_to(&stage_dir).is_ok();
-                if !moved {
-                    export_pages_to_chunks_dir(&page_hashes, &self.layered_pages(), &stage_chunks)?;
-                }
-            }
-
-            let mut db = SessionDb::create(&cluster_db_path(&stage_dir), "cluster")?;
-            db.write_run_recording(
-                &manifest,
-                None,
-                &encoded_kfs,
-                &self.recorder.net_events,
-                &self.recorder.node_records,
-                true,
-            )?;
-            db.seal_single_file()?;
-            drop(db);
-
-            let staged = stage_guard.0.take().expect("stage dir present");
-            if let Err(e) = publish_staged_cluster_dir(&self.home, id.as_str(), &staged, &dir) {
-                let _ = fs::remove_dir_all(&staged);
-                return Err(e);
-            }
-            dir
         };
         self.finished = true;
 
@@ -5218,37 +5262,35 @@ fn cluster_staging_root(home: &Home) -> PathBuf {
     home.clusters().join(".staging")
 }
 
-pub(crate) fn alloc_cluster_stage_dir(home: &Home, id: &str) -> Result<PathBuf> {
-    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let staging_root = cluster_staging_root(home);
-    fs::create_dir_all(&staging_root)?;
-    let pid = std::process::id();
-    loop {
-        let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stage = staging_root.join(format!("{id}.{pid}.{seq}"));
-        match fs::create_dir(&stage) {
-            Ok(()) => return Ok(stage),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
+fn recording_store(home: &Home, prepared: &PreparedCluster) -> Result<(PathBuf, Option<LockFile>)> {
+    let dir = match home.entry_dir() {
+        Some(path) => path.to_owned(),
+        None => home
+            .with_entry_point(Path::new("interactive"))?
+            .entry_dir()
+            .context("missing entry directory")?
+            .to_owned(),
+    };
+    let lease = entry_lease(home, &dir)?;
+    create_dir_all_and_sync(&cluster_chunks_dir(&dir))?;
+    let mut db = SessionDb::create(&cluster_db_path(&dir), "fork_tree")?;
+    db.write_cluster_manifest(&prepared.manifest)?;
+    Ok((dir, lease))
 }
 
-fn is_dir_exists_err(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
-    ) || matches!(err.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY))
+pub(crate) fn entry_lease(home: &Home, dir: &Path) -> Result<Option<LockFile>> {
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid entry directory")?;
+    lock_cluster_read(home, name)
 }
 
 fn cluster_id_lock_path(home: &Home, id: &str) -> PathBuf {
     cluster_staging_root(home).join(format!("{id}.lock"))
 }
 
-/// Acquires a shared cross-process read lease for cluster `id` so concurrent
-/// `publish_staged_cluster_dir` replacements wait until in-flight readers
-/// (`replay`, `seek_node`, `export_pcap`) finish reading the generation they
-/// opened. Returns `Ok(None)` on read-only homes where no publisher can write.
+/// Hold a recording directory while reading or writing its database.
 pub(crate) fn lock_cluster_read(home: &Home, id: &str) -> Result<Option<LockFile>> {
     let staging_root = cluster_staging_root(home);
     if let Err(e) = fs::create_dir_all(&staging_root) {
@@ -5290,9 +5332,7 @@ fn open_cluster_lock_file(home: &Home, id: &str) -> Result<(PathBuf, LockFile)> 
     Ok((lock_path, file))
 }
 
-/// Acquires a blocking exclusive cross-process lease for cluster `id`, used by
-/// `ClusterRun::record` and `publish_staged_cluster_dir` to coordinate with
-/// readers (`lock_cluster_read`) and deletion/pruning.
+/// Block readers during an import that also installs external inputs.
 pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<LockFile> {
     let (lock_path, file) = open_cluster_lock_file(home, id)?;
     file.lock()
@@ -5310,89 +5350,6 @@ pub(crate) fn try_lock_cluster_exclusive(home: &Home, id: &str) -> Result<Option
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(e)
             .with_context(|| format!("acquiring exclusive cluster lock {}", lock_path.display())),
-    }
-}
-
-/// Returns `true` when `final_dir` already holds an equivalent recording to
-/// `stage_dir` (same manifest trace hash, verdict, outcome stop/coordinates,
-/// and keyframe steps), allowing identical concurrent finishes (e.g. fan-out
-/// branches that fail before diverging) to succeed without perturbing readers.
-fn existing_cluster_matches_stage(stage_dir: &Path, final_dir: &Path) -> bool {
-    let Ok(mut stage_db) = SessionDb::open_readonly(&cluster_db_path(stage_dir)) else {
-        return false;
-    };
-    let Ok(mut final_db) = SessionDb::open_readonly(&cluster_db_path(final_dir)) else {
-        return false;
-    };
-    let Ok(stage_m) = stage_db.read_cluster_manifest() else {
-        return false;
-    };
-    let Ok(final_m) = final_db.read_cluster_manifest() else {
-        return false;
-    };
-    if stage_m.id != final_m.id
-        || stage_m.trace_hash != final_m.trace_hash
-        || stage_m.verdict != final_m.verdict
-    {
-        return false;
-    }
-    let outcome_eq = match (&stage_m.outcome, &final_m.outcome) {
-        (Some(a), Some(b)) => {
-            a.stop == b.stop && a.cluster_ns == b.cluster_ns && a.cluster_step == b.cluster_step
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if !outcome_eq {
-        return false;
-    }
-    match (
-        stage_db.keyframe_steps(Some(stage_m.id.as_str())),
-        final_db.keyframe_steps(Some(final_m.id.as_str())),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Atomically publishes a fully written staging cluster directory into
-/// `final_dir`. Safe across threads and processes when concurrent
-/// `ClusterSession::finish` calls publish the same cluster ID:
-/// - Acquires an exclusive per-ID lock (blocking until in-flight readers
-///   holding `lock_cluster_read` finish).
-/// - Leaves an already-equivalent `final_dir` untouched.
-/// - Replaces a differing `final_dir` only via single-syscall atomic directory
-///   exchange (`RENAME_SWAP` / `RENAME_EXCHANGE`); fails closed leaving
-///   `final_dir` intact if atomic exchange is unavailable on the filesystem.
-pub(crate) fn publish_staged_cluster_dir(
-    home: &Home,
-    id: &str,
-    stage_dir: &Path,
-    final_dir: &Path,
-) -> Result<()> {
-    let _lock_file = lock_cluster_exclusive(home, id)?;
-
-    match fs::rename(stage_dir, final_dir) {
-        Ok(()) => Ok(()),
-        Err(e) if is_dir_exists_err(&e) => {
-            if existing_cluster_matches_stage(stage_dir, final_dir) {
-                let _ = fs::remove_dir_all(stage_dir);
-                return Ok(());
-            }
-            falsim_vmm::exchange_dirs_atomic(stage_dir, final_dir).with_context(|| {
-                format!(
-                    "atomically replacing cluster directory {} (existing recording preserved)",
-                    final_dir.display()
-                )
-            })?;
-            // `stage_dir` now holds the previous recording; remove it while
-            // still holding the exclusive per-ID lock.
-            let _ = fs::remove_dir_all(stage_dir);
-            Ok(())
-        }
-        Err(e) => {
-            Err(e).with_context(|| format!("publishing cluster directory {}", final_dir.display()))
-        }
     }
 }
 
@@ -5428,6 +5385,8 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
         .iter()
         .enumerate()
         .map(|(idx, &name)| ClusterNodeManifest {
+            oci_digest: None,
+            command: None,
             name: name.to_string(),
             ip: format!("10.0.0.{}", idx + 2),
             mac: mac_for_node(idx),
@@ -6663,162 +6622,53 @@ mod saved_snapshot_tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    fn write_test_stage_db(dir: &Path, id: &str, name: &str, with_kf: bool) {
-        let mut manifest = test_cluster_manifest(&["n0"]);
-        manifest.id = falsim_trace::manifest::RunId::parse(id).expect("valid id");
-        manifest.name = name.into();
-        let mut db = SessionDb::create(&cluster_db_path(dir), "cluster").expect("create stage db");
-        db.write_cluster_manifest(&manifest)
-            .expect("write manifest");
-        if with_kf {
-            db.insert_snapshot(
-                None,
-                Some(id),
-                SNAPSHOT_KIND_KEYFRAME,
-                None,
-                100,
-                1,
-                b"kf-v1",
-            )
-            .expect("insert kf");
-        }
-        db.seal_single_file().expect("seal stage db");
-    }
-
     #[test]
-    fn publish_staged_cluster_dir_handles_concurrent_same_id_race() {
-        let tmp = std::env::temp_dir().join(format!("falsim-stage-race-{}", std::process::id()));
+    fn concurrent_recorders_keep_streams_atomic_and_block_directory_removal() {
+        let tmp = std::env::temp_dir().join(format!("falsim-recorders-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let home = Home::at(tmp.clone()).expect("create temp home");
-        let id = "aaaaaaaaaaaaaaaa";
-        let final_dir = home.clusters().join(id);
-
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for i in 0..8usize {
-                let h = home.clone();
-                let f = final_dir.clone();
-                handles.push(s.spawn(move || {
-                    for round in 0..4usize {
-                        let stage = alloc_cluster_stage_dir(&h, id).expect("alloc stage");
-                        write_test_stage_db(&stage, id, &format!("t-{i}-{round}"), false);
-                        publish_staged_cluster_dir(&h, id, &stage, &f)
-                            .expect("concurrent publish must succeed");
-                    }
-                }));
-            }
-            for handle in handles {
-                handle.join().expect("publisher thread panicked");
+        let home = Home::at(tmp.clone())
+            .unwrap()
+            .with_entry_point(Path::new("test.ts"))
+            .unwrap();
+        let dir = home.entry_dir().unwrap();
+        let lease = entry_lease(&home, dir).unwrap();
+        let path = cluster_db_path(dir);
+        SessionDb::create(&path, "fork_tree").unwrap();
+        let manifest = test_cluster_manifest(&["n0"]);
+        let id = manifest.id.as_str();
+        std::thread::scope(|scope| {
+            for n in 1u8..=4 {
+                let path = &path;
+                let manifest = &manifest;
+                scope.spawn(move || {
+                    let mut db = SessionDb::open_readwrite(path).unwrap();
+                    db.write_run_recording(
+                        manifest,
+                        None,
+                        &[(1, 1, vec![n])],
+                        &[],
+                        &[vec![(1, vec![n])]],
+                        false,
+                    )
+                    .unwrap();
+                });
             }
         });
-
-        assert!(cluster_db_path(&final_dir).exists());
-        let mut db = SessionDb::open_readonly(&cluster_db_path(&final_dir)).expect("open final db");
+        let mut db = SessionDb::open_readonly(&path).unwrap();
+        let rows = db
+            .load_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME, Some(id))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
         assert_eq!(
-            db.read_cluster_manifest().expect("manifest").id.as_str(),
-            id
+            db.load_node_trace(id, 0).unwrap(),
+            vec![(1, rows[0].payload.clone())]
         );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn alloc_cluster_stage_dir_skips_preexisting_dirty_directory() {
-        let tmp = std::env::temp_dir().join(format!("falsim-stage-excl-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let home = Home::at(tmp.clone()).expect("create temp home");
-        let id = "bbbbbbbbbbbbbbbb";
-
-        let first = alloc_cluster_stage_dir(&home, id).expect("alloc first stage");
-        // Parse the allocated sequence number and pre-populate the next slot
-        // with a stale file to simulate PID reuse after an interrupted daemon.
-        let name = first.file_name().unwrap().to_string_lossy();
-        let seq: u64 = name.rsplit('.').next().unwrap().parse().unwrap();
-        let next_dirty =
-            cluster_staging_root(&home).join(format!("{id}.{}.{}", std::process::id(), seq + 1));
-        fs::create_dir_all(&next_dirty).expect("pre-create dirty slot");
-        fs::write(next_dirty.join("stale.kf"), b"stale").expect("write stale file");
-
-        let second = alloc_cluster_stage_dir(&home, id).expect("alloc second stage");
-        assert_ne!(second, next_dirty, "must skip pre-existing dirty stage dir");
-        assert!(
-            fs::read_dir(&second).unwrap().next().is_none(),
-            "allocated stage directory must be freshly created and empty"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn publish_staged_cluster_dir_preserves_existing_recording_on_error() {
-        let tmp = std::env::temp_dir().join(format!("falsim-stage-err-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let home = Home::at(tmp.clone()).expect("create temp home");
-        let id = "cccccccccccccccc";
-        let final_dir = home.clusters().join(id);
-
-        // Publish an initial valid recording.
-        let stage1 = alloc_cluster_stage_dir(&home, id).expect("alloc stage1");
-        write_test_stage_db(&stage1, id, "v1", false);
-        publish_staged_cluster_dir(&home, id, &stage1, &final_dir).expect("publish v1");
-
-        // Attempting to publish a non-existent stage must propagate the error
-        // (never silently succeeding because `final_dir/falsim.sqlite` exists)
-        // and must leave the existing valid v1 recording intact.
-        let missing_stage = cluster_staging_root(&home).join("does-not-exist");
-        assert!(
-            publish_staged_cluster_dir(&home, id, &missing_stage, &final_dir).is_err(),
-            "publish failure must not silently succeed when an older manifest exists"
-        );
-        let mut db = SessionDb::open_readonly(&cluster_db_path(&final_dir)).expect("open v1 db");
-        assert_eq!(db.read_cluster_manifest().expect("v1 manifest").name, "v1");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn publish_waits_for_shared_cluster_read_lease() {
-        let tmp = std::env::temp_dir().join(format!("falsim-stage-lease-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let home = Home::at(tmp.clone()).expect("create temp home");
-        let id = "dddddddddddddddd";
-        let final_dir = home.clusters().join(id);
-
-        // Publish v1 with a keyframe row.
-        let stage1 = alloc_cluster_stage_dir(&home, id).expect("alloc stage1");
-        write_test_stage_db(&stage1, id, "v1", true);
-        publish_staged_cluster_dir(&home, id, &stage1, &final_dir).expect("publish v1");
-
-        // Hold a shared read lease while a background thread attempts to replace
-        // v1 with v2 (without keyframes).
-        let read_lease = lock_cluster_read(&home, id).expect("acquire read lease");
-        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let pub_flag = published.clone();
-        let h2 = home.clone();
-        let f2 = final_dir.clone();
-        let writer = std::thread::spawn(move || {
-            let stage2 = alloc_cluster_stage_dir(&h2, id).expect("alloc stage2");
-            write_test_stage_db(&stage2, id, "v2", false);
-            publish_staged_cluster_dir(&h2, id, &stage2, &f2).expect("publish v2");
-            pub_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(
-            !published.load(std::sync::atomic::Ordering::SeqCst),
-            "writer must wait while reader holds shared read lease"
-        );
-        // Keyframe row enumerated before writer started must remain readable.
-        {
-            let mut db =
-                SessionDb::open_readonly(&cluster_db_path(&final_dir)).expect("open v1 db");
-            assert_eq!(db.keyframe_steps(Some(id)).expect("v1 kf steps"), vec![1]);
-        }
-
-        drop(read_lease);
-        writer.join().expect("writer finished cleanly");
-        assert!(published.load(std::sync::atomic::Ordering::SeqCst));
-        let mut db = SessionDb::open_readonly(&cluster_db_path(&final_dir)).expect("open v2 db");
-        assert_eq!(db.read_cluster_manifest().expect("v2 manifest").name, "v2");
-        assert!(db.keyframe_steps(Some(id)).expect("v2 kf steps").is_empty());
-        let _ = fs::remove_dir_all(&tmp);
+        drop(db);
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert!(try_lock_cluster_exclusive(&home, name).unwrap().is_none());
+        drop(lease);
+        assert!(try_lock_cluster_exclusive(&home, name).unwrap().is_some());
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

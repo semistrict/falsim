@@ -21,6 +21,7 @@ export {
   runs,
   type ClusterInspectionOptions,
   type ClusterOptions,
+  type TreeSnapshot,
   type ExploreOptions,
   type NetworkController,
   type WaitController,

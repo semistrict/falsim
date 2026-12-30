@@ -98,6 +98,7 @@ export type WorkloadRunFn<TNodeName extends string = string> = (
 
 /** Shared cluster/runtime options available on every workload definition. */
 export interface WorkloadBaseOptions {
+  entryPoint?: PathInput;
   name?: string;
   description?: string;
   network?: NetworkOptions;
@@ -328,6 +329,7 @@ export function resolveRelativePath(metaUrl: string, relPath: string): string {
 export function workloadToClusterOptions(def: WorkloadBaseOptions): ClusterOptions {
   return {
     name: def.name,
+    entryPoint: def.entryPoint,
     subnet: def.network?.subnet,
     latency: def.network?.latency,
     jitter: def.network?.jitter,

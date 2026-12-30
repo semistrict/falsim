@@ -296,6 +296,11 @@ impl InitMarks {
 }
 
 impl Event {
+    /// Whether a raw trace record has the mark event kind.
+    pub fn is_mark_record(record: &[u8]) -> bool {
+        record.get(4..6) == Some(&kind::MARK.to_le_bytes())
+    }
+
     /// Decodes one event's record as a trace holds it: as the guest
     /// wrote it, with the clock the monitor stamped in.
     pub fn decode(step: u64, record: &[u8]) -> Result<Event, DecodeError> {

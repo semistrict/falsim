@@ -94,7 +94,7 @@ impl History for RunHistory<'_> {
     }
 
     fn store(&self) -> Result<falsim_store::Store> {
-        falsim_store::Store::open(&self.home.store())
+        falsim_store::Store::open(&self.run.store_path(self.home))
     }
 
     fn process_began(&self, pid: u32, step: u64) -> Result<u64> {

@@ -199,7 +199,6 @@ function SpecsAndOciStudioPage() {
   const [runBuggify, setRunBuggify] = React.useState(false);
   const [runKeyframes, setRunKeyframes] = React.useState(true);
   const [runForkWorkers, setRunForkWorkers] = React.useState("");
-  const [runForkCacheDir, setRunForkCacheDir] = React.useState("");
   const [runForkCacheKey, setRunForkCacheKey] = React.useState("");
   const [runBusy, setRunBusy] = React.useState(false);
   const [runResult, setRunResult] = React.useState<Record<string, unknown> | null>(null);
@@ -399,6 +398,7 @@ function SpecsAndOciStudioPage() {
       const res = await runSpecOnceFn({
         data: {
           inlineSpecJson: specJson,
+          specPath: activePath || saveFilename || "cluster.json",
           seed: Number(runSeed) || 0,
           schedule: Number(runSchedule) || 0,
           nemesis: runNemesis,
@@ -408,7 +408,6 @@ function SpecsAndOciStudioPage() {
             runForkWorkers.trim() && Number.isFinite(parsedForkWorkers) && parsedForkWorkers > 0
               ? Math.trunc(parsedForkWorkers)
               : null,
-          forkCacheDir: runForkCacheDir.trim() || null,
           forkCacheKey: runForkCacheKey.trim() || null,
         },
       });
@@ -962,14 +961,6 @@ function SpecsAndOciStudioPage() {
                   placeholder="auto"
                   value={runForkWorkers}
                   onChange={(e) => setRunForkWorkers(e.target.value)}
-                />
-              </div>
-              <div className="w-44">
-                <FieldLabel>Fork Cache Dir</FieldLabel>
-                <Input
-                  placeholder="(optional)"
-                  value={runForkCacheDir}
-                  onChange={(e) => setRunForkCacheDir(e.target.value)}
                 />
               </div>
               <div className="w-36">

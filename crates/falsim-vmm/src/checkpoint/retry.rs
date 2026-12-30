@@ -230,7 +230,7 @@ impl Machine {
     /// edits and outstanding requests belong to the live machine alone.
     pub(crate) fn run_live(
         &mut self,
-        until: Option<u64>,
+        limits: Bounds,
         obs: &mut dyn Observer,
     ) -> Result<Outcome> {
         // Bound the silent prefix even on a long continue through a loop.
@@ -252,7 +252,7 @@ impl Machine {
                 } else {
                     let bounds = Bounds {
                         refresh: Some(through),
-                        ..Bounds::step(until)
+                        ..limits
                     };
                     self.run_attempt(bounds, obs)
                 };
@@ -273,7 +273,9 @@ impl Machine {
                     Ok(Outcome::Debug(stop)) if catching_up => {
                         bail!("unexpected debugger stop {stop:?} while retrying step {delivered}");
                     }
-                    Ok(Outcome::Paused) if !obs.stop() && until.is_none_or(|n| self.step() < n) => {
+                    Ok(Outcome::Paused) if !obs.stop()
+                        && limits.step.is_none_or(|n| self.step() < n)
+                        && limits.now.is_none_or(|n| self.now() < n) => {
                         break;
                     }
                     other => return other,

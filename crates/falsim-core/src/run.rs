@@ -1,10 +1,5 @@
-//! Runs: executing a machine and keeping what it did.
-//!
-//! A run is a directory holding `manifest.json`, which says exactly what
-//! was run and how it ended, and `trace.bin`, every event with its step.
-//! A run's id is the hash of its inputs, so running the same inputs twice
-//! lands in the same directory, and replaying a run means running its
-//! inputs again and checking the trace comes out the same.
+//! Single-node views of cluster recordings. Command jobs use the same
+//! coordinator, SQLite traces and checkpoint packs as reactive sessions.
 
 use std::fs;
 use std::io::BufReader;
@@ -19,11 +14,15 @@ pub use falsim_store::Store;
 use falsim_trace::lines::Reached;
 use falsim_trace::schedule::Timer;
 use falsim_trace::stop::StalledThread;
-use falsim_trace::{Event, EventKind, Line, Records, Trace, TraceWriter};
+use falsim_trace::{Line, Records, Trace};
+#[cfg(test)]
+use falsim_trace::TraceWriter;
 pub use falsim_vmm::LateLimit;
 use falsim_vmm::{Config, DirtyLog, Machine, Observer, Outcome, Preemption, Stop};
 use serde::{Deserialize, Serialize};
 
+use crate::cluster::ClusterRun;
+use crate::cluster_session::ClusterSession;
 use crate::cpio;
 use crate::home::Home;
 
@@ -307,7 +306,7 @@ impl Created {
         Created::default()
     }
 
-    fn note(&self, id: &RunId) {
+    pub(crate) fn note(&self, id: &RunId) {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -330,8 +329,8 @@ impl Created {
 /// sends nothing.
 #[derive(Debug)]
 pub struct Handoff {
-    from: u64,
-    to: mpsc::Sender<Arc<Live>>,
+    pub(crate) from: u64,
+    pub(crate) to: mpsc::Sender<Arc<Live>>,
 }
 
 impl Handoff {
@@ -347,11 +346,12 @@ impl Handoff {
 /// trace before `past`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Live {
-    manifest: Manifest,
-    dir: PathBuf,
-    job_start: u64,
-    past: u64,
-    records: Arc<Vec<(u64, Vec<u8>)>>,
+    pub(crate) manifest: Manifest,
+    pub(crate) dir: PathBuf,
+    pub(crate) job_start: u64,
+    pub(crate) past: u64,
+    pub(crate) records: Vec<(u64, Vec<u8>)>,
+    pub(crate) frames: Vec<Vec<u8>>,
 }
 
 impl Live {
@@ -375,7 +375,7 @@ fn switches_written_by(at: u64) -> u64 {
 /// The first step a run covers its forks at: forks that share its steps
 /// through `through` and start from its keyframe at `base`, or from boot
 /// without one. See [`live_covers`].
-fn handoff_step(through: u64, base: Option<u64>) -> u64 {
+pub(crate) fn handoff_step(through: u64, base: Option<u64>) -> u64 {
     let past_shared = through.saturating_add(1);
     match base {
         Some(base) => past_shared.max(switches_written_by(base).saturating_add(1)),
@@ -387,17 +387,14 @@ fn handoff_step(through: u64, base: Option<u64>) -> u64 {
 /// its steps up to `through` and starts from its keyframe at `base`: the
 /// run has listed every keyframe up to `through`, and recorded the batch
 /// of switches pending at `base`.
-fn live_covers(base: u64, through: u64, past: u64) -> bool {
+pub(crate) fn live_covers(base: u64, through: u64, past: u64) -> bool {
     through < past && switches_written_by(base) < past
 }
 
 /// The page store a run reads the keyframe it starts from out of.
 #[derive(Clone, Copy, Debug)]
 pub enum RestoreStore<'a> {
-    /// A store of the run's own, opened for the restore. A restore from a
-    /// keyframe past the store's sorted segments reads the index's
-    /// unsorted tail, up to a million entries, into a map the store holds:
-    /// 160 ms and 49 MiB on this project's laptop.
+    /// Open the entry point's chunk store for this restore.
     Own,
     /// A store already open, which the runs `falsim check` starts at once
     /// share: a restore only reads pages, which a store does from any
@@ -446,13 +443,14 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 pub const CLEAR_LINE: &str = "\r\x1b[K";
 
 /// The status line of an execution with `Echo::Progress`.
-struct ProgressLine {
+#[derive(Clone, Debug)]
+pub(crate) struct ProgressLine {
     started: Instant,
     drawn: Option<Instant>,
 }
 
 impl ProgressLine {
-    fn new(started: Instant) -> ProgressLine {
+    pub(crate) fn new(started: Instant) -> ProgressLine {
         ProgressLine {
             started,
             drawn: None,
@@ -461,7 +459,7 @@ impl ProgressLine {
 
     /// The line to draw at `step` and `now`, or None when one was drawn
     /// less than PROGRESS_EVERY ago.
-    fn at(&mut self, step: u64, now: Instant) -> Option<String> {
+    pub(crate) fn at(&mut self, step: u64, now: Instant) -> Option<String> {
         if self
             .drawn
             .is_some_and(|drawn| now.duration_since(drawn) < PROGRESS_EVERY)
@@ -559,6 +557,7 @@ pub(crate) fn replay_to(
 
 /// Without intermediate keyframes, use the same guest work intervals
 /// to refresh the one point kept in memory for a late interrupt.
+#[cfg(test)]
 fn record_to_exit(
     machine: &mut Machine,
     obs: &mut dyn Observer,
@@ -636,171 +635,15 @@ impl Observer for Checked<'_> {
     }
 }
 
-/// Collects the trace as it arrives and echoes output if asked.
-struct Recorder<'a> {
-    trace: TraceWriter<fs::File>,
-    echo: Echo,
-    progress: ProgressLine,
-    status: Option<i32>,
-    /// Finds init's marks among the events.
-    init_marks: falsim_trace::InitMarks,
-    error: Option<anyhow::Error>,
-    /// Whether the machine pauses once init reports the job's exit.
-    pause_at_exit: bool,
-    /// A handoff still to come, and what the recorder keeps for it.
-    handing: Option<Handing<'a>>,
-}
-
-/// What a recorder keeps for a handoff still to come: the trace's records
-/// so far, the step init reported the job's start at once it has, and the
-/// step of the last record.
-struct Handing<'a> {
-    to: &'a Handoff,
+/// In-memory trace collected during a replay of an imported view.
+#[derive(Default)]
+struct Recorder {
     records: Vec<(u64, Vec<u8>)>,
-    job_start: Option<u64>,
-    last_step: u64,
-    /// The step to hand off at, once the run has passed the step its
-    /// forks start perturbing at and knows the keyframe they start from.
-    at: Option<u64>,
 }
 
-impl<'a> Handing<'a> {
-    fn new(to: &'a Handoff) -> Handing<'a> {
-        Handing {
-            to,
-            records: Vec::new(),
-            job_start: None,
-            last_step: 0,
-            at: None,
-        }
-    }
-
-    /// The last step the forks share with the run, once the job has
-    /// started: the step before the later of the job's start and `from`.
-    fn through(&self) -> Option<u64> {
-        let start = self.job_start?.max(self.to.from);
-        Some(start.saturating_sub(1))
-    }
-}
-
-impl Recorder<'_> {
-    /// Whether the machine has passed init's report of the job's exit,
-    /// where it pauses for a keyframe there.
-    fn exit_due(&self) -> bool {
-        self.pause_at_exit && self.status.is_some()
-    }
-
-    /// Whether the machine, at step `at`, has passed the last step the
-    /// forks share with the run, with no step to hand off at yet: every
-    /// keyframe they may start from is taken by then.
-    fn aim_due(&self, at: u64) -> bool {
-        self.handing
-            .as_ref()
-            .is_some_and(|h| h.at.is_none() && h.through().is_some_and(|through| at > through))
-    }
-
-    /// The step the machine pauses at for the handoff: the step to hand
-    /// off at, once known, or the step after the last the forks share,
-    /// once the job has started. The trace's records reach the recorder in
-    /// batches, so the step of the last record lags the machine's.
-    fn pause_at(&self) -> Option<u64> {
-        let handing = self.handing.as_ref()?;
-        handing
-            .at
-            .or_else(|| handing.through().map(|t| t.saturating_add(1)))
-    }
-
-    /// Sets the step to hand off at from the steps of every keyframe the
-    /// run has taken, once the machine has passed the steps the forks
-    /// share with the run.
-    fn aim_handoff(&mut self, keyframes: &[u64]) {
-        let Some(handing) = &mut self.handing else {
-            return;
-        };
-        let Some(through) = handing.through() else {
-            return;
-        };
-        let base = fork_base(keyframes, through, None);
-        handing.at = Some(handoff_step(through, base));
-    }
-
-    /// Whether the machine, at step `at`, has reached the step it hands
-    /// off at.
-    fn handoff_due(&self, at: u64) -> bool {
-        self.handing
-            .as_ref()
-            .is_some_and(|h| h.at.is_some_and(|handoff| at >= handoff))
-    }
-
-    /// Sends the handoff a [`Live`] of the run in `dir`, which `manifest`
-    /// describes, with its machine at step `past`; once only. The caller
-    /// has listed every keyframe the run took and made it durable.
-    fn hand_off(&mut self, manifest: &Manifest, dir: &Path, past: u64) {
-        let Some(handing) = self.handing.take() else {
-            return;
-        };
-        let Some(job_start) = handing.job_start else {
-            return;
-        };
-        let mut records = handing.records;
-        records.retain(|(step, _)| *step < past);
-        let live = Live {
-            manifest: manifest.clone(),
-            dir: dir.to_path_buf(),
-            job_start,
-            past,
-            records: Arc::new(records),
-        };
-
-        // A search that has stopped listening has no use for the run.
-        let _ = handing.to.to.send(Arc::new(live));
-    }
-}
-
-impl Observer for Recorder<'_> {
+impl Observer for Recorder {
     fn record(&mut self, step: u64, record: &[u8]) {
-        if let Err(e) = self.trace.record(step, record) {
-            self.error.get_or_insert(e.into());
-        }
-        if let Some(handing) = &mut self.handing {
-            handing.records.push((step, record.to_vec()));
-            handing.last_step = step;
-        }
-        if self.echo == Echo::Progress
-            && let Some(line) = self.progress.at(step, Instant::now())
-        {
-            eprint!("{CLEAR_LINE}{line}");
-        }
-        let Ok(event) = Event::decode(step, record) else {
-            return;
-        };
-        match &event.kind {
-            EventKind::Output { fd, bytes } if self.echo == Echo::Output => {
-                use std::io::Write;
-                let _ = match fd {
-                    2 => std::io::stderr().write_all(bytes),
-                    _ => std::io::stdout().write_all(bytes),
-                };
-            }
-            EventKind::Mark { .. } => match self.init_marks.mark(&event) {
-                Some(falsim_init::Mark::Exit { status }) => self.status = Some(status),
-                Some(falsim_init::Mark::Start) => {
-                    if let Some(handing) = &mut self.handing {
-                        handing.job_start.get_or_insert(step);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-
-    /// The machine stops at init's report of the job's exit, when asked
-    /// to, and at init's report of the job's start, when the forks to hand
-    /// off to share no step after it.
-    fn stop(&self) -> bool {
-        let last_step = self.handing.as_ref().map_or(0, |h| h.last_step);
-        self.exit_due() || self.aim_due(last_step)
+        self.records.push((step, record.to_vec()));
     }
 }
 
@@ -832,70 +675,6 @@ pub struct Replayed {
     pub machine: crate::state::Compared,
 }
 
-fn write_manifest(home: &Home, dir: &Path, manifest: &Manifest) -> Result<()> {
-    crate::image::write_atomic(&dir.join(MANIFEST), &serde_json::to_vec_pretty(manifest)?)?;
-    crate::run_index::note(home, dir)
-}
-
-/// A trace an execution writes beside the run's recorded one. The new
-/// trace takes the recording's place only through `keep`, once the
-/// execution has finished; dropped before then, as when the execution
-/// fails, it is removed and the recording stays as it was.
-struct NewTrace {
-    path: PathBuf,
-    tmp: PathBuf,
-    kept: bool,
-}
-
-impl NewTrace {
-    /// A new trace for the run in `dir`, and the file to write it to. The
-    /// caller holds the run's executing lock, so a new trace already here
-    /// is one an execution that was killed left, and goes.
-    fn create(dir: &Path) -> Result<(NewTrace, fs::File)> {
-        let path = dir.join(TRACE);
-        for entry in fs::read_dir(dir)? {
-            let left = entry?.path();
-            if crate::image::is_temp_beside(&path, &left) {
-                fs::remove_file(&left)?;
-            }
-        }
-
-        let tmp = crate::image::temp_beside(&path);
-        let file = fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        let new = NewTrace {
-            path,
-            tmp,
-            kept: false,
-        };
-        Ok((new, file))
-    }
-
-    /// Where the new trace is until it is kept.
-    fn tmp(&self) -> &Path {
-        &self.tmp
-    }
-
-    /// Puts the new trace in the recording's place.
-    fn keep(mut self) -> Result<()> {
-        fs::rename(&self.tmp, &self.path)
-            .with_context(|| format!("renaming {} into place", self.tmp.display()))?;
-        self.kept = true;
-        Ok(())
-    }
-}
-
-impl Drop for NewTrace {
-    fn drop(&mut self) {
-        if !self.kept {
-            let _ = fs::remove_file(&self.tmp);
-        }
-    }
-}
-
-/// What a replay's trace is named after in the run's directory, before
-/// `temp_beside` makes the name its own.
-const REPLAY_TRACE: &str = "replay.bin";
-
 /// The file in a run's directory that says a replay found the run's
 /// machine different from its recording at a keyframe.
 const MACHINE_DIFFERS: &str = "machine-differs.json";
@@ -908,41 +687,11 @@ struct MachineMark {
     matched: Option<u64>,
 }
 
-/// A trace a replay writes to compare with the recording. Each replay
-/// gets its own file, so replays of one run can run at once, and the
-/// file is removed when the replay drops it, whether it finished or
-/// failed.
-struct ReplayTrace {
-    path: PathBuf,
-}
-
-impl ReplayTrace {
-    /// A new replay trace in the run directory `dir`, and the file to
-    /// write it to.
-    fn create(dir: &Path) -> Result<(ReplayTrace, fs::File)> {
-        let path = crate::image::temp_beside(&dir.join(REPLAY_TRACE));
-        let file =
-            fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
-        Ok((ReplayTrace { path }, file))
-    }
-
-    /// Where the replay's trace is.
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ReplayTrace {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 /// The recording an execution kept the keyframes of: its trace's hash and
 /// the build of falsim that recorded it.
-struct Kept<'a> {
-    hash: &'a str,
-    recorded_by: &'a str,
+pub(crate) struct Kept<'a> {
+    pub(crate) hash: &'a str,
+    pub(crate) recorded_by: &'a str,
 }
 
 /// Whether a new execution of run `id` by the build `this_build`, its
@@ -952,7 +701,7 @@ struct Kept<'a> {
 /// them in another trace goes another way. A different trace from the
 /// build that made the recording means the run is not deterministic on
 /// this host; from another build, the run or the builds may be the cause.
-fn replaces(id: &RunId, kept: Option<Kept>, new: &str, this_build: &str) -> Result<()> {
+pub(crate) fn replaces(id: &RunId, kept: Option<Kept>, new: &str, this_build: &str) -> Result<()> {
     let Some(kept) = kept else {
         return Ok(());
     };
@@ -975,7 +724,7 @@ fn replaces(id: &RunId, kept: Option<Kept>, new: &str, this_build: &str) -> Resu
 /// stopped at its wall-clock limit does not bind it: where it stopped was
 /// the host's doing, and this execution may go further. Its keyframes are
 /// of the same steps this one makes, and this one's land beside them.
-fn keeps_recording(previous: Option<&RunOutcome>) -> bool {
+pub(crate) fn keeps_recording(previous: Option<&RunOutcome>) -> bool {
     previous.is_some_and(|p| p.stop.timeout().is_none())
 }
 
@@ -1011,11 +760,15 @@ pub(crate) fn lock_executing(dir: &Path) -> Result<LockFile> {
 /// Refuses to register a fork whose parent is gone: a removal took the
 /// parent after the fork's machine was built from its keyframes. A run
 /// with no parent registers whatever is there.
-fn parent_present(home: &Home, manifest: &Manifest) -> Result<()> {
+pub(crate) fn parent_present(home: &Home, manifest: &Manifest) -> Result<()> {
     let Some(parent) = &manifest.parent else {
         return Ok(());
     };
+    #[cfg(test)]
     if home.runs().join(&parent.run).is_dir() {
+        return Ok(());
+    }
+    if ClusterRun::find(home, parent.run.as_str()).is_ok() {
         return Ok(());
     }
     bail!(
@@ -1067,6 +820,15 @@ pub struct Run {
 
 impl Run {
     pub fn open(dir: &Path) -> Result<Run> {
+        #[cfg(test)]
+        if !crate::session_db::has_cluster_db(dir) {
+            return Self::open_fixture(dir);
+        }
+        ClusterRun::open(dir)?.node_run("")
+    }
+
+    #[cfg(test)]
+    fn open_fixture(dir: &Path) -> Result<Run> {
         let path = dir.join(MANIFEST);
 
         // A manifest that does not read is, most often, one another build
@@ -1108,6 +870,34 @@ impl Run {
         }
     }
 
+    pub(crate) fn cluster(&self) -> Result<Option<(ClusterRun, usize)>> {
+        let Some((path, id, node)) = &self.cluster_node else {
+            return Ok(None);
+        };
+        let mut db = crate::session_db::SessionDb::open_readonly(path)?;
+        let manifest = db.read_run_manifest(id)?.with_context(|| format!("recording {id} was removed"))?;
+        if manifest.nodes.get(*node).is_none() {
+            bail!("recording {id} has no node {node}");
+        }
+        Ok(Some((ClusterRun { dir: self.dir.clone(), manifest }, *node)))
+    }
+
+    /// Reopen this exact recording even when its store has several recordings.
+    pub fn reopen(&self) -> Result<Run> {
+        if let Some((cluster, node)) = self.cluster()? {
+            return cluster.node_run(&cluster.manifest.nodes[node].name);
+        }
+        Run::open(&self.dir)
+    }
+
+    pub fn store_path(&self, home: &Home) -> PathBuf {
+        if self.cluster_node.is_some() {
+            crate::session_db::cluster_chunks_dir(&self.dir)
+        } else {
+            home.store()
+        }
+    }
+
     /// The run's last step: where the machine stopped, for a finished run,
     /// else its last event.
     pub fn last_step(&self) -> Result<u64> {
@@ -1137,7 +927,7 @@ impl Run {
     /// Whether a process is executing this run now. A run with no outcome
     /// that is not executing was interrupted.
     pub fn executing(&self) -> bool {
-        executing(&self.dir)
+        self.cluster_node.is_none() && executing(&self.dir)
     }
 
     /// The run's trace, read once.
@@ -1230,11 +1020,7 @@ impl Run {
         Ok(self.records.get_or_init(|| records))
     }
 
-    /// Executes a spec, writing the run into the home's runs directory. A
-    /// fork of a run on this machine starts from the parent's latest
-    /// keyframe in the steps the two share, and reads the parent's
-    /// keyframes for those steps instead of taking its own. A run started
-    /// after another starts the same way without being its fork.
+    /// Compiles a command job into a one-node cluster and returns its node view.
     pub fn execute(
         home: &Home,
         name: String,
@@ -1243,11 +1029,9 @@ impl Run {
         start: Start,
         how: Execution,
     ) -> Result<Run> {
-        let (parent, start_from) = match start {
-            Start::Boot => (None, StartFrom::Parent),
-            Start::Fork { parent, step } => (Some(Parent { run: parent, step }), StartFrom::Parent),
-            Start::After(run) => (None, StartFrom::Recorded(run)),
-            Start::Live(live) => (None, StartFrom::Live(live)),
+        let parent = match &start {
+            Start::Fork { parent, step } => Some(Parent { run: parent.clone(), step: *step }),
+            _ => None,
         };
         let manifest = Manifest {
             version: MANIFEST_VERSION,
@@ -1264,448 +1048,24 @@ impl Run {
             first_difference: None,
             recorded_by: crate::VERSION.to_string(),
         };
-        Run::execute_manifest(home, manifest, &start_from, how)
-    }
-
-    /// Executes the run `manifest` describes, filling in how it ended,
-    /// starting from `start_from`'s keyframes or else its parent's.
-    fn execute_manifest(
-        home: &Home,
-        mut manifest: Manifest,
-        start_from: &StartFrom,
-        how: Execution,
-    ) -> Result<Run> {
-        let Execution {
-            echo,
-            keyframes,
-            limit,
-            store: restore_store,
-            handoff,
-            created,
-            at_exit,
-        } = how;
-        let dir = home.runs().join(&manifest.id);
-
-        // The machine is built before anything of the run is written: a
-        // run whose config does not read, or whose machine this host
-        // cannot boot or restore, as when it lacks the recorded CPU model
-        // or a keyframe's pages, never started, and leaves no directory to
-        // be listed as interrupted. Building reads only the spec, the run
-        // it starts from and the page store, none of which the run's
-        // executing lock guards, so a second execution of the same run is
-        // still refused below, only after building its machine.
-        let start = Instant::now();
-        let config = manifest.spec.config()?;
-        let shortcut = Shortcut::find(home, &manifest, start_from);
-
-        // A run that shares its start with its parent is restored at the
-        // parent's keyframe, and replays the parent's events up to there
-        // into its trace further down. The restored machine's read and
-        // write records and switches go on from the parent's trace at
-        // that step.
-        // A store a restore opened of its own stays open until this
-        // execution knows whether it takes keyframes.
-        // Ask for the log when taking keyframes. Fixed preemption
-        // enables the log in the VMM even when skipping keyframes.
-        let dirty_log = match keyframes {
-            Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
-            Keyframes::Skip => DirtyLog::Off,
-        };
-        // A late overflow in the inherited prefix needs the same starting
-        // state and wall-clock deadline as the first attempt.
-        let launch = |own: &mut Option<Store>| -> Result<Machine> {
-            let mut machine = match &shortcut {
-                Some(s) => {
-                    let read: &Store = match restore_store {
-                        RestoreStore::Shared(shared) | RestoreStore::Batch(shared, _) => shared,
-                        RestoreStore::Own => own.insert(Store::open(&home.store())?),
-                    };
-                    for kf in &s.chain {
-                        crate::keyframes::validate_standalone_virtio(
-                            manifest.spec.virtio_devices,
-                            kf,
-                        )?;
-                    }
-                    Machine::restore(
-                        &config,
-                        &s.chain,
-                        &crate::keyframes::ReadPages(read),
-                        &s.records,
-                        dirty_log,
-                    )?
-                }
-                None => Machine::boot(&config, dirty_log)?,
-            };
-            if let RestoreStore::Batch(_, pool) = restore_store {
-                machine.share_retry_pages(pool);
-            }
-            match limit.clone() {
-                TimeLimit::None => {}
-                TimeLimit::Wall(limit) => machine.set_deadline(Some(start + limit)),
-                TimeLimit::Late(limit) => machine.set_late_deadline(start, limit),
-            }
-            Ok(machine)
-        };
-        let mut store = None;
-        let mut machine = launch(&mut store)?;
-        let restart = || launch(&mut None);
-
-        // The run is registered, its directory, its executing lock and its
-        // manifest, with the runs held, so a removal lists it or finds it
-        // not yet there, never a directory with no manifest naming its
-        // parent. A parent a removal took meanwhile is seen here.
-        let registering = home.registering()?;
-        parent_present(home, &manifest)?;
-        if make_run_dir(&dir)? == RunDir::Made
-            && let Some(created) = created
-        {
-            created.note(&manifest.id);
-        }
-        let _executing = lock_executing(&dir)?;
-
-        // Keyframes a finished earlier execution of the same run took as
-        // it executed stay, since other runs may read them, and this
-        // execution takes none. Unreadable ones, from an older format, are
-        // replaced. Ones left by an execution that never finished, or kept
-        // where something looked inside the run, are as good as new ones,
-        // which land beside them.
-        let previous = Run::open(&dir).ok();
-        let own = crate::keyframes::own_state(&dir);
-        let keep = keyframes == Keyframes::Take
-            && own == crate::keyframes::Own::Readable
-            && crate::keyframes::taken(&dir)
-            && keeps_recording(previous.as_ref().and_then(|p| p.manifest.outcome.as_ref()));
-        if own == crate::keyframes::Own::Unreadable {
-            fs::remove_dir_all(dir.join(crate::keyframes::DIR))?;
-        }
-
-        // A finished earlier execution's recording, trace and manifest,
-        // stays in place until this execution finishes and replaces it. When
-        // this one keeps that one's keyframes, its trace must hash the same.
-        let recorded = previous
-            .as_ref()
-            .is_some_and(|p| p.manifest.outcome.is_some());
-        let kept_by = previous.as_ref().filter(|_| keep).and_then(|p| {
-            Some((
-                p.manifest.trace_hash.clone()?,
-                p.manifest.recorded_by.clone(),
-            ))
-        });
-
-        // A run that takes no keyframes of its own replays from boot, so it
-        // reads none of another run's either: starting from them only made
-        // this execution shorter, and removing that run takes nothing from
-        // this one.
-        let keyframes = if keep {
-            manifest.shared_keyframes = previous.and_then(|p| p.manifest.shared_keyframes);
-            Keyframes::Skip
-        } else {
-            manifest.shared_keyframes = shortcut
-                .as_ref()
-                .filter(|_| keyframes == Keyframes::Take)
-                .map(|s| s.shared.clone());
-            keyframes
-        };
-
-        // A run that takes no keyframes needed the store only to restore,
-        // so the store closes now.
-        if keyframes != Keyframes::Take {
-            store = None;
-        }
-
-        // A run executing for the first time, or again after an execution
-        // that never finished, is listed while it executes, with no outcome
-        // and no verdict yet. A run with a recording goes on showing that
-        // recording.
-        manifest.outcome = None;
-        manifest.verdict = Verdict::Unfinished;
-        manifest.trace_hash = None;
-        if !recorded {
-            write_manifest(home, &dir, &manifest)?;
-        }
-        drop(registering);
-
-        // A run that keeps an earlier execution's keyframes takes none,
-        // so it hands off nothing: the runs that start from it read those
-        // keyframes once it has finished.
-        let (new_trace, trace_file) = NewTrace::create(&dir)?;
-        let mut recorder = Recorder {
-            init_marks: Default::default(),
-            trace: TraceWriter::new(trace_file),
-            echo,
-            progress: ProgressLine::new(start),
-            status: None,
-            error: None,
-            pause_at_exit: false,
-            handing: handoff
-                .filter(|_| keyframes == Keyframes::Take)
-                .map(Handing::new),
-        };
-
-        // A run restored at its parent's keyframe begins its trace with
-        // the parent's records up to the keyframe.
-        if let Some(s) = &shortcut {
-            for (step, record) in &s.records[..s.prefix] {
-                recorder.record(*step, record);
-            }
-        }
-
-        let outcome = match keyframes {
-            Keyframes::Take => {
-                let store = match &mut store {
-                    Some(s) => s,
-                    None => store.insert(Store::open(&home.store())?),
-                };
-                let mut parent = shortcut.as_ref().map(|s| s.base);
-                let mut memory = shortcut
-                    .as_ref()
-                    .map(|s| crate::keyframes::Memory::of(&s.chain, machine.ram_pages()))
-                    .transpose()?
-                    .unwrap_or_else(|| crate::keyframes::Memory::new(machine.ram_pages()));
-
-                // A keyframe at the last shared step goes to the run that
-                // owns it, where every fork made at this step finds it, and
-                // this run's own keyframes hold only what it wrote after.
-                // The owner's recording did not take the keyframe, so the
-                // owner keeps it beside its own and exports it only with
-                // the runs that part from it there.
-                if let Some(s) = shortcut.as_ref().filter(|s| s.base < s.shared.through)
-                    && let Outcome::Paused =
-                        replay_to(&mut machine, Some(s.shared.through), &mut recorder, restart)?
-                {
-                    let mut kf =
-                        machine.keyframe(&mut crate::keyframes::StorePages(store), parent)?;
-                    machine.keep_preemption_point(Some(&kf))?;
-                    memory.trim(kf.parent, &mut kf.pages)?;
-
-                    // The pages first, durably, then the keyframe naming
-                    // them.
-                    store.sync()?;
-                    if crate::keyframes::keep(&s.owner, &kf).is_err() {
-                        crate::keyframes::save(&dir, &kf)?;
-                    }
-                    parent = Some(kf.step);
-                }
-
-                // Keyframes spaced by the guest's work, and one more where
-                // init reports the job's exit, so a replay compares the
-                // whole machine after the job ran even when the job was too
-                // short for a second keyframe by its work. A run whose job
-                // exited before the shared step has passed its exit.
-                let mut taking = crate::keyframes::Taking::new(&dir, parent, memory)?;
-                recorder.pause_at_exit = recorder.status.is_none();
-                let pause_at = recorder.pause_at();
-                let mut outcome = crate::keyframes::run_with_keyframes(
-                    &mut machine,
-                    &mut recorder,
-                    &dir,
-                    store,
-                    &mut taking,
-                    pause_at,
-                    restart,
-                )?;
-                while let Outcome::Paused = outcome {
-                    let exit = recorder.exit_due();
-                    let aim = recorder.aim_due(machine.step());
-                    if !exit && !aim && !recorder.handoff_due(machine.step()) {
-                        break;
-                    }
-
-                    // The keyframe where init reports the job's exit.
-                    if exit {
-                        recorder.pause_at_exit = false;
-                        if taking.parent != Some(machine.step()) {
-                            taking.take(&mut machine, &dir, store)?;
-                        }
-                    }
-
-                    // Past the steps the runs that start from this one
-                    // share with it, every keyframe they may start from is
-                    // taken: listed, they say where to hand off.
-                    if aim {
-                        taking.flush(store)?;
-                        let listed = crate::keyframes::Layers::open(
-                            &dir,
-                            manifest.shared_keyframes.as_ref(),
-                        )?;
-                        recorder.aim_handoff(&listed.steps());
-                    }
-
-                    // The runs that start from this one, once every
-                    // keyframe they may start from is listed and durable,
-                    // and the switches pending at the one they start from
-                    // are recorded.
-                    if recorder.handoff_due(machine.step()) {
-                        taking.flush(store)?;
-                        recorder.hand_off(&manifest, &dir, machine.step());
-                    }
-                    let pause_at = recorder.pause_at();
-                    outcome = crate::keyframes::run_with_keyframes(
-                        &mut machine,
-                        &mut recorder,
-                        &dir,
-                        store,
-                        &mut taking,
-                        pause_at,
-                        restart,
-                    )?;
-                }
-
-                // The last keyframes, and the marker only once every one
-                // of them is listed.
-                taking.flush(store)?;
-                crate::keyframes::mark_taken(&dir)?;
-                outcome
-            }
-            Keyframes::Skip => record_to_exit(&mut machine, &mut recorder, restart)?,
-
-            // To the step where init reports the job's exit, a keyframe
-            // there holding every page, or the run's hook there in its place,
-            // and on to the end as the run would have gone. A run that stops
-            // first takes none.
-            Keyframes::AtExit => {
-                recorder.pause_at_exit = true;
-                match record_to_exit(&mut machine, &mut recorder, restart)? {
-                    Outcome::Paused => {
-                        recorder.pause_at_exit = false;
-                        // Both the hook's checkpoint and the final keyframe
-                        // clear the dirty log. Align recovery with that stop.
-                        machine.keep_preemption_point(None)?;
-                        let store = match &mut store {
-                            Some(s) => s,
-                            None => store.insert(Store::open(&home.store())?),
-                        };
-                        if let Some(hook) = at_exit {
-                            // The hook in place of the keyframe, on the
-                            // machine as the job left it, which is then put
-                            // back. Pages from before the run come from the
-                            // store. A forked child holds the job's pages,
-                            // thus the checkpoint copies none of them and
-                            // the run needs no memory for a second copy.
-                            let step = machine.step();
-                            let status = recorder
-                                .status
-                                .expect("a run pauses at the exit only once init reports it");
-                            let (kept, held) = machine.checkpoint_forked()?;
-
-                            // A copy takes as much memory again as the
-                            // job wrote, which a builder may not have, so
-                            // the build's log says when the run made one.
-                            if let falsim_vmm::checkpoint::Held::Copied(why) = &held {
-                                eprintln!(
-                                    "falsim: copying the job's pages at its exit, since no \
-                                     child process could hold them: {why:#}"
-                                );
-                            }
-                            hook.at_exit(&mut machine, step, status);
-                            machine.rewind(kept, &crate::keyframes::ReadPages(store))?;
-                        } else {
-                            let kf =
-                                machine.keyframe(&mut crate::keyframes::StorePages(store), None)?;
-
-                            // The pages first, durably, then the keyframe
-                            // naming them.
-                            store.sync()?;
-                            crate::keyframes::save(&dir, &kf)?;
-                        }
-                        replay_to(&mut machine, None, &mut recorder, restart)?
-                    }
-                    stopped => stopped,
-                }
-            }
-        };
-
-        let wall = start.elapsed();
-        if echo == Echo::Progress {
-            eprint!("{CLEAR_LINE}");
-        }
-        if let Some(e) = recorder.error {
-            return Err(e.context("writing the trace"));
-        }
-        let trace = recorder.trace.finish()?;
-        if falsim_store::durable() {
-            trace.sync_all()?;
-        }
-
-        // How the machine stopped, with the thread a run computing in user
-        // space stopped in, read from the VM's kernel while the machine is
-        // here.
-        let outcome = RunOutcome {
-            stop: stop_of(outcome, &manifest.spec.kernel, || thread_on_cpu(&machine))?,
-            step: machine.step(),
-            virtual_ns: machine.now(),
-            status: recorder.status,
-            wall_ms: wall.as_millis() as u64,
-        };
-
-        // The run is judged here, once, over the trace it made: every
-        // reader takes the verdict from the manifest.
-        let ours = Trace::read(new_trace.tmp())?;
-        manifest.verdict = Verdict::judge(
-            &outcome.stop,
-            outcome.status,
-            &manifest.spec.job.outputs,
-            &ours,
-        );
-        manifest.outcome = Some(outcome);
-
-        // The new trace replaces the recording, if it may.
-        let trace_hash = crate::image::hash_file(new_trace.tmp())?;
-        let kept = kept_by
-            .as_ref()
-            .map(|(hash, recorded_by)| Kept { hash, recorded_by });
-        replaces(&manifest.id, kept, &trace_hash, crate::VERSION)?;
-        new_trace.keep()?;
-
-        // What a replay found of the recording this one replaces is not
-        // this one's.
-        if !keep {
-            let _ = fs::remove_file(dir.join(MACHINE_DIFFERS));
-        }
-        manifest.trace_hash = Some(trace_hash);
-
-        // Where a fork parts from its parent, while the parent is here to
-        // compare with; otherwise what an earlier execution found stays.
-        if let Some(parent) = manifest
-            .parent
-            .as_ref()
-            .and_then(|p| Run::open(&home.runs().join(&p.run)).ok())
-        {
-            manifest.first_difference = parent.trace()?.divergence(&ours).map(|d| d.right_step);
-        }
-        write_manifest(home, &dir, &manifest)?;
-        Ok(Run {
-            dir,
-            manifest,
-            cluster_node: None,
-            records: OnceLock::new(),
-            trace: OnceLock::new(),
-        })
+        ClusterSession::execute_command(home, manifest, start, how)
     }
 
     /// Runs the same inputs again and compares traces, events first and
     /// then read and write records. None when the new trace is identical,
     /// which is the claim every run makes.
     pub fn replay(&self) -> Result<Option<falsim_trace::Divergence>> {
+        if self.cluster_node.is_some() {
+            return Ok(self.replay_machine(&Home::open()?, None, CompareMachine::Never)?.divergence);
+        }
         let original = self.trace()?;
-        let (tmp, file) = ReplayTrace::create(&self.dir)?;
-        let mut recorder = Recorder {
-            init_marks: Default::default(),
-            trace: TraceWriter::new(file),
-            echo: Echo::Quiet,
-            progress: ProgressLine::new(Instant::now()),
-            status: None,
-            error: None,
-            pause_at_exit: false,
-            handing: None,
-        };
+        let mut recorder = Recorder::default();
         let config = self.manifest.spec.config()?;
         let boot = || Machine::boot(&config, DirtyLog::On);
         let mut machine = boot()?;
         replay_to(&mut machine, self.replay_end(), &mut recorder, boot)?;
         self.end_replay(&mut machine, &mut recorder);
-        recorder.trace.finish()?;
-        let records = falsim_trace::records(tmp.path())?;
+        let records = recorder.records;
         let again = Trace::decode(&records)?;
         Ok(original
             .divergence(&again)
@@ -1716,7 +1076,7 @@ impl Run {
     /// stopped at when the wall-clock limit stopped it, since the guest
     /// went on only in the replay and the recording has nothing past that
     /// step to compare. None for a run whose guest stopped by itself.
-    fn replay_end(&self) -> Option<u64> {
+    pub(crate) fn replay_end(&self) -> Option<u64> {
         self.manifest
             .outcome
             .as_ref()
@@ -1739,6 +1099,9 @@ impl Run {
 
     /// Where the run's keyframes are, its own and the ones it shares.
     pub fn keyframes(&self) -> Result<crate::keyframes::Layers> {
+        if let Some((cluster, node)) = self.cluster()? {
+            return crate::keyframes::Layers::for_node(&cluster, node);
+        }
         crate::keyframes::Layers::open(&self.dir, self.manifest.shared_keyframes.as_ref())
     }
 
@@ -1757,6 +1120,9 @@ impl Run {
         // One with keyframes only where something looked inside it, as
         // `falsim check`'s runs have where their job exited, executes
         // again and takes the rest.
+        if self.cluster_node.is_some() && self.has_keyframes() {
+            return self.reopen();
+        }
         if crate::keyframes::taken(&self.dir)
             && crate::keyframes::own_state(&self.dir) == crate::keyframes::Own::Readable
         {
@@ -1783,7 +1149,7 @@ impl Run {
             created: None,
             at_exit: None,
         };
-        Run::execute_manifest(home, manifest, &StartFrom::Parent, how)
+        ClusterSession::execute_command(&home.for_recording(&self.dir)?, manifest, Start::Boot, how)
     }
 
     /// Whether the exit that made `step` armed the guest's timer, which
@@ -1842,8 +1208,10 @@ impl Run {
     ) -> Result<()> {
         let layers = self.keyframes()?;
         let chain = layers.chain_loaded(step, loaded)?;
-        for kf in &chain {
-            crate::keyframes::validate_standalone_virtio(self.manifest.spec.virtio_devices, kf)?;
+        if self.cluster_node.is_none() {
+            for kf in &chain {
+                crate::keyframes::validate_standalone_virtio(self.manifest.spec.virtio_devices, kf)?;
+            }
         }
         machine.restore_in_place(&chain, &crate::keyframes::ReadPages(store), self.records()?)
     }
@@ -1892,6 +1260,14 @@ impl Run {
         keep: Keep,
         obs: &mut dyn Observer,
     ) -> Result<Machine> {
+        if let Some((cluster, node)) = self.cluster()? {
+            let name = &cluster.manifest.nodes[node].name;
+            let (machine, reached) = cluster.seek_node_observed(home, name, step, obs)?;
+            if reached != step && !obs.stop() {
+                bail!("node {name} stopped at step {reached} before requested step {step}");
+            }
+            return Ok(machine);
+        }
         let config = self.manifest.spec.config()?;
         let keyframes = self.keyframes()?;
         let from = keyframes.steps().into_iter().rfind(|s| *s <= step);
@@ -2108,6 +1484,40 @@ impl Run {
         from: Option<u64>,
         compare: CompareMachine,
     ) -> Result<Replayed> {
+        if let Some((cluster, node)) = self.cluster()? {
+            let capture = cluster.replay_capture(home, compare, Some((node, from)))?;
+            let records = &capture.records[node];
+            let mut original = self.trace()?.clone();
+            let mut again = Trace::decode(records)?;
+            if let Some(step) = capture.keyframe {
+                original = original.after(step);
+                again = again.after(step);
+            }
+            let divergence = original.divergence(&again)
+                .or_else(|| falsim_trace::io_records::divergence(self.records().ok()?, records));
+            if let Some(diff) = capture.result.net_diff {
+                bail!("{diff}");
+            }
+            if divergence.is_none() && !capture.result.node_diffs.is_empty() {
+                bail!("{}", capture.result.node_diffs.join("\n"));
+            }
+            let compared = capture.compared;
+            let first = capture.result.machine_diff.map(|detail| crate::state::MachineDifference {
+                step: compared.last().copied().unwrap_or(0),
+                matched: compared.iter().rev().nth(1).copied().or(capture.keyframe),
+                pages: Vec::new(),
+                pages_differing: 0,
+                state: vec![falsim_vmm::state::StateDifference {
+                    name: "cluster".into(),
+                    left: "recording".into(),
+                    right: detail,
+                }],
+            });
+            return Ok(Replayed {
+                keyframe: capture.keyframe, original, again, divergence,
+                machine: crate::state::Compared { compared, first },
+            });
+        }
         let original = self.trace()?;
         let layers = self.keyframes()?;
         let steps = layers.steps();
@@ -2121,17 +1531,7 @@ impl Run {
                     .context("the run has no keyframe at or before that step")?,
             ),
         };
-        let (tmp, file) = ReplayTrace::create(&self.dir)?;
-        let mut recorder = Recorder {
-            init_marks: Default::default(),
-            trace: TraceWriter::new(file),
-            echo: Echo::Quiet,
-            progress: ProgressLine::new(Instant::now()),
-            status: None,
-            error: None,
-            pause_at_exit: false,
-            handing: None,
-        };
+        let mut recorder = Recorder::default();
         let restart = |from| match from {
             Some(kf) => self.machine_at(home, kf, Keep::Nothing, &mut falsim_vmm::Ignore),
             None => Machine::boot(&self.manifest.spec.config()?, DirtyLog::On),
@@ -2178,11 +1578,10 @@ impl Run {
             restart(base)
         })?;
         self.end_replay(&mut machine, &mut recorder);
-        recorder.trace.finish()?;
         // The replay's own records, read against the run's up to the
         // keyframe, and both sides' switches after it: the replay writes
         // the switches pending at the keyframe again, in its first batch.
-        let records = falsim_trace::records(tmp.path())?;
+        let records = recorder.records;
         let (original, again) = match start {
             Some(kf) => {
                 let decoder = falsim_trace::switches::Decoder::resume(self.records()?, kf)
@@ -2224,6 +1623,11 @@ impl Run {
             step: difference.step,
             matched: difference.matched,
         };
+        if let Some((path, id, node)) = &self.cluster_node {
+            let mut db = crate::session_db::SessionDb::open_readwrite(path)?;
+            let mut chunks = Store::open(&crate::session_db::cluster_chunks_dir(&self.dir))?;
+            return db.put_blob(&format!("{id}/{node}/{MACHINE_DIFFERS}"), &serde_json::to_vec(&mark)?, &mut chunks);
+        }
         crate::image::write_atomic(
             &self.dir.join(MACHINE_DIFFERS),
             &serde_json::to_vec_pretty(&mark)?,
@@ -2237,7 +1641,12 @@ impl Run {
     /// values the recording never had. None for a step no replay has
     /// found such a stretch around.
     pub fn machine_warning(&self, step: u64) -> Option<String> {
-        let bytes = fs::read(self.dir.join(MACHINE_DIFFERS)).ok()?;
+        let bytes = if let Some((path, id, node)) = &self.cluster_node {
+            crate::session_db::SessionDb::open_readonly(path).ok()?
+                .get_blob(&format!("{id}/{node}/{MACHINE_DIFFERS}"), None).ok()??
+        } else {
+            fs::read(self.dir.join(MACHINE_DIFFERS)).ok()?
+        };
         let mark: MachineMark = serde_json::from_slice(&bytes).ok()?;
         let after = mark.matched.unwrap_or(0);
         if step <= after || step >= mark.step {
@@ -2265,6 +1674,12 @@ impl Run {
     /// run into may not have its manifest yet, and is in neither.
     pub fn list_all(home: &Home) -> Result<Listing> {
         let mut listing = Listing::default();
+        for cluster in ClusterRun::list(home)? {
+            if cluster.manifest.nodes.len() == 1 {
+                listing.runs.push(cluster.node_run("")?);
+            }
+        }
+        #[cfg(test)]
         for dir in Run::dirs_starting(home, "")? {
             if !dir.is_dir() {
                 continue;
@@ -2307,59 +1722,57 @@ impl Run {
     /// other. `@` is the newest run, as `falsim ls` lists them first, and
     /// `@N` the Nth newest. Otherwise the newest run named exactly `what`
     /// wins over ids that start with it, so a run named `a` is found even
-    /// when another run's id starts with an `a`. `@` and names are
-    /// answered from the home's index of runs (see [`crate::run_index`]),
-    /// so no manifest but the run's own is read.
+    /// when another run's id starts with an `a`.
     pub fn find(home: &Home, what: &str) -> Result<Run> {
         let path = Path::new(what);
+        #[cfg(test)]
         if path.join(MANIFEST).exists() {
             return Run::open(path);
         }
-        let dir = home.runs().join(what);
-        let is_id = path.components().count() == 1 && dir.join(MANIFEST).exists();
-        if is_id {
-            return Run::open(&dir);
+        if let Some((id, node)) = what.split_once(':')
+            && !id.is_empty() && !node.is_empty()
+        {
+            return ClusterRun::find(home, id)?.node_run(node);
         }
-
-        // `@` and `@N`: the runs in the order `falsim ls` prints them.
-        if let Some(nth) = newest_index(what)? {
-            let newest = crate::run_index::Index::load(home)?.newest_first();
-            let Some(dir) = newest.get(nth - 1) else {
-                bail!(
-                    "there are {} runs, so {what} is past the oldest; see `falsim ls`",
-                    newest.len()
-                );
-            };
-            return Run::open(dir);
-        }
-
-        // The newest run named `what`. The index may name a run under a
-        // name its manifest no longer has, when a writer that does not
-        // know the index replaced the manifest; the run is then looked
-        // for again in an index rebuilt from the manifests.
-        for rebuild in [
-            crate::run_index::Rebuild::IfStale,
-            crate::run_index::Rebuild::Now,
-        ] {
-            let index = crate::run_index::Index::load_with(home, rebuild)?;
-            let Some(dir) = index.named(what) else {
-                break;
-            };
-            let run = Run::open(&dir)?;
-            if run.manifest.name == what {
-                return Ok(run);
+        #[cfg(test)]
+        {
+            let dir = home.runs().join(what);
+            if path.components().count() == 1 && dir.join(MANIFEST).exists() {
+                return Run::open(&dir);
             }
         }
 
-        // Else the runs whose id starts with `what`. Ones whose manifests
-        // do not read are left out, as `Run::list` leaves them out.
-        let mut matches: Vec<Run> = Run::dirs_starting(home, what)?
-            .iter()
-            .filter_map(|dir| Run::open(dir).ok())
-            .collect();
+        if crate::session_db::has_cluster_db(path) {
+            return Run::open(path);
+        }
+        let mut runs = Self::list(home)?;
+        if let Some(nth) = newest_index(what)? {
+            if nth > runs.len() {
+                bail!("there are {} runs, so {what} is past the oldest; see `falsim ls`", runs.len());
+            }
+            return Ok(runs.remove(nth - 1));
+        }
+        if runs.iter().filter(|r| r.manifest.id.as_str() == what).count() > 1 {
+            bail!("run {what:?} exists in multiple entry points, select a recording with @N");
+        }
+        if let Some(index) = runs.iter().position(|r| r.manifest.id.as_str() == what)
+            .or_else(|| runs.iter().position(|r| r.manifest.name == what)) {
+            return Ok(runs.remove(index));
+        }
+        let mut matches: Vec<_> = runs.into_iter().filter(|r| r.manifest.id.as_str().starts_with(what)).collect();
+        if matches.is_empty()
+            && let Ok(cluster) = ClusterRun::find(home, what)
+        {
+            return cluster.node_run("");
+        }
         match matches.len() {
-            0 => Err(Run::unreadable(home, what)
-                .unwrap_or_else(|| anyhow::anyhow!("no run matches {what:?}; see `falsim ls`"))),
+            0 => {
+                #[cfg(test)]
+                if let Some(error) = Run::unreadable(home, what) {
+                    return Err(error);
+                }
+                bail!("no run matches {what:?}; see `falsim ls`")
+            }
             1 => Ok(matches.remove(0)),
             n => {
                 matches.sort_by_cached_key(|r| newest_first(r.manifest.created, &r.dir));
@@ -2377,6 +1790,7 @@ impl Run {
 
     /// The directories in the home's runs directory whose names start with
     /// `prefix`, without reading what is in them.
+    #[cfg(test)]
     fn dirs_starting(home: &Home, prefix: &str) -> Result<Vec<PathBuf>> {
         let Ok(entries) = fs::read_dir(home.runs()) else {
             return Ok(Vec::new());
@@ -2394,6 +1808,7 @@ impl Run {
 
     /// Why a run whose id starts with `what` could not be opened, when one
     /// is there that `Run::list` left out.
+    #[cfg(test)]
     fn unreadable(home: &Home, what: &str) -> Option<anyhow::Error> {
         let dir = fs::read_dir(home.runs())
             .ok()?
@@ -2428,6 +1843,7 @@ pub struct Unreadable {
 }
 
 impl Unreadable {
+    #[cfg(test)]
     fn of(dir: &Path, error: &anyhow::Error) -> Unreadable {
         let written = fs::metadata(dir)
             .and_then(|m| m.modified())
@@ -2492,132 +1908,6 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// Whether an execution made its run's directory or found one there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunDir {
-    Made,
-    Found,
-}
-
-/// Makes the run directory `dir`, and the runs directory it is in. Of two
-/// executions making the same directory at once, from two processes or
-/// two threads, exactly one makes it and the other finds it, since making
-/// a directory fails when one is there: a listing taken before and after
-/// would credit both.
-fn make_run_dir(dir: &Path) -> Result<RunDir> {
-    if let Some(runs) = dir.parent() {
-        fs::create_dir_all(runs).with_context(|| format!("creating {}", runs.display()))?;
-    }
-    match fs::create_dir(dir) {
-        Ok(()) => Ok(RunDir::Made),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(RunDir::Found),
-        Err(e) => Err(e).with_context(|| format!("creating {}", dir.display())),
-    }
-}
-
-/// The run an execution starts from, when it shares its start with one:
-/// its parent, if it is a fork, or a run it was told to start from,
-/// recorded or still executing.
-enum StartFrom {
-    Parent,
-    Recorded(RunId),
-    Live(Arc<Live>),
-}
-
-/// How a run starts at the keyframe of a run it shares its start with, its
-/// parent or one it was told to start from, rather than at boot.
-struct Shortcut {
-    /// The parent's keyframes this run reads: up to the last step the two
-    /// runs share.
-    shared: crate::keyframes::Shared,
-    /// The parent's latest keyframe at or before that step, and the chain
-    /// that restores it.
-    base: u64,
-    chain: Vec<falsim_vmm::snapshot::Keyframe>,
-    /// The parent's trace, record by record, and how many of its records
-    /// are at or before the keyframe: the prefix this run's trace begins
-    /// with.
-    records: Arc<Vec<(u64, Vec<u8>)>>,
-    prefix: usize,
-    /// The directory a keyframe at the last shared step belongs in.
-    owner: PathBuf,
-}
-
-impl Shortcut {
-    /// The shortcut for the run `manifest` describes, when `start_from`,
-    /// or else its parent, is here, shares steps with it, and has a
-    /// keyframe among them. Anything missing or unreadable means starting
-    /// from boot, which is never wrong.
-    fn find(home: &Home, manifest: &Manifest, start_from: &StartFrom) -> Option<Shortcut> {
-        let parent_id = match start_from {
-            StartFrom::Live(live) => return Shortcut::of_live(manifest, live),
-            StartFrom::Recorded(id) => id,
-            StartFrom::Parent => &manifest.parent.as_ref()?.run,
-        };
-        if *parent_id == manifest.id {
-            return None;
-        }
-        let parent = Run::open(&home.runs().join(parent_id)).ok()?;
-
-        // A parent still running has a trace that may lag its keyframes.
-        parent.manifest.outcome.as_ref()?;
-        let through = parent.manifest.spec.same_through(&manifest.spec)?;
-
-        // The same spec is the same run, whose keyframes are its own.
-        if through == u64::MAX {
-            return None;
-        }
-        let layers = parent.keyframes().ok()?;
-        let base = fork_base(&layers.steps(), through, parent.replay_end())?;
-        let chain = layers.chain(base).ok()?;
-        let records = Arc::new(falsim_trace::records(&parent.dir.join(TRACE)).ok()?);
-        let prefix = records.partition_point(|(step, _)| *step <= base);
-        Some(Shortcut {
-            shared: crate::keyframes::Shared {
-                run: parent.manifest.id.clone(),
-                through,
-            },
-            base,
-            chain,
-            records,
-            prefix,
-            owner: layers.owner(through).to_path_buf(),
-        })
-    }
-
-    /// The shortcut for the run `manifest` describes from `live`, a run
-    /// still executing, when the two share steps and `live` covers them:
-    /// the keyframe they start from is listed, and so is every record up
-    /// to it and the switches pending there. A run `live` does not cover
-    /// starts from boot, which is never wrong.
-    fn of_live(manifest: &Manifest, live: &Live) -> Option<Shortcut> {
-        let through = live.manifest.spec.same_through(&manifest.spec)?;
-        if through == u64::MAX {
-            return None;
-        }
-        let layers =
-            crate::keyframes::Layers::open(&live.dir, live.manifest.shared_keyframes.as_ref())
-                .ok()?;
-        let base = fork_base(&layers.steps(), through, None)?;
-        if !live_covers(base, through, live.past) {
-            return None;
-        }
-        let chain = layers.chain(base).ok()?;
-        let prefix = live.records.partition_point(|(step, _)| *step <= base);
-        Some(Shortcut {
-            shared: crate::keyframes::Shared {
-                run: live.manifest.id.clone(),
-                through,
-            },
-            base,
-            chain,
-            records: Arc::clone(&live.records),
-            prefix,
-            owner: layers.owner(through).to_path_buf(),
-        })
-    }
-}
-
 /// The keyframe a run starts from, among its parent's keyframes at
 /// `steps`: the latest at or before `through`, the last step the two
 /// share. `host_stopped_at` is the step the wall-clock limit stopped the
@@ -2626,7 +1916,7 @@ impl Shortcut {
 /// run that goes on from that step has them still pending, which
 /// [`falsim_trace::switches::Encoder::resume`] reads only from a batch
 /// written after the keyframe.
-fn fork_base(steps: &[u64], through: u64, host_stopped_at: Option<u64>) -> Option<u64> {
+pub(crate) fn fork_base(steps: &[u64], through: u64, host_stopped_at: Option<u64>) -> Option<u64> {
     steps
         .iter()
         .copied()
@@ -2639,7 +1929,7 @@ const COMPUTING_AFTER: Duration = Duration::from_secs(1);
 
 /// The thread on `machine`'s CPU, when its kernel says where its tasks
 /// are.
-fn thread_on_cpu(machine: &Machine) -> Option<StalledThread> {
+pub(crate) fn thread_on_cpu(machine: &Machine) -> Option<StalledThread> {
     let layout = machine.task_layout().ok().flatten()?;
     let (pid, thread) = crate::threads::Tasks::new(machine, layout)
         .current_thread()
@@ -2689,7 +1979,7 @@ pub(crate) fn kernel_symbol_address(map: &str, name: &str) -> Option<u64> {
 /// run booted, whose System.map names a kernel address a timeout stopped
 /// at, and `thread` reads the thread on the CPU, asked only for a run that
 /// timed out computing in user space.
-fn stop_of(
+pub(crate) fn stop_of(
     outcome: Outcome,
     kernel: &Path,
     thread: impl FnOnce() -> Option<StalledThread>,
@@ -2929,66 +2219,6 @@ pub(crate) mod tests {
         assert_eq!(line.at(20, started + PROGRESS_EVERY / 2), None);
         let later = started + Duration::from_secs(3);
         assert_eq!(line.at(30, later).as_deref(), Some("falsim: step 30, 3s"));
-    }
-
-    #[test]
-    fn a_new_trace_replaces_the_recording_only_when_kept() {
-        // A run directory with a recorded trace, one a killed execution
-        // left beside it, and a new trace written there: the killed one's
-        // goes when the new one starts; the new one dropped, as when its
-        // execution fails, goes too and the recording stays byte for byte;
-        // kept, it takes the recording's place and nothing else is left in
-        // the directory.
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("falsim-new-trace-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(TRACE), b"recorded").unwrap();
-        fs::write(crate::image::temp_beside(&dir.join(TRACE)), b"killed").unwrap();
-        let names = || {
-            let mut names: Vec<String> = fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        };
-
-        let (new, mut file) = NewTrace::create(&dir).unwrap();
-        file.write_all(b"half").unwrap();
-        drop(new);
-        assert_eq!(fs::read(dir.join(TRACE)).unwrap(), b"recorded");
-        assert_eq!(names(), [TRACE]);
-
-        let (new, mut file) = NewTrace::create(&dir).unwrap();
-        file.write_all(b"whole").unwrap();
-        file.sync_all().unwrap();
-        new.keep().unwrap();
-        assert_eq!(fs::read(dir.join(TRACE)).unwrap(), b"whole");
-        assert_eq!(names(), [TRACE]);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn replays_of_one_run_write_their_own_traces() {
-        // Two replays of a run at once each get their own trace file, so
-        // neither truncates or removes the other's, and each file goes
-        // when its replay is done with it.
-        let dir = std::env::temp_dir().join(format!("falsim-replay-trace-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let (first, _) = ReplayTrace::create(&dir).unwrap();
-        let (second, _) = ReplayTrace::create(&dir).unwrap();
-        assert_ne!(first.path(), second.path());
-
-        let (first_path, second_path) = (first.path().to_owned(), second.path().to_owned());
-        drop(first);
-        assert!(!first_path.exists());
-        assert!(second_path.exists());
-        drop(second);
-        assert!(!second_path.exists());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3267,6 +2497,27 @@ pub(crate) mod tests {
             timeout(3, Doing::MakingExits)
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identical_run_ids_require_an_entry_point_or_index() {
+        use crate::session_db::{SessionDb, cluster_db_path};
+        let root = std::env::temp_dir().join(format!("falsim-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = Home::at(root.clone()).unwrap();
+        let manifest = crate::cluster_session::test_cluster_manifest(&["main"]);
+        let id = manifest.id.as_str();
+        for entry in ["a.ts", "b.ts"] {
+            let scoped = home.with_entry_point(Path::new(entry)).unwrap();
+            let dir = scoped.entry_dir().unwrap();
+            let mut db = SessionDb::create(&cluster_db_path(dir), "fork_tree").unwrap();
+            db.write_run_recording(&manifest, None, &[], &[], &[vec![]], false).unwrap();
+            assert_eq!(Run::find(&scoped, id).unwrap().dir, dir);
+            assert_eq!(Run::find(&scoped, &format!("{id}:main")).unwrap().dir, dir);
+        }
+        assert!(Run::find(&home, id).unwrap_err().to_string().contains("multiple entry points"));
+        assert_ne!(Run::find(&home, "@1").unwrap().dir, Run::find(&home, "@2").unwrap().dir);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4108,25 +3359,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn of_executions_making_one_run_directory_exactly_one_made_it() {
-        // Threads make the same run directory at once, in a runs directory
-        // not yet there: one finds it made by itself, the rest find it
-        // there. A directory made before any of them is found by all.
-        const THREADS: usize = 8;
-        let root = runs_dir("make-run-dir");
-        let dir = root.join("runs").join("aaaa000000000000");
-        let made: Vec<RunDir> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..THREADS)
-                .map(|_| scope.spawn(|| make_run_dir(&dir).unwrap()))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert_eq!(made.iter().filter(|m| **m == RunDir::Made).count(), 1);
-        assert_eq!(make_run_dir(&dir).unwrap(), RunDir::Found);
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
     fn created_lists_the_runs_noted_in_order() {
         // Runs noted from two threads are all listed, each thread's in the
         // order it noted them.
@@ -4214,14 +3446,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fork_given_a_shared_store_opens_none_of_its_own() {
-        // A parent with a keyframe before the fork step that names a page
-        // no store holds, forked twice: once restoring out of a shared
-        // store kept elsewhere, once out of a store of its own. Both
-        // restores fail at the missing page, before any guest code runs,
-        // whether or not this host has KVM. Only the fork with a store of
-        // its own opens one under the home, which creates the home's
-        // store directory.
+    fn rejected_forks_never_allocate_a_global_page_store() {
+        // Neither execution mode should allocate global storage for an
+        // unbootable fork.
         const FORK_STEP: u64 = 5;
         const KEYFRAME_STEP: u64 = 4;
         const MISSING_PAGE: [u8; 32] = [0x5A; 32];
@@ -4279,9 +3506,9 @@ pub(crate) mod tests {
         assert!(fork(RestoreStore::Shared(&shared)).is_err());
         assert!(!home.store().exists());
 
-        // The fork given none opens the home's.
+        // The command uses only its entry point even with no shared store.
         assert!(fork(RestoreStore::Own).is_err());
-        assert!(home.store().exists());
+        assert!(!home.store().exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

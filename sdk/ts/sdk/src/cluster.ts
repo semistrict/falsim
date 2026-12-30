@@ -184,6 +184,12 @@ export class TunnelConnection {
   }
 }
 
+/** Immutable snapshot in the entry point's recording store. */
+export interface TreeSnapshot {
+  readonly entryPoint: PathInput;
+  readonly treeSnapshotId: string;
+}
+
 /**
  * First-class handle for an in-session cluster snapshot.
  * Supports in-place rollback (`restore()`), persistence (`save()`), and
@@ -192,13 +198,23 @@ export class TunnelConnection {
 export class SnapshotHandle<TNodeName extends string = string> {
   private readonly cluster: Cluster<TNodeName>;
   public readonly name: string;
-  private savedTempDir: string | null = null;
-  private savedPath: string | null = null;
-  private savingPromise: Promise<string> | null = null;
+  private persisted?: Promise<TreeSnapshot>;
 
-  constructor(cluster: Cluster<TNodeName>, name: string) {
+  constructor(cluster: Cluster<TNodeName>, name: string, treeSnapshotId?: string) {
     this.cluster = cluster;
     this.name = name;
+    if (treeSnapshotId) {
+      this.persisted = Promise.resolve({ entryPoint: cluster.entryPoint, treeSnapshotId });
+    }
+  }
+
+  /** Share one immutable snapshot across workers in this entry point's store. */
+  persist(): Promise<TreeSnapshot> {
+    this.persisted ??= this.cluster.persistSnapshot(this.name).catch((err) => {
+      this.persisted = undefined;
+      throw err;
+    });
+    return this.persisted;
   }
 
   /** Restores the live simulation in place to this snapshot. */
@@ -211,13 +227,7 @@ export class SnapshotHandle<TNodeName extends string = string> {
     return this.cluster.saveSnapshot(outPath, { name: this.name });
   }
 
-  /**
-   * Lazily persists this snapshot to a reusable `.rwcsnap` file on disk and
-   * forks a fresh, independent `Cluster` instance from it.
-   *
-   * Call `cleanupForkCache()` (or close the owning test fixture) once all forks
-   * have been launched to remove the temporary `.rwcsnap` file.
-   */
+  /** Fork from the entry point's snapshot, or an explicitly requested export. */
   async fork<TName extends string = TNodeName>(
     opts: {
       name?: string;
@@ -232,41 +242,15 @@ export class SnapshotHandle<TNodeName extends string = string> {
       dedicated?: boolean;
     } = {},
   ): Promise<Cluster<TName>> {
-    let snapPath: string;
-    if (opts.snapshotPath !== undefined) {
-      snapPath = toPathString(opts.snapshotPath);
-      if (!fs.existsSync(snapPath)) {
-        await this.save(snapPath);
-      }
-    } else if (this.savedPath !== null) {
-      snapPath = this.savedPath;
-    } else {
-      if (this.savingPromise === null) {
-        this.savingPromise = (async () => {
-          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-fork-"));
-          const dest = path.join(tmpDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.rwcsnap`);
-          try {
-            await this.save(dest);
-            this.savedTempDir = tmpDir;
-            this.savedPath = dest;
-            return dest;
-          } catch (err) {
-            try {
-              fs.rmSync(tmpDir, { recursive: true, force: true });
-            } catch {
-              // Ignore temp cleanup errors.
-            }
-            this.savingPromise = null;
-            throw err;
-          }
-        })();
-      }
-      snapPath = await this.savingPromise;
+    const source = opts.snapshotPath ?? (await this.persist());
+    if (opts.snapshotPath !== undefined && !fs.existsSync(toPathString(opts.snapshotPath))) {
+      await this.save(opts.snapshotPath);
     }
 
     const effectiveTarget = opts.target ?? process.env.FALSIM_GRPC_TARGET;
     const dedicated = opts.dedicated ?? !effectiveTarget;
-    return Cluster.fromSnapshot<TName>(snapPath, {
+    return Cluster.fromSnapshot<TName>(source, {
+      entryPoint: this.cluster.entryPoint,
       name: opts.name ?? `${this.name}-fork`,
       keyframes: opts.keyframes,
       echo: opts.echo,
@@ -279,36 +263,7 @@ export class SnapshotHandle<TNodeName extends string = string> {
     });
   }
 
-  /**
-   * Registers an externally managed `.rwcsnap` path on disk (for example a
-   * persistent snapshot cache) so subsequent `fork()` calls reuse it directly
-   * without re-saving a temporary copy. `cleanupForkCache()` will not delete it.
-   */
-  seedForkCachePath(snapPath: PathInput): void {
-    this.savedPath = toPathString(snapPath);
-    this.savedTempDir = null;
-    this.savingPromise = null;
-  }
-
-  /** Deletes any temporary `.rwcsnap` file created by `fork()`. */
-  cleanupForkCache(): void {
-    const dir = this.savedTempDir;
-    this.savedTempDir = null;
-    this.savedPath = null;
-    this.savingPromise = null;
-    if (dir !== null) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-      } catch {
-        // Ignore temp cleanup errors.
-      }
-    }
-  }
-
-  /**
-   * Saves this snapshot to a temporary file (unless `snapshotPath` is provided)
-   * and fans out `items` across parallel isolated simulations.
-   */
+  /** Run each item in an isolated simulation based on this snapshot. */
   async fanOut<TItem, TResult>(
     items: readonly TItem[],
     workerFn: (branch: Cluster<TNodeName>, item: TItem) => Promise<TResult>,
@@ -325,38 +280,14 @@ export class SnapshotHandle<TNodeName extends string = string> {
       target?: string;
     } = {},
   ): Promise<Array<[TItem, TResult]>> {
-    let tmpDir: string | null = null;
-    let snapPath: string;
-    if (opts.snapshotPath !== undefined) {
-      snapPath = toPathString(opts.snapshotPath);
-    } else {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-fanout-"));
-      snapPath = path.join(tmpDir, `${this.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.rwcsnap`);
-    }
-    try {
-      await this.save(snapPath);
-      if (opts.closeOrigin) {
-        await this.cluster.close();
-      }
-      return await Cluster.fanOut<TItem, TResult, TNodeName>(snapPath, items, workerFn, {
-        maxWorkers: opts.maxWorkers,
-        namePrefix: opts.namePrefix ?? this.name,
-        keyframes: opts.keyframes,
-        echo: opts.echo,
-        clock: opts.clock,
-        cpu: opts.cpu,
-        falsimBin: opts.falsimBin,
-        target: opts.target,
-      });
-    } finally {
-      if (tmpDir !== null) {
-        try {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
-        } catch {
-          // Ignore temp cleanup errors.
-        }
-      }
-    }
+    const source = opts.snapshotPath ?? (await this.persist());
+    if (opts.snapshotPath !== undefined) await this.save(opts.snapshotPath);
+    if (opts.closeOrigin) await this.cluster.close();
+    return Cluster.fanOut<TItem, TResult, TNodeName>(source, items, workerFn, {
+      ...opts,
+      entryPoint: this.cluster.entryPoint,
+      namePrefix: opts.namePrefix ?? this.name,
+    });
   }
 
   toString(): string {
@@ -717,6 +648,8 @@ export async function inspect<TName extends string = string>(
 }
 
 export interface ClusterOptions {
+  /** Host script identifying the recording store. Defaults to the running script. */
+  entryPoint?: PathInput;
   name?: string;
   subnet?: string;
   latency?: Duration;
@@ -976,7 +909,9 @@ export class Cluster<TNodeName extends string = string> {
   private readonly backend?: string;
   private readonly hotbedUrl?: string;
 
+  public readonly entryPoint: string;
   private nodesList: Array<Record<string, unknown>> = [];
+  private restoredSoleNode?: string;
   private linksList: Array<Record<string, unknown>> = [];
   private started = false;
   private finished = false;
@@ -1079,6 +1014,7 @@ export class Cluster<TNodeName extends string = string> {
       strictServerOptions: explicitServerOpts,
       protoPath: opts.protoPath,
     });
+    this.entryPoint = this.hostPath(opts.entryPoint ?? process.argv[1] ?? "interactive");
     this.backend = opts.backend;
     this.hotbedUrl = opts.hotbedUrl;
 
@@ -1517,9 +1453,16 @@ export class Cluster<TNodeName extends string = string> {
     }
   }
 
-  /** Returns a `NodeHandle` for `name`. */
-  node<TName extends TNodeName = TNodeName>(name: TName): NodeHandle<TName> {
-    return new NodeHandle(this as unknown as Cluster<TName>, name);
+  /** Omit the name for a one-node cluster, including a restored snapshot. */
+  node(): NodeHandle<TNodeName>;
+  node<TName extends TNodeName>(name: TName): NodeHandle<TName>;
+  node<TName extends TNodeName = TNodeName>(name?: TName): NodeHandle<TName> {
+    const selected =
+      name ?? (this.nodesList.length === 1 ? this.nodesList[0].name : this.restoredSoleNode);
+    if (typeof selected !== "string" || !selected) {
+      throw new ClusterError("specify a node name unless the cluster has exactly one node");
+    }
+    return new NodeHandle(this as unknown as Cluster<TName>, selected as TName);
   }
 
   /** Updates network defaults before `start()` (useful after `loadCompose()`). */
@@ -2044,6 +1987,7 @@ export class Cluster<TNodeName extends string = string> {
       throw new ClusterError("add at least one node before calling start()");
     }
     const params: Record<string, unknown> = {
+      entry_point: this.entryPoint,
       name: this.name,
       mem_mib: this.memMib,
       cores: this.cores,
@@ -2079,8 +2023,15 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   /** Boots all configured VMs and begins deterministic recording. */
-  async start(): Promise<ClusterStartResult> {
+  async start(
+    opts: { snapshotCacheKey?: string; clearSnapshotCache?: boolean } = {},
+  ): Promise<ClusterStartResult> {
     const params = this.buildStartParams();
+    if (opts.clearSnapshotCache && !opts.snapshotCacheKey) {
+      throw new RangeError("clearSnapshotCache requires snapshotCacheKey");
+    }
+    if (opts.snapshotCacheKey !== undefined) params.snapshot_cache_key = opts.snapshotCacheKey;
+    if (opts.clearSnapshotCache) params.clear_snapshot_cache = true;
     const res = await this.grpc.invokeJson<ClusterStartResult>("Start", {
       params_json: JSON.stringify(params),
     });
@@ -2095,9 +2046,8 @@ export class Cluster<TNodeName extends string = string> {
    * and expanding any guest `POST http://falsim/fork` calls (including nested
    * forks) into parallel CoW child clusters across host CPU cores.
    *
-   * May be called either before `start()` (enabling opt-in disk cache hits via
-   * `cacheDir` + `cacheKey` that skip booting the root cluster completely) or
-   * on an already-started cluster.
+   * Pass `cacheKey` before `start()` to reuse the entry point's cached root
+   * snapshot and skip booting the cluster on a hit.
    */
   async runForkTree<TBranch = unknown>(
     opts: RunForkTreeOptions = {},
@@ -2106,7 +2056,6 @@ export class Cluster<TNodeName extends string = string> {
       const effectiveBackend = resolveBackend(this.backend);
       if (effectiveBackend === "hotbed") {
         if (
-          opts.cacheDir !== undefined ||
           opts.cacheKey !== undefined ||
           opts.branchesOverride !== undefined ||
           opts.maxWorkers !== undefined ||
@@ -2136,9 +2085,6 @@ export class Cluster<TNodeName extends string = string> {
     const req: Record<string, unknown> = {};
     if (!this.started) {
       req.start_params_json = JSON.stringify(this.buildStartParams());
-    }
-    if (opts.cacheDir !== undefined) {
-      req.cache_dir = this.hostPath(opts.cacheDir);
     }
     if (opts.cacheKey !== undefined) {
       req.cache_key = opts.cacheKey;
@@ -3246,7 +3192,6 @@ export class Cluster<TNodeName extends string = string> {
       keyframes?: boolean;
       echo?: boolean;
       wallTimeoutMs?: number;
-      forkCacheDir?: PathInput;
       forkCacheKey?: string;
       forkWorkers?: number;
       backend?: string;
@@ -3264,13 +3209,9 @@ export class Cluster<TNodeName extends string = string> {
   ): Promise<ClusterRunResult> {
     const effectiveBackend = resolveBackend(opts.backend ?? this.backend);
     if (effectiveBackend === "hotbed") {
-      if (
-        opts.forkCacheDir !== undefined ||
-        opts.forkCacheKey !== undefined ||
-        opts.forkWorkers !== undefined
-      ) {
+      if (opts.forkCacheKey !== undefined || opts.forkWorkers !== undefined) {
         throw new ClusterError(
-          "forkCacheDir, forkCacheKey, and forkWorkers are not yet supported with backend='hotbed'; use backend='local'",
+          "forkCacheKey and forkWorkers are not yet supported with backend='hotbed'; use backend='local'",
         );
       }
       const specDict: ClusterSpecFile =
@@ -3330,7 +3271,6 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.buggify !== undefined) req.buggify = Boolean(opts.buggify);
     if (opts.keyframes !== undefined) req.keyframes = Boolean(opts.keyframes);
     if (opts.wallTimeoutMs !== undefined) req.wall_timeout_ms = Math.trunc(opts.wallTimeoutMs);
-    if (opts.forkCacheDir !== undefined) req.fork_cache_dir = this.hostPath(opts.forkCacheDir);
     if (opts.forkCacheKey !== undefined) req.fork_cache_key = opts.forkCacheKey;
     if (opts.forkWorkers !== undefined) req.fork_workers = Math.trunc(opts.forkWorkers);
     const res = await this.grpc.invokeJson<ClusterRunResult>("RunSpec", req);
@@ -3453,11 +3393,32 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   /** Captures an in-session snapshot and returns a typed `SnapshotHandle`. */
-  async snapshot(name?: string): Promise<SnapshotHandle<TNodeName>> {
+  async snapshot(
+    name?: string,
+    opts: { cacheKey?: string; persist?: boolean } = {},
+  ): Promise<SnapshotHandle<TNodeName>> {
     const req: Record<string, unknown> = {};
     if (name !== undefined) req.name = name;
-    const resp = await this.grpc.invoke<Record<string, unknown>>("Snapshot", req);
-    return new SnapshotHandle(this, String(resp.snapshot ?? name ?? ""));
+    if (opts.cacheKey !== undefined) req.cache_key = opts.cacheKey;
+    if (opts.persist !== undefined) req.persist = opts.persist;
+    const resp = await this.grpc.invoke<{ snapshot: string; tree_snapshot_id?: string }>(
+      "Snapshot",
+      req,
+    );
+    if ((opts.cacheKey !== undefined || opts.persist) && !resp.tree_snapshot_id) {
+      throw new ClusterError("server did not persist the requested snapshot");
+    }
+    return new SnapshotHandle(this, resp.snapshot ?? name ?? "", resp.tree_snapshot_id);
+  }
+
+  /** Publish a named in-session snapshot without creating an export file. */
+  async persistSnapshot(name: string): Promise<TreeSnapshot> {
+    const resp = await this.grpc.invoke<{ tree_snapshot_id?: string }>("SaveSnapshot", {
+      persist: true,
+      name,
+    });
+    if (!resp.tree_snapshot_id) throw new ClusterError("server did not return a snapshot ID");
+    return { entryPoint: this.entryPoint, treeSnapshotId: resp.tree_snapshot_id };
   }
 
   async saveSnapshot(outPath: PathInput, opts: { name?: string } = {}): Promise<string> {
@@ -3468,8 +3429,9 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   static async fromSnapshot<TName extends string = string>(
-    snapPath: PathInput,
+    snapPath: PathInput | TreeSnapshot,
     opts: {
+      entryPoint?: PathInput;
       name?: string;
       keyframes?: boolean;
       echo?: boolean;
@@ -3481,7 +3443,9 @@ export class Cluster<TNodeName extends string = string> {
       dedicated?: boolean;
     } = {},
   ): Promise<Cluster<TName>> {
+    const tree = typeof snapPath === "object" && "treeSnapshotId" in snapPath;
     const c = new Cluster<TName>({
+      entryPoint: tree ? snapPath.entryPoint : opts.entryPoint,
       name: opts.name ?? "snapshot-branch",
       keyframes: opts.keyframes,
       echo: opts.echo,
@@ -3493,13 +3457,15 @@ export class Cluster<TNodeName extends string = string> {
       dedicated: opts.dedicated,
     });
     const req: Record<string, unknown> = {
-      path: c.hostPath(snapPath),
+      entry_point: c.entryPoint,
+      ...(tree ? { tree_snapshot_id: snapPath.treeSnapshotId } : { path: c.hostPath(snapPath) }),
       echo: Boolean(opts.echo ?? false),
     };
     if (opts.name !== undefined) req.name = opts.name;
     if (opts.keyframes !== undefined) req.keyframes = Boolean(opts.keyframes);
     try {
-      await c.grpc.invoke("StartFromSnapshot", req);
+      const restored = await c.grpc.invokeJson<ClusterStartResult>("StartFromSnapshot", req);
+      if (restored.nodes?.length === 1) c.restoredSoleNode = restored.nodes[0].name;
     } catch (err) {
       await c.grpc.close();
       throw err;
@@ -3511,10 +3477,11 @@ export class Cluster<TNodeName extends string = string> {
   }
 
   static async fanOut<TItem, TResult, TName extends string = string>(
-    snapshotPath: PathInput,
+    snapshotPath: PathInput | TreeSnapshot,
     items: readonly TItem[],
     workerFn: (cluster: Cluster<TName>, item: TItem) => Promise<TResult>,
     opts: {
+      entryPoint?: PathInput;
       maxWorkers?: number;
       namePrefix?: string;
       keyframes?: boolean;
@@ -3562,6 +3529,7 @@ export class Cluster<TNodeName extends string = string> {
         let c: Cluster<TName>;
         try {
           c = await Cluster.fromSnapshot<TName>(snapshotPath, {
+            entryPoint: opts.entryPoint,
             name: `${prefix}-${String(item)}`,
             keyframes: opts.keyframes,
             echo: opts.echo,
@@ -3786,7 +3754,9 @@ export class Cluster<TNodeName extends string = string> {
     }
     if (opts.specPath !== undefined) {
       params.spec_path = this.hostPath(opts.specPath);
+      params.entry_point = params.spec_path;
     } else {
+      params.entry_point = this.entryPoint;
       if (this.nodesList.length === 0) {
         throw new ClusterError(
           "explore() requires either specPath or nodes registered via addNode()",

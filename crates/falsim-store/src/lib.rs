@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 
-pub const STORE_VERSION: u32 = 2;
+pub const STORE_VERSION: u32 = 4;
 pub const DATABASE: &str = "falsim.sqlite";
 pub const CHUNKS: &str = "chunks";
 pub type Hash = [u8; 32];
@@ -254,14 +254,6 @@ pub struct Stats {
 }
 
 impl Store {
-    /// Rebase a session's cached readers after an atomic directory rename.
-    /// File descriptors and the directory lease still refer to the same inodes.
-    pub fn relocate_cluster(&mut self, dir: &Path) {
-        self.layout.dir = dir.join(CHUNKS);
-        self.layout.packs = self.layout.dir.clone();
-        self.layout.db = dir.join(DATABASE);
-    }
-
     pub fn path(&self) -> &Path {
         &self.layout.dir
     }

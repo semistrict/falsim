@@ -3,10 +3,12 @@ Cluster.remove() over `falsim cluster serve`.
 """
 
 import asyncio
+from contextlib import closing
 from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -19,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def _find_falsim_bin() -> str | None:
     env = os.environ.get("FALSIM_BIN")
     if env and os.path.isfile(env):
-        return env
+        return os.path.abspath(env)
     repo_root = Path(__file__).resolve().parents[3]
     for rel in ("target/debug/falsim", "target/release/falsim"):
         candidate = repo_root / rel
@@ -170,7 +172,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory(prefix="falsim-sdk-prune-") as tmp:
-                clusters_dir = Path(tmp) / "clusters"
+                clusters_dir = Path(tmp) / ".falsim"
                 clusters_dir.mkdir(parents=True, exist_ok=True)
                 now = int(time.time())
 
@@ -178,7 +180,26 @@ class ClusterPruneSdkTest(unittest.TestCase):
                     cdir = clusters_dir / cid
                     cdir.mkdir(parents=True, exist_ok=True)
                     manifest = _minimal_cluster_manifest(cid, name, created, verdict, version)
-                    (cdir / "cluster.json").write_text(json.dumps(manifest))
+                    crates = Path(__file__).resolve().parents[3] / "crates"
+                    scripts = [
+                        script
+                        for package in ("falsim-core", "falsim-store")
+                        for script in (crates / package / "migrations").glob("*/up.sql")
+                    ]
+                    with closing(sqlite3.connect(cdir / "falsim.sqlite")) as db, db:
+                        db.execute(
+                            "CREATE TABLE __diesel_schema_migrations (version TEXT PRIMARY KEY, run_on TEXT DEFAULT CURRENT_TIMESTAMP)"
+                        )
+                        for script in sorted(scripts, key=lambda s: s.parent.name):
+                            db.executescript(script.read_text())
+                            db.execute(
+                                "INSERT INTO __diesel_schema_migrations(version) VALUES (?)",
+                                (script.parent.name.split("_")[0],),
+                            )
+                        db.execute(
+                            "INSERT INTO session(id, kind, cluster_id, manifest_json) VALUES (1, 'cluster', ?, ?)",
+                            (cid, json.dumps(manifest)),
+                        )
                     return cdir
 
                 # Valid clusters.
@@ -191,7 +212,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                     verdict={"state": "failed", "reasons": ["boom"]},
                 )
 
-                # Invalid clusters: missing manifest, legacy v2 .ckf.
+                # Check incomplete stores and keyframe format boundaries.
                 no_manifest = clusters_dir / "2000000000000001"
                 no_manifest.mkdir(parents=True, exist_ok=True)
                 (no_manifest / "network.bin").write_bytes(b"partial")
@@ -199,25 +220,23 @@ class ClusterPruneSdkTest(unittest.TestCase):
                 no_manifest_for_rm = clusters_dir / "2000000000000009"
                 no_manifest_for_rm.mkdir(parents=True, exist_ok=True)
 
-                legacy_v2 = write_cluster("2000000000000002", "legacy", now - 20 * 86_400)
-                kf_dir = legacy_v2 / "keyframes"
-                kf_dir.mkdir(parents=True, exist_ok=True)
-                (kf_dir / "0000000000000001.ckf").write_bytes(
-                    b"flckeyf\x00" + struct.pack("<I", 2) + b"\x00" * 8
-                )
+                def insert_keyframe(cdir: Path, version: int) -> None:
+                    payload = b"flckeyf\x00" + struct.pack("<I", version) + b"\x00" * 8
+                    with closing(sqlite3.connect(cdir / "falsim.sqlite")) as db, db:
+                        db.execute(
+                            "INSERT INTO snapshots(kind, cluster_ns, cluster_step, payload) VALUES ('keyframe', 100, 1, ?)",
+                            (payload,),
+                        )
 
-                # Newer format v99 cluster (must be protected from --invalid).
+                legacy_v2 = write_cluster("2000000000000002", "legacy", now - 20 * 86_400)
+                insert_keyframe(legacy_v2, 2)
                 newer_v99 = write_cluster("3000000000000001", "future", now - 30)
-                kf99 = newer_v99 / "keyframes"
-                kf99.mkdir(parents=True, exist_ok=True)
-                (kf99 / "0000000000000001.ckf").write_bytes(
-                    b"flckeyf\x00" + struct.pack("<I", 99) + b"\x00" * 8
-                )
+                insert_keyframe(newer_v99, 99)
 
                 prev_home = os.environ.get("FALSIM_HOME")
                 prev_kernel = os.environ.get("FALSIM_KERNEL")
                 prev_initrd = os.environ.get("FALSIM_INITRD")
-                os.environ["FALSIM_HOME"] = tmp
+                os.environ["FALSIM_HOME"] = str(Path(tmp) / "oci")
                 if not prev_kernel:
                     dummy_kernel = Path(tmp) / "dummy-kernel"
                     dummy_kernel.write_bytes(b"")
@@ -226,8 +245,10 @@ class ClusterPruneSdkTest(unittest.TestCase):
                     dummy_initrd = Path(tmp) / "dummy-initrd"
                     dummy_initrd.write_bytes(b"")
                     os.environ["FALSIM_INITRD"] = str(dummy_initrd)
+                prev_cwd = os.getcwd()
                 try:
-                    c = Cluster("sdk-prune-test", falsim_bin=falsim_bin)
+                    os.chdir(tmp)
+                    c = Cluster("sdk-prune-test", falsim_bin=falsim_bin, dedicated=True)
                     async with c:
                         # 1. Remove an unreadable (manifest-less) cluster directly by prefix.
                         removed_ids = await c.remove("2000000000000009")
@@ -276,6 +297,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                         self.assertFalse(fail_run.exists())
                         self.assertTrue(keep_new.exists())
                 finally:
+                    os.chdir(prev_cwd)
                     for key, prev in (
                         ("FALSIM_HOME", prev_home),
                         ("FALSIM_KERNEL", prev_kernel),

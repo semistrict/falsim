@@ -22,7 +22,6 @@ export const Route = createFileRoute("/api/artifact")({
           paths.uiExportsDir,
           paths.uiCampaignsDir,
           paths.uiSpecsDir,
-          path.join(paths.falsimHome, "clusters"),
         ];
 
         if (!isPathWithin(resolved, allowed)) {

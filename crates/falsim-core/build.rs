@@ -16,6 +16,8 @@ const VERSION_ENV: &str = "FALSIM_VERSION";
 const COMMIT_DIGITS: &str = "12";
 
 fn main() {
+    println!("cargo:rerun-if-changed=migrations");
+    println!("cargo:rerun-if-changed=oci_migrations");
     println!("cargo:rerun-if-env-changed={COMMIT_ENV}");
 
     // A checkout's commit moves with HEAD, which jj moves on every commit

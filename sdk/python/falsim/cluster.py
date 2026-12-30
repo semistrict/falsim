@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import sys
 from typing import (
     Any,
     Awaitable,
@@ -306,7 +307,7 @@ def _resolve_local_cluster_selector(selector: str, is_local: bool) -> str:
     containing '/' such as 'nightly/network')."""
     if not is_local or not selector or os.path.isabs(selector):
         return selector
-    if os.path.isfile(os.path.join(selector, "cluster.json")):
+    if os.path.isfile(os.path.join(selector, "falsim.sqlite")):
         return _prefix_cwd(selector)
     return selector
 
@@ -453,6 +454,7 @@ class Cluster:
         self,
         name: str = "cluster",
         *,
+        entry_point: Optional[Union[str, os.PathLike[str]]] = None,
         subnet: str = "10.0.0.0/24",
         latency_ms: Optional[int] = 1,
         latency_us: Optional[int] = None,
@@ -560,11 +562,14 @@ class Cluster:
             strict_server_options=explicit_server_opts,
         )
 
+        script = getattr(sys.modules.get("__main__"), "__file__", None)
+        self.entry_point = self._host_path(entry_point or script or "interactive")
         self._backend = backend
         self._hotbed_url = hotbed_url
         self._corpus_in: Optional[str] = None
         self._corpus_out: Optional[str] = None
         self._nodes: List[Dict[str, Any]] = []
+        self._restored_sole_node: Optional[str] = None
         self._links: List[Dict[str, Any]] = []
         self._started = False
         self._finished = False
@@ -827,8 +832,12 @@ class Cluster:
                 entry["drop_ppm"] = drop_ppm
             self._links.append(entry)
 
-    def node(self, name: str) -> NodeHandle:
-        """Returns a :class:`NodeHandle` for ``name`` (useful after :meth:`from_snapshot`)."""
+    def node(self, name: Optional[str] = None) -> NodeHandle:
+        """Omit the name for a one-node cluster, including a restored snapshot."""
+        if name is None:
+            name = self._nodes[0]["name"] if len(self._nodes) == 1 else self._restored_sole_node
+        if not name:
+            raise ClusterError("specify a node name unless the cluster has exactly one node")
         return NodeHandle(self, name)
 
     def to_spec(
@@ -1059,6 +1068,7 @@ class Cluster:
         if not self._nodes:
             raise ClusterError("add at least one node before calling start()")
         params: Dict[str, Any] = {
+            "entry_point": self.entry_point,
             "name": self.name,
             "mem_mib": self._mem_mib,
             "cores": self._cores,
@@ -1101,9 +1111,20 @@ class Cluster:
             params["wall_timeout_ms"] = self._wall_timeout_ms
         return params
 
-    async def start(self) -> Dict[str, Any]:
-        """Boots all configured VMs and begins deterministic recording."""
+    async def start(
+        self,
+        *,
+        snapshot_cache_key: Optional[str] = None,
+        clear_snapshot_cache: bool = False,
+    ) -> Dict[str, Any]:
+        """Resume a cached snapshot or boot the VMs. A hit sets cache_hit."""
         params = self._build_start_params()
+        if clear_snapshot_cache and not snapshot_cache_key:
+            raise ValueError("clear_snapshot_cache requires snapshot_cache_key")
+        if snapshot_cache_key is not None:
+            params["snapshot_cache_key"] = snapshot_cache_key
+        if clear_snapshot_cache:
+            params["clear_snapshot_cache"] = True
         resp = await self._grpc.invoke(
             lambda s: s.Start(cluster_pb2.StartRequest(params_json=json.dumps(params)))
         )
@@ -1115,7 +1136,6 @@ class Cluster:
     async def run_fork_tree(
         self,
         *,
-        cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
         cache_key: Optional[str] = None,
         branches_override: Optional[Sequence[Any]] = None,
         max_workers: Optional[int] = None,
@@ -1131,8 +1151,7 @@ class Cluster:
             effective_backend = resolve_backend(getattr(self, "_backend", None))
             if effective_backend == "hotbed":
                 if (
-                    cache_dir is not None
-                    or cache_key is not None
+                    cache_key is not None
                     or branches_override is not None
                     or max_workers is not None
                     or max_depth is not None
@@ -1162,8 +1181,6 @@ class Cluster:
         req = cluster_pb2.RunForkTreeRequest()
         if not self._started:
             req.start_params_json = json.dumps(self._build_start_params())
-        if cache_dir is not None:
-            req.cache_dir = self._host_path(cache_dir)
         if cache_key is not None:
             req.cache_key = cache_key
         if branches_override is not None:
@@ -2322,7 +2339,6 @@ class Cluster:
         keyframes: Optional[bool] = None,
         echo: bool = False,
         wall_timeout_ms: Optional[int] = None,
-        fork_cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
         fork_cache_key: Optional[str] = None,
         fork_workers: Optional[int] = None,
         backend: Optional[str] = None,
@@ -2341,13 +2357,9 @@ class Cluster:
             backend if backend is not None else getattr(self, "_backend", None)
         )
         if effective_backend == "hotbed":
-            if (
-                fork_cache_dir is not None
-                or fork_cache_key is not None
-                or fork_workers is not None
-            ):
+            if fork_cache_key is not None or fork_workers is not None:
                 raise ClusterError(
-                    "fork_cache_dir, fork_cache_key, and fork_workers are not yet "
+                    "fork_cache_key and fork_workers are not yet "
                     "supported with backend='hotbed'; use backend='local'"
                 )
             if path is not None:
@@ -2425,8 +2437,6 @@ class Cluster:
             req.keyframes = bool(keyframes)
         if wall_timeout_ms is not None:
             req.wall_timeout_ms = int(wall_timeout_ms)
-        if fork_cache_dir is not None:
-            req.fork_cache_dir = self._host_path(fork_cache_dir)
         if fork_cache_key is not None:
             req.fork_cache_key = fork_cache_key
         if fork_workers is not None:
@@ -2841,12 +2851,33 @@ class Cluster:
         resp = await self._grpc.invoke(lambda s: s.Fork(req))
         return json.loads(resp.json)
 
-    async def snapshot(self, name: Optional[str] = None) -> str:
+    async def snapshot(
+        self,
+        name: Optional[str] = None,
+        *,
+        cache_key: Optional[str] = None,
+        persist: bool = False,
+    ) -> str:
+        """Capture a live snapshot. With persist=True return the immutable store ID."""
         req = cluster_pb2.SnapshotRequest()
         if name is not None:
             req.name = name
+        if cache_key is not None:
+            req.cache_key = cache_key
+        if persist:
+            req.persist = True
         resp = await self._grpc.invoke(lambda s: s.Snapshot(req))
-        return str(resp.snapshot)
+        if (persist or cache_key is not None) and not resp.tree_snapshot_id:
+            raise ClusterError("server did not persist the requested snapshot")
+        return str(resp.tree_snapshot_id if persist else resp.snapshot)
+
+    async def persist_snapshot(self, name: str) -> str:
+        """Publish an existing named snapshot and return its immutable store ID."""
+        req = cluster_pb2.SaveSnapshotRequest(name=name, persist=True)
+        resp = await self._grpc.invoke(lambda s: s.SaveSnapshot(req))
+        if not resp.tree_snapshot_id:
+            raise ClusterError("server did not return a snapshot ID")
+        return str(resp.tree_snapshot_id)
 
     async def save_snapshot(
         self, path: Union[str, os.PathLike[str]], name: Optional[str] = None
@@ -2860,8 +2891,10 @@ class Cluster:
     @classmethod
     async def from_snapshot(
         cls,
-        path: Union[str, os.PathLike[str]],
+        path: Optional[Union[str, os.PathLike[str]]] = None,
         *,
+        tree_snapshot_id: Optional[str] = None,
+        entry_point: Optional[Union[str, os.PathLike[str]]] = None,
         name: Optional[str] = None,
         keyframes: Optional[bool] = None,
         echo: bool = False,
@@ -2872,7 +2905,10 @@ class Cluster:
         socket_path: Optional[str] = None,
         dedicated: bool = False,
     ) -> "Cluster":
+        if (path is None) == (tree_snapshot_id is None):
+            raise ValueError("provide exactly one of path and tree_snapshot_id")
         c = cls(
+            entry_point=entry_point,
             name=name or "snapshot-branch",
             keyframes=keyframes,
             echo=echo,
@@ -2884,14 +2920,21 @@ class Cluster:
             dedicated=dedicated,
         )
         req = cluster_pb2.StartFromSnapshotRequest(
-            path=c._host_path(path), echo=bool(echo)
+            entry_point=c.entry_point, echo=bool(echo)
         )
+        if path is not None:
+            req.path = c._host_path(path)
+        elif tree_snapshot_id is not None:
+            req.tree_snapshot_id = tree_snapshot_id
         if name is not None:
             req.name = name
         if keyframes is not None:
             req.keyframes = bool(keyframes)
         try:
-            await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
+            response = await c._grpc.invoke(lambda s: s.StartFromSnapshot(req))
+            nodes = json.loads(response.json).get("nodes", [])
+            if len(nodes) == 1:
+                c._restored_sole_node = nodes[0]["name"]
         except BaseException:
             await c._grpc.close()
             raise
@@ -2903,12 +2946,14 @@ class Cluster:
     @classmethod
     async def fan_out(
         cls,
-        snapshot_path: Union[str, os.PathLike[str]],
+        snapshot_path: Optional[Union[str, os.PathLike[str]]],
         items: Sequence[T],
         worker_fn: Callable[["Cluster", T], Awaitable[R]],
         *,
         max_workers: Optional[int] = None,
         name_prefix: str = "branch",
+        entry_point: Optional[Union[str, os.PathLike[str]]] = None,
+        tree_snapshot_id: Optional[str] = None,
         keyframes: Optional[bool] = None,
         echo: bool = False,
         clock: Optional[str] = None,
@@ -2934,6 +2979,8 @@ class Cluster:
             async with sem:
                 c = await cls.from_snapshot(
                     snapshot_path,
+                    entry_point=entry_point,
+                    tree_snapshot_id=tree_snapshot_id,
                     name=f"{name_prefix}-{item}",
                     keyframes=keyframes,
                     echo=echo,
@@ -3237,7 +3284,9 @@ class Cluster:
             params["max_failure_groups"] = int(max_failure_groups)
         if spec_path is not None:
             params["spec_path"] = self._host_path(spec_path)
+            params["entry_point"] = params["spec_path"]
         else:
+            params["entry_point"] = self.entry_point
             if not self._nodes:
                 raise ClusterError(
                     "explore() requires either spec_path or nodes registered via add_node()"

@@ -6,7 +6,7 @@
 //! keyframe at or before it and runs forward from there, so no seek costs
 //! much more than one interval.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -434,9 +434,30 @@ struct Layer {
 #[derive(Debug)]
 pub struct Layers {
     layers: Vec<Layer>,
+    node_frames: Option<BTreeMap<u64, Keyframe>>,
 }
 
 impl Layers {
+    /// A node's view of the cluster checkpoint chain, indexed by guest step.
+    /// Keep the full cluster chain authoritative across guest reboots.
+    pub(crate) fn for_node(run: &crate::cluster::ClusterRun, node: usize) -> Result<Self> {
+        let mut node_frames = BTreeMap::new();
+        for mut frame in crate::cluster::load_cluster_keyframes(&run.dir, &run.manifest)? {
+            let node = frame.nodes.get_mut(node).context("no such node in cluster keyframe")?;
+            if let Some(mut kf) = node.keyframe.take() {
+                kf.step = kf.step.checked_add(node.step_base).context("guest keyframe step overflow")?;
+                if let Some(parent) = &mut kf.parent {
+                    *parent = parent.checked_add(node.step_base).context("guest parent step overflow")?;
+                }
+                node_frames.insert(kf.step, kf);
+            }
+        }
+        Ok(Self {
+            layers: vec![Layer { dir: run.dir.clone(), through: u64::MAX }],
+            node_frames: Some(node_frames),
+        })
+    }
+
     /// The layers of the run in `run_dir`, whose manifest names `shared`.
     pub fn open(run_dir: &Path, shared: Option<&Shared>) -> Result<Layers> {
         let mut layers = vec![Layer {
@@ -473,11 +494,14 @@ impl Layers {
             layers.push(Layer { dir, through });
             next = sharing.shared_keyframes;
         }
-        Ok(Layers { layers })
+        Ok(Layers { layers, node_frames: None })
     }
 
     /// The steps the run has keyframes at, its own and shared, in order.
     pub fn steps(&self) -> Vec<u64> {
+        if let Some(frames) = &self.node_frames {
+            return frames.keys().copied().collect();
+        }
         let mut steps: Vec<u64> = self
             .layers
             .iter()
@@ -543,6 +567,12 @@ impl Layers {
     /// is a delta from it, as the keyframe a fork takes where it parts may
     /// be, so a look inside any of the runs adds none.
     pub fn recording(&self, mut visit: impl FnMut(&Keyframe)) -> Result<Vec<u64>> {
+        if let Some(frames) = &self.node_frames {
+            for frame in frames.values() {
+                visit(frame);
+            }
+            return Ok(self.steps());
+        }
         // The keyframes the recordings took, and the one at each step
         // where two of the runs part.
         let mut seeds = BTreeSet::new();
@@ -584,6 +614,9 @@ impl Layers {
     }
 
     pub fn load(&self, step: u64) -> Result<Keyframe> {
+        if let Some(frames) = &self.node_frames {
+            return frames.get(&step).cloned().with_context(|| format!("no keyframe at step {step}"));
+        }
         let p = self.path(step).with_context(|| {
             format!(
                 "run {} has no keyframe at step {step}",

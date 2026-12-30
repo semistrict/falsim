@@ -39,7 +39,6 @@ pub mod pmu;
 pub mod progress;
 pub mod prune;
 pub mod run;
-mod run_index;
 pub mod scorecard;
 pub mod session_db;
 #[cfg(test)]

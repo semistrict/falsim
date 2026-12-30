@@ -1,0 +1,10 @@
+[package]
+name = "falsim-protobuf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+tonic-prost-build = "0.14"

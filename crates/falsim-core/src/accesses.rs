@@ -729,7 +729,7 @@ impl<'a> Window<'a> {
         machine.complete_pending_exit()?;
         let page_table = process_page_table(&machine, search.pid, start)?;
         let checkpoint = machine.checkpoint()?;
-        let pages = StorePages(falsim_store::Store::open(&home.store())?);
+        let pages = StorePages(falsim_store::Store::open(&run.store_path(home))?);
         Ok(Window {
             search,
             machine,

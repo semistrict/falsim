@@ -16,8 +16,8 @@ use anyhow::{Context, Result, bail};
 use falsim_init::{Job, JobFile, NetConfig, Output, Root, Sandbox};
 use falsim_store::Store;
 use falsim_trace::cluster::{
-    CLUSTER_MANIFEST_VERSION, ClusterManifest, ClusterNodeManifest, ClusterNodeResult,
-    ClusterParent, ClusterRunOutcome, ClusterSpecFile, ClusterVerdict,
+    CLUSTER_MANIFEST_VERSION, ClusterManifest, ClusterNodeManifest, ClusterParent, ClusterSpecFile,
+    ClusterVerdict,
 };
 use falsim_trace::ending::ExitStatus;
 use falsim_trace::manifest::{MANIFEST_VERSION, Manifest, RunId, RunOutcome, Source, Spec};
@@ -39,7 +39,6 @@ use falsim_vmm::{
 };
 
 use crate::home::{Guest, Home};
-use crate::keyframes::StorePages;
 use crate::run::{
     BASE_CMDLINE, CompareMachine, DEFAULT_CORES, DEFAULT_QUANTUM, Keyframes, Run, SpecExt,
     default_epoch,
@@ -787,7 +786,7 @@ pub struct PulledImageInfo {
 }
 
 /// Pre-pulls and caches every OCI `image` (and builds every `build` Dockerfile)
-/// referenced in `spec_file` into `$FALSIM_HOME/images/oci-*.erofs`.
+/// referenced in `spec_file` into `$FALSIM_HOME/blobs/sha256/`.
 pub fn pull_cluster_images(
     home: &Home,
     spec_file: &ClusterSpecFile,
@@ -1781,6 +1780,16 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
         runs_by_id.insert(m.id.as_str().to_string(), m);
     }
 
+    if db.session_kind()? == "fork_tree" {
+        for saved in db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)? {
+            let snapshot = crate::cluster_session::decode_tree_snapshot(dir, saved.snap_id)?;
+            images.extend(validate_manifest_and_collect_images(&snapshot.manifest)?);
+            runs_by_id.insert(
+                crate::session_db::snap_stream_id(saved.snap_id),
+                snapshot.manifest,
+            );
+        }
+    }
     let rows = db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
     let mut grouped: BTreeMap<Option<String>, Vec<DecodedKeyframeFile>> = BTreeMap::new();
     for row in &rows {
@@ -1842,14 +1851,15 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
             }
         }
     }
+    let (warm_hashes, warm_images) = crate::explore::scan_warm_roots(dir)?;
+    local_hashes.extend(warm_hashes);
+    images.extend(warm_images);
     local_hashes.extend(db.blob_chunk_hashes()?);
     crate::session_db::verify_pages_present_in_chunks_dir(
         &local_hashes,
         &crate::session_db::cluster_chunks_dir(dir),
     )?;
-    // Cluster RAM/disk pages live in the cluster's own local `chunks/` store,
-    // never in global `home.store()`, so return an empty global page hash list.
-    Ok((Vec::new(), images))
+    Ok((local_hashes, images))
 }
 
 fn validate_manifest_node_root_fields(
@@ -2865,6 +2875,7 @@ pub fn prepare_cluster(
                 n.name
             );
         }
+        let mut oci_digest = None;
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
         let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
@@ -2893,6 +2904,7 @@ pub fn prepare_cluster(
                 oci_cache.insert(cache_key, r.clone());
                 r
             };
+            oci_digest = Some(resolved.digest);
             oci_config = Some(resolved.config);
             (
                 Some(resolved.image_path),
@@ -3084,6 +3096,8 @@ pub fn prepare_cluster(
         let has_raw_unmounted_disk =
             (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() == Some("");
         node_manifests.push(ClusterNodeManifest {
+            oci_digest,
+            command: None,
             name: n.name.clone(),
             ip: resolved_ips[idx].clone(),
             mac,
@@ -3200,6 +3214,9 @@ pub(crate) fn compute_cluster_id(
 ) -> RunId {
     let mut hasher = blake3::Hasher::new();
     for n in nodes {
+        if n.command.is_some() {
+            hasher.update(b"command-v1");
+        }
         hasher.update(n.name.as_bytes());
         hasher.update(n.ip.as_bytes());
         hasher.update(&n.mac);
@@ -3314,7 +3331,8 @@ fn node_machine_config(
     sched_fuzz_ppm: u32,
 ) -> Result<falsim_vmm::Config> {
     let mut cfg = n.spec.config()?;
-    cfg.net = Some(NetDeviceConfig { mac: n.mac });
+    cfg.net =
+        (n.command.is_none() || n.spec.job.net.is_some()).then_some(NetDeviceConfig { mac: n.mac });
     cfg.fb = n.display.then(|| FramebufferConfig {
         width: n.display_width.unwrap_or(falsim_vmm::pv::FB_DEFAULT_WIDTH),
         height: n.display_height.unwrap_or(falsim_vmm::pv::FB_DEFAULT_HEIGHT),
@@ -3441,14 +3459,14 @@ fn parse_extra_host_entry(node: &str, raw_host: &str) -> Result<(String, String)
     Ok((host.to_string(), ip_trimmed.to_string()))
 }
 
-/// Maximum buffered bytes without a newline in [`ClusterRecorder`] live echo
+/// Maximum buffered bytes without a newline in live echo
 /// before forcing a flush (keeps `\r` progress bars live and bounds RAM).
 const ECHO_LINE_LIMIT: usize = 16 * 1024;
 
 /// Appends `chunk` to a live-echo line buffer and emits every complete
 /// newline-delimited line in a single O(n) pass. If the trailing partial line
 /// exceeds [`ECHO_LINE_LIMIT`], flushes it immediately so memory stays bounded.
-fn push_echo_chunk(buf: &mut String, chunk: &str, mut emit: impl FnMut(&str)) {
+pub(crate) fn push_echo_chunk(buf: &mut String, chunk: &str, mut emit: impl FnMut(&str)) {
     buf.push_str(chunk);
     let mut start = 0usize;
     while let Some(rel) = buf[start..].find('\n') {
@@ -3466,102 +3484,10 @@ fn push_echo_chunk(buf: &mut String, chunk: &str, mut emit: impl FnMut(&str)) {
 }
 
 /// Flushes any trailing partial line remaining in a live-echo buffer.
-fn flush_echo_buf(buf: &mut String, mut emit: impl FnMut(&str)) {
+pub(crate) fn flush_echo_buf(buf: &mut String, mut emit: impl FnMut(&str)) {
     if !buf.is_empty() {
         emit(buf.trim_end_matches('\r'));
         buf.clear();
-    }
-}
-
-/// Recorder that writes per-node `trace.bin` files and binary `network.bin`.
-struct ClusterRecorder {
-    node_names: Vec<String>,
-    node_records: Vec<Vec<(u64, Vec<u8>)>>,
-    net_events: Vec<NetEvent>,
-    statuses: Vec<Option<i32>>,
-    init_marks: Vec<falsim_trace::InitMarks>,
-    echo: bool,
-    echo_bufs: Vec<[String; 2]>,
-}
-
-impl ClusterRecorder {
-    fn create(node_names: Vec<String>, echo: bool) -> ClusterRecorder {
-        let n = node_names.len();
-        ClusterRecorder {
-            statuses: vec![None; n],
-            init_marks: vec![falsim_trace::InitMarks::default(); n],
-            node_names,
-            node_records: vec![Vec::new(); n],
-            net_events: Vec::new(),
-            echo,
-            echo_bufs: vec![[String::new(), String::new()]; n],
-        }
-    }
-
-    fn flush(mut self) -> FlushedClusterRecording {
-        if self.echo {
-            for (idx, bufs) in self.echo_bufs.iter_mut().enumerate() {
-                let name = &self.node_names[idx];
-                flush_echo_buf(&mut bufs[0], |line| println!("[{name}] {line}"));
-                flush_echo_buf(&mut bufs[1], |line| eprintln!("[{name}] {line}"));
-            }
-        }
-        FlushedClusterRecording {
-            statuses: self.statuses,
-            node_records: self.node_records,
-            net_events: self.net_events,
-        }
-    }
-}
-
-struct FlushedClusterRecording {
-    statuses: Vec<Option<i32>>,
-    node_records: Vec<Vec<(u64, Vec<u8>)>>,
-    net_events: Vec<NetEvent>,
-}
-
-impl ClusterObserver for ClusterRecorder {
-    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        self.node_records[node].push((step, record.to_vec()));
-        let Ok(event) = Event::decode(step, record) else {
-            return;
-        };
-        match &event.kind {
-            EventKind::Output { fd, bytes } if self.echo => {
-                let text = String::from_utf8_lossy(bytes);
-                let name = &self.node_names[node];
-                let slot = usize::from(*fd == 2);
-                let buf = &mut self.echo_bufs[node][slot];
-                let is_stderr = *fd == 2;
-                push_echo_chunk(buf, &text, |line| {
-                    if is_stderr {
-                        eprintln!("[{name}] {line}");
-                    } else {
-                        println!("[{name}] {line}");
-                    }
-                });
-            }
-            EventKind::Mark { .. } => {
-                if let Some(falsim_init::Mark::Exit { status }) =
-                    self.init_marks[node].mark(&event)
-                {
-                    self.statuses[node] = Some(status);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn net_event(&mut self, event: &NetEvent) {
-        if let NetEvent::NodeRestart { node, .. } | NetEvent::NodeReplace { node, .. } = event {
-            if let Some(marks) = self.init_marks.get_mut(*node) {
-                *marks = falsim_trace::InitMarks::default();
-            }
-            if let Some(st) = self.statuses.get_mut(*node) {
-                *st = None;
-            }
-        }
-        self.net_events.push(event.clone());
     }
 }
 
@@ -3577,7 +3503,14 @@ impl ClusterRun {
     pub fn open(dir: &Path) -> Result<ClusterRun> {
         let db_path = crate::session_db::cluster_db_path(dir);
         let mut db = crate::session_db::SessionDb::open_readonly(&db_path)?;
-        let manifest = db.read_cluster_manifest()?;
+        let manifest = if db.session_kind()? == "fork_tree" {
+            match db.list_runs()?.into_iter().next() {
+                Some(manifest) => manifest,
+                None => db.read_cluster_manifest()?,
+            }
+        } else {
+            db.read_cluster_manifest()?
+        };
         Ok(ClusterRun {
             dir: dir.to_path_buf(),
             manifest,
@@ -3600,6 +3533,9 @@ impl ClusterRun {
             }
             if entry.file_type()?.is_dir() {
                 let dir = entry.path();
+                if home.entry_dir().is_some_and(|selected| selected != dir) {
+                    continue;
+                }
                 let db_path = crate::session_db::cluster_db_path(&dir);
                 if let Ok(mut db) = crate::session_db::SessionDb::open_readonly(&db_path)
                     && let Ok(manifests) = db.list_runs()
@@ -3644,6 +3580,9 @@ impl ClusterRun {
             return Ok(matches[0].clone());
         }
         if matches.len() > 1 {
+            if matches.iter().all(|r| r.manifest.id == matches[0].manifest.id) {
+                bail!("cluster {query:?} exists in multiple entry points, select a recording with @N");
+            }
             bail!(
                 "cluster prefix {query:?} matches {} runs; give more digits",
                 matches.len()
@@ -3655,10 +3594,26 @@ impl ClusterRun {
         bail!("no cluster run matching {query:?}")
     }
 
+    /// Omitting the selector is unambiguous only for a single node.
+    fn resolve_node_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+        if !name.is_empty() {
+            return Ok(name);
+        }
+        let [node] = self.manifest.nodes.as_slice() else {
+            bail!(
+                "cluster {} has {} nodes, specify --node",
+                self.manifest.id,
+                self.manifest.nodes.len()
+            );
+        };
+        Ok(&node.name)
+    }
+
     /// Opens one node's standard [`Run`] view backed directly by this cluster's
     /// `falsim.sqlite` database (so `falsim log`, `events`, `ps`, `threads`
     /// read it directly without per-node files on disk).
     pub fn node_run(&self, node_name: &str) -> Result<Run> {
+        let node_name = self.resolve_node_name(node_name)?;
         let Some((idx, nm)) = self
             .manifest
             .nodes
@@ -3680,21 +3635,33 @@ impl ClusterRun {
             .and_then(|o| o.nodes.get(idx).map(|nr| (o.wall_ms, nr)));
         let node_manifest = Manifest {
             version: MANIFEST_VERSION,
-            id: nm.spec.id(),
-            name: format!("{}/{}", self.manifest.name, nm.name),
-            created: self.manifest.created,
-            source: Source::Image {
-                root: nm
-                    .spec
-                    .image
-                    .as_ref()
-                    .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
+            id: self.manifest.id.clone(),
+            name: if self.manifest.nodes.len() == 1 {
+                self.manifest.name.clone()
+            } else {
+                format!("{}/{}", self.manifest.name, nm.name)
             },
+            created: self.manifest.created,
+            source: nm
+                .command
+                .as_ref()
+                .map(|c| c.source.clone())
+                .unwrap_or_else(|| Source::Image {
+                    root: nm
+                        .spec
+                        .image
+                        .as_ref()
+                        .map_or_else(|| "initramfs".into(), |p| p.display().to_string()),
+                }),
             spec: nm.spec.clone(),
-            parent: None,
+            parent: nm.command.as_ref().and_then(|c| c.parent.clone()),
             shared_keyframes: None,
             outcome: node_outcome.map(|(wall_ms, nr)| RunOutcome {
-                stop: TraceStop::PoweredOff,
+                stop: nm
+                    .command
+                    .as_ref()
+                    .and_then(|c| c.stop.clone())
+                    .unwrap_or(TraceStop::PoweredOff),
                 step: nr.steps,
                 virtual_ns: nr.local_ns,
                 status: nr.status,
@@ -3703,8 +3670,8 @@ impl ClusterRun {
             verdict: node_outcome
                 .map(|(_, nr)| nr.verdict.clone())
                 .unwrap_or(Verdict::Unfinished),
-            trace_hash: None,
-            first_difference: None,
+            trace_hash: self.manifest.trace_hash.clone(),
+            first_difference: nm.command.as_ref().and_then(|c| c.first_difference),
             recorded_by: self.manifest.recorded_by.clone(),
         };
         Ok(Run::from_cluster_node(
@@ -4270,203 +4237,29 @@ impl ClusterRun {
         wall_timeout: Option<Duration>,
     ) -> Result<ClusterRun> {
         let _in_use = home.in_use()?;
-        let final_dir = home.clusters().join(prepared.id.as_str());
-        let stage_dir =
-            crate::cluster_session::alloc_cluster_stage_dir(home, prepared.id.as_str())?;
-        struct StageCleanup(Option<PathBuf>);
-        impl Drop for StageCleanup {
-            fn drop(&mut self) {
-                if let Some(d) = self.0.take() {
-                    let _ = fs::remove_dir_all(&d);
-                }
-            }
-        }
-        let mut stage_guard = StageCleanup(Some(stage_dir.clone()));
-
-        let dirty_log = match keyframes {
-            Keyframes::Take | Keyframes::AtExit => DirtyLog::On,
-            Keyframes::Skip => DirtyLog::Off,
-        };
-        let started = Instant::now();
-        let deadline = wall_timeout.map(|d| started + d);
-
-        let mut cluster = Cluster::boot(prepared.cluster_config.clone(), dirty_log)?;
-        let node_names: Vec<String> = prepared
-            .manifest
-            .nodes
-            .iter()
-            .map(|n| n.name.clone())
-            .collect();
-        let mut recorder = ClusterRecorder::create(node_names.clone(), echo);
-
-        let mut store = if keyframes == Keyframes::Take {
-            Some(Store::open(&crate::session_db::cluster_chunks_dir(&stage_dir))?)
-        } else {
-            None
-        };
-        let mut recorded_keyframes: Vec<ClusterKeyframe> = Vec::new();
-        let mut last_ckf_step: Option<u64> = None;
-        let mut node_kf_parents: Vec<Option<u64>> = vec![None; node_names.len()];
-        let mut node_kf_boots: Vec<u32> = vec![1; node_names.len()];
-        let mut next_kf_ns = CLUSTER_KEYFRAME_INTERVAL_NS;
-
-        let outcome = loop {
-            let slice_target = if keyframes == Keyframes::Take {
-                Some(next_kf_ns)
-            } else {
-                None
-            };
-            let out = cluster.run(&mut recorder, slice_target, deadline)?;
-            if out.stop != ClusterStop::Paused {
-                if let Some(st) = store.as_mut()
-                    && last_ckf_step != Some(cluster.cluster_step())
-                {
-                    let mut pages = StorePages(st);
-                    let parents = compute_node_parents(&cluster, &node_kf_parents, &node_kf_boots);
-                    let ckf = cluster.keyframe(&mut pages, last_ckf_step, &parents)?;
-                    recorded_keyframes.push(ckf);
-                }
-                break out;
-            }
-            if let Some(st) = store.as_mut() {
-                if last_ckf_step != Some(cluster.cluster_step()) {
-                    let mut pages = StorePages(st);
-                    let parents = compute_node_parents(&cluster, &node_kf_parents, &node_kf_boots);
-                    let ckf = cluster.keyframe(&mut pages, last_ckf_step, &parents)?;
-                    last_ckf_step = Some(ckf.cluster_step);
-                    for (i, nk) in ckf.nodes.iter().enumerate() {
-                        if let Some(kf) = &nk.keyframe {
-                            node_kf_parents[i] = Some(kf.step);
-                            node_kf_boots[i] = nk.boot_count;
-                        } else {
-                            node_kf_parents[i] = None;
-                        }
-                    }
-                    recorded_keyframes.push(ckf);
-                }
-                next_kf_ns = cluster.cluster_ns().saturating_add(CLUSTER_KEYFRAME_INTERVAL_NS);
-            }
-        };
-        if let Some(st) = store {
-            st.sync()?;
-        }
-
-        let FlushedClusterRecording {
-            statuses,
-            node_records,
-            net_events,
-        } = recorder.flush();
-        let wall_ms = started.elapsed().as_millis() as u64;
-
-        let mut node_results = Vec::with_capacity(node_names.len());
-        let mut failure_reasons = Vec::new();
-        let stop_when = parse_stop_when(Some(&prepared.manifest.stop_when), false)?;
-
-        for (idx, nm) in prepared.manifest.nodes.iter().enumerate() {
-            let trace = Trace::decode(&node_records[idx])?;
-            let no = &outcome.nodes[idx];
-            let status = statuses[idx];
-            let role = parse_role(Some(&nm.role))?;
-
-            let node_verdict = judge_cluster_node(
-                role,
-                stop_when,
-                outcome.stop,
-                status,
-                no.crashed,
-                &trace,
-            );
-            if let Verdict::Failed { reasons } = &node_verdict {
-                for r in reasons {
-                    failure_reasons.push(format!("node {}: {}", nm.name, format_reason(r)));
-                }
-            }
-
-            node_results.push(ClusterNodeResult {
-                name: nm.name.clone(),
-                role: nm.role.clone(),
-                steps: no.steps,
-                local_ns: no.local_ns,
-                boot_count: no.boot_count,
-                incarnation: no.incarnation,
-                status,
-                verdict: node_verdict,
-            });
-        }
-
-        append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
-
-        let verdict = if failure_reasons.is_empty() {
-            ClusterVerdict::Passed
-        } else {
-            ClusterVerdict::Failed {
-                reasons: failure_reasons,
-            }
-        };
-
-        let trace_hash =
-            crate::session_db::compute_trace_hash_in_memory(&net_events, &node_records);
-        let mut encoded_kfs = Vec::with_capacity(recorded_keyframes.len());
-        for ckf in &recorded_keyframes {
-            encoded_kfs.push((ckf.cluster_ns, ckf.cluster_step, encode_keyframe(ckf)?));
-        }
-
-        let mut manifest = prepared.manifest.clone();
-        manifest.outcome = Some(ClusterRunOutcome {
-            stop: format!("{:?}", outcome.stop),
-            cluster_ns: outcome.cluster_ns,
-            cluster_step: outcome.cluster_step,
-            wall_ms,
-            nodes: node_results,
-            tx_frames: outcome.net_stats.tx_frames,
-            delivered_frames: outcome.net_stats.delivered_frames,
-            dropped_frames: outcome.net_stats.dropped_frames,
-            duplicated_frames: outcome.net_stats.duplicated_frames,
-            partitions: outcome.net_stats.partitions,
-            crashes: outcome.net_stats.crashes,
-            restarts: outcome.net_stats.restarts,
-            replacements: outcome.replacements,
-        });
-        manifest.verdict = verdict;
-        manifest.trace_hash = Some(trace_hash);
-        manifest.probes = cluster.probes()?;
-        manifest.buggify_sites = cluster.buggify_sites()?;
-
-        let mut db = crate::session_db::SessionDb::create(
-            &crate::session_db::cluster_db_path(&stage_dir),
-            "cluster",
+        let mut session = crate::cluster_session::ClusterSession::start_prepared(
+            home.clone(),
+            prepared.clone(),
+            keyframes,
+            echo,
         )?;
-        db.write_run_recording(
-            &manifest,
-            None,
-            &encoded_kfs,
-            &net_events,
-            &node_records,
-            true,
-        )?;
-        db.seal_single_file()?;
-        drop(db);
-
-        let stage_dir = stage_guard.0.take().expect("stage dir present");
-        if let Err(e) = crate::cluster_session::publish_staged_cluster_dir(
-            home,
-            prepared.id.as_str(),
-            &stage_dir,
-            &final_dir,
-        ) {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(e);
-        }
-
-        Ok(ClusterRun {
-            dir: final_dir,
-            manifest,
-        })
+        session.record_to_completion(wall_timeout)
     }
 
     /// Replays this cluster run from boot and verifies every node's trace
     /// records and every network/fault event match byte-for-byte.
     pub fn replay(&self, home: &Home, compare: CompareMachine) -> Result<ClusterReplayed> {
+        Ok(self.replay_capture(home, compare, None)?.result)
+    }
+
+    /// Compare the cluster once and keep the node records for the command
+    /// frontend. Only a node selector needs per-guest step coordinates.
+    pub(crate) fn replay_capture(
+        &self,
+        home: &Home,
+        compare: CompareMachine,
+        selection: Option<(usize, Option<u64>)>,
+    ) -> Result<ReplayCapture> {
         let dir_lock_name = self
             .dir
             .file_name()
@@ -4486,7 +4279,11 @@ impl ClusterRun {
         }
         let expected_net = db.load_net_events(run_id)?;
 
-        let recorded_keyframes = if compare == CompareMachine::Never {
+        let from = selection.and_then(|(node, step)| step.map(|s| (node, s)));
+        if from.is_some() && !expected_net.is_empty() {
+            bail!("replay a cluster with network events from boot to compare its network timeline");
+        }
+        let recorded_keyframes = if compare == CompareMachine::Never && from.is_none() {
             Vec::new()
         } else {
             load_cluster_keyframes(&self.dir, &self.manifest)?
@@ -4501,8 +4298,33 @@ impl ClusterRun {
             .iter()
             .map(|n| falsim_vmm::coverage_counter_page_range_for_config(&n.config))
             .collect::<Result<_>>()?;
-        let mut cluster = Cluster::boot(cfg, dirty_log)?;
-
+        let start = from
+            .map(|(node, step)| {
+                recorded_keyframes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, frame)| {
+                        let n = frame.nodes.get(node)?;
+                        let guest_step = n.keyframe.as_ref()?.step.checked_add(n.step_base)?;
+                        (guest_step <= step).then_some((i, guest_step))
+                    })
+                    .context("the run has no keyframe at or before that step")
+            })
+            .transpose()?;
+        let mut cluster = if let Some((index, _)) = start {
+            let store = Store::open(&crate::session_db::cluster_chunks_dir(&self.dir))?;
+            Cluster::restore(
+                cfg,
+                &recorded_keyframes[..=index],
+                &crate::keyframes::ReadPages(&store),
+                &expected_traces,
+                DirtyLog::On,
+            )?
+        } else {
+            Cluster::boot(cfg, dirty_log)?
+        };
+        let mut compared = Vec::new();
         let mut observer = ReplayObserver {
             actual_nodes: vec![Vec::new(); node_count],
             actual_net: Vec::new(),
@@ -4547,6 +4369,23 @@ impl ClusterRun {
                     &excluded_counter_pages,
                     ckf,
                 )?;
+                if start.is_some_and(|(index, _)| kf_idx <= index) {
+                    // The first comparison after a restore needs the RAM hash
+                    // chain and dirty-log parents at the restore point.
+                    apply_cluster_keyframe_memory(
+                        &mut replayed_mem,
+                        &mut replayed_boots,
+                        &ram_pages,
+                        &excluded_counter_pages,
+                        ckf,
+                    )?;
+                    last_ckf_step = Some(ckf.cluster_step);
+                    for (i, node) in ckf.nodes.iter().enumerate() {
+                        node_kf_parents[i] = node.keyframe.as_ref().map(|kf| kf.step);
+                        node_kf_boots[i] = node.boot_count;
+                    }
+                    continue;
+                }
                 let should_compare = match compare {
                     CompareMachine::Every => true,
                     CompareMachine::Last => kf_idx == last_idx,
@@ -4556,6 +4395,10 @@ impl ClusterRun {
                     continue;
                 }
 
+                if let Some((node, _)) = selection {
+                    let n = &ckf.nodes[node];
+                    compared.push(n.step_base + n.keyframe.as_ref().map_or(0, |kf| kf.step));
+                }
                 let stop = advance_cluster_to(
                     &mut cluster,
                     &mut observer,
@@ -4637,6 +4480,20 @@ impl ClusterRun {
             let _outcome = cluster.run(&mut observer, None, None)?;
         }
 
+        if let Some((index, _)) = start {
+            // The restored VM emits the suffix only. Keep the recorded
+            // prefix so the decoder sees the same switch and I/O state.
+            for ((actual, expected), node) in observer
+                .actual_nodes
+                .iter_mut()
+                .zip(&expected_traces)
+                .zip(&recorded_keyframes[index].nodes)
+            {
+                let through = node.step_base + node.keyframe.as_ref().map_or(0, |kf| kf.step);
+                let count = expected.partition_point(|(step, _)| *step <= through);
+                actual.splice(..0, expected[..count].iter().cloned());
+            }
+        }
         let mut node_diffs = Vec::new();
         for (idx, n) in self.manifest.nodes.iter().enumerate() {
             let exp = &expected_traces[idx];
@@ -4685,7 +4542,7 @@ impl ClusterRun {
         };
 
         let identical = node_diffs.is_empty() && net_diff.is_none() && machine_diff.is_none();
-        Ok(ClusterReplayed {
+        let result = ClusterReplayed {
             identical,
             node_diffs,
             net_diff,
@@ -4693,6 +4550,12 @@ impl ClusterRun {
             keyframes_compared,
             total_events: observer.actual_nodes.iter().map(Vec::len).sum(),
             net_events: observer.actual_net.len(),
+        };
+        Ok(ReplayCapture {
+            result,
+            records: observer.actual_nodes,
+            compared,
+            keyframe: start.map(|(_, step)| step),
         })
     }
 
@@ -4748,7 +4611,24 @@ impl ClusterRun {
     /// `target_step`, returning that node's live [`Machine`] ready for
     /// inspection (`cat`, `files`, `shell`, `gdb`).
     pub fn seek_node(&self, home: &Home, node_name: &str, target_step: u64) -> Result<(Machine, u64)> {
-        let _read_lease = crate::cluster_session::lock_cluster_read(home, self.manifest.id.as_str())?;
+        self.seek_node_observed(home, node_name, target_step, &mut falsim_vmm::Ignore)
+    }
+
+    pub(crate) fn seek_node_observed(
+        &self,
+        home: &Home,
+        node_name: &str,
+        target_step: u64,
+        observer: &mut dyn falsim_vmm::Observer,
+    ) -> Result<(Machine, u64)> {
+        let node_name = self.resolve_node_name(node_name)?;
+        let _read_lease = crate::cluster_session::lock_cluster_read(
+            home,
+            self.dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(self.manifest.id.as_str()),
+        )?;
         let node_idx = self
             .manifest
             .nodes
@@ -4789,6 +4669,7 @@ impl ClusterRun {
         };
 
         let mut seeker = SeekNodeObserver {
+            observer,
             target_node: node_idx,
             target_step,
             reached: cluster.node_steps(node_idx) >= target_step,
@@ -4886,7 +4767,13 @@ impl ClusterRun {
                 parallel: cluster_parallel_enabled(),
             },
         };
-        ClusterRun::record(home, &prepared, keyframes, echo, None)
+        ClusterRun::record(
+            &home.for_recording(&self.dir)?,
+            &prepared,
+            keyframes,
+            echo,
+            None,
+        )
     }
 
     /// Finds a cluster directory whose manifest cannot be opened (`cluster.json`
@@ -4938,7 +4825,7 @@ impl ClusterRun {
 
     /// Removes a cluster run directory from `home`.
     pub fn remove(home: &Home, id: &RunId) -> Result<()> {
-        ClusterRun::remove_by_name(home, id.as_str())
+        ClusterRun::remove_many(home, &[id.as_str().to_owned()]).map(|_| ())
     }
 
     fn validate_dir_name(dir_name: &str) -> Result<()> {
@@ -5047,10 +4934,12 @@ impl ClusterRun {
                 let remaining = {
                     let mut db = crate::session_db::SessionDb::open_readwrite(&db_path)?;
                     let rem = db.delete_run(&run_id)?;
-                    if rem > 0 {
+                    if rem > 0 || db.has_snapshots()? || crate::explore::has_warm_roots(&dir)? {
                         db.seal_single_file()?;
+                        1
+                    } else {
+                        0
                     }
-                    rem
                 };
                 if remaining == 0 {
                     fs::remove_dir_all(&dir)
@@ -5260,6 +5149,7 @@ pub fn prune_clusters(
     }
     dirs.sort();
 
+    let mut shared_dirs = HashMap::new();
     let mut planned = Vec::new();
     let mut skipped_newer = Vec::new();
 
@@ -5325,19 +5215,28 @@ pub fn prune_clusters(
             let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &id)? else {
                 continue;
             };
-            match ClusterRun::open(&dir) {
-                Ok(run) => {
-                    if let Some(ref want_name) = filter.name
-                        && run.manifest.name != *want_name
-                    {
-                        continue;
+            let manifests = crate::session_db::SessionDb::open_readonly(
+                &crate::session_db::cluster_db_path(&dir),
+            )
+            .and_then(|mut db| db.list_runs());
+            match manifests {
+                Ok(manifests) => {
+                    for manifest in manifests {
+                        if let Some(ref name) = filter.name
+                            && manifest.name != *name
+                        {
+                            continue;
+                        }
+                        if let Some(verdict) = filter.verdict
+                            && !verdict.matches(&manifest.verdict)
+                        {
+                            continue;
+                        }
+                        valid_runs.push(ClusterRun {
+                            dir: dir.clone(),
+                            manifest,
+                        });
                     }
-                    if let Some(want_verdict) = filter.verdict
-                        && !want_verdict.matches(&run.manifest.verdict)
-                    {
-                        continue;
-                    }
-                    valid_runs.push(run);
                 }
                 Err(err) if is_newer_format_error(&err) => {
                     skipped_newer.push(SkippedNewerCluster {
@@ -5373,7 +5272,12 @@ pub fn prune_clusters(
                 (None, Some(k)) => format!("outside newest {k}"),
                 (None, None) => "matched filter".to_string(),
             };
-            let bytes = crate::home::bytes_under(&run.dir);
+            let bytes = if run.dir == home.clusters().join(run.manifest.id.as_str()) {
+                crate::home::bytes_under(&run.dir)
+            } else {
+                shared_dirs.insert(run.manifest.id.as_str().to_owned(), run.dir.clone());
+                0
+            };
             planned.push(PrunedCluster {
                 id: run.manifest.id.as_str().to_string(),
                 name: Some(run.manifest.name),
@@ -5389,6 +5293,26 @@ pub fn prune_clusters(
         let mut actually_removed = Vec::with_capacity(planned.len());
         for item in planned {
             ClusterRun::validate_dir_name(&item.id)?;
+            if let Some(dir) = shared_dirs.get(&item.id) {
+                let name = dir
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .context("invalid entry directory")?;
+                let Some(_lease) = crate::cluster_session::try_lock_cluster_exclusive(home, name)?
+                else {
+                    continue;
+                };
+                if dir.is_dir() {
+                    let mut db = crate::session_db::SessionDb::open_readwrite(
+                        &crate::session_db::cluster_db_path(dir),
+                    )?;
+                    if db.read_run_manifest(&item.id)?.is_some() {
+                        db.delete_run(&item.id)?;
+                        actually_removed.push(item);
+                    }
+                }
+                continue;
+            }
             let dir = home.clusters().join(&item.id);
             let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &item.id)?
             else {
@@ -5438,6 +5362,13 @@ pub struct ClusterReplayed {
     pub keyframes_compared: usize,
     pub total_events: usize,
     pub net_events: usize,
+}
+
+pub(crate) struct ReplayCapture {
+    pub result: ClusterReplayed,
+    pub records: Vec<Vec<(u64, Vec<u8>)>>,
+    pub compared: Vec<u64>,
+    pub keyframe: Option<u64>,
 }
 
 struct ReplayObserver {
@@ -5736,25 +5667,33 @@ fn compare_cluster_keyframe(
     Ok(None)
 }
 
-struct SeekNodeObserver {
+struct SeekNodeObserver<'a> {
+    observer: &'a mut dyn falsim_vmm::Observer,
     target_node: usize,
     target_step: u64,
     reached: bool,
 }
 
-impl ClusterObserver for SeekNodeObserver {
-    fn node_record(&mut self, node: usize, step: u64, _record: &[u8]) {
-        if node == self.target_node && step >= self.target_step {
-            self.reached = true;
+impl ClusterObserver for SeekNodeObserver<'_> {
+    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+        if node == self.target_node {
+            self.observer.record(step, record);
+            self.reached |= step >= self.target_step;
+        }
+    }
+
+    fn node_serial(&mut self, node: usize, step: u64, byte: u8) {
+        if node == self.target_node {
+            self.observer.serial(step, byte);
         }
     }
 
     fn stop(&self) -> bool {
-        self.reached
+        self.reached || self.observer.stop()
     }
 
     fn stop_mid_slice(&self) -> bool {
-        self.reached
+        self.stop()
     }
 
     fn node_step_limit(&self, node: usize) -> Option<u64> {
@@ -5779,7 +5718,7 @@ pub(crate) fn compute_node_parents(
         .collect()
 }
 
-fn load_cluster_keyframes(
+pub(crate) fn load_cluster_keyframes(
     dir: &Path,
     manifest: &ClusterManifest,
 ) -> Result<Vec<ClusterKeyframe>> {

@@ -71,6 +71,9 @@ pub struct Alone {
 #[derive(Clone, Debug)]
 pub struct Home {
     root: PathBuf,
+    oci: PathBuf,
+    project: PathBuf,
+    entry_dir: Option<PathBuf>,
 }
 
 /// The variable naming the data directory the default home is under.
@@ -105,16 +108,82 @@ fn root_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf
 
 impl Home {
     pub fn open() -> Result<Home> {
-        Home::at(root_from(|name| std::env::var_os(name))?)
+        let project = std::env::current_dir()?;
+        let oci = root_from(|name| std::env::var_os(name))?;
+        Self::new(project.join(".falsim/.staging"), project, oci)
     }
 
-    /// The home in `root`, made if it is not there yet.
+    /// Construct an isolated project and image cache under a caller-owned root.
     pub fn at(root: PathBuf) -> Result<Home> {
-        let home = Home { root };
+        let home = Self::new(root.clone(), root.clone(), root.join("oci"))?;
         fs::create_dir_all(home.runs())?;
+        Ok(home)
+    }
+
+    fn new(root: PathBuf, project: PathBuf, oci: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        let project = project.canonicalize()?;
+        let home = Home {
+            root,
+            project,
+            oci,
+            entry_dir: None,
+        };
         fs::create_dir_all(home.clusters())?;
         fs::create_dir_all(home.images())?;
         Ok(home)
+    }
+
+    /// The input path defines the store. Its contents only affect cache keys.
+    pub fn with_entry_point(&self, entry: &Path) -> Result<Self> {
+        let full = self.project.join(entry);
+        let path = match full.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => full,
+            Err(e) => return Err(e.into()),
+        };
+        let relative = path.strip_prefix(&self.project).unwrap_or(&path);
+        let digest = blake3::hash(relative.as_os_str().as_encoded_bytes()).to_hex();
+        let mut slug: String = path
+            .file_name()
+            .context("entry point requires a filename")?
+            .to_string_lossy()
+            .chars()
+            .take(80)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        while slug.contains("..") {
+            slug = slug.replace("..", "_");
+        }
+        let mut scoped = self.clone();
+        scoped.entry_dir = Some(self.clusters().join(format!("{slug}-{}", &digest[..16])));
+        Ok(scoped)
+    }
+
+    /// Keep forks with the selected recording even when several entry points
+    /// in the project use the same cluster name.
+    pub fn for_recording(&self, dir: &Path) -> Result<Self> {
+        let mut home = self.clone();
+        if dir.parent() == Some(self.clusters().as_path())
+            && crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(
+                dir,
+            ))?
+            .session_kind()?
+                == "fork_tree"
+        {
+            home.entry_dir = Some(dir.to_owned());
+        }
+        Ok(home)
+    }
+
+    pub fn entry_dir(&self) -> Option<&Path> {
+        self.entry_dir.as_deref()
     }
 
     pub fn root(&self) -> &Path {
@@ -125,9 +194,9 @@ impl Home {
         self.root.join("runs")
     }
 
-    /// Multi-node cluster runs, one directory per cluster run id.
+    /// Project recordings grouped by the entry point that started them.
     pub fn clusters(&self) -> PathBuf {
-        self.root.join("clusters")
+        self.project.join(".falsim")
     }
 
     /// Where images are cached, by what went into them. The directory is
@@ -144,11 +213,9 @@ impl Home {
         self.root.join("images")
     }
 
-    /// Cached OCI/Docker image config metadata and tag-to-digest mappings
-    /// (the packed EROFS roots themselves live in [`Self::images`] so
-    /// `falsim gc` sweeps unused images automatically).
+    /// Global OCI metadata and whole image blobs.
     pub fn oci_cache(&self) -> PathBuf {
-        self.root.join("cache").join("oci")
+        self.oci.clone()
     }
 
     /// The kernel, initramfs and image of each imported replayable run,
@@ -195,13 +262,6 @@ impl Home {
     /// directory for each session running at once.
     pub fn debuginfod_cache(&self) -> PathBuf {
         self.root.join("cache").join("debuginfod")
-    }
-
-    /// Content-addressed warm-root cluster snapshots shared across parallel
-    /// `falsim cluster explore` workers and reused across repeated exploration
-    /// invocations with identical inputs and `--warm-ms`.
-    pub fn warm_roots(&self) -> PathBuf {
-        self.root.join("cache").join("warm-roots")
     }
 
     fn lock_file(&self) -> Result<LockFile> {
@@ -351,6 +411,33 @@ mod tests {
             .map(|(k, v)| (k.to_string(), OsString::from(v)))
             .collect();
         move |name| set.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn entry_paths_are_stable_and_local_to_the_project() {
+        let root = std::env::temp_dir().join(format!("falsim-entry-{}", std::process::id()));
+        let project = root.join("project");
+        let oci = root.join("images");
+        let home = Home::new(
+            project.join(".falsim/.staging"),
+            project.clone(),
+            oci.clone(),
+        )
+        .unwrap();
+        let entry = project.join("suite.ts");
+        fs::write(&entry, "first").unwrap();
+        let a = home.with_entry_point(&entry).unwrap();
+        fs::write(&entry, "second").unwrap();
+        let b = home.with_entry_point(Path::new("./suite.ts")).unwrap();
+        let c = home.with_entry_point(Path::new("tests/suite.ts")).unwrap();
+        assert_eq!(a.entry_dir(), b.entry_dir());
+        assert_ne!(a.entry_dir(), c.entry_dir());
+        assert_eq!(
+            a.entry_dir().unwrap().parent(),
+            Some(project.canonicalize().unwrap().join(".falsim").as_path())
+        );
+        assert!(!oci.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

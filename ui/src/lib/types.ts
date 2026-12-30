@@ -5,12 +5,10 @@ export interface DoctorFinding {
 }
 
 export interface DiskBreakdown {
-  homePath: string;
-  runsBytes: number;
+  stagingBytes: number;
   clustersBytes: number;
   imagesBytes: number;
   storeBytes: number;
-  warmRootsBytes: number;
   ociCacheBytes: number;
   totalBytes: number;
 }
@@ -43,7 +41,7 @@ export interface HostEnvironment {
   disk: DiskBreakdown;
   ociImages: OciCachedImage[];
   clusterCount: number;
-  standaloneRunCount: number;
+  singleNodeCount: number;
 }
 
 export interface NodeFileSpec {
@@ -601,16 +599,4 @@ export interface PcapSummary {
   fromNs: number;
   toNs: number;
   packets: PcapPacket[];
-}
-
-export interface StandaloneRunEntry {
-  id: string;
-  name: string;
-  dir?: string;
-  created?: number;
-  parent?: string | null;
-  status?: string;
-  ending?: string;
-  steps?: number;
-  [key: string]: unknown;
 }

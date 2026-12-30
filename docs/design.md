@@ -1241,10 +1241,19 @@ therefore stores each 4 KiB page once, named by its BLAKE3 hash and compressed
 with zstd at its fastest level. The all-zero page is never stored. A keyframe
 hashes its pages, and compresses the new ones, on up to eight threads, then
 writes them in order on the monitor's thread, so the store's files hold what
-one thread would have written. Each cluster recording or fork tree has one
-`falsim.sqlite` database alongside a `chunks/` directory. An exported
-snapshot uses its own SQLite file and a sibling `<filename>.chunks/`.
-Standalone recordings keep their catalog in `store/falsim.sqlite`.
+one thread would have written. Each entry point has a store at
+`<project>/.falsim/<filename>-<hash>/`. The hash identifies the path relative
+to the project, so edits keep the same store. Its `falsim.sqlite` and
+`chunks/` serve one-node commands, cluster runs and their forks.
+An explicit snapshot export uses its own SQLite file and a sibling
+`<filename>.chunks/`.
+
+The separate OCI cache at `$FALSIM_HOME` defaults to
+`~/.local/share/falsim`. Its own `falsim.sqlite` tracks registry references,
+manifests, ordered layers and materialized filesystems. Each layer keeps
+its original compression in a whole file under `blobs/sha256/`. Each EROFS
+image is also one whole file so a VM can read it directly. The global
+cache never packs these files as guest memory pages.
 
 The `chunks` table maps each hash to a pack number, offset, compressed
 length, original length and codec. The `packs` table records each pack's
@@ -1262,8 +1271,10 @@ decompressed length and BLAKE3 hash.
 
 A saved fork, its keyframes and its trace streams commit together after the
 workers publish the pages. Failed snapshots can leave unreferenced pages.
-Sibling forks reuse their parent's pages directly. Removing the recording
-directory removes its database and all its local packs.
+Sibling forks reuse their parent's pages directly. The `snapshot_cache`
+table associates an opt-in setup or guest fork key with a snapshot ID.
+Changing a cache key leaves recordings intact. Garbage collection walks
+each entry point separately before reclaiming pages.
 
 Keyframe memory is a table of page hashes bounded by the VM's allocated RAM.
 Full keyframes and deltas reject out-of-range page numbers before allocating

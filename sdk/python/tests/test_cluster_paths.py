@@ -31,6 +31,10 @@ def _import_cluster():
                 for k, v in kwargs.items():
                     setattr(self, k, v)
 
+        pb2.StartRequest = _Msg
+        pb2.SnapshotRequest = _Msg
+        pb2.SaveSnapshotRequest = _Msg
+        pb2.StartFromSnapshotRequest = _Msg
         pb2.ExploreRequest = _Msg
         pb2.PullImagesRequest = _Msg
         pb2.FromComposeRequest = _Msg
@@ -79,6 +83,45 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = prev
+
+    def test_snapshot_cache_uses_the_entry_point_and_no_export_path(self) -> None:
+        requests = {}
+
+        class Stub:
+            async def Start(self, req):
+                requests["start"] = json.loads(req.params_json)
+                return SimpleNamespace(json=json.dumps({"cache_hit": False}))
+
+            async def Snapshot(self, req):
+                requests["snapshot"] = req
+                return SimpleNamespace(snapshot="ready", tree_snapshot_id="42")
+
+            async def SaveSnapshot(self, req):
+                requests["save"] = req
+                return SimpleNamespace(tree_snapshot_id="42")
+
+        async def invoke(fn):
+            return await fn(Stub())
+
+        cluster = self.cluster_mod.Cluster(entry_point=Path("workloads") / "api.py", dedicated=True)
+        cluster._grpc.invoke = invoke
+        cluster.add_node("api", ["/bin/true"])
+        self.assertEqual(cluster.node().name, "api")
+        with self.assertRaises(ValueError):
+            asyncio.run(cluster.start(clear_snapshot_cache=True))
+        self.assertEqual(requests, {})
+        result = asyncio.run(cluster.start(snapshot_cache_key="v1", clear_snapshot_cache=True))
+        self.assertFalse(result["cache_hit"])
+        self.assertEqual(requests["start"]["entry_point"], os.path.join(os.getcwd(), "workloads", "api.py"))
+        self.assertEqual(requests["start"]["snapshot_cache_key"], "v1")
+        self.assertTrue(requests["start"]["clear_snapshot_cache"])
+        self.assertEqual(asyncio.run(cluster.snapshot("ready", cache_key="v1")), "ready")
+        self.assertEqual(requests["snapshot"].cache_key, "v1")
+        self.assertEqual(asyncio.run(cluster.persist_snapshot("ready")), "42")
+        self.assertTrue(requests["save"].persist)
+        self.assertFalse(getattr(requests["save"], "path", ""))
+        with self.assertRaises(ValueError):
+            asyncio.run(self.cluster_mod.Cluster.from_snapshot("out.snap", tree_snapshot_id="42"))
 
     def _run_explore_capture(
         self,
@@ -146,6 +189,7 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 "/abs/path/bin",
             ],
         )
+        self.assertEqual(params["entry_point"], os.path.join(cwd, "cluster.json"))
         self.assertTrue(params["minimize"])
         self.assertEqual(params["minimize_out"], os.path.join(cwd, "out/repro.json"))
 

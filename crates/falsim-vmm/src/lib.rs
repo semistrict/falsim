@@ -2576,7 +2576,7 @@ impl Machine {
             && self.dev.stop.is_none()
             && until.is_none_or(|n| n > self.step())
         {
-            return self.run_live(until, obs);
+            return self.run_live(Bounds::step(until), obs);
         }
         self.run_once(until, obs)
     }
@@ -2668,6 +2668,9 @@ impl Machine {
             allow_idle_skip,
             ..Bounds::step(Some(until_step))
         };
+        if self.config.preemption == Preemption::FixedV1 && self.dev.stop.is_none() {
+            return self.run_live(bounds, obs);
+        }
         self.run_attempt(bounds, obs)
     }
 

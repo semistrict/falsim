@@ -424,9 +424,23 @@ pub struct ClusterParent {
     pub at_ns: u64,
 }
 
+/// Display and fork provenance retained by the single-command frontend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandMetadata {
+    pub source: crate::manifest::Source,
+    pub parent: Option<crate::manifest::Parent>,
+    pub stop: Option<crate::stop::Stop>,
+    pub first_difference: Option<u64>,
+}
+
 /// Per-node resolved inputs inside a [`ClusterManifest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterNodeManifest {
+    /// Immutable OCI source for this image, even when selected via a moving tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandMetadata>,
     pub name: String,
     pub ip: String,
     pub mac: [u8; 6],

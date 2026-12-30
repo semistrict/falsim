@@ -196,6 +196,8 @@ pub trait ClusterObserver {
     /// Called right before delivering a node's slice trace records and serial
     /// bytes at canonical cluster virtual timestamp `cluster_ns`.
     fn node_slice_time(&mut self, _node: usize, _cluster_ns: u64) {}
+    /// Observe a completed slice without changing its scheduling boundary.
+    fn node_slice_end(&mut self, _node: usize, _through_step: u64) {}
     fn node_record(&mut self, _node: usize, _step: u64, _record: &[u8]) {}
     fn node_serial(&mut self, _node: usize, _step: u64, _byte: u8) {}
     fn net_event(&mut self, _event: &NetEvent) {}
@@ -420,13 +422,24 @@ struct SliceEvents {
 }
 
 struct BufferingObserver {
+    command: bool,
+    at_mark: bool,
     step_base: u64,
     wants_trace_records: bool,
     events: SliceEvents,
 }
 
 impl Observer for BufferingObserver {
+    fn stop(&self) -> bool {
+        self.at_mark
+    }
+
     fn record(&mut self, step: u64, record: &[u8]) {
+        // End a command slice at init's exit mark, before the guest can
+        // unmount its filesystems. Replay uses the same slice boundaries.
+        if self.command && falsim_trace::Event::is_mark_record(record) {
+            self.at_mark = true;
+        }
         self.events
             .records
             .push((self.step_base + step, record.to_vec()));
@@ -2035,6 +2048,8 @@ fn worker_loop(
                 let res = match machine.as_mut() {
                     Some(m) => {
                         let mut obs = BufferingObserver {
+                            command: m.config().net.is_none(),
+                            at_mark: false,
                             step_base,
                             wants_trace_records,
                             events: SliceEvents::default(),
@@ -3797,6 +3812,8 @@ mod proc_worker {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => {
                             let mut obs = BufferingObserver {
+                                command: m.config().net.is_none(),
+                                at_mark: false,
                                 step_base,
                                 wants_trace_records,
                                 events: SliceEvents::default(),
@@ -7700,7 +7717,13 @@ impl Cluster {
     fn use_workers(config: &ClusterConfig) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let _ = config;
+            if let [single] = config.nodes.as_slice()
+                && single.config.net.is_none()
+                && config.network.faults.is_empty()
+                && config.network.nemesis.is_none()
+            {
+                return false;
+            }
             // macOS Hypervisor.framework allows at most one VM per OS process,
             // so every cluster node runs in its own child process. That keeps
             // parked checkpointed VMs alive across restarts alongside new boots
@@ -11958,6 +11981,11 @@ impl Cluster {
         Ok(forced)
     }
 
+    /// Machine stop, if the node exited under its own control.
+    pub fn node_stop(&self, node: usize) -> Option<Stop> {
+        self.nodes.get(node)?.last_stop
+    }
+
     pub fn node_outcomes(&self) -> Vec<ClusterNodeOutcome> {
         self.outcome(ClusterStop::Paused).nodes
     }
@@ -12319,6 +12347,17 @@ impl Cluster {
         until_ns: Option<u64>,
         deadline: Option<Instant>,
     ) -> Result<ClusterOutcome> {
+        self.run_with_deadline(obs, until_ns, deadline.map(crate::Deadline::At))
+    }
+
+    /// A late deadline is shared by scheduled commands with the baseline
+    /// that determines their time budget after they have started.
+    pub fn run_with_deadline(
+        &mut self,
+        obs: &mut dyn ClusterObserver,
+        until_ns: Option<u64>,
+        limit: Option<crate::Deadline>,
+    ) -> Result<ClusterOutcome> {
         self.ensure_not_poisoned()?;
         let mut net_events = Vec::new();
         let n = self.nodes.len();
@@ -12398,11 +12437,11 @@ impl Cluster {
                 })
                 .collect()
         };
-        let mut run_watchdog = deadline.map(|d| {
+        let mut run_watchdog = limit.clone().map(|d| {
             let vm_gens: Vec<u64> = self.nodes.iter().map(|node| node.vm_gen).collect();
             let interrupters = Arc::new(Mutex::new(collect_local_interrupters(&self.nodes)));
             let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
-                crate::Deadline::At(d),
+                d,
                 interrupters.clone(),
             );
             let expired = watchdog.expired();
@@ -12415,6 +12454,7 @@ impl Cluster {
         });
 
         loop {
+            let deadline = limit.as_ref().and_then(crate::Deadline::when);
             if obs.stop()
                 || obs
                     .cluster_step_limit()
@@ -12906,6 +12946,7 @@ impl Cluster {
                 let after_local = reply.meta.now;
                 let after_idle = reply.meta.is_idle;
                 self.nodes[idx].meta = Some(reply.meta);
+                obs.node_slice_end(idx, self.nodes[idx].total_steps());
                 let new_cns = self.nodes[idx].local_to_cluster_ns(after_local);
                 self.nodes[idx].cluster_ns = self.nodes[idx].cluster_ns.max(new_cns);
 
@@ -13033,7 +13074,7 @@ impl Cluster {
             }
 
             if any_interrupted {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                if limit.as_ref().and_then(crate::Deadline::when).is_some_and(|d| Instant::now() >= d) {
                     return Ok(self.outcome(ClusterStop::TimedOut));
                 }
                 return Ok(self.outcome(ClusterStop::Paused));
@@ -13065,6 +13106,8 @@ impl Cluster {
         watch_probe_hashes: &[u64],
     ) -> Result<SliceReply> {
         let mut buf = BufferingObserver {
+            command: m.config().net.is_none(),
+            at_mark: false,
             step_base,
             wants_trace_records,
             events: SliceEvents::default(),

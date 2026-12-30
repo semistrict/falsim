@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import type { DiskBreakdown } from "@/lib/types";
 
 export interface FalsimPaths {
   repoRoot: string;
@@ -11,6 +12,7 @@ export interface FalsimPaths {
   initrdPath: string | null;
   falsimHome: string;
   protoPath: string;
+  storesDir: string;
   campaignsDir: string;
   uiInfoPath: string;
   uiSpecsDir: string;
@@ -119,12 +121,14 @@ export function getFalsimPaths(): FalsimPaths {
   const { kernelPath, initrdPath } = resolveGuestArtifacts(repoRoot, falsimBin);
   const falsimHome = resolveFalsimHome();
 
-  const campaignsDir = path.join(falsimHome, "campaigns");
-  const uiInfoPath = path.join(falsimHome, "ui.json");
-  const uiSpecsDir = path.join(falsimHome, "ui-specs");
-  const uiCampaignsDir = path.join(falsimHome, "ui-campaigns");
-  const uiExportsDir = path.join(falsimHome, "ui-exports");
-  const uiTmpDir = path.join(falsimHome, "tmp", "ui");
+  const storesDir = path.join(repoRoot, ".falsim");
+  const staging = path.join(storesDir, ".staging");
+  const campaignsDir = path.join(staging, "campaigns");
+  const uiInfoPath = path.join(staging, "ui.json");
+  const uiSpecsDir = path.join(staging, "ui-specs");
+  const uiCampaignsDir = path.join(staging, "ui-campaigns");
+  const uiExportsDir = path.join(staging, "ui-exports");
+  const uiTmpDir = path.join(staging, "tmp", "ui");
 
   for (const d of [campaignsDir, uiSpecsDir, uiCampaignsDir, uiExportsDir, uiTmpDir]) {
     fs.mkdirSync(d, { recursive: true });
@@ -153,6 +157,7 @@ export function getFalsimPaths(): FalsimPaths {
     initrdPath,
     falsimHome,
     protoPath,
+    storesDir,
     campaignsDir,
     uiInfoPath,
     uiSpecsDir,
@@ -211,6 +216,24 @@ export function dirSizeBytes(dirPath: string): number {
     }
   }
   return total;
+}
+
+/** Count each shared pack and whole OCI blob once, regardless of reference count. */
+export function computeDiskBreakdown(paths: FalsimPaths): DiskBreakdown {
+  let storeBytes = 0;
+  let clustersBytes = 0;
+  for (const entry of fs.readdirSync(paths.storesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const dir = path.join(paths.storesDir, entry.name);
+    const chunks = dirSizeBytes(path.join(dir, "chunks"));
+    storeBytes += chunks;
+    clustersBytes += Math.max(0, dirSizeBytes(dir) - chunks);
+  }
+  const stagingBytes = dirSizeBytes(path.join(paths.storesDir, ".staging"));
+  const imagesBytes = dirSizeBytes(path.join(paths.falsimHome, "blobs"));
+  const ociCacheBytes = Math.max(0, dirSizeBytes(paths.falsimHome) - imagesBytes);
+  const totalBytes = clustersBytes + storeBytes + stagingBytes + imagesBytes + ociCacheBytes;
+  return { clustersBytes, storeBytes, stagingBytes, imagesBytes, ociCacheBytes, totalBytes };
 }
 
 export function isPathWithin(candidate: string, allowedRoots: string[]): boolean {

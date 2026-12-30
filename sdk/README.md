@@ -295,9 +295,14 @@ Supported image and build sources:
   `docker-archive:./saved.tar`) and unpacked OCI image layouts
   (`oci-dir:./layout`).
 
-Unpacked images are cached deterministically as EROFS roots under
-`$FALSIM_HOME/images/oci-*.erofs` (managed automatically by `falsim gc`),
-inheriting OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, and `/etc/passwd`
+Falsim stores each OCI layer in its original compression and each EROFS
+root as a whole file under `$FALSIM_HOME/blobs/sha256/<digest>`.
+`$FALSIM_HOME/falsim.sqlite` maps tags and platform manifests to those
+files. `falsim gc` can remove registry layers after 30 days without use.
+It keeps locally imported layers and materialized roots because recordings
+in other projects can still need them for replay.
+
+Guests inherit OCI `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, and `/etc/passwd`
 `User` defaults plus Falsim's writable OverlayFS and auto-injected
 `/usr/lib/libvoidstar.so`. In Compose files, named volumes map to
 crash-consistent persistent ext4 disks, relative UTF-8 file bind mounts map to
@@ -420,6 +425,30 @@ and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
   coverage-guided exploration (`test.explore(...)`), direct `.yaml` Compose
   imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port historical
   inspection CDP connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).
+
+### Snapshot reuse
+
+Both `createFalsimTest` and `runFalsimForkSuite` accept `cache: true`.
+Each test file has a project-local store under `.falsim/<filename>-<hash>/`.
+Its `falsim.sqlite` maps keys to snapshot IDs. Workers read the same `chunks/`
+packs as recordings. Changing the workload, setup hook, or Compose inputs
+invalidates the key. Use `cache: { inputs: ["fixtures"], key: "v2" }` to
+include other inputs or force a new baseline. Set `FALSIM_NO_SNAPSHOT_CACHE=1`
+to bypass reuse.
+
+For direct use, `Cluster` defaults to the running script. Set `entryPoint`
+(Python `entry_point`) when a launcher runs several workload files.
+Pass a content key to `start({ snapshotCacheKey })` and check `cache_hit`.
+On a miss, run setup and call `snapshot("ready", { cacheKey: snapshotCacheKey })`.
+Pass `clearSnapshotCache: true` alongside the key to drop just its cache
+reference before starting. In Python the corresponding arguments are
+`snapshot_cache_key`, `cache_key`, and `clear_snapshot_cache`.
+
+`SnapshotHandle.fork()` and `fanOut()` share an immutable snapshot ID.
+`await snapshot.persist()` returns a reference for `Cluster.fromSnapshot(ref)`.
+In Python, `await cluster.persist_snapshot("ready")` returns an ID for
+`await Cluster.from_snapshot(tree_snapshot_id=id)` in the same entry point.
+Use `snapshot.save(path)` or `cluster.save_snapshot(path)` to export a copy.
 
 Declare single-node, multi-node, or Docker Compose workloads and run them
 directly via the CLI or Vitest:

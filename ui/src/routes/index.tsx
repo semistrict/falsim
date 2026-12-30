@@ -171,10 +171,9 @@ function HostOverviewPage() {
   const diskSegments = env
     ? [
         { label: "Page Store", bytes: env.disk.storeBytes, color: "bg-[#ff5627]" },
-        { label: "Clusters", bytes: env.disk.clustersBytes, color: "bg-sky-500" },
-        { label: "Images", bytes: env.disk.imagesBytes, color: "bg-emerald-500" },
-        { label: "Warm Roots", bytes: env.disk.warmRootsBytes, color: "bg-amber-400" },
-        { label: "Runs", bytes: env.disk.runsBytes, color: "bg-indigo-400" },
+        { label: "Recordings", bytes: env.disk.clustersBytes, color: "bg-sky-500" },
+        { label: "OCI blobs", bytes: env.disk.imagesBytes, color: "bg-emerald-500" },
+        { label: "Workspace", bytes: env.disk.stagingBytes, color: "bg-amber-400" },
         { label: "OCI Meta", bytes: env.disk.ociCacheBytes, color: "bg-slate-400" },
       ]
     : [];
@@ -201,7 +200,7 @@ function HostOverviewPage() {
           </div>
           <p className="mt-1 font-mono text-xs text-muted-foreground">
             {env
-              ? `${env.version} | home ${env.falsimHome}`
+              ? `${env.version} | project ${env.repoRoot}`
               : "Inspecting hypervisor, guest images, and store..."}
           </p>
         </div>
@@ -265,7 +264,7 @@ function HostOverviewPage() {
               {env?.clusterCount ?? clusters.length}
             </div>
             <div className="font-mono text-[10px] text-muted-foreground">
-              {pluralize(env?.standaloneRunCount ?? 0, "standalone run")}
+              {pluralize(env?.singleNodeCount ?? 0, "single-node run")}
             </div>
           </CardContent>
         </Card>
@@ -289,23 +288,23 @@ function HostOverviewPage() {
               {env?.ociImages.length ?? 0}
             </div>
             <div className="font-mono text-[10px] text-muted-foreground">
-              {formatBytes(env?.disk.imagesBytes)} EROFS cache
+              {formatBytes(env?.disk.imagesBytes)} OCI blobs
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent className="p-3.5">
             <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-              Home Store Footprint
+              Project and OCI storage
             </div>
             <div className="mt-1 font-mono text-lg font-bold tabular-nums">
               {formatBytes(env?.disk.totalBytes)}
             </div>
             <div
               className="truncate font-mono text-[10px] text-muted-foreground"
-              title={`${formatBytes(env?.disk.storeBytes)} pages + ${formatBytes(env?.disk.clustersBytes)} clusters`}
+              title={`${formatBytes(env?.disk.storeBytes)} pages + ${formatBytes(env?.disk.clustersBytes)} recordings`}
             >
-              {formatBytes(env?.disk.storeBytes)} pages + {formatBytes(env?.disk.clustersBytes)} clusters
+              {formatBytes(env?.disk.storeBytes)} pages + {formatBytes(env?.disk.clustersBytes)} recordings
             </div>
           </CardContent>
         </Card>

@@ -57,7 +57,7 @@ pub(crate) enum ClusterAction {
     /// Convert a `docker-compose.yml` / `compose.yaml` file into a Falsim JSON cluster spec.
     #[command(name = "from-compose")]
     FromCompose(ClusterFromComposeArgs),
-    /// Pre-pull and cache OCI/Docker images referenced by a cluster spec or Compose file into `$FALSIM_HOME/images/`.
+    /// Pre-pull and cache OCI/Docker images referenced by a cluster spec or Compose file into `$FALSIM_HOME/blobs/sha256/`.
     Pull(ClusterPullArgs),
     /// Replay a recorded cluster run standalone and verify every node and network event matches.
     Replay(ClusterReplayArgs),
@@ -201,10 +201,7 @@ pub(crate) struct ClusterRunArgs {
     /// Print the cluster manifest (or fork report) as JSON on stdout.
     #[arg(long)]
     pub(crate) json: bool,
-    /// Optional host directory for opt-in pre-fork `.rwcsnap` disk caching.
-    #[arg(long, value_name = "DIR")]
-    pub(crate) fork_cache_dir: Option<PathBuf>,
-    /// Optional content-addressed cache key for `--fork-cache-dir`.
+    /// Reuse the pre-fork snapshot for this key in the spec’s store.
     #[arg(long, value_name = "KEY")]
     pub(crate) fork_cache_key: Option<String>,
     /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
@@ -324,7 +321,7 @@ pub(crate) struct ClusterExploreArgs {
     #[arg(long = "quiesce-ms", default_value_t = 0)]
     pub(crate) quiesce_ms: u64,
     /// Disable reading and writing the persistent warm-root snapshot cache
-    /// under `$FALSIM_HOME/cache/warm-roots` (still shares a single warm boot
+    /// in the entry point database (still shares a single warm boot
     /// across parallel workers within this invocation).
     #[arg(long = "no-warm-cache")]
     pub(crate) no_warm_cache: bool,
@@ -579,7 +576,7 @@ pub(crate) struct ClusterReplayArgs {
 pub(crate) struct ClusterReplayReproArgs {
     /// Path to an exported MinimizedReproducer JSON artifact.
     pub(crate) path: PathBuf,
-    /// Record full keyframes into `$FALSIM_HOME/clusters/` when the failure reproduces.
+    /// Record full keyframes into `.falsim/` when the failure reproduces.
     #[arg(long)]
     pub(crate) record: bool,
     /// Host wall-clock timeout in seconds (overrides the artifact's saved timeout).
@@ -1009,7 +1006,7 @@ fn run_script_trial(
     let mut cmd = Command::new(prog);
     cmd.args(rest)
         .env("FALSIM_BIN", falsim_bin)
-        .env("FALSIM_HOME", home.root())
+        .env("FALSIM_HOME", home.oci_cache())
         .env("FALSIM_SEED", seed.to_string())
         .env("FALSIM_SCHEDULE", schedule.to_string())
         .env("FALSIM_NEMESIS", if nemesis { "1" } else { "0" })
@@ -1442,6 +1439,7 @@ fn cmd_explore(
     progress: crate::progress::Format,
 ) -> Result<ExitCode> {
     let backend = ExecutionBackend::resolve(args.backend.as_deref())?;
+    let home = &home.with_entry_point(&args.spec)?;
     let mut spec_file = parse_spec_file(&args.spec)?;
     for path in &args.ebpf {
         spec_file.ebpf.push(load_cli_ebpf_file(path)?);
@@ -2403,6 +2401,7 @@ fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
 }
 
 fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
+    let home = &home.with_entry_point(&args.spec)?;
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
     let mut spec_file = parse_spec_file(&args.spec)?;
@@ -2423,7 +2422,6 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     let echo = !args.quiet && !args.json;
     let opts = build_options(home, &guest, &args.common, keyframes, echo)?;
     let fork_opts = falsim_core::guest_control::ForkRunOptions {
-        cache_dir: args.fork_cache_dir.clone(),
         cache_key: args.fork_cache_key.clone(),
         branches_override: None,
         max_workers: args.fork_workers,

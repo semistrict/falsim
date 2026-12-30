@@ -129,7 +129,7 @@ export function resolveLocalClusterSelector(selector: string, isLocalTarget: boo
     return selector;
   }
   try {
-    if (fs.statSync(path.join(selector, "cluster.json")).isFile()) {
+    if (fs.statSync(path.join(selector, "falsim.sqlite")).isFile()) {
       return prefixCwd(selector);
     }
   } catch {

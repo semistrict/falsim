@@ -163,25 +163,54 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     if !executing.is_empty() {
         return Err(Refusal::Executing(executing).into());
     }
-    let Some(collector) = Collector::lock(&home.store())? else {
-        return Err(Refusal::StoreOpen.into());
+    let collector = if home.store().is_dir() {
+        Some(Collector::lock(&home.store())?.ok_or(Refusal::StoreOpen)?)
+    } else {
+        None
     };
+    // Hold each entry through validation and collection. Store::inspect takes
+    // a shared pack lock, so acquire exclusive pack locks only after scanning.
+    let mut entry_leases = Vec::new();
+    for dir in cluster_dirs(home)? {
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid store path")?;
+        let lease = crate::cluster_session::try_lock_cluster_exclusive(home, name)?
+            .ok_or(Refusal::StoreOpen)?;
+        entry_leases.push(lease);
+    }
 
     // Every check has passed: find the garbage, then remove the pages,
     // then the images, the source caches and the leftovers, then the
     // debuginfod caches, each of which a session may be holding until the
     // moment it is locked.
     let assets = scan_live_assets(home, true)?;
-    let images = unused_images_with_used(home, &assets.used_images)?;
+    let mut images = unused_images_with_used(home, &assets.used_images)?;
     let source_caches = orphan_source_caches(home)?;
     let leftovers = leftovers(home, &assets.used_images)?;
     let store_act = match act {
         Act::DryRun => falsim_store::Act::DryRun,
         Act::Remove => falsim_store::Act::Remove,
     };
-    let pages = collector
-        .collect(&assets.live_pages, store_act)
-        .context("collecting the page store")?;
+    let mut stores = Vec::new();
+    for (dir, live) in assets.entries {
+        let chunks = crate::session_db::cluster_chunks_dir(&dir);
+        if chunks.is_dir() {
+            stores.push((Collector::lock(&chunks)?.ok_or(Refusal::StoreOpen)?, live));
+        }
+    }
+    if let Some(collector) = collector {
+        stores.push((collector, assets.live_pages));
+    }
+    let mut pages = Collected::default();
+    for (collector, live) in stores {
+        let collected = collector
+            .collect(&live, store_act)
+            .context("collecting the page store")?;
+        pages.pages += collected.pages;
+        pages.bytes += collected.bytes;
+    }
     if act == Act::Remove {
         for image in &images {
             fs::remove_file(&image.path)
@@ -201,6 +230,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
             removed.with_context(|| format!("removing {}", path.display()))?;
         }
     }
+    images.extend(crate::oci::cache::evict(home, act)?);
     let debuginfod_caches = crate::debuginfod_cache::collect(&home.debuginfod_cache(), act)?;
     Ok(Garbage {
         images,
@@ -239,10 +269,13 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
 /// it takes no lock, so the answer is as of now.
 pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
     let assets = scan_live_assets(home, false)?;
-    unused_images_with_used(home, &assets.used_images)
+    let mut images = unused_images_with_used(home, &assets.used_images)?;
+    images.extend(crate::oci::cache::evict(home, Act::DryRun)?);
+    Ok(images)
 }
 
 struct LiveAssets {
+    entries: Vec<(PathBuf, PageSet)>,
     used_images: HashSet<(u64, u64)>,
     live_pages: PageSet,
     unreadable_keyframes: usize,
@@ -327,6 +360,7 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     }
 
     // 2. Recorded clusters.
+    let mut entries = Vec::new();
     let mut cdirs = cluster_dirs(home)?;
     cdirs.sort();
     for dir in cdirs {
@@ -334,7 +368,7 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
             Ok((hashes, images)) => {
                 named.extend(images);
                 if collect_pages {
-                    live_pages.extend(hashes);
+                    entries.push((dir, hashes.into_iter().collect()));
                 }
             }
             Err(err) => issues.push(ScanIssue {
@@ -407,6 +441,7 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
         }
     }
     Ok(LiveAssets {
+        entries,
         used_images,
         live_pages,
         unreadable_keyframes: 0,
@@ -620,31 +655,8 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         found.push(Leftover { path, bytes });
     }
 
-    // Cached warm-root snapshots for `falsim cluster explore` (rebuilt on
-    // demand on the next exploration run; GC holds `home.alone()` so no
-    // explore process is actively reading or writing them).
-    match fs::read_dir(home.warm_roots()) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-                let bytes = if entry.file_type()?.is_dir() {
-                    crate::home::bytes_under(&path)
-                } else {
-                    entry.metadata()?.len()
-                };
-                found.push(Leftover { path, bytes });
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("reading {}", home.warm_roots().display()));
-        }
-    }
-
-    // Stale OCI staging directories and orphaned OCI metadata under
-    // `$FALSIM_HOME/cache/oci/`.
-    for (path, bytes) in crate::oci::collect_oci_leftovers(home, used_images, alive)? {
+    // Abandoned OCI pulls and builds in runtime scratch.
+    for (path, bytes) in crate::oci::collect_oci_leftovers(home, alive)? {
         found.push(Leftover { path, bytes });
     }
 
@@ -1875,28 +1887,6 @@ mod tests {
             "gc must fail closed on delta-only .ckf chain"
         );
         let _ = fs::remove_dir_all(delta_home.root());
-    }
-
-    #[test]
-    fn gc_reclaims_cached_warm_roots_and_staging_dirs() {
-        let h = home("gc-warm-roots");
-        let cached = h.warm_roots().join("deadbeef");
-        let tmp = h.warm_roots().join(".tmp-deadbeef-1-0");
-        fs::create_dir_all(&cached).unwrap();
-        fs::create_dir_all(&tmp).unwrap();
-        fs::write(cached.join("root.kf"), vec![0xaa; 2048]).unwrap();
-        fs::write(tmp.join("partial"), vec![0xbb; 1024]).unwrap();
-
-        let planned = collect(&h, Act::DryRun).unwrap();
-        assert!(planned.leftovers.iter().any(|l| l.path == cached));
-        assert!(planned.leftovers.iter().any(|l| l.path == tmp));
-        assert!(cached.exists());
-
-        let removed = collect(&h, Act::Remove).unwrap();
-        assert!(removed.leftover_bytes() >= 3072);
-        assert!(!cached.exists());
-        assert!(!tmp.exists());
-        let _ = fs::remove_dir_all(h.root());
     }
 
     #[test]
