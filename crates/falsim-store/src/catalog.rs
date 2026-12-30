@@ -24,7 +24,7 @@ mod schema {
         }
     }
     diesel::table! {
-        chunks (hash) {
+        chunks (pack_id, offset) {
             hash -> Binary,
             pack_id -> BigInt,
             offset -> BigInt,
@@ -67,19 +67,24 @@ impl Index {
     }
 
     pub(crate) fn refresh(&mut self, conn: &mut SqliteConnection) -> Result<()> {
-        if self.cursor.is_some() && self.cursor == last_pack(conn)?.map(|(id, size, _)| (id, size))
-        {
-            return Ok(());
-        }
         let mut query = chunks::table.into_boxed();
         if let Some((pack, end)) = self.cursor {
+            let last = last_pack(conn)?;
+            if last.is_some_and(|(id, size, _)| (id, size) == (pack, end)) {
+                return Ok(());
+            }
             let id = i64::from(pack);
-            // Two index ranges skip the already cached part of the open pack.
-            query = query.filter(
-                chunks::pack_id.gt(id).or(chunks::pack_id
-                    .eq(id)
-                    .and(chunks::offset.ge(i64::try_from(end)?))),
-            );
+            // Keep the common append on one contiguous (pack_id, offset)
+            // range. An OR over all packs can scan the entire ordered index
+            // under the write lock on each handoff between workers.
+            let tail = chunks::pack_id
+                .eq(id)
+                .and(chunks::offset.ge(i64::try_from(end)?));
+            query = if last.is_some_and(|(last_id, _, _)| last_id == pack) {
+                query.filter(tail)
+            } else {
+                query.filter(tail.or(chunks::pack_id.gt(id)))
+            };
         }
         let mut staged = Vec::new();
         let mut cursor = self.cursor;

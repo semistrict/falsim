@@ -115,15 +115,10 @@ const PAGES_PER_WRITER: usize = 64;
 const PAGES_PER_WRITER: usize = 2;
 const MAX_PAGE_WRITERS: usize = 8;
 
-/// How many new pages are compressed before any is written. A batch's
-/// compressed pages are held in memory at once, each in room for the
-/// worst case, a little over 4 KiB, so a full keyframe into a store that
-/// has none of a machine's pages holds 4 MiB of them at a time and not
-/// the machine's memory. Batches of 4096 pages, 16 MiB, took a first run
-/// of echo to 93 MiB at its peak, against 85 MiB with one page at a time;
-/// 1024 still give each of MAX_PAGE_WRITERS threads 128 pages a batch.
+/// Bound each batch to about 32 MiB of uncompressed VM pages. Each batch
+/// publishes its chunk locations and syncs the pack once.
 #[cfg(not(test))]
-const COMPRESS_BATCH: usize = 1024;
+const COMPRESS_BATCH: usize = 8192;
 #[cfg(test)]
 const COMPRESS_BATCH: usize = 8;
 
@@ -369,9 +364,15 @@ impl Store {
                 }
             }
         }
+        if fresh.is_empty() {
+            return Ok(hashes);
+        }
+        // Keep the page cache and WAL open across batches, without holding
+        // the write lock during compression or between keyframes.
+        let mut conn = catalog::connect(&self.layout.db, "rw")?;
         let mut writing = std::mem::take(&mut self.writing);
         for batch in fresh.chunks(COMPRESS_BATCH) {
-            self.put_batch(batch, &mut writing)?;
+            self.put_batch(&mut conn, batch, &mut writing)?;
         }
         self.writing = writing;
         Ok(hashes)
@@ -380,7 +381,12 @@ impl Store {
     /// Compresses `batch`, new pages and their hashes, on threads, one
     /// context of `writing` each, then appends the pages to the pack in
     /// order and their entries to the index.
-    fn put_batch(&mut self, batch: &[(&[u8], Hash)], writing: &mut Vec<Writing>) -> Result<()> {
+    fn put_batch(
+        &mut self,
+        conn: &mut diesel::sqlite::SqliteConnection,
+        batch: &[(&[u8], Hash)],
+        writing: &mut Vec<Writing>,
+    ) -> Result<()> {
         let share = batch.len().div_ceil(writers(batch.len())).max(1);
         let parts = batch.len().div_ceil(share);
         while writing.len() < parts {
@@ -389,7 +395,7 @@ impl Store {
         at_once(batch.chunks(share).zip(writing.iter_mut()), |(part, w)| {
             w.compress(part)
         })?;
-        self.publish(|writer, index| {
+        self.publish(conn, |writer, index| {
             for (part, w) in batch.chunks(share).zip(writing) {
                 let mut start = 0;
                 for ((page, hash), len) in part.iter().zip(&w.lens) {
@@ -410,9 +416,9 @@ impl Store {
     /// directory exclusively, so a cached location cannot move under us.
     fn publish(
         &self,
+        conn: &mut diesel::sqlite::SqliteConnection,
         append: impl FnOnce(&mut PackWriter<'_>, &Locations) -> Result<()>,
     ) -> Result<usize> {
-        let mut conn = catalog::connect(&self.layout.db, "rw")?;
         let mut index = self.index();
         let entries = conn.immediate_transaction::<_, anyhow::Error, _>(|conn| {
             index.refresh(conn)?;
@@ -445,8 +451,9 @@ impl Store {
         pages.sort_unstable_by_key(|(_, loc)| (loc.pack, loc.offset));
         let mut copied = 0;
         let mut bytes = Vec::new();
+        let mut conn = catalog::connect(&self.layout.db, "rw")?;
         for batch in pages.chunks(16384) {
-            copied += self.publish(|writer, index| {
+            copied += self.publish(&mut conn, |writer, index| {
                 for &(hash, loc) in batch {
                     if !index.contains_key(&hash) {
                         bytes.resize(loc.len as usize, 0);
@@ -530,6 +537,7 @@ impl Store {
         }
     }
 }
+
 /// A file opened to lock it. Dropping it gives up the lock for every copy
 /// of the open file: a child that another thread spawns has one until it
 /// starts its program, and closing this one alone would leave the lock held.

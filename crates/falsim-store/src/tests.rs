@@ -472,6 +472,26 @@ fn on_disk(dir: &Path) -> u64 {
 }
 
 #[test]
+fn workers_append_to_one_pack_without_republishing_cached_pages() {
+    let root = tmp("append-tail");
+    let dir = root.join(CHUNKS);
+    let mut first = Store::open(&dir).unwrap();
+    let mut second = Store::open(&dir).unwrap();
+    let pages: Vec<_> = (1..=32).map(page).collect();
+    first.put_all(&slices(&pages[..12])).unwrap();
+    second.put_all(&slices(&pages[8..24])).unwrap();
+    first.put_all(&slices(&pages[16..])).unwrap();
+    second.refresh().unwrap();
+    for p in &pages {
+        assert!(second.cached(&Store::hash(p)));
+    }
+    assert_eq!(second.stats().pages, pages.len());
+    assert_eq!(second.stats().stored_bytes, on_disk_packs(&dir));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn concurrent_workers_deduplicate_and_refresh_across_pack_rollover() {
     let root = tmp("concurrent");
     let dir = root.join(CHUNKS);
