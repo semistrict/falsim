@@ -514,6 +514,10 @@ services:
     assert.equal(sim.node("api").name, "api");
   });
 
+  test("direct clusters default to the running script outside Vitest", () => {
+    assert.equal(new Cluster({ dedicated: true }).entryPoint, process.argv[1]);
+  });
+
   test("runSpec uses the resolved spec path as the recording entry point", async (t) => {
     const expected = path.join(process.cwd(), "suites", "cluster.json");
     const invoke = t.mock.method(AsyncGrpcClient.prototype, "invokeJson", async () => ({}));

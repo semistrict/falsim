@@ -89,6 +89,7 @@ import {
   type ToggleNemesisResult,
   type UntilResult,
 } from "./types.js";
+import { activeVitest } from "./vitestRuntime.js";
 
 function normalizeForwardSpec(item: ForwardSpec): {
   node: string;
@@ -648,7 +649,7 @@ export async function inspect<TName extends string = string>(
 }
 
 export interface ClusterOptions {
-  /** Host script identifying the recording store. Defaults to the running script. */
+  /** Recording store identity. Defaults to the active Vitest file or the running script. */
   entryPoint?: PathInput;
   name?: string;
   subnet?: string;
@@ -1014,7 +1015,12 @@ export class Cluster<TNodeName extends string = string> {
       strictServerOptions: explicitServerOpts,
       protoPath: opts.protoPath,
     });
-    this.entryPoint = this.hostPath(opts.entryPoint ?? process.argv[1] ?? "interactive");
+    this.entryPoint = this.hostPath(
+      opts.entryPoint ??
+        activeVitest?.expect?.getState().testPath ??
+        process.argv[1] ??
+        "interactive",
+    );
     this.backend = opts.backend;
     this.hotbedUrl = opts.hotbedUrl;
 

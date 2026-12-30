@@ -1860,35 +1860,64 @@ pub(crate) fn decode_tree_snapshot(tree_dir: &Path, snap_id: i64) -> Result<Deco
     let db_path = cluster_db_path(tree_dir);
     let mut db = SessionDb::open_readwrite(&db_path)
         .with_context(|| format!("opening fork-tree database {}", db_path.display()))?;
-    let saved_row = db.load_snapshot_by_id(snap_id)?.with_context(|| {
-        format!(
-            "fork-tree database {} has no snapshot snap_id={snap_id}",
-            db_path.display()
-        )
-    })?;
-    if saved_row.kind != SNAPSHOT_KIND_SAVED {
-        bail!(
-            "fork-tree snapshot snap_id={snap_id} has kind {:?}, expected {SNAPSHOT_KIND_SAVED:?}",
-            saved_row.kind
-        );
+    read_tree_snapshot(&mut db, snap_id)
+}
+
+/// Mark only failures decoding saved state in memory. Storage, stream reads
+/// and boot errors must propagate even when a caller requested a cache hit.
+#[derive(Clone, Copy, Debug)]
+struct SnapshotPayload(i64);
+
+impl std::fmt::Display for SnapshotPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decoding saved snapshot snap_id={}", self.0)
     }
-    let state: SavedSessionState = crate::cluster::bincode_deserialize_exact(&saved_row.payload)
+}
+
+/// An unusable cache reference is a miss. The next successful save replaces
+/// it atomically. Other readers may still need the original snapshot.
+pub(crate) fn decode_cached_tree_snapshot(
+    db: &mut SessionDb,
+    snap_id: i64,
+) -> Result<Option<DecodedSavedSnapshot>> {
+    match read_tree_snapshot(db, snap_id) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(err) if err.is::<SnapshotPayload>() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_tree_snapshot(db: &mut SessionDb, snap_id: i64) -> Result<DecodedSavedSnapshot> {
+    let payload = SnapshotPayload(snap_id);
+    let saved_row = db
+        .load_snapshot_by_id(snap_id)?
         .with_context(|| {
             format!(
-                "decoding saved session state snap_id={snap_id} from {}",
-                db_path.display()
+                "fork-tree database {} has no snapshot snap_id={snap_id}",
+                db.path().display()
             )
-        })?;
+        })
+        .context(payload)?;
+    if saved_row.kind != SNAPSHOT_KIND_SAVED {
+        return Err(anyhow::anyhow!(
+            "fork-tree snapshot snap_id={snap_id} has kind {:?}, expected {SNAPSHOT_KIND_SAVED:?}",
+            saved_row.kind
+        ))
+        .context(payload);
+    }
+    let state: SavedSessionState =
+        crate::cluster::bincode_deserialize_exact(&saved_row.payload).context(payload)?;
     let manifest_json = match state.manifest_json {
         Some(json) => json,
         None => serde_json::to_string(&db.read_cluster_manifest()?)?,
     };
-    let manifest_parsed = crate::cluster::parse_cluster_manifest(manifest_json.as_bytes())?;
+    let manifest_parsed =
+        crate::cluster::parse_cluster_manifest(manifest_json.as_bytes()).context(payload)?;
     let stream_id = snap_stream_id(snap_id);
     let kf_rows = db.load_snapshots_by_kind(SNAPSHOT_KIND_KEYFRAME, Some(&stream_id))?;
     let mut keyframes = Vec::with_capacity(kf_rows.len());
     for row in &kf_rows {
-        keyframes.push(decode_keyframe(&row.payload)?);
+        keyframes.push(decode_keyframe(&row.payload).context(payload)?);
     }
     let net_events = db.load_net_events(&stream_id)?;
     let net_events_json = serde_json::to_string(&net_events)?;
@@ -1913,7 +1942,7 @@ pub(crate) fn decode_tree_snapshot(tree_dir: &Path, snap_id: i64) -> Result<Deco
         guest_reports_json: Some(state.guest_reports_json),
         pending_guest_fork: state.pending_guest_fork,
     };
-    let validated = validate_saved_snapshot_fields(raw)?;
+    let validated = validate_saved_snapshot_fields(raw).context(payload)?;
     let mut keyframes = validated.keyframes.into_current();
     for ckf in &mut keyframes {
         crate::cluster::hydrate_node_monitor_idle(ckf);
@@ -6620,6 +6649,86 @@ mod saved_snapshot_tests {
         assert!(decode_saved_snapshot_live_assets(&mismatch_v15).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stale_snapshot_cache_is_a_miss_but_explicit_reads_and_storage_errors_are_strict() {
+        use crate::guest_control::{ForkRunOptions, try_run_fork_tree_from_cache};
+        use crate::session_db::CacheEntry;
+
+        let tmp = std::env::temp_dir().join(format!("falsim-cache-miss-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone())
+            .unwrap()
+            .with_entry_point(Path::new("test.ts"))
+            .unwrap();
+        let dir = home.entry_dir().unwrap();
+        let path = cluster_db_path(dir);
+        let mut db = SessionDb::create(&path, "fork_tree").unwrap();
+        db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))
+            .unwrap();
+        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
+        let keyframe = encode_keyframe(&snapshot.keyframes[0]).unwrap();
+        let state = test_encode_saved_session_state(1, "[]");
+        let save = |db: &mut SessionDb, payload: &[u8], fork_request: Option<&str>| {
+            db.write_fork_snapshot(
+                ForkSnapshot {
+                    cache: Some(CacheEntry {
+                        key: "suite",
+                        fork_request,
+                    }),
+                    parent_id: None,
+                    label: None,
+                    ns: 10,
+                    step: 1,
+                    payload,
+                },
+                &[(10, 1, keyframe.clone())],
+                &[],
+                &[vec![]],
+            )
+            .unwrap()
+        };
+        let stale = save(&mut db, b"old snapshot", None);
+        assert!(
+            decode_cached_tree_snapshot(&mut db, stale)
+                .unwrap()
+                .is_none()
+        );
+        assert!(decode_tree_snapshot(dir, stale).is_err());
+        let fresh = save(&mut db, &state, None);
+        assert_eq!(
+            db.cached_snapshot("setup", "suite").unwrap(),
+            Some((fresh, None))
+        );
+        assert!(
+            decode_cached_tree_snapshot(&mut db, fresh)
+                .unwrap()
+                .is_some()
+        );
+        assert!(db.load_snapshot_by_id(stale).unwrap().is_some());
+
+        let opts = ForkRunOptions {
+            cache_key: Some("suite".into()),
+            ..Default::default()
+        };
+        save(&mut db, &state, Some("invalid json"));
+        assert!(
+            try_run_fork_tree_from_cache(&home, &opts)
+                .unwrap()
+                .is_none()
+        );
+        let request = serde_json::json!({"node":"n0", "branches":[{}]}).to_string();
+        save(&mut db, b"old snapshot", Some(&request));
+        assert!(
+            try_run_fork_tree_from_cache(&home, &opts)
+                .unwrap()
+                .is_none()
+        );
+        drop(db);
+        fs::write(&path, b"invalid sqlite").unwrap();
+        assert!(try_run_fork_tree_from_cache(&home, &opts).is_err());
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

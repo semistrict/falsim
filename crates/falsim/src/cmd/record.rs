@@ -1229,10 +1229,13 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
         "{} replaying {base_side_words} and {found_words}, each of which must replay exactly",
         color::stderr().prefix()
     ));
-    let replayed = replays_exactly(&[
-        (base_side_words.as_str(), &seeded[base_side].base),
-        (found_words.as_str(), found_run),
-    ]);
+    let replayed = replays_exactly(
+        home,
+        &[
+            (base_side_words.as_str(), &seeded[base_side].base),
+            (found_words.as_str(), found_run),
+        ],
+    );
     clear_status();
     replayed?;
 
@@ -1576,14 +1579,14 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
 /// recording again, naming it and saying why: another build recorded it,
 /// or it is not deterministic on this host. Either way no schedule, seed
 /// or directory order decides how it ends.
-fn replays_exactly(runs: &[(&str, &Run)]) -> Result<()> {
+fn replays_exactly(home: &Home, runs: &[(&str, &Run)]) -> Result<()> {
     let replays: Vec<_> = if cfg!(target_os = "macos") {
-        runs.iter().map(|(_, run)| run.replay()).collect()
+        runs.iter().map(|(_, run)| run.replay(home)).collect()
     } else {
         std::thread::scope(|scope| {
             let handles: Vec<_> = runs
                 .iter()
-                .map(|(_, run)| scope.spawn(move || run.replay()))
+                .map(|(_, run)| scope.spawn(move || run.replay(home)))
                 .collect();
             handles
                 .into_iter()
@@ -3116,7 +3119,9 @@ fn store_image(home: &Home, store: &Path, paths: &[PathBuf], name: &str) -> Resu
         names.push(store.to_string_lossy().into_owned());
     }
     let key = blake3::hash(names.join("\n").as_bytes()).to_hex();
-    let image = home.images().join(format!("store-{}.erofs", &key[..32]));
+    let image = home
+        .images_for_write()?
+        .join(format!("store-{}.erofs", &key[..32]));
     if image.exists() {
         return Ok(image);
     }
@@ -3525,11 +3530,15 @@ fn root_image(home: &Home, root: &Path) -> Result<(PathBuf, bool)> {
     // command under many schedules, or running it again, packs it once.
     let (path, root_kind) = if root.is_dir() {
         let key = image::dir_key(root)?;
-        let path = home.images().join(format!("dir-{}.erofs", &key[..32]));
+        let path = home
+            .images_for_write()?
+            .join(format!("dir-{}.erofs", &key[..32]));
         (path, RootKind::Dir)
     } else if root.is_file() {
         let key = image::hash_file(root)?;
-        let path = home.images().join(format!("tar-{}.erofs", &key[..32]));
+        let path = home
+            .images_for_write()?
+            .join(format!("tar-{}.erofs", &key[..32]));
         (path, RootKind::Tar)
     } else {
         bail!("{} is neither a directory nor a file", root.display());

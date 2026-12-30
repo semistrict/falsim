@@ -10,6 +10,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -83,6 +84,33 @@ class ExploreSitesFromPathTest(unittest.TestCase):
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = prev
+
+    def test_direct_clusters_use_the_current_pytest_file(self) -> None:
+        root = Path.cwd() / "suite"
+        modules = {
+            "pytest": types.ModuleType("pytest"),
+            "falsim_sdk.pytest_plugin": SimpleNamespace(root_path=root),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(os.environ):
+            plugin = modules["falsim_sdk.pytest_plugin"]
+            plugin.collecting_file = root / "test_import.py"
+            imported = self.cluster_mod.Cluster(dedicated=True)
+            self.assertEqual(imported.entry_point, str(plugin.collecting_file))
+            plugin.collecting_file = None
+            for filename in ("api/test_app.py", "db/test_app.py"):
+                os.environ["PYTEST_CURRENT_TEST"] = f"{filename}::TestApp::test_read[a::b] (call)"
+                cluster = self.cluster_mod.Cluster(dedicated=True)
+                self.assertEqual(cluster.entry_point, str(root / filename))
+            explicit = self.cluster_mod.Cluster(entry_point="runner.py", dedicated=True)
+            self.assertEqual(explicit.entry_point, os.path.abspath("runner.py"))
+
+    def test_subprocess_uses_its_script_even_with_inherited_pytest_env(self) -> None:
+        script = os.path.abspath("runner.py")
+        with patch.dict(sys.modules, {"__main__": SimpleNamespace(__file__=script)}), patch.dict(
+            os.environ, PYTEST_CURRENT_TEST="tests/test_app.py::test_read (call)"
+        ):
+            sys.modules.pop("pytest", None)
+            self.assertEqual(self.cluster_mod.Cluster(dedicated=True).entry_point, script)
 
     def test_snapshot_cache_uses_the_entry_point_and_no_export_path(self) -> None:
         requests = {}

@@ -1054,9 +1054,11 @@ impl Run {
     /// Runs the same inputs again and compares traces, events first and
     /// then read and write records. None when the new trace is identical,
     /// which is the claim every run makes.
-    pub fn replay(&self) -> Result<Option<falsim_trace::Divergence>> {
+    pub fn replay(&self, home: &Home) -> Result<Option<falsim_trace::Divergence>> {
         if self.cluster_node.is_some() {
-            return Ok(self.replay_machine(&Home::open()?, None, CompareMachine::Never)?.divergence);
+            return Ok(self
+                .replay_machine(home, None, CompareMachine::Never)?
+                .divergence);
         }
         let original = self.trace()?;
         let mut recorder = Recorder::default();

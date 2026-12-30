@@ -510,6 +510,10 @@ fn verdict_line(workaround_known: bool, exact: bool) -> String {
 
 /// Caches a self-test verdict for this boot.
 pub fn remember(home: &crate::Home, workaround_known: bool, exact: bool) -> Result<()> {
+    // A diagnostic in a project without recordings has no cache to update.
+    if !home.root().try_exists()? {
+        return Ok(());
+    }
     fs::write(
         home.root().join(SELFTEST_CACHE),
         verdict_line(workaround_known, exact),

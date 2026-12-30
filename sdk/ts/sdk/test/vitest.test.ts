@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { AsyncGrpcClient } from "../dist/grpcClient.js";
-import type { SnapshotHandle } from "../dist/index.js";
+import { Cluster, type SnapshotHandle } from "../dist/index.js";
 import { falsimComposePlugin } from "../dist/vite.js";
 import {
   connectPlaywright,
@@ -56,6 +56,14 @@ describe("falsim/vite compose plugin", () => {
 });
 
 describe("falsim/vitest helpers", () => {
+  test("direct clusters use this test file unless an entry point is specified", () => {
+    const file = expect.getState().testPath;
+    expect(file).toBeDefined();
+    expect(new Cluster({ dedicated: true }).entryPoint).toBe(file);
+    const explicit = new Cluster({ dedicated: true, entryPoint: "runner.ts" });
+    expect(explicit.entryPoint).toBe(path.join(process.cwd(), "runner.ts"));
+  });
+
   test("resolveVitestBaseTest locates the active Vitest test runner automatically", () => {
     const resolved = resolveVitestBaseTest();
     expect(typeof resolved).toBe("function");

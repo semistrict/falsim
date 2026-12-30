@@ -447,8 +447,26 @@ class ClusterInspection:
         return f"{scheme}://{host}:{port}"
 
 
+def _default_entry_point() -> str:
+    # Subprocesses inherit PYTEST_CURRENT_TEST even when running a separate script.
+    if "pytest" in sys.modules:
+        plugin = sys.modules.get("falsim_sdk.pytest_plugin")
+        collecting = getattr(plugin, "collecting_file", None)
+        if collecting is not None:
+            return str(collecting)
+        test_file, sep, _ = os.environ.get("PYTEST_CURRENT_TEST", "").partition("::")
+        if sep and test_file:
+            root = getattr(plugin, "root_path", None)
+            return os.path.join(root, test_file) if root else test_file
+    return getattr(sys.modules.get("__main__"), "__file__", None) or "interactive"
+
+
 class Cluster:
-    """Async interactive controller for a deterministic multi-node Falsim cluster."""
+    """Async interactive controller for a deterministic multi-node Falsim cluster.
+
+    The recording store defaults to the active pytest file or the running
+    script. Pass entry_point to choose a different file explicitly.
+    """
 
     def __init__(
         self,
@@ -562,8 +580,7 @@ class Cluster:
             strict_server_options=explicit_server_opts,
         )
 
-        script = getattr(sys.modules.get("__main__"), "__file__", None)
-        self.entry_point = self._host_path(entry_point or script or "interactive")
+        self.entry_point = self._host_path(entry_point or _default_entry_point())
         self._backend = backend
         self._hotbed_url = hotbed_url
         self._corpus_in: Optional[str] = None

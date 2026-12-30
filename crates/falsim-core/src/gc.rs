@@ -187,7 +187,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     // moment it is locked.
     let assets = scan_live_assets(home, true)?;
     let mut images = unused_images_with_used(home, &assets.used_images)?;
-    let source_caches = orphan_source_caches(home)?;
+    let source_caches = orphan_source_caches(home, &assets.run_ids)?;
     let leftovers = leftovers(home, &assets.used_images)?;
     let store_act = match act {
         Act::DryRun => falsim_store::Act::DryRun,
@@ -244,7 +244,7 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
 
 /// The source file caches whose run is not in the home, removed or
 /// imported elsewhere before `falsim remove` took its cache with it.
-fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
+fn orphan_source_caches(home: &Home, run_ids: &HashSet<String>) -> Result<Vec<SourceCacheOrphan>> {
     let entries = match fs::read_dir(home.source_cache()) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -253,7 +253,11 @@ fn orphan_source_caches(home: &Home) -> Result<Vec<SourceCacheOrphan>> {
     let mut orphans = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if home.runs().join(entry.file_name()).is_dir() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|id| run_ids.contains(id))
+        {
             continue;
         }
         let path = entry.path();
@@ -275,6 +279,7 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
 }
 
 struct LiveAssets {
+    run_ids: HashSet<String>,
     entries: Vec<(PathBuf, PageSet)>,
     used_images: HashSet<(u64, u64)>,
     live_pages: PageSet,
@@ -340,12 +345,16 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut live_pages = PageSet::default();
     let mut issues: Vec<ScanIssue> = Vec::new();
 
+    let mut run_ids = HashSet::new();
     // 1. Standalone runs.
     let mut rdirs = run_dirs(home)?;
     rdirs.sort();
     for dir in rdirs {
         match scan_standalone_run_dir(&dir, collect_pages) {
             Ok((images, hashes)) => {
+                if let Some(id) = dir.file_name().and_then(|id| id.to_str()) {
+                    run_ids.insert(id.to_owned());
+                }
                 named.extend(images);
                 if collect_pages {
                     live_pages.extend(hashes);
@@ -364,11 +373,12 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
     let mut cdirs = cluster_dirs(home)?;
     cdirs.sort();
     for dir in cdirs {
-        match scan_cluster_dir_assets(&dir) {
-            Ok((hashes, images)) => {
-                named.extend(images);
+        match crate::cluster::scan_cluster_dir_assets(&dir) {
+            Ok(assets) => {
+                named.extend(assets.images);
+                run_ids.extend(assets.run_ids);
                 if collect_pages {
-                    entries.push((dir, hashes.into_iter().collect()));
+                    entries.push((dir, assets.hashes.into_iter().collect()));
                 }
             }
             Err(err) => issues.push(ScanIssue {
@@ -441,6 +451,7 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
         }
     }
     Ok(LiveAssets {
+        run_ids,
         entries,
         used_images,
         live_pages,
@@ -888,8 +899,13 @@ fn dir_contains_used_image(dir: &Path, used_images: &HashSet<(u64, u64)>) -> Res
 /// first way of building images kept them, and the directory of each way
 /// since.
 fn image_dirs(home: &Home) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(home.image_cache()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
     let mut dirs = vec![home.image_cache()];
-    for entry in fs::read_dir(home.image_cache())? {
+    for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             dirs.push(entry.path());
@@ -998,12 +1014,6 @@ fn cluster_dirs(home: &Home) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(dirs)
-}
-
-/// Authoritative single-pass cluster live-asset scanner shared by `falsim gc`
-/// and `falsim cluster prune --invalid`.
-pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
-    crate::cluster::scan_cluster_dir_keyframes(dir)
 }
 
 #[cfg(test)]
@@ -1355,6 +1365,42 @@ mod tests {
         crate::keyframes::save(&dir, &good_kf).unwrap();
         assert!(collect(&home, Act::DryRun).is_err());
 
+        fs::remove_dir_all(home.root()).unwrap();
+    }
+
+    #[test]
+    fn gc_keeps_source_caches_for_every_entry_recording() {
+        use crate::source_cache::{Entry, SourceCache, Version};
+        let home = home("entry-source-caches");
+        let store = home.clusters().join("test.ts-0123456789abcdef");
+        let path = crate::session_db::cluster_db_path(&store);
+        let ids = ["deadbeef00000001", "deadbeef00000002"];
+        let source = Entry::File(b"int x;".to_vec());
+        {
+            let mut db = crate::session_db::SessionDb::create(&path, "fork_tree").unwrap();
+            for id in ids {
+                let mut manifest = crate::cluster_session::test_cluster_manifest(&["n0"]);
+                manifest.id = falsim_trace::manifest::RunId::parse(id).unwrap();
+                db.write_run_recording(&manifest, None, &[], &[], &[vec![]], true)
+                    .unwrap();
+                SourceCache::of(&home, id)
+                    .put(Version::Original, "/src/a.c", &source)
+                    .unwrap();
+            }
+        }
+        assert!(settled(&home, Act::DryRun).source_caches.is_empty());
+        crate::cluster::ClusterRun::remove_many(&home, &[ids[1].into()]).unwrap();
+        let gone = home.source_cache().join(ids[1]);
+        for act in [Act::DryRun, Act::Remove] {
+            let collected = settled(&home, act);
+            assert_eq!(collected.source_caches.len(), 1);
+            assert_eq!(collected.source_caches[0].path, gone);
+            assert_eq!(gone.exists(), act == Act::DryRun);
+            assert_eq!(
+                SourceCache::of(&home, ids[0]).get(Version::Original, "/src/a.c"),
+                Some(source.clone())
+            );
+        }
         fs::remove_dir_all(home.root()).unwrap();
     }
 

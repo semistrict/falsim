@@ -1241,8 +1241,10 @@ fn start_session_from_params(
             let mut db = crate::session_db::SessionDb::open_readwrite(&path)?;
             if clear {
                 db.clear_cache("setup", &key)?;
-            } else if let Some((id, _)) = db.cached_snapshot("setup", &key)? {
-                let saved = crate::cluster_session::decode_tree_snapshot(&dir, id)?;
+            } else if let Some((id, _)) = db.cached_snapshot("setup", &key)?
+                && let Some(saved) =
+                    crate::cluster_session::decode_cached_tree_snapshot(&mut db, id)?
+            {
                 return ClusterSession::start_from_tree_snapshot(
                     home,
                     dir,

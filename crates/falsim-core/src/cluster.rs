@@ -1744,13 +1744,19 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
     )
 }
 
+pub(crate) struct ClusterAssets {
+    pub hashes: Vec<[u8; 32]>,
+    pub images: Vec<PathBuf>,
+    pub run_ids: Vec<String>,
+}
+
 /// Scans a recorded cluster run directory's `falsim.sqlite` database,
 /// validating the manifest, every recorded `keyframe` row (including per-boot
 /// RAM chains, VirtIO topology, and page bounds against the manifest), and
 /// verifying every referenced non-zero page hash exists in the cluster's local
 /// `chunks/` store. Returns all external host image paths referenced by the
 /// cluster so `falsim gc` keeps them protected.
-pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
     let db_path = crate::session_db::cluster_db_path(dir);
     let mut db = crate::session_db::SessionDb::open_readonly(&db_path).with_context(|| {
         format!(
@@ -1780,6 +1786,8 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
         runs_by_id.insert(m.id.as_str().to_string(), m);
     }
 
+    // Snapshot stream IDs below are internal and do not own source caches.
+    let run_ids = runs_by_id.keys().cloned().collect();
     if db.session_kind()? == "fork_tree" {
         for saved in db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)? {
             let snapshot = crate::cluster_session::decode_tree_snapshot(dir, saved.snap_id)?;
@@ -1859,7 +1867,11 @@ pub(crate) fn scan_cluster_dir_keyframes(dir: &Path) -> Result<(Vec<[u8; 32]>, V
         &local_hashes,
         &crate::session_db::cluster_chunks_dir(dir),
     )?;
-    Ok((local_hashes, images))
+    Ok(ClusterAssets {
+        hashes: local_hashes,
+        images,
+        run_ids,
+    })
 }
 
 fn validate_manifest_node_root_fields(
@@ -2353,7 +2365,9 @@ fn resolve_root_image(
 
     if root.is_dir() {
         let key = crate::image::dir_key(root)?;
-        let out = home.images().join(format!("dir-{}.erofs", &key[..32]));
+        let out = home
+            .images_for_write()?
+            .join(format!("dir-{}.erofs", &key[..32]));
         if !out.exists() {
             let tmp = crate::image::temp_beside(&out);
             crate::image::from_dir(root, &tmp)?;
@@ -2378,7 +2392,9 @@ fn resolve_root_image(
     }
 
     let key = crate::image::hash_file(root)?;
-    let out = home.images().join(format!("tar-{}.erofs", &key[..32]));
+    let out = home
+        .images_for_write()?
+        .join(format!("tar-{}.erofs", &key[..32]));
     if !out.exists() {
         let tmp = crate::image::temp_beside(&out);
         crate::image::from_tar(root, &tmp)?;
@@ -2419,7 +2435,9 @@ fn resolve_nix_packages(
             .as_bytes(),
     )
     .to_hex();
-    let out = home.images().join(format!("nix-{}.erofs", &key[..32]));
+    let out = home
+        .images_for_write()?
+        .join(format!("nix-{}.erofs", &key[..32]));
     if !out.exists() {
         let tmp = crate::image::temp_beside(&out);
         let store = Path::new(crate::nix::STORE);
@@ -4776,54 +4794,7 @@ impl ClusterRun {
         )
     }
 
-    /// Finds a cluster directory whose manifest cannot be opened (`cluster.json`
-    /// missing, corrupt, or unsupported) by exact directory name or unique prefix.
-    pub fn find_unreadable(home: &Home, query: &str) -> Option<String> {
-        if query.is_empty()
-            || query == ".staging"
-            || query.contains('/')
-            || query.contains('\\')
-            || query == "."
-            || query == ".."
-        {
-            return None;
-        }
-        let entries = fs::read_dir(home.clusters()).ok()?;
-        let mut matches = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".staging" || !name.starts_with(query) {
-                continue;
-            }
-            if ClusterRun::open(&entry.path()).is_err() {
-                matches.push(name);
-            }
-        }
-        if let Some(exact) = matches.iter().position(|n| n == query) {
-            return Some(matches.swap_remove(exact));
-        }
-        match matches.len() {
-            1 => matches.pop(),
-            _ => None,
-        }
-    }
-
-    /// Resolves a cluster selector (`id`, prefix, name, `@N`, path, or unreadable
-    /// directory id/prefix) to its cluster directory name inside `home.clusters()`.
-    pub fn resolve_for_removal(home: &Home, query: &str) -> Result<String> {
-        match ClusterRun::find(home, query) {
-            Ok(run) => Ok(run.manifest.id.as_str().to_string()),
-            Err(err) => ClusterRun::find_unreadable(home, query).ok_or(err),
-        }
-    }
-
-    /// Removes a cluster run directory from `home`.
+    /// Removes one recorded run, preserving other runs and cached snapshots.
     pub fn remove(home: &Home, id: &RunId) -> Result<()> {
         ClusterRun::remove_many(home, &[id.as_str().to_owned()]).map(|_| ())
     }
@@ -4839,116 +4810,78 @@ impl ClusterRun {
         Ok(())
     }
 
-    /// Removes a cluster directory named `dir_name` under `home.clusters()`.
-    /// Rejects `.staging`, path-traversal components, and clusters currently
-    /// locked by an active recorder, publisher, or reader (`lock_cluster_read`).
-    pub fn remove_by_name(home: &Home, dir_name: &str) -> Result<()> {
-        ClusterRun::validate_dir_name(dir_name)?;
-        let dir = home.clusters().join(dir_name);
-        if !dir.is_dir() {
-            bail!("cluster run {dir_name} does not exist");
-        }
-        let Some(_lock) = crate::cluster_session::try_lock_cluster_exclusive(home, dir_name)?
-        else {
-            bail!(
-                "cluster {dir_name} is currently in use (recording or being read); try again once it finishes"
-            );
-        };
-        if !dir.is_dir() {
-            bail!("cluster run {dir_name} does not exist");
-        }
-        fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
-    }
-
-    /// Transactionally resolves and locks every cluster selector in `queries`
-    /// before removing any directory or fork-tree run. Refuses if any selector
-    /// cannot be resolved or is currently in use (recording, publishing, or
-    /// being read). When the last run inside a shared `fork_tree` directory is
-    /// removed, the entire tree directory (including its local `chunks/`) is
-    /// deleted immediately.
+    /// Resolve every selector to a recorded run and lock all affected stores
+    /// before removing anything. An unreadable store cannot identify a run.
     pub fn remove_many(home: &Home, queries: &[String]) -> Result<Vec<String>> {
         let _in_use = home.in_use()?;
-        // Map each resolved run to `(dir_name, run_id, whole_dir_removal)`.
-        let mut targets: Vec<(String, String, bool)> = Vec::with_capacity(queries.len());
-        let mut seen_runs: HashSet<String> = HashSet::new();
+        let mut targets = Vec::with_capacity(queries.len());
+        let mut seen_runs = HashSet::new();
         for q in queries {
-            match ClusterRun::find(home, q) {
-                Ok(run) => {
-                    let run_id = run.manifest.id.as_str().to_string();
-                    if !seen_runs.insert(run_id.clone()) {
-                        continue;
-                    }
-                    let dir_name = run
-                        .dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .ok_or_else(|| anyhow::anyhow!("invalid cluster path {}", run.dir.display()))?
-                        .to_string();
-                    let whole_dir = dir_name == run_id;
-                    targets.push((dir_name, run_id, whole_dir));
-                }
-                Err(err) => {
-                    let dir_name = ClusterRun::find_unreadable(home, q).ok_or(err)?;
-                    if !seen_runs.insert(dir_name.clone()) {
-                        continue;
-                    }
-                    targets.push((dir_name.clone(), dir_name, true));
-                }
+            let run = ClusterRun::find(home, q)?;
+            let dir_name = run
+                .dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid entry directory")?;
+            ClusterRun::validate_dir_name(dir_name)?;
+            let dir = home.clusters().join(dir_name);
+            if !fs::symlink_metadata(&dir)?.is_dir()
+                || dir.canonicalize()? != run.dir.canonicalize()?
+            {
+                bail!("cluster {} is outside the project store", run.dir.display());
+            }
+            let target = (dir_name.to_owned(), run.manifest.id.as_str().to_owned());
+            if seen_runs.insert(target.clone()) {
+                targets.push(target);
             }
         }
         // Acquire exclusive locks in deterministic directory-name order so
         // multiple runs from the same fork-tree directory share one lock.
-        let mut dir_names: Vec<String> = targets.iter().map(|(d, _, _)| d.clone()).collect();
+        let mut dir_names: Vec<String> = targets.iter().map(|(d, _)| d.clone()).collect();
         dir_names.sort();
         dir_names.dedup();
-        let mut locks: HashMap<String, falsim_store::LockFile> = HashMap::new();
-        for dir_name in &dir_names {
-            ClusterRun::validate_dir_name(dir_name)?;
-            let dir = home.clusters().join(dir_name);
-            if !dir.is_dir() {
-                bail!("cluster run {dir_name} does not exist");
-            }
-            let Some(lock) = crate::cluster_session::try_lock_cluster_exclusive(home, dir_name)?
+        let mut locks = Vec::with_capacity(dir_names.len());
+        for dir_name in dir_names {
+            let Some(lock) = crate::cluster_session::try_lock_cluster_exclusive(home, &dir_name)?
             else {
                 bail!(
                     "cluster {dir_name} is currently in use (recording or being read); try again once it finishes"
                 );
             };
-            if !dir.is_dir() {
-                bail!("cluster run {dir_name} does not exist");
+            locks.push(lock);
+        }
+
+        // A recording may have disappeared between lookup and locking. Check
+        // the rows again under the leases before deleting the first one.
+        let mut databases = HashMap::new();
+        for (dir_name, run_id) in &targets {
+            let db = match databases.entry(dir_name) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let path = crate::session_db::cluster_db_path(&home.clusters().join(dir_name));
+                    entry.insert(crate::session_db::SessionDb::open_readwrite(&path)?)
+                }
+            };
+            if db.read_run_manifest(run_id)?.is_none() {
+                bail!("cluster run {run_id} does not exist");
             }
-            locks.insert(dir_name.clone(), lock);
         }
 
         let mut removed = Vec::with_capacity(targets.len());
-        for (dir_name, run_id, whole_dir) in targets {
-            let dir = home.clusters().join(&dir_name);
-            if !dir.is_dir() {
-                removed.push(run_id);
-                continue;
+        for (dir_name, run_id) in &targets {
+            let db = databases.get_mut(dir_name).expect("validated entry");
+            let remaining = db.delete_run(run_id)?;
+            let dir = home.clusters().join(dir_name);
+            if remaining == 0 && !db.has_snapshots()? && !crate::explore::has_warm_roots(&dir)? {
+                databases.remove(dir_name);
+                fs::remove_dir_all(&dir)
+                    .with_context(|| format!("removing empty store {}", dir.display()))?;
             }
-            if whole_dir {
-                fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
-            } else {
-                let db_path = crate::session_db::cluster_db_path(&dir);
-                let remaining = {
-                    let mut db = crate::session_db::SessionDb::open_readwrite(&db_path)?;
-                    let rem = db.delete_run(&run_id)?;
-                    if rem > 0 || db.has_snapshots()? || crate::explore::has_warm_roots(&dir)? {
-                        db.seal_single_file()?;
-                        1
-                    } else {
-                        0
-                    }
-                };
-                if remaining == 0 {
-                    fs::remove_dir_all(&dir)
-                        .with_context(|| format!("removing empty fork tree {}", dir.display()))?;
-                }
-            }
-            removed.push(run_id);
+            removed.push(run_id.clone());
         }
-        drop(locks);
+        for db in databases.values_mut() {
+            db.seal_single_file()?;
+        }
         Ok(removed)
     }
 }
@@ -5094,7 +5027,7 @@ fn cluster_dir_created_secs(dir: &Path, manifest: Option<&ClusterManifest>) -> u
 fn validate_cluster_dir(dir: &Path) -> Result<ClusterRun> {
     let run = ClusterRun::open(dir)?;
     let _ = validate_manifest_and_collect_images(&run.manifest)?;
-    let _ = crate::gc::scan_cluster_dir_assets(dir)?;
+    let _ = scan_cluster_dir_assets(dir)?;
     Ok(run)
 }
 
@@ -9407,52 +9340,41 @@ mod keyframe_file_tests {
     }
 
     #[test]
-    fn cluster_find_unreadable_and_remove_by_name_rejects_traversal() {
-        let dir = std::env::temp_dir().join(format!(
-            "falsim-unreadable-cluster-{}",
-            std::process::id()
-        ));
+    fn remove_requires_a_readable_run_and_preserves_sibling_recordings() {
+        let dir =
+            std::env::temp_dir().join(format!("falsim-unreadable-cluster-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let home = Home::at(dir.clone()).unwrap();
+        let broken = "example.ts-0123456789abcdef";
+        let broken_dir = home.clusters().join(broken);
+        fs::create_dir_all(&broken_dir).unwrap();
+        let corrupt = crate::session_db::cluster_db_path(&broken_dir);
+        fs::write(&corrupt, b"corrupt").unwrap();
 
-        let no_manifest = home.clusters().join("deadbeef00000001");
-        let corrupt_manifest = home.clusters().join("deadcafe00000002");
-        let staging = home.clusters().join(".staging");
-        fs::create_dir_all(&no_manifest).unwrap();
-        fs::create_dir_all(&corrupt_manifest).unwrap();
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(
-            crate::session_db::cluster_db_path(&corrupt_manifest),
-            b"{corrupt",
-        )
-        .unwrap();
+        let store = home.clusters().join("other.ts-0123456789abcdef");
+        let path = crate::session_db::cluster_db_path(&store);
+        let first = "deadbeef00000001";
+        let second = "deadcafe00000002";
+        {
+            let mut db = crate::session_db::SessionDb::create(&path, "fork_tree").unwrap();
+            for id in [first, second] {
+                let mut m = crate::cluster_session::test_cluster_manifest(&["n0"]);
+                m.id = RunId::parse(id).unwrap();
+                db.write_run_recording(&m, None, &[], &[], &[vec![]], true)
+                    .unwrap();
+            }
+        }
 
-        assert_eq!(
-            ClusterRun::find_unreadable(&home, "deadbeef").as_deref(),
-            Some("deadbeef00000001")
-        );
-        assert_eq!(
-            ClusterRun::find_unreadable(&home, "deadcafe00000002").as_deref(),
-            Some("deadcafe00000002")
-        );
-        // Ambiguous prefix returns None.
-        assert!(ClusterRun::find_unreadable(&home, "dead").is_none());
-        // Never matches .staging or traversal paths.
-        assert!(ClusterRun::find_unreadable(&home, ".staging").is_none());
-        assert!(ClusterRun::find_unreadable(&home, "..").is_none());
-        assert!(ClusterRun::find_unreadable(&home, "a/b").is_none());
-
-        assert!(ClusterRun::remove_by_name(&home, ".staging").is_err());
-        assert!(ClusterRun::remove_by_name(&home, "..").is_err());
-        assert!(ClusterRun::remove_by_name(&home, "a/b").is_err());
-
-        let resolved = ClusterRun::resolve_for_removal(&home, "deadbeef").unwrap();
-        assert_eq!(resolved, "deadbeef00000001");
-        ClusterRun::remove_by_name(&home, &resolved).unwrap();
-        assert!(!no_manifest.exists());
-        assert!(staging.exists());
-
-        let _ = fs::remove_dir_all(&dir);
+        for selector in ["example", broken, ".staging", "..", "a/b", "dead"] {
+            assert!(ClusterRun::remove_many(&home, &[first.into(), selector.into()]).is_err());
+            assert_eq!(fs::read(&corrupt).unwrap(), b"corrupt");
+            assert_eq!(ClusterRun::list(&home).unwrap().len(), 2);
+        }
+        let removed = ClusterRun::remove_many(&home, &["deadbeef".into(), first.into()]).unwrap();
+        assert_eq!(removed, [first]);
+        assert_eq!(ClusterRun::list(&home).unwrap().len(), 1);
+        assert!(ClusterRun::find(&home, second).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -9799,8 +9721,8 @@ mod keyframe_file_tests {
         );
         assert!(recording_dir.exists());
         assert!(
-            ClusterRun::remove_by_name(&home, recording_id).is_err(),
-            "remove_by_name must refuse while recording lock is held"
+            ClusterRun::remove_many(&home, &[recording_id.into()]).is_err(),
+            "remove_many must refuse while recording lock is held"
         );
         assert!(recording_dir.exists());
         drop(rec_lock);
@@ -10560,7 +10482,7 @@ mod keyframe_file_tests {
             db.seal_single_file().unwrap();
         }
         assert!(
-            crate::gc::scan_cluster_dir_assets(&skip_kf_dir).is_err(),
+            scan_cluster_dir_assets(&skip_kf_dir).is_err(),
             "GC must reject mismatched root_blk even without keyframes"
         );
 
@@ -10584,7 +10506,7 @@ mod keyframe_file_tests {
             db.seal_single_file().unwrap();
         }
         assert!(
-            crate::gc::scan_cluster_dir_assets(&skip_kf_no_img_dir).is_err(),
+            scan_cluster_dir_assets(&skip_kf_no_img_dir).is_err(),
             "GC must reject root_blk without spec.image even without keyframes"
         );
 

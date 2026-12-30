@@ -1163,16 +1163,17 @@ pub fn try_run_fork_tree_from_cache(
         return Ok(None);
     };
     let read_lease = crate::cluster_session::entry_lease(home, tree_dir)?;
-    if !crate::session_db::has_cluster_db(tree_dir) {
+    let db_path = crate::session_db::cluster_db_path(tree_dir);
+    if !db_path.try_exists()? {
         return Ok(None);
     }
-    let mut db =
-        crate::session_db::SessionDb::open_readonly(&crate::session_db::cluster_db_path(tree_dir))?;
+    let mut db = crate::session_db::SessionDb::open_readonly(&db_path)?;
     let Some((snap_id, Some(request))) = db.cached_snapshot("fork", key)? else {
         return Ok(None);
     };
-    drop(db);
-    let meta: CachedForkMeta = serde_json::from_str(&request)?;
+    let Ok(meta) = serde_json::from_str::<CachedForkMeta>(&request) else {
+        return Ok(None);
+    };
     let tree_dir = tree_dir.to_owned();
     let branches = opts
         .branches_override
@@ -1182,9 +1183,12 @@ pub fn try_run_fork_tree_from_cache(
         return Ok(None);
     }
 
-    let decoded = Arc::new(crate::cluster_session::decode_tree_snapshot(
-        &tree_dir, snap_id,
-    )?);
+    let Some(snapshot) = crate::cluster_session::decode_cached_tree_snapshot(&mut db, snap_id)?
+    else {
+        return Ok(None);
+    };
+    drop(db);
+    let decoded = Arc::new(snapshot);
 
     // Derive the exact same guest-visible cluster name for branch 0 as a cold
     // run so warm cache hits are bit-for-bit identical in `sim.status().name`.

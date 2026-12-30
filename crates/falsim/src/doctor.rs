@@ -346,7 +346,8 @@ fn disk(home: &Home) -> Finding {
             + bytes_under(&home.source_cache())
             + bytes_under(&home.source_lists())
             + bytes_under(&home.debuginfod_cache()),
-        free: free_bytes(home.root()),
+        // A new project has no staging directory yet.
+        free: home.root().ancestors().find_map(free_bytes),
     };
     usage.finding(&home.clusters())
 }

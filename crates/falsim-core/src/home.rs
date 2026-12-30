@@ -107,6 +107,8 @@ fn root_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<PathBuf
 }
 
 impl Home {
+    /// Locate the current project without creating a store. Listing runs in a
+    /// project that has never recorded anything must work on read-only media.
     pub fn open() -> Result<Home> {
         let project = std::env::current_dir()?;
         let oci = root_from(|name| std::env::var_os(name))?;
@@ -115,23 +117,21 @@ impl Home {
 
     /// Construct an isolated project and image cache under a caller-owned root.
     pub fn at(root: PathBuf) -> Result<Home> {
+        fs::create_dir_all(&root)?;
         let home = Self::new(root.clone(), root.clone(), root.join("oci"))?;
         fs::create_dir_all(home.runs())?;
+        fs::create_dir_all(home.clusters())?;
+        fs::create_dir_all(home.images())?;
         Ok(home)
     }
 
     fn new(root: PathBuf, project: PathBuf, oci: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&root)?;
-        let project = project.canonicalize()?;
-        let home = Home {
+        Ok(Home {
             root,
-            project,
+            project: project.canonicalize()?,
             oci,
             entry_dir: None,
-        };
-        fs::create_dir_all(home.clusters())?;
-        fs::create_dir_all(home.images())?;
-        Ok(home)
+        })
     }
 
     /// The input path defines the store. Its contents only affect cache keys.
@@ -207,6 +207,13 @@ impl Home {
         self.image_cache().join(IMAGES)
     }
 
+    /// Prepare the cache when a root filesystem needs packing.
+    pub fn images_for_write(&self) -> Result<PathBuf> {
+        let dir = self.images();
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(dir)
+    }
+
     /// The directory that holds the image cache of each way of building
     /// images, and the images of the first way at its top.
     pub fn image_cache(&self) -> PathBuf {
@@ -264,15 +271,17 @@ impl Home {
         self.root.join("cache").join("debuginfod")
     }
 
-    fn lock_file(&self) -> Result<LockFile> {
-        let path = self.root.join(LOCK);
+    fn lock_file(&self, name: &str) -> Result<LockFile> {
+        fs::create_dir_all(&self.root)
+            .with_context(|| format!("creating {}", self.root.display()))?;
+        let path = self.root.join(name);
         falsim_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))
     }
 
     /// Holds the home in use until the result is dropped, waiting first
     /// for a `falsim gc` that has it alone.
     pub fn in_use(&self) -> Result<InUse> {
-        let lock = self.lock_file()?;
+        let lock = self.lock_file(LOCK)?;
         match lock.try_lock_shared() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
@@ -287,15 +296,10 @@ impl Home {
         Ok(InUse { _lock: lock })
     }
 
-    fn runs_lock_file(&self) -> Result<LockFile> {
-        let path = self.root.join(RUNS_LOCK);
-        falsim_store::open_lock(&path).with_context(|| format!("creating {}", path.display()))
-    }
-
     /// Holds the runs while this process registers one, waiting first
     /// for a removal that has them alone.
     pub fn registering(&self) -> Result<Registering> {
-        let lock = self.runs_lock_file()?;
+        let lock = self.lock_file(RUNS_LOCK)?;
         lock.lock_shared()
             .with_context(|| format!("locking the runs in {}", self.root.display()))?;
         Ok(Registering { _lock: lock })
@@ -304,7 +308,7 @@ impl Home {
     /// The runs to this process alone, from listing them to deleting
     /// some, waiting first for any registration under way.
     pub fn removing(&self) -> Result<Removing> {
-        let lock = self.runs_lock_file()?;
+        let lock = self.lock_file(RUNS_LOCK)?;
         lock.lock()
             .with_context(|| format!("locking the runs in {}", self.root.display()))?;
         Ok(Removing { _lock: lock })
@@ -313,7 +317,7 @@ impl Home {
     /// The home to this process alone, or None while another process holds
     /// it in use or alone.
     pub fn alone(&self) -> Result<Option<Alone>> {
-        let lock = self.lock_file()?;
+        let lock = self.lock_file(LOCK)?;
         match lock.try_lock() {
             Ok(()) => Ok(Some(Alone { _lock: lock })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -418,6 +422,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("falsim-entry-{}", std::process::id()));
         let project = root.join("project");
         let oci = root.join("images");
+        fs::create_dir_all(&project).unwrap();
         let home = Home::new(
             project.join(".falsim/.staging"),
             project.clone(),
@@ -437,6 +442,12 @@ mod tests {
             Some(project.canonicalize().unwrap().join(".falsim").as_path())
         );
         assert!(!oci.exists());
+        assert!(!home.clusters().exists());
+        let _in_use = a.in_use().unwrap();
+        assert!(a.root().join(LOCK).exists());
+        assert!(!a.image_cache().exists());
+        assert!(a.images_for_write().unwrap().is_dir());
+        assert!(!a.entry_dir().unwrap().exists());
         fs::remove_dir_all(root).unwrap();
     }
 

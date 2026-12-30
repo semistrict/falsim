@@ -16,7 +16,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 
 import YAML from "yaml";
 
@@ -24,6 +23,7 @@ import { Cluster, type ExploreOptions, SnapshotHandle } from "./cluster.js";
 import { findFalsimBin } from "./grpcClient.js";
 import type { NodeHandle } from "./node.js";
 import { configureClusterFromWorkload } from "./runner.js";
+import { activeVitest, loadVitest } from "./vitestRuntime.js";
 import {
   ClusterError,
   type ForkBranchResult,
@@ -301,45 +301,7 @@ export function resolveVerifyReplayMode(explicit?: ReplayVerifyMode): ReplayVeri
   return false;
 }
 
-interface VitestModule {
-  test?: VitestTestApi;
-  expect?: { getState(): { testPath?: string } };
-}
-
-async function loadVitest(): Promise<VitestModule | null> {
-  // Prefer direct ESM import so Vitest's module runner supplies the active worker instance.
-  for (const spec of ["vite-plus/test", "vitest"] as const) {
-    try {
-      const mod = (await import(spec)) as VitestModule;
-      if (mod && typeof mod.test === "function") {
-        return mod;
-      }
-    } catch {
-      // Try next specifier.
-    }
-  }
-  // Fallback for monorepo / linked-package installs: resolve ESM entry from cwd.
-  try {
-    const req = createRequire(path.join(process.cwd(), "package.json"));
-    for (const spec of ["vite-plus/test", "vitest"] as const) {
-      try {
-        const resolved = req.resolve(spec);
-        const esmPath = resolved.endsWith(".cjs") ? resolved.replace(/\.cjs$/, ".js") : resolved;
-        const mod = (await import(pathToFileURL(esmPath).href)) as VitestModule;
-        if (mod && typeof mod.test === "function") {
-          return mod;
-        }
-      } catch {
-        // Try next specifier.
-      }
-    }
-  } catch {
-    // Running outside Vitest (callers may pass `{ baseTest }` explicitly).
-  }
-  return null;
-}
-
-const vitest = await loadVitest();
+const vitest = activeVitest ?? (await loadVitest());
 
 /** Resolves the active Vitest `test` API from `vite-plus/test` or `vitest`. */
 export function resolveVitestBaseTest(explicit?: VitestTestApi): VitestTestApi {

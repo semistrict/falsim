@@ -85,7 +85,9 @@ impl Extras {
                 .as_bytes(),
         )
         .to_hex();
-        let image = home.images().join(format!("extras-{}.erofs", &key[..32]));
+        let image = home
+            .images_for_write()?
+            .join(format!("extras-{}.erofs", &key[..32]));
         if !image.exists() {
             eprintln!("falsim: packing {} store paths for --with", closure.len());
             let tmp = crate::image::temp_beside(&image);
