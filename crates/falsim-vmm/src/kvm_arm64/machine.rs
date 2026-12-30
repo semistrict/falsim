@@ -662,7 +662,7 @@ impl Machine {
                     match config.sched_fuzz_seed {
                         Some(0) => 0x9e37_79b9_7f4a_7c15,
                         Some(s) => s,
-                        None => crate::pv::derive_sched_fuzz_seed_from_bytes(
+                        None => pv::derive_sched_fuzz_seed_from_bytes(
                             &config.seed,
                             config.schedule.seed,
                         ),

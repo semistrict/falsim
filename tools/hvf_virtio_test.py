@@ -179,47 +179,44 @@ async def test_l1_hvf_virtio_v2(falsim_bin: str) -> None:
     print("Suite 1 PASSED")
 
 
+def cli(project: Path, *args: str, stdin: str | None = None) -> str:
+    """Keep the project store and the global image cache isolated for each test."""
+    return subprocess.check_output(
+        args,
+        cwd=project,
+        env=dict(os.environ, FALSIM_HOME=str(project / "oci")),
+        input=stdin,
+        text=True,
+    )
+
+
 def test_l1_hvf_standalone(falsim_bin: str, busybox_erofs: Path) -> None:
     print("=== [Suite 2] L1 HVF Standalone (virtio-console/rng + replay/cat/files/shell) ===")
     with tempfile.TemporaryDirectory(prefix="falsim-hvf-s2-") as td:
-        env = dict(os.environ, FALSIM_HOME=td)
-        subprocess.run(
-            [
-                falsim_bin,
-                "run",
-                "--root",
-                str(busybox_erofs),
-                "--name",
-                "hvf-standalone",
-                "--",
-                "/bin/sh",
-                "-c",
-                "set -eu; test -c /dev/hvc0; test -c /dev/hwrng; echo hello-hvf > /tmp/probe.txt; echo HVF_S2_OK",
-            ],
-            env=env,
-            check=True,
+        project = Path(td)
+        output = cli(
+            project, falsim_bin, "run", "--root", str(busybox_erofs), "--name", "hvf-standalone",
+            "--", "/bin/sh", "-c",
+            "set -eu; test -c /dev/hvc0; test -c /dev/hwrng; echo hello-hvf > /tmp/probe.txt; echo HVF_S2_OK",
         )
-        run_id = next((Path(td) / "runs").iterdir()).name
-        manifest = json.loads((Path(td) / "runs" / run_id / "manifest.json").read_text())
-        assert manifest["spec"]["virtio_devices"] is True, manifest["spec"]
-        steps = str(manifest["outcome"]["step"])
+        assert "HVF_S2_OK" in output, output
+        manifest = json.loads(cli(project, falsim_bin, "cluster", "show", "hvf-standalone", "--json"))
+        run_id = manifest["id"]
+        node, = manifest["nodes"]
+        assert node["spec"]["virtio_devices"] is True, node["spec"]
+        outcome, = manifest["outcome"]["nodes"]
+        steps = str(outcome["steps"])
 
-        subprocess.run([falsim_bin, "replay", run_id, "--machine", "every"], env=env, check=True)
-        cat_out = subprocess.check_output(
-            [falsim_bin, "cat", run_id, steps, "/tmp/probe.txt"], env=env, text=True
-        ).strip()
+        cli(project, falsim_bin, "replay", run_id, "--machine", "every")
+        cat_out = cli(project, falsim_bin, "cat", run_id, steps, "/tmp/probe.txt").strip()
         assert cat_out == "hello-hvf", cat_out
 
-        files_out = subprocess.check_output(
-            [falsim_bin, "files", run_id, steps, "/tmp"], env=env, text=True
-        )
+        files_out = cli(project, falsim_bin, "files", run_id, steps, "/tmp")
         assert "probe.txt" in files_out, files_out
 
-        shell_out = subprocess.check_output(
-            [falsim_bin, "shell", run_id, steps],
-            input="cat /tmp/probe.txt\necho HVF_S2_SHELL_OK\nexit\n",
-            env=env,
-            text=True,
+        shell_out = cli(
+            project, falsim_bin, "shell", run_id, steps,
+            stdin="cat /tmp/probe.txt\necho HVF_S2_SHELL_OK\nexit\n",
         )
         assert "hello-hvf" in shell_out and "HVF_S2_SHELL_OK" in shell_out, shell_out
     print("Suite 2 PASSED")
@@ -228,31 +225,22 @@ def test_l1_hvf_standalone(falsim_bin: str, busybox_erofs: Path) -> None:
 def test_l1_hvf_determinism_probe(falsim_bin: str, probe_erofs: Path) -> None:
     print("=== [Suite 2b] L1 HVF Guest Determinism Probe (EL0 counters, sysgenid reseed, UFFD WP, CMA) ===")
     with tempfile.TemporaryDirectory(prefix="falsim-hvf-det-") as td:
-        home_a = Path(td) / "home-a"
-        home_b = Path(td) / "home-b"
-        home_a.mkdir()
-        home_b.mkdir()
+        project_a = Path(td) / "project-a"
+        project_b = Path(td) / "project-b"
+        project_a.mkdir()
+        project_b.mkdir()
 
-        def run_probe(name: str, seed: int, home_dir: Path) -> tuple[str, str]:
-            env = dict(os.environ, FALSIM_HOME=str(home_dir))
-            before = {p.name for p in (home_dir / "runs").iterdir()} if (home_dir / "runs").exists() else set()
-            out = subprocess.check_output(
-                [
-                    falsim_bin,
-                    "run",
-                    "--root",
-                    str(probe_erofs),
-                    "--seed",
-                    str(seed),
-                    "--name",
-                    name,
-                    "--",
-                    "/determinism_probe",
-                ],
-                env=env,
-                text=True,
+        def run_ids(project: Path) -> set[str]:
+            listing = cli(project, falsim_bin, "ls", "--json")
+            return {json.loads(line)["id"] for line in listing.splitlines()}
+
+        def run_probe(name: str, seed: int, project: Path) -> tuple[str, str]:
+            before = run_ids(project)
+            out = cli(
+                project, falsim_bin, "run", "--root", str(probe_erofs), "--seed", str(seed),
+                "--name", name, "--", "/determinism_probe",
             )
-            after = {p.name for p in (home_dir / "runs").iterdir()}
+            after = run_ids(project)
             new_ids = after - before
             assert len(new_ids) == 1, f"expected 1 new run for {name}, got {new_ids}"
             return next(iter(new_ids)), out
@@ -263,11 +251,9 @@ def test_l1_hvf_determinism_probe(falsim_bin: str, probe_erofs: Path) -> None:
                     return line[len(prefix) :].strip()
             raise AssertionError(f"missing {prefix!r} in probe output:\n{text}")
 
-        run_a, out_a = run_probe("hvf-det-s42-a", 42, home_a)
-        run_b, out_b = run_probe("hvf-det-s42-b", 42, home_b)
-        run_c, out_c = run_probe("hvf-det-s99", 99, home_a)
-        env = dict(os.environ, FALSIM_HOME=str(home_a))
-        home_dir = home_a
+        run_a, out_a = run_probe("hvf-det-s42-a", 42, project_a)
+        run_b, out_b = run_probe("hvf-det-s42-b", 42, project_b)
+        run_c, out_c = run_probe("hvf-det-s99", 99, project_a)
 
         for marker in (
             "COUNTERS=",
@@ -284,34 +270,19 @@ def test_l1_hvf_determinism_probe(falsim_bin: str, probe_erofs: Path) -> None:
         assert field(out_a, "GETRANDOM=") != field(out_c, "GETRANDOM="), (
             "different-seed HVF runs must produce different getrandom bytes"
         )
-        subprocess.run([falsim_bin, "replay", run_a, "--machine", "every"], env=env, check=True)
+        cli(project_a, falsim_bin, "replay", run_a, "--machine", "every")
 
         # Find the step of PRE_FORK_GEN=0 and fork mid-flight with a new seed
         # to verify the HVF reseed interrupt bumps /dev/sysgenid 0 -> 1 across
         # mmap, poll, read, and a dup'd fd sharing the same open description.
-        step_log = subprocess.check_output(
-            [falsim_bin, "log", run_a, "--steps"],
-            env=env,
-            text=True,
-        )
+        step_log = cli(project_a, falsim_bin, "log", run_a, "--steps")
         pre_match = re.search(r"^\s*(\d+)\s+.*PRE_FORK_GEN=0", step_log, re.MULTILINE)
         assert pre_match is not None, f"could not find PRE_FORK_GEN=0 step in log:\n{step_log}"
         fork_step = int(pre_match.group(1)) + 10
 
-        before_fork = {p.name for p in (home_dir / "runs").iterdir()}
-        fork_out = subprocess.check_output(
-            [
-                falsim_bin,
-                "fork",
-                run_a,
-                str(fork_step),
-                "--seed",
-                "999",
-            ],
-            env=env,
-            text=True,
-        )
-        fork_ids = {p.name for p in (home_dir / "runs").iterdir()} - before_fork
+        before_fork = run_ids(project_a)
+        fork_out = cli(project_a, falsim_bin, "fork", run_a, str(fork_step), "--seed", "999")
+        fork_ids = run_ids(project_a) - before_fork
         assert len(fork_ids) == 1, f"expected 1 forked run, got {fork_ids}"
         fork_id = next(iter(fork_ids))
 
@@ -322,7 +293,7 @@ def test_l1_hvf_determinism_probe(falsim_bin: str, probe_erofs: Path) -> None:
         assert field(fork_out, "POST_GETRANDOM=") != field(out_a, "POST_GETRANDOM="), (
             "reseeded HVF fork must produce different post-fork getrandom bytes"
         )
-        subprocess.run([falsim_bin, "replay", fork_id, "--machine", "every"], env=env, check=True)
+        cli(project_a, falsim_bin, "replay", fork_id, "--machine", "every")
     print("Suite 2b PASSED")
 
 
@@ -570,4 +541,11 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Keep gRPC recordings out of the checkout, including on failed assertions.
+    with tempfile.TemporaryDirectory(prefix="falsim-hvf-project-") as project:
+        previous = Path.cwd()
+        try:
+            os.chdir(project)
+            asyncio.run(main())
+        finally:
+            os.chdir(previous)

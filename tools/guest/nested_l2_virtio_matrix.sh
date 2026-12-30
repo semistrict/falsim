@@ -5,7 +5,8 @@ export PATH=/falsim/tools/bin:/bin:/usr/bin
 export HOME=/tmp
 export TMPDIR=/tmp
 export FALSIM_HOME=/tmp/l2-falsim-home
-mkdir -p "$FALSIM_HOME" /opt/nested
+mkdir -p "$FALSIM_HOME" /opt/nested /tmp/l2-project
+cd /tmp/l2-project
 
 # 1. Verify L1's own VirtIO devices work normally alongside nested_kvm=true.
 test -c /dev/kvm
@@ -39,18 +40,12 @@ echo "=== [L2] standalone virtio-console + virtio-rng + vGICv3 ==="
     --name l2-standalone \
     -- /bin/sh -c 'set -eu; test -c /dev/hvc0; test -c /dev/hwrng; test ! -e /sys/devices/system/cpu/cpu0/cache/index3; printf "hello-l2-standalone\n" > /tmp/l2.txt; echo L2_STANDALONE_RUN_OK'
 
-L2_RUN_ID=""
-for d in "$FALSIM_HOME/runs"/*; do
-    L2_RUN_ID=$(basename "$d")
-    break
-done
-test -n "$L2_RUN_ID"
-grep -q '"virtio_devices": true' "$FALSIM_HOME/runs/$L2_RUN_ID/manifest.json"
+L2_RUN_ID=l2-standalone
+/opt/nested/falsim cluster show "$L2_RUN_ID" --json > /tmp/l2-command.json
+grep -q '"virtio_devices": true' /tmp/l2-command.json
 
 /opt/nested/falsim replay "$L2_RUN_ID" --machine every
-L2_STEPS=$(sed -n 's/.*"step":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$FALSIM_HOME/runs/$L2_RUN_ID/manifest.json")
-L2_STEPS=${L2_STEPS%%
-*}
+L2_STEPS=$(sed -n 's/^[[:space:]]*"steps":[[:space:]]*\([0-9][0-9]*\).*/\1/p' /tmp/l2-command.json)
 test -n "$L2_STEPS"
 test "$(/opt/nested/falsim cat "$L2_RUN_ID" "$L2_STEPS" /tmp/l2.txt)" = "hello-l2-standalone"
 L2_FILES=$(/opt/nested/falsim files "$L2_RUN_ID" "$L2_STEPS" /tmp)
@@ -70,7 +65,7 @@ esac
 echo "L2_STANDALONE_ALL_OK"
 
 # Clean standalone runs to keep /tmp tmpfs lean before L2 cluster run.
-rm -rf "$FALSIM_HOME/runs"
+rm -rf /tmp/l2-project/.falsim
 
 # 3. Verify L2 2-node cluster (virtio-blk, virtio-console, virtio-rng,
 #    virtio-net, virtio-fs) and L2 cluster replay --machine every.
@@ -80,13 +75,7 @@ echo "=== [L2] 2-node cluster VirtIO matrix ==="
     --epoch 1700000000 \
     --cpu host \
     --clock exits
-L2_CLUSTER_ID=""
-for d in "$FALSIM_HOME/clusters"/*; do
-    L2_CLUSTER_ID=$(basename "$d")
-    break
-done
-test -n "$L2_CLUSTER_ID"
-/opt/nested/falsim cluster replay "$L2_CLUSTER_ID" --machine every
+/opt/nested/falsim cluster replay nested-l2-virtio --machine every
 echo "L2_CLUSTER_ALL_OK"
 
 echo "NESTED_L2_VIRTIO_MATRIX_OK"
