@@ -216,6 +216,51 @@ python3 tools/bench-virtiofs.py target/playwright --pairs 2 --workers 2
   covers the full cluster command, including boot, login, fork and recording.
   Both arms use prebuilt images and skip the optional setup cache.
 
+### Measure contention between VM forks
+
+Use the same PostgreSQL image and guest artifacts as above, with Python
+3.11 or newer and the Python SDK dependencies installed. Run on Linux
+with room for all the workers in memory. To trace lock waits, use a
+private copy of an unstripped release build with SQLite symbols. In a
+separate terminal, start the optional tracer and wait for `ready` in
+the trace file. Stop it with Ctrl-C after the run.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false cargo build --locked --release -p falsim
+cp target/release/falsim target/pg-falsim
+sudo bpftrace -q -B line tools/bench-pgbench-locks.bt "$PWD/target/pg-falsim" > target/pg.trace
+```
+
+In the benchmark terminal, use the same binary. For an untraced run
+keep the original `FALSIM_BIN` and omit `--trace target/pg.trace`.
+
+```sh
+export FALSIM_BIN="$PWD/target/pg-falsim"
+PYTHONPATH=sdk/python python3 tools/bench-pgbench-parallel.py target/pg-forks --pairs 2
+python3 tools/bench-pgbench-report.py target/pg-forks/samples.jsonl --trace target/pg.trace
+```
+
+Each worker restores a private PostgreSQL VM from the same initialized
+snapshot. One arm shares a recording database across workers. The other
+copies it per worker before timing. The runner checks the SQLite files,
+branch counts and initial roots, then validates transaction counts in
+every VM. Use `--workers 1 2 4` to limit memory use.
+
+Each mode starts from the same guest state. The read and write modes
+run 1,000 transactions per VM. Snapshot mode runs ten batches of 100,
+each followed by a live snapshot. Its throughput includes ten pgbench
+launches and barrier round trips. Compare arms within a mode. The report
+uses median aggregate TPS and pools individual latency samples across
+trials. Efficiency compares each arm to its own one-worker rate.
+
+Flush timing starts at the source writer lock request and ends at release.
+It excludes preparation before the lock and includes any SQLite checkpoint
+inside the transaction path. Lock waits and SQLite busy callbacks are
+reported as percentages of summed worker time and can overlap. The
+checkpoint overlap column gives the fraction of shared lock wait time
+that coincided with a checkpoint inside a writer's critical section.
+Swap counts are host-wide pages during the timed windows.
+
 ### Profile the transaction phase
 
 On a Linux machine with permission to sample the benchmark, record the

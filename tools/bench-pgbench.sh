@@ -13,6 +13,10 @@ mkdir "$1/tables"
 psql -X -v ON_ERROR_STOP=1 -d postgres -c "CREATE TABLESPACE bench LOCATION '$1/tables'"
 pgbench -i -s 1 --tablespace=bench --index-tablespace=bench postgres
 psql -X -v ON_ERROR_STOP=1 -d postgres -c CHECKPOINT
+if [ "${2:-}" = parallel ]; then
+    /bin/sh /worker.sh
+    exit 0
+fi
 echo BENCH_START
 pgbench --random-seed=42 -c 4 -j 1 -t 250 -n postgres
 echo BENCH_END
