@@ -1571,6 +1571,8 @@ struct GuestForkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup: Option<crate::cluster_session::startup::Prefixes>,
     node: String,
     #[serde(default = "default_fork_barrier_name")]
     barrier_name: String,
@@ -1579,6 +1581,20 @@ struct CachedForkMeta {
     max_workers: Option<usize>,
     #[serde(default)]
     reports: Vec<Value>,
+}
+
+pub(crate) fn cached_prefixes(request: &str) -> Option<crate::cluster_session::startup::Prefixes> {
+    serde_json::from_str::<CachedForkMeta>(request)
+        .ok()?
+        .startup
+}
+
+pub(crate) fn startup_ids(request: &str) -> Result<Vec<i64>> {
+    let meta: CachedForkMeta = serde_json::from_str(request)?;
+    Ok(meta
+        .startup
+        .map(|prefixes| prefixes.snapshot_ids())
+        .unwrap_or_default())
 }
 
 fn default_fork_barrier_name() -> String {
@@ -1848,6 +1864,26 @@ pub fn try_run_fork_tree_for_spec(
     opts: &ForkRunOptions,
     inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
 ) -> Result<Option<ForkRunReport>> {
+    try_run_cached_tree(home, opts, inputs, None)
+}
+
+/// Use the same resolved boot artifacts for the cache probe and a fresh boot.
+pub fn try_run_fork_tree_for_guest(
+    home: &Home,
+    opts: &ForkRunOptions,
+    guest: &crate::Guest,
+    spec: &falsim_trace::cluster::ClusterSpecFile,
+    base: &Path,
+) -> Result<Option<ForkRunReport>> {
+    try_run_cached_tree(home, opts, Some((spec, base)), Some(guest))
+}
+
+fn try_run_cached_tree(
+    home: &Home,
+    opts: &ForkRunOptions,
+    inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
+    guest: Option<&crate::Guest>,
+) -> Result<Option<ForkRunReport>> {
     if let Some(over) = &opts.branches_override
         && over.is_empty()
     {
@@ -1886,6 +1922,27 @@ pub fn try_run_fork_tree_for_spec(
         && !crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
     {
         return Ok(None);
+    }
+    if snapshot
+        .manifest
+        .nodes
+        .iter()
+        .any(|n| n.spec.job.sources.is_some())
+    {
+        let Some(guest) = guest.cloned().or_else(|| crate::Guest::from_env().ok()) else {
+            return Ok(None);
+        };
+        // Restore opens the recorded paths. A different selection must go
+        // through preparation even if the old files still exist.
+        if snapshot
+            .manifest
+            .nodes
+            .iter()
+            .any(|node| node.spec.kernel != guest.kernel || node.spec.initrd != guest.initrd)
+            || !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?
+        {
+            return Ok(None);
+        }
     }
     let decoded = Arc::new(snapshot);
 
@@ -1990,6 +2047,9 @@ pub fn run_fork_tree_in_place(
             .timeout_ns
             .map(|d| session.cluster_ns().saturating_add(d));
         let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
+        if let Some(key) = &opts.cache_key {
+            session.begin_startup(key, virtual_deadline, wall_deadline)?;
+        }
         run_until_exit_or_fork(session, virtual_deadline, wall_deadline, opts, &sem, 0)?
     };
 
@@ -2439,10 +2499,13 @@ fn persist_fork_snapshot(
         .and_then(|s| s.to_str())
         .context("invalid entry directory")?
         .to_owned();
-    let allow_cache =
-        depth == 0 && opts.cache_key.is_some() && !session.guest_inspected_mounted_sources();
-    let request = if allow_cache {
-        Some(serde_json::to_string(&CachedForkMeta {
+    let key = opts
+        .cache_key
+        .as_deref()
+        .filter(|_| depth == 0 && !session.guest_inspected_mounted_sources());
+    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), key, |startup| {
+        Ok(serde_json::to_string(&CachedForkMeta {
+            startup,
             node: node_name.to_owned(),
             barrier_name: barrier_name.to_owned(),
             name: req.name.clone(),
@@ -2450,21 +2513,7 @@ fn persist_fork_snapshot(
             max_workers: req.max_workers,
             reports: prefix_reports.to_vec(),
         })?)
-    } else {
-        None
-    };
-    let cache = request
-        .as_deref()
-        .zip(if allow_cache {
-            opts.cache_key.as_deref()
-        } else {
-            None
-        })
-        .map(|(request, key)| crate::session_db::CacheEntry {
-            key,
-            fork_request: Some(request),
-        });
-    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), cache)?;
+    })?;
     Ok((tree_dir, tree_dir_name, snap_id, Arc::new(decoded)))
 }
 

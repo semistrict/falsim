@@ -187,7 +187,77 @@ Guest targets must be absolute, have no symlink components and avoid
 `/dev`, `/proc` and `/sys`.
 Keep source targets, inline files and persistent disk mounts separate.
 
+## Reusing startup before a fork
+
+With a fork cache key and source mounts, Falsim tries the saved fork first.
+If a guest read an input that changed, Falsim looks for an earlier snapshot
+whose observations still match. It saves up to four checkpoints at driver
+signals. If the driver sends ARP or IPv4 traffic to a peer before its
+first signal, that transmission also creates a checkpoint. Place each
+signal **before** the first read
+of the next phase. A static import can read a file before the function
+that uses it runs.
+
+The [Umami driver](../examples/umami-playwright/entrypoint.ts) shows how to
+use these boundaries. Run it with the normal fork cache enabled.
+
+```sh
+npx falsim run examples/umami-playwright/index.ts --cache
+```
+
+* Add a spec under `tests/specs/`. The driver resumes after login and
+  discovers the new list before calling `sim.fork`. Every test still gets
+  a private copy of the authenticated browser, app and database.
+* Edit `tests/fixtures.ts`. The driver resumes after the service heartbeat,
+  imports the changed setup and logs in again.
+* Edit the app startup script. Falsim can reuse the browser through
+  `browser-ready` while running the changed app from boot.
+
+The first checkpoint also records each VM's scheduling and device inputs.
+During partial reuse the scheduler runs normally. A cached VM supplies
+its recorded outputs only while its time limits, idle advances, incoming
+frames and vsock replies match. The switch handles every transmission.
+A changed packet, including a broadcast, can cause another VM to run
+from boot. The driver disables Chromium background discovery and waits
+until Chromium is ready before polling the application.
+
+Falsim checks the boot identity, session state, keyframes and trace before
+reusing an intermediate checkpoint. It publishes the checkpoints and fork
+together, so setup failures leave no saved checkpoints behind. When an
+edit replaces a cache entry, `falsim gc` reclaims private checkpoints that
+no cache entry, recording or saved snapshot still references.
+
+If an input differs, Falsim discards the partial run and retries with
+more VMs running from boot. The journal has a 16 MiB budget split across
+the VMs. If it fills, whole
+checkpoints remain usable. Sessions with scheduled faults or a nemesis
+skip intermediate caching. The report sets `cache_hit` only when it
+restores the final fork directly.
+
 ## Benchmarks
+
+### Check browser and service startup reuse
+
+The [Playwright example](../crates/falsim-core/examples/independent/browser.mjs)
+creates a user in a small [HTTP service](../crates/falsim-core/examples/independent/service.mjs)
+and logs in once. It signals readiness before listing the test directory.
+Each fork opens the protected page with the cookie from setup.
+
+The [fork cache check](../crates/falsim-core/examples/bench_independent.rs)
+uses fresh sessions and private source files. It adds a check, edits setup,
+changes the service response and runs again without edits. It checks which
+snapshots the new runs resumed from. Finally it moves the private sources
+offline and compares every recorded keyframe during replay.
+Set `FALSIM_KERNEL` and `FALSIM_INITRD` to guest artifacts with VirtioFS
+support. The first command uses a shell client and needs no container image.
+
+```sh
+cargo test --locked -p falsim-core --test cluster_parallel -- independent_startup_reuse_and_offline_replay --nocapture
+docker build -t falsim-bench-playwright:local examples/umami-playwright/browser
+cargo run --locked -p falsim-core --example bench_independent -- --chrome
+```
+
+### Compare source mount costs
 
 From the repository root, use a disk-backed temporary directory to include
 the cost of SQLite commits. The request benchmark sends FUSE messages

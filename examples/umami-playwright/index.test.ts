@@ -1,5 +1,5 @@
 /**
- * Runs the vanilla `@playwright/test` suite (`./tests/umami.spec.ts`) inside
+ * Runs the vanilla `@playwright/test` suite (`./tests/specs/umami.spec.ts`) inside
  * the 3-VM PostgreSQL + Umami (Next.js + Prisma) + Chromium cluster using
  * Falsim's whole-cluster `sim.fork(...)` primitive + opt-in disk snapshot cache.
  *
@@ -47,7 +47,7 @@ describe("Umami Playwright (vanilla @playwright/test + sim.fork)", () => {
   test("aggregate fork report passes all discovered specs", () => {
     expect(report.verdict).toBe("passed");
     expect(report.failed_leaves).toBe(0);
-    expect(report.total_leaves).toBe(EXPECTED_SPECS.length);
+    expect(report.total_leaves).toBeGreaterThanOrEqual(EXPECTED_SPECS.length);
   });
 
   for (const title of EXPECTED_SPECS) {

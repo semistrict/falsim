@@ -2148,10 +2148,12 @@ pub(super) fn run_spec(
         force_record: false,
     };
 
-    let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
+    let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_guest(
         home,
         &fork_opts,
-        Some((&spec_file, &spec_dir)),
+        &guest,
+        &spec_file,
+        &spec_dir,
     )? {
         cached
     } else {
@@ -2551,10 +2553,12 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
         force_record: verify_mode.is_some(),
     };
 
-    let mut report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
+    let mut report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_guest(
         home,
         &fork_opts,
-        Some((&spec_file, &spec_dir)),
+        &guest,
+        &spec_file,
+        &spec_dir,
     )? {
         cached
     } else {

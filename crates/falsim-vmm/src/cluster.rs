@@ -396,6 +396,9 @@ impl SliceOutcome {
 /// Buffered trace records and serial bytes produced by one node during a slice.
 #[derive(Default, Serialize, Deserialize)]
 struct SliceEvents {
+    // Keep replay observations out of the persisted startup journal.
+    // Process workers return them separately in WireResp::Slice.
+    #[serde(skip)]
     hits: Vec<crate::tracepoint::Hit>,
     records: Vec<(u64, Vec<u8>)>,
     serial: Vec<(u64, u8)>,
@@ -2993,7 +2996,10 @@ mod proc_worker {
             std::result::Result<(), (bool, String)>,
         ),
         RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
-        Slice(Box<std::result::Result<SliceReply, String>>),
+        Slice(
+            Box<std::result::Result<SliceReply, String>>,
+            Vec<crate::tracepoint::Hit>,
+        ),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
         DeliverVsock(std::result::Result<NodeMeta, String>),
         Keyframe(Box<std::result::Result<Option<IpcKeyframe>, String>>),
@@ -3122,7 +3128,10 @@ mod proc_worker {
                                     WireResp::RestoredInPlace(r) => {
                                         WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
                                     }
-                                    WireResp::Slice(r) => {
+                                    WireResp::Slice(mut r, hits) => {
+                                        if let Ok(reply) = &mut *r {
+                                            reply.events.hits = hits;
+                                        }
                                         WorkerResp::Slice(Box::new((*r).map_err(|e| anyhow!(e))))
                                     }
                                     WireResp::DeliverRx(r) => {
@@ -3842,7 +3851,12 @@ mod proc_worker {
                         }
                         None => Err(anyhow!("worker has no live Machine for RunSlice")),
                     };
-                    WireResp::Slice(Box::new(res.map_err(|e| format!("{e:#}"))))
+                    let mut res = res.map_err(|e| format!("{e:#}"));
+                    let hits = match &mut res {
+                        Ok(reply) => std::mem::take(&mut reply.events.hits),
+                        Err(_) => Vec::new(),
+                    };
+                    WireResp::Slice(Box::new(res), hits)
                 }
                 WireReq::DeliverRx { frame } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -4768,7 +4782,11 @@ pub struct NodeCoverageMeta {
     pub syscall_clear_gen: u64,
 }
 
+mod startup;
+pub use startup::{StartupMismatch, STARTUP_BYTES};
+
 struct LiveNode {
+    startup: Option<startup::Journal>,
     #[cfg(target_os = "macos")]
     node_idx: usize,
     cfg: ClusterNodeConfig,
@@ -4993,6 +5011,15 @@ impl LiveNode {
     }
 
     fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
+        if self.startup.is_none() {
+            return self.live_deliver_rx_frame(frame);
+        }
+        self.device_call(startup::Input::Ethernet(frame), |node| {
+            node.live_deliver_rx_frame(frame)
+        })
+    }
+
+    fn live_deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let Some(m) = opt.as_mut() else {
@@ -5022,6 +5049,15 @@ impl LiveNode {
     }
 
     fn deliver_vsock_response(&mut self, conn_id: u64, resp: Vec<u8>) -> Result<()> {
+        if self.startup.is_none() {
+            return self.live_deliver_vsock_response(conn_id, resp);
+        }
+        self.device_call(startup::Input::Vsock(conn_id, &resp), |node| {
+            node.live_deliver_vsock_response(conn_id, resp.clone())
+        })
+    }
+
+    fn live_deliver_vsock_response(&mut self, conn_id: u64, resp: Vec<u8>) -> Result<()> {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let Some(m) = opt.as_mut() else {
@@ -5107,6 +5143,15 @@ impl LiveNode {
     }
 
     fn advance_idle_to(&mut self, target_local: u64) -> Result<()> {
+        if self.startup.is_none() {
+            return self.live_advance_idle_to(target_local);
+        }
+        self.device_call(startup::Input::Idle(target_local), |node| {
+            node.live_advance_idle_to(target_local)
+        })
+    }
+
+    fn live_advance_idle_to(&mut self, target_local: u64) -> Result<()> {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(m) = opt.as_mut() {
@@ -7839,6 +7884,7 @@ impl Cluster {
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
+                    startup: None,
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
                     cfg: live_cfg,
@@ -7918,6 +7964,7 @@ impl Cluster {
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
+                    startup: None,
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
                     cfg: live_cfg,
@@ -8116,6 +8163,7 @@ impl Cluster {
                     .unwrap_or_else(|| live_cfg.config.schedule.clone());
                 let fast_restart = live_cfg.config.fast_restart;
                 let mut live = LiveNode {
+                    startup: None,
                     node_idx: idx,
                     cfg: live_cfg,
                     backend: NodeBackend::Worker(worker),
@@ -8298,6 +8346,7 @@ impl Cluster {
                 .unwrap_or_else(|| live_cfg.config.schedule.clone());
             let fast_restart = live_cfg.config.fast_restart;
             let mut live = LiveNode {
+                startup: None,
                 #[cfg(target_os = "macos")]
                 node_idx: idx,
                 cfg: live_cfg,
@@ -11499,6 +11548,7 @@ impl Cluster {
                 incarnation: node.incarnation,
             });
         }
+        self.startup_boundary()?;
         Ok(ClusterKeyframe {
             cluster_step: self.cluster_step,
             cluster_ns: self.cluster_ns,
@@ -13422,7 +13472,7 @@ impl Cluster {
         })
     }
 
-    fn execute_batch(
+    fn dispatch_batch(
         &mut self,
         batch: &[(usize, u64, u64, u64, bool)],
         deadline: Option<Instant>,
@@ -14342,6 +14392,7 @@ mod tests {
             parallel: false,
         };
         let node = LiveNode {
+            startup: None,
             #[cfg(target_os = "macos")]
             node_idx: 0,
             cfg: node_cfg,
@@ -14785,6 +14836,7 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         let _ = idx;
         LiveNode {
+            startup: None,
             #[cfg(target_os = "macos")]
             node_idx: idx,
             cfg: dummy_node_cfg(name),
