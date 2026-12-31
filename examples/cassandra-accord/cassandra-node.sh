@@ -1,8 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-CONF_DIR="${1:-/build/conf}"
-DATA_DIR="${2:-/build/data}"
+if [[ $# -gt 0 ]]; then
+  until nc -z "$1" 9042 2>/dev/null; do
+    sleep 0.5
+  done
+fi
+
+CONF_DIR=/build
+DATA_DIR=/build/data
 CASSANDRA_HOME="/opt/cassandra"
 export CASSANDRA_HOME
 export CASSANDRA_CONF="$CONF_DIR"

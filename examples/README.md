@@ -1,5 +1,20 @@
 # Examples
 
+## Choosing what to mount
+
+For local clusters, keep runtimes and dependencies in the image.
+Give each node [read-only mounts](../docs/source-mounts.md) for the scripts, tests and fixtures it uses.
+Build compiled programs for the guest's Linux architecture before starting the simulation and mount the resulting executables.
+This lets you edit a test or rebuild a binary without rebuilding the guest image.
+
+- [Ledger](ledger-retry/README.md) mounts a static C executable and a Python client.
+- [Jepsen](jepsen-nats/README.md) compiles the test suite in a build container and mounts its JAR.
+- [Quorum](quorum/index.ts) mounts the same Rust binary it uses for coverage and gets its runtime libraries from Nix.
+  The remote Hotbed backend cannot use local mounts, so it keeps the full Nix package.
+
+The standalone container tutorial needs a self-contained image for `falsim check` and source inspection in GDB.
+The Nix build tutorials also keep their build inputs in the derivation because the build itself is under test.
+
 ## mylib
 
 A small C thread pool with a shutdown race, for the Falsim tutorials.

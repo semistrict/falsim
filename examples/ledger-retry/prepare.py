@@ -27,7 +27,6 @@ version = python.resolve().name
 driver = case / "driver"
 driver.mkdir()
 (driver / "usr" / "lib" / version / "lib-dynload").mkdir(parents=True)
-shutil.copy(source / "client.py", driver)
 stdlib = Path("/usr/lib") / version
 paths = [python, *stdlib.glob("*.py"), *stdlib.glob("encodings/*.py")]
 for name in ("collections", "re"):

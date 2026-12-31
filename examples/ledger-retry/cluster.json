@@ -6,7 +6,7 @@
       "name": "ledger",
       "role": "service",
       "ip": "10.0.0.1",
-      "root": "server",
+      "mounts": [{ "source": "server/ledger", "target": "/ledger", "read_only": true }],
       "command": ["/ledger"]
     },
     {
@@ -14,6 +14,7 @@
       "role": "driver",
       "ip": "10.0.0.2",
       "root": "driver",
+      "mounts": [{ "source": "client.py", "target": "/client.py", "read_only": true }],
       "command": ["/usr/bin/python3", "-I", "-S", "-B", "/client.py"]
     }
   ]

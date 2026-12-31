@@ -10,13 +10,34 @@
  *   npx falsim run examples/jepsen-nats/index.ts --scenario all --replay
  */
 
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { defineWorkload } from "falsim";
 import { runJepsenScenario } from "./jepsenHarness.ts";
+
+function buildJar() {
+  const target = path.join(import.meta.dirname, "target");
+  fs.mkdirSync(target, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(target, "export-"));
+  const jar = "jepsen-nats.jar";
+  try {
+    execFileSync(
+      process.env.FALSIM_DOCKER || "docker",
+      ["build", "-f", "Dockerfile.jepsen", "--target", "jar", "--output", stage, "."],
+      { cwd: import.meta.dirname, stdio: "inherit" },
+    );
+    fs.renameSync(path.join(stage, jar), path.join(target, jar));
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
 
 export default defineWorkload({
   name: "jepsen-nats",
 
   async run({ args }) {
+    buildJar();
     const scenario = args.scenario ?? "ab";
     const syncInterval =
       typeof args.flags["sync-interval"] === "string" ? args.flags["sync-interval"] : "2m";

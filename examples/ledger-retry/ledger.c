@@ -22,6 +22,17 @@ static void apply(unsigned id, unsigned amount) {
 }
 
 int main(void) {
+    // VirtioFS records only bytes the guest reads. Capture the debug sections
+    // too so a guest_program trace can recover the full ELF during replay.
+    FILE *exe = fopen("/proc/self/exe", "rb");
+    if (!exe)
+        return 1;
+    char chunk[65536];
+    while (fread(chunk, 1, sizeof chunk, exe) > 0)
+        continue;
+    if (ferror(exe) || fclose(exe))
+        return 1;
+
     if (getrandom(&salt, sizeof salt, 0) != sizeof salt)
         return 2;
     int fd = socket(AF_INET, SOCK_DGRAM, 0);

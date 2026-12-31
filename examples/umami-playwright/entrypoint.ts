@@ -45,15 +45,7 @@ function findChromiumBinary(hasDisplay: boolean): string {
       }
     }
   }
-  for (const root of roots) {
-    if (!fs.existsSync(root)) continue;
-    for (const entry of fs.readdirSync(root).sort()) {
-      if (!entry.startsWith("chromium-")) continue;
-      const full = path.join(root, entry, "chrome-linux", "chrome");
-      if (fs.existsSync(full)) return full;
-    }
-  }
-  throw new Error("no Playwright Chromium binary found under /ms-playwright");
+  return chromium.executablePath();
 }
 
 async function waitForHttp200(url: string, timeoutMs: number): Promise<void> {
@@ -72,6 +64,7 @@ async function waitForHttp200(url: string, timeoutMs: number): Promise<void> {
 
 async function startWaylandCompositor(): Promise<Record<string, string>> {
   const runtimeDir = "/tmp/xdg-runtime";
+  fs.mkdirSync("/run", { recursive: true });
   fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   const env: Record<string, string> = {
     XDG_RUNTIME_DIR: runtimeDir,
@@ -79,18 +72,21 @@ async function startWaylandCompositor(): Promise<Record<string, string>> {
     WLR_RENDERER: "pixman",
     WLR_LIBINPUT_NO_DEVICES: "1",
     LIBSEAT_BACKEND: "seatd",
-    SEATD_SOCK: "/tmp/seatd.sock",
+    WLR_DRM_DEVICES: "/dev/dri/card0",
+    WLR_NO_HARDWARE_CURSORS: "1",
+    SEATD_SOCK: "/run/seatd.sock",
   };
-  spawn("seatd", ["-g", "root", "-l", "error", "-s", "/tmp/seatd.sock"], {
-    stdio: "ignore",
+  spawn("seatd", ["-l", "error"], {
+    stdio: ["ignore", "ignore", "inherit"],
     detached: true,
   }).unref();
-  for (let i = 0; i < 40 && !fs.existsSync("/tmp/seatd.sock"); i += 1) {
+  for (let i = 0; i < 40 && !fs.existsSync(env.SEATD_SOCK); i += 1) {
     await delay(50);
   }
+  if (!fs.existsSync(env.SEATD_SOCK)) throw new Error("seatd did not create its socket");
   spawn("labwc", [], {
     env: { ...process.env, ...env },
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "inherit"],
     detached: true,
   }).unref();
   for (let i = 0; i < 80; i += 1) {

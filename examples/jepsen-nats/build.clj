@@ -7,8 +7,6 @@
 
 (defn uber [_]
   (b/delete {:path "target"})
-  (b/copy-dir {:src-dirs ["src"]
-               :target-dir class-dir})
   (b/compile-clj {:basis @basis
                   :ns-compile '[jepsen.nats.core]
                   :class-dir class-dir})

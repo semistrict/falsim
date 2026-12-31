@@ -24,15 +24,7 @@ export interface JepsenScenarioOptions {
 export async function runJepsenScenario(opts: JepsenScenarioOptions) {
   const syncInterval = opts.syncInterval ?? "2m";
   const diskMib = opts.diskMib ?? 64;
-  const jepsenCmd = [
-    "java",
-    "-Xms256m",
-    "-Xmx512m",
-    "-XX:ActiveProcessorCount=1",
-    "-Djava.awt.headless=true",
-    "-Djava.net.preferIPv4Stack=true",
-    "-jar",
-    "/opt/jepsen/jepsen-nats.jar",
+  const scenarioArgs = [
     "--nodes",
     "n1,n2,n3",
     "--nemesis",
@@ -58,7 +50,7 @@ export async function runJepsenScenario(opts: JepsenScenarioOptions) {
   for (const name of ["n1", "n2", "n3"] as const) {
     sim.configureNode(name, { env: { NATS_SYNC_INTERVAL: syncInterval }, diskMib });
   }
-  sim.configureNode("control", { command: jepsenCmd });
+  sim.configureNode("control", { command: scenarioArgs });
 
   const report = await sim.runForkTree();
   assert.equal(report.verdict, "passed", JSON.stringify(report));

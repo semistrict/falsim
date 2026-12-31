@@ -19,10 +19,7 @@ services:
       - ./store.ts:/build/store.ts:ro
       - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
       - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
-      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
-      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
-      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
-      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+      - ../../npm/falsim/sdk/guest:/build/node_modules/falsim/sdk/guest:ro
     networks:
       default:
         ipv4_address: 10.0.0.1
@@ -40,10 +37,7 @@ services:
       - ./driver.ts:/build/driver.ts:ro
       - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
       - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
-      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
-      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
-      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
-      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+      - ../../npm/falsim/sdk/guest:/build/node_modules/falsim/sdk/guest:ro
     networks:
       default:
         ipv4_address: 10.0.0.2

@@ -1,11 +1,12 @@
-# mylib's build and tests in a plain Debian image, for the container
-# tutorial: build it, export its filesystem, and run `make check` in
-# Falsim.
+# The standalone check tutorial reads source from the image in GDB.
+# Keep host objects and test binaries out of the build.
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev make \
  && rm -rf /var/lib/apt/lists/*
-COPY . /src
 WORKDIR /src
+COPY Makefile ./
+COPY src/*.c src/*.h ./src/
+COPY tests/*.c ./tests/
 RUN make
 CMD ["make", "check"]

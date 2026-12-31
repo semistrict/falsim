@@ -11,6 +11,3 @@ RUN apt-get update \
  && mkdir -p /opt/cassandra \
  && curl -fsSL "https://archive.apache.org/dist/cassandra/${CASSANDRA_VERSION}/apache-cassandra-${CASSANDRA_VERSION}-bin.tar.gz" \
       | tar -xz -C /opt/cassandra --strip-components=1
-
-COPY cassandra-node.sh /usr/local/bin/cassandra-node
-RUN chmod +x /usr/local/bin/cassandra-node
