@@ -1,13 +1,5 @@
 (ns jepsen.falsim
-  "Reusable Jepsen adapter for Falsim deterministic clusters.
-
-  Routes Jepsen's pluggable fault protocols (`jepsen.net.proto/Net`,
-  `PartitionAll`, `jepsen.db/Process`, `jepsen.db/Pause`, and clock skew)
-  through Falsim's partition-immune `http://falsim` virtual coordinator
-  (`POST http://falsim/barrier/jepsen-fault`), where the host Falsim driver
-  applies the exact hypervisor fault (`asymmetric_partition`, `heal`,
-  `clog_link`, `set_link`, `crash`, `restart`, `pause`, `resume`,
-  `step_clock`, `set_clock_drift`) and releases the barrier."
+  "Apply Jepsen faults from the control JVM over the simulated switch."
   (:require [cheshire.core :as json]
             [clojure.tools.logging :refer [info warn]]
             [jepsen [db :as db]
@@ -30,33 +22,54 @@
       (connectTimeout (Duration/ofSeconds 10))
       (build)))
 
-(defn signal!
-  "Emit a one-way structured JSON signal to `POST http://falsim/signal/<name>`."
-  [sig-name payload]
-  (let [body (json/generate-string payload)
-        req  (.. (HttpRequest/newBuilder
-                   (URI/create (str control-base "/signal/" sig-name)))
-                 (timeout (Duration/ofSeconds 30))
-                 (header "Content-Type" "application/json")
-                 (POST (HttpRequest$BodyPublishers/ofString body))
-                 (build))
+(defn- control! [op data]
+  (let [req (.. (HttpRequest/newBuilder (URI/create (str control-base "/sim/" op)))
+                (timeout (Duration/ofSeconds 30))
+                (header "Content-Type" "application/json")
+                (POST (HttpRequest$BodyPublishers/ofString (json/generate-string data)))
+                (build))
         resp (.send http-client req (HttpResponse$BodyHandlers/ofString))]
-    (.body resp)))
+    (when-not (= 200 (.statusCode resp))
+      (throw (ex-info (.body resp) {:op op :request data})))
+    (json/parse-string (.body resp) true)))
 
-(defn fault!
-  "Synchronously ask the Falsim host driver to apply a hypervisor fault via
-  `POST http://falsim/barrier/jepsen-fault` and wait for release."
-  [cmd]
-  (let [body (json/generate-string cmd)
-        req  (.. (HttpRequest/newBuilder
-                   (URI/create (str control-base "/barrier/jepsen-fault")))
-                 (timeout (Duration/ofSeconds 60))
-                 (header "Content-Type" "application/json")
-                 (POST (HttpRequest$BodyPublishers/ofString body))
-                 (build))
-        resp (.send http-client req (HttpResponse$BodyHandlers/ofString))]
-    (info "Falsim fault applied:" (pr-str cmd) "->" (.body resp))
-    (.body resp)))
+(defn report! [data] (control! "report" {:data data}))
+
+(defn report-disks! [nodes]
+  (report! {:disks (into {} (for [n nodes]
+                              [(str n) (:stats (control! "disk-stats" {:node (str n)}))]))}))
+
+(defn- drop-link! [a b]
+  (control! "partition" {:a [a] :b [b] :symmetric false}))
+
+(defn fault! [{:keys [op src dst blocked node nodes mean_ms jitter_ms drop_ppm] :as cmd}]
+  (let [status (control! "status" {})
+        state (first (filter #(= node (:name %)) (:nodes status)))
+        {:keys [crashed paused]} state
+        skip? (case op
+                "restart" (not crashed)
+                "crash" crashed
+                "pause" (or crashed paused)
+                "resume" (not paused)
+                ("step_clock" "set_clock_drift") crashed
+                "shape" true
+                false)]
+    (when-not skip?
+      (case op
+        "drop" (drop-link! src dst)
+        "asymmetric_partition" (doseq [[a b] blocked] (drop-link! a b))
+        "heal" (do (control! "heal" {}) (control! "unclog" {}))
+        ("slow" "flaky" "fast")
+        (doseq [a nodes b nodes :when (neg? (compare a b))]
+          (control! "set-link"
+                    (merge {:from a :to b :bidirectional true}
+                           (case op
+                             "slow" {:latency_ms mean_ms :jitter_ms jitter_ms}
+                             "flaky" {:drop_ppm drop_ppm}
+                             "fast" {:latency_ms 1 :jitter_ms 0 :drop_ppm 0}))))
+        (control! op (dissoc cmd :op)))
+      (report! (assoc cmd :at_ms (/ (:cluster_ns status) 1.0e6))))
+    (str (if skip? "noop:" "ok:") op)))
 
 (defn grudge->blocked
   "Convert a Jepsen grudge `{dst [src1 src2 ...]}` to directed `[src dst]`

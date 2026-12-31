@@ -2,61 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import glob
-import importlib
+import json
 import os
 import shutil
 import site
 import subprocess
-import sys
 import tarfile
-import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
-
-_BUILD_DIR = Path(__file__).resolve().parent
-
-
-def _ensure_rewind_guest_sdk() -> Any:
-    """Unpacks staged `/build/falsim__*.py` SDK modules and imports `falsim.guest`."""
-    pkg_dir = _BUILD_DIR / "falsim"
-    if not pkg_dir.exists():
-        pkg_dir.mkdir(exist_ok=True)
-        for src in sorted(_BUILD_DIR.glob("falsim__*.py")):
-            (pkg_dir / src.name.removeprefix("falsim__")).write_bytes(src.read_bytes())
-        importlib.invalidate_caches()
-    if str(_BUILD_DIR) not in sys.path:
-        sys.path.insert(0, str(_BUILD_DIR))
-    from falsim import guest  # type: ignore[import-not-found] -- guest package is mounted at runtime in /build
-
-    return guest
-
-
-def _run_coro_sync(coro: Any) -> Any:
-    """Runs an async SDK coroutine safely even inside Playwright's greenlet loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-
-    outcome: dict[str, Any] = {}
-
-    def _worker() -> None:
-        try:
-            outcome["value"] = asyncio.run(coro)
-        except BaseException as exc:
-            outcome["error"] = exc
-
-    thread = threading.Thread(target=_worker, daemon=True)
-    thread.start()
-    thread.join()
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome.get("value")
-
 
 def bootstrap_playwright_env() -> None:
     """Adds Nix site-packages and auto-discovers Playwright browsers when needed."""
@@ -81,16 +36,6 @@ def bootstrap_playwright_env() -> None:
             if os.path.isfile(cand):
                 os.environ["FONTCONFIG_FILE"] = cand
                 break
-
-
-def falsim_signal(name: str, payload: Any = None, *, timeout: float = 30.0) -> Any:
-    guest = _ensure_rewind_guest_sdk()
-    return _run_coro_sync(guest.signal(name, payload, timeout=timeout))
-
-
-def falsim_barrier(name: str, payload: Any = None, *, timeout: float | None = 300.0) -> Any:
-    guest = _ensure_rewind_guest_sdk()
-    return _run_coro_sync(guest.barrier(name, payload, timeout=timeout))
 
 
 def wait_for_http(url: str, timeout_s: float = 120.0) -> None:
@@ -211,3 +156,13 @@ def pack_dir_to_tar(src_dir: Path, tar_path: Path) -> None:
             if item.is_file():
                 tf.add(item, arcname=item.name)
     os.replace(tmp_path, tar_path)
+
+
+def report_capture(node: str) -> None:
+    """Record a point where the archive is still accessible before guest shutdown."""
+    with urllib.request.urlopen("http://falsim/sim/status", b"{}") as response:
+        status = json.load(response)
+    step = next(n["step"] for n in status["nodes"] if n["name"] == node)
+    data = json.dumps({"data": {"node": node, "step": step}}).encode()
+    with urllib.request.urlopen("http://falsim/sim/report", data) as response:
+        response.read()

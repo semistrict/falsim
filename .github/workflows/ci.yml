@@ -54,6 +54,9 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'tools/ci/**'
             python_sdk:
+              - 'tools/bench*.py'
+              - 'tools/stress/**'
+              - '.github/workflows/stress.yml'
               - 'sdk/python/**'
               - 'proto/**'
               - '.github/workflows/ci.yml'
@@ -120,6 +123,7 @@ jobs:
       - name: Guardrail and tool unit tests
         run: |
           python3 -m unittest -v tools/test_check_rules.py tools/test_check_changed.py tools/test_format_freeze.py tools/test_test_weakening.py tools/ci/test_probe_kvm.py
+          python3 -m unittest discover -s tools -p test_bench.py
           node --test tools/setup-worktree.test.mjs .github/scripts/test-delta.test.cjs
 
   release-tools:
@@ -598,7 +602,7 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends clang erofs-utils
+          sudo apt-get install -y --no-install-recommends clang erofs-utils time
           if ! command -v go >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends golang-go
           fi
@@ -659,6 +663,19 @@ jobs:
           export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
           export FALSIM_BIN="$PWD/target/debug/falsim"
           python -m pytest -n auto -v sdk/python/tests
+
+      - name: Check guest stress workloads and deterministic replay
+        run: |
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          python3 tools/bench.py stress --suite pr --rounds 2 --falsim "$GITHUB_SHA=target/debug/falsim" --history target/stress.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stress-pr
+          path: target/stress.json
+          if-no-files-found: ignore
 
   # A Falsim node that runs KVM guests of its own, on this runner's KVM. Every
   # other job skips these tests, since they need the guest kernel. Here a

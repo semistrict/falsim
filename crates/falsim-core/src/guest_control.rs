@@ -1,10 +1,8 @@
-//! Privileged in-guest cluster control (`http://falsim/sim/<op>`) and
+//! In-guest cluster control (`http://falsim/sim/<op>`) and
 //! whole-cluster Unix-`fork()`-style parallel CoW branching
 //! (`POST http://falsim/fork`).
 //!
-//! Security boundary:
-//! - Only nodes configured with `role = "driver"` may invoke `/sim/*` or
-//!   `/fork`. Any `role = "service"` node receives HTTP `403 Forbidden`.
+//! All nodes may control the simulation, regardless of role.
 //! - No operation accepts or exposes arbitrary host filesystem paths. Persistent
 //!   pre-fork snapshot caching uses only host-configured directories and keys.
 //! - Every fault and every HTTP response is recorded via
@@ -13,16 +11,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use falsim_trace::cluster::ClusterVerdict;
 use falsim_vmm::cluster::ClusterStop;
-use falsim_vmm::control::{
-    ControlSignal, GUEST_CONTROL_BARRIER_PREFIX, GUEST_FORK_BARRIER_NAME,
-};
+use falsim_vmm::control::{ControlSignal, GUEST_CONTROL_BARRIER_PREFIX, GUEST_FORK_BARRIER_NAME};
 use falsim_vmm::disk::DiskFaultConfig;
 use falsim_vmm::net::{ClogMode, HidEvent};
 use serde::{Deserialize, Serialize};
@@ -240,22 +236,12 @@ fn err_resp(err: anyhow::Error) -> (u16, Value) {
     (400, json!({ "ok": false, "error": format!("{err:#}") }))
 }
 
-/// Dispatches one privileged `http://falsim/sim/<op>` guest control request
+/// Dispatches one `http://falsim/sim/<op>` guest control request
 /// against `session`, returning `(http_status, json_body)`.
 pub(crate) fn dispatch_guest_control(
     session: &mut ClusterSession,
     sig: &ControlSignal,
 ) -> (u16, Value) {
-    if !session.is_guest_control_allowed(sig.node) {
-        return (
-            403,
-            json!({
-                "ok": false,
-                "error": "guest cluster control requires node role=driver",
-            }),
-        );
-    }
-
     let op = extract_guest_control_op(&sig.name);
     let body = match parse_body_object(&sig.payload) {
         Ok(v) => v,
@@ -365,7 +351,8 @@ pub(crate) fn dispatch_guest_control(
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let latency_ns = duration_ns_field(&body, "latency_ns", "latency_ms", Some("latency_us"));
+            let latency_ns =
+                duration_ns_field(&body, "latency_ns", "latency_ms", Some("latency_us"));
             let jitter_ns = duration_ns_field(&body, "jitter_ns", "jitter_ms", Some("jitter_us"));
             let drop_ppm = body
                 .get("drop_ppm")
@@ -536,8 +523,7 @@ pub(crate) fn dispatch_guest_control(
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let Some(delta_ns) =
-                duration_ns_field(&body, "delta_ns", "delta_ms", Some("delta_us"))
+            let Some(delta_ns) = duration_ns_field(&body, "delta_ns", "delta_ms", Some("delta_us"))
             else {
                 return (
                     400,
@@ -545,7 +531,10 @@ pub(crate) fn dispatch_guest_control(
                 );
             };
             match session.step_clock(&node, delta_ns) {
-                Ok(()) => (200, json!({ "ok": true, "node": node, "delta_ns": delta_ns })),
+                Ok(()) => (
+                    200,
+                    json!({ "ok": true, "node": node, "delta_ns": delta_ns }),
+                ),
                 Err(e) => err_resp(e),
             }
         }
@@ -668,10 +657,7 @@ pub(crate) fn dispatch_guest_control(
         },
         "coverage" => {
             let node = body.get("node").and_then(Value::as_str);
-            match session
-                .coverage()
-                .and_then(|cov| coverage_json(cov, node))
-            {
+            match session.coverage().and_then(|cov| coverage_json(cov, node)) {
                 Ok(val) => (200, val),
                 Err(e) => err_resp(e),
             }
@@ -686,19 +672,11 @@ pub(crate) fn dispatch_guest_control(
         },
         "net-events" | "net_events" => {
             let since = body.get("since").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let limit = body.get("limit").and_then(Value::as_u64).map(|v| v as usize);
-            let (mut events, full_next) = session.net_events(since);
-            let full_len = events.len();
-            if let Some(max) = limit
-                && events.len() > max
-            {
-                events.truncate(max);
-            }
-            let next = if events.len() < full_len {
-                since.saturating_add(events.len())
-            } else {
-                full_next
-            };
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let (events, next) = session.net_event_page(since, limit.unwrap_or(usize::MAX));
             (200, json!({ "ok": true, "events": events, "next": next }))
         }
         "logs" => {
@@ -715,7 +693,10 @@ pub(crate) fn dispatch_guest_control(
                 Err(e) => return err_resp(e),
             };
             let since = body.get("since").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let limit = body.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
             match session.logs(&node, stream, since) {
                 Ok((mut lines, full_next)) => {
                     let full_len = lines.len();
@@ -759,7 +740,10 @@ pub(crate) fn dispatch_guest_control(
                 .get("to_step")
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
-            let limit = body.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            let limit = body
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
             match session.node_trace(&node) {
                 Ok(trace) => {
                     let mut events: Vec<_> = trace
@@ -917,42 +901,25 @@ fn default_fork_barrier_name() -> String {
     GUEST_FORK_BARRIER_NAME.to_string()
 }
 
-
 struct WorkerSemaphore {
-    state: Mutex<usize>,
-    cv: Condvar,
     /// Tree-wide cap on extra spawned helper OS threads so deep nested forks
     /// fall back to inline execution on their caller thread instead of spawning
     /// unbounded waiting threads.
     extra_threads: Mutex<usize>,
+    time_callbacks: bool,
 }
 
 impl WorkerSemaphore {
     fn new(permits: usize) -> Arc<Self> {
         let cap = permits.max(1);
         Arc::new(Self {
-            state: Mutex::new(cap),
-            cv: Condvar::new(),
             extra_threads: Mutex::new(cap.saturating_sub(1)),
+            time_callbacks: std::env::var_os("FALSIM_BENCH_CALLBACKS").is_some(),
         })
     }
 
-    fn acquire(self: &Arc<Self>) -> WorkerPermit {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while *guard == 0 {
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        *guard -= 1;
-        WorkerPermit {
-            sem: Arc::clone(self),
-        }
-    }
-
     fn reserve_extra_threads(self: &Arc<Self>, wanted: usize) -> ThreadReservation {
-        let mut avail = self
-            .extra_threads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut avail = self.extra_threads.lock().unwrap_or_else(|e| e.into_inner());
         let granted = (*avail).min(wanted);
         *avail -= granted;
         ThreadReservation {
@@ -980,16 +947,36 @@ impl Drop for ThreadReservation {
     }
 }
 
-struct WorkerPermit {
-    sem: Arc<WorkerSemaphore>,
-}
-
-impl Drop for WorkerPermit {
-    fn drop(&mut self) {
-        let mut guard = self.sem.state.lock().unwrap_or_else(|e| e.into_inner());
-        *guard += 1;
-        self.sem.cv.notify_one();
-    }
+/// The calling thread is already budgeted. Nested batches borrow only spare
+/// threads, so even a single worker can run arbitrarily nested callbacks.
+fn parallel_map<T: Send>(
+    sem: &Arc<WorkerSemaphore>,
+    total: usize,
+    workers: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    let extra = sem.reserve_extra_threads(workers.min(total).saturating_sub(1));
+    let next = AtomicUsize::new(0);
+    let slots: Vec<_> = (0..total).map(|_| Mutex::new(None)).collect();
+    let run = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(slot) = slots.get(i) else { break };
+        *slot.lock().expect("exclusive result slot") = Some(f(i));
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..extra.count {
+            scope.spawn(run);
+        }
+        run();
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .expect("worker completed")
+                .expect("one result per index")
+        })
+        .collect()
 }
 
 fn derive_branch_run_name(fork_name: Option<&str>, index: usize, branch: &Value) -> String {
@@ -1059,9 +1046,7 @@ fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
     } else {
         first_leaf_matching(&report.branches, false)
     };
-    let id = rep_leaf
-        .and_then(|l| l.cluster_id.as_deref())
-        .unwrap_or("");
+    let id = rep_leaf.and_then(|l| l.cluster_id.as_deref()).unwrap_or("");
     let cluster_ns = rep_leaf.map_or(0, |l| l.cluster_ns);
     let recorded = rep_leaf.is_some_and(|l| l.recorded && l.cluster_id.is_some());
     let tx_frames = rep_leaf.map_or(0, |l| l.tx_frames);
@@ -1204,7 +1189,7 @@ pub fn try_run_fork_tree_for_spec(
     let probe = ClusterSession::start_from_tree_snapshot(
         home.clone(),
         tree_dir.clone(),
-        snap_id,
+        Some(snap_id),
         &decoded,
         Some(first_name),
         opts.keyframes,
@@ -1267,10 +1252,7 @@ pub fn try_run_fork_tree_for_spec(
 /// Runs `session` until completion, automatically servicing all guest
 /// `/sim/*` control calls and expanding any `POST http://falsim/fork` calls
 /// (including nested forks) across parallel CoW child clusters.
-pub fn run_fork_tree(
-    session: ClusterSession,
-    opts: &ForkRunOptions,
-) -> Result<ForkRunReport> {
+pub fn run_fork_tree(session: ClusterSession, opts: &ForkRunOptions) -> Result<ForkRunReport> {
     let mut slot = Some(session);
     run_fork_tree_in_place(&mut slot, opts)
 }
@@ -1288,6 +1270,10 @@ pub fn run_fork_tree_in_place(
         bail!("branches_override must not be empty");
     }
     let t0 = Instant::now();
+    let sem = WorkerSemaphore::new(
+        opts.max_workers
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from)),
+    );
     let outcome = {
         let session = session_slot
             .as_mut()
@@ -1296,7 +1282,7 @@ pub fn run_fork_tree_in_place(
             .timeout_ns
             .map(|d| session.cluster_ns().saturating_add(d));
         let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
-        run_until_exit_or_fork(session, virtual_deadline, wall_deadline)?
+        run_until_exit_or_fork(session, virtual_deadline, wall_deadline, opts, &sem, 0)?
     };
 
     match outcome {
@@ -1384,12 +1370,6 @@ pub fn run_fork_tree_in_place(
             // Commit handoff and release root HVF/KVM vCPUs and RAM before fan-out.
             let _ = session_slot.take();
 
-            let host_parallel = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(4);
-            let tree_budget = opts.max_workers.unwrap_or(host_parallel).max(1);
-            let sem = WorkerSemaphore::new(tree_budget);
-
             let children_res = fan_out_fork_children(
                 &home,
                 &tree_dir,
@@ -1454,29 +1434,246 @@ enum ExitOrFork {
 fn reject_overlapping_forks(session: &mut ClusterSession) -> Result<()> {
     let extras = session.drain_extra_pending_forks();
     for extra in extras {
-        let extra_node = session.node_name(extra.node).to_string();
-        let body = serde_json::to_vec(&json!({
-            "ok": false,
-            "error": "concurrent fork already in progress; serialize fork calls",
-        }))?;
-        session.release_barrier(
+        session.reply_to_guest(
             &extra.name,
-            Some(&extra_node),
+            extra.node,
             409,
-            Some("application/json".into()),
-            body,
+            json!({
+                "ok": false,
+                "error": "concurrent fork already in progress; serialize fork calls",
+            }),
         )?;
     }
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ForkMessage {
+    Branches(GuestForkRequest),
+    Callbacks { callbacks: usize },
+    Return { result: String },
+}
+
+struct ForkContext<'a> {
+    opts: &'a ForkRunOptions,
+    sem: &'a Arc<WorkerSemaphore>,
+    depth: usize,
+    virtual_deadline: Option<u64>,
+    wall_deadline: Option<Instant>,
+}
+
+enum CallbackOutcome {
+    Returned(String),
+    GuestError(String),
+    WallTimeout,
+    HostError(anyhow::Error),
+    Aborted,
+}
+
+enum CallbackBatch {
+    Completed(Value),
+    WallTimeout,
+}
+
+enum ForkHandle {
+    Continue,
+    Branches(GuestForkRequest),
+    Return(String),
+    WallTimeout,
+}
+
+impl ForkContext<'_> {
+    /// Keep the parent stopped at the request until every sibling returns.
+    /// Only the ordered response enters the parent's replay log.
+    fn callbacks(
+        &self,
+        session: &mut ClusterSession,
+        sig: &ControlSignal,
+        count: usize,
+    ) -> Result<CallbackBatch> {
+        if self.wall_deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(CallbackBatch::WallTimeout);
+        }
+        // Host diagnostics only. The simulated response never contains wall time.
+        let start = self.sem.time_callbacks.then(Instant::now);
+        let snapshot = session.callback_snapshot()?;
+        let home = session.home().clone();
+        let tree = session.tree_dir().to_owned();
+        let abort = AtomicBool::new(false);
+        let run = |index| -> CallbackOutcome {
+            if abort.load(Ordering::Acquire) {
+                return CallbackOutcome::Aborted;
+            }
+            if self.wall_deadline.is_some_and(|d| Instant::now() >= d) {
+                abort.store(true, Ordering::Release);
+                return CallbackOutcome::WallTimeout;
+            }
+            let mut child = match ClusterSession::start_from_tree_snapshot(
+                home.clone(),
+                tree.clone(),
+                None,
+                &snapshot,
+                None,
+                Keyframes::Skip,
+                false,
+            ) {
+                Ok(child) => child,
+                Err(err) => {
+                    abort.store(true, Ordering::Release);
+                    return CallbackOutcome::HostError(err);
+                }
+            };
+            if let Err(err) =
+                child.reply_to_guest(&sig.name, sig.node, 200, json!({"index": index}))
+            {
+                abort.store(true, Ordering::Release);
+                return CallbackOutcome::HostError(err);
+            }
+            let nested = ForkContext {
+                depth: self.depth + 1,
+                ..*self
+            };
+            loop {
+                if abort.load(Ordering::Acquire) {
+                    return CallbackOutcome::Aborted;
+                }
+                match child.wait_exit_or_fork_until(self.virtual_deadline, self.wall_deadline) {
+                    Ok(crate::cluster_session::WaitExitOrFork::Fork(request)) => {
+                        match nested.handle(&mut child, &request, Some(sig.node)) {
+                            Ok(ForkHandle::Return(result)) => {
+                                return CallbackOutcome::Returned(result);
+                            }
+                            Ok(ForkHandle::Continue) => continue,
+                            Ok(ForkHandle::WallTimeout) => {
+                                abort.store(true, Ordering::Release);
+                                return CallbackOutcome::WallTimeout;
+                            }
+                            Ok(ForkHandle::Branches(_)) => unreachable!(),
+                            Err(err) => {
+                                abort.store(true, Ordering::Release);
+                                return CallbackOutcome::HostError(err);
+                            }
+                        }
+                    }
+                    Ok(crate::cluster_session::WaitExitOrFork::Exited(_)) => {
+                        if child.last_stop() == ClusterStop::TimedOut {
+                            abort.store(true, Ordering::Release);
+                            return CallbackOutcome::WallTimeout;
+                        }
+                        return CallbackOutcome::GuestError(
+                            "fork child stopped before returning a result".into(),
+                        );
+                    }
+                    Err(err) => {
+                        abort.store(true, Ordering::Release);
+                        return CallbackOutcome::HostError(err);
+                    }
+                }
+            }
+        };
+        let outcomes = parallel_map(self.sem, count, count, |i| {
+            let child = self.sem.time_callbacks.then(Instant::now);
+            let outcome = run(i);
+            if let Some(t) = child {
+                eprintln!("falsim-bench child {} {}", self.depth, t.elapsed().as_nanos());
+            }
+            outcome
+        });
+        if let Some(t) = start {
+            eprintln!("falsim-bench batch {} {}", self.depth, t.elapsed().as_nanos());
+        }
+        let mut results = Vec::with_capacity(outcomes.len());
+        let mut timed_out = false;
+        for outcome in outcomes {
+            match outcome {
+                CallbackOutcome::Returned(result) => results.push(json!({"result": result})),
+                CallbackOutcome::GuestError(error) => results.push(json!({"error": error})),
+                CallbackOutcome::WallTimeout | CallbackOutcome::Aborted => timed_out = true,
+                CallbackOutcome::HostError(err) => return Err(err),
+            }
+        }
+        if timed_out {
+            return Ok(CallbackBatch::WallTimeout);
+        }
+        Ok(CallbackBatch::Completed(json!({"results": results})))
+    }
+
+    fn handle(
+        &self,
+        session: &mut ClusterSession,
+        sig: &ControlSignal,
+        caller: Option<usize>,
+    ) -> Result<ForkHandle> {
+        let msg = serde_json::from_str::<ForkMessage>(&sig.payload);
+        let error = match msg {
+            Ok(ForkMessage::Return { result }) if caller == Some(sig.node) => {
+                return Ok(ForkHandle::Return(result));
+            }
+            Ok(ForkMessage::Return { .. }) => "unexpected callback result".into(),
+            Ok(ForkMessage::Branches(_)) if caller.is_some() => {
+                "a callback cannot replace its parent with branches".into()
+            }
+            Ok(ForkMessage::Branches(req))
+                if !req.branches.is_empty() && req.branches.len() <= MAX_BRANCHES_PER_FORK =>
+            {
+                reject_overlapping_forks(session)?;
+                return Ok(ForkHandle::Branches(req));
+            }
+            Ok(ForkMessage::Callbacks { callbacks: count })
+                if (1..=MAX_BRANCHES_PER_FORK).contains(&count) =>
+            {
+                if self.depth >= self.opts.max_depth {
+                    format!("nested fork depth limit ({}) exceeded", self.opts.max_depth)
+                } else {
+                    if self.wall_deadline.is_some_and(|d| Instant::now() >= d) {
+                        session.push_front_pending_fork(sig.clone());
+                        session.set_last_stop(ClusterStop::TimedOut);
+                        return Ok(ForkHandle::WallTimeout);
+                    }
+                    reject_overlapping_forks(session)?;
+                    match self.callbacks(session, sig, count) {
+                        Ok(CallbackBatch::Completed(body)) => {
+                            session.reply_to_guest(&sig.name, sig.node, 200, body)?;
+                            return Ok(ForkHandle::Continue);
+                        }
+                        Ok(CallbackBatch::WallTimeout) => {
+                            session.push_front_pending_fork(sig.clone());
+                            session.set_last_stop(ClusterStop::TimedOut);
+                            return Ok(ForkHandle::WallTimeout);
+                        }
+                        Err(err) => {
+                            session.push_front_pending_fork(sig.clone());
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Ok(_) => format!("fork requires between 1 and {MAX_BRANCHES_PER_FORK} branches"),
+            Err(e) => format!("invalid fork JSON body: {e}"),
+        };
+        session.reply_to_guest(&sig.name, sig.node, 400, json!({"error": error}))?;
+        Ok(ForkHandle::Continue)
+    }
+}
+
 fn run_until_exit_or_fork(
     session: &mut ClusterSession,
-    virtual_deadline_ns: Option<u64>,
+    virtual_deadline: Option<u64>,
     wall_deadline: Option<Instant>,
+    opts: &ForkRunOptions,
+    sem: &Arc<WorkerSemaphore>,
+    depth: usize,
 ) -> Result<ExitOrFork> {
+    let ctx = ForkContext {
+        opts,
+        sem,
+        depth,
+        virtual_deadline,
+        wall_deadline,
+    };
     loop {
-        match session.wait_exit_or_fork_until(virtual_deadline_ns, wall_deadline)? {
+        match session.wait_exit_or_fork_until(virtual_deadline, wall_deadline)? {
             crate::cluster_session::WaitExitOrFork::Exited(res) => {
                 return Ok(ExitOrFork::Exited {
                     exited: res.exited,
@@ -1484,75 +1681,22 @@ fn run_until_exit_or_fork(
                 });
             }
             crate::cluster_session::WaitExitOrFork::Fork(sig) => {
-                let node_name = session.node_name(sig.node).to_string();
-                if !session.is_guest_control_allowed(sig.node) {
-                    let body = serde_json::to_vec(&json!({
-                        "ok": false,
-                        "error": "guest cluster fork requires node role=driver",
-                    }))?;
-                    session.release_barrier(
-                        &sig.name,
-                        Some(&node_name),
-                        403,
-                        Some("application/json".into()),
-                        body,
-                    )?;
-                    continue;
-                }
-                let parsed: std::result::Result<GuestForkRequest, _> =
-                    serde_json::from_str(&sig.payload);
-                match parsed {
-                    Ok(req) if !req.branches.is_empty() && req.branches.len() <= MAX_BRANCHES_PER_FORK => {
-                        reject_overlapping_forks(session)?;
+                match ctx.handle(session, &sig, None)? {
+                    ForkHandle::Continue => {}
+                    ForkHandle::Branches(req) => {
                         return Ok(ExitOrFork::Fork {
+                            node_name: session.node_name(sig.node).to_owned(),
                             sig,
-                            node_name,
                             req,
                         });
                     }
-                    Ok(req) if req.branches.is_empty() => {
-                        let body = serde_json::to_vec(&json!({
-                            "ok": false,
-                            "error": "fork requires a non-empty `branches` array",
-                        }))?;
-                        session.release_barrier(
-                            &sig.name,
-                            Some(&node_name),
-                            400,
-                            Some("application/json".into()),
-                            body,
-                        )?;
+                    ForkHandle::WallTimeout => {
+                        return Ok(ExitOrFork::Exited {
+                            exited: false,
+                            deadlock_msg: None,
+                        });
                     }
-                    Ok(req) => {
-                        let body = serde_json::to_vec(&json!({
-                            "ok": false,
-                            "error": format!(
-                                "fork branch count {} exceeds maximum {}",
-                                req.branches.len(),
-                                MAX_BRANCHES_PER_FORK
-                            ),
-                        }))?;
-                        session.release_barrier(
-                            &sig.name,
-                            Some(&node_name),
-                            400,
-                            Some("application/json".into()),
-                            body,
-                        )?;
-                    }
-                    Err(e) => {
-                        let body = serde_json::to_vec(&json!({
-                            "ok": false,
-                            "error": format!("invalid fork JSON body: {e}"),
-                        }))?;
-                        session.release_barrier(
-                            &sig.name,
-                            Some(&node_name),
-                            400,
-                            Some("application/json".into()),
-                            body,
-                        )?;
-                    }
+                    ForkHandle::Return(_) => unreachable!(),
                 }
             }
         }
@@ -1634,87 +1778,31 @@ fn fan_out_fork_children(
     workers = workers.clamp(1, branches.len());
 
     let total = branches.len();
-    let next_idx = AtomicUsize::new(0);
     let preopened = Mutex::new(first_preopened);
-    let slots: Vec<Mutex<Option<ForkBranchResult>>> =
-        (0..total).map(|_| Mutex::new(None)).collect();
-
-    // Always execute branches on the current thread and only spawn additional
-    // helper threads up to the global tree-wide thread budget so deep nested
-    // forks cannot exhaust OS thread limits.
-    let extra = sem.reserve_extra_threads(workers.saturating_sub(1));
-    let worker_loop = || {
-        loop {
-            let i = next_idx.fetch_add(1, Ordering::Relaxed);
-            if i >= total {
-                break;
-            }
-            let branch_val = branches[i].clone();
-            let initial_session = if i == 0 {
-                preopened.lock().ok().and_then(|mut g| g.take())
-            } else {
-                None
-            };
-            let res = run_single_fork_branch(
-                home,
-                tree_dir,
-                snap_id,
-                decoded,
-                node_name,
-                barrier_name,
-                i,
-                total,
-                branch_val,
-                fork_name,
-                depth,
-                opts,
-                sem,
-                initial_session,
-            );
-            if let Ok(mut slot) = slots[i].lock() {
-                *slot = Some(res);
-            }
-        }
-    };
-
-    if extra.count == 0 {
-        worker_loop();
-    } else {
-        std::thread::scope(|scope| {
-            for _ in 0..extra.count {
-                scope.spawn(worker_loop);
-            }
-            worker_loop();
-        });
-    }
-    drop(extra);
-
-    let mut ordered = Vec::with_capacity(total);
-    for (i, slot) in slots.into_iter().enumerate() {
-        let item = slot
-            .into_inner()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| ForkBranchResult {
-                index: i,
-                depth,
-                branch: branches[i].clone(),
-                verdict: "failed".into(),
-                exit_code: None,
-                cluster_id: None,
-                cluster_ns: 0,
-                wall_ms: 0,
-                error: Some("fork worker panicked".into()),
-                reports: Vec::new(),
-                driver_logs: Vec::new(),
-                children: Vec::new(),
-                recorded: false,
-                tx_frames: 0,
-                dropped_frames: 0,
-            });
-        ordered.push(item);
-    }
-    Ok(ordered)
+    Ok(parallel_map(sem, total, workers, |i| {
+        let branch_val = branches[i].clone();
+        let initial_session = if i == 0 {
+            preopened.lock().ok().and_then(|mut g| g.take())
+        } else {
+            None
+        };
+        run_single_fork_branch(
+            home,
+            tree_dir,
+            snap_id,
+            decoded,
+            node_name,
+            barrier_name,
+            i,
+            total,
+            branch_val,
+            fork_name,
+            depth,
+            opts,
+            sem,
+            initial_session,
+        )
+    }))
 }
 
 #[allow(
@@ -1738,8 +1826,6 @@ fn run_single_fork_branch(
     preopened: Option<ClusterSession>,
 ) -> ForkBranchResult {
     let t0 = Instant::now();
-    // Acquire a global tree-wide execution permit before opening/running a VM.
-    let permit = sem.acquire();
     let run_name = derive_branch_run_name(fork_name, index, &branch);
 
     let mut session = match preopened {
@@ -1747,7 +1833,7 @@ fn run_single_fork_branch(
         None => match ClusterSession::start_from_tree_snapshot(
             home.clone(),
             tree_dir.to_path_buf(),
-            snap_id,
+            Some(snap_id),
             decoded,
             Some(run_name),
             opts.keyframes,
@@ -1778,42 +1864,17 @@ fn run_single_fork_branch(
     session.set_suppress_result_file(true);
     let prefix_reports_len = session.guest_reports().len();
 
-    let reply_body = match serde_json::to_vec(&json!({
+    let reply = json!({
         "ok": true,
         "index": index,
         "total": total,
         "branch": branch,
         "depth": depth,
-    })) {
-        Ok(b) => b,
-        Err(e) => {
-            return ForkBranchResult {
-                index,
-                depth,
-                branch,
-                verdict: "failed".into(),
-                exit_code: None,
-                cluster_id: None,
-                cluster_ns: 0,
-                wall_ms: t0.elapsed().as_millis() as u64,
-                error: Some(format!("failed to encode fork response: {e}")),
-                reports: Vec::new(),
-                driver_logs: Vec::new(),
-                children: Vec::new(),
-                recorded: false,
-                tx_frames: 0,
-                dropped_frames: 0,
-            };
-        }
-    };
-
-    if let Err(e) = session.release_barrier(
-        barrier_name,
-        Some(node_name),
-        200,
-        Some("application/json".into()),
-        reply_body,
-    ) {
+    });
+    if let Err(e) = session
+        .node_index(node_name)
+        .and_then(|node| session.reply_to_guest(barrier_name, node, 200, reply))
+    {
         return ForkBranchResult {
             index,
             depth,
@@ -1823,7 +1884,7 @@ fn run_single_fork_branch(
             cluster_id: None,
             cluster_ns: session.cluster_ns(),
             wall_ms: t0.elapsed().as_millis() as u64,
-            error: Some(format!("failed to release fork barrier: {e:#}")),
+            error: Some(format!("failed to send fork reply: {e:#}")),
             reports: Vec::new(),
             driver_logs: collect_driver_tail_logs(&session, 30),
             children: Vec::new(),
@@ -1839,7 +1900,14 @@ fn run_single_fork_branch(
     let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
 
     loop {
-        match run_until_exit_or_fork(&mut session, virtual_deadline, wall_deadline) {
+        match run_until_exit_or_fork(
+            &mut session,
+            virtual_deadline,
+            wall_deadline,
+            opts,
+            sem,
+            depth,
+        ) {
             Ok(ExitOrFork::Exited {
                 exited,
                 deadlock_msg,
@@ -1929,18 +1997,10 @@ fn run_single_fork_branch(
                 req: child_req,
             }) => {
                 if depth >= opts.max_depth {
-                    let body = serde_json::to_vec(&json!({
+                    let _ = session.reply_to_guest(&child_sig.name, child_sig.node, 400, json!({
                         "ok": false,
                         "error": format!("nested fork depth limit ({}) exceeded", opts.max_depth),
-                    }))
-                    .unwrap_or_default();
-                    let _ = session.release_barrier(
-                        &child_sig.name,
-                        Some(&child_node),
-                        400,
-                        Some("application/json".into()),
-                        body,
-                    );
+                    }));
                     continue;
                 }
                 let cluster_ns = session.cluster_ns();
@@ -1958,34 +2018,30 @@ fn run_single_fork_branch(
                     depth,
                     opts,
                 );
-                let (child_tree_dir, _child_dir_name, child_snap_id, child_decoded) = match persisted
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return ForkBranchResult {
-                            index,
-                            depth,
-                            branch,
-                            verdict: "failed".into(),
-                            exit_code: None,
-                            cluster_id: None,
-                            cluster_ns,
-                            wall_ms: t0.elapsed().as_millis() as u64,
-                            error: Some(format!("nested fork snapshot failed: {e:#}")),
-                            reports,
-                            driver_logs: collect_driver_tail_logs(&session, 40),
-                            children: Vec::new(),
-                            recorded: false,
-                            tx_frames: 0,
-                            dropped_frames: 0,
-                        };
-                    }
-                };
-                // Drop VM session and release this parent's permit BEFORE
-                // recursing so the global tree worker budget is strictly honored
-                // and cannot deadlock.
+                let (child_tree_dir, _child_dir_name, child_snap_id, child_decoded) =
+                    match persisted {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return ForkBranchResult {
+                                index,
+                                depth,
+                                branch,
+                                verdict: "failed".into(),
+                                exit_code: None,
+                                cluster_id: None,
+                                cluster_ns,
+                                wall_ms: t0.elapsed().as_millis() as u64,
+                                error: Some(format!("nested fork snapshot failed: {e:#}")),
+                                reports,
+                                driver_logs: collect_driver_tail_logs(&session, 40),
+                                children: Vec::new(),
+                                recorded: false,
+                                tx_frames: 0,
+                                dropped_frames: 0,
+                            };
+                        }
+                    };
                 drop(session);
-                drop(permit);
                 let nested = fan_out_fork_children(
                     home,
                     &child_tree_dir,
@@ -2094,6 +2150,17 @@ mod tests {
     }
 
     #[test]
+    fn callback_workers_overlap_and_return_in_submission_order() {
+        let sem = WorkerSemaphore::new(2);
+        let rendezvous = std::sync::Barrier::new(2);
+        let ordered = parallel_map(&sem, 2, 2, |i| {
+            rendezvous.wait();
+            parallel_map(&sem, 2, 2, |j| (i, j))
+        });
+        assert_eq!(ordered, [vec![(0, 0), (0, 1)], vec![(1, 0), (1, 1)]]);
+    }
+
+    #[test]
     fn internal_signal_classification() {
         assert!(is_internal_guest_control_signal(&mk_signal(
             "__falsim_ctl:status",
@@ -2113,10 +2180,7 @@ mod tests {
             "__falsim_fork",
             true
         )));
-        assert!(!is_internal_guest_control_signal(&mk_signal(
-            "ready",
-            true
-        )));
+        assert!(!is_internal_guest_control_signal(&mk_signal("ready", true)));
 
         assert!(is_guest_fork_signal(&mk_signal("__falsim_fork", true)));
         assert!(is_guest_fork_signal(&mk_signal("__falsim_fork:7", true)));

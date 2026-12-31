@@ -64,6 +64,33 @@ $ make -C bank-java check JUNIT=junit-platform-console-standalone.jar  # plain, 
 $ nix build github:semistrict/falsim#bank-java                         # as a derivation
 ```
 
+## cassandra-accord
+
+The [client VM](cassandra-accord/driver.ts) starts three bank accounts on a
+three-node Cassandra 6.0 cluster. It calls `sim.fork()` once the accounts are
+ready. Each copy runs 30 transfers while an auditor checks balances.
+
+After three commits, one copy isolates node3 and adds loss and jitter to
+the quorum link. The other cuts traffic from node1 to node2. After 15 commits,
+the first copy restores the network and the second heals the partition and
+crashes node3. The client checks that the surviving nodes agree, the balances
+still total 3,000 and the ledger contains all 30 transfers.
+
+Run either command from the repository root after `pnpm run build:sdk`.
+Both use the same guest test. Vitest caches the seeded cluster between runs.
+
+```console
+$ node npm/falsim/bin/falsim.js run examples/cassandra-accord/index.ts
+$ pnpm exec vp test run examples/cassandra-accord/index.test.ts
+```
+
+## seeded-users
+
+The [runner](seeded-users/runner.ts) seeds a service over HTTP and forks four
+example cases and a property test. Each generated sequence of transfers and
+each fast-check shrink runs in a disposable copy of both VMs. Run the suite
+with `pnpm exec vp test run examples/seeded-users/index.test.ts`.
+
 ## counter
 
 Two threads count hits on one counter. A hit reads the count and stores the

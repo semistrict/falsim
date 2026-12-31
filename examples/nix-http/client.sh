@@ -1,12 +1,11 @@
 #!/bin/sh
 set -eu
-curl -sf http://falsim/barrier/start >/dev/null
-r1=$(curl -sf --max-time 1 http://api:8000/greeting.txt || echo blocked)
-curl -sf -X POST -d "$r1" http://falsim/signal/r1 >/dev/null
-curl -sf http://falsim/barrier/r2 >/dev/null
-r2=$(curl -sf --max-time 1 http://api:8000/greeting.txt || echo blocked)
-curl -sf -X POST -d "$r2" http://falsim/signal/r2 >/dev/null
-curl -sf http://falsim/barrier/r3 >/dev/null
-r3=$(curl -sf --max-time 1 http://api:8000/greeting.txt || echo blocked)
-curl -sf -X POST -d "$r3" http://falsim/signal/r3 >/dev/null
-curl -sf -X POST -d "ok" http://falsim/signal/done >/dev/null
+greeting() {
+  curl -sf --max-time 1 http://api:8000/greeting.txt
+}
+until greeting >/dev/null; do sleep 0.05; done
+[ "$(greeting)" = hello-from-nix ]
+curl -fsS --json '{"a":["api"],"b":["client"]}' http://falsim/sim/partition
+if greeting; then exit 1; fi
+curl -fsS --json '{}' http://falsim/sim/heal
+[ "$(greeting)" = hello-from-nix ]

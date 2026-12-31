@@ -4,7 +4,7 @@ Speaks gRPC (``falsim.cluster.v1.ClusterService``) to ``falsim cluster serve``
 over a Unix domain socket (default) or TCP using pure-Python ``grpclib``.
 
 Guest code inside cluster VMs can import ``from falsim.guest import meta,
-signal, barrier`` using only the Python standard library; host-side exports
+signal, sim`` using only the Python standard library; host-side exports
 requiring ``grpclib``/``protobuf`` are loaded lazily via PEP 562 ``__getattr__``.
 """
 
@@ -52,7 +52,6 @@ if TYPE_CHECKING:
         DeadlockError,
         DiskFaults,
         Nemesis,
-        ProbeEvent,
         SignalEvent,
     )
 
@@ -76,7 +75,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DeadlockError": (".types", "DeadlockError"),
     "DiskFaults": (".types", "DiskFaults"),
     "Nemesis": (".types", "Nemesis"),
-    "ProbeEvent": (".types", "ProbeEvent"),
     "SignalEvent": (".types", "SignalEvent"),
     "ABS_X": (".hid", "ABS_X"),
     "ABS_Y": (".hid", "ABS_Y"),
@@ -118,7 +116,6 @@ __all__ = [
     "LocalTcpProxy",
     "Nemesis",
     "NodeHandle",
-    "ProbeEvent",
     "SignalEvent",
     "TunnelReader",
     "TunnelWriter",

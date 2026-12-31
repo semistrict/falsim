@@ -13,31 +13,31 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { defineNode, defineWorkload, readRelativeFile } from "falsim";
+import { Cluster, defineWorkload, readRelativeFile } from "falsim";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_IMAGE = path.join(REPO_ROOT, "target", "arm64-erofs", "nested-falsim.erofs");
 const DEFAULT_BIN = path.join(REPO_ROOT, "target", "release", "falsim");
 
 export default defineWorkload({
-  name: "nested-falsim-hvf-demo",
-  seed: 42,
-  epoch: 1700000000,
-  keyframes: true,
-  falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
-  node: defineNode({
-    name: "n1",
-    role: "driver",
-    root: process.env.FALSIM_NESTED_FALSIM_IMAGE || DEFAULT_IMAGE,
-    memMib: 1024,
-    nestedKvm: true,
-    command: ["/bin/sh", "/tmp/run_examples.sh"],
-    files: {
-      "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./run_examples.sh"),
-    },
-  }),
-
-  async run({ sim, node }) {
+  async run() {
+    await using sim = new Cluster({
+      name: "nested-falsim-hvf-demo",
+      seed: 42,
+      epoch: 1700000000,
+      keyframes: true,
+      falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
+    });
+    const node = sim.addNode("n1", ["/bin/sh", "/tmp/run_examples.sh"], {
+      role: "driver",
+      root: process.env.FALSIM_NESTED_FALSIM_IMAGE || DEFAULT_IMAGE,
+      memMib: 1024,
+      nestedKvm: true,
+      files: {
+        "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./run_examples.sh"),
+      },
+    });
+    await sim.start();
     const t0 = performance.now();
     await sim.advance("800ms");
     const snap = await sim.snapshot("mid-nested-falsim");

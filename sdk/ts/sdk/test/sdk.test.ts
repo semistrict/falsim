@@ -15,9 +15,9 @@ import {
   DiskFaults,
   HotbedBackend,
   Nemesis,
-  ProbeEvent,
   SignalEvent,
   codegenComposeFile,
+  configureClusterFromWorkload,
   defineBranch,
   defineCompose,
   defineDiskFaults,
@@ -29,6 +29,7 @@ import {
   durationToPositiveSecs,
   durationToUs,
   emitHotbedProgress,
+  executeWorkload,
   estimateHotbedMemBytes,
   extractProbeSitesFromElf,
   hid,
@@ -165,7 +166,7 @@ describe("paths & duration normalization", () => {
 });
 
 describe("types, HID, and transactional Cluster state", () => {
-  test("Nemesis, DiskFaults, BranchConfig, SignalEvent, ProbeEvent, DeadlockError wire parity", () => {
+  test("Nemesis, DiskFaults, BranchConfig, SignalEvent, DeadlockError wire parity", () => {
     const nem = defineNemesis({ tickMs: 50, protectNodes: ["client"], clockStepProbPpm: 100 });
     assert.ok(nem instanceof Nemesis);
     assert.equal(nem.toWire().tick_ms, 50);
@@ -193,17 +194,6 @@ describe("types, HID, and transactional Cluster state", () => {
     assert.equal(sig.ms, 1.5);
     assert.deepEqual(sig.json(), { ok: true });
 
-    const pr = ProbeEvent.fromWire({
-      name: "commit",
-      hits: 4,
-      cluster_ns: 2_000_000,
-      cluster_step: 99,
-      node: "n2",
-      node_hits: { n2: 4 },
-    });
-    assert.equal(pr.ms, 2);
-    assert.deepEqual(pr.nodeHits, { n2: 4 });
-
     const dl = new DeadlockError({ message: "stuck", cluster_ns: 1000, cluster_step: 5 });
     assert.ok(dl instanceof ClusterError);
     assert.equal(dl.clusterStep, 5);
@@ -221,6 +211,34 @@ describe("types, HID, and transactional Cluster state", () => {
     assert.equal(press[0][1], hid.KEY_LEFTSHIFT);
     assert.equal(release[1][1], hid.KEY_LEFTSHIFT);
     assert.throws(() => hid.buttonCode("bogus"), /unknown mouse button/);
+  });
+
+  test("Compose and direct overrides replace env keys and guest files in place", async () => {
+    const c = new Cluster();
+    const app = {
+      name: "app",
+      env: ["WIDTH=960", "KEEP=a=b"],
+      files: [{ path: "/config", contents: "old" }],
+    };
+    c.fromCompose = async () => ({ spec: { nodes: [app] } });
+    await configureClusterFromWorkload(c, {
+      compose: defineCompose("./compose.yaml", {
+        overrides: { app: { env: ["WIDTH=800"], files: { "/config": "middle" } } },
+      }),
+      services: { app: { env: { WIDTH: "680" }, files: { "/config": ["new", 0o644] } } },
+    });
+    const node = c.toSpec().nodes[0]!;
+    assert.deepEqual(node.env, ["WIDTH=680", "KEEP=a=b"]);
+    assert.deepEqual(node.files, [{ path: "/config", contents: "new", mode: 0o644 }]);
+    assert.equal(app.files[0]!.contents, "old");
+    assert.throws(
+      () => c.configureNode("app", { command: "bad", mounts: [{ source: "", target: "/app" }] }),
+      /mount source/,
+    );
+    assert.deepEqual(c.toSpec().nodes[0], node);
+    c.configureNode("app", { env: ["WIDTH=640"], files: { "/config": "last" } });
+    assert.deepEqual(c.toSpec().nodes[0]!.env, ["WIDTH=640", "KEEP=a=b"]);
+    assert.deepEqual(c.toSpec().nodes[0]!.files, [{ path: "/config", contents: "last" }]);
   });
 
   test("VirtioFS mounts rebase sources and preserve guest targets and access", () => {
@@ -516,17 +534,11 @@ services:
     assert.equal(parsed.flags.replay, true);
     assert.equal(parsed.flags.branches, "50");
     assert.deepEqual(parsed.positionals, ["pos1"]);
+  });
 
-    // Named shorthand workload infers its custom node key on ctx.nodes (#8572).
-    const namedShorthand = defineWorkload({
-      name: "api" as const,
-      image: "alpine:3.21",
-      command: ["echo", "ok"],
-      run({ nodes }) {
-        return nodes.api.name;
-      },
-    });
-    assert.ok(isDefinedWorkload(namedShorthand));
+  test("rejects old live workload handlers before booting a VM", async () => {
+    const legacy = defineWorkload(() => ({ command: ["true"], run() {} }));
+    await assert.rejects(executeWorkload(legacy, "run"), /inside the guest/);
   });
 
   test("node selection requires a name only when ambiguous", () => {
@@ -616,24 +628,7 @@ services:
     assert.deepEqual(refs[0], refs[1]);
   });
 
-  test("Cluster.fanOut rejects invalid maxWorkers and Hotbed runSpec rejects fork options", async () => {
-    await assert.rejects(
-      () =>
-        Cluster.fanOut("/nonexistent.rwcsnap", ["a", "b"], async () => "ok", {
-          maxWorkers: 0,
-        }),
-      /maxWorkers must be a positive integer/,
-    );
-    await assert.rejects(
-      () =>
-        Cluster.fanOut("/nonexistent.rwcsnap", ["a"], async () => "ok", {
-          maxWorkers: -2,
-        }),
-      /maxWorkers must be a positive integer/,
-    );
-    const empty = await Cluster.fanOut("/nonexistent.rwcsnap", [], async () => "ok");
-    assert.deepEqual(empty, []);
-
+  test("Hotbed runSpec rejects fork options", async () => {
     const c = new Cluster({ name: "hb-test", backend: "hotbed" });
     c.addNode("n1", ["/bin/true"]);
     await assert.rejects(

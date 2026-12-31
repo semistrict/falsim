@@ -131,7 +131,7 @@ fn write_export(
         .and_then(|s| s.to_str())
         .context("invalid entry point")?;
     let _read = crate::cluster_session::lock_cluster_read(home, name)?;
-    cluster::write(&mut tar, &cluster, selected)?;
+    cluster::write(&mut tar, &cluster, selected, name)?;
     let mut db = SessionDb::open_readonly(&cluster_db_path(&cluster.dir))?;
     let chunks = cluster_chunks_dir(&cluster.dir);
     let pages = chunks
@@ -463,6 +463,9 @@ mod tests {
             .unwrap();
         export(&from, &run, Contents::View, &file).unwrap();
         let view = import(&to, &file).unwrap();
+        assert_eq!(view.dir.file_name(), run.dir.file_name());
+        assert_eq!(import(&from, &file).unwrap().dir, run.dir);
+        assert_eq!(crate::cluster::ClusterRun::list(&from).unwrap().len(), 1);
         assert_eq!(view.manifest, run.manifest);
         assert_eq!(view.cluster().unwrap().unwrap().1, 1);
         assert_eq!(member(&file, BOOKMARKS).unwrap(), b"notes");
@@ -470,7 +473,14 @@ mod tests {
         assert_eq!(member(&file, SUMMARY).unwrap(), summary.as_bytes());
 
         export(&from, &run, Contents::Replayable, &file).unwrap();
-        let imported = import(&to, &file).unwrap();
+        let renamed = from.root().join("renamed.fls");
+        fs::rename(&file, &renamed).unwrap();
+        let imported = import(&to, &renamed).unwrap();
+        assert_eq!(imported.dir, view.dir);
+        assert_eq!(
+            crate::cluster::ClusterRun::find(&to, ID).unwrap().dir,
+            view.dir
+        );
         let (recording, selected) = imported.cluster().unwrap().unwrap();
         assert_eq!(selected, 1);
         for node in &recording.manifest.nodes {
@@ -484,6 +494,48 @@ mod tests {
         }
         export(&from, &run, Contents::View, &file).unwrap();
         assert_eq!(import(&to, &file).unwrap().manifest, imported.manifest);
+        fs::remove_dir_all(from.root()).unwrap();
+        fs::remove_dir_all(to.root()).unwrap();
+    }
+
+    #[test]
+    fn legacy_imports_keep_one_copy_and_invalid_store_names_never_publish() {
+        let (from, to) = (home("legacy-from"), home("legacy-to"));
+        let run = replayable_run(&from, "example");
+        let file = from.root().join("example.fls");
+        export(&from, &run, Contents::View, &file).unwrap();
+        let mut header = serde_json::to_value(run.cluster().unwrap().unwrap().0.manifest).unwrap();
+        let trace = member(&file, TRACE).unwrap();
+        let bytes = |header: &serde_json::Value| {
+            archive(&[
+                Entry::File(cluster::HEADER, &serde_json::to_vec(header).unwrap()),
+                Entry::File("cluster/selected", b"1"),
+                Entry::File("cluster/network.json", b"[]"),
+                Entry::File("cluster/0.trace", &trace),
+                Entry::File(TRACE, &trace),
+            ])
+        };
+        for name in [".staging", "..", "../outside", "/tmp", ""] {
+            header["entry_store"] = name.into();
+            assert!(
+                import_bytes(&to, &bytes(&header))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid recording store")
+            );
+        }
+        assert!(crate::cluster::ClusterRun::list(&to).unwrap().is_empty());
+        header.as_object_mut().unwrap().remove("entry_store");
+        let old = bytes(&header);
+        assert_eq!(import_bytes(&from, &old).unwrap().dir, run.dir);
+        let first = import_from(&to, &old[..], "first.fls").unwrap();
+        let second = import_from(&to, &old[..], "renamed.fls").unwrap();
+        assert_eq!(first.dir, second.dir);
+        assert_eq!(import(&to, &file).unwrap().dir, first.dir);
+        assert_eq!(
+            crate::cluster::ClusterRun::find(&to, ID).unwrap().dir,
+            first.dir
+        );
         fs::remove_dir_all(from.root()).unwrap();
         fs::remove_dir_all(to.root()).unwrap();
     }

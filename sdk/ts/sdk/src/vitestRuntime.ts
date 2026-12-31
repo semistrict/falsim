@@ -2,10 +2,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import type { VitestTestApi } from "./vitest.js";
-
 interface VitestModule {
-  test?: VitestTestApi;
+  test?: unknown;
   expect?: { getState(): { testPath?: string } };
 }
 
@@ -37,7 +35,7 @@ export async function loadVitest(): Promise<VitestModule | null> {
       }
     }
   } catch {
-    // Running outside Vitest (callers may pass `{ baseTest }` explicitly).
+    // Running outside Vitest.
   }
   return null;
 }

@@ -1,18 +1,8 @@
 """Guest-side client for a Falsim cluster, imported from *inside* a guest VM.
 
-Signals, barriers and metadata talk to the ``http://falsim`` virtual
-coordinator, which takes exits and suits once-per-test coordination::
-
-    import asyncio
-    from falsim.guest import barrier, meta, signal
-
-    async def main() -> None:
-        info = await meta()
-        await signal("ready", {"node": info["node"], "ip": info["ip"]})
-        task = await barrier("dispatch")
-        await signal("done", {"cmd": task["cmd"]})
-
-    asyncio.run(main())
+Any node can control the simulation through ``http://falsim``. Peer network
+partitions leave the switch reachable, so the guest can heal them itself.
+Use ``signal`` to annotate the trace or mark a warmup point for exploration.
 
 Probes (``CODE_PROBE``) and ``BUGGIFY`` are plain, synchronous stores into
 the node's coverage region (:mod:`falsim.cov`), with no exit, for hot paths::
@@ -27,10 +17,10 @@ the node's coverage region (:mod:`falsim.cov`), with no exit, for hot paths::
 from __future__ import annotations
 
 import asyncio
-import errno
+import base64
 import json
-import socket
-from typing import Any, Dict, Optional, Tuple
+import pickle
+from typing import Any, Awaitable, Callable, Dict, Iterable, Optional, Tuple, TypeVar, overload
 from urllib.parse import quote, urlsplit
 
 from .cov import (
@@ -44,12 +34,13 @@ from .cov import (
 )
 from .types import ClusterError
 
+_T = TypeVar("_T")
+
 __all__ = [
     "GuestClient",
     "GuestNetworkControl",
     "GuestNodeControl",
     "GuestSimClient",
-    "barrier",
     "buggify",
     "meta",
     "node_incarnation",
@@ -75,17 +66,6 @@ def _encode_payload(payload: Any) -> Tuple[bytes, str]:
     return json.dumps(payload).encode("utf-8"), "application/json"
 
 
-def _decode_response_body(content_type: str, body: bytes) -> Any:
-    ctype = content_type.split(";", 1)[0].strip().lower()
-    if ctype == "application/x-falsim-empty" and not body:
-        return None
-    if ctype == "application/json":
-        return json.loads(body.decode("utf-8"))
-    if ctype == "application/octet-stream":
-        return body
-    return body.decode("utf-8", errors="replace")
-
-
 async def _http_request(
     base_url: str,
     method: str,
@@ -96,32 +76,15 @@ async def _http_request(
     timeout: Optional[float] = 30.0,
 ) -> Tuple[int, Dict[str, str], bytes]:
     parsed = urlsplit(base_url)
+    if parsed.scheme != "http":
+        raise ClusterError("Guest control requires HTTP. Use http://falsim")
     host = parsed.hostname or "falsim"
     port = parsed.port or 80
     prefix = parsed.path.rstrip("/")
     target = f"{prefix}{path}"
 
-    async def _open_control() -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        if parsed.scheme == "vsock" and not hasattr(socket, "AF_VSOCK"):
-            raise OSError(errno.EAFNOSUPPORT, "AF_VSOCK is not supported on this platform")
-        if hasattr(socket, "AF_VSOCK") and (
-            base_url == DEFAULT_CONTROL_URL or parsed.scheme == "vsock"
-        ):
-            sock: Optional[socket.socket] = None
-            try:
-                sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
-                sock.setblocking(False)
-                await asyncio.get_running_loop().sock_connect(sock, (2, port))
-                return await asyncio.open_connection(sock=sock)
-            except BaseException as exc:
-                if sock is not None:
-                    sock.close()
-                if not isinstance(exc, OSError) or parsed.scheme == "vsock":
-                    raise
-        return await asyncio.open_connection(host, port)
-
     async def _exchange() -> Tuple[int, Dict[str, str], bytes]:
-        reader, writer = await _open_control()
+        reader, writer = await asyncio.open_connection(host, port)
         try:
             headers = [
                 f"{method} {target} HTTP/1.1",
@@ -209,37 +172,6 @@ class GuestClient:
             )
         return json.loads(body.decode("utf-8"))
 
-    async def barrier(
-        self,
-        name: str,
-        payload: Any = None,
-        *,
-        timeout: Optional[float] = None,
-    ) -> Any:
-        """Blocks on ``/barrier/<name>`` until the host calls ``release(name, body)``.
-
-        Decodes the host's response automatically based on ``Content-Type``
-        (``application/json`` -> parsed JSON, ``application/octet-stream`` ->
-        ``bytes``, empty release -> ``None``, otherwise UTF-8 ``str``).
-        """
-        data, ctype = _encode_payload(payload)
-        method = "POST" if data else "GET"
-        encoded = quote(name, safe="")
-        status, headers, body = await _http_request(
-            self.base_url,
-            method,
-            f"/barrier/{encoded}",
-            body=data,
-            content_type=ctype,
-            timeout=timeout,
-        )
-        if not (200 <= status < 300):
-            raise ClusterError(
-                f"{method} /barrier/{name} failed ({status}): "
-                f"{body.decode('utf-8', errors='replace')}"
-            )
-        return _decode_response_body(headers.get("content-type", ""), body)
-
 
 async def meta(
     *, base_url: str = DEFAULT_CONTROL_URL, timeout: float = 30.0
@@ -257,17 +189,6 @@ async def signal(
 ) -> Dict[str, Any]:
     """Emits a one-way signal from inside a guest via ``http://falsim/signal/<name>``."""
     return await GuestClient(base_url).signal(name, payload, timeout=timeout)
-
-
-async def barrier(
-    name: str,
-    payload: Any = None,
-    *,
-    base_url: str = DEFAULT_CONTROL_URL,
-    timeout: Optional[float] = None,
-) -> Any:
-    """Blocks inside a guest on ``http://falsim/barrier/<name>`` until host release."""
-    return await GuestClient(base_url).barrier(name, payload, timeout=timeout)
 
 
 class GuestNetworkControl:
@@ -467,11 +388,12 @@ class GuestNodeControl:
 
 
 class GuestSimClient:
-    """Privileged in-guest cluster control and whole-cluster ``fork()`` client."""
+    """In-guest cluster control and whole-cluster ``fork()`` client."""
 
     def __init__(self, base_url: str = DEFAULT_CONTROL_URL) -> None:
         self.base_url = base_url.rstrip("/")
         self.network = GuestNetworkControl(self)
+        self._pending = None
 
     def node(self, name: str) -> GuestNodeControl:
         return GuestNodeControl(self, name)
@@ -499,6 +421,15 @@ class GuestSimClient:
             raise ClusterError(f"POST /sim/{op} failed ({status}): {err_msg}")
         return parsed
 
+    @overload
+    async def fork(self, branches: Callable[[], Awaitable[_T]]) -> _T: ...
+
+    @overload
+    async def fork(
+        self, branches: Iterable[Any], *, name: Optional[str] = None,
+        max_workers: Optional[int] = None, timeout: Optional[float] = None,
+    ) -> Dict[str, Any]: ...
+
     async def fork(
         self,
         branches: Any,
@@ -506,7 +437,22 @@ class GuestSimClient:
         name: Optional[str] = None,
         max_workers: Optional[int] = None,
         timeout: Optional[float] = None,
-    ) -> Dict[str, Any]:
+    ) -> Any:
+        """Run an async callback in a disposable cluster, or create branch leaves."""
+        if callable(branches):
+            if self._pending is None:
+                calls = []
+                self._pending = calls, asyncio.create_task(self._run_callbacks(calls))
+            calls, task = self._pending
+            index = len(calls)
+            calls.append(branches)
+            item = (await asyncio.shield(task))[index]
+            if "error" in item:
+                raise ClusterError(item["error"])
+            ok, value = pickle.loads(base64.b64decode(item["result"]))
+            if not ok:
+                raise value
+            return value
         branch_list = list(branches)
         if not branch_list:
             raise ClusterError("sim.fork requires at least one branch")
@@ -515,6 +461,26 @@ class GuestSimClient:
             req["name"] = name
         if max_workers is not None:
             req["max_workers"] = int(max_workers)
+        return await self._fork_request(req, timeout)
+
+    async def _run_callbacks(self, calls):
+        self._pending = None
+        response = await self._fork_request({"callbacks": len(calls)})
+        if "results" in response:
+            return response["results"]
+        try:
+            result = pickle.dumps((True, await calls[response["index"]]()))
+        except BaseException as exc:
+            try:
+                result = pickle.dumps((False, exc))
+            except Exception:
+                result = pickle.dumps((False, RuntimeError(str(exc))))
+        if len(result) > 48_000:
+            result = pickle.dumps((False, ValueError("fork result exceeds 48000 bytes")))
+        await self._fork_request({"result": base64.b64encode(result).decode("ascii")})
+        raise ClusterError("fork child resumed after returning")
+
+    async def _fork_request(self, req, timeout=None):
         status, _, resp_body = await _http_request(
             self.base_url,
             "POST",

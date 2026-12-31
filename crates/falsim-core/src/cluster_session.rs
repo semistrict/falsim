@@ -1,14 +1,7 @@
-//! Interactive, reactive multi-node cluster controller (`ClusterSession`).
-//!
-//! Drives a live deterministic multi-VM [`Cluster`] imperatively: advancing
-//! virtual time, waiting for guest output/console/marks, mutating partitions
-//! and links, crashing/restarting nodes, inspecting live guest files without
-//! perturbing determinism, and branching timelines via named snapshots.
-//!
-//! Every imperative action is recorded with its exact `(cluster_ns,
-//! cluster_step)` so calling [`ClusterSession::finish`] persists a standard
-//! [`ClusterRun`] that replays bit-for-bit via `falsim cluster replay` without
-//! needing the driving script or SDK.
+//! Runs deterministic clusters, services guest requests and records replies.
+//! Interactive debugging, exploration and guest suites share the same VMs,
+//! snapshot state and replay log. Faults and replies are stamped at the
+//! current cluster time and step.
 
 mod command;
 
@@ -23,6 +16,7 @@ use falsim_store::{LockFile, Store};
 use falsim_trace::cluster::{
     ClusterNodeResult, ClusterRunOutcome, ClusterSpecFile, ClusterVerdict,
 };
+use falsim_trace::manifest::RunId;
 use falsim_trace::verdict::Verdict;
 use falsim_trace::{Event, EventKind, Trace};
 use falsim_vmm::DirtyLog;
@@ -35,6 +29,7 @@ use falsim_vmm::disk::DiskFaultConfig;
 use falsim_vmm::net::{
     ClogMode, FaultKind, HidEvent, NetEvent, NetStats, NetSwitchConfig, ScheduledFault,
 };
+use falsim_vmm::snapshot::ZERO_PAGE;
 
 use crate::cluster::{
     CLUSTER_KEYFRAME_INTERVAL_NS, ClusterRun, ClusterRunOptions, PreparedCluster,
@@ -156,6 +151,13 @@ fn next_mark_signal_seq(signals: &[ControlSignal]) -> u64 {
         .unwrap_or(MARK_SIGNAL_SEQ_BASE)
 }
 
+/// Exploration can stop boot at a single named guest event.
+#[derive(Clone, Debug)]
+struct Warmup {
+    signal: String,
+    matched: bool,
+}
+
 /// In-memory session recorder that captures all node trace records, network
 /// events, exit statuses, and live line buffers so snapshots/restores can
 /// rewind cleanly without corrupting files on disk.
@@ -174,6 +176,7 @@ struct SessionRecorder {
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     guest_reports: Vec<serde_json::Value>,
+    warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
     line_echo: Option<Vec<[String; 2]>>,
     echo: bool,
@@ -196,6 +199,7 @@ impl SessionRecorder {
             pending_guest_control: Vec::new(),
             pending_guest_fork: std::collections::VecDeque::new(),
             guest_reports: Vec::new(),
+            warmup: None,
             command_output: None,
             line_echo: None,
             echo,
@@ -223,12 +227,10 @@ impl SessionRecorder {
             .collect()
     }
 
-    /// Records one trace record for `node`. Returns `true` when the record
-    /// synthesized a new Antithesis mark signal.
-    fn record_event(&mut self, node: usize, step: u64, record: &[u8]) -> bool {
+    fn record_event(&mut self, node: usize, step: u64, record: &[u8]) {
         self.node_records[node].push((step, record.to_vec()));
         let Ok(event) = Event::decode(step, record) else {
-            return false;
+            return;
         };
         if let Some(output) = self.command_output.as_mut() {
             output.record(&event);
@@ -253,11 +255,9 @@ impl SessionRecorder {
                         eprintln!("[{name}] {line}");
                     }
                 }
-                false
             }
             EventKind::Console { text } => {
                 self.buffers[node].push_console(text.as_bytes());
-                false
             }
             EventKind::Mark { text } => {
                 self.buffers[node].push_mark(text);
@@ -283,11 +283,9 @@ impl SessionRecorder {
                         barrier: false,
                         conn_id: None,
                     });
-                    return true;
                 }
-                false
             }
-            _ => false,
+            _ => {}
         }
     }
 
@@ -309,51 +307,20 @@ impl SessionRecorder {
 
     fn record_signal(&mut self, signal: &ControlSignal) {
         if crate::guest_control::is_internal_guest_control_signal(signal) {
-            self.consumed_signals.insert(signal.seq);
             self.pending_guest_control.push(signal.clone());
             return;
         }
         if crate::guest_control::is_guest_fork_signal(signal) {
-            self.consumed_signals.insert(signal.seq);
             self.pending_guest_fork.push_back(signal.clone());
             return;
         }
-        self.signals.push(signal.clone());
-    }
-
-    fn try_match_signal(
-        &mut self,
-        names: Option<&[String]>,
-        nodes: Option<&[usize]>,
-        barrier: Option<bool>,
-        from_start: bool,
-    ) -> Option<ControlSignal> {
-        let found = self.signals.iter().find(|sig| {
-            if !from_start && self.consumed_signals.contains(&sig.seq) {
-                return false;
-            }
-            if let Some(allowed_names) = names
-                && !allowed_names.iter().any(|n| n == &sig.name)
-            {
-                return false;
-            }
-            if let Some(allowed_nodes) = nodes
-                && !allowed_nodes.contains(&sig.node)
-            {
-                return false;
-            }
-            if let Some(b) = barrier
-                && sig.barrier != b
-            {
-                return false;
-            }
-            true
-        })?;
-        let out = found.clone();
-        if !from_start {
-            self.consumed_signals.insert(out.seq);
+        if let Some(warmup) = &mut self.warmup
+            && !signal.barrier
+            && signal.name == warmup.signal
+        {
+            warmup.matched = true;
         }
-        Some(out)
+        self.signals.push(signal.clone());
     }
 }
 
@@ -363,7 +330,7 @@ impl ClusterObserver for SessionRecorder {
     }
 
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        let _ = self.record_event(node, step, record);
+        self.record_event(node, step, record);
     }
 
     fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
@@ -380,9 +347,12 @@ impl ClusterObserver for SessionRecorder {
 
     fn stop(&self) -> bool {
         !self.pending_guest_control.is_empty()
+            || self.warmup.as_ref().is_some_and(|w| w.matched)
             || self.command_output.as_ref().is_some_and(|command| {
                 (command.wait_start && command.start.is_some())
-                    || command.pause_at.is_some_and(|at| command.through_step >= at)
+                    || command
+                        .pause_at
+                        .is_some_and(|at| command.through_step >= at)
                     || (command.wait_exit && self.statuses[0].is_some())
             })
     }
@@ -427,7 +397,7 @@ fn is_meaningful_net_progress(event: &NetEvent) -> bool {
     }
 }
 
-/// Deterministic deadlock detector embedded in `wait_signal` and `wait_exit`.
+/// Deterministic deadlock detector for cluster and node exit.
 struct DeadlockTracker {
     enabled: bool,
     target_nodes: Vec<usize>,
@@ -475,7 +445,7 @@ impl DeadlockTracker {
             self.detected = Some((
                 "barriers_parked",
                 format!(
-                    "deadlock {}: all live awaited nodes are parked on barriers waiting for host release()",
+                    "deadlock {}: all live awaited nodes are waiting for control responses",
                     self.waiting_desc
                 ),
             ));
@@ -510,260 +480,11 @@ impl DeadlockTracker {
     }
 }
 
-/// Observer wrapper that stops as soon as a matching `http://falsim` signal or
-/// barrier arrives from any allowed node, or a deadlock is detected.
-struct WaitSignalObserver<'a> {
-    rec: &'a mut SessionRecorder,
-    names: Option<&'a [String]>,
-    nodes: Option<&'a [usize]>,
-    barrier: Option<bool>,
-    matched: Option<ControlSignal>,
-    deadlock: &'a mut DeadlockTracker,
-    last_ns: u64,
-}
-
-impl ClusterObserver for WaitSignalObserver<'_> {
-    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
-        self.last_ns = self.last_ns.max(cluster_ns);
-        self.rec.note_slice_time(node, cluster_ns);
-    }
-
-    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        let emitted_signal = self.rec.record_event(node, step, record);
-        self.deadlock.note_progress(self.last_ns);
-        if emitted_signal
-            && self.matched.is_none()
-            && let Some(found) =
-                self.rec
-                    .try_match_signal(self.names, self.nodes, self.barrier, false)
-        {
-            self.matched = Some(found);
-        }
-    }
-
-    fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
-        self.rec.record_serial(node, byte);
-    }
-
-    fn net_event(&mut self, event: &NetEvent) {
-        self.rec.record_net(event);
-        if is_meaningful_net_progress(event) {
-            self.deadlock.note_progress(self.last_ns);
-        }
-    }
-
-    fn control_signal(&mut self, signal: &ControlSignal) {
-        self.last_ns = self.last_ns.max(signal.ns);
-        self.rec.record_signal(signal);
-        self.deadlock.note_progress(signal.ns);
-        if self.matched.is_none()
-            && let Some(found) =
-                self.rec
-                    .try_match_signal(self.names, self.nodes, self.barrier, false)
-        {
-            self.matched = Some(found);
-        }
-    }
-
-    fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
-        self.last_ns = self.last_ns.max(cluster_ns);
-        if self.matched.is_some() || !self.rec.pending_guest_control.is_empty() {
-            return true;
-        }
-        self.deadlock.check_quiescent(cluster_ns, state)
-    }
-
-    fn stop(&self) -> bool {
-        self.matched.is_some()
-            || !self.rec.pending_guest_control.is_empty()
-            || self.deadlock.detected.is_some()
-    }
-}
-
-/// Each watched probe's total hits over the nodes counted in `per_node`, in
-/// the order the probes were named, plus its legacy HTTP `/probe/` hits when
-/// `include_legacy` is set.
-fn probe_totals<'a>(
-    per_node: &'a [Vec<(usize, u64)>],
-    legacy: &'a [u64],
-    include_legacy: bool,
-) -> impl Iterator<Item = u64> + 'a {
-    per_node.iter().enumerate().map(move |(p, nodes)| {
-        let legacy_hits = if include_legacy {
-            legacy.get(p).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        nodes
-            .iter()
-            .fold(legacy_hits, |acc, &(_, hits)| acc.saturating_add(hits))
-    })
-}
-
-/// Evaluates whether any watched probe has reached its hit threshold and
-/// constructs a canonical [`ProbeHit`] when matched.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "probe match evaluation takes watch configuration and round hit counts"
-)]
-fn evaluate_probe_match(
-    node_names: &[String],
-    names: &[String],
-    targets: &[u64],
-    baseline_per_node: &[Vec<(usize, u64)>],
-    include_legacy: bool,
-    cluster_ns: u64,
-    cluster_step: u64,
-    per_node: &[Vec<(usize, u64)>],
-    legacy: &[u64],
-) -> Option<ProbeHit> {
-    for (p, total) in probe_totals(per_node, legacy, include_legacy).enumerate() {
-        if total < targets[p] {
-            continue;
-        }
-        let mut node_hits = BTreeMap::new();
-        let mut increased_node: Option<usize> = None;
-        let mut first_nonzero_node: Option<usize> = None;
-        for (slot, &(idx, hits)) in per_node[p].iter().enumerate() {
-            if hits > 0 {
-                let name = node_names
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("node-{idx}"));
-                node_hits.insert(name, hits);
-                if first_nonzero_node.is_none() {
-                    first_nonzero_node = Some(idx);
-                }
-            }
-            let prev = baseline_per_node
-                .get(p)
-                .and_then(|v| v.get(slot))
-                .map_or(0, |&(_, h)| h);
-            if hits > prev && increased_node.is_none() {
-                increased_node = Some(idx);
-            }
-        }
-        let node = increased_node.or(first_nonzero_node).map(|idx| {
-            node_names
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| format!("node-{idx}"))
-        });
-        return Some(ProbeHit {
-            name: names[p].clone(),
-            node,
-            hits: total,
-            node_hits,
-            cluster_ns,
-            cluster_step,
-        });
-    }
-    None
-}
-
-/// Observer wrapper that stops on the exact slice boundary where a watched
-/// `/dev/falsim-cov` (or legacy HTTP `/probe/`) probe reaches its hit threshold.
-struct WaitProbeObserver<'a> {
-    rec: &'a mut SessionRecorder,
-    node_names: &'a [String],
-    names: &'a [String],
-    nodes: Option<&'a [usize]>,
-    include_legacy: bool,
-    targets: &'a [u64],
-    baseline_per_node: &'a [Vec<(usize, u64)>],
-    last_totals: Vec<u64>,
-    matched: Option<ProbeHit>,
-    deadlock: &'a mut DeadlockTracker,
-    last_ns: u64,
-}
-
-impl ClusterObserver for WaitProbeObserver<'_> {
-    fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
-        self.last_ns = self.last_ns.max(cluster_ns);
-        self.rec.note_slice_time(node, cluster_ns);
-    }
-
-    fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
-        self.rec.record_event(node, step, record);
-        self.deadlock.note_progress(self.last_ns);
-    }
-
-    fn node_serial(&mut self, node: usize, _step: u64, byte: u8) {
-        self.rec.record_serial(node, byte);
-    }
-
-    fn net_event(&mut self, event: &NetEvent) {
-        self.rec.record_net(event);
-        if is_meaningful_net_progress(event) {
-            self.deadlock.note_progress(self.last_ns);
-        }
-    }
-
-    fn control_signal(&mut self, signal: &ControlSignal) {
-        self.last_ns = self.last_ns.max(signal.ns);
-        self.rec.record_signal(signal);
-        self.deadlock.note_progress(signal.ns);
-    }
-
-    fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
-        self.last_ns = self.last_ns.max(cluster_ns);
-        if self.matched.is_some() || !self.rec.pending_guest_control.is_empty() {
-            return true;
-        }
-        self.deadlock.check_quiescent(cluster_ns, state)
-    }
-
-    fn watched_probes(&self) -> Option<(&[String], Option<&[usize]>)> {
-        Some((self.names, self.nodes))
-    }
-
-    fn on_probe_hits(
-        &mut self,
-        cluster_ns: u64,
-        cluster_step: u64,
-        per_node: &[Vec<(usize, u64)>],
-        legacy: &[u64],
-    ) -> bool {
-        self.last_ns = self.last_ns.max(cluster_ns);
-        let totals = probe_totals(per_node, legacy, self.include_legacy);
-        for (last_total, total) in self.last_totals.iter_mut().zip(totals) {
-            if total > *last_total {
-                *last_total = total;
-                self.deadlock.note_progress(cluster_ns);
-            }
-        }
-        if self.matched.is_none()
-            && let Some(hit) = evaluate_probe_match(
-                self.node_names,
-                self.names,
-                self.targets,
-                self.baseline_per_node,
-                self.include_legacy,
-                cluster_ns,
-                cluster_step,
-                per_node,
-                legacy,
-            )
-        {
-            self.matched = Some(hit);
-            return true;
-        }
-        false
-    }
-
-    fn stop(&self) -> bool {
-        self.matched.is_some()
-            || !self.rec.pending_guest_control.is_empty()
-            || self.deadlock.detected.is_some()
-    }
-}
-
 /// Observer wrapper that stops as soon as `target_node` exits, a guest control
-/// RPC arrives, an optional whole-cluster fork arrives, or a deadlock occurs.
+/// RPC arrives, a whole-cluster fork arrives, or a deadlock occurs.
 struct WaitExitObserver<'a> {
     rec: &'a mut SessionRecorder,
     target_node: Option<usize>,
-    stop_on_fork: bool,
     deadlock: &'a mut DeadlockTracker,
     last_ns: u64,
 }
@@ -798,9 +519,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
 
     fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
-        if !self.rec.pending_guest_control.is_empty()
-            || (self.stop_on_fork && !self.rec.pending_guest_fork.is_empty())
-        {
+        if !self.rec.pending_guest_control.is_empty() || !self.rec.pending_guest_fork.is_empty() {
             return true;
         }
         if let Some(idx) = self.target_node
@@ -813,7 +532,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
 
     fn stop(&self) -> bool {
         !self.rec.pending_guest_control.is_empty()
-            || (self.stop_on_fork && !self.rec.pending_guest_fork.is_empty())
+            || !self.rec.pending_guest_fork.is_empty()
             || self
                 .target_node
                 .is_some_and(|idx| self.rec.statuses[idx].is_some())
@@ -829,6 +548,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
 struct SessionBranchState {
     source_inputs: Vec<Option<falsim_store::Hash>>,
     keyframes: Vec<ClusterKeyframe>,
+    callback_keyframe: Option<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
     node_kf_boots: Vec<u32>,
@@ -2103,7 +1823,7 @@ pub struct DeadlockNodeState {
     pub state: String,
 }
 
-/// Structured deadlock diagnostic returned when `wait_signal` or `wait_exit`
+/// Structured deadlock diagnostic returned when `wait_exit`
 /// detects that the awaited condition can never be satisfied.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DeadlockInfo {
@@ -2157,48 +1877,6 @@ pub struct SessionSignal {
     pub conn_id: Option<u64>,
 }
 
-/// Result of `ClusterSession::wait_signal`.
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct WaitSignalResult {
-    pub matched: bool,
-    pub signal: Option<SessionSignal>,
-    pub cluster_ns: u64,
-    pub cluster_step: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deadlock: Option<DeadlockInfo>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub waiting_barriers: Vec<ParkedBarrier>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unconsumed_signals: Vec<SessionSignal>,
-}
-
-/// Matched probe hit returned by [`ClusterSession::wait_probe`].
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct ProbeHit {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub node: Option<String>,
-    pub hits: u64,
-    pub node_hits: BTreeMap<String, u64>,
-    pub cluster_ns: u64,
-    pub cluster_step: u64,
-}
-
-/// Result of [`ClusterSession::wait_probe`].
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct WaitProbeResult {
-    pub matched: bool,
-    pub probe: Option<ProbeHit>,
-    pub cluster_ns: u64,
-    pub cluster_step: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deadlock: Option<DeadlockInfo>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub waiting_barriers: Vec<ParkedBarrier>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unconsumed_signals: Vec<SessionSignal>,
-}
-
 /// Result of `ClusterSession::wait_exit`.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct WaitExitResult {
@@ -2210,7 +1888,7 @@ pub struct WaitExitResult {
     pub deadlock: Option<DeadlockInfo>,
 }
 
-/// Outcome of [`ClusterSession::wait_exit_or_fork`]: either the cluster exited
+/// Outcome of [`ClusterSession::wait_exit_or_fork_until`]: either the cluster exited
 /// (or stopped/timed out) or a guest invoked `POST http://falsim/fork`.
 pub(crate) enum WaitExitOrFork {
     Exited(WaitExitResult),
@@ -2272,6 +1950,9 @@ pub struct ClusterSession {
     recorder: SessionRecorder,
     recorded_faults: Vec<ScheduledFault>,
     keyframes: Vec<ClusterKeyframe>,
+    /// Standalone compacted keyframe holding the live VMs' dirty-page base
+    /// when a disposable `sim.fork(callback)` advanced past `self.keyframes`.
+    callback_keyframe: Option<ClusterKeyframe>,
     node_kf_parents: Vec<Option<u64>>,
     node_kf_boots: Vec<u32>,
     next_kf_ns: u64,
@@ -2379,6 +2060,7 @@ impl ClusterSession {
             recorder,
             recorded_faults: Vec::new(),
             keyframes: Vec::new(),
+            callback_keyframe: None,
             node_kf_parents: vec![None; n_count],
             node_kf_boots: vec![1; n_count],
             next_kf_ns: CLUSTER_KEYFRAME_INTERVAL_NS,
@@ -2412,6 +2094,10 @@ impl ClusterSession {
     /// Stop reason from the most recent `advance`/`wait_*` call.
     pub(crate) fn last_stop(&self) -> ClusterStop {
         self.last_stop
+    }
+
+    pub(crate) fn set_last_stop(&mut self, stop: ClusterStop) {
+        self.last_stop = stop;
     }
 
     /// Returns `true` when the cluster's `stop_when` exit condition has been met.
@@ -2555,6 +2241,7 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             guest_reports: saved.guest_reports,
+            warmup: None,
             command_output: None,
             line_echo: None,
             echo,
@@ -2591,6 +2278,7 @@ impl ClusterSession {
             recorder,
             recorded_faults,
             keyframes: saved.keyframes,
+            callback_keyframe: None,
             node_kf_parents: saved.node_kf_parents,
             node_kf_boots: saved.node_kf_boots,
             next_kf_ns: saved.next_kf_ns,
@@ -2611,7 +2299,7 @@ impl ClusterSession {
     pub(crate) fn start_from_tree_snapshot(
         home: Home,
         tree_dir: PathBuf,
-        snap_id: i64,
+        snap_id: Option<i64>,
         decoded: &DecodedSavedSnapshot,
         name_override: Option<String>,
         keyframes_mode: Keyframes,
@@ -2626,7 +2314,8 @@ impl ClusterSession {
         if let Some(name) = name_override {
             manifest.name = name;
         }
-        let mut cluster_config = crate::cluster::config_from_recording(&home, &manifest, &tree_dir)?;
+        let mut cluster_config =
+            crate::cluster::config_from_recording(&home, &manifest, &tree_dir)?;
         branch_sources(&mut cluster_config)?;
         let chunks_dir = cluster_chunks_dir(&tree_dir);
         let store = Store::open(&chunks_dir).with_context(|| {
@@ -2671,6 +2360,7 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             guest_reports: saved.guest_reports,
+            warmup: None,
             command_output: None,
             line_echo: None,
             echo,
@@ -2687,7 +2377,7 @@ impl ClusterSession {
             cluster,
             tree_dir,
             _tree_lease: lease,
-            parent_snap_id: Some(snap_id),
+            parent_snap_id: snap_id,
             store: Some(store),
             keyframes_mode,
             started: Instant::now(),
@@ -2696,6 +2386,7 @@ impl ClusterSession {
             recorder,
             recorded_faults,
             keyframes: saved.keyframes,
+            callback_keyframe: None,
             node_kf_parents: saved.node_kf_parents,
             node_kf_boots: saved.node_kf_boots,
             next_kf_ns: saved.next_kf_ns,
@@ -2734,16 +2425,6 @@ impl ClusterSession {
 
     pub(crate) fn node_name(&self, node_idx: usize) -> &str {
         self.node_names.get(node_idx).map_or("", String::as_str)
-    }
-
-    /// Returns `true` when `node_idx` is permitted to invoke privileged
-    /// `http://falsim/sim/*` or `POST /fork` cluster control RPCs.
-    pub(crate) fn is_guest_control_allowed(&self, node_idx: usize) -> bool {
-        self.prepared
-            .manifest
-            .nodes
-            .get(node_idx)
-            .is_some_and(|n| n.role == "driver")
     }
 
     pub(crate) fn driver_node_names(&self) -> Vec<String> {
@@ -2801,16 +2482,8 @@ impl ClusterSession {
         }
         let pending = std::mem::take(&mut self.recorder.pending_guest_control);
         for sig in pending {
-            let node_name = self.node_name(sig.node).to_string();
             let (status, payload) = crate::guest_control::dispatch_guest_control(self, &sig);
-            let body = serde_json::to_vec(&payload)?;
-            self.release_barrier(
-                &sig.name,
-                Some(&node_name),
-                status,
-                Some("application/json".into()),
-                body,
-            )?;
+            self.reply_to_guest(&sig.name, sig.node, status, payload)?;
         }
         Ok(true)
     }
@@ -3062,9 +2735,61 @@ impl ClusterSession {
         Ok(())
     }
 
+    fn capture_raw_keyframe(&mut self, parent_step: Option<u64>) -> Result<ClusterKeyframe> {
+        if self.store.is_none() {
+            let chunks_dir = cluster_chunks_dir(&self.tree_dir);
+            self.store = Some(Store::open(&chunks_dir)?);
+        }
+        let store = self.store.as_mut().expect("store opened above");
+        let mut pages = StorePages(store);
+        let parents =
+            compute_node_parents(&self.cluster, &self.node_kf_parents, &self.node_kf_boots);
+        let ckf = self.cluster.keyframe(&mut pages, parent_step, &parents)?;
+        for (i, nk) in ckf.nodes.iter().enumerate() {
+            if let Some(kf) = &nk.keyframe {
+                self.node_kf_parents[i] = Some(kf.step);
+                self.node_kf_boots[i] = nk.boot_count;
+            } else {
+                self.node_kf_parents[i] = None;
+            }
+        }
+        Ok(ckf)
+    }
+
     fn capture_keyframe_now(&mut self) -> Result<()> {
         let step = self.cluster.cluster_step();
         let ns = self.cluster.cluster_ns();
+        if let Some(mut cb) = self.callback_keyframe.take() {
+            if cb.cluster_step == step {
+                if cb.cluster_ns != ns {
+                    cb.cluster_ns = ns;
+                    cb.switch = self.cluster.switch_snapshot();
+                    cb.switch_config = Some(self.cluster.switch_config().clone());
+                }
+                if let Some(last) = self.keyframes.last_mut()
+                    && last.cluster_step == step
+                {
+                    if last.cluster_ns != ns {
+                        last.cluster_ns = ns;
+                        last.switch = cb.switch;
+                        last.switch_config = cb.switch_config;
+                    }
+                } else {
+                    self.keyframes.push(cb);
+                }
+                return Ok(());
+            }
+            let delta = match self.capture_raw_keyframe(None) {
+                Ok(ckf) => ckf,
+                Err(err) => {
+                    self.callback_keyframe = Some(cb);
+                    return Err(err);
+                }
+            };
+            let full = compact_cluster_keyframe(std::slice::from_ref(&cb), delta);
+            self.keyframes.push(full);
+            return Ok(());
+        }
         if let Some(last) = self.keyframes.last_mut()
             && last.cluster_step == step
         {
@@ -3081,24 +2806,8 @@ impl ClusterSession {
             }
             return Ok(());
         }
-        if self.store.is_none() {
-            let chunks_dir = cluster_chunks_dir(&self.tree_dir);
-            self.store = Some(Store::open(&chunks_dir)?);
-        }
-        let store = self.store.as_mut().expect("store opened above");
-        let mut pages = StorePages(store);
         let parent_step = self.keyframes.last().map(|k| k.cluster_step);
-        let parents =
-            compute_node_parents(&self.cluster, &self.node_kf_parents, &self.node_kf_boots);
-        let ckf = self.cluster.keyframe(&mut pages, parent_step, &parents)?;
-        for (i, nk) in ckf.nodes.iter().enumerate() {
-            if let Some(kf) = &nk.keyframe {
-                self.node_kf_parents[i] = Some(kf.step);
-                self.node_kf_boots[i] = nk.boot_count;
-            } else {
-                self.node_kf_parents[i] = None;
-            }
-        }
+        let ckf = self.capture_raw_keyframe(parent_step)?;
         self.keyframes.push(ckf);
         Ok(())
     }
@@ -3118,6 +2827,20 @@ impl ClusterSession {
         };
         let deadline = wall_timeout.map(|d| falsim_vmm::Deadline::At(Instant::now() + d));
         self.advance_with_hook(target_ns, deadline, |_| Ok(()))
+    }
+
+    pub(crate) fn warm_until_signal(
+        &mut self,
+        signal: &str,
+        until_ns: Option<u64>,
+    ) -> Result<bool> {
+        self.recorder.warmup = Some(Warmup {
+            signal: signal.into(),
+            matched: false,
+        });
+        let result = self.advance(None, until_ns, None);
+        let matched = self.recorder.warmup.take().is_some_and(|w| w.matched);
+        result.map(|_| matched)
     }
 
     fn advance_with_hook(
@@ -3140,7 +2863,11 @@ impl ClusterSession {
                 deadline.clone(),
             )?;
             self.last_stop = out.stop;
-            if self.service_pending_guest_control()? {
+            let serviced = self.service_pending_guest_control()?;
+            if self.recorder.warmup.as_ref().is_some_and(|w| w.matched) {
+                break out.stop;
+            }
+            if serviced {
                 continue;
             }
             if out.stop != ClusterStop::Paused {
@@ -3182,6 +2909,36 @@ impl ClusterSession {
         wall_timeout: Option<Duration>,
         detect_deadlock: bool,
     ) -> Result<WaitExitResult> {
+        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
+        let deadline = wall_timeout.map(|d| Instant::now() + d);
+        let result =
+            self.run_until_exit_or_request(node_name, target_ns, deadline, detect_deadlock)?;
+        if !self.recorder.pending_guest_fork.is_empty() {
+            bail!("guest requested a fork, use the fork tree runner to continue");
+        }
+        Ok(result)
+    }
+
+    /// Keep absolute deadlines across successive guest requests.
+    pub(crate) fn wait_exit_or_fork_until(
+        &mut self,
+        target_ns: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<WaitExitOrFork> {
+        let result = self.run_until_exit_or_request(None, target_ns, deadline, true)?;
+        Ok(match self.recorder.pending_guest_fork.pop_front() {
+            Some(sig) => WaitExitOrFork::Fork(sig),
+            None => WaitExitOrFork::Exited(result),
+        })
+    }
+
+    fn run_until_exit_or_request(
+        &mut self,
+        node_name: Option<&str>,
+        target_ns: Option<u64>,
+        deadline: Option<Instant>,
+        detect_deadlock: bool,
+    ) -> Result<WaitExitResult> {
         let target_idx = match node_name {
             Some(n) => Some(self.node_index(n)?),
             None => None,
@@ -3192,6 +2949,23 @@ impl ClusterSession {
             return Ok(WaitExitResult {
                 exited: true,
                 exit_code: Some(decode_exit_code(raw)),
+                cluster_ns: self.cluster.cluster_ns(),
+                cluster_step: self.cluster.cluster_step(),
+                deadlock: None,
+            });
+        }
+
+        let paused = !self.recorder.pending_guest_fork.is_empty()
+            || target_ns.is_some_and(|t| self.cluster.cluster_ns() >= t);
+        if paused || deadline.is_some_and(|d| Instant::now() >= d) {
+            self.last_stop = if paused {
+                ClusterStop::Paused
+            } else {
+                ClusterStop::TimedOut
+            };
+            return Ok(WaitExitResult {
+                exited: false,
+                exit_code: None,
                 cluster_ns: self.cluster.cluster_ns(),
                 cluster_step: self.cluster.cluster_step(),
                 deadlock: None,
@@ -3247,9 +3021,6 @@ impl ClusterSession {
             }
         }
 
-        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
-        let deadline = wall_timeout.map(|d| Instant::now() + d);
-
         let mut stalled = false;
         let exited = loop {
             let chunk_target = match (target_ns, self.keyframes_mode) {
@@ -3262,13 +3033,16 @@ impl ClusterSession {
             let mut obs = WaitExitObserver {
                 rec: &mut self.recorder,
                 target_node: target_idx,
-                stop_on_fork: false,
                 deadlock: &mut tracker,
                 last_ns: start_ns,
             };
             let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
             self.last_stop = out.stop;
-            if self.service_pending_guest_control()? {
+            let serviced = self.service_pending_guest_control()?;
+            if !self.recorder.pending_guest_fork.is_empty() {
+                break false;
+            }
+            if serviced {
                 continue;
             }
             if let Some(idx) = target_idx
@@ -3322,133 +3096,6 @@ impl ClusterSession {
             cluster_step: self.cluster.cluster_step(),
             deadlock,
         })
-    }
-
-    /// Runs the cluster until either the stop condition is satisfied (or
-    /// timeout/deadlock) or a guest invokes `POST http://falsim/fork`, honoring
-    /// fixed absolute virtual and wall-clock deadlines so rejected forks cannot
-    /// restart branch timeouts.
-    pub(crate) fn wait_exit_or_fork_until(
-        &mut self,
-        target_ns: Option<u64>,
-        deadline: Option<Instant>,
-    ) -> Result<WaitExitOrFork> {
-        if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
-            return Ok(WaitExitOrFork::Fork(fork_sig));
-        }
-
-        if target_ns.is_some_and(|t| self.cluster.cluster_ns() >= t) {
-            self.last_stop = ClusterStop::Paused;
-            let exit_code = self.driver_exit_statuses().into_iter().find_map(|(_, c)| c);
-            return Ok(WaitExitOrFork::Exited(WaitExitResult {
-                exited: false,
-                exit_code,
-                cluster_ns: self.cluster.cluster_ns(),
-                cluster_step: self.cluster.cluster_step(),
-                deadlock: None,
-            }));
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            self.last_stop = ClusterStop::TimedOut;
-            let exit_code = self.driver_exit_statuses().into_iter().find_map(|(_, c)| c);
-            return Ok(WaitExitOrFork::Exited(WaitExitResult {
-                exited: false,
-                exit_code,
-                cluster_ns: self.cluster.cluster_ns(),
-                cluster_step: self.cluster.cluster_step(),
-                deadlock: None,
-            }));
-        }
-
-        let driver_nodes = self.driver_node_indices();
-        let watched_nodes =
-            if self.prepared.manifest.stop_when == "driver" && !driver_nodes.is_empty() {
-                driver_nodes.clone()
-            } else {
-                (0..self.node_names.len()).collect()
-            };
-        let waiting_desc = "waiting for cluster exit or guest fork".to_string();
-        let mut tracker = DeadlockTracker {
-            enabled: true,
-            target_nodes: watched_nodes,
-            driver_nodes,
-            last_progress_ns: self.cluster.cluster_ns(),
-            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
-            waiting_desc: waiting_desc.clone(),
-            detected: None,
-        };
-
-        let mut stalled = false;
-        let exited = loop {
-            if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
-                return Ok(WaitExitOrFork::Fork(fork_sig));
-            }
-            let chunk_target = match (target_ns, self.keyframes_mode) {
-                (Some(t), Keyframes::Take) => Some(t.min(self.next_kf_ns)),
-                (Some(t), Keyframes::Skip | Keyframes::AtExit) => Some(t),
-                (None, Keyframes::Take) => Some(self.next_kf_ns),
-                (None, Keyframes::Skip | Keyframes::AtExit) => None,
-            };
-            let start_ns = self.cluster.cluster_ns();
-            let mut obs = WaitExitObserver {
-                rec: &mut self.recorder,
-                target_node: None,
-                stop_on_fork: true,
-                deadlock: &mut tracker,
-                last_ns: start_ns,
-            };
-            let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
-            self.last_stop = out.stop;
-            if self.service_pending_guest_control()? {
-                continue;
-            }
-            if let Some(fork_sig) = self.recorder.pending_guest_fork.pop_front() {
-                return Ok(WaitExitOrFork::Fork(fork_sig));
-            }
-            if out.stop == ClusterStop::Completed {
-                break true;
-            }
-            if tracker.detected.is_some() {
-                break false;
-            }
-            if out.stop == ClusterStop::Stalled {
-                stalled = true;
-                break false;
-            }
-            if out.stop != ClusterStop::Paused {
-                break false;
-            }
-            self.maybe_capture_periodic_keyframe()?;
-            if let Some(t) = target_ns
-                && self.cluster.cluster_ns() >= t
-            {
-                break false;
-            }
-        };
-
-        let deadlock = if exited {
-            None
-        } else if let Some((kind, msg)) = tracker.detected.take() {
-            Some(self.build_deadlock_info(kind, msg))
-        } else if stalled {
-            Some(self.build_deadlock_info(
-                "stalled",
-                format!(
-                    "deadlock {waiting_desc}: all live nodes idle with no timers, packets, or faults"
-                ),
-            ))
-        } else {
-            None
-        };
-
-        let exit_code = self.driver_exit_statuses().into_iter().find_map(|(_, c)| c);
-        Ok(WaitExitOrFork::Exited(WaitExitResult {
-            exited,
-            exit_code,
-            cluster_ns: self.cluster.cluster_ns(),
-            cluster_step: self.cluster.cluster_step(),
-            deadlock,
-        }))
     }
 
     /// Applies an interactive fault right now and records it at
@@ -3828,488 +3475,21 @@ impl ClusterSession {
         }
     }
 
-    /// Waits until a guest calls `http://falsim/signal/<name>` or
-    /// `http://falsim/barrier/<name>` matching the optional `names`, `nodes`,
-    /// and `barrier` filters.
-    pub fn wait_signal(
-        &mut self,
-        names: Option<&[String]>,
-        nodes: Option<&[String]>,
-        barrier: Option<bool>,
-        timeout_ns: Option<u64>,
-        from_start: bool,
-        wall_timeout: Option<Duration>,
-    ) -> Result<WaitSignalResult> {
-        self.wait_signal_with_deadlock(
-            names,
-            nodes,
-            barrier,
-            timeout_ns,
-            from_start,
-            wall_timeout,
-            true,
-        )
-    }
-
-    /// Like [`ClusterSession::wait_signal`], with configurable deadlock detection.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "wait_signal filter and timeout parameters"
-    )]
-    pub fn wait_signal_with_deadlock(
-        &mut self,
-        names: Option<&[String]>,
-        nodes: Option<&[String]>,
-        barrier: Option<bool>,
-        timeout_ns: Option<u64>,
-        from_start: bool,
-        wall_timeout: Option<Duration>,
-        detect_deadlock: bool,
-    ) -> Result<WaitSignalResult> {
-        let node_indices = match nodes {
-            Some(list) if !list.is_empty() => {
-                let mut out = Vec::with_capacity(list.len());
-                for n in list {
-                    out.push(self.node_index(n)?);
-                }
-                Some(out)
-            }
-            _ => None,
-        };
-        let names_filter = names.filter(|l| !l.is_empty());
-
-        if let Some(sig) = self.recorder.try_match_signal(
-            names_filter,
-            node_indices.as_deref(),
-            barrier,
-            from_start,
-        ) {
-            return Ok(WaitSignalResult {
-                matched: true,
-                signal: Some(self.format_signal(sig)),
-                cluster_ns: self.cluster.cluster_ns(),
-                cluster_step: self.cluster.cluster_step(),
-                deadlock: None,
-                waiting_barriers: Vec::new(),
-                unconsumed_signals: Vec::new(),
-            });
-        }
-
-        let watched_nodes = node_indices
-            .clone()
-            .unwrap_or_else(|| (0..self.node_names.len()).collect());
-        let wanted_desc = match names_filter {
-            Some(ns) => format!("{ns:?}"),
-            None => "['*']".into(),
-        };
-        let kind_word = match barrier {
-            Some(true) => "barrier",
-            Some(false) => "signal",
-            None => "signal/barrier",
-        };
-        let waiting_desc = format!("waiting for {kind_word} {wanted_desc}");
-
-        let mut tracker = DeadlockTracker {
-            enabled: detect_deadlock,
-            target_nodes: watched_nodes,
-            driver_nodes: self.driver_node_indices(),
-            last_progress_ns: self.cluster.cluster_ns(),
-            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
-            waiting_desc: waiting_desc.clone(),
-            detected: None,
-        };
-
-        // Pre-loop deadlock check (e.g. awaited nodes already exited, crashed,
-        // or parked on non-matching barriers before `wait_signal` was called).
-        if detect_deadlock
-            && !self.cluster.has_in_flight_network()
-            && !self.cluster.has_pending_faults()
-        {
-            let q = self.cluster.quiescent_state(None);
-            let all_live_targets_idle = tracker
-                .target_nodes
-                .iter()
-                .filter(|i| q.live_nodes.contains(i))
-                .all(|&i| self.cluster.node_is_idle(i));
-            if all_live_targets_idle && tracker.check_quiescent(self.cluster.cluster_ns(), &q) {
-                let (kind, msg) = tracker.detected.take().expect("deadlock set");
-                let info = self.build_deadlock_info(kind, msg);
-                return Ok(WaitSignalResult {
-                    matched: false,
-                    signal: None,
-                    cluster_ns: self.cluster.cluster_ns(),
-                    cluster_step: self.cluster.cluster_step(),
-                    waiting_barriers: info.waiting_barriers.clone(),
-                    unconsumed_signals: info.unconsumed_signals.clone(),
-                    deadlock: Some(info),
-                });
-            }
-        }
-
-        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
-        let deadline = wall_timeout.map(|d| Instant::now() + d);
-
-        let mut stalled = false;
-        let matched = loop {
-            let chunk_target = match (target_ns, self.keyframes_mode) {
-                (Some(t), Keyframes::Take) => Some(t.min(self.next_kf_ns)),
-                (Some(t), Keyframes::Skip | Keyframes::AtExit) => Some(t),
-                (None, Keyframes::Take) => Some(self.next_kf_ns),
-                (None, Keyframes::Skip | Keyframes::AtExit) => None,
-            };
-            let start_ns = self.cluster.cluster_ns();
-            let mut obs = WaitSignalObserver {
-                rec: &mut self.recorder,
-                names: names_filter,
-                nodes: node_indices.as_deref(),
-                barrier,
-                matched: None,
-                deadlock: &mut tracker,
-                last_ns: start_ns,
-            };
-            let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
-            let found = obs.matched.take();
-            self.last_stop = out.stop;
-            if self.service_pending_guest_control()? {
-                if let Some(sig) = found {
-                    break Some(sig);
-                }
-                continue;
-            }
-            if let Some(sig) = found {
-                break Some(sig);
-            }
-            if tracker.detected.is_some() {
-                break None;
-            }
-            if out.stop == ClusterStop::Stalled {
-                stalled = true;
-                break None;
-            }
-            if out.stop != ClusterStop::Paused {
-                break None;
-            }
-            self.maybe_capture_periodic_keyframe()?;
-            if let Some(t) = target_ns
-                && self.cluster.cluster_ns() >= t
-            {
-                break None;
-            }
-        };
-
-        if let Some(sig) = matched {
-            return Ok(WaitSignalResult {
-                matched: true,
-                signal: Some(self.format_signal(sig)),
-                cluster_ns: self.cluster.cluster_ns(),
-                cluster_step: self.cluster.cluster_step(),
-                deadlock: None,
-                waiting_barriers: Vec::new(),
-                unconsumed_signals: Vec::new(),
-            });
-        }
-
-        let deadlock = if !detect_deadlock {
-            None
-        } else if let Some((kind, msg)) = tracker.detected.take() {
-            Some(self.build_deadlock_info(kind, msg))
-        } else if stalled {
-            Some(self.build_deadlock_info(
-                "stalled",
-                format!(
-                    "deadlock {waiting_desc}: all live nodes idle with no timers, packets, or faults"
-                ),
-            ))
-        } else {
-            None
-        };
-
-        let waiting_barriers = deadlock
-            .as_ref()
-            .map_or_else(|| self.waiting_barriers(), |d| d.waiting_barriers.clone());
-        let unconsumed_signals = deadlock.as_ref().map_or_else(
-            || self.unconsumed_signals(),
-            |d| d.unconsumed_signals.clone(),
-        );
-
-        Ok(WaitSignalResult {
-            matched: false,
-            signal: None,
-            cluster_ns: self.cluster.cluster_ns(),
-            cluster_step: self.cluster.cluster_step(),
-            deadlock,
-            waiting_barriers,
-            unconsumed_signals,
-        })
-    }
-
-    /// Waits until any zero-exit `/dev/falsim-cov` (or legacy HTTP `/probe/`)
-    /// probe in `names` reaches its hit threshold, stopping on the exact
-    /// cluster slice boundary so callers can inject deterministic faults aimed
-    /// at that execution point.
-    ///
-    /// When `min_hits` is `None`:
-    /// - if `from_start` is `false`, waits for the next hit (`current_hits + 1`);
-    /// - if `from_start` is `true`, returns immediately if already hit (`>= 1`).
-    ///
-    /// When `min_hits` is `Some(k)`, waits until total hits across `nodes`
-    /// (or cluster-wide when `nodes` is `None`) reach `>= k`.
-    pub fn wait_probe(
-        &mut self,
-        names: &[String],
-        nodes: Option<&[String]>,
-        min_hits: Option<u64>,
-        timeout_ns: Option<u64>,
-        from_start: bool,
-        wall_timeout: Option<Duration>,
-    ) -> Result<WaitProbeResult> {
-        self.wait_probe_with_deadlock(
-            names,
-            nodes,
-            min_hits,
-            timeout_ns,
-            from_start,
-            wall_timeout,
-            true,
-        )
-    }
-
-    /// Like [`ClusterSession::wait_probe`], with configurable deadlock detection.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "wait_probe filter and timeout parameters"
-    )]
-    pub fn wait_probe_with_deadlock(
-        &mut self,
-        names: &[String],
-        nodes: Option<&[String]>,
-        min_hits: Option<u64>,
-        timeout_ns: Option<u64>,
-        from_start: bool,
-        wall_timeout: Option<Duration>,
-        detect_deadlock: bool,
-    ) -> Result<WaitProbeResult> {
-        if names.is_empty() || names.iter().any(|n| n.is_empty()) {
-            bail!("wait_probe requires at least one non-empty probe name");
-        }
-        if min_hits == Some(0) {
-            bail!("wait_probe min_hits must be >= 1");
-        }
-        let node_indices = match nodes {
-            Some(list) if !list.is_empty() => {
-                let mut out = Vec::with_capacity(list.len());
-                for n in list {
-                    out.push(self.node_index(n)?);
-                }
-                Some(out)
-            }
-            _ => None,
-        };
-        let include_legacy = node_indices.is_none();
-
-        let (baseline_per_node, baseline_legacy) = self
-            .cluster
-            .probe_hits_by_node(names, node_indices.as_deref())?;
-        let initial_totals: Vec<u64> =
-            probe_totals(&baseline_per_node, &baseline_legacy, include_legacy).collect();
-        let targets: Vec<u64> = initial_totals
-            .iter()
-            .map(|total| match min_hits {
-                Some(k) => k,
-                None if from_start => 1,
-                None => total.saturating_add(1),
-            })
-            .collect();
-
-        if let Some(hit) = evaluate_probe_match(
-            &self.node_names,
-            names,
-            &targets,
-            &baseline_per_node,
-            include_legacy,
-            self.cluster.cluster_ns(),
-            self.cluster.cluster_step(),
-            &baseline_per_node,
-            &baseline_legacy,
-        ) {
-            return Ok(WaitProbeResult {
-                matched: true,
-                probe: Some(hit),
-                cluster_ns: self.cluster.cluster_ns(),
-                cluster_step: self.cluster.cluster_step(),
-                deadlock: None,
-                waiting_barriers: Vec::new(),
-                unconsumed_signals: Vec::new(),
-            });
-        }
-
-        let watched_nodes = node_indices
-            .clone()
-            .unwrap_or_else(|| (0..self.node_names.len()).collect());
-        let waiting_desc = format!("waiting for probe {names:?}");
-
-        let mut tracker = DeadlockTracker {
-            enabled: detect_deadlock,
-            target_nodes: watched_nodes,
-            driver_nodes: self.driver_node_indices(),
-            last_progress_ns: self.cluster.cluster_ns(),
-            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
-            waiting_desc: waiting_desc.clone(),
-            detected: None,
-        };
-
-        if detect_deadlock
-            && !self.cluster.has_in_flight_network()
-            && !self.cluster.has_pending_faults()
-        {
-            let q = self.cluster.quiescent_state(None);
-            let all_live_targets_idle = tracker
-                .target_nodes
-                .iter()
-                .filter(|i| q.live_nodes.contains(i))
-                .all(|&i| self.cluster.node_is_idle(i));
-            if all_live_targets_idle && tracker.check_quiescent(self.cluster.cluster_ns(), &q) {
-                let (kind, msg) = tracker.detected.take().expect("deadlock set");
-                let info = self.build_deadlock_info(kind, msg);
-                return Ok(WaitProbeResult {
-                    matched: false,
-                    probe: None,
-                    cluster_ns: self.cluster.cluster_ns(),
-                    cluster_step: self.cluster.cluster_step(),
-                    waiting_barriers: info.waiting_barriers.clone(),
-                    unconsumed_signals: info.unconsumed_signals.clone(),
-                    deadlock: Some(info),
-                });
-            }
-        }
-
-        let target_ns = timeout_ns.map(|d| self.cluster.cluster_ns().saturating_add(d));
-        let deadline = wall_timeout.map(|d| Instant::now() + d);
-
-        let mut stalled = false;
-        let mut last_totals = initial_totals;
-        let matched = loop {
-            let chunk_target = match (target_ns, self.keyframes_mode) {
-                (Some(t), Keyframes::Take) => Some(t.min(self.next_kf_ns)),
-                (Some(t), Keyframes::Skip | Keyframes::AtExit) => Some(t),
-                (None, Keyframes::Take) => Some(self.next_kf_ns),
-                (None, Keyframes::Skip | Keyframes::AtExit) => None,
-            };
-            let start_ns = self.cluster.cluster_ns();
-            let mut obs = WaitProbeObserver {
-                rec: &mut self.recorder,
-                node_names: &self.node_names,
-                names,
-                nodes: node_indices.as_deref(),
-                include_legacy,
-                targets: &targets,
-                baseline_per_node: &baseline_per_node,
-                last_totals,
-                matched: None,
-                deadlock: &mut tracker,
-                last_ns: start_ns,
-            };
-            let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
-            let found = obs.matched.take();
-            last_totals = obs.last_totals;
-            self.last_stop = out.stop;
-            if self.service_pending_guest_control()? {
-                if let Some(hit) = found {
-                    break Some(hit);
-                }
-                continue;
-            }
-            if let Some(hit) = found {
-                break Some(hit);
-            }
-            if tracker.detected.is_some() {
-                break None;
-            }
-            if out.stop == ClusterStop::Stalled {
-                stalled = true;
-                break None;
-            }
-            if out.stop != ClusterStop::Paused {
-                break None;
-            }
-            self.maybe_capture_periodic_keyframe()?;
-            if let Some(t) = target_ns
-                && self.cluster.cluster_ns() >= t
-            {
-                break None;
-            }
-        };
-
-        if let Some(hit) = matched {
-            return Ok(WaitProbeResult {
-                matched: true,
-                probe: Some(hit),
-                cluster_ns: self.cluster.cluster_ns(),
-                cluster_step: self.cluster.cluster_step(),
-                deadlock: None,
-                waiting_barriers: Vec::new(),
-                unconsumed_signals: Vec::new(),
-            });
-        }
-
-        let deadlock = if !detect_deadlock {
-            None
-        } else if let Some((kind, msg)) = tracker.detected.take() {
-            Some(self.build_deadlock_info(kind, msg))
-        } else if stalled {
-            Some(self.build_deadlock_info(
-                "stalled",
-                format!(
-                    "deadlock {waiting_desc}: all live nodes idle with no timers, packets, or faults"
-                ),
-            ))
-        } else {
-            None
-        };
-
-        let waiting_barriers = deadlock
-            .as_ref()
-            .map_or_else(|| self.waiting_barriers(), |d| d.waiting_barriers.clone());
-        let unconsumed_signals = deadlock.as_ref().map_or_else(
-            || self.unconsumed_signals(),
-            |d| d.unconsumed_signals.clone(),
-        );
-
-        Ok(WaitProbeResult {
-            matched: false,
-            probe: None,
-            cluster_ns: self.cluster.cluster_ns(),
-            cluster_step: self.cluster.cluster_step(),
-            deadlock,
-            waiting_barriers,
-            unconsumed_signals,
-        })
-    }
-
-    /// Releases waiting guest HTTP connections blocked on `http://falsim/barrier/<name>`
-    /// (all nodes when `node` is `None`, or one specific node), returning the
-    /// number of released connections. Recorded as a deterministic cluster fault
-    /// so standalone replay reproduces the exact HTTP response.
-    pub fn release_barrier(
+    /// Record a deterministic HTTP reply at the current simulation step.
+    pub(crate) fn reply_to_guest(
         &mut self,
         name: &str,
-        node: Option<&str>,
+        node: usize,
         status: u16,
-        content_type: Option<String>,
-        body: Vec<u8>,
-    ) -> Result<usize> {
-        let node_idx = match node {
-            Some(n) => Some(self.node_index(n)?),
-            None => None,
-        };
+        payload: serde_json::Value,
+    ) -> Result<()> {
         self.apply_interactive_fault(FaultKind::ControlRelease {
             name: name.to_string(),
-            node: node_idx,
+            node: Some(node),
             status,
-            content_type,
-            body,
-        })?;
-        Ok(self.cluster.last_control_released())
+            content_type: Some("application/json".into()),
+            body: serde_json::to_vec(&payload)?,
+        })
     }
 
     /// Lists recorded `http://falsim` guest signals with `seq > since_seq`.
@@ -4343,13 +3523,15 @@ impl ClusterSession {
 
     /// Reads recorded network/fault events starting at `since`.
     pub fn net_events(&self, since: usize) -> (Vec<NetEvent>, usize) {
-        let total = self.recorder.net_events.len();
-        let slice = if since < total {
-            self.recorder.net_events[since..].to_vec()
-        } else {
-            Vec::new()
-        };
-        (slice, total)
+        let (events, next) = self.net_event_page(since, usize::MAX);
+        (events.to_vec(), next)
+    }
+
+    pub(crate) fn net_event_page(&self, since: usize, limit: usize) -> (&[NetEvent], usize) {
+        let events = &self.recorder.net_events;
+        let start = since.min(events.len());
+        let end = start.saturating_add(limit).min(events.len());
+        (&events[start..end], end)
     }
 
     /// Reads a node's live paravirtual framebuffer directly from guest RAM
@@ -4425,7 +3607,13 @@ impl ClusterSession {
             .cluster_config
             .nodes
             .iter()
-            .map(|node| node.config.sources.as_ref().map(|fs| fs.inputs()).transpose())
+            .map(|node| {
+                node.config
+                    .sources
+                    .as_ref()
+                    .map(|fs| fs.inputs())
+                    .transpose()
+            })
             .collect()
     }
 
@@ -4451,9 +3639,21 @@ impl ClusterSession {
     }
 
     fn capture_branch_state(&self) -> Result<SessionBranchState> {
+        self.capture_branch_state_with_keyframes(
+            self.keyframes.clone(),
+            self.callback_keyframe.clone(),
+        )
+    }
+
+    fn capture_branch_state_with_keyframes(
+        &self,
+        keyframes: Vec<ClusterKeyframe>,
+        callback_keyframe: Option<ClusterKeyframe>,
+    ) -> Result<SessionBranchState> {
         Ok(SessionBranchState {
             source_inputs: self.source_inputs()?,
-            keyframes: self.keyframes.clone(),
+            keyframes,
+            callback_keyframe,
             node_encoders: self.cluster.node_encoders(),
             node_kf_parents: self.node_kf_parents.clone(),
             node_kf_boots: self.node_kf_boots.clone(),
@@ -4488,6 +3688,7 @@ impl ClusterSession {
         self.recorder.guest_reports = branch.guest_reports;
         self.recorded_faults = branch.recorded_faults;
         self.keyframes = branch.keyframes;
+        self.callback_keyframe = branch.callback_keyframe;
         self.node_kf_parents = branch.node_kf_parents;
         self.node_kf_boots = branch.node_kf_boots;
         self.next_kf_ns = branch.next_kf_ns;
@@ -4734,11 +3935,64 @@ impl ClusterSession {
             &branch.net_events,
             &branch.node_records,
         )?;
+        Ok((snap_id, Self::decode_branch(manifest, branch)))
+    }
+
+    /// Callback children are temporary. Share the frozen pages in a single
+    /// compacted standalone keyframe without growing `self.keyframes` or
+    /// persisting keyframes when `--no-keyframes` (`Keyframes::Skip`) is set.
+    pub(crate) fn callback_snapshot(&mut self) -> Result<DecodedSavedSnapshot> {
+        let step = self.cluster.cluster_step();
+        let ns = self.cluster.cluster_ns();
+        let compacted = if let Some(cb) = self.callback_keyframe.as_mut()
+            && cb.cluster_step == step
+        {
+            if cb.cluster_ns != ns {
+                cb.cluster_ns = ns;
+                cb.switch = self.cluster.switch_snapshot();
+                cb.switch_config = Some(self.cluster.switch_config().clone());
+            }
+            cb.clone()
+        } else if self.callback_keyframe.is_none()
+            && let Some((last, prefix)) = self.keyframes.split_last()
+            && last.cluster_step == step
+        {
+            let mut tail = last.clone();
+            if tail.cluster_ns != ns {
+                tail.cluster_ns = ns;
+                tail.switch = self.cluster.switch_snapshot();
+                tail.switch_config = Some(self.cluster.switch_config().clone());
+            }
+            compact_cluster_keyframe(prefix, tail)
+        } else {
+            let delta = self.capture_raw_keyframe(None)?;
+            let base = match self.callback_keyframe.as_ref() {
+                Some(cb) => std::slice::from_ref(cb),
+                None => self.keyframes.as_slice(),
+            };
+            let compacted = compact_cluster_keyframe(base, delta);
+            self.callback_keyframe = Some(compacted.clone());
+            compacted
+        };
+        if let Some(store) = &self.store {
+            store.sync()?;
+        }
+        let branch = self.capture_branch_state_with_keyframes(vec![compacted], None)?;
+        Ok(Self::decode_branch(
+            self.manifest_with_inputs(&branch.source_inputs),
+            branch,
+        ))
+    }
+
+    fn decode_branch(
+        manifest: falsim_trace::cluster::ClusterManifest,
+        branch: SessionBranchState,
+    ) -> DecodedSavedSnapshot {
         let mut keyframes = branch.keyframes;
         for ckf in &mut keyframes {
             crate::cluster::hydrate_node_monitor_idle(ckf);
         }
-        let decoded = DecodedSavedSnapshot {
+        DecodedSavedSnapshot {
             manifest,
             keyframes,
             node_encoders: branch.node_encoders,
@@ -4754,8 +4008,7 @@ impl ClusterSession {
             consumed_signals: branch.consumed_signals,
             guest_reports: branch.guest_reports,
             pending_guest_fork: branch.pending_guest_fork.into_iter().collect(),
-        };
-        Ok((snap_id, decoded))
+        }
     }
 
     /// Exports a named (or newly captured) whole-cluster snapshot to `path`
@@ -4821,11 +4074,13 @@ impl ClusterSession {
         falsim_store::source::Objects::restore_heads(
             &cluster_db_path(&self.tree_dir),
             &self.source_updates(&snap.branch),
-            || self.cluster.restore_in_place(
-                &snap.branch.keyframes,
-                &pages,
-                &snap.branch.node_records,
-            ),
+            || {
+                self.cluster.restore_in_place(
+                    &snap.branch.keyframes,
+                    &pages,
+                    &snap.branch.node_records,
+                )
+            },
         )?;
         self.cluster.set_node_encoders(&snap.branch.node_encoders);
 
@@ -4880,7 +4135,9 @@ impl ClusterSession {
         }
         let mut branch_events = BranchNetCollector(Vec::new());
         let stats = match branch {
-            Some(b) => self.cluster.rewind_with_branch_observed(cp.id, b, &mut branch_events),
+            Some(b) => self
+                .cluster
+                .rewind_with_branch_observed(cp.id, b, &mut branch_events),
             None => self.cluster.rewind(cp.id),
         }?;
         // Nodes that rebooted or were replaced inline during `branch` already
@@ -5001,7 +4258,10 @@ impl ClusterSession {
             || (self.prepared.manifest.nodes.len() == 1
                 && self.prepared.manifest.nodes[0].command.is_some()))
             && self.recorded_faults.is_empty()
-            && manifest.nodes.iter().all(|node| node.source_inputs.is_none())
+            && manifest
+                .nodes
+                .iter()
+                .all(|node| node.source_inputs.is_none())
         {
             self.prepared.id.clone()
         } else {
@@ -5018,6 +4278,7 @@ impl ClusterSession {
             )
         };
 
+        let id = recording_id(&self.tree_dir, &id)?;
         let dir = self.home.clusters().join(id.as_str());
 
         // Compute per-node verdicts and cluster verdict purely in memory first,
@@ -5364,8 +4625,124 @@ fn decode_exit_code(raw: i32) -> i32 {
     }
 }
 
+fn is_strictly_sorted_pages(pages: &[(u32, [u8; 32])]) -> bool {
+    pages.windows(2).all(|w| w[0].0 < w[1].0)
+}
+
+/// Folds `delta` page hashes on top of `base`, omitting zeroed pages and
+/// returning a strictly sorted non-zero page table.
+fn merge_sorted_pages(
+    base: &[(u32, [u8; 32])],
+    delta: &[(u32, [u8; 32])],
+) -> Vec<(u32, [u8; 32])> {
+    if !is_strictly_sorted_pages(base) || !is_strictly_sorted_pages(delta) {
+        let mut map: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
+        for &(page, hash) in base.iter().chain(delta.iter()) {
+            if hash == ZERO_PAGE {
+                map.remove(&page);
+            } else {
+                map.insert(page, hash);
+            }
+        }
+        return map.into_iter().collect();
+    }
+    let mut out = Vec::with_capacity(base.len() + delta.len());
+    let (mut i, mut j) = (0, 0);
+    while i < base.len() && j < delta.len() {
+        let (bp, bh) = base[i];
+        let (dp, dh) = delta[j];
+        if bp < dp {
+            if bh != ZERO_PAGE {
+                out.push((bp, bh));
+            }
+            i += 1;
+        } else if bp == dp {
+            if dh != ZERO_PAGE {
+                out.push((dp, dh));
+            }
+            i += 1;
+            j += 1;
+        } else {
+            if dh != ZERO_PAGE {
+                out.push((dp, dh));
+            }
+            j += 1;
+        }
+    }
+    for &(bp, bh) in &base[i..] {
+        if bh != ZERO_PAGE {
+            out.push((bp, bh));
+        }
+    }
+    for &(dp, dh) in &delta[j..] {
+        if dh != ZERO_PAGE {
+            out.push((dp, dh));
+        }
+    }
+    out
+}
+
+/// Compacts `target` against `base` into a standalone full keyframe (`parent =
+/// None` for the cluster and every live node) so callback children and
+/// subsequent published keyframes never depend on unrecorded intermediate
+/// delta keyframes.
+fn compact_cluster_keyframe(
+    base: &[ClusterKeyframe],
+    mut target: ClusterKeyframe,
+) -> ClusterKeyframe {
+    for (idx, nk) in target.nodes.iter_mut().enumerate() {
+        let Some(kf) = nk.keyframe.as_mut() else {
+            continue;
+        };
+        if kf.parent.is_some() {
+            if let [prev] = base
+                && let Some(prev_nk) = prev.nodes.get(idx)
+                && prev_nk.boot_count == nk.boot_count
+                && let Some(prev_kf) = &prev_nk.keyframe
+                && prev_kf.parent.is_none()
+            {
+                kf.pages = merge_sorted_pages(&prev_kf.pages, &kf.pages);
+            } else {
+                let mut acc: Vec<(u32, [u8; 32])> = Vec::new();
+                for ck in base {
+                    let Some(prev_nk) = ck.nodes.get(idx) else {
+                        continue;
+                    };
+                    if prev_nk.boot_count == nk.boot_count
+                        && let Some(prev_kf) = &prev_nk.keyframe
+                    {
+                        acc = if prev_kf.parent.is_none() {
+                            merge_sorted_pages(&[], &prev_kf.pages)
+                        } else {
+                            merge_sorted_pages(&acc, &prev_kf.pages)
+                        };
+                    }
+                }
+                kf.pages = merge_sorted_pages(&acc, &kf.pages);
+            }
+            kf.parent = None;
+        }
+    }
+    target.parent = None;
+    target
+}
+
 fn cluster_staging_root(home: &Home) -> PathBuf {
     home.clusters().join(".staging")
+}
+
+/// A simulation can be identical across entry points, but a recording belongs
+/// to one store. Use its stable, project-relative name only at publication so
+/// moving the checkout preserves IDs and the guest never observes a host path.
+fn recording_id(tree_dir: &Path, simulation: &RunId) -> Result<RunId> {
+    let entry = tree_dir
+        .file_name()
+        .context("missing recording entry point")?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"falsim-recording-v1\0");
+    hash.update(simulation.as_bytes());
+    hash.update(entry.as_encoded_bytes());
+    RunId::of_hash(&hash.finalize().to_hex()).context("invalid recording ID")
 }
 
 pub(crate) fn recording_dir(home: &Home) -> Result<PathBuf> {
@@ -6460,6 +5837,7 @@ mod saved_snapshot_tests {
             |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| SessionBranchState {
                 source_inputs: vec![None],
                 keyframes: kfs.to_vec(),
+                callback_keyframe: None,
                 node_encoders: vec![None],
                 node_kf_parents: vec![None],
                 node_kf_boots: vec![1],
@@ -6817,6 +6195,16 @@ mod saved_snapshot_tests {
     }
 
     #[test]
+    fn recording_ids_follow_the_entry_across_checkouts() {
+        let id = RunId::parse("0123456789abcdef").unwrap();
+        let record = |dir: &str| recording_id(Path::new(dir), &id).unwrap();
+        let first = record("a/.falsim/test.ts-1234");
+        assert_eq!(first, record("b/.falsim/test.ts-1234"));
+        assert_ne!(first, record("a/.falsim/test.ts-5678"));
+        assert_ne!(first, id);
+    }
+
+    #[test]
     fn concurrent_recorders_keep_streams_atomic_and_block_directory_removal() {
         let tmp = std::env::temp_dir().join(format!("falsim-recorders-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -6952,85 +6340,7 @@ mod saved_snapshot_tests {
     }
 
     #[test]
-    fn evaluate_probe_match_handles_node_attribution_legacy_and_thresholds() {
-        let node_names = vec!["n0".to_string(), "n1".to_string()];
-        let names = vec!["wal.flush".to_string(), "raft.commit".to_string()];
-        let baseline = vec![vec![(0, 1), (1, 0)], vec![(0, 0), (1, 0)]];
-        let targets = vec![2, 1];
-
-        // Below threshold -> None.
-        assert!(
-            evaluate_probe_match(
-                &node_names,
-                &names,
-                &targets,
-                &baseline,
-                true,
-                100,
-                5,
-                &baseline,
-                &[0, 0],
-            )
-            .is_none()
-        );
-
-        // Node n1 increments wal.flush from 0 -> 1 (total 2 >= target 2) -> attributes n1.
-        let cur = vec![vec![(0, 1), (1, 1)], vec![(0, 0), (1, 0)]];
-        let hit = evaluate_probe_match(
-            &node_names,
-            &names,
-            &targets,
-            &baseline,
-            true,
-            200,
-            6,
-            &cur,
-            &[0, 0],
-        )
-        .expect("should match wal.flush");
-        assert_eq!(hit.name, "wal.flush");
-        assert_eq!(hit.node.as_deref(), Some("n1"));
-        assert_eq!(hit.hits, 2);
-        assert_eq!(hit.node_hits.get("n0"), Some(&1));
-        assert_eq!(hit.node_hits.get("n1"), Some(&1));
-        assert_eq!(hit.cluster_ns, 200);
-        assert_eq!(hit.cluster_step, 6);
-
-        // Legacy HTTP /probe/ counts only when include_legacy is true.
-        assert!(
-            evaluate_probe_match(
-                &node_names,
-                &names,
-                &targets,
-                &baseline,
-                false,
-                300,
-                7,
-                &baseline,
-                &[0, 1],
-            )
-            .is_none()
-        );
-        let legacy_hit = evaluate_probe_match(
-            &node_names,
-            &names,
-            &targets,
-            &baseline,
-            true,
-            300,
-            7,
-            &baseline,
-            &[0, 1],
-        )
-        .expect("should match legacy raft.commit");
-        assert_eq!(legacy_hit.name, "raft.commit");
-        assert_eq!(legacy_hit.node, None);
-        assert_eq!(legacy_hit.hits, 1);
-        assert!(legacy_hit.node_hits.is_empty());
-    }
-
-    #[test]
-    fn wait_signal_observer_matches_antithesis_mark_signals() {
+    fn exploration_warmup_matches_antithesis_mark_signals() {
         let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
             let mut r = Vec::new();
             r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
@@ -7043,34 +6353,18 @@ mod saved_snapshot_tests {
             falsim_trace::stamped(&r, 0)
         };
 
-        let mut rec = SessionRecorder::new(vec!["n0".into(), "n1".into()], false);
-        let names = vec!["setup_complete".to_string()];
-        let mut deadlock = DeadlockTracker {
-            enabled: false,
-            target_nodes: vec![0, 1],
-            driver_nodes: Vec::new(),
-            last_progress_ns: 0,
-            quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
-            waiting_desc: "setup_complete".into(),
-            detected: None,
-        };
-        let mut obs = WaitSignalObserver {
-            rec: &mut rec,
-            names: Some(&names),
-            nodes: None,
-            barrier: Some(false),
-            matched: None,
-            deadlock: &mut deadlock,
-            last_ns: 0,
-        };
+        let mut obs = SessionRecorder::new(vec!["n0".into(), "n1".into()], false);
+        obs.warmup = Some(Warmup {
+            signal: "setup_complete".into(),
+            matched: false,
+        });
 
         obs.node_slice_time(1, 123_000_000);
         // Unrelated custom event is recorded but does not satisfy wait for setup_complete.
         obs.node_record(1, 10, &make_mark(77, r#"{"boot_phase":{"step":1}}"#));
         assert!(!obs.stop());
-        assert!(obs.matched.is_none());
 
-        // setup_complete wakes WaitSignalObserver immediately with canonical virtual time.
+        // setup_complete stops exploration warmup immediately with canonical virtual time.
         obs.node_slice_time(1, 456_000_000);
         obs.node_record(
             1,
@@ -7081,7 +6375,7 @@ mod saved_snapshot_tests {
             ),
         );
         assert!(obs.stop());
-        let matched = obs.matched.expect("setup_complete must match");
+        let matched = obs.signals.last().expect("setup_complete must match");
         assert_eq!(matched.name, "setup_complete");
         assert_eq!(matched.node, 1);
         assert_eq!(matched.ns, 456_000_000);
@@ -7297,5 +6591,115 @@ mod saved_snapshot_tests {
         assert!(decode_saved_snapshot_live_assets(&bad_node_bytes).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compact_cluster_keyframe_folds_deltas_zeroes_and_reboots() {
+        let h1 = [1u8; 32];
+        let h2 = [2u8; 32];
+        let h3 = [3u8; 32];
+        let h4 = [4u8; 32];
+
+        // Sorted fast path and unsorted/duplicate fallback agree and omit ZERO_PAGE.
+        assert_eq!(
+            merge_sorted_pages(
+                &[(1, h1), (3, h2), (5, h3)],
+                &[(2, h4), (3, ZERO_PAGE), (5, h1)],
+            ),
+            vec![(1, h1), (2, h4), (5, h1)]
+        );
+        assert_eq!(
+            merge_sorted_pages(
+                &[(5, h3), (1, h1), (3, h2)],
+                &[(5, h1), (3, ZERO_PAGE), (2, h4), (2, h2)],
+            ),
+            vec![(1, h1), (2, h2), (5, h1)]
+        );
+
+        let mk_node = |boot_count: u32,
+                       step: u64,
+                       parent: Option<u64>,
+                       pages: Option<Vec<(u32, [u8; 32])>>| {
+            ClusterNodeKeyframe {
+                boot_count,
+                incarnation: 0,
+                cluster_ns: 10,
+                exited: false,
+                local_base_ns: 0,
+                boot_cluster_ns: 0,
+                step_base: 0,
+                keyframe: pages.map(|p| {
+                    let mut kf = falsim_vmm::snapshot::Keyframe::default();
+                    kf.step = step;
+                    kf.parent = parent;
+                    kf.pages = p;
+                    kf
+                }),
+                idle: false,
+                net_rx_pending: false,
+                paused: false,
+                clock_drift_ppm: None,
+                reset_switches_next: false,
+                reset_io_next: false,
+                disk: None,
+                pending_rx: Vec::new(),
+                pending_vsock_responses: Vec::new(),
+                coverage_carry: None,
+            }
+        };
+        let mk_ckf = |cluster_step: u64, parent: Option<u64>, nodes: Vec<ClusterNodeKeyframe>| {
+            ClusterKeyframe {
+                cluster_step,
+                cluster_ns: cluster_step * 100,
+                parent,
+                switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
+                nodes,
+                switch_config: None,
+                node_schedules: Vec::new(),
+                node_base_seeds: Vec::new(),
+                dynamic_faults: Vec::new(),
+                has_disk_fault_ext: true,
+            }
+        };
+
+        // Chain: kf0 (full boot 1) -> kf1 (delta boot 1) -> target (delta for n0, rebooted full for n1, crashed n2).
+        let kf0 = mk_ckf(
+            1,
+            None,
+            vec![
+                mk_node(1, 10, None, Some(vec![(0, h1), (2, h2)])),
+                mk_node(1, 10, None, Some(vec![(0, h1), (9, h2)])),
+                mk_node(1, 10, None, Some(vec![(1, h1)])),
+            ],
+        );
+        let kf1 = mk_ckf(
+            2,
+            Some(1),
+            vec![
+                mk_node(1, 20, Some(10), Some(vec![(2, ZERO_PAGE), (4, h3)])),
+                mk_node(1, 20, Some(10), Some(vec![(9, h3)])),
+                mk_node(1, 20, None, None),
+            ],
+        );
+        let target = mk_ckf(
+            3,
+            Some(2),
+            vec![
+                mk_node(1, 30, Some(20), Some(vec![(4, h4), (6, h2)])),
+                mk_node(2, 5, None, Some(vec![(0, h4)])),
+                mk_node(1, 20, None, None),
+            ],
+        );
+
+        let compacted = compact_cluster_keyframe(&[kf0, kf1], target);
+        assert_eq!(compacted.parent, None);
+        let n0 = compacted.nodes[0].keyframe.as_ref().unwrap();
+        assert_eq!(n0.parent, None);
+        assert_eq!(n0.pages, vec![(0, h1), (4, h4), (6, h2)]);
+        // Rebooted node 1 keeps only boot 2 pages and drops boot 1 pages.
+        let n1 = compacted.nodes[1].keyframe.as_ref().unwrap();
+        assert_eq!(n1.parent, None);
+        assert_eq!(n1.pages, vec![(0, h4)]);
+        assert!(compacted.nodes[2].keyframe.is_none());
     }
 }

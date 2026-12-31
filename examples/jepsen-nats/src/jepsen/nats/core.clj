@@ -152,11 +152,12 @@
                    :stats              (:stats res)}]
       (println "\n=== JEPSEN RESULTS ===")
       (pprint res)
-      (falsim/signal! "jepsen-result" summary)
+      (falsim/report-disks! (:nodes test))
+      (falsim/report! {:summary summary})
       (System/exit 0))
     (catch Throwable t
       (.printStackTrace t)
       (try
-        (falsim/signal! "jepsen-error" {:error (str t)})
+        (falsim/report! {:error (str t)})
         (catch Throwable _))
       (System/exit 1))))

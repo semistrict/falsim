@@ -14,28 +14,32 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { defineNode, defineWorkload } from "falsim";
+import { Cluster, defineWorkload } from "falsim";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_IMAGE = path.join(REPO_ROOT, "target", "arm64-erofs", "nested-l2.erofs");
 const DEFAULT_BIN = path.join(REPO_ROOT, "target", "release", "falsim");
 
 export default defineWorkload({
-  name: "nested-kvm-hvf-demo",
-  seed: 42,
-  epoch: 1700000000,
-  keyframes: true,
-  falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
-  node: defineNode({
-    name: "n1",
-    role: "driver",
-    root: process.env.FALSIM_NESTED_IMAGE || DEFAULT_IMAGE,
-    memMib: 512,
-    nestedKvm: true,
-    command: ["/usr/local/bin/l2_vmm", "/opt/l2/Image", "/opt/l2/initrd.cpio", "128"],
-  }),
-
-  async run({ sim, node }) {
+  async run() {
+    await using sim = new Cluster({
+      name: "nested-kvm-hvf-demo",
+      seed: 42,
+      epoch: 1700000000,
+      keyframes: true,
+      falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
+    });
+    const node = sim.addNode(
+      "n1",
+      ["/usr/local/bin/l2_vmm", "/opt/l2/Image", "/opt/l2/initrd.cpio", "128"],
+      {
+        role: "driver",
+        root: process.env.FALSIM_NESTED_IMAGE || DEFAULT_IMAGE,
+        memMib: 512,
+        nestedKvm: true,
+      },
+    );
+    await sim.start();
     const t0 = performance.now();
     await sim.advance("600ms");
     const snap = await sim.snapshot("mid-l2-boot");

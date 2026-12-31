@@ -17,12 +17,6 @@ services:
       - /build/server.ts
     volumes:
       - ./server.ts:/build/server.ts:ro
-      - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
-      - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
-      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
-      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
-      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
-      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
     networks:
       default:
         ipv4_address: 10.0.0.1
@@ -36,12 +30,13 @@ services:
       - /build/runner.ts
     volumes:
       - ./runner.ts:/build/runner.ts:ro
+      - ../node_modules/fast-check/package.json:/build/node_modules/fast-check/package.json:ro
+      - ../node_modules/fast-check/lib:/build/node_modules/fast-check/lib:ro
+      - ../node_modules/pure-rand/package.json:/build/node_modules/pure-rand/package.json:ro
+      - ../node_modules/pure-rand/lib:/build/node_modules/pure-rand/lib:ro
       - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
       - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
-      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
-      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
-      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
-      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+      - ../../npm/falsim/sdk/guest:/build/node_modules/falsim/sdk/guest:ro
     networks:
       default:
         ipv4_address: 10.0.0.2

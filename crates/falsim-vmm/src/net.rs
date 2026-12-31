@@ -164,7 +164,7 @@ pub enum FaultKind {
     /// Injects deterministic Linux `evdev` pointer/keyboard events into `node`'s
     /// paravirtual HID devices (`/dev/input/event0` and `/dev/input/event1`).
     HidEvents { node: usize, events: Vec<HidEvent> },
-    /// Releases waiting guest HTTP connections blocked on `http://falsim/barrier/<name>`.
+    /// Delivers a recorded HTTP response to a parked guest control request.
     ControlRelease {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -958,7 +958,6 @@ pub struct NetSwitch {
     stats: NetStats,
     control_tx_seq: u64,
     control: crate::control::ControlPlane,
-    last_control_released: usize,
     host_rx: Vec<(u64, usize, Vec<u8>)>,
     /// Opt-in black-box switch coverage (enabled during guided exploration).
     coverage: Option<NetSwitchCoverage>,
@@ -1097,7 +1096,6 @@ impl NetSwitch {
             stats: NetStats::default(),
             control_tx_seq: 0,
             control,
-            last_control_released: 0,
             host_rx: Vec::new(),
             coverage: None,
             cached_topo: None,
@@ -1189,7 +1187,6 @@ impl NetSwitch {
             stats: state.stats,
             control_tx_seq: state.control_tx_seq,
             control,
-            last_control_released: 0,
             host_rx: Vec::new(),
             coverage: None,
             cached_topo: None,
@@ -1479,12 +1476,6 @@ impl NetSwitch {
     /// control endpoint (used as a causal self-loop lookahead bound).
     pub fn control_latency_ns(&self) -> u64 {
         self.config.latency_ns.max(MIN_LINK_LATENCY_NS)
-    }
-
-    /// Number of waiting barrier connections released by the most recent
-    /// [`FaultKind::ControlRelease`].
-    pub fn last_control_released(&self) -> usize {
-        self.last_control_released
     }
 
     fn enqueue_control_frames(&mut self, frames: Vec<(u64, usize, Vec<u8>)>) {
@@ -2942,7 +2933,6 @@ impl NetSwitch {
                 let out = self
                     .control
                     .release_barrier(at_ns, name, *node, *status, ctype, body);
-                self.last_control_released = out.released;
                 self.enqueue_control_frames(out.frames);
                 for (target, conn_id, resp) in out.vsock_responses {
                     actions.push(FaultAction::VsockResponse(target, conn_id, resp));

@@ -6,7 +6,7 @@
 
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
+
 import path from "node:path";
 
 import {
@@ -31,7 +31,7 @@ import {
   type ProgressCallback,
   type StartedCallback,
 } from "./hotbed.js";
-import { NodeHandle, type WaitTimeoutOptions } from "./node.js";
+import { NodeHandle } from "./node.js";
 import {
   hostPath,
   normalizeBuildSpec,
@@ -46,7 +46,6 @@ import {
   ClusterError,
   DeadlockError,
   GuestFileNotFoundError,
-  ProbeEvent,
   SignalEvent,
   branchToWire,
   diskFaultsToWire,
@@ -79,9 +78,7 @@ import {
   type SourceMount,
   type SourceMountSpec,
   type NodeSpecFile,
-  type PartitionResult,
   type PathInput,
-  type ReleaseResult,
   type ReplaceNodeResult,
   type RewindResult,
   type RunForkTreeOptions,
@@ -195,8 +192,7 @@ export interface TreeSnapshot {
 
 /**
  * First-class handle for an in-session cluster snapshot.
- * Supports in-place rollback (`restore()`), persistence (`save()`), and
- * parallel multi-worker branching (`fanOut()`).
+ * Supports in-place rollback and persistence.
  */
 export class SnapshotHandle<TNodeName extends string = string> {
   private readonly cluster: Cluster<TNodeName>;
@@ -263,33 +259,6 @@ export class SnapshotHandle<TNodeName extends string = string> {
       target: effectiveTarget,
       socketPath: opts.socketPath,
       dedicated,
-    });
-  }
-
-  /** Run each item in an isolated simulation based on this snapshot. */
-  async fanOut<TItem, TResult>(
-    items: readonly TItem[],
-    workerFn: (branch: Cluster<TNodeName>, item: TItem) => Promise<TResult>,
-    opts: {
-      maxWorkers?: number;
-      namePrefix?: string;
-      snapshotPath?: PathInput;
-      closeOrigin?: boolean;
-      keyframes?: boolean;
-      echo?: boolean;
-      clock?: string;
-      cpu?: string;
-      falsimBin?: string;
-      target?: string;
-    } = {},
-  ): Promise<Array<[TItem, TResult]>> {
-    const source = opts.snapshotPath ?? (await this.persist());
-    if (opts.snapshotPath !== undefined) await this.save(opts.snapshotPath);
-    if (opts.closeOrigin) await this.cluster.close();
-    return Cluster.fanOut<TItem, TResult, TNodeName>(source, items, workerFn, {
-      ...opts,
-      entryPoint: this.cluster.entryPoint,
-      namePrefix: opts.namePrefix ?? this.name,
     });
   }
 
@@ -769,47 +738,6 @@ export interface ExploreOptions {
 }
 
 export interface NetworkController<TNodeName extends string = string> {
-  partition(
-    a: Iterable<TNodeName>,
-    b?: Iterable<TNodeName> | null,
-    opts?: { symmetric?: boolean },
-  ): Promise<PartitionResult>;
-  partitionZone(zone: string, opts?: { symmetric?: boolean }): Promise<PartitionResult>;
-  heal(a?: Iterable<TNodeName> | null, b?: Iterable<TNodeName> | null): Promise<ClusterTimeResult>;
-  setLink(src: TNodeName, dst: TNodeName, opts?: LinkOptions): Promise<ClusterTimeResult>;
-  clogLink(
-    src: TNodeName,
-    dst: TNodeName,
-    durationOrOpts?:
-      | Duration
-      | {
-          duration?: Duration;
-          durationMs?: number;
-          durationUs?: number;
-          durationNs?: number;
-          bidirectional?: boolean;
-        },
-    opts?: { bidirectional?: boolean },
-  ): Promise<UntilResult>;
-  unclogLink(
-    src: TNodeName,
-    dst: TNodeName,
-    opts?: { bidirectional?: boolean },
-  ): Promise<ClusterTimeResult>;
-  clogNode(
-    node: TNodeName,
-    durationOrOpts?:
-      | Duration
-      | {
-          duration?: Duration;
-          durationMs?: number;
-          durationUs?: number;
-          durationNs?: number;
-          mode?: string;
-        },
-    opts?: { mode?: string },
-  ): Promise<UntilResult>;
-  unclog(node?: TNodeName): Promise<ClusterTimeResult>;
   events(opts?: {
     since?: number;
     node?: TNodeName;
@@ -825,53 +753,8 @@ export interface NetworkController<TNodeName extends string = string> {
   ): Promise<Record<string, unknown>>;
 }
 
-export interface WaitController<TNodeName extends string = string> {
-  signal(
-    name?: string,
-    opts?: WaitTimeoutOptions & {
-      names?: readonly string[];
-      node?: TNodeName;
-      nodes?: readonly TNodeName[];
-      barrier?: boolean;
-      fromStart?: boolean;
-    },
-  ): Promise<SignalEvent | null>;
-  barrier(
-    name: string,
-    opts?: WaitTimeoutOptions & {
-      node?: TNodeName;
-      nodes?: readonly TNodeName[];
-      fromStart?: boolean;
-    },
-  ): Promise<SignalEvent | null>;
-  /** Waits until every node in `nodes` (or `count` distinct nodes) emits `signal(name)`. */
-  allSignals(
-    name: string,
-    nodesOrCount: readonly TNodeName[] | number,
-    opts?: WaitTimeoutOptions & { fromStart?: boolean },
-  ): Promise<Record<string, SignalEvent>>;
-  /** Waits until every node in `nodes` (or `count` distinct nodes) parks at `barrier(name)`. */
-  allBarriers(
-    name: string,
-    nodesOrCount: readonly TNodeName[] | number,
-    opts?: WaitTimeoutOptions & { fromStart?: boolean },
-  ): Promise<Record<string, SignalEvent>>;
-  probe(
-    name?: string,
-    opts?: WaitTimeoutOptions & {
-      names?: readonly string[];
-      node?: TNodeName;
-      nodes?: readonly TNodeName[];
-      minHits?: number;
-      fromStart?: boolean;
-    },
-  ): Promise<ProbeEvent | null>;
-  exit(node?: TNodeName | null, opts?: WaitTimeoutOptions): Promise<Record<string, unknown>>;
-}
-
 export interface ZonesController<TNodeName extends string = string> {
   nodesIn(opts?: { zone?: string; rack?: string; dc?: string }): Promise<TNodeName[]>;
-  partition(zone: string, opts?: { symmetric?: boolean }): Promise<PartitionResult>;
   crash(zone: string): Promise<BootCountResult[]>;
   restart(zone: string): Promise<BootCountResult[]>;
   pause(zone: string): Promise<ClusterTimeResult[]>;
@@ -920,11 +803,9 @@ export class Cluster<TNodeName extends string = string> {
   private finished = false;
   public result: Record<string, unknown> | null = null;
 
-  /** Cohesive network topology & fault controller (`partition`, `heal`, `setLink`, `clogLink`, ...). */
+  /** Network trace and packet capture. */
   public readonly network: NetworkController<TNodeName>;
-  /** Cohesive synchronization controller (`signal`, `barrier`, `allSignals`, `allBarriers`, `probe`, `exit`). */
-  public readonly waitFor: WaitController<TNodeName>;
-  /** Locality/zone fault-domain controller (`nodesIn`, `partition`, `crash`, `restart`, `pause`, `resume`). */
+  /** Locality/zone fault-domain controller (`nodesIn`, `crash`, `restart`, `pause`, `resume`). */
   public readonly zones: ZonesController<TNodeName>;
   /** Live nemesis toggle controller. */
   public readonly nemesis: {
@@ -1027,135 +908,12 @@ export class Cluster<TNodeName extends string = string> {
     this.hotbedUrl = opts.hotbedUrl;
 
     this.network = {
-      partition: (a, b = null, o) => this.partition(a, b, o),
-      partitionZone: (zone, o) => this.partitionZone(zone, o),
-      heal: (a = null, b = null) => this.heal(a, b),
-      setLink: (src, dst, o) => this.setLink(src, dst, o),
-      clogLink: (src, dst, durOrOpts, o) => {
-        if (
-          durOrOpts !== undefined &&
-          (typeof durOrOpts === "string" ||
-            typeof durOrOpts === "number" ||
-            "ns" in durOrOpts ||
-            "us" in durOrOpts ||
-            "ms" in durOrOpts ||
-            "s" in durOrOpts)
-        ) {
-          return this.clogLink(src, dst, {
-            durationNs: durationToNs(durOrOpts as Duration, "ms"),
-            bidirectional: o?.bidirectional,
-          });
-        }
-        const rec = (durOrOpts ?? {}) as {
-          duration?: Duration;
-          durationMs?: number;
-          durationUs?: number;
-          durationNs?: number;
-          bidirectional?: boolean;
-        };
-        return this.clogLink(src, dst, {
-          durationMs: rec.durationMs,
-          durationUs: rec.durationUs,
-          durationNs:
-            rec.duration !== undefined ? durationToNs(rec.duration, "ms") : rec.durationNs,
-          bidirectional: rec.bidirectional,
-        });
-      },
-      unclogLink: (src, dst, o) => this.unclogLink(src, dst, o),
-      clogNode: (node, durOrOpts, o) => {
-        if (
-          durOrOpts !== undefined &&
-          (typeof durOrOpts === "string" ||
-            typeof durOrOpts === "number" ||
-            "ns" in durOrOpts ||
-            "us" in durOrOpts ||
-            "ms" in durOrOpts ||
-            "s" in durOrOpts)
-        ) {
-          return this.clogNode(node, {
-            durationNs: durationToNs(durOrOpts as Duration, "ms"),
-            mode: o?.mode,
-          });
-        }
-        const rec = (durOrOpts ?? {}) as {
-          duration?: Duration;
-          durationMs?: number;
-          durationUs?: number;
-          durationNs?: number;
-          mode?: string;
-        };
-        return this.clogNode(node, {
-          durationMs: rec.durationMs,
-          durationUs: rec.durationUs,
-          durationNs:
-            rec.duration !== undefined ? durationToNs(rec.duration, "ms") : rec.durationNs,
-          mode: rec.mode,
-        });
-      },
-      unclog: (node) => this.unclog(node),
       events: (o) => this.netEvents(o),
       exportPcap: (outPath, o) => this.exportPcap(outPath, o),
     };
 
-    this.waitFor = {
-      signal: (name, o = {}) =>
-        this.waitSignal(name, {
-          ...o,
-          timeoutMs:
-            o.timeout !== undefined
-              ? o.timeout === null
-                ? null
-                : durationToMs(o.timeout)
-              : o.timeoutMs,
-          wallTimeoutMs:
-            o.wallTimeout !== undefined
-              ? o.wallTimeout === null
-                ? null
-                : durationToMs(o.wallTimeout)
-              : o.wallTimeoutMs,
-        }),
-      barrier: (name, o = {}) => this.waitFor.signal(name, { ...o, barrier: true }),
-      allSignals: (name, nodesOrCount, o = {}) =>
-        this.collectMultiSignal(name, nodesOrCount, false, o),
-      allBarriers: (name, nodesOrCount, o = {}) =>
-        this.collectMultiSignal(name, nodesOrCount, true, o),
-      probe: (name, o = {}) =>
-        this.waitProbe(name, {
-          ...o,
-          timeoutMs:
-            o.timeout !== undefined
-              ? o.timeout === null
-                ? null
-                : durationToMs(o.timeout)
-              : o.timeoutMs,
-          wallTimeoutMs:
-            o.wallTimeout !== undefined
-              ? o.wallTimeout === null
-                ? null
-                : durationToMs(o.wallTimeout)
-              : o.wallTimeoutMs,
-        }),
-      exit: (node, o = {}) =>
-        this.waitExit(node, {
-          ...o,
-          timeoutMs:
-            o.timeout !== undefined
-              ? o.timeout === null
-                ? null
-                : durationToMs(o.timeout)
-              : o.timeoutMs,
-          wallTimeoutMs:
-            o.wallTimeout !== undefined
-              ? o.wallTimeout === null
-                ? null
-                : durationToMs(o.wallTimeout)
-              : o.wallTimeoutMs,
-        }),
-    };
-
     this.zones = {
       nodesIn: (o) => this.nodesIn(o),
-      partition: (zone, o) => this.partitionZone(zone, o),
       crash: (zone) => this.crashZone(zone),
       restart: (zone) => this.restartZone(zone),
       pause: (zone) => this.pauseZone(zone),
@@ -1174,83 +932,6 @@ export class Cluster<TNodeName extends string = string> {
       set: (enabled) => this.setBuggify(enabled),
       sites: (cluster) => this.buggifySites(cluster),
     };
-  }
-
-  private async collectMultiSignal(
-    name: string,
-    nodesOrCount: readonly TNodeName[] | number,
-    barrier: boolean,
-    opts: WaitTimeoutOptions & { fromStart?: boolean },
-  ): Promise<Record<string, SignalEvent>> {
-    const targetNodes = typeof nodesOrCount === "number" ? null : new Set<string>(nodesOrCount);
-    const targetCount = typeof nodesOrCount === "number" ? nodesOrCount : targetNodes!.size;
-    const seen: Record<string, SignalEvent> = {};
-    if (targetCount <= 0) {
-      return seen;
-    }
-
-    const totalWallMs =
-      opts.wallTimeout !== undefined
-        ? opts.wallTimeout === null
-          ? null
-          : durationToMs(opts.wallTimeout)
-        : (opts.wallTimeoutMs ?? null);
-    const wallDeadline = totalWallMs !== null ? Date.now() + totalWallMs : null;
-
-    // Seed from existing recorded signals when `fromStart` is requested so
-    // count-based waits never loop forever re-matching the first historical signal (#8609).
-    if (opts.fromStart) {
-      const existing = await this.signals({ since: 0 });
-      for (const sig of existing) {
-        if (sig.name !== name || sig.barrier !== barrier) continue;
-        if (targetNodes && !targetNodes.has(sig.node)) continue;
-        if (!(sig.node in seen)) {
-          seen[sig.node] = sig;
-          if (Object.keys(seen).length >= targetCount) {
-            return seen;
-          }
-        }
-      }
-    }
-
-    let knownNodeNames: TNodeName[] | null = targetNodes
-      ? (Array.from(targetNodes) as TNodeName[])
-      : this.nodesList.length > 0
-        ? this.nodesList.map((n) => String(n.name) as TNodeName)
-        : null;
-    if (knownNodeNames === null) {
-      const st = await this.status();
-      if (Array.isArray(st.nodes)) {
-        knownNodeNames = (st.nodes as Array<{ name?: unknown }>)
-          .map((n) => (typeof n?.name === "string" ? (n.name as TNodeName) : null))
-          .filter((n): n is TNodeName => n !== null);
-      }
-    }
-
-    while (Object.keys(seen).length < targetCount) {
-      const remaining = knownNodeNames ? knownNodeNames.filter((n) => !(n in seen)) : undefined;
-      if (remaining && remaining.length === 0) {
-        break;
-      }
-      let remainingWallMs: number | null | undefined = opts.wallTimeoutMs;
-      if (wallDeadline !== null) {
-        const left = wallDeadline - Date.now();
-        if (left <= 0) break;
-        remainingWallMs = left;
-      }
-      const sig = await this.waitFor.signal(name, {
-        ...opts,
-        fromStart: false,
-        nodes: remaining,
-        barrier,
-        wallTimeout: undefined,
-        wallTimeoutMs: remainingWallMs,
-      });
-      if (!sig) break;
-      if (sig.node in seen) break;
-      seen[sig.node] = sig;
-    }
-    return seen;
   }
 
   get isStarted(): boolean {
@@ -1324,125 +1005,18 @@ export class Cluster<TNodeName extends string = string> {
       }
     }
 
-    let cmd: string[];
-    if (command === undefined || command === null) {
-      cmd = [];
-    } else if (typeof command === "string") {
-      cmd = ["/bin/sh", "-c", command];
-    } else {
-      cmd = [...command];
-    }
-
-    let envList: string[] = [];
-    if (Array.isArray(opts.env)) {
-      envList = [...opts.env];
-    } else if (opts.env) {
-      envList = Object.entries(opts.env).map(([k, v]) => `${k}=${v}`);
-    }
-
-    const fileList: Array<Record<string, unknown>> = [];
-    if (opts.files) {
-      for (const [guestPath, specVal] of Object.entries(opts.files)) {
-        if (Array.isArray(specVal)) {
-          fileList.push({
-            path: guestPath,
-            contents: String(specVal[0]),
-            mode: Math.trunc(Number(specVal[1])),
-          });
-        } else if (typeof specVal === "object" && specVal !== null && "contents" in specVal) {
-          const entry: Record<string, unknown> = {
-            path: guestPath,
-            contents: String(specVal.contents),
-          };
-          if (specVal.mode !== undefined) {
-            entry.mode = Math.trunc(specVal.mode);
-          }
-          fileList.push(entry);
-        } else {
-          fileList.push({ path: guestPath, contents: String(specVal) });
-        }
-      }
-    }
-
-    const zone = opts.locality?.zone ?? opts.zone;
-    const rack = opts.locality?.rack ?? opts.rack;
-    const dc = opts.locality?.dc ?? opts.dc;
-    const clockSkewMs = opts.clock?.skewMs ?? opts.clockSkewMs ?? 0;
-    const clockDriftPpm = opts.clock?.driftPpm ?? opts.clockDriftPpm ?? 0;
-
-    const displayEnabled = typeof opts.display === "object" ? true : Boolean(opts.display ?? false);
-    const displayWidth =
-      typeof opts.display === "object"
-        ? (opts.display.width ?? opts.displayWidth)
-        : opts.displayWidth;
-    const displayHeight =
-      typeof opts.display === "object"
-        ? (opts.display.height ?? opts.displayHeight)
-        : opts.displayHeight;
-
-    const diskMib =
-      typeof opts.disk === "number"
-        ? opts.disk
-        : typeof opts.disk === "object"
-          ? (opts.disk.sizeMib ?? opts.diskMib)
-          : opts.diskMib;
-    const diskImage =
-      typeof opts.disk === "object" ? (opts.disk.image ?? opts.diskImage) : opts.diskImage;
-    const diskMount =
-      typeof opts.disk === "object" ? (opts.disk.mount ?? opts.diskMount) : opts.diskMount;
-
-    const node: Record<string, unknown> = {
-      name,
-      role: opts.role ?? "service",
-      command: cmd,
-      env: envList,
-      clock_skew_ms: Math.trunc(clockSkewMs),
-      clock_drift_ppm: Math.trunc(clockDriftPpm),
-      files: fileList,
-    };
-    if (opts.ip !== undefined) node.ip = opts.ip;
-    if (zone !== undefined) node.zone = zone;
-    if (rack !== undefined) node.rack = rack;
-    if (dc !== undefined) node.dc = dc;
-    if (opts.root !== undefined) node.root = this.hostPath(opts.root);
-    if (opts.rootHash !== undefined) node.root_hash = String(opts.rootHash);
-    if (opts.image !== undefined) {
-      node.image = normalizeOciImageRef(opts.image, this.grpc.isLocalTarget);
-    }
-    if (opts.build !== undefined) {
-      node.build = normalizeBuildSpec(opts.build, this.grpc.isLocalTarget);
-    }
-    if (opts.packages !== undefined) node.packages = [...opts.packages];
-    if (opts.entrypoint !== undefined) {
-      node.entrypoint =
-        typeof opts.entrypoint === "string"
-          ? splitShellWords(opts.entrypoint)
-          : [...opts.entrypoint];
-    }
-    if (opts.cwd !== undefined) node.cwd = opts.cwd;
-    if (opts.uid !== undefined) node.uid = Math.trunc(opts.uid);
-    if (opts.gid !== undefined) node.gid = Math.trunc(opts.gid);
-    if (opts.memMib !== undefined) node.mem_mib = Math.trunc(opts.memMib);
-    if (opts.cores !== undefined) node.cores = Math.trunc(opts.cores);
-    if (displayEnabled) node.display = true;
-    if (displayWidth !== undefined) node.display_width = Math.trunc(displayWidth);
-    if (displayHeight !== undefined) node.display_height = Math.trunc(displayHeight);
-    if (diskMib !== undefined) node.disk_mib = Math.trunc(diskMib);
-    if (diskImage !== undefined) node.disk_image = this.hostPath(diskImage);
-    if (opts.mounts !== undefined) node.mounts = this.sourceMounts(opts.mounts);
-    if (diskMount !== undefined) node.disk_mount = diskMount;
-    if (opts.nestedKvm) node.nested_kvm = true;
-    if (opts.aliases && opts.aliases.length > 0) node.aliases = [...opts.aliases];
-    if (opts.extraHosts) {
-      node.extra_hosts = Array.isArray(opts.extraHosts)
-        ? [...opts.extraHosts]
-        : Object.entries(opts.extraHosts).map(([h, ip]) => `${h}:${ip}`);
-    }
-    if (opts.ebpf !== undefined) {
-      const specs = normalizeEbpfSpecs(opts.ebpf);
-      if (specs.length > 0) node.ebpf = specs;
-    }
-
+    const node = this.patchNodeSpec(
+      {
+        name,
+        role: "service",
+        command: [],
+        env: [],
+        clock_skew_ms: 0,
+        clock_drift_ppm: 0,
+        files: [],
+      },
+      { ...opts, command },
+    );
     this.nodesList.push(node);
     return new NodeHandle(this as unknown as Cluster<TName>, name);
   }
@@ -1535,11 +1109,20 @@ export class Cluster<TNodeName extends string = string> {
     if (this.started) {
       throw new ClusterError("cannot configureNode() after cluster.start()");
     }
-    const target = this.nodesList.find((n) => n.name === name);
-    if (!target) {
+    const index = this.nodesList.findIndex((n) => n.name === name);
+    if (index < 0) {
       throw new ClusterError(`unknown node ${JSON.stringify(name)}`);
     }
-    const mounts = patch.mounts === undefined ? undefined : this.sourceMounts(patch.mounts);
+    this.nodesList[index] = this.patchNodeSpec(this.nodesList[index]!, patch);
+    return new NodeHandle(this as unknown as Cluster<TName>, name);
+  }
+
+  /** @internal Build a new spec so a rejected override leaves the original intact. */
+  patchNodeSpec(
+    original: Record<string, unknown>,
+    patch: NodeOptions & { command?: string | readonly string[] | null },
+  ): Record<string, unknown> {
+    const target = { ...original };
     if (patch.command !== undefined) {
       target.command =
         patch.command === null
@@ -1547,6 +1130,23 @@ export class Cluster<TNodeName extends string = string> {
           : typeof patch.command === "string"
             ? ["/bin/sh", "-c", patch.command]
             : [...patch.command];
+    }
+    if (patch.entrypoint !== undefined) {
+      target.entrypoint =
+        typeof patch.entrypoint === "string"
+          ? splitShellWords(patch.entrypoint)
+          : [...patch.entrypoint];
+    }
+    if (patch.cwd !== undefined) target.cwd = patch.cwd;
+    if (patch.uid !== undefined) target.uid = Math.trunc(patch.uid);
+    if (patch.gid !== undefined) target.gid = Math.trunc(patch.gid);
+    if (patch.rootHash !== undefined) target.root_hash = patch.rootHash;
+    if (patch.packages !== undefined) target.packages = [...patch.packages];
+    if (patch.aliases !== undefined) target.aliases = [...patch.aliases];
+    if (patch.extraHosts !== undefined) {
+      target.extra_hosts = Array.isArray(patch.extraHosts)
+        ? [...patch.extraHosts]
+        : Object.entries(patch.extraHosts).map(([h, ip]) => `${h}:${ip}`);
     }
     if (patch.role !== undefined) target.role = patch.role;
     if (patch.ip !== undefined) target.ip = patch.ip;
@@ -1562,25 +1162,20 @@ export class Cluster<TNodeName extends string = string> {
     const drift = patch.clock?.driftPpm ?? patch.clockDriftPpm;
     if (skew !== undefined) target.clock_skew_ms = Math.trunc(skew);
     if (drift !== undefined) target.clock_drift_ppm = Math.trunc(drift);
-    if (patch.display !== undefined) {
-      if (typeof patch.display === "boolean") {
-        target.display = patch.display;
-        if (!patch.display) {
-          delete target.display_width;
-          delete target.display_height;
-        }
-      } else {
-        target.display = true;
-        if (patch.display.width !== undefined) {
-          target.display_width = Math.trunc(patch.display.width);
-        }
-        if (patch.display.height !== undefined) {
-          target.display_height = Math.trunc(patch.display.height);
-        }
+    if (typeof patch.display === "boolean") {
+      target.display = patch.display;
+      if (!patch.display) {
+        delete target.display_width;
+        delete target.display_height;
       }
+    } else if (patch.display) {
+      target.display = true;
     }
-    if (patch.displayWidth !== undefined) target.display_width = Math.trunc(patch.displayWidth);
-    if (patch.displayHeight !== undefined) target.display_height = Math.trunc(patch.displayHeight);
+    const display = typeof patch.display === "object" ? patch.display : undefined;
+    const width = display?.width ?? patch.displayWidth;
+    const height = display?.height ?? patch.displayHeight;
+    if (width !== undefined) target.display_width = Math.trunc(width);
+    if (height !== undefined) target.display_height = Math.trunc(height);
     const diskMib =
       typeof patch.disk === "number"
         ? patch.disk
@@ -1593,7 +1188,7 @@ export class Cluster<TNodeName extends string = string> {
       typeof patch.disk === "object" ? (patch.disk.mount ?? patch.diskMount) : patch.diskMount;
     if (diskMib !== undefined) target.disk_mib = Math.trunc(diskMib);
     if (diskImage !== undefined) target.disk_image = this.hostPath(diskImage);
-    if (mounts !== undefined) target.mounts = mounts;
+    if (patch.mounts !== undefined) target.mounts = this.sourceMounts(patch.mounts);
     if (diskMount !== undefined) target.disk_mount = diskMount;
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
     if (patch.ebpf !== undefined) {
@@ -1608,27 +1203,20 @@ export class Cluster<TNodeName extends string = string> {
       target.build = normalizeBuildSpec(patch.build, this.grpc.isLocalTarget);
     }
     if (patch.env !== undefined) {
-      const merged = new Map<string, string>();
       const existing = Array.isArray(target.env) ? (target.env as string[]) : [];
-      for (const item of existing) {
+      const extra = Array.isArray(patch.env)
+        ? (patch.env as string[])
+        : Object.entries(patch.env).map(([k, v]) => `${k}=${v}`);
+      const merged = new Map<string, string>();
+      for (const item of [...existing, ...extra]) {
         const eq = item.indexOf("=");
-        if (eq >= 0) merged.set(item.slice(0, eq), item.slice(eq + 1));
+        merged.set(eq < 0 ? item : item.slice(0, eq), item);
       }
-      if (Array.isArray(patch.env)) {
-        for (const item of patch.env) {
-          const eq = item.indexOf("=");
-          if (eq >= 0) merged.set(item.slice(0, eq), item.slice(eq + 1));
-        }
-      } else {
-        for (const [k, v] of Object.entries(patch.env)) {
-          merged.set(k, v);
-        }
-      }
-      target.env = Array.from(merged.entries()).map(([k, v]) => `${k}=${v}`);
+      target.env = [...merged.values()];
     }
     if (patch.files !== undefined) {
       const existing = Array.isArray(target.files)
-        ? (target.files as Array<Record<string, unknown>>)
+        ? [...(target.files as Array<Record<string, unknown>>)]
         : [];
       for (const [guestPath, specVal] of Object.entries(patch.files)) {
         const idx = existing.findIndex((e) => e.path === guestPath);
@@ -1646,7 +1234,7 @@ export class Cluster<TNodeName extends string = string> {
       }
       target.files = existing;
     }
-    return new NodeHandle(this as unknown as Cluster<TName>, name);
+    return target;
   }
 
   /** Serializes this simulation's declarative configuration into a `ClusterSpecFile` object. */
@@ -2198,189 +1786,6 @@ export class Cluster<TNodeName extends string = string> {
     return this.grpc.invokeJson<ClusterAdvanceResult>("Advance", req);
   }
 
-  async waitSignal(
-    name?: string,
-    opts: {
-      names?: readonly string[];
-      node?: TNodeName;
-      nodes?: readonly TNodeName[];
-      barrier?: boolean;
-      timeout?: Duration | null;
-      timeoutMs?: number | null;
-      fromStart?: boolean;
-      wallTimeout?: Duration | null;
-      wallTimeoutMs?: number | null;
-      detectDeadlock?: boolean;
-      check?: boolean;
-    } = {},
-  ): Promise<SignalEvent | null> {
-    const req: Record<string, unknown> = {
-      from_start: Boolean(opts.fromStart ?? false),
-      detect_deadlock: Boolean(opts.detectDeadlock ?? true),
-    };
-    if (name !== undefined) req.name = name;
-    if (opts.names !== undefined) req.names = [...opts.names];
-    if (opts.node !== undefined) req.node = opts.node;
-    if (opts.nodes !== undefined) req.nodes = [...opts.nodes];
-    if (opts.barrier !== undefined) req.barrier = Boolean(opts.barrier);
-    const timeoutMs =
-      opts.timeout !== undefined
-        ? opts.timeout === null
-          ? null
-          : durationToMs(opts.timeout)
-        : opts.timeoutMs === undefined
-          ? 10_000
-          : opts.timeoutMs;
-    if (timeoutMs !== null) req.timeout_ms = Math.trunc(timeoutMs);
-    const wallMs =
-      opts.wallTimeout !== undefined
-        ? opts.wallTimeout === null
-          ? null
-          : durationToMs(opts.wallTimeout)
-        : opts.wallTimeoutMs;
-    if (wallMs !== undefined && wallMs !== null) {
-      req.wall_timeout_ms = Math.trunc(wallMs);
-    }
-
-    const res = await this.grpc.invokeJson<Record<string, unknown>>("WaitSignal", req);
-    if (res.matched && res.signal) {
-      return SignalEvent.fromWire(res.signal as Record<string, unknown>);
-    }
-    const check = opts.check ?? true;
-    if (check) {
-      if (res.deadlock) {
-        throw new DeadlockError(res.deadlock as Record<string, unknown>);
-      }
-      const wanted = opts.names ? [...opts.names] : name ? [name] : ["*"];
-      const atMs = Number(res.cluster_ns ?? 0) / 1_000_000;
-      const extras: string[] = [];
-      const bars = (res.waiting_barriers as Array<Record<string, unknown>>) ?? [];
-      if (bars.length > 0) {
-        extras.push(`parked barriers: ${bars.map((b) => `${b.node}:${b.name}`).join(", ")}`);
-      }
-      const unconsumed = (res.unconsumed_signals as Array<Record<string, unknown>>) ?? [];
-      if (unconsumed.length > 0) {
-        extras.push(
-          `unconsumed signals: ${unconsumed
-            .map((s) => `${s.node}:${s.barrier ? "barrier" : "signal"}:${s.name}`)
-            .join(", ")}`,
-        );
-      }
-      const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
-      throw new ClusterError(
-        `timed out waiting for signal ${JSON.stringify(wanted)} at ${atMs.toFixed(1)}ms${suffix}`,
-      );
-    }
-    return null;
-  }
-
-  async waitProbe(
-    name?: string,
-    opts: {
-      names?: readonly string[];
-      node?: TNodeName;
-      nodes?: readonly TNodeName[];
-      minHits?: number;
-      timeout?: Duration | null;
-      timeoutMs?: number | null;
-      fromStart?: boolean;
-      wallTimeout?: Duration | null;
-      wallTimeoutMs?: number | null;
-      detectDeadlock?: boolean;
-      check?: boolean;
-    } = {},
-  ): Promise<ProbeEvent | null> {
-    const req: Record<string, unknown> = {
-      from_start: Boolean(opts.fromStart ?? false),
-      detect_deadlock: Boolean(opts.detectDeadlock ?? true),
-    };
-    if (name !== undefined) req.name = name;
-    if (opts.names !== undefined) req.names = [...opts.names];
-    if (opts.node !== undefined) req.node = opts.node;
-    if (opts.nodes !== undefined) req.nodes = [...opts.nodes];
-    if (opts.minHits !== undefined) req.min_hits = Math.trunc(opts.minHits);
-    const timeoutMs =
-      opts.timeout !== undefined
-        ? opts.timeout === null
-          ? null
-          : durationToMs(opts.timeout)
-        : opts.timeoutMs === undefined
-          ? 10_000
-          : opts.timeoutMs;
-    if (timeoutMs !== null) req.timeout_ms = Math.trunc(timeoutMs);
-    const wallMs =
-      opts.wallTimeout !== undefined
-        ? opts.wallTimeout === null
-          ? null
-          : durationToMs(opts.wallTimeout)
-        : opts.wallTimeoutMs;
-    if (wallMs !== undefined && wallMs !== null) {
-      req.wall_timeout_ms = Math.trunc(wallMs);
-    }
-
-    const res = await this.grpc.invokeJson<Record<string, unknown>>("WaitProbe", req);
-    if (res.matched && res.probe) {
-      return ProbeEvent.fromWire(res.probe as Record<string, unknown>);
-    }
-    const check = opts.check ?? true;
-    if (check) {
-      if (res.deadlock) {
-        throw new DeadlockError(res.deadlock as Record<string, unknown>);
-      }
-      const wanted = opts.names ? [...opts.names] : name ? [name] : [];
-      const atMs = Number(res.cluster_ns ?? 0) / 1_000_000;
-      const bars = (res.waiting_barriers as Array<Record<string, unknown>>) ?? [];
-      const suffix =
-        bars.length > 0
-          ? ` (parked barriers: ${bars.map((b) => `${b.node}:${b.name}`).join(", ")})`
-          : "";
-      throw new ClusterError(
-        `timed out waiting for probe ${JSON.stringify(wanted)} at ${atMs.toFixed(1)}ms${suffix}`,
-      );
-    }
-    return null;
-  }
-
-  async release(
-    name: string,
-    body?: unknown,
-    opts: { node?: TNodeName; status?: number } = {},
-  ): Promise<ReleaseResult> {
-    let rawBody: Buffer;
-    let contentType: string;
-    if (body === undefined || body === null) {
-      rawBody = Buffer.alloc(0);
-      contentType = "application/x-falsim-empty";
-    } else if (Buffer.isBuffer(body)) {
-      rawBody = body;
-      contentType = "application/octet-stream";
-    } else if (body instanceof Uint8Array) {
-      rawBody = Buffer.from(body);
-      contentType = "application/octet-stream";
-    } else if (typeof body === "string") {
-      rawBody = Buffer.from(body, "utf8");
-      contentType = "text/plain; charset=utf-8";
-    } else {
-      rawBody = Buffer.from(JSON.stringify(body), "utf8");
-      contentType = "application/json";
-    }
-
-    const req: Record<string, unknown> = {
-      name,
-      status: Math.trunc(opts.status ?? 200),
-      content_type: contentType,
-      body: rawBody,
-    };
-    if (opts.node !== undefined) req.node = opts.node;
-
-    const resp = await this.grpc.invoke<Record<string, unknown>>("Release", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-      released: Number(resp.released ?? 0),
-    };
-  }
-
   async signals(opts: { since?: number | bigint | string } = {}): Promise<SignalEvent[]> {
     const sinceWire =
       typeof opts.since === "bigint"
@@ -2434,67 +1839,6 @@ export class Cluster<TNodeName extends string = string> {
       throw new DeadlockError(res.deadlock as Record<string, unknown>);
     }
     return res;
-  }
-
-  async partition(
-    a: Iterable<TNodeName>,
-    b: Iterable<TNodeName> | null = null,
-    opts: { symmetric?: boolean } = {},
-  ): Promise<PartitionResult> {
-    const req: Record<string, unknown> = {
-      a: Array.from(a),
-      has_b: b !== null,
-      symmetric: Boolean(opts.symmetric ?? true),
-    };
-    if (b !== null) req.b = Array.from(b);
-    const resp = await this.grpc.invoke<Record<string, unknown>>("Partition", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-      blocked_links: Number(resp.blocked_links ?? 0),
-    };
-  }
-
-  async heal(
-    a: Iterable<TNodeName> | null = null,
-    b: Iterable<TNodeName> | null = null,
-  ): Promise<ClusterTimeResult> {
-    const req: Record<string, unknown> = {
-      has_a: a !== null,
-      has_b: b !== null,
-    };
-    if (a !== null) req.a = Array.from(a);
-    if (b !== null) req.b = Array.from(b);
-    const resp = await this.grpc.invoke<Record<string, unknown>>("Heal", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-    };
-  }
-
-  async setLink(
-    src: TNodeName,
-    dst: TNodeName,
-    opts: LinkOptions = {},
-  ): Promise<ClusterTimeResult> {
-    const req: Record<string, unknown> = {
-      from: src,
-      to: dst,
-      bidirectional: Boolean(opts.bidirectional ?? true),
-    };
-    if (opts.latency !== undefined) req.latency_us = durationToUs(opts.latency);
-    else if (opts.latencyUs !== undefined) req.latency_us = Math.trunc(opts.latencyUs);
-    else if (opts.latencyMs !== undefined) req.latency_ms = Math.trunc(opts.latencyMs);
-    if (opts.jitter !== undefined) req.jitter_us = durationToUs(opts.jitter);
-    else if (opts.jitterUs !== undefined) req.jitter_us = Math.trunc(opts.jitterUs);
-    else if (opts.jitterMs !== undefined) req.jitter_ms = Math.trunc(opts.jitterMs);
-    if (opts.dropPpm !== undefined) req.drop_ppm = Math.trunc(opts.dropPpm);
-    if (opts.duplicatePpm !== undefined) req.duplicate_ppm = Math.trunc(opts.duplicatePpm);
-    const resp = await this.grpc.invoke<Record<string, unknown>>("SetLink", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-    };
   }
 
   async crash(node: TNodeName): Promise<BootCountResult> {
@@ -2591,82 +1935,6 @@ export class Cluster<TNodeName extends string = string> {
       cluster_ns: Number(resp.cluster_ns ?? 0),
       cluster_step: Number(resp.cluster_step ?? 0),
       until_ns: Number(resp.until_ns ?? 0),
-    };
-  }
-
-  async clogLink(
-    src: TNodeName,
-    dst: TNodeName,
-    opts: {
-      durationMs?: number;
-      durationUs?: number;
-      durationNs?: number;
-      bidirectional?: boolean;
-    } = {},
-  ): Promise<UntilResult> {
-    const req: Record<string, unknown> = {
-      from: src,
-      to: dst,
-      bidirectional: Boolean(opts.bidirectional ?? true),
-    };
-    if (opts.durationMs !== undefined) req.duration_ms = Math.trunc(opts.durationMs);
-    if (opts.durationUs !== undefined) req.duration_us = Math.trunc(opts.durationUs);
-    if (opts.durationNs !== undefined) req.duration_ns = Math.trunc(opts.durationNs);
-    const resp = await this.grpc.invoke<Record<string, unknown>>("ClogLink", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-      until_ns: Number(resp.until_ns ?? 0),
-    };
-  }
-
-  async unclogLink(
-    src: TNodeName,
-    dst: TNodeName,
-    opts: { bidirectional?: boolean } = {},
-  ): Promise<ClusterTimeResult> {
-    const resp = await this.grpc.invoke<Record<string, unknown>>("UnclogLink", {
-      from: src,
-      to: dst,
-      bidirectional: Boolean(opts.bidirectional ?? true),
-    });
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-    };
-  }
-
-  async clogNode(
-    node: TNodeName,
-    opts: {
-      durationMs?: number;
-      durationUs?: number;
-      durationNs?: number;
-      mode?: string;
-    } = {},
-  ): Promise<UntilResult> {
-    const req: Record<string, unknown> = {
-      node,
-      mode: opts.mode ?? "all",
-    };
-    if (opts.durationMs !== undefined) req.duration_ms = Math.trunc(opts.durationMs);
-    if (opts.durationUs !== undefined) req.duration_us = Math.trunc(opts.durationUs);
-    if (opts.durationNs !== undefined) req.duration_ns = Math.trunc(opts.durationNs);
-    const resp = await this.grpc.invoke<Record<string, unknown>>("ClogNode", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
-      until_ns: Number(resp.until_ns ?? 0),
-    };
-  }
-
-  async unclog(node?: TNodeName): Promise<ClusterTimeResult> {
-    const req: Record<string, unknown> = {};
-    if (node !== undefined) req.node = node;
-    const resp = await this.grpc.invoke<Record<string, unknown>>("Unclog", req);
-    return {
-      cluster_ns: Number(resp.cluster_ns ?? 0),
-      cluster_step: Number(resp.cluster_step ?? 0),
     };
   }
 
@@ -2778,14 +2046,6 @@ export class Cluster<TNodeName extends string = string> {
       out.push(String(n.name) as TNodeName);
     }
     return out;
-  }
-
-  async partitionZone(zone: string, opts: { symmetric?: boolean } = {}): Promise<PartitionResult> {
-    const members = await this.nodesIn({ zone });
-    if (members.length === 0) {
-      throw new ClusterError(`no nodes in zone ${JSON.stringify(zone)}`);
-    }
-    return this.partition(members, null, opts);
   }
 
   async crashZone(zone: string): Promise<BootCountResult[]> {
@@ -3506,112 +2766,6 @@ export class Cluster<TNodeName extends string = string> {
     c.finished = false;
     c.result = null;
     return c;
-  }
-
-  static async fanOut<TItem, TResult, TName extends string = string>(
-    snapshotPath: PathInput | TreeSnapshot,
-    items: readonly TItem[],
-    workerFn: (cluster: Cluster<TName>, item: TItem) => Promise<TResult>,
-    opts: {
-      entryPoint?: PathInput;
-      maxWorkers?: number;
-      namePrefix?: string;
-      keyframes?: boolean;
-      echo?: boolean;
-      clock?: string;
-      cpu?: string;
-      falsimBin?: string;
-      target?: string;
-    } = {},
-  ): Promise<Array<[TItem, TResult]>> {
-    if (opts.maxWorkers !== undefined) {
-      if (!Number.isInteger(opts.maxWorkers) || opts.maxWorkers < 1) {
-        throw new RangeError(
-          `Cluster.fanOut maxWorkers must be a positive integer (got ${String(opts.maxWorkers)})`,
-        );
-      }
-    }
-    if (items.length === 0) {
-      return [];
-    }
-    const workers = opts.maxWorkers ?? Math.max(1, Math.min(items.length, os.cpus().length || 1));
-    const effectiveTarget = opts.target ?? process.env.FALSIM_GRPC_TARGET;
-    let useDedicated = true;
-    if (effectiveTarget) {
-      if (workers > 1 && items.length > 1) {
-        throw new RangeError(
-          "Cluster.fanOut with maxWorkers > 1 cannot share a single remote gRPC server (FALSIM_GRPC_TARGET); set maxWorkers=1 or unset FALSIM_GRPC_TARGET to spawn parallel local servers",
-        );
-      }
-      useDedicated = false;
-    }
-
-    const prefix = opts.namePrefix ?? "branch";
-    const results: Array<[TItem, TResult]> = new Array(items.length);
-    let nextIdx = 0;
-    let failed = false;
-    let firstErr: unknown = null;
-
-    const runWorker = async () => {
-      while (!failed) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        if (idx >= items.length) return;
-        const item = items[idx];
-        let c: Cluster<TName>;
-        try {
-          c = await Cluster.fromSnapshot<TName>(snapshotPath, {
-            entryPoint: opts.entryPoint,
-            name: `${prefix}-${String(item)}`,
-            keyframes: opts.keyframes,
-            echo: opts.echo,
-            clock: opts.clock,
-            cpu: opts.cpu,
-            falsimBin: opts.falsimBin,
-            target: effectiveTarget,
-            dedicated: useDedicated,
-          });
-        } catch (err) {
-          if (!failed) {
-            failed = true;
-            firstErr = err;
-          }
-          return;
-        }
-        try {
-          const out = await workerFn(c, item);
-          if (c.isStarted && !c.isFinished) {
-            await c.finish();
-          }
-          results[idx] = [item, out];
-        } catch (err) {
-          if (c.isStarted && !c.isFinished) {
-            try {
-              await c.finish({
-                verdict: "failed",
-                reason: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
-              });
-            } catch {
-              // Ignore finish error during failure teardown.
-            }
-          }
-          if (!failed) {
-            failed = true;
-            firstErr = err;
-          }
-          return;
-        } finally {
-          await c.close();
-        }
-      }
-    };
-
-    const pool = Array.from({ length: Math.min(workers, items.length) }, () => runWorker());
-    await Promise.all(pool);
-    if (failed) {
-      throw firstErr;
-    }
-    return results;
   }
 
   async restore(snapshot: string | SnapshotHandle<TNodeName>): Promise<SnapshotResult> {

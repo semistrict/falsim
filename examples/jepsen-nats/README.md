@@ -20,11 +20,9 @@ standard Clojure protocols:
 - `jepsen.db/Process` & `Pause` → Falsim's hypervisor `crash`/`restart` and `pause`/`resume`
 - `falsim/clock-package` → Falsim's hypervisor `step_clock` / `set_clock_drift`
 
-Every Jepsen nemesis action sends a JSON request to Falsim's partition-immune
-`POST http://falsim/barrier/jepsen-fault` endpoint, the host driver executes the
-exact hypervisor fault, and releases the barrier. Because Jepsen's control JVM
-itself runs inside a Falsim, **every Jepsen counterexample replays bit-for-bit**
-via `falsim cluster replay`.
+The Jepsen JVM sends faults directly to `http://falsim/sim/` and reports
+the operations and disk statistics with the test result. The switch stays
+reachable during a partition. Replay includes each fault and response.
 
 ## 1. Run the Scenarios
 

@@ -11,6 +11,7 @@ catalog:
   "@types/node": ^22.15.0
   fast-check: ^4.1.0
   playwright-core: ^1.52.0
+  pure-rand: ^8.4.2
   typescript: ^5.8.3
   vite-plus: 1.9.0
   yaml: ^2.7.0

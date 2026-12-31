@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import type { NodeHandle } from "falsim";
+import type { Cluster } from "falsim";
 import type { ServiceName } from "./compose.yaml";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -81,19 +81,14 @@ export function flagFloat(
 }
 
 export async function runScrollBranch(
-  server: NodeHandle<ServiceName>,
-  client: NodeHandle<ServiceName>,
+  sim: Cluster<ServiceName>,
+  cluster: string,
+  steps: Record<string, number>,
   opts: {
     mode: string;
-    maxScrollY: number;
     branchDir: string;
     frames: number;
     fps: number;
-    deltaY: number;
-    cursorX: number;
-    cursorY: number;
-    preFrames: number;
-    postFrames: number;
     latencyMs: number;
     jitterUs: number;
     panelScale: number;
@@ -103,37 +98,19 @@ export async function runScrollBranch(
   const t0 = performance.now();
   fs.mkdirSync(opts.branchDir, { recursive: true });
 
-  const relDispatch = await client.release("dispatch", {
-    mode: opts.mode,
-    frames: opts.frames,
-    fps: opts.fps,
-    delta_y: opts.deltaY,
-    cursor_x: opts.cursorX,
-    cursor_y: opts.cursorY,
-    pre_frames: opts.preFrames,
-    post_frames: opts.postFrames,
-    max_scroll_y: opts.maxScrollY,
-  });
-  requireCond(relDispatch.released === 1, `${opts.mode}: dispatch release missed client`);
-
-  const clientDone = await client.waitBarrier("client_done", { timeout: "240s" });
-  requireCond(clientDone !== null, `${opts.mode}: timed out waiting for client_done`);
-  const clientInfo = clientDone!.json<{
-    tar: string;
-    offsets: unknown;
-    sync: Record<string, unknown>;
-  }>();
-
-  await client.fs.copyToHost(clientInfo.tar, path.join(opts.branchDir, "client_frames.tar"));
-
-  const relRefs = await server.release("render_refs", { offsets: clientInfo.offsets });
-  requireCond(relRefs.released === 1, `${opts.mode}: render_refs release missed server`);
-
-  const refsDone = await server.waitBarrier("refs_done", { timeout: "240s" });
-  requireCond(refsDone !== null, `${opts.mode}: timed out waiting for refs_done`);
-  const serverInfo = refsDone!.json<{ tar: string }>();
-
-  await server.fs.copyToHost(serverInfo.tar, path.join(opts.branchDir, "server_frames.tar"));
+  const sync = JSON.parse(
+    await sim.cat("client", "/tmp/client_out/sync.json", { cluster, step: steps.client }),
+  );
+  const serverInfo = JSON.parse(
+    await sim.cat("server", "/tmp/server_info.json", { cluster, step: steps.server }),
+  );
+  for (const node of ["client", "server"] as const) {
+    const file = `${node}_frames.tar`;
+    await sim.catToFile(node, `/tmp/${file}`, path.join(opts.branchDir, file), {
+      cluster,
+      step: steps[node],
+    });
+  }
 
   const metaJsonPath = path.join(opts.branchDir, "analyze_meta.json");
   fs.writeFileSync(
@@ -146,7 +123,7 @@ export async function runScrollBranch(
       jitter_us: opts.jitterUs,
       panel_scale: opts.panelScale,
       write_video: opts.writeVideo,
-      sync_info: clientInfo.sync,
+      sync_info: sync,
       server_info: serverInfo,
     }),
     "utf8",

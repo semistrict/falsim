@@ -1,16 +1,12 @@
 #!/bin/sh
 set -eu
 if [ ! -f /data/durable.txt ]; then
-  echo "BOOT1: writing durable + volatile"
   printf 'HELLO_DURABLE\n' > /data/durable.txt
   sync
   printf 'SHOULD_BE_LOST\n' > /data/volatile.txt
-  wget -qO- "http://falsim/signal/written" >/dev/null 2>&1 || true
-  sleep 30
+  echo written > /tmp/state
 else
-  durable=$(cat /data/durable.txt 2>/dev/null || echo MISSING)
-  volatile=$(cat /data/volatile.txt 2>/dev/null || echo LOST)
-  echo "BOOT2: durable=$durable"
-  echo "BOOT2: volatile=$volatile"
-  wget -qO- "http://falsim/signal/recovered?durable=${durable}&volatile=${volatile}" >/dev/null 2>&1 || true
+  [ "$(cat /data/durable.txt)" = HELLO_DURABLE ]
+  echo recovered > /tmp/state
 fi
+while true; do /falsim/tools/bin/nc -l -p 7000 -e /bin/sh -c 'cat /tmp/state'; done

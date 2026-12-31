@@ -106,12 +106,8 @@ fi
   $CDP_ARGS \
   "${UMAMI_URL}/login" >/tmp/chrome.log 2>&1 &
 CHROME_PID=$!
-python3 -c 'import urllib.request; urllib.request.urlopen("http://falsim/signal/chrome_launched")'
-
-# Block on `http://falsim/barrier/done` until the host finishes sending HID input.
-python3 -c 'import urllib.request; urllib.request.urlopen("http://falsim/barrier/done")'
+python3 /build/login.py
 
 grep -E "Adding Falsim Paravirtual|libinput" /tmp/labwc.log || true
 
 kill "$CHROME_PID" "$LABWC_PID" "$SEATD_PID" $CDP_PROXY_PID 2>/dev/null || true
-python3 -c 'import urllib.request; urllib.request.urlopen("http://falsim/signal/hid_done")'

@@ -4,10 +4,9 @@
  */
 
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Cluster, type Duration, type NodeHandle } from "falsim";
+import { Cluster, type Duration } from "falsim";
 
 const GUEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(GUEST_DIR, "..", "..");
@@ -36,17 +35,6 @@ export const FDB_5_ROLES: readonly FdbNodeSpec[] = [
   { name: "fdb5", ip: "10.0.0.5", zone: "az-5", cls: "storage" },
 ];
 
-export function fdbGuestFiles(clientScript: string): Record<string, string> {
-  const files: Record<string, string> = {
-    "/build/run_fdb.sh": fs.readFileSync(path.join(GUEST_DIR, "run_fdb.sh"), "utf8"),
-    [`/build/${clientScript}`]: fs.readFileSync(path.join(GUEST_DIR, clientScript), "utf8"),
-  };
-  for (const name of ["__init__.py", "cov.py", "guest.py", "types.py"]) {
-    files[`/build/falsim__${name}`] = fs.readFileSync(path.join(PY_SDK_DIR, name), "utf8");
-  }
-  return files;
-}
-
 export async function maybeReplay(sim: Cluster<string>, verifyReplay: boolean) {
   if (!verifyReplay) return null;
   const rep = await sim.replay({ machine: "none" });
@@ -64,8 +52,7 @@ export function createFdbCluster(opts: {
   nodes: readonly FdbNodeSpec[];
   maxVirtual?: Duration;
   sharedArgs?: readonly string[];
-}): { sim: Cluster<string>; client: NodeHandle<string> } {
-  const files = fdbGuestFiles(opts.clientScript);
+}): Cluster<string> {
   const sim = new Cluster({
     name: opts.name,
     latencyMs: 1,
@@ -88,23 +75,34 @@ export function createFdbCluster(opts: {
         ...(opts.sharedArgs ?? []),
         ...(n.extraArgs ?? []),
       ],
-      { ip: n.ip, role: "service", zone: n.zone, build: GUEST_DIR, files },
+      {
+        ip: n.ip,
+        role: "service",
+        zone: n.zone,
+        build: GUEST_DIR,
+        mounts: [
+          {
+            source: path.join(GUEST_DIR, "run_fdb.sh"),
+            target: "/build/run_fdb.sh",
+            readOnly: true,
+          },
+        ],
+      },
     );
   }
-  const client = sim.addNode("client", ["python3", "-u", `/build/${opts.clientScript}`], {
+  sim.addNode("client", ["python3", "-u", `/build/${opts.clientScript}`], {
     ip: "10.0.0.10",
     role: "driver",
     memMib: 256,
     build: GUEST_DIR,
-    files,
+    mounts: [
+      {
+        source: path.join(GUEST_DIR, opts.clientScript),
+        target: `/build/${opts.clientScript}`,
+        readOnly: true,
+      },
+      { source: PY_SDK_DIR, target: "/build/falsim", readOnly: true },
+    ],
   });
-  return { sim, client };
-}
-
-export async function waitConfigured(sim: Cluster<string>): Promise<void> {
-  const cfg = await sim.waitFor.signal(undefined, {
-    names: ["configured", "configure-failed"],
-    timeout: "30s",
-  });
-  assert.equal(cfg?.name, "configured");
+  return sim;
 }

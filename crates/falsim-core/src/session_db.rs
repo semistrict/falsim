@@ -1152,6 +1152,14 @@ impl SessionDb {
         Ok(row.map(SnapshotRow::from))
     }
 
+    pub(crate) fn has_run_keyframes(&mut self, id: &str) -> Result<bool> {
+        use schema::snapshots::dsl as snaps;
+        let frames = snaps::snapshots
+            .filter(snaps::kind.eq(SNAPSHOT_KIND_KEYFRAME))
+            .filter(snaps::run_id.eq(id));
+        Ok(diesel::select(diesel::dsl::exists(frames)).get_result(&mut self.conn)?)
+    }
+
     /// Loads every `cluster_step` for recorded `kind = 'keyframe'` rows in
     /// order for `run_id` (or all unscoped keyframes when `run_id` is `None`).
     pub fn keyframe_steps(&mut self, run_id: Option<&str>) -> Result<Vec<u64>> {

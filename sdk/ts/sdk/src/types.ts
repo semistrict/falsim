@@ -473,52 +473,6 @@ export class SignalEvent {
   }
 }
 
-/** One probe hit threshold match returned by `Cluster.waitProbe`. */
-export class ProbeEvent {
-  public readonly name: string;
-  public readonly hits: number;
-  public readonly clusterNs: number;
-  public readonly clusterStep: number;
-  public readonly node: string | null;
-  public readonly nodeHits: Record<string, number>;
-
-  constructor(fields: {
-    name: string;
-    hits: number;
-    clusterNs: number;
-    clusterStep: number;
-    node?: string | null;
-    nodeHits?: Record<string, number>;
-  }) {
-    this.name = fields.name;
-    this.hits = fields.hits;
-    this.clusterNs = fields.clusterNs;
-    this.clusterStep = fields.clusterStep;
-    this.node = fields.node ?? null;
-    this.nodeHits = fields.nodeHits ?? {};
-  }
-
-  get ms(): number {
-    return this.clusterNs / 1_000_000;
-  }
-
-  static fromWire(d: Record<string, unknown>): ProbeEvent {
-    const rawHits = (d.node_hits ?? {}) as Record<string, unknown>;
-    const nodeHits: Record<string, number> = {};
-    for (const [k, v] of Object.entries(rawHits)) {
-      nodeHits[k] = Number(v);
-    }
-    return new ProbeEvent({
-      name: String(d.name ?? ""),
-      hits: Number(d.hits ?? 0),
-      clusterNs: Number(d.cluster_ns ?? 0),
-      clusterStep: Number(d.cluster_step ?? 0),
-      node: d.node !== undefined && d.node !== null ? String(d.node) : null,
-      nodeHits,
-    });
-  }
-}
-
 export interface ClusterTimeResult {
   cluster_ns: number;
   cluster_step: number;
@@ -532,16 +486,8 @@ export interface ReplaceNodeResult extends BootCountResult {
   incarnation: number;
 }
 
-export interface PartitionResult extends ClusterTimeResult {
-  blocked_links: number;
-}
-
 export interface UntilResult extends ClusterTimeResult {
   until_ns: number;
-}
-
-export interface ReleaseResult extends ClusterTimeResult {
-  released: number;
 }
 
 export interface ToggleNemesisResult extends ClusterTimeResult {

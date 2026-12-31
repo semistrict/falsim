@@ -11,7 +11,6 @@ import shlex
 import sys
 from typing import (
     Any,
-    Awaitable,
     Callable,
     Dict,
     Iterable,
@@ -19,7 +18,6 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    TypeVar,
     Union,
 )
 
@@ -45,12 +43,9 @@ from .types import (
     DeadlockError,
     DiskFaults,
     Nemesis,
-    ProbeEvent,
     SignalEvent,
 )
 
-T = TypeVar("T")
-R = TypeVar("R")
 
 _DURATION_PART_RE = re.compile(r"(\d+)([smhdwSMHDW])")
 _DURATION_UNITS = {
@@ -1272,170 +1267,6 @@ class Cluster:
         resp = await self._grpc.invoke(lambda s: s.Advance(req))
         return json.loads(resp.json)
 
-    async def wait_signal(
-        self,
-        name: Optional[str] = None,
-        *,
-        names: Optional[Sequence[str]] = None,
-        node: Optional[str] = None,
-        nodes: Optional[Sequence[str]] = None,
-        barrier: Optional[bool] = None,
-        timeout_ms: Optional[int] = 10_000,
-        from_start: bool = False,
-        wall_timeout_ms: Optional[int] = None,
-        detect_deadlock: bool = True,
-        check: bool = True,
-    ) -> Optional[SignalEvent]:
-        """Waits for a guest to hit ``http://falsim/signal/<name>`` or ``/barrier/<name>``."""
-        req = cluster_pb2.WaitSignalRequest(
-            from_start=bool(from_start),
-            detect_deadlock=bool(detect_deadlock),
-        )
-        if name is not None:
-            req.name = name
-        if names is not None:
-            req.names.extend(names)
-        if node is not None:
-            req.node = node
-        if nodes is not None:
-            req.nodes.extend(nodes)
-        if barrier is not None:
-            req.barrier = bool(barrier)
-        if timeout_ms is not None:
-            req.timeout_ms = int(timeout_ms)
-        if wall_timeout_ms is not None:
-            req.wall_timeout_ms = int(wall_timeout_ms)
-        resp = await self._grpc.invoke(lambda s: s.WaitSignal(req))
-        res = json.loads(resp.json)
-        if res.get("matched") and res.get("signal") is not None:
-            return SignalEvent.from_dict(res["signal"])
-        if check:
-            if res.get("deadlock") is not None:
-                raise DeadlockError(res["deadlock"])
-            wanted = list(names) if names is not None else ([name] if name else ["*"])
-            at_ms = int(res["cluster_ns"]) / 1_000_000.0
-            extras: List[str] = []
-            bars = res.get("waiting_barriers") or []
-            if bars:
-                extras.append(
-                    "parked barriers: "
-                    + ", ".join(f"{b['node']}:{b['name']}" for b in bars)
-                )
-            unconsumed = res.get("unconsumed_signals") or []
-            if unconsumed:
-                extras.append(
-                    "unconsumed signals: "
-                    + ", ".join(
-                        f"{s['node']}:{'barrier' if s.get('barrier') else 'signal'}:{s['name']}"
-                        for s in unconsumed
-                    )
-                )
-            suffix = f" ({'; '.join(extras)})" if extras else ""
-            raise AssertionError(
-                f"timed out waiting for signal {wanted!r} at {at_ms:.1f}ms{suffix}"
-            )
-        return None
-
-    async def wait_probe(
-        self,
-        name: Optional[str] = None,
-        *,
-        names: Optional[Sequence[str]] = None,
-        node: Optional[str] = None,
-        nodes: Optional[Sequence[str]] = None,
-        min_hits: Optional[int] = None,
-        timeout_ms: Optional[int] = 10_000,
-        from_start: bool = False,
-        wall_timeout_ms: Optional[int] = None,
-        detect_deadlock: bool = True,
-        check: bool = True,
-    ) -> Optional[ProbeEvent]:
-        """Waits for a zero-exit ``/dev/falsim-cov`` (or legacy HTTP ``/probe/``)
-        probe to reach its hit threshold and pauses on that exact slice boundary.
-
-        When ``min_hits`` is ``None`` and ``from_start`` is ``False``, waits for
-        the next hit (``current_hits + 1``); when ``from_start`` is ``True``,
-        returns immediately if the probe was already hit (``>= 1``). When
-        ``min_hits`` is given, waits until total hits across the watched nodes
-        reach at least ``min_hits``.
-        """
-        req = cluster_pb2.WaitProbeRequest(
-            from_start=bool(from_start),
-            detect_deadlock=bool(detect_deadlock),
-        )
-        if name is not None:
-            req.name = name
-        if names is not None:
-            req.names.extend(names)
-        if node is not None:
-            req.node = node
-        if nodes is not None:
-            req.nodes.extend(nodes)
-        if min_hits is not None:
-            req.min_hits = int(min_hits)
-        if timeout_ms is not None:
-            req.timeout_ms = int(timeout_ms)
-        if wall_timeout_ms is not None:
-            req.wall_timeout_ms = int(wall_timeout_ms)
-        resp = await self._grpc.invoke(lambda s: s.WaitProbe(req))
-        res = json.loads(resp.json)
-        if res.get("matched") and res.get("probe") is not None:
-            return ProbeEvent.from_dict(res["probe"])
-        if check:
-            if res.get("deadlock") is not None:
-                raise DeadlockError(res["deadlock"])
-            wanted = list(names) if names is not None else ([name] if name else [])
-            at_ms = int(res["cluster_ns"]) / 1_000_000.0
-            extras: List[str] = []
-            bars = res.get("waiting_barriers") or []
-            if bars:
-                extras.append(
-                    "parked barriers: "
-                    + ", ".join(f"{b['node']}:{b['name']}" for b in bars)
-                )
-            suffix = f" ({'; '.join(extras)})" if extras else ""
-            raise AssertionError(
-                f"timed out waiting for probe {wanted!r} at {at_ms:.1f}ms{suffix}"
-            )
-        return None
-
-    async def release(
-        self,
-        name: str,
-        body: Any = None,
-        *,
-        node: Optional[str] = None,
-        status: int = 200,
-    ) -> Dict[str, Any]:
-        """Releases guests blocked on ``http://falsim/barrier/<name>`` with ``body``."""
-        if body is None:
-            raw_body = b""
-            content_type = "application/x-falsim-empty"
-        elif isinstance(body, bytes):
-            raw_body = body
-            content_type = "application/octet-stream"
-        elif isinstance(body, str):
-            raw_body = body.encode("utf-8")
-            content_type = "text/plain; charset=utf-8"
-        else:
-            raw_body = json.dumps(body).encode("utf-8")
-            content_type = "application/json"
-
-        req = cluster_pb2.ReleaseRequest(
-            name=name,
-            status=int(status),
-            content_type=content_type,
-            body=raw_body,
-        )
-        if node is not None:
-            req.node = node
-        resp = await self._grpc.invoke(lambda s: s.Release(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-            "released": int(resp.released),
-        }
-
     async def signals(self, *, since: int = 0) -> List[SignalEvent]:
         """Returns all recorded ``http://falsim`` signals with ``seq > since``."""
         resp = await self._grpc.invoke(
@@ -1465,77 +1296,6 @@ class Cluster:
         if check and not res.get("exited") and res.get("deadlock") is not None:
             raise DeadlockError(res["deadlock"])
         return res
-
-    async def partition(
-        self,
-        a: Iterable[str],
-        b: Optional[Iterable[str]] = None,
-        *,
-        symmetric: bool = True,
-    ) -> Dict[str, Any]:
-        req = cluster_pb2.PartitionRequest(
-            a=list(a),
-            has_b=b is not None,
-            symmetric=bool(symmetric),
-        )
-        if b is not None:
-            req.b.extend(b)
-        resp = await self._grpc.invoke(lambda s: s.Partition(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-            "blocked_links": int(resp.blocked_links),
-        }
-
-    async def heal(
-        self,
-        a: Optional[Iterable[str]] = None,
-        b: Optional[Iterable[str]] = None,
-    ) -> Dict[str, Any]:
-        req = cluster_pb2.HealRequest(has_a=a is not None, has_b=b is not None)
-        if a is not None:
-            req.a.extend(a)
-        if b is not None:
-            req.b.extend(b)
-        resp = await self._grpc.invoke(lambda s: s.Heal(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-        }
-
-    async def set_link(
-        self,
-        src: str,
-        dst: str,
-        *,
-        latency_ms: Optional[int] = None,
-        latency_us: Optional[int] = None,
-        jitter_ms: Optional[int] = None,
-        jitter_us: Optional[int] = None,
-        drop_ppm: Optional[int] = None,
-        duplicate_ppm: Optional[int] = None,
-        bidirectional: bool = True,
-    ) -> Dict[str, Any]:
-        req = cluster_pb2.SetLinkRequest(
-            **{"from": src, "to": dst, "bidirectional": bool(bidirectional)}
-        )
-        if latency_ms is not None:
-            req.latency_ms = int(latency_ms)
-        if latency_us is not None:
-            req.latency_us = int(latency_us)
-        if jitter_ms is not None:
-            req.jitter_ms = int(jitter_ms)
-        if jitter_us is not None:
-            req.jitter_us = int(jitter_us)
-        if drop_ppm is not None:
-            req.drop_ppm = int(drop_ppm)
-        if duplicate_ppm is not None:
-            req.duplicate_ppm = int(duplicate_ppm)
-        resp = await self._grpc.invoke(lambda s: s.SetLink(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-        }
 
     async def crash(self, node: str) -> Dict[str, Any]:
         resp = await self._grpc.invoke(
@@ -1686,77 +1446,6 @@ class Cluster:
             "until_ns": int(resp.until_ns),
         }
 
-    async def clog_link(
-        self,
-        src: str,
-        dst: str,
-        *,
-        duration_ms: Optional[int] = None,
-        duration_us: Optional[int] = None,
-        duration_ns: Optional[int] = None,
-        bidirectional: bool = True,
-    ) -> Dict[str, Any]:
-        req = cluster_pb2.ClogLinkRequest(
-            **{"from": src, "to": dst, "bidirectional": bool(bidirectional)}
-        )
-        if duration_ms is not None:
-            req.duration_ms = int(duration_ms)
-        if duration_us is not None:
-            req.duration_us = int(duration_us)
-        if duration_ns is not None:
-            req.duration_ns = int(duration_ns)
-        resp = await self._grpc.invoke(lambda s: s.ClogLink(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-            "until_ns": int(resp.until_ns),
-        }
-
-    async def unclog_link(
-        self, src: str, dst: str, *, bidirectional: bool = True
-    ) -> Dict[str, Any]:
-        req = cluster_pb2.UnclogLinkRequest(
-            **{"from": src, "to": dst, "bidirectional": bool(bidirectional)}
-        )
-        resp = await self._grpc.invoke(lambda s: s.UnclogLink(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-        }
-
-    async def clog_node(
-        self,
-        node: str,
-        *,
-        duration_ms: Optional[int] = None,
-        duration_us: Optional[int] = None,
-        duration_ns: Optional[int] = None,
-        mode: str = "all",
-    ) -> Dict[str, Any]:
-        req = cluster_pb2.ClogNodeRequest(node=node, mode=mode)
-        if duration_ms is not None:
-            req.duration_ms = int(duration_ms)
-        if duration_us is not None:
-            req.duration_us = int(duration_us)
-        if duration_ns is not None:
-            req.duration_ns = int(duration_ns)
-        resp = await self._grpc.invoke(lambda s: s.ClogNode(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-            "until_ns": int(resp.until_ns),
-        }
-
-    async def unclog(self, node: Optional[str] = None) -> Dict[str, Any]:
-        req = cluster_pb2.OptionalNodeRequest()
-        if node is not None:
-            req.node = node
-        resp = await self._grpc.invoke(lambda s: s.Unclog(req))
-        return {
-            "cluster_ns": int(resp.cluster_ns),
-            "cluster_step": int(resp.cluster_step),
-        }
-
     async def pause(self, node: str) -> Dict[str, Any]:
         resp = await self._grpc.invoke(
             lambda s: s.Pause(cluster_pb2.NodeRequest(node=node))
@@ -1882,14 +1571,6 @@ class Cluster:
                 continue
             out.append(str(n["name"]))
         return out
-
-    async def partition_zone(
-        self, zone: str, *, symmetric: bool = True
-    ) -> Dict[str, Any]:
-        members = await self.nodes_in(zone=zone)
-        if not members:
-            raise ClusterError(f"no nodes in zone {zone!r}")
-        return await self.partition(members, None, symmetric=symmetric)
 
     async def crash_zone(self, zone: str) -> List[Dict[str, Any]]:
         members = await self.nodes_in(zone=zone)
@@ -2987,58 +2668,6 @@ class Cluster:
         c._finished = False
         c.result = None
         return c
-
-    @classmethod
-    async def fan_out(
-        cls,
-        snapshot_path: Optional[Union[str, os.PathLike[str]]],
-        items: Sequence[T],
-        worker_fn: Callable[["Cluster", T], Awaitable[R]],
-        *,
-        max_workers: Optional[int] = None,
-        name_prefix: str = "branch",
-        entry_point: Optional[Union[str, os.PathLike[str]]] = None,
-        tree_snapshot_id: Optional[str] = None,
-        keyframes: Optional[bool] = None,
-        echo: bool = False,
-        clock: Optional[str] = None,
-        cpu: Optional[str] = None,
-        falsim_bin: Optional[str] = None,
-        target: Optional[str] = None,
-    ) -> List[Tuple[T, R]]:
-        workers = max_workers or min(len(items), os.cpu_count() or 1) or 1
-        effective_target = target or os.environ.get("FALSIM_GRPC_TARGET")
-        if effective_target:
-            if workers > 1 and len(items) > 1:
-                raise ValueError(
-                    "Cluster.fan_out with max_workers > 1 cannot share a single "
-                    "remote gRPC server (FALSIM_GRPC_TARGET); set max_workers=1 "
-                    "or unset FALSIM_GRPC_TARGET to spawn parallel local servers"
-                )
-            use_dedicated = False
-        else:
-            use_dedicated = True
-        sem = asyncio.Semaphore(workers)
-
-        async def _run_one(item: T) -> Tuple[T, R]:
-            async with sem:
-                c = await cls.from_snapshot(
-                    snapshot_path,
-                    entry_point=entry_point,
-                    tree_snapshot_id=tree_snapshot_id,
-                    name=f"{name_prefix}-{item}",
-                    keyframes=keyframes,
-                    echo=echo,
-                    clock=clock,
-                    cpu=cpu,
-                    falsim_bin=falsim_bin,
-                    target=effective_target,
-                    dedicated=use_dedicated,
-                )
-                async with c:
-                    return item, await worker_fn(c, item)
-
-        return list(await asyncio.gather(*(_run_one(item) for item in items)))
 
     async def restore(self, snapshot: str) -> Dict[str, Any]:
         resp = await self._grpc.invoke(

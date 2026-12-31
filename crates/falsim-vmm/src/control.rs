@@ -4,15 +4,10 @@
 //! Exposes a zero-dependency, single-request HTTP/1.1 control plane over TCP
 //! port 80 (plus ARP and ICMP Echo) so guest workloads in any language
 //! (including non-root processes, `curl`, Python, Go, Java, Node, and browser
-//! JS) can coordinate with the host test script without touching character
-//! devices:
-//!
-//! - `GET  /meta`            → JSON metadata for the calling node & cluster peers
-//! - `POST /signal/<name>`   → emits a deterministic [`ControlSignal`] and replies `200 OK`
-//!   (`GET /signal/<name>` also accepted)
-//! - `GET  /barrier/<name>`  → emits a barrier [`ControlSignal`] and holds the HTTP
-//!   (`POST /barrier/<name>`   response open until the host invokes
-//!   also accepted)            [`FaultKind::ControlRelease`] with an optional payload
+//! JS) can read metadata, annotate traces, change simulation state through
+//! `/sim/<op>`, and fork the cluster through `/fork`. The switch parks requests
+//! that need a simulator reply and replays the recorded `ControlRelease`.
+//! Legacy recordings can also contain explicit `/barrier/<name>` requests.
 //!
 //! Because all replies and TCP state live deterministically inside
 //! [`NetSwitchState`], cluster keyframes, snapshot restores, `falsim cluster
@@ -34,7 +29,7 @@ pub const CONTROL_PORT: u16 = 80;
 pub const CONTROL_HOST: &str = "falsim";
 
 /// Reserved internal barrier prefix emitted for `http://falsim/sim/<op>`
-/// privileged guest cluster-control RPCs.
+/// guest cluster-control RPCs.
 pub const GUEST_CONTROL_BARRIER_PREFIX: &str = "__falsim_ctl:";
 
 /// Reserved internal barrier name emitted for `POST http://falsim/fork`

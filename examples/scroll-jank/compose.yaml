@@ -20,10 +20,6 @@ x-scroll-jank-volumes: &scroll-jank-volumes
   - ./guest_common.py:/build/guest_common.py:ro
   - ./server.py:/build/server.py:ro
   - ./client_runner.py:/build/client_runner.py:ro
-  - ../../sdk/python/falsim/__init__.py:/build/falsim____init__.py:ro
-  - ../../sdk/python/falsim/cov.py:/build/falsim__cov.py:ro
-  - ../../sdk/python/falsim/guest.py:/build/falsim__guest.py:ro
-  - ../../sdk/python/falsim/types.py:/build/falsim__types.py:ro
 
 services:
   server:

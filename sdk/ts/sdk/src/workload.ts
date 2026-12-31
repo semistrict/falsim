@@ -11,10 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { Cluster, ClusterOptions, ExploreOptions } from "./cluster.js";
+import type { ClusterOptions, ExploreOptions } from "./cluster.js";
 import type { Duration } from "./duration.js";
 import type { EbpfInput } from "./ebpf.js";
-import type { NodeHandle } from "./node.js";
 import { toPathString } from "./paths.js";
 import {
   BranchConfig,
@@ -22,6 +21,7 @@ import {
   Nemesis,
   type BranchConfigInput,
   type DiskFaultsConfig,
+  type ForkRunReport,
   type LinkOptions,
   type NemesisConfig,
   type NemesisInput,
@@ -76,26 +76,6 @@ export interface WorkloadCliArgs {
   scenario?: string;
 }
 
-/** Execution context passed to `workload.run(ctx)` and scenario handlers. */
-export interface WorkloadContext<TNodeName extends string = string> {
-  /** Primary simulation controller (same instance as `cluster`). */
-  sim: Cluster<TNodeName>;
-  /** Alias for `sim`. */
-  cluster: Cluster<TNodeName>;
-  /** Strongly-typed node handles keyed by node/service name. */
-  nodes: Record<TNodeName, NodeHandle<TNodeName>>;
-  /** Primary node handle (the sole node in single-node mode, or first node otherwise). */
-  node: NodeHandle<TNodeName>;
-  /** CLI arguments passed to `falsim run <workload.ts> [args...]`. */
-  args: WorkloadCliArgs;
-  /** Active scenario name, if any. */
-  scenario?: string;
-}
-
-export type WorkloadRunFn<TNodeName extends string = string> = (
-  ctx: WorkloadContext<TNodeName>,
-) => Promise<unknown> | unknown;
-
 /** Shared cluster/runtime options available on every workload definition. */
 export interface WorkloadBaseOptions {
   entryPoint?: PathInput;
@@ -136,13 +116,10 @@ export interface WorkloadBaseOptions {
   dedicated?: boolean;
   backend?: string;
   hotbedUrl?: string;
-  /**
-   * Whether the runner automatically starts the workload before invoking `run(ctx)`.
-   * Defaults to `true` whenever a topology (`node`, `nodes`, `compose`, or shorthand
-   * `image`/`build`/`command`/`root`) is declared. Set `false` to inspect or customize
-   * `cluster` before calling `await cluster.start()`.
-   */
-  autoStart?: boolean;
+  /** Optional key for the first in-guest branch snapshot. */
+  cacheKey?: string;
+  /** Analyze the completed recording. No live cluster is passed to this handler. */
+  afterRun?: (report: ForkRunReport) => void | Promise<void>;
   /** Default options for `falsim explore <workload.ts>`. */
   explore?: ExploreOptions;
 }
@@ -155,8 +132,6 @@ export interface SingleShorthandWorkload<TNodeName extends string = "main">
   nodes?: undefined;
   compose?: undefined;
   links?: undefined;
-  run?: WorkloadRunFn<TNodeName>;
-  scenarios?: Record<string, WorkloadRunFn<TNodeName>>;
 }
 
 /** Single-machine workload using an explicit `node: defineNode(...)`. */
@@ -165,8 +140,6 @@ export interface SingleNodeWorkload<TNodeName extends string = "main"> extends W
   nodes?: undefined;
   compose?: undefined;
   links?: undefined;
-  run?: WorkloadRunFn<TNodeName>;
-  scenarios?: Record<string, WorkloadRunFn<TNodeName>>;
 }
 
 /** Multi-node workload with a declarative keyed `nodes` map (keys become literal types). */
@@ -177,8 +150,6 @@ export interface MultiNodeWorkload<
   node?: undefined;
   compose?: undefined;
   links?: readonly LinkDefinition<Extract<keyof TNodes, string>>[];
-  run?: WorkloadRunFn<Extract<keyof TNodes, string>>;
-  scenarios?: Record<string, WorkloadRunFn<Extract<keyof TNodes, string>>>;
 }
 
 /** Docker Compose-backed workload (typed when using a `falsim codegen` schema). */
@@ -189,8 +160,6 @@ export interface ComposeWorkload<TServiceName extends string = string> extends W
   links?: readonly LinkDefinition<TServiceName>[];
   node?: undefined;
   nodes?: undefined;
-  run?: WorkloadRunFn<TServiceName>;
-  scenarios?: Record<string, WorkloadRunFn<TServiceName>>;
 }
 
 /** Custom/inspect-only workload (no auto-booted topology; e.g. historical fork inspection). */
@@ -279,6 +248,7 @@ export function isDefinedWorkload(val: unknown): val is DefinedWorkload {
 }
 
 // Overloads for exact type inference on every workload topology shape.
+export function defineWorkload(spec: CustomWorkload): DefinedWorkload<CustomWorkload>;
 export function defineWorkload<TServiceName extends string>(
   spec: ComposeWorkload<TServiceName>,
 ): DefinedWorkload<ComposeWorkload<TServiceName>>;
@@ -291,7 +261,6 @@ export function defineWorkload<TNodeName extends string = "main">(
 export function defineWorkload<TNodeName extends string = "main">(
   spec: SingleShorthandWorkload<TNodeName>,
 ): DefinedWorkload<SingleShorthandWorkload<TNodeName>>;
-export function defineWorkload(spec: CustomWorkload): DefinedWorkload<CustomWorkload>;
 export function defineWorkload<TDef = AnyWorkloadDefinition>(
   factory: WorkloadFactory<TDef>,
 ): DefinedWorkload<TDef>;

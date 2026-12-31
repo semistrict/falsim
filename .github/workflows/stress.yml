@@ -1,0 +1,81 @@
+name: nightly stress
+
+on:
+  schedule:
+    - cron: "24 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: stress-release
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v18
+        with:
+          name: falsim
+          skipPush: true
+      - name: Build the guest and simulator from the same revision
+        env:
+          NEED_KERNEL: true
+          NEED_INITRD: true
+        run: |
+          bash tools/ci/build-guest.sh
+          cargo build --locked --release -p falsim
+          tar -cf stress.tar target/release/falsim .ci-guest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stress-binaries
+          path: stress.tar
+          retention-days: 1
+
+  measure:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        workloads: [empty, dirty, property, "transaction,nested", "http,recovery,scale,idle,record"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stress-binaries
+      - run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends erofs-utils time
+          python3 tools/ci/probe_kvm.py
+          tar -xf stress.tar
+      - name: Measure fixed inputs and verify replay
+        timeout-minutes: 330
+        env:
+          WORKLOADS: ${{ matrix.workloads }}
+        run: |
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          limit=3600
+          if [[ "$WORKLOADS" == property ]]; then limit=18000; fi
+          python3 tools/bench.py stress --suite nightly --only "$WORKLOADS" --timeout "$limit" --falsim "$GITHUB_SHA-${WORKLOADS//,/-}=target/release/falsim" --history target/stress.json
+          if [[ "$WORKLOADS" == transaction,nested ]]; then
+            python3 tools/bench.py stress --only empty,dirty --cases 64 --batch 8 --cores "1,$(nproc)" --falsim "$GITHUB_SHA-scaling=target/release/falsim" --history target/scaling.json
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stress-${{ matrix.workloads }}
+          path: |
+            target/stress.json
+            target/scaling.json
+          retention-days: 60

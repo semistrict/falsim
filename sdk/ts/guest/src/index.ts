@@ -4,7 +4,7 @@
  * Covers:
  * - `/dev/falsim` assertions, test marks, and schedule points
  * - `/dev/falsim-cov` coverage probes, semantic state tags, and BUGGIFY
- * - `http://falsim` guest control plane (`meta`, `signal`, `barrier`)
+ * - `http://falsim` guest control plane (`meta`, `signal`, `sim`)
  */
 
 export {
@@ -94,7 +94,6 @@ export {
   GuestNetworkControl,
   GuestNodeControl,
   GuestSimClient,
-  barrier,
   meta,
   signal,
   sim,

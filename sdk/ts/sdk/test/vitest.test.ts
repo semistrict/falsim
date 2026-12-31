@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { AsyncGrpcClient } from "../dist/grpcClient.js";
-import { Cluster, type SnapshotHandle } from "../dist/index.js";
+import { Cluster } from "../dist/index.js";
 import { falsimComposePlugin } from "../dist/vite.js";
 import {
   connectPlaywright,
@@ -12,12 +12,9 @@ import {
   resolvePlaywrightChromium,
 } from "../dist/playwright.js";
 import {
-  createFalsimTest,
   registerFalsimMatchers,
-  resolveFastCheck,
   resolveSnapshotCacheSpec,
   resolveVerifyReplayMode,
-  resolveVitestBaseTest,
   runFalsimForkSuite,
 } from "../dist/vitest.js";
 
@@ -64,12 +61,6 @@ describe("falsim/vitest helpers", () => {
     expect(explicit.entryPoint).toBe(path.join(process.cwd(), "runner.ts"));
   });
 
-  test("resolveVitestBaseTest locates the active Vitest test runner automatically", () => {
-    const resolved = resolveVitestBaseTest();
-    expect(typeof resolved).toBe("function");
-    expect(typeof resolved.extend).toBe("function");
-  });
-
   test("resolveVerifyReplayMode respects explicit values and FALSIM_VERIFY_REPLAY", () => {
     const prev = process.env.FALSIM_VERIFY_REPLAY;
     try {
@@ -88,24 +79,6 @@ describe("falsim/vitest helpers", () => {
       if (prev === undefined) delete process.env.FALSIM_VERIFY_REPLAY;
       else process.env.FALSIM_VERIFY_REPLAY = prev;
     }
-  });
-
-  test("createFalsimTest attaches .snapshot() and .explore() onto the extended Vitest API", () => {
-    const falsimTest = createFalsimTest({
-      baseTest: test as never,
-      name: "unit-check",
-      image: "alpine:3.21",
-      command: ["true"],
-    });
-    expect(typeof falsimTest).toBe("function");
-    expect(typeof falsimTest.snapshot).toBe("function");
-    expect(typeof falsimTest.explore).toBe("function");
-
-    const derived = falsimTest.snapshot("warm", async () => {});
-    expect(typeof derived).toBe("function");
-    expect(typeof derived.snapshot).toBe("function");
-    expect(typeof derived.prop).toBe("function");
-    expect(typeof derived.explore).toBe("function");
   });
 
   test("falsim/playwright connectPlaywright manages CDP browser + LocalTcpProxy lifecycle", async () => {
@@ -172,15 +145,6 @@ describe("falsim/vitest helpers", () => {
     expect(typeof chromium.connectOverCDP).toBe("function");
   });
 
-  test("resolveFastCheck accepts an explicit fast-check module", () => {
-    const stub = {
-      record: () => ({}),
-      asyncProperty: () => ({}),
-      assert: async () => {},
-    };
-    expect(resolveFastCheck(stub)).toBe(stub);
-  });
-
   test("resolveSnapshotCacheSpec is opt-in, deterministic, and invalidates on input edits", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-cache-"));
     tempDirs.push(dir);
@@ -193,47 +157,46 @@ describe("falsim/vitest helpers", () => {
     );
 
     const def = { compose: composePath } as never;
-    const setupChain = [{ name: "ready", fn: () => {} }];
 
     // Opt-in by default: disabled when `cache` is omitted or false.
-    expect(resolveSnapshotCacheSpec(def, setupChain, undefined, false)).toBeNull();
-    expect(resolveSnapshotCacheSpec(def, setupChain, false, false)).toBeNull();
+    expect(resolveSnapshotCacheSpec(def, undefined, false)).toBeNull();
+    expect(resolveSnapshotCacheSpec(def, false, false)).toBeNull();
 
-    const spec1 = resolveSnapshotCacheSpec(def, setupChain, true, false);
-    const spec2 = resolveSnapshotCacheSpec(def, setupChain, true, false);
+    const spec1 = resolveSnapshotCacheSpec(def, true, false);
+    const spec2 = resolveSnapshotCacheSpec(def, true, false);
     expect(spec1).not.toBeNull();
     expect(spec1).toEqual({ key: expect.stringMatching(/^[a-f0-9]{24}$/) });
     expect(spec1?.key).toBe(spec2?.key);
     const inputs = { inputs: [dir] };
-    const before = resolveSnapshotCacheSpec(def, setupChain, inputs, false);
+    const before = resolveSnapshotCacheSpec(def, inputs, false);
     fs.mkdirSync(path.join(dir, ".falsim"));
     fs.writeFileSync(path.join(dir, ".falsim", "falsim.sqlite"), "recording");
-    expect(resolveSnapshotCacheSpec(def, setupChain, inputs, false)).toEqual(before);
+    expect(resolveSnapshotCacheSpec(def, inputs, false)).toEqual(before);
     fs.writeFileSync(path.join(dir, "context.txt"), "changed input");
-    expect(resolveSnapshotCacheSpec(def, setupChain, inputs, false)).not.toEqual(before);
+    expect(resolveSnapshotCacheSpec(def, inputs, false)).not.toEqual(before);
 
     // The server validates observed bind inputs after looking up this key.
     fs.writeFileSync(appFile, "console.log('v2');\n");
-    const spec3 = resolveSnapshotCacheSpec(def, setupChain, true, false);
+    const spec3 = resolveSnapshotCacheSpec(def, true, false);
     expect(spec3?.key).toBe(spec1?.key);
 
     // Adding an explicit salt invalidates the cache key.
-    const spec4 = resolveSnapshotCacheSpec(def, setupChain, { key: "v2" }, false);
+    const spec4 = resolveSnapshotCacheSpec(def, { key: "v2" }, false);
     expect(spec4?.key).not.toBe(spec3?.key);
 
     // FALSIM_NO_SNAPSHOT_CACHE=1 disables caching even when opted in.
     const prev = process.env.FALSIM_NO_SNAPSHOT_CACHE;
     try {
       process.env.FALSIM_NO_SNAPSHOT_CACHE = "1";
-      expect(resolveSnapshotCacheSpec(def, setupChain, true, false)).toBeNull();
+      expect(resolveSnapshotCacheSpec(def, true, false)).toBeNull();
     } finally {
       if (prev === undefined) delete process.env.FALSIM_NO_SNAPSHOT_CACHE;
       else process.env.FALSIM_NO_SNAPSHOT_CACHE = prev;
     }
 
     // Epoch 0 must not collide with the default UTC-day epoch (#8565).
-    const epochDefault = resolveSnapshotCacheSpec(def, setupChain, true, false);
-    const epochZero = resolveSnapshotCacheSpec({ ...def, epoch: 0 }, setupChain, true, false);
+    const epochDefault = resolveSnapshotCacheSpec(def, true, false);
+    const epochZero = resolveSnapshotCacheSpec({ ...def, epoch: 0 }, true, false);
     expect(epochDefault?.key).not.toBe(epochZero?.key);
 
     // Compose cache invalidates on .env, interpolated env vars, and COMPOSE_PROFILES (#8565).
@@ -253,22 +216,22 @@ describe("falsim/vitest helpers", () => {
       process.env.APP_TAG = "3.20";
       process.env.COMPOSE_PROFILES = "a";
       process.env.HOST_MODE = "old";
-      const k1 = resolveSnapshotCacheSpec(composeDef, [], true, false);
+      const k1 = resolveSnapshotCacheSpec(composeDef, true, false);
       process.env.APP_TAG = "3.21";
-      const k2 = resolveSnapshotCacheSpec(composeDef, [], true, false);
+      const k2 = resolveSnapshotCacheSpec(composeDef, true, false);
       expect(k1?.key).not.toBe(k2?.key);
 
       process.env.COMPOSE_PROFILES = "b";
-      const k3 = resolveSnapshotCacheSpec(composeDef, [], true, false);
+      const k3 = resolveSnapshotCacheSpec(composeDef, true, false);
       expect(k2?.key).not.toBe(k3?.key);
 
       fs.writeFileSync(path.join(composeDir, "app.env"), "FOO=2\n", "utf8");
-      const k4 = resolveSnapshotCacheSpec(composeDef, [], true, false);
+      const k4 = resolveSnapshotCacheSpec(composeDef, true, false);
       expect(k3?.key).not.toBe(k4?.key);
 
       // Bare host environment passthrough (`environment: [HOST_MODE]`) invalidates cache (#8613).
       process.env.HOST_MODE = "new";
-      const k5 = resolveSnapshotCacheSpec(composeDef, [], true, false);
+      const k5 = resolveSnapshotCacheSpec(composeDef, true, false);
       expect(k4?.key).not.toBe(k5?.key);
     } finally {
       if (prevTag === undefined) delete process.env.APP_TAG;
@@ -281,85 +244,29 @@ describe("falsim/vitest helpers", () => {
     }
   });
 
-  test("file fixtures skip setup on a hit and both cache APIs use the active Vitest file", async () => {
-    const ready = vi.fn();
-    const calls: Array<[string, Record<string, unknown>]> = [];
-    let warm = false;
-    const invoke = vi
-      .spyOn(AsyncGrpcClient.prototype, "invoke")
-      .mockImplementation(async (method, req = {}) => {
-        calls.push([method, req]);
-        switch (method) {
-          case "Start":
-            return {
-              json: JSON.stringify({ cache_hit: warm, tree_snapshot_id: warm ? "21" : undefined }),
-            };
-          case "Snapshot":
-            return { snapshot: "ready", tree_snapshot_id: warm ? undefined : "21" };
-          case "Finish":
-            return { json: JSON.stringify({ verdict: "passed" }) };
-          case "RunForkTree":
-            return { json: JSON.stringify({ verdict: "passed", branches: [] }) };
-          default:
-            throw new Error(`unexpected request ${method}`);
-        }
-      });
-    type Shared = { snapshot: SnapshotHandle };
-    type Fixture = (ctx: object, use: (state: Shared) => Promise<void>) => Promise<void>;
-    let fixture!: Fixture;
-    const baseTest = {
-      extend({ _falsimShared }: { _falsimShared: [Fixture] }) {
-        [fixture] = _falsimShared;
-        return () => {};
-      },
-    };
-    const def = { name: "api", image: "alpine:3.21", cache: true, verifyReplay: false } as const;
+  test("guest suites use the active Vitest file and a stable fork cache key", async () => {
+    const invoke = vi.spyOn(AsyncGrpcClient.prototype, "invoke").mockResolvedValue({
+      json: JSON.stringify({ verdict: "passed", branches: [] }),
+    });
     try {
-      createFalsimTest({ ...def, baseTest: baseTest as never, ready });
-      const checkRef = async ({ snapshot }: Shared) => {
-        expect(await snapshot.persist()).toEqual({
-          entryPoint: expect.getState().testPath,
-          treeSnapshotId: "21",
-        });
-      };
-      await fixture({}, checkRef);
-      warm = true;
-      await fixture({}, checkRef);
-      expect(ready).toHaveBeenCalledTimes(1);
-      const first = JSON.parse(String(calls[0][1].params_json));
-      expect(first.entry_point).toBe(expect.getState().testPath);
-      expect(first.snapshot_cache_key).toMatch(/^[a-f0-9]{24}$/);
-      expect(calls[1]).toEqual([
-        "Snapshot",
-        { name: "ready", cache_key: first.snapshot_cache_key },
-      ]);
-      expect(calls[4]).toEqual(["Snapshot", { name: "ready" }]);
-      await runFalsimForkSuite(def);
-      const [method, req] = calls[6];
+      await runFalsimForkSuite({
+        node: { image: "alpine:3.21" },
+        cache: true,
+        verifyReplay: false,
+      });
+      const [method, req] = invoke.mock.calls[0];
       expect(method).toBe("RunForkTree");
-      expect(JSON.parse(String(req.start_params_json)).entry_point).toBe(first.entry_point);
-      expect(req.cache_key).toMatch(/^[a-f0-9]{24}$/);
+      expect(JSON.parse(String(req?.start_params_json)).entry_point).toBe(
+        expect.getState().testPath,
+      );
+      expect(req?.cache_key).toMatch(/^[a-f0-9]{24}$/);
       expect(req).not.toHaveProperty("cache_dir");
     } finally {
       invoke.mockRestore();
     }
   });
 
-  test("createFalsimTest rejects isolation=restore combined with verifyReplay", () => {
-    expect(() =>
-      createFalsimTest({
-        name: "bad-combo",
-        image: "alpine:3.21",
-        command: ["/bin/true"],
-        snapshotOnStart: true,
-        isolation: "restore",
-        verifyReplay: "every",
-        baseTest: test,
-      }),
-    ).toThrow(/isolation="restore" cannot be combined with verifyReplay/);
-  });
-
-  test("registerFalsimMatchers wires toReplayIdentically and toExitWith", async () => {
+  test("registerFalsimMatchers wires toReplayIdentically", async () => {
     registerFalsimMatchers(expect as never);
 
     const fakeSim = {
@@ -367,18 +274,8 @@ describe("falsim/vitest helpers", () => {
         return { identical: true };
       },
     };
-    const fakeNode = {
-      name: "n1",
-      async waitExit() {
-        return { exited: true, exit_code: 0 };
-      },
-    };
-
     await (
       expect(fakeSim) as unknown as { toReplayIdentically: () => Promise<void> }
     ).toReplayIdentically();
-    await (
-      expect(fakeNode) as unknown as { toExitWith: (code: number) => Promise<void> }
-    ).toExitWith(0);
   });
 });

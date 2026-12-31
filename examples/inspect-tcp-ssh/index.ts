@@ -14,18 +14,12 @@ export default defineWorkload({
   compose,
   keyframes: true,
 
-  async run({ sim, nodes }) {
-    // 1. Record a cluster with HTTP (:8080) and interactive TCP/SSH-like (:2222).
-    const sig = await nodes.svc.waitSignal("ready", { timeout: "15s" });
-    assert.ok(sig);
-    const readyMs = Math.trunc(sig.ms) + 50;
-    await sim.advance("200ms");
-    await sim.release("shutdown", "bye");
-    await nodes.svc.waitExit({ timeout: "5s" });
-    const run = await sim.finish({ verdict: "passed" });
-    const clusterId = String(run.id);
+  async afterRun(run) {
+    assert.equal(run.verdict, "passed");
+    const clusterId = run.root_cluster_id!;
+    const { readyMs } = run.reports![0] as { readyMs: number };
 
-    // 2. Open a read-only in-memory fork at `readyMs` with zero local TCP ports.
+    // Open a read-only in-memory fork at `readyMs` with zero local TCP ports.
     await using session = await inspect<ServiceName>(clusterId, { atMs: readyMs });
     assert.deepEqual(session.forwards, []);
 

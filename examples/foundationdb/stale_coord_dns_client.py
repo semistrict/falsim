@@ -3,27 +3,16 @@
 stale coordinator DNS entries wedge `getClusterProtocolImpl()` in the multi-version
 client because `Hostname::resolveWithRetry()` is awaited before watching
 `coordinator->onChange()`.
-
-Injected into the `client` VM (`/build/stale_coord_dns_client.py`) by
-`examples/cluster/foundationdb_sim.py`.
 """
 
 import asyncio
 import ctypes
 import struct
 import subprocess
-import sys
 import threading
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsim_pkg/falsim")
-pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsim__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsim__")
-    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsim_pkg")
-
-from falsim.guest import signal
+from falsim.guest import sim
 
 LIVE_CLUSTER = "falsim:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500"
 LIVE_FILE = "/tmp/fdb-live.cluster"
@@ -135,12 +124,10 @@ async def main() -> None:
     for attempt in range(20):
         rc, out, err = fdbcli("configure new double memory", timeout=5)
         if rc == 0 and ("Database created" in out or "Configuration" in out):
-            await signal("configured", {"attempt": attempt, "out": out.strip()})
             break
         await asyncio.sleep(0.5)
     else:
-        await signal("configure-failed", {"rc": rc, "out": out, "err": err})
-        sys.exit(1)
+        raise RuntimeError((rc, out, err))
 
     # Enable the multi-version client wrapper on the local library via
     # FDB_NET_OPTION_DISABLE_CLIENT_BYPASS (72) - the exact path that runs
@@ -174,8 +161,7 @@ async def main() -> None:
 
     stuck = [i for i, e in enumerate(errs) if e == 1031]
     succeeded = [i for i, e in enumerate(errs) if e == 0]
-    await signal(
-        "done",
+    await sim.report(
         {
             "clean_err": clean_err,
             "total_stale_dbs": len(errs),

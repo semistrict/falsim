@@ -7,7 +7,11 @@ benchmark page (site/bench/) draws.
     nix run .#bench -- run --falsim wip=target/release/falsim --rounds 3 \\
         --only echo,hello --history /tmp/wip.json
     nix run .#bench -- compare --history /tmp/wip.json v0.10.0 wip
+    python3 tools/bench.py stress --falsim wip=target/release/falsim --only property
     nix run .#bench -- merge --history site/bench/history.json a.json b.json
+
+See docs/stress.md for the guest cluster suite. It uses exits, a dedicated
+history file, and a fresh project per sample. The site benchmarks follow.
 
 A build is named LABEL=PATH, where PATH is a release tarball, the
 directory it unpacks to, or a falsim executable whose guest the
@@ -36,7 +40,7 @@ side. The page draws
 the median of the rounds and the range around it; compare says a
 difference is real only when it is larger than both sides' spread.
 
-Every build runs with --cpu host and --clock branches: the only CPU
+The site workloads run with --cpu host and --clock branches: the only CPU
 model every release accepts on a host without ERMS, and the clock that
 every release can be told to use. Numbers from different machines are
 not comparable, so a record names its machine and compare refuses to mix
@@ -72,6 +76,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
@@ -383,7 +388,7 @@ class Build:
         self.launcher = launcher
         self.env = env
         self.version = subprocess.run(
-            [launcher, "--version"], capture_output=True, text=True, env=env
+            [launcher, "--version"], capture_output=True, text=True, env=env, check=False
         ).stdout.strip()
         self.helps = {}
 
@@ -394,6 +399,7 @@ class Build:
                 capture_output=True,
                 text=True,
                 env=self.env,
+                check=False,
             ).stdout
         return re.search(rf"(^|\s){re.escape(flag)}\b", self.helps[command]) is not None
 
@@ -635,7 +641,7 @@ def expand_cpulist(cpulist):
     return cpus
 
 
-def measure(argv, worker, env, workdir):
+def measure(argv, worker, env, workdir, *, cwd=None, timeout=SAMPLE_LIMIT_SECONDS, monitor=None):
     """Run argv under GNU time on the worker; return the sample and
     falsim's standard error."""
     timing = os.path.join(workdir, "time")
@@ -644,14 +650,27 @@ def measure(argv, worker, env, workdir):
     command = [*worker.prefix(), "time", "-o", timing, "-f", TIME_FORMAT, *argv]
     with open("/proc/loadavg") as f:
         load = float(f.read().split()[0])
-    with open(stdout, "w") as out, open(stderr, "w") as err:
+    with (
+        open(stdout, "w") as out,
+        open(stderr, "w") as err,
+        subprocess.Popen(
+            command, stdout=out, stderr=err, env=env, cwd=cwd, start_new_session=True
+        ) as proc,
+    ):
+        if monitor:
+            monitor.start(proc.pid)
         try:
-            result = subprocess.run(
-                command, stdout=out, stderr=err, env=env, timeout=SAMPLE_LIMIT_SECONDS
-            )
-            status = result.returncode
-        except subprocess.TimeoutExpired:
+            status = proc.wait(timeout=timeout)
+        except BaseException as exc:
+            # GNU time launches the actual simulator as a child.
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                raise
             status = "timeout"
+        finally:
+            if monitor:
+                monitor.stop()
     with open(stderr, errors="replace") as f:
         err_text = f.read()
     with open(stdout, errors="replace") as f:
@@ -852,6 +871,7 @@ def git_info(repo, rev):
         ["git", "-C", repo, "log", "-1", "--format=%H%x00%cI%x00%s", rev],
         capture_output=True,
         text=True,
+        check=False,
     )
     if result.returncode != 0:
         return {}
@@ -898,6 +918,10 @@ def save_history(path, history):
         "options": RUN_OPTIONS,
         "records": sorted(history["records"], key=record_order),
     }
+    write_history(path, history)
+
+
+def write_history(path, history):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(history, f, indent=1)
@@ -921,6 +945,8 @@ def cmd_run(args):
     )
 
     history = load_history(args.history)
+    if any("stress" in r for r in history["records"]):
+        sys.exit("use a separate history for site benchmarks")
     log = args.history + ".log"
     nodes = Nodes(args.workers, args.nodes, args.cpus)
     host = machine(measure_clock(nodes.nodes))
@@ -964,9 +990,7 @@ def cmd_run(args):
             "label": build.label,
             "version": build.version,
             **info,
-            "measured": datetime.datetime.now(datetime.timezone.utc).isoformat(
-                timespec="seconds"
-            ),
+            "measured": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
             "machine": host,
             "inputs": os.path.realpath(args.inputs),
             "rounds": 0,
@@ -1094,6 +1118,11 @@ def cmd_compare(args):
             f"{args.head} at {head['machine']['clock_mhz']} MHz"
         )
 
+    if "stress" in base or "stress" in head:
+        from bench_stress import compare
+
+        return compare(base, head)
+
     print(f"{'workload':<12}" + "".join(f"{title:>26}" for _, title in COMPARED))
     for workload in WORKLOADS:
         cells = []
@@ -1119,10 +1148,18 @@ def cmd_compare(args):
 
 def cmd_merge(args):
     by_label = {}
+    kinds = set()
     for path in [args.history, *args.files]:
         for record in load_history(path)["records"]:
+            kinds.add("stress" in record)
+            previous = by_label.get(record["label"], {})
+            if "stress" in record and "stress" in previous and record != previous:
+                sys.exit(f"conflicting stress records for {record['label']}, use distinct labels")
             by_label[record["label"]] = record
-    save_history(args.history, {"records": list(by_label.values())})
+    if len(kinds) > 1:
+        sys.exit("cannot merge stress and site histories")
+    save = write_history if True in kinds else save_history
+    save(args.history, {"records": list(by_label.values())})
     print(f"{args.history}: {len(by_label)} records")
 
 
@@ -1134,6 +1171,10 @@ def main():
         "--inputs", help="the built benchmark inputs, nix build .#bench-inputs"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    import bench_stress
+
+    bench_stress.arguments(sub.add_parser("stress", help="measure guest-driven cluster tests"))
 
     run = sub.add_parser("run", help="measure builds into a history file")
     run.add_argument(
@@ -1191,7 +1232,9 @@ def main():
     merge.add_argument("files", nargs="+")
 
     args = parser.parse_args()
-    if args.command == "run":
+    if args.command == "stress":
+        bench_stress.run(args)
+    elif args.command == "run":
         if not args.inputs:
             sys.exit("pass --inputs, or run through `nix run .#bench`")
         cmd_run(args)

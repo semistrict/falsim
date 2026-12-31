@@ -29,8 +29,21 @@ pub(super) fn write<W: Write>(
     tar: &mut tar::Builder<W>,
     cluster: &ClusterRun,
     selected: usize,
+    entry_store: &str,
 ) -> Result<()> {
-    append_bytes(tar, HEADER, &serde_json::to_vec(&cluster.manifest)?)?;
+    // The archive can change names or travel by URL. Keep the original
+    // store name alongside the recording ID without exporting its host path.
+    #[derive(serde::Serialize)]
+    struct Header<'a> {
+        #[serde(flatten)]
+        manifest: &'a falsim_trace::cluster::ClusterManifest,
+        entry_store: &'a str,
+    }
+    let header = Header {
+        manifest: &cluster.manifest,
+        entry_store,
+    };
+    append_bytes(tar, HEADER, &serde_json::to_vec(&header)?)?;
     append_bytes(tar, SELECTED, selected.to_string().as_bytes())?;
     append_bytes(tar, NETWORK, &serde_json::to_vec(&cluster.net_events()?)?)?;
     for (index, node) in cluster.manifest.nodes.iter().enumerate() {
@@ -105,13 +118,47 @@ fn store_input(dir: &Path, staged: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn import_store(home: &Home, id: &str, entry: Option<String>) -> Result<String> {
+    if let Some(name) = &entry
+        && (matches!(name.as_str(), "" | "." | ".." | ".staging")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    {
+        bail!("invalid recording store name");
+    }
+    // A previous import may predate entry metadata. Keep that copy addressable
+    // even when a newer archive also supplies the original store name.
+    let mut copies = ClusterRun::list(home)?
+        .into_iter()
+        .filter(|run| run.manifest.id.as_str() == id);
+    let Some(existing) = copies.next() else {
+        return Ok(entry.unwrap_or_else(|| format!("import-{id}")));
+    };
+    if copies.next().is_some() {
+        bail!("recording {id} already exists in multiple stores");
+    }
+    existing
+        .dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .context("invalid recording store")
+}
+
 pub(super) fn place(
     home: &Home,
     staging: &Path,
     source: &str,
     staged_pages: Option<&Store>,
 ) -> Result<Run> {
-    let mut manifest = parse_cluster_manifest(&fs::read(staging.join(HEADER))?)?;
+    #[derive(serde::Deserialize)]
+    struct Location {
+        entry_store: Option<String>,
+    }
+    let header = fs::read(staging.join(HEADER))?;
+    let mut manifest = parse_cluster_manifest(&header)?;
+    let location: Location = serde_json::from_slice(&header)?;
     validate_manifest_and_collect_images(&manifest)?;
     let selected: usize = fs::read_to_string(staging.join(SELECTED))?.parse()?;
     let name = manifest
@@ -179,18 +226,13 @@ pub(super) fn place(
             inputs.push(base);
         }
     }
-    let home = home.with_entry_point(Path::new(source))?;
-    let dir = home
-        .entry_dir()
-        .context("missing import store")?
-        .to_path_buf();
     let _held = home.in_use()?;
-    let _lease = crate::cluster_session::lock_cluster_exclusive(
-        &home,
-        dir.file_name()
-            .and_then(|s| s.to_str())
-            .context("invalid entry point")?,
-    )?;
+    let entry = import_store(home, manifest.id.as_str(), location.entry_store)?;
+    let dir = home.clusters().join(&entry);
+    let _lease = crate::cluster_session::lock_cluster_exclusive(home, &entry)?;
+    if dir.is_symlink() {
+        bail!("recording store cannot be a symbolic link");
+    }
     fs::create_dir_all(&dir)?;
     let mut db = SessionDb::create(&cluster_db_path(&dir), "fork_tree")?;
     if let Some(old) = db.read_run_manifest(manifest.id.as_str())? {
@@ -200,7 +242,7 @@ pub(super) fn place(
                 manifest.id
             );
         }
-        if !replayable {
+        if !replayable || db.has_run_keyframes(manifest.id.as_str())? {
             return ClusterRun { dir, manifest: old }.node_run(&name);
         }
     }

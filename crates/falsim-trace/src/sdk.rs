@@ -464,8 +464,8 @@ pub fn parse_property_event(text: &str) -> Option<SdkPropertyEvent> {
 /// `(signal_name, payload)`.
 ///
 /// - `{"antithesis_setup": {"status": "complete", "details": ...}}` maps to
-///   `("setup_complete", payload)` so `--warm-until-signal setup_complete` and
-///   `Cluster.wait_signal("setup_complete")` work across all Antithesis SDKs.
+///   `("setup_complete", payload)` so `--warm-until-signal setup_complete`
+///   works across all Antithesis SDKs.
 /// - Single-key custom events (`{"<event_name>": ...}` where the key does not
 ///   start with `"antithesis_"`) map to `(sanitized_name, payload)`.
 pub fn parse_antithesis_signal(text: &str) -> Option<(String, String)> {

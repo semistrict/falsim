@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
-import { barrier, signal } from "falsim/guest";
+import { sim } from "falsim/guest";
 import {
   CL_QUORUM,
   CqlConn,
@@ -40,7 +40,6 @@ console.log("DRIVER_CONNECTING");
 const conns: CqlConn[] = [];
 for (const ip of NODES) conns.push(await connectWithRetry(ip, deadlineMs));
 await waitClusterReady(conns, deadlineMs);
-await signal("cluster_3_nodes_joined");
 
 const [c1, c2] = conns;
 await c1.query(
@@ -71,13 +70,43 @@ await runWithRetry(() =>
 checkInvariant("INIT", await runWithRetry(() => accordReadAll(c2)));
 for (const c of conns) c.close();
 
-// 2. Park so the host snapshots the warm 3-node Accord cluster before branching.
-await barrier("cluster_ready");
+// 2. Each scenario resumes from the same seeded three-node cluster.
+const { branch } = await sim.fork(["minority-partition", "asymmetric-crash"] as const, {
+  name: "cluster-ready",
+});
+const crashNode3 = branch === "asymmetric-crash";
 
-// 3. Run 3 concurrent transfer workers + 1 linearizable auditor under host faults.
+async function injectFaults(): Promise<void> {
+  if (crashNode3) {
+    await sim.network.partition("node1", "node2", { symmetric: false });
+  } else {
+    await sim.network.partition("node3", ["node1", "node2", "client"]);
+    await sim.network.setLink("node1", "node2", {
+      latencyMs: 8,
+      jitterMs: 3,
+      dropPpm: 50_000,
+      duplicatePpm: 20_000,
+    });
+  }
+}
+
+async function healAndReconfigure(): Promise<void> {
+  await sim.network.heal();
+  if (crashNode3) {
+    await sim.crash("node3");
+  } else {
+    await sim.network.setLink("node1", "node2", {
+      latencyMs: 2,
+      jitterUs: 300,
+      dropPpm: 0,
+      duplicatePpm: 0,
+    });
+  }
+}
+
+// 3. Run three concurrent transfer workers and a linearizable auditor.
 let committed = 0;
-let inFlightEmitted = false;
-let midEmitted = false;
+let faultChange = Promise.resolve();
 let audits = 0;
 let stopAudit = false;
 const errors: unknown[] = [];
@@ -120,14 +149,11 @@ async function worker(wid: number): Promise<void> {
       if (!ok) throw new Error(`worker ${wid} tx ${txId} failed: ${String(lastErr)}`);
 
       committed += 1;
-      if (committed >= 3 && !inFlightEmitted) {
-        inFlightEmitted = true;
-        await signal("storm_in_flight", String(committed));
-      }
-      if (committed >= 15 && !midEmitted) {
-        midEmitted = true;
-        await signal("storm_mid", String(committed));
-      }
+      // Other workers can finish in-flight transfers while the control request
+      // is pending. Wait for the whole change before starting another transfer.
+      if (committed === 3) faultChange = injectFaults();
+      if (committed === 15) faultChange = healAndReconfigure();
+      await faultChange;
     }
   } catch (err) {
     errors.push(err);
@@ -165,36 +191,27 @@ console.log(`STORM_DONE committed=${committed} audits=${audits}`);
 
 // 4. Verify linearizable convergence and exact-once txlog across reachable nodes.
 await sleep(2000);
-const observed: Record<string, Record<string, number>> = {};
-let ledgerCount: number | null = null;
+let balances: Record<string, number> | undefined;
+let applied: number | undefined;
 for (const ip of NODES) {
-  let conn: CqlConn | null = null;
+  if (crashNode3 && ip === NODES[2]) {
+    await assert.rejects(
+      CqlConn.connect(ip, 9042, 4000).then((conn) => conn.close()),
+      "node3 still accepts CQL connections after crash",
+    );
+    continue;
+  }
+  const conn = await CqlConn.connect(ip, 9042, 4000);
   try {
-    conn = await CqlConn.connect(ip, 9042, 4000);
-    const active = conn;
-    const bal = await runWithRetry(() => accordReadAll(active), 6, 400);
+    const bal = await runWithRetry(() => accordReadAll(conn), 6, 400);
     checkInvariant(`FINAL_${ip}`, bal);
-    observed[ip] = bal;
-    if (ledgerCount === null) {
-      ledgerCount = (await active.query("SELECT tx_id FROM bank.txlog", CL_QUORUM)).length;
-    }
-  } catch (err) {
-    console.log(`UNREACHABLE ${ip}: ${String(err)}`);
+    balances ??= bal;
+    assert.deepEqual(bal, balances, `DIVERGENCE on ${ip}`);
+    applied ??= (await conn.query("SELECT tx_id FROM bank.txlog", CL_QUORUM)).length;
   } finally {
-    conn?.close();
+    conn.close();
   }
 }
 
-const entries = Object.entries(observed);
-assert.ok(entries.length >= 2, `expected >=2 reachable nodes, got ${JSON.stringify(observed)}`);
-const firstBal = entries[0][1];
-for (const [ip, bal] of entries) assert.deepEqual(bal, firstBal, `DIVERGENCE on ${ip}`);
-assert.equal(ledgerCount, TXS_PER_WORKER * 3);
-
-await signal("convergence", {
-  nodes: entries.length,
-  applied: ledgerCount,
-  audits,
-  balances: firstBal,
-});
-await signal("accord_all_ok");
+assert.equal(applied, TXS_PER_WORKER * 3);
+await sim.report({ applied, audits, balances });

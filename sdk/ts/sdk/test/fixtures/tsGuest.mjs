@@ -1,15 +1,15 @@
 // Standalone Node.js in-guest workload testing `falsim/guest` end-to-end inside a Linux VM.
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   PASS,
   always,
-  barrier,
+  sim,
   buggify,
   meta,
   point,
   probe,
   probeMax,
-  signal,
   sometimes,
   stateTag,
   testBegin,
@@ -37,22 +37,12 @@ async function main() {
 
   fs.writeFileSync("/tmp/ts-guest.txt", `hello-from-${info.node}\n`, "utf8");
 
-  await signal("guest-ready", {
-    node: info.node,
-    ip: info.ip,
-    buggify: info.buggify,
-    sites,
-  });
+  assert.equal(info.node, "ts-sdk-e2e");
+  assert.equal(info.buggify, true);
+  await sim.setBuggify(false);
+  assert.equal(buggify("ts-site-0", 1.0), false);
 
-  const cmd = await barrier("dispatch");
-  probe("ts-after-barrier");
-  const bugAfterDisable = buggify("ts-site-0", 1.0);
-
-  await signal("guest-done", {
-    cmd,
-    bugAfterDisable,
-  });
-
+  await sim.report({ step: (await sim.status()).nodes[0].step });
   testEnd("ts-guest-e2e", PASS);
 }
 
