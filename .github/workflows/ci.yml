@@ -241,7 +241,8 @@ jobs:
   build-guest-arm64:
     needs: [changes]
     if: needs.changes.outputs.vm_sdk == 'true'
-    runs-on: ubuntu-24.04-arm
+    # The symbol extraction tests need dump.erofs --cat, absent in Ubuntu 24.04.
+    runs-on: &arm-runner ubuntu-26.04-arm
     timeout-minutes: 60
     outputs:
       kernel-key: ${{ steps.keys.outputs.kernel }}
@@ -368,7 +369,7 @@ jobs:
   build-musl-arm64:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm-runner
     timeout-minutes: 30
     env:
       MUSL_TARGET: aarch64-unknown-linux-musl
@@ -384,7 +385,7 @@ jobs:
         include:
           - runner: ubuntu-latest
             suffix: ""
-          - runner: ubuntu-24.04-arm
+          - runner: *arm-runner
             suffix: "-arm64"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -395,6 +396,7 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Languages=none
           sudo apt-get install -y --no-install-recommends erofs-utils
+          dump.erofs --help 2>&1 | grep -F -- '--cat'
 
       - name: Check KVM availability for unit tests
         id: kvm
@@ -904,7 +906,7 @@ jobs:
   vm-tests-arm64:
     needs: [changes, build-guest-arm64]
     if: needs.changes.outputs.vm_sdk == 'true'
-    runs-on: ubuntu-24.04-arm
+    runs-on: *arm-runner
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
