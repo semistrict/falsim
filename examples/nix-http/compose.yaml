@@ -1,0 +1,26 @@
+name: nix-http-demo
+
+x-falsim:
+  mem_mib: 256
+  stop_when: driver
+  max_virtual_ms: 20000
+  network: { latency_ms: 2, jitter_us: 200 }
+
+services:
+  api:
+    command: ["python3", "-m", "http.server", "8000", "--directory", "/site"]
+    volumes:
+      - ./site:/site:ro
+    x-falsim:
+      ip: 10.0.0.1
+      role: service
+      packages: ["nixpkgs#python3"]
+
+  client:
+    command: ["sh", "/build/client.sh"]
+    volumes:
+      - ./guest:/build:ro
+    x-falsim:
+      ip: 10.0.0.2
+      role: driver
+      packages: ["nixpkgs#curl", "nixpkgs#busybox"]

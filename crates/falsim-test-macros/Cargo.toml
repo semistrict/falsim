@@ -1,0 +1,18 @@
+[package]
+name = "falsim-test-macros"
+description = "Test attributes for falsim-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+quote = "1"
+syn = { version = "2", features = ["full"] }

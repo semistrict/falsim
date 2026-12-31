@@ -57,6 +57,8 @@ rec {
         (fs.difference ../crates (fs.maybeMissing ../crates/falsim-init/target))
         # The coverage tests build guest programs with the C SDK.
         ../sdk/c
+        ../sdk/rust/Cargo.toml
+        ../sdk/rust/src
       ];
     };
     cargoBuildExtraArgs = "-p falsim";

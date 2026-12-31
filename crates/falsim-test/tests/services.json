@@ -1,0 +1,4 @@
+{
+  "name": "rust-service",
+  "nodes": [{ "name": "peer", "command": ["/falsim/tools/bin/sleep", "30"] }]
+}

@@ -484,11 +484,6 @@ const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const TERM_EXIT: i32 = 128 + libc::SIGTERM;
 
 fn main() -> ExitCode {
-    // Printing into a closed pipe, as `falsim ls | head` does, should end
-    // the program quietly the way it ends any other Unix tool.
-    // SAFETY: restoring a default signal disposition.
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-
     // SIGTERM, as the desktop app's Cancel sends it, stops a machine
     // between two instructions, where a guest computing without exits
     // would otherwise run on, and the command ends as interrupted.
@@ -503,6 +498,18 @@ fn main() -> ExitCode {
     let asked = color::asked(std::env::args_os());
     let matches = Cli::command().color(asked.clap()).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // A client may disconnect while gRPC writes its final HTTP/2 GOAWAY.
+    // Keep Rust's ignored SIGPIPE for the server so this only closes that
+    // connection. Other commands exit quietly on a closed pipe (ls | head).
+    if !matches!(
+        &cli.command,
+        Command::Cluster(cmd::cluster::ClusterArgs {
+            action: cmd::cluster::ClusterAction::Serve(_),
+        })
+    ) {
+        // SAFETY: restoring the default signal disposition for CLI pipelines.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     color::init(cli.color);
     let errors = cli.errors;
     let result = run(cli);

@@ -1,0 +1,15 @@
+[package]
+name = "direct-io-hook"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+falsim-ebpf = { path = "../../../sdk/rust-ebpf" }
+
+[profile.release]
+codegen-units = 1
+panic = "abort"
+
+[workspace]

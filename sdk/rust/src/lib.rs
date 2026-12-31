@@ -167,6 +167,36 @@ pub fn test_end(name: &str, result: TestResult) {
     say(&format!("test-end {word} {name}"));
 }
 
+/// Run a test already inside a guest and mark its libtest result. A panic
+/// writes a failure as it unwinds and continues to the test harness.
+///
+/// ```
+/// #[test]
+/// fn balance() -> std::process::ExitCode {
+///     falsim_sdk::guest_test("balance", || assert_eq!(20 + 22, 42))
+/// }
+/// ```
+pub fn guest_test<T: std::process::Termination>(
+    name: &str,
+    body: impl FnOnce() -> T,
+) -> std::process::ExitCode {
+    struct Mark<'a>(&'a str, TestResult);
+
+    impl Drop for Mark<'_> {
+        fn drop(&mut self) {
+            test_end(self.0, self.1);
+        }
+    }
+
+    test_begin(name);
+    let mut mark = Mark(name, TestResult::Fail);
+    let code = body().report();
+    if code == std::process::ExitCode::SUCCESS {
+        mark.1 = TestResult::Pass;
+    }
+    code
+}
+
 /// `always!(cond, "id")` or `always!(cond, "id", "format", args...)`.
 #[macro_export]
 macro_rules! always {

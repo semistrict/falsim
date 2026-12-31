@@ -1,0 +1,454 @@
+//! Run Rust libtest cases and guest workloads under Falsim.
+//!
+//! ```no_run
+//! #[falsim_test::test]
+//! fn isolated() -> falsim_test::Result<()> {
+//!     let n = falsim_test::sim::fork(|| 42)?;
+//!     assert_eq!(n, 42);
+//!     Ok(())
+//! }
+//! ```
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, bail, ensure};
+use serde_json::{Value, json};
+
+pub use anyhow::Result;
+#[doc(hidden)]
+pub use driver::__run;
+pub use falsim_sdk as sdk;
+pub use falsim_test_macros::test;
+pub use falsim_trace::cluster as spec;
+pub use falsim_trace::ebpf;
+pub use falsim_trace::verdict;
+pub use spec::{ClusterSpecFile, ForkBranchResult};
+
+/// The server keeps the root recording on disk. Its ID appears in the report.
+pub type Report = spec::ForkRunReport;
+
+mod driver;
+mod server;
+pub mod sim;
+
+// Use the same checked-in message definitions as the server.
+#[allow(
+    clippy::all,
+    clippy::allow_attributes_without_reason,
+    clippy::unwrap_used,
+    missing_debug_implementations,
+    unreachable_pub,
+    unused_qualifications,
+    dead_code,
+    reason = "generated protobuf and tonic gRPC service stubs"
+)]
+#[rustfmt::skip]
+#[path = "../../falsim-core/src/cluster_proto.rs"]
+mod proto;
+
+use proto::{FromComposeRequest, OptionalClusterRequest, RunForkTreeRequest};
+use server::Server;
+
+/// Run an async guest test on its own thread.
+#[doc(hidden)]
+pub fn __block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("creating the guest test runtime")
+        .block_on(future)
+}
+
+/// How much machine state to compare when replaying each recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    Off,
+    Trace,
+    Every,
+}
+
+impl Replay {
+    fn from_env() -> Result<Self> {
+        match std::env::var("FALSIM_VERIFY_REPLAY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "every" | "true" | "1" => Ok(Self::Every),
+            "none" => Ok(Self::Trace),
+            "" | "off" | "false" | "0" => Ok(Self::Off),
+            other => bail!("unknown FALSIM_VERIFY_REPLAY value {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Workload {
+    Path(PathBuf),
+    Inline(Box<ClusterSpecFile>),
+}
+
+#[derive(Clone, Debug, Default)]
+struct NodeOverrides {
+    command: Option<Vec<String>>,
+    ebpf: Vec<ebpf::EbpfSpec>,
+}
+
+/// Host configuration. The attribute adds a driver to the selected topology.
+/// With `run()`, the workload supplies its own driver.
+#[derive(Clone, Debug, Default)]
+#[must_use]
+pub struct Suite {
+    workload: Option<Workload>,
+    overrides: BTreeMap<String, NodeOverrides>,
+    entry_point: Option<PathBuf>,
+    seed: Option<u64>,
+    schedule: Option<u64>,
+    replay: Option<Replay>,
+    cache: Option<String>,
+    request: RunForkTreeRequest,
+}
+
+impl Suite {
+    /// Load a Compose YAML or cluster JSON file relative to the package.
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            workload: Some(Workload::Path(path.into())),
+            ..Self::default()
+        }
+    }
+
+    /// Use the same declarative schema as the CLI.
+    pub fn new(spec: ClusterSpecFile) -> Self {
+        Self {
+            workload: Some(Workload::Inline(Box::new(spec))),
+            ..Self::default()
+        }
+    }
+
+    /// Replace a service's command while keeping its image and mounts.
+    pub fn node_command(
+        mut self,
+        node: impl Into<String>,
+        command: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.overrides.entry(node.into()).or_default().command =
+            Some(command.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Attach an additional program to one service before it starts.
+    pub fn node_ebpf(mut self, node: impl Into<String>, program: ebpf::EbpfSpec) -> Self {
+        self.overrides
+            .entry(node.into())
+            .or_default()
+            .ebpf
+            .push(program);
+        self
+    }
+
+    /// Override the location used to scope recording and snapshot IDs.
+    pub fn entry_point(mut self, path: impl Into<PathBuf>) -> Self {
+        self.entry_point = Some(path.into());
+        self
+    }
+
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    pub fn schedule(mut self, schedule: u64) -> Self {
+        self.schedule = Some(schedule);
+        self
+    }
+
+    pub fn verify_replay(mut self, replay: Replay) -> Self {
+        self.replay = Some(replay);
+        self
+    }
+
+    /// Reuse the first branch-list snapshot. Change the key when external
+    /// inputs such as image tags or build contexts change.
+    pub fn cache_key(mut self, key: impl Into<String>) -> Self {
+        self.cache = Some(key.into());
+        self
+    }
+
+    pub fn max_workers(mut self, workers: u32) -> Self {
+        self.request.max_workers = Some(workers);
+        self
+    }
+
+    pub fn max_depth(mut self, depth: u32) -> Self {
+        self.request.max_depth = Some(depth);
+        self
+    }
+
+    pub fn timeout_ms(mut self, virtual_ms: u64) -> Self {
+        self.request.timeout_ms = Some(virtual_ms);
+        self
+    }
+
+    pub fn wall_timeout_ms(mut self, wall_ms: u64) -> Self {
+        self.request.wall_timeout_ms = Some(wall_ms);
+        self
+    }
+
+    /// Replace the first branch list, including on a snapshot cache hit.
+    pub fn branches(mut self, branches: &[Value]) -> Self {
+        self.request.branches_override_json = Some(json!(branches).to_string());
+        self
+    }
+
+    /// Run a complete workload, returning an error for a failed verdict or
+    /// replay mismatch. Call this from a synchronous Rust test.
+    #[track_caller]
+    pub fn run(self) -> Result<Report> {
+        self.for_caller().execute(None)
+    }
+
+    /// Run a complete workload on an existing Tokio runtime.
+    #[track_caller]
+    pub fn run_async(self) -> impl Future<Output = Result<Report>> {
+        self.for_caller().execute_async(None)
+    }
+
+    /// Inspect a single recording, including an intentionally failed verdict.
+    /// Replay mismatches, missing recordings and branched workloads are errors.
+    #[track_caller]
+    pub fn record_async(self) -> impl Future<Output = Result<spec::ClusterManifest>> {
+        self.for_caller().with_server(async |suite, server| {
+            let (report, _, replay) = suite.run_tree(server, None).await?;
+            ensure!(
+                report.branches.is_empty() && report.total_leaves == 1,
+                "record_async expects a single run. Use run_async for branch trees"
+            );
+            let id = report.root_cluster_id.context("missing root recording")?;
+            server.replay(&id, replay).await?;
+            let manifest = server
+                .json("ShowCluster", OptionalClusterRequest { cluster: Some(id) })
+                .await?;
+            Ok(serde_json::from_value(manifest)?)
+        })
+    }
+
+    #[track_caller]
+    fn for_caller(mut self) -> Self {
+        let file = std::panic::Location::caller().file();
+        self.entry_point.get_or_insert_with(|| {
+            let thread = std::thread::current();
+            PathBuf::from(format!("{file}-{}", thread.name().unwrap_or("suite")))
+        });
+        self
+    }
+
+    fn execute(self, test: Option<&str>) -> Result<Report> {
+        ensure!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "use Suite::run_async inside a Tokio runtime"
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(self.execute_async(test))
+    }
+
+    async fn execute_async(self, test: Option<&str>) -> Result<Report> {
+        self.with_server(async |suite, server| suite.run_on(server, test).await)
+            .await
+    }
+
+    async fn with_server<T>(
+        self,
+        run: impl AsyncFnOnce(Self, &mut Server) -> Result<T>,
+    ) -> Result<T> {
+        let dir = match &self.workload {
+            Some(Workload::Path(path)) => std::path::absolute(path)?
+                .parent()
+                .context("missing spec directory")?
+                .to_owned(),
+            _ => std::env::current_dir()?,
+        };
+        let mut server = Server::start(&dir).await?;
+        let result = run(self, &mut server).await;
+        let closed = server.close().await;
+        let report = result?;
+        closed?;
+        Ok(report)
+    }
+
+    async fn run_tree(
+        self,
+        server: &mut Server,
+        test: Option<&str>,
+    ) -> Result<(Report, Vec<String>, Replay)> {
+        let replay = match self.replay {
+            Some(mode) => mode,
+            None => Replay::from_env()?,
+        };
+        let mut workload: ClusterSpecFile = match self.workload {
+            Some(Workload::Path(path)) if path.extension().is_some_and(|e| e == "json") => {
+                let data = tokio::fs::read(&path)
+                    .await
+                    .with_context(|| format!("reading {}", path.display()))?;
+                serde_json::from_slice(&data)?
+            }
+            Some(Workload::Path(path)) => {
+                let path = std::path::absolute(path)?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("expected a UTF-8 Compose path"))?;
+                let mut response = server
+                    .json(
+                        "FromCompose",
+                        FromComposeRequest {
+                            path,
+                            out_path: None,
+                        },
+                    )
+                    .await?;
+                serde_json::from_value(response["spec"].take())?
+            }
+            Some(Workload::Inline(spec)) => *spec,
+            None => serde_json::from_value(json!({"name":"rust", "nodes":[]}))?,
+        };
+        for (name, overrides) in self.overrides {
+            let node = workload
+                .nodes
+                .iter_mut()
+                .find(|n| n.name == name)
+                .with_context(|| format!("unknown workload node {name:?}"))?;
+            if let Some(command) = overrides.command {
+                node.command = command;
+            }
+            node.ebpf.extend(overrides.ebpf);
+        }
+        let mut spec = serde_json::to_value(workload)?;
+        if let Some(name) = test {
+            driver::append(&mut spec, name).await?;
+        }
+        let nodes = spec["nodes"].as_array().context("missing nodes")?;
+        ensure!(!nodes.is_empty(), "Suite::run requires a workload");
+        let drivers: Vec<_> = nodes
+            .iter()
+            .filter(|n| n["role"] == "driver" || nodes.len() == 1)
+            .filter_map(|node| node["name"].as_str().map(str::to_owned))
+            .collect();
+        spec["entry_point"] = serde_json::to_value(self.entry_point)?;
+        spec["seed"] = json!(self.seed);
+        spec["schedule"] = json!(self.schedule);
+        spec["wall_timeout_ms"] = json!(self.request.wall_timeout_ms);
+        let mut request = self.request;
+        request.start_params_json = Some(serde_json::to_string(&spec)?);
+        request.keyframes = Some(true);
+        if let Some(key) = self.cache {
+            request.cache_key = cache_key(&spec, &key)?;
+        }
+        let response = server.json("RunForkTree", request).await?;
+        let report: Report = serde_json::from_value(response)?;
+        Ok((report, drivers, replay))
+    }
+
+    async fn run_on(self, server: &mut Server, test: Option<&str>) -> Result<Report> {
+        let (report, drivers, replay) = self.run_tree(server, test).await?;
+        let leaves = leaves(&report.branches);
+        if report.verdict != "passed"
+            || report.passed_leaves != report.total_leaves
+            || report.failed_leaves != 0
+        {
+            if let Some(id) = &report.root_cluster_id {
+                for node in drivers {
+                    match server.logs(&node, id).await {
+                        Ok(lines) => eprintln!("{node} ({id})\n{lines}"),
+                        Err(e) => eprintln!("reading {node} logs: {e:#}"),
+                    }
+                }
+            }
+            bail!(
+                "Falsim workload failed: {}",
+                serde_json::to_string_pretty(&report)?
+            );
+        }
+        ensure!(
+            report.total_leaves == leaves.len().max(1),
+            "invalid Falsim leaf count"
+        );
+        if let Some(name) = test {
+            driver::check_completion(&report, &leaves, name)?;
+        }
+        if replay != Replay::Off {
+            if leaves.is_empty() {
+                server
+                    .replay(
+                        report
+                            .root_cluster_id
+                            .as_deref()
+                            .context("missing root recording")?,
+                        replay,
+                    )
+                    .await?;
+            }
+            for leaf in leaves {
+                server
+                    .replay(
+                        leaf.cluster_id
+                            .as_deref()
+                            .context("missing branch recording")?,
+                        replay,
+                    )
+                    .await?;
+            }
+        }
+        Ok(report)
+    }
+}
+
+fn leaves(branches: &[ForkBranchResult]) -> Vec<&ForkBranchResult> {
+    let mut out = Vec::new();
+    for branch in branches {
+        if branch.children.is_empty() {
+            out.push(branch);
+        } else {
+            out.extend(leaves(&branch.children));
+        }
+    }
+    out
+}
+
+fn cache_key(spec: &Value, salt: &str) -> Result<Option<String>> {
+    if std::env::var("FALSIM_NO_SNAPSHOT_CACHE").as_deref() == Ok("1")
+        || std::env::var("FALSIM_SNAPSHOT_CACHE").as_deref() == Ok("0")
+    {
+        return Ok(None);
+    }
+    let day = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86400;
+    let mut env = BTreeMap::new();
+    for key in [
+        "SEED",
+        "SCHEDULE",
+        "NEMESIS",
+        "BUGGIFY",
+        "FAULT_FROM_MS",
+        "FAULT_UNTIL_MS",
+        "KEYFRAMES",
+        "CLOCK",
+        "SWCOUNT",
+        "KERNEL",
+        "INITRD",
+        "BIN",
+    ] {
+        env.insert(key, std::env::var(format!("FALSIM_{key}")).ok());
+    }
+    let bytes = serde_json::to_vec(&(
+        "falsim-rust-v1",
+        std::env::consts::ARCH,
+        day,
+        spec,
+        salt,
+        env,
+    ))?;
+    Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
+}

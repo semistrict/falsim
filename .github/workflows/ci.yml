@@ -45,6 +45,7 @@ jobs:
               - 'guest/**'
               - 'proto/**'
               - 'sdk/c/**'
+              - 'sdk/rust/**'
               - 'sdk/sh/**'
               - 'nix/kernel.nix'
               - 'nix/guest.nix'
@@ -657,6 +658,14 @@ jobs:
           export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
           .ci-bins/explore --nocapture
 
+      - name: Rust SDK guest and host tests
+        run: |
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          export FALSIM_BIN="$PWD/target/debug/falsim"
+          cd crates/falsim-test
+          ../../.ci-bins/rust_suite --include-ignored --nocapture
+
       - name: Python SDK end-to-end tests
         run: |
           export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
@@ -988,6 +997,12 @@ jobs:
             args+=(--no-run)
           fi
           cargo test --locked --workspace --no-fail-fast "${args[@]}" -- --nocapture
+
+      - name: Rust SDK guest and host tests
+        if: steps.kvm.outputs.available == 'true'
+        run: |
+          export FALSIM_BIN="$PWD/target/debug/falsim"
+          cargo test --locked -p falsim-test --test rust_suite -- --include-ignored --nocapture
 
       - uses: actions/setup-python@v5
         with:

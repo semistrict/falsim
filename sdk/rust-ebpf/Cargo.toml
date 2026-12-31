@@ -1,0 +1,12 @@
+[package]
+name = "falsim-ebpf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Falsim guest kernel assertions and probes for Aya eBPF programs"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+
+[workspace]
