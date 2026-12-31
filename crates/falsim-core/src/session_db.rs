@@ -1616,13 +1616,12 @@ mod tests {
         let db = SessionDb::create(&db_path, "fork_tree").unwrap();
         let input = dir.join("input");
         let bytes = vec![0x81; 65536];
-        let hash = *blake3::hash(&bytes).as_bytes();
         fs::write(&input, &bytes).unwrap();
         let prepare =
             || SourceConfig::prepare(db_path.clone(), &[(input.clone(), true)], 1, 2).unwrap();
         let tree = prepare();
         let objects = falsim_store::source::Layer::child(&db_path, tree.root, true).unwrap();
-        assert!(objects.get(&hash).unwrap().is_none());
+        assert!(objects.get(1).unwrap().is_none());
         assert_eq!(tree.inputs().unwrap(), tree.root);
         let cached = prepare();
         assert_eq!(cached.root, tree.root);
@@ -1631,7 +1630,7 @@ mod tests {
         let changed = prepare();
         assert_ne!(changed.root, tree.root);
         fs::remove_file(input).unwrap();
-        assert!(objects.get(&hash).unwrap().is_none());
+        assert!(objects.get(1).unwrap().is_none());
         let hash = tree.root;
         let branch = tree.branch.unwrap();
         let failed: Result<()> = Objects::restore_heads(&db_path, &[(branch, changed.root)], || {

@@ -17,6 +17,7 @@ const TABLES: &[(&str, &str)] = &[
     ("listing", "parent,cookie"),
     ("extents", "inode,offset"),
     ("cuts", "inode"),
+    ("objects", "blob_id"),
 ];
 
 thread_local! {
@@ -252,15 +253,21 @@ fn same_file(a: &Path, b: &Path) -> Result<bool> {
 }
 
 fn digest(conn: &Connection, schema: &str, info: Info, key: Option<Hash>) -> Result<Hash> {
-    let mut h = blake3::Hasher::new_derive_key("falsim relational filesystem v1");
+    let mut h = blake3::Hasher::new_derive_key("falsim relational filesystem v2");
     h.update(&key.unwrap_or_default())
         .update(&info.bindings)
         .update(&info.next.to_le_bytes())
         .update(&info.parent.unwrap_or_default());
     for (table, order) in TABLES {
         h.update(table.as_bytes());
+        // Bind the checksum to the layer without reading the payload at seal.
+        let fields = if *table == "objects" {
+            "branch_id,blob_id,checksum"
+        } else {
+            "*"
+        };
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT * FROM {schema}.source_{table} WHERE branch_id=1 ORDER BY {order}"
+            "SELECT {fields} FROM {schema}.source_{table} WHERE branch_id=1 ORDER BY {order}"
         ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -306,6 +313,10 @@ pub struct Layer {
     pub state: Info,
     pub key: Hash,
     pub schemas: Vec<String>,
+    // Each child allocates above every inherited ID. Siblings may reuse
+    // numbers. The immutable ranges also identify the owning database.
+    blob_ranges: Vec<(u64, usize)>,
+    pub next_blob: u64,
 }
 
 impl Layer {
@@ -334,6 +345,8 @@ impl Layer {
             },
             key: [0; 32],
             schemas: vec!["main".into()],
+            blob_ranges: Vec::new(),
+            next_blob: 1,
         })
     }
 
@@ -383,6 +396,8 @@ impl Layer {
             file: None,
             key: head.root,
             schemas: vec!["main".into()],
+            blob_ranges: Vec::new(),
+            next_blob: 1,
         };
         layer.attach(head.root)?;
         layer.state = state;
@@ -417,31 +432,45 @@ impl Layer {
             self.schemas.push(schema);
             parent = state.parent;
         }
+        for (index, schema) in self.schemas.iter().enumerate().rev() {
+            let bounds = self.sql.query_row(
+                &format!("SELECT (SELECT min(blob_id) FROM {schema}.source_objects WHERE branch_id=1), (SELECT max(blob_id) FROM {schema}.source_objects WHERE branch_id=1)"),
+                [], |row| Ok((row.get::<_,Option<u64>>(0)?, row.get::<_,Option<u64>>(1)?)),
+            )?;
+            if let (Some(first), Some(last)) = bounds {
+                ensure!(first >= self.next_blob, "overlapping VirtioFS blob IDs");
+                self.next_blob = last + 1;
+                if index != 0 {
+                    self.blob_ranges.push((last, index));
+                }
+            }
+        }
         Ok(())
     }
 
-    pub fn get(&self, key: &Hash) -> Result<Option<Vec<u8>>> {
-        self.get_in(key, &self.schemas)
+    fn owner(&self, id: u64) -> usize {
+        self.blob_ranges
+            .iter()
+            .find(|(last, _)| id <= *last)
+            .map_or(0, |(_, i)| *i)
     }
 
-    fn get_in(&self, key: &Hash, schemas: &[String]) -> Result<Option<Vec<u8>>> {
-        for schema in schemas {
-            let data: Option<Vec<u8>> = self
-                .sql
-                .prepare_cached(&format!(
-                    "SELECT data FROM {schema}.source_objects WHERE hash=?"
-                ))?
-                .query_row([key], |r| r.get(0))
-                .optional()?;
-            if let Some(bytes) = data {
-                ensure!(
-                    blake3::hash(&bytes).as_bytes() == key,
-                    "corrupt VirtioFS block"
-                );
-                return Ok(Some(bytes));
-            }
-        }
-        Ok(None)
+    pub fn get(&self, id: u64) -> Result<Option<Vec<u8>>> {
+        let schema = &self.schemas[self.owner(id)];
+        let row: Option<(Hash,Vec<u8>)> = self.sql
+            .prepare_cached(&format!(
+                "SELECT checksum,data FROM {schema}.source_objects WHERE branch_id=1 AND blob_id=? AND length(data) BETWEEN 1 AND 65536"
+            ))?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((checksum, bytes)) = row else {
+            return Ok(None);
+        };
+        ensure!(
+            blake3::hash(&bytes).as_bytes() == &checksum,
+            "corrupt VirtioFS block"
+        );
+        Ok(Some(bytes))
     }
 
     pub fn seal(&self, key: Option<Hash>) -> Result<Hash> {
@@ -515,17 +544,16 @@ impl Layer {
             copy_rows(&self.sql, schema, 1, &tx, 1, "extents")?;
         }
         {
-            let mut blocks = tx.prepare("SELECT DISTINCT hash FROM source_extents")?;
+            let mut blocks = tx.prepare("SELECT DISTINCT blob_id FROM source_extents")?;
             let mut rows = blocks.query([])?;
             while let Some(row) = rows.next()? {
-                let hash: Hash = row.get(0)?;
-                let Some(data) = self.get_in(&hash, edits)? else {
-                    self.get_in(&hash, base)?
-                        .context("missing inherited VirtioFS extent")?;
+                let id = row.get(0)?;
+                if self.owner(id) >= edits.len() {
                     continue;
-                };
-                tx.prepare_cached("INSERT INTO source_objects VALUES(?,?)")?
-                    .execute(params![hash, data])?;
+                }
+                let data = self.get(id)?.context("missing source extent")?;
+                tx.prepare_cached("INSERT INTO source_objects VALUES(1,?,?,?)")?
+                    .execute(params![id, blake3::hash(&data).as_bytes(), data])?;
             }
         }
         tx.commit()?;
@@ -545,11 +573,11 @@ impl Layer {
                 "corrupt VirtioFS metadata"
             );
             let mut query = self.sql.prepare(&format!(
-                "SELECT hash,blob_size FROM {schema}.source_extents"
+                "SELECT blob_id,blob_size FROM {schema}.source_extents"
             ))?;
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
-                let data = self.get(&row.get(0)?)?.context("missing VirtioFS data")?;
+                let data = self.get(row.get(0)?)?.context("missing VirtioFS data")?;
                 ensure!(
                     data.len() == row.get::<_, usize>(1)?,
                     "invalid VirtioFS extent payload"
@@ -618,16 +646,6 @@ impl Objects {
             for (table, _) in TABLES {
                 copy_rows(&layer.sql, schema, 1, &tx, id, table)?;
             }
-            let mut blocks = layer.sql.prepare(&format!(
-                "SELECT DISTINCT hash FROM {schema}.source_extents"
-            ))?;
-            let mut rows = blocks.query([])?;
-            while let Some(row) = rows.next()? {
-                let hash: Hash = row.get(0)?;
-                let data = layer.get(&hash)?.context("missing source extent")?;
-                tx.prepare_cached("INSERT OR IGNORE INTO source_objects VALUES(?,?)")?
-                    .execute(params![hash, data])?;
-            }
         }
         tx.commit()?;
         Ok(())
@@ -647,25 +665,6 @@ impl Objects {
             let tx = out.sql.unchecked_transaction()?;
             for (table, _) in TABLES {
                 copy_rows(&self.conn, "main", id, &tx, 1, table)?;
-            }
-            let mut blocks = self
-                .conn
-                .prepare("SELECT DISTINCT hash FROM source_extents WHERE branch_id=?")?;
-            let mut rows = blocks.query([id])?;
-            while let Some(row) = rows.next()? {
-                let hash: Hash = row.get(0)?;
-                let data: Vec<u8> = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT data FROM source_objects WHERE hash=? AND length(data)<=65536",
-                    )?
-                    .query_row([hash], |r| r.get(0))?;
-                ensure!(
-                    blake3::hash(&data).as_bytes() == &hash,
-                    "corrupt source extent"
-                );
-                tx.prepare_cached("INSERT INTO source_objects VALUES(?,?)")?
-                    .execute(params![hash, data])?;
             }
             tx.commit()?;
             ensure!(

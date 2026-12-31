@@ -3,48 +3,65 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 
+// Keep the projection explicit so the request path can skip per-column
+// name searches, independent of the SQLite table's physical column order.
+const INODE_FIELDS: &str = "inode,mount,read_only,mode,uid,gid,atime,atime_ns,mtime,mtime_ns,ctime,ctime_ns,origin,relative,captured,size,base,observed,target,listed,eof";
+
 impl Inode {
     pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        let mode: u32 = row.get("mode")?;
-        let origin = if let Some(input) = row.get("origin")? {
+        let mode: u32 = row.get(3)?;
+        let origin = if let Some(input) = row.get(12)? {
             Some(Origin {
                 input,
-                relative: row.get("relative")?,
-                captured: row.get("captured")?,
+                relative: row.get(13)?,
+                captured: row.get(14)?,
             })
         } else {
             None
         };
-        let id = row.get("inode")?;
+        let id = row.get(0)?;
         let data = match mode & 0o170000 {
             REG => Data::File(FileData {
                 id,
-                len: row.get("size")?,
-                base: row.get("base")?,
-                observed: row.get("observed")?,
+                len: row.get(15)?,
+                base: row.get(16)?,
+                observed: row.get(17)?,
                 ..Default::default()
             }),
             DIR => Data::Directory(Directory {
                 id,
                 listing: Listing {
                     id,
-                    count: row.get("listed")?,
-                    last: row.get("last_name")?,
-                    eof: row.get("eof")?,
+                    count: row.get(19)?,
+                    eof: row.get(20)?,
                     ..Default::default()
                 },
                 ..Default::default()
             }),
-            LINK => Data::Link(row.get("target")?),
+            LINK => Data::Link(row.get(18)?),
             _ => return Err(rusqlite::Error::InvalidQuery),
         };
         Ok(Self {
+            times: Times {
+                access: Timestamp {
+                    seconds: row.get(6)?,
+                    nanos: row.get(7)?,
+                },
+                modified: Timestamp {
+                    seconds: row.get(8)?,
+                    nanos: row.get(9)?,
+                },
+                changed: Timestamp {
+                    seconds: row.get(10)?,
+                    nanos: row.get(11)?,
+                },
+            },
             origin,
-            mount: row.get("mount")?,
-            read_only: row.get("read_only")?,
+            mount: row.get(1)?,
+            read_only: row.get(2)?,
             mode,
-            uid: row.get("uid")?,
-            gid: row.get("gid")?,
+            uid: row.get(4)?,
+            gid: row.get(5)?,
             data,
         })
     }
@@ -56,12 +73,10 @@ impl Inode {
         let mut observed = false;
         let mut target = None;
         let mut listed = 0;
-        let mut last = "";
         let mut eof = false;
         match &self.data {
             Data::Directory(dir) => {
                 listed = dir.listing.count;
-                last = &dir.listing.last;
                 eof = dir.listing.eof;
                 let mut insert =
                     sql.prepare_cached("INSERT OR REPLACE INTO source_dirents VALUES(1,?,?,?)")?;
@@ -73,8 +88,8 @@ impl Inode {
                 }
                 for (i, (name, kind)) in dir.listing.added.iter().enumerate() {
                     let cookie = listed - dir.listing.added.len() + i + 1;
-                    sql.prepare_cached("INSERT INTO source_listing VALUES(1,?,?,?,?)")?
-                        .execute(params![id, cookie, name, kind])?;
+                    sql.prepare_cached("INSERT INTO source_listing VALUES(1,?,?,?,?,?)")?
+                        .execute(params![id, cookie, name, kind, cookie == listed && !eof])?;
                 }
             }
             Data::File(f) => {
@@ -82,6 +97,13 @@ impl Inode {
                 base = f.base;
                 observed = f.observed;
                 if let Some(stop) = f.cut {
+                    // Each write belongs to a single extent page, even after
+                    // splitting. Whole discarded pages own no surviving bytes.
+                    // The partial page is handled by f.local below.
+                    let tail = f.len.next_multiple_of(EXTENT_PAGE);
+                    if tail <= MAX_FILE {
+                        sql.prepare_cached("DELETE FROM source_objects WHERE branch_id=1 AND blob_id IN (SELECT blob_id FROM source_extents WHERE branch_id=1 AND inode=? AND offset>=?)")?.execute(params![id, tail])?;
+                    }
                     sql.prepare_cached(
                         "DELETE FROM source_extents WHERE branch_id=1 AND inode=? AND offset>=?",
                     )?
@@ -103,23 +125,18 @@ impl Inode {
                     sql.prepare_cached(
                         "INSERT OR REPLACE INTO source_extents VALUES(1,?,?,?,?,?,?)",
                     )?
-                    .execute(params![id, at, e.hash, e.size, e.skip, e.len])?;
-                }
-                if f.cut.is_some() {
-                    // A truncate can discard entire pages outside the loaded
-                    // window. Let SQLite reclaim their private payloads.
-                    sql.prepare_cached("DELETE FROM source_objects WHERE NOT EXISTS(SELECT 1 FROM source_extents WHERE hash=source_objects.hash)")?.execute([])?;
+                    .execute(params![id, at, e.blob, e.size, e.skip, e.len])?;
                 }
                 for (&at, old) in &f.local {
-                    if f.extents.get(&at).is_none_or(|e| e.hash != old.hash) {
-                        sql.prepare_cached("DELETE FROM source_objects WHERE hash=?1 AND NOT EXISTS(SELECT 1 FROM source_extents WHERE hash=?1)")?.execute([old.hash])?;
+                    if f.extents.get(&at).is_none_or(|e| e.blob != old.blob) {
+                        sql.prepare_cached("DELETE FROM source_objects WHERE branch_id=1 AND blob_id=?1 AND NOT EXISTS(SELECT 1 FROM source_extents WHERE branch_id=1 AND blob_id=?1)")?.execute([old.blob])?;
                     }
                 }
             }
             Data::Link(bytes) => target = Some(bytes),
         }
         sql.prepare_cached(
-            "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?
         .execute(params![
             id,
@@ -128,6 +145,12 @@ impl Inode {
             self.mode,
             self.uid,
             self.gid,
+            self.times.access.seconds,
+            self.times.access.nanos,
+            self.times.modified.seconds,
+            self.times.modified.nanos,
+            self.times.changed.seconds,
+            self.times.changed.nanos,
             origin.map(|o| o.input),
             origin.map(|o| &o.relative),
             origin.and_then(|o| o.captured),
@@ -136,7 +159,6 @@ impl Inode {
             observed,
             target,
             listed,
-            last,
             eof
         ])?;
         Ok(())
@@ -212,6 +234,15 @@ impl Directory {
 }
 
 impl Listing {
+    pub(super) fn cookie(&self, db: &Layer, name: &str) -> Result<Option<usize>> {
+        for schema in &db.schemas {
+            if let Some(cookie) = db.sql.prepare_cached(&format!("SELECT cookie FROM {schema}.source_listing WHERE branch_id=1 AND parent=? AND name=?"))?.query_row(params![self.id, name], |r| r.get(0)).optional()? {
+                return Ok(Some(cookie));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn kind(&self, db: &Layer, name: &str) -> Result<Option<u32>> {
         for schema in &db.schemas {
             if let Some(kind) = db.sql.prepare_cached(&format!("SELECT kind FROM {schema}.source_listing WHERE branch_id=1 AND parent=? AND name=?"))?.query_row(params![self.id, name], |r| r.get(0)).optional()? {
@@ -220,31 +251,26 @@ impl Listing {
         }
         Ok(None)
     }
-    pub(super) fn entry(&self, db: &Layer, cookie: usize) -> Result<(String, u32)> {
+    pub(super) fn entry(&self, db: &Layer, cookie: usize) -> Result<(String, u32, bool)> {
         for schema in &db.schemas {
-            if let Some(row) = db.sql.prepare_cached(&format!("SELECT name,kind FROM {schema}.source_listing WHERE branch_id=1 AND parent=? AND cookie=?"))?.query_row(params![self.id, cookie], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
+            if let Some(row) = db.sql.prepare_cached(&format!("SELECT name,kind,page_end FROM {schema}.source_listing WHERE branch_id=1 AND parent=? AND cookie=?"))?.query_row(params![self.id, cookie], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()? {
                 return Ok(row);
             }
         }
         anyhow::bail!("missing source listing")
     }
     pub(super) fn matches(&self, db: &Layer, path: &Path) -> Result<bool> {
-        let mut after = String::new();
-        for offset in (0..self.count).step_by(256) {
-            let n = 256.min(self.count - offset);
-            let expected = (1..=n)
-                .map(|i| self.entry(db, offset + i))
-                .collect::<Result<Names>>()?;
-            if host_page(path, &after, n, |_| Ok(false))? != expected {
+        if self.count == 0 && !self.eof {
+            return Ok(true);
+        }
+        let mut cursor = HostCursor::open(self.id, open_file(path)?)?;
+        for cookie in 1..=self.count {
+            let (name, kind, _) = self.entry(db, cookie)?;
+            if cursor.next_host()? != Some((name, kind)) {
                 return Ok(false);
             }
-            after = expected
-                .last_key_value()
-                .context("missing directory page")?
-                .0
-                .clone();
         }
-        Ok(!self.eof || host_page(path, &after, 1, |_| Ok(false))?.is_empty())
+        Ok(!self.eof || cursor.next_host()?.is_none())
     }
 }
 
@@ -279,19 +305,15 @@ impl FileData {
                 } else {
                     lo + EXTENT_PAGE - 1
                 };
-                let mut stmt = db.sql.prepare_cached(&format!("SELECT offset,hash,blob_size,blob_offset,length FROM {schema}.source_extents WHERE branch_id=1 AND inode=? AND offset BETWEEN ? AND ? AND offset+length>? ORDER BY offset"))?;
-                let mut rows = stmt.query(params![
-                    self.id,
-                    first,
-                    last,
-                    if partial { start } else { lo }
-                ])?;
+                let mut stmt = db.sql.prepare_cached(&format!("SELECT offset,blob_id,blob_size,blob_offset,length FROM {schema}.source_extents WHERE branch_id=1 AND inode=? AND offset BETWEEN ? AND ? AND offset+length>? ORDER BY offset"))?;
+                let mut rows =
+                    stmt.query(params![self.id, first, last, if partial { start } else { lo }])?;
                 let mut found = false;
                 while let Some(row) = rows.next()? {
                     found = true;
                     let at = row.get(0)?;
                     let extent = Extent {
-                        hash: row.get(1)?,
+                        blob: row.get(1)?,
                         size: row.get(2)?,
                         skip: row.get(3)?,
                         len: row.get(4)?,
@@ -342,7 +364,7 @@ pub(super) fn inode(db: &Layer, id: u64) -> Result<Inode> {
         if let Some(node) = db
             .sql
             .prepare_cached(&format!(
-                "SELECT * FROM {schema}.source_inodes WHERE branch_id=1 AND inode=?"
+                "SELECT {INODE_FIELDS} FROM {schema}.source_inodes WHERE branch_id=1 AND inode=?"
             ))?
             .query_row([id], Inode::row)
             .optional()?
@@ -366,9 +388,9 @@ pub(super) fn save(
     bincode::serialize_into(&mut h, &changes)?;
     let key = *h.finalize().as_bytes();
     let tx = db.sql.savepoint()?;
-    for (hash, data) in batch {
-        tx.prepare_cached("INSERT OR IGNORE INTO source_objects VALUES(?,?)")?
-            .execute(params![hash, data])?;
+    for (i, (checksum, data)) in batch.iter().enumerate() {
+        tx.prepare_cached("INSERT INTO source_objects VALUES(1,?,?,?)")?
+            .execute(params![db.next_blob + i as u64, checksum, data])?;
     }
     for (id, node) in changes {
         node.save(&tx, id)?;
@@ -378,6 +400,7 @@ pub(super) fn save(
             .execute([next])?;
     }
     tx.commit()?;
+    db.next_blob += batch.len() as u64;
     db.state.next = next;
     db.key = key;
     Ok(key)

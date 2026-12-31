@@ -2831,12 +2831,12 @@ impl Machine {
                 let Some(vfs) = self.virtio_fs.as_mut() else {
                     unreachable!()
                 };
-                let outcome = vfs.write_with_dax(
+                let outcome = vfs.write_at(
                     offset,
                     val,
                     0,
                     &mut self.dev.ram,
-                    PAGE_SIZE as u64,
+                    virtio_fs::FsAccess::new(PAGE_SIZE as u64, self.dev.epoch, self.dev.clock.now),
                     |prev_mappings, staged_mappings| {
                         let Some(cov) = cov_region else {
                             bail!("virtio-fs DAX remap requested without coverage region");

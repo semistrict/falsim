@@ -1950,11 +1950,10 @@ fn read_tree_snapshot(db: &mut SessionDb, snap_id: i64) -> Result<DecodedSavedSn
         pending_guest_fork: state.pending_guest_fork,
     };
     let validated = validate_saved_snapshot_fields(raw).context(payload)?;
-    crate::cluster::visit_sources(
+    crate::cluster::check_source_roots(
         db.path(),
         &validated.manifest,
         validated.keyframes.current_slice(),
-        None,
     )
     .context(payload)?;
     let mut keyframes = validated.keyframes.into_current();

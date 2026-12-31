@@ -38,16 +38,24 @@ what becomes part of the snapshot.
 - Looking up a name records its metadata or the fact that it was missing.
   A lookup leaves sibling names alone. It records a symlink target at
   lookup. Binding a single file can trigger a lookup during guest boot.
-- Reading a directory records its immediate names and types in sorted
-  pages. Each new page scans immediate names to select the next sorted
-  range with a bounded buffer. Falsim skips `.falsim` and does not descend
-  into child directories. Removing a previously listed name on the host
-  or changing its type can make the first lookup of that name fail.
+- Reading a directory records the immediate names, types, native order and
+  page boundaries returned to the guest. Sequential reads reuse a live host
+  cursor. Each device caches up to 16 directory cursors. After eviction,
+  rewind, fork, reopen or a change to the directory, Falsim can start a
+  new cursor and skip the recorded names using their SQLite index.
+  It skips `.falsim` and does not descend into child directories. Removing
+  a listed name on the host or changing its type can make its first lookup
+  fail.
 - Reading a file saves only the byte ranges requested through VirtioFS.
   Linux can request a page for a smaller application read. Falsim reads
   only the gaps left by earlier reads and guest writes.
 - A write stores the bytes supplied by the guest. Truncating a file
   discards its tail without reading it.
+- Host access, modification and change times are captured with the metadata.
+  Guest reads leave access time unchanged. Guest mutations use the node’s
+  virtual wall clock, and explicit access and modification times are honored
+  at nanosecond precision. A host file can have a date later than the VM’s
+  simulated date, which matters for timestamp-based build tools.
 
 For example, take a snapshot after reading the first page of `config.py`
 and before looking up `main.py`. Edit both files and restore the snapshot
@@ -58,10 +66,21 @@ If the host file has shrunk below an uncaptured range, that read fails.
 
 **Replay uses only recorded observations.** Saving a snapshot never
 fetches unread bytes. Branches from a live snapshot inherit observations
-through the snapshot and record new ones independently. The separate `cluster fork` command
-reruns a finished recording with the parent's full recorded input set,
-including observations made after the requested time. Restarting a node
+through the snapshot and record new ones independently. Restarting a node
 drops guest writes and keeps the inputs already observed by that branch.
+
+For a finished recording, `cluster fork` reruns the original schedule up
+to the requested time. It rebuilds the fork’s input history from the
+parent’s recorded answers to those requests. The new schedule and live
+host access begin at the fork boundary. This replay costs time and can
+copy captured bytes into the new recording. A live snapshot shares its
+existing layers directly.
+
+If the parent read `a.py` at 2 seconds and first read `b.py` at 8 seconds,
+edit both files and fork at 5 seconds. The fork sees the recorded `a.py`
+and the edited `b.py`. Replaying the original still returns both original
+files. The same rule applies to missing names, partial directory listings
+and byte ranges within a file.
 
 Standalone snapshots and replayable exports carry captured ranges and
 metadata. Only the original entry store has the host path bindings. An
@@ -124,9 +143,10 @@ node's observed inputs. The device carries a second root for guest edits.
 Each node in each fork writes private SQLite databases under
 `falsim.sqlite.sources/`. Inputs and edits have separate lifetimes because
 a restart keeps only the inputs. Inodes, directory entries, listing cookies
-and extent mappings are indexed rows. Only file bytes go into the content
-store, in pieces up to 64 KiB. A split extent can reuse part of an older
-piece without copying its bytes.
+and extent mappings are indexed rows. Extents point to integer blob IDs
+in the same layer or an ancestor. A split extent can reuse part of an older
+piece without copying its bytes. Each blob holds up to 64 KiB and has a
+separate checksum. Identical new writes can occupy separate rows.
 
 Starting a filesystem branch inserts a pointer and copies no files or
 metadata rows. On first use, the device attaches sealed parent databases
@@ -146,9 +166,13 @@ database. The boot layer and first snapshot stay shared. The cost of that
 snapshot grows with the accumulated edits.
 Existing snapshots retain their original files until garbage collection.
 
-VM restore, validation and portable export have costs separate from
-creating a filesystem branch. Standalone snapshots and replayable exports
-copy selected layers into one SQLite database, without local paths.
+Reopening a local recording checks layer ancestry and mount entries.
+It verifies each blob on access. Garbage collection, export and portable
+restore check all referenced content and verify the directory graph with
+a temporary SQLite index. VM restore and portable export have costs
+separate from creating a filesystem branch. Standalone snapshots and
+replayable exports copy selected layers into one SQLite database, without
+local paths.
 Replay reconstructs guest edits in temporary databases. Exploration skips
 the persistent warm-root cache when nodes have source mounts. Source files
 use ordinary FUSE reads. Only the coverage device supports DAX.
@@ -156,10 +180,11 @@ use ordinary FUSE reads. Only the coverage device supports DAX.
 Sources must be existing regular files or directories. Falsim preserves
 symlinks inside directories for the guest to resolve. It rejects a symlink
 as the source itself. Falsim checks for unsupported special files,
-non-UTF-8 names and paths deeper than 128 levels on demand. Each node has
-a limit of about one million inodes, including files created and then
-deleted. Guest targets must be
-absolute, have no symlink components and avoid `/dev`, `/proc` and `/sys`.
+non-UTF-8 names and paths deeper than 128 levels on demand. Inode numbers
+use 62 bits so guest directory cookies fit in signed offsets. Deleted
+inodes remain available to open handles and can still consume storage.
+Guest targets must be absolute, have no symlink components and avoid
+`/dev`, `/proc` and `/sys`.
 Keep source targets, inline files and persistent disk mounts separate.
 
 ## Benchmarks
@@ -170,8 +195,9 @@ directly to the production source handler. It checks the byte count captured
 from a sparse 1 TiB file and measures directory pages, metadata, branch
 creation and concurrent writes. The regular test suite also counts actual
 SQLite connection attempts. Across 385 requests it expects exactly one
-catalog connection, one input connection and one guest connection. A second test overwrites and syncs a page 1,024
-times and checks that the final version survives a snapshot flush.
+catalog connection, one input connection and one guest connection. A
+second test overwrites and syncs a page 1,024 times and checks that the
+final version survives a snapshot flush.
 
 The sustained writer benchmark runs one, four and eight branches from
 the same parent. Each branch commits 128 batches of sixteen distinct

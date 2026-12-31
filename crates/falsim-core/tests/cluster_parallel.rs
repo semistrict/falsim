@@ -6104,6 +6104,10 @@ fn source_mount_forks_reopen_without_the_checkout() {
     let source = tmp.dir.join("src");
     fs::create_dir_all(source.join("sub")).unwrap();
     fs::write(source.join("sub/input"), "initial").unwrap();
+    fs::File::open(source.join("sub/input"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890))
+        .unwrap();
     fs::create_dir_all(source.join("listed")).unwrap();
     fs::write(source.join("listed/first"), "untouched").unwrap();
     fs::create_dir_all(source.join("unvisited")).unwrap();
@@ -6161,7 +6165,7 @@ fn source_mount_forks_reopen_without_the_checkout() {
                 let mut conn = falsim_store::connect_sqlite(&path, "ro").unwrap();
                 diesel::select(
                     diesel::dsl::sql::<diesel::sql_types::Bool>(
-                        "EXISTS (SELECT 1 FROM source_objects WHERE hash = ",
+                        "EXISTS (SELECT 1 FROM source_objects WHERE checksum = ",
                     )
                     .bind::<diesel::sql_types::Binary, _>(blake3::hash(bytes).as_bytes().as_slice())
                     .sql(")"),
@@ -6211,7 +6215,11 @@ fn source_mount_forks_reopen_without_the_checkout() {
     assert!(!captured(b"never demanded"));
     assert!(!captured(b"never needed"));
     assert_eq!(untouched.metadata().unwrap().accessed().unwrap(), std::time::UNIX_EPOCH);
-    fs::remove_dir_all(&source).unwrap();
+    // sub/input and the negative lookup were observed before 200ms.
+    // The parent first read later after the one-second sleep.
+    fs::write(source.join("sub/input"), "changed").unwrap();
+    fs::write(source.join("later"), "other").unwrap();
+    assert!(node_stdout_text(&run, "app").contains("observed=later"));
     let check_replay = |run: &ClusterRun, home: &Home| {
         let result = run.replay(home, CompareMachine::Every).unwrap();
         assert!(result.identical, "{result:?}");
@@ -6227,7 +6235,10 @@ fn source_mount_forks_reopen_without_the_checkout() {
         fork.manifest.outcome.as_ref().unwrap().nodes[0].status,
         Some(0)
     );
+    assert!(node_stdout_text(&fork, "app").contains("observed=other"));
+    fs::remove_dir_all(&source).unwrap();
     check_replay(&fork, &tmp.home);
+    check_replay(&run, &tmp.home);
     let archive = tmp.dir.join("mounted.fls");
     falsim_core::export::export(
         &tmp.home,
@@ -6271,7 +6282,7 @@ fn source_mount_forks_reopen_without_the_checkout() {
     };
     let replace = |value: &[u8]| {
         let mut conn = falsim_store::connect_sqlite(&path, "rw").unwrap();
-        let rows = diesel::sql_query("UPDATE source_objects SET data = ? WHERE hash = ?")
+        let rows = diesel::sql_query("UPDATE source_objects SET data = ? WHERE checksum = ?")
             .bind::<diesel::sql_types::Binary, _>(value)
             .bind::<diesel::sql_types::Binary, _>(blake3::hash(b"initial").as_bytes().as_slice())
             .execute(&mut conn)

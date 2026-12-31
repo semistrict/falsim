@@ -3360,7 +3360,7 @@ pub(crate) fn compute_cluster_id(
     let mut hasher = blake3::Hasher::new();
     for n in nodes {
         if n.spec.job.sources.is_some() {
-            hasher.update(b"virtiofs-sources-v1");
+            hasher.update(b"virtiofs-sources-v2");
             if let Some(root) = n.source_inputs {
                 hasher.update(&root);
             }
@@ -3544,6 +3544,31 @@ fn walk_sources(
     destination: Option<&falsim_store::source::Objects>,
     mut mark: impl FnMut([u8; 32]),
 ) -> Result<()> {
+    for_each_source(db, manifest, frames, |source, roots, ro| {
+        source.visit(roots, ro, destination, &mut mark)
+    })
+}
+
+pub(crate) fn check_source_roots(
+    db: &Path,
+    manifest: &ClusterManifest,
+    frames: &[ClusterKeyframe],
+) -> Result<()> {
+    for_each_source(db, manifest, frames, |source, roots, ro| {
+        source.check_roots(roots, ro)
+    })
+}
+
+fn for_each_source(
+    db: &Path,
+    manifest: &ClusterManifest,
+    frames: &[ClusterKeyframe],
+    mut visit: impl FnMut(
+        falsim_vmm::source_fs::SourceConfig,
+        &std::collections::BTreeSet<falsim_store::Hash>,
+        &[bool],
+    ) -> Result<()>,
+) -> Result<()> {
     for (i, node) in manifest.nodes.iter().enumerate() {
         if let Some(tree) = &node.spec.job.sources {
             let roots = frames
@@ -3561,9 +3586,9 @@ fn walk_sources(
                 })
                 .collect();
             let read_only: Vec<_> = tree.mounts.iter().map(|m| m.read_only).collect();
-            falsim_vmm::source_fs::SourceConfig::recorded(db.to_owned(), tree.root)
-                .with_inputs(node.source_inputs.context("missing VirtioFS input root")?)
-                .visit(&roots, &read_only, destination, &mut mark)?;
+            let source = falsim_vmm::source_fs::SourceConfig::recorded(db.to_owned(), tree.root)
+                .with_inputs(node.source_inputs.context("missing VirtioFS input root")?);
+            visit(source, &roots, &read_only)?;
         }
     }
     Ok(())
@@ -4919,22 +4944,42 @@ impl ClusterRun {
         let at_ns = at_ms.saturating_mul(1_000_000);
         let mut net_cfg: NetSwitchConfig = serde_json::from_value(self.manifest.network_json.clone())?;
         let new_seed = seed.unwrap_or(self.manifest.seed);
-        net_cfg.seed = mix64(new_seed ^ schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        net_cfg.fault_window = at_ns..u64::MAX;
-        if schedule != 0 && net_cfg.jitter_ns == 0 {
-            net_cfg.jitter_ns = net_cfg.latency_ns / 4;
-        }
-
         let mut nodes_manifest = self.manifest.nodes.clone();
-        for (idx, nm) in nodes_manifest.iter_mut().enumerate() {
-            if let Some(s) = seed {
-                nm.spec.seed = mix64(s ^ (idx as u64).wrapping_add(1));
-            }
-            nm.spec.schedule = if schedule == 0 {
-                0
-            } else {
-                mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+        let mounted = nodes_manifest.iter().any(|n| n.spec.job.sources.is_some());
+        if mounted {
+            // Run the original schedule up to an exact slice boundary. Applying
+            // the new seed at boot could change which files the prefix reads.
+            let branch = falsim_vmm::net::BranchConfig {
+                seed: new_seed,
+                schedule,
+                fault_window: at_ns..u64::MAX,
+                nemesis: net_cfg.nemesis.clone(),
+                buggify_enabled: net_cfg.buggify_enabled,
+                ..Default::default()
             };
+            net_cfg.faults.push(ScheduledFault {
+                at_ns,
+                at_step: None,
+                kind: FaultKind::ApplyBranch { branch: Box::new(branch) },
+            });
+            net_cfg.faults.sort_by_key(|f| (f.at_ns, f.at_step.unwrap_or(0)));
+        } else {
+            net_cfg.seed = mix64(new_seed ^ schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            net_cfg.fault_window = at_ns..u64::MAX;
+            if schedule != 0 && net_cfg.jitter_ns == 0 {
+                net_cfg.jitter_ns = net_cfg.latency_ns / 4;
+            }
+
+            for (idx, nm) in nodes_manifest.iter_mut().enumerate() {
+                if let Some(s) = seed {
+                    nm.spec.seed = mix64(s ^ (idx as u64).wrapping_add(1));
+                }
+                nm.spec.schedule = if schedule == 0 {
+                    0
+                } else {
+                    mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+                };
+            }
         }
 
         let stop_when = parse_stop_when(Some(&self.manifest.stop_when), false)?;
@@ -4967,7 +5012,12 @@ impl ClusterRun {
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
-        let cluster_config = config_from_recording(home, &manifest, &self.dir)?;
+        let mut cluster_config = config_from_recording(home, &manifest, &self.dir)?;
+        for node in &mut cluster_config.nodes {
+            if let Some(fs) = &mut node.config.sources {
+                fs.fork_at(at_ns);
+            }
+        }
         let prepared = PreparedCluster {
             id,
             manifest,
@@ -5865,7 +5915,7 @@ pub(crate) fn load_cluster_keyframes(
         out.push(decode_keyframe(&row.payload)?);
     }
     validate_cluster_keyframe_ram(&out, manifest)?;
-    visit_sources(db.path(), manifest, &out, None)?;
+    check_source_roots(db.path(), manifest, &out)?;
     Ok(out)
 }
 

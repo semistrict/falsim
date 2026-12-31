@@ -1,4 +1,4 @@
-//! Run the production FUSE dispatcher against a disk-backed SQLite databases.
+//! Run the production FUSE dispatcher against disk-backed SQLite databases.
 //! See docs/source-mounts.md for the commands and the guest comparison.
 use super::*;
 use diesel::connection::SimpleConnection;
@@ -63,7 +63,7 @@ fn io(op: u32, offset: u64, size: u32) -> Vec<u8> {
 
 fn dispatch(fs: &SourceConfig, root: &mut Hash, req: &[u8], errno: i32) -> Result<Vec<u8>> {
     let result = fs
-        .request(root, req)?
+        .request(root, req, Timestamp::default())?
         .context("request bypassed source device")?;
     assert_eq!(le_u32(&result[4..]) as i32, -errno);
     Ok(result)
@@ -392,6 +392,60 @@ fn requests() -> Result<()> {
 }
 
 #[test]
+fn sequential_listing_reuses_one_cursor_and_replays_native_pages() -> Result<()> {
+    let dir = Fixture::new("native-pages")?;
+    let path = dir.0.join("src");
+    fs::create_dir(&path)?;
+    fs::create_dir(path.join(".falsim"))?;
+    for i in 0..48 {
+        let name = format!("{i}{}", "x".repeat(i % 4 * 12));
+        fs::write(path.join(name), [])?;
+    }
+    let native = fs::read_dir(&path)?
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != ".falsim")
+        .collect::<Vec<_>>();
+    let opens = CURSOR_OPENS.get();
+    let fs = dir.mount(&path, false)?;
+    let mut root = fs.root;
+    assert_eq!(CURSOR_OPENS.get(), opens);
+    let mut pages = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = dispatch(&fs, &mut root, &io(28, offset, 96), 0)?;
+        pages.push((offset, page.clone()));
+        let mut entries = &page[16..];
+        if entries.is_empty() {
+            break;
+        }
+        while !entries.is_empty() {
+            let len = le_u32(&entries[16..]) as usize;
+            assert_eq!(&entries[24..24 + len], native[offset as usize].as_bytes());
+            assert_eq!(le_u32(&entries[20..]), REG >> 12);
+            offset += 1;
+            assert_eq!(le_u64(&entries[8..]), offset);
+            entries = &entries[(24 + len).next_multiple_of(8)..];
+        }
+    }
+    assert_eq!(offset as usize, native.len());
+    assert_eq!(CURSOR_OPENS.get(), opens + 1);
+    let replay = SourceConfig::recorded(dir.db(), fs.root).with_inputs(fs.inputs()?);
+    fs::remove_dir_all(path)?;
+    for config in [&fs, &replay] {
+        let mut root = config.root;
+        for (offset, expected) in &pages {
+            // A larger buffer must still respect the original page boundaries.
+            assert_eq!(
+                dispatch(config, &mut root, &io(28, *offset, 4096), 0)?,
+                *expected
+            );
+        }
+    }
+    assert_eq!(CURSOR_OPENS.get(), opens + 1);
+    Ok(())
+}
+
+#[test]
 fn partial_directory_pages_survive_removal_and_replay() -> Result<()> {
     let dir = Fixture::new("page")?;
     let path = dir.0.join("src");
@@ -402,7 +456,10 @@ fn partial_directory_pages_survive_removal_and_replay() -> Result<()> {
     let fs = dir.mount(&path, false)?;
     let mut root = fs.root;
     let first = dispatch(&fs, &mut root, &io(28, 0, 32), 0)?;
-    assert_eq!(first[40], b'a');
+    let native = fs::read_dir(&path)?
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(first[40], native[0].as_bytes()[0]);
     let inputs = fs.inputs()?;
     let store = Layer::child(&dir.db(), inputs, true)?;
     let Data::Directory(names) = read_inode(&store, 3)?.data else {
@@ -410,12 +467,17 @@ fn partial_directory_pages_survive_removal_and_replay() -> Result<()> {
     };
     assert_eq!(names.listing.count, 1);
     assert!(!names.listing.eof);
-    fs::remove_file(path.join("b"))?;
+    fs::remove_file(path.join(&native[1]))?;
     fs::write(path.join("c"), "c")?;
-    dispatch(&fs, &mut root, &request(1, 3, b"a\0"), 0)?;
-    dispatch(&fs, &mut root, &request(10, 3, b"a\0"), 0)?;
+    let name = format!("{}\0", native[0]);
+    dispatch(&fs, &mut root, &request(1, 3, name.as_bytes()), 0)?;
+    dispatch(&fs, &mut root, &request(10, 3, name.as_bytes()), 0)?;
     let next = dispatch(&fs, &mut root, &io(28, 1, 32), 0)?;
-    assert_eq!(next[40], b'c');
+    let expected = fs::read_dir(&path)?
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| *n != native[0])
+        .unwrap();
+    assert_eq!(next[40], expected.as_bytes()[0]);
     let replay = SourceConfig::recorded(dir.db(), fs.root).with_inputs(inputs);
     let mut replay_root = replay.root;
     fs::remove_dir_all(&path)?;
@@ -423,7 +485,11 @@ fn partial_directory_pages_survive_removal_and_replay() -> Result<()> {
         dispatch(&replay, &mut replay_root, &io(28, 0, 32), 0)?,
         first
     );
-    assert!(replay.request(&mut replay_root, &io(28, 1, 32)).is_err());
+    assert!(
+        replay
+            .request(&mut replay_root, &io(28, 1, 32), Timestamp::default())
+            .is_err()
+    );
     Ok(())
 }
 
@@ -446,13 +512,11 @@ fn repeated_syncs_keep_only_the_live_versions_until_snapshot() -> Result<()> {
         dispatch(&fs, &mut current, &sync, 0)?;
     }
     // A snapshot only publishes the last version.
-    let first = *blake3::hash(&[0; 4096]).as_bytes();
-    let last = *blake3::hash(&write[80..]).as_bytes();
     assert!(!layer_path(&dir.db(), &current).exists());
     fs.flush(&current)?;
     let db = Layer::child(&dir.db(), current, true)?;
-    assert!(db.get(&first)?.is_none());
-    assert!(db.get(&last)?.is_some());
+    assert!(db.get(2)?.is_none());
+    assert_eq!(db.get(1025)?.unwrap(), &write[80..]);
     let reopened = fs.clone();
     for req in [write, tail] {
         let read = io(15, le_u64(&req[48..]), 4096);
@@ -612,7 +676,11 @@ fn rejected_edit_rolls_back_its_bytes_and_keeps_prior_writes() -> Result<()> {
         "CREATE TEMP TRIGGER reject BEFORE INSERT ON source_inodes BEGIN SELECT RAISE(ABORT, 'write failed'); END",
     )?;
     write[80..].copy_from_slice(b"lost");
-    assert!(source.request(&mut root, &write).is_err());
+    assert!(
+        source
+            .request(&mut root, &write, Timestamp::default())
+            .is_err()
+    );
     assert_eq!(root, before);
     sql("DROP TRIGGER reject")?;
     assert_eq!(
@@ -621,7 +689,7 @@ fn rejected_edit_rolls_back_its_bytes_and_keeps_prior_writes() -> Result<()> {
     );
     source.flush(&root)?;
     let db = Layer::child(&dir.db(), root, true)?;
-    assert!(db.get(blake3::hash(b"lost").as_bytes())?.is_none());
+    assert!(db.get(2)?.is_none());
     dispatch(&source, &mut root, &write, 0)?;
     assert_eq!(
         &dispatch(&source, &mut root, &io(15, 0, 4), 0)?[16..],
@@ -672,5 +740,261 @@ fn consolidation_keeps_the_base_and_masks_truncated_pages() -> Result<()> {
         layers.insert(k);
     })?;
     assert!(layers.contains(&base));
+    Ok(())
+}
+
+#[test]
+fn guest_times_use_recorded_metadata_and_virtual_time() -> Result<()> {
+    let dir = Fixture::new("times")?;
+    let path = dir.0.join("source");
+    fs::write(&path, b"input")?;
+    let source = dir.mount(&path, false)?;
+    let file = fs::File::open(&path)?;
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(123, 456))?;
+    let host = Times::host(&file.metadata()?);
+    let mut root = source.root;
+    let stat = request(3, 3, &[0; 16]);
+    let times = |reply: &[u8]| {
+        let stamp = |i: usize| Timestamp {
+            seconds: le_u64(&reply[56 + i * 8..]) as i64,
+            nanos: le_u32(&reply[80 + i * 4..]),
+        };
+        Times {
+            access: stamp(0),
+            modified: stamp(1),
+            changed: stamp(2),
+        }
+    };
+    assert_eq!(times(&dispatch(&source, &mut root, &stat, 0)?), host);
+    let read = io(15, 0, 5);
+    dispatch(&source, &mut root, &read, 0)?;
+    assert_eq!(times(&dispatch(&source, &mut root, &stat, 0)?), host);
+    let inputs = source.inputs()?;
+    fs::remove_file(&path)?;
+    let replay = SourceConfig::recorded(dir.db(), source.root).with_inputs(inputs);
+    let now = Timestamp::guest(1000, 2_000_000_017);
+    let write = io(16, 0, 2);
+    let mut replay_root = replay.root;
+    for (fs, key) in [(&source, &mut root), (&replay, &mut replay_root)] {
+        assert_eq!(times(&dispatch(fs, key, &stat, 0)?), host);
+        fs.request(key, &write, now)?;
+        let mut expected = host;
+        expected.touch(now);
+        assert_eq!(times(&dispatch(fs, key, &stat, 0)?), expected);
+        let mut body = [0; 88];
+        body[..4].copy_from_slice(&(16u32 | 32 | 128).to_le_bytes());
+        body[40..48].copy_from_slice(&(-17i64).to_le_bytes());
+        body[60..64].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+        let before = *key;
+        dispatch(fs, key, &request(4, 3, &body), 22)?;
+        assert_eq!(*key, before);
+        body[60..64].copy_from_slice(&987_654_321u32.to_le_bytes());
+        fs.request(key, &request(4, 3, &body), now)?;
+        expected.access = now;
+        expected.modified = Timestamp {
+            seconds: -17,
+            nanos: 987_654_321,
+        };
+        assert_eq!(times(&dispatch(fs, key, &stat, 0)?), expected);
+    }
+    assert_eq!(root, replay_root);
+    source.flush(&root)?;
+    assert_eq!(
+        times(&dispatch(&source.clone(), &mut root, &stat, 0)?)
+            .modified
+            .seconds,
+        -17
+    );
+    Ok(())
+}
+
+#[test]
+fn local_reopen_checks_data_on_access_and_full_validation_checks_everything() -> Result<()> {
+    let dir = Fixture::new("lazy-open")?;
+    let path = dir.0.join("file");
+    fs::write(&path, b"abcdefgh")?;
+    let source = dir.mount(&path, true)?;
+    let mut root = source.root;
+    dispatch(&source, &mut root, &io(15, 0, 4), 0)?;
+    dispatch(&source, &mut root, &io(15, 4, 4), 0)?;
+    let inputs = source.inputs()?;
+    drop(source);
+    let db = rusqlite::Connection::open(layer_path(&dir.db(), &inputs))?;
+    assert_eq!(
+        db.execute(
+            "UPDATE source_objects SET data=x'00000000' WHERE blob_id=2",
+            []
+        )?,
+        1
+    );
+    drop(db);
+    fs::remove_file(path)?;
+    let offline = SourceConfig::recorded(dir.db(), root).with_inputs(inputs);
+    offline.check_roots(&BTreeSet::new(), &[true])?;
+    assert!(offline.check_roots(&BTreeSet::new(), &[false]).is_err());
+    assert_eq!(
+        &dispatch(&offline, &mut root, &io(15, 0, 4), 0)?[16..],
+        b"abcd"
+    );
+    assert!(dispatch(&offline, &mut root, &io(15, 4, 4), 0).is_err());
+    assert!(
+        offline
+            .visit(&BTreeSet::new(), &[true], None, |_| {})
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn allocation_and_directory_cookies_cross_a_million_inodes() -> Result<()> {
+    let dir = Fixture::new("inode-range")?;
+    let path = dir.0.join("src");
+    fs::create_dir(&path)?;
+    let fs = dir.mount(&path, false)?;
+    let mut root = fs.root;
+    dispatch(&fs, &mut root, &request(3, 3, &[0; 16]), 0)?;
+    // Jump the allocator to the boundary without creating a million fixtures.
+    {
+        let mut guard = fs.requests.0.lock().unwrap();
+        let guest = guard.as_mut().unwrap().guest.as_mut().unwrap();
+        guest.state.next = 999_999;
+    }
+    for i in 0..3 {
+        let mut body = vec![0; 16];
+        body.extend(format!("f{i}\0").as_bytes());
+        let created = dispatch(&fs, &mut root, &request(35, 3, &body), 0)?;
+        let id = le_u64(&created[16..]);
+        assert_eq!(id, 999_999 + i);
+        dispatch(&fs, &mut root, &request(14, id, &[0; 8]), 0)?;
+    }
+    fs.flush(&root)?;
+    let fs = fs.clone();
+    let first = dispatch(&fs, &mut root, &io(28, 0, 64), 0)?;
+    assert_eq!(first.len(), 16 + 64);
+    let cookie = le_u64(&first[56..]);
+    assert_eq!(cookie, LOCAL_COOKIE + 1_000_000);
+    let page = dispatch(&fs, &mut root, &io(28, cookie, 32), 0)?;
+    assert_eq!(page.len(), 16 + 32);
+    assert_eq!(le_u64(&page[16..]), 1_000_001);
+    assert_eq!(le_u64(&page[24..]), LOCAL_COOKIE + 1_000_001);
+    Ok(())
+}
+
+#[test]
+fn identical_writes_get_independent_integer_ids_across_forks() -> Result<()> {
+    let dir = Fixture::new("blob-ids")?;
+    let path = dir.0.join("file");
+    fs::write(&path, b"")?;
+    let source = dir.mount(&path, false)?;
+    let mut base = source.root;
+    for offset in [0, 4] {
+        let mut write = io(16, offset, 4);
+        write[80..].copy_from_slice(b"same");
+        dispatch(&source, &mut base, &write, 0)?;
+    }
+    source.flush(&base)?;
+    let layer = Layer::child(&dir.db(), base, true)?;
+    assert_eq!(layer.get(1)?.unwrap(), b"same");
+    assert_eq!(layer.get(2)?.unwrap(), b"same");
+    let mut roots = BTreeSet::new();
+    for value in [b"left", b"rght"] {
+        let mut child = source.clone().with_inputs(source.inputs()?);
+        child.start_branch()?;
+        let mut key = base;
+        let mut write = io(16, 4, 4);
+        write[80..].copy_from_slice(value);
+        dispatch(&child, &mut key, &write, 0)?;
+        child.flush(&key)?;
+        assert!(roots.insert(key));
+        let layer = Layer::child(&dir.db(), key, true)?;
+        assert_eq!(layer.get(1)?.unwrap(), b"same");
+        assert_eq!(layer.get(3)?.unwrap(), value);
+    }
+    let portable = Fixture::new("blob-portable")?;
+    let dest = Objects::open(&portable.db(), true)?;
+    source.visit(&roots, &[false], Some(&dest), |_| {})?;
+    let imported = SourceConfig::recorded(portable.db(), source.root);
+    imported.visit(&roots, &[false], None, |_| {})?;
+    Ok(())
+}
+
+#[test]
+fn finished_fork_keeps_only_prefix_ranges_names_and_listing_pages() -> Result<()> {
+    let dir = Fixture::new("prefix")?;
+    let path = dir.0.join("src");
+    fs::create_dir(&path)?;
+    fs::write(path.join("a"), b"parent")?;
+    fs::write(path.join("b"), b"parent")?;
+    let mut names = fs::read_dir(&path)?;
+    let early = names.next().unwrap()?.file_name().into_string().unwrap();
+    let late = names.next().unwrap()?.file_name().into_string().unwrap();
+    fs::write(path.join(&early), b"abcdef")?;
+    let original = dir.mount(&path, false)?;
+    let mut root = original.root;
+    let lookup = request(1, 3, format!("{early}\0").as_bytes());
+    let missing = request(1, 3, b"missing\0");
+    let first = io(28, 0, 32);
+    let second = io(28, 1, 32);
+    let mut start = io(15, 0, 2);
+    start[16..24].copy_from_slice(&4u64.to_le_bytes());
+    let mut full = io(15, 0, 8);
+    full[16..24].copy_from_slice(&4u64.to_le_bytes());
+    let mut prefix = Vec::new();
+    for (req, errno) in [(&lookup, 0), (&missing, 2), (&first, 0), (&start, 0)] {
+        prefix.push((req, dispatch(&original, &mut root, req, errno)?));
+    }
+    let before = root;
+    assert_eq!(
+        dispatch(&original, &mut root, &second, 0)?[40],
+        late.as_bytes()[0]
+    );
+    assert_eq!(&dispatch(&original, &mut root, &full, 0)?[16..], b"abcdef");
+    let later = request(1, 3, b"z\0");
+    dispatch(&original, &mut root, &later, 2)?;
+    let parent = SourceConfig::recorded(dir.db(), original.root).with_inputs(original.inputs()?);
+    let mut fork = parent.clone();
+    fork.fork_at(5);
+    fork.start_branch()?;
+    fs::write(path.join(&early), b"01234567")?;
+    fs::remove_file(path.join(&late))?;
+    fs::write(path.join("c"), b"fork")?;
+    fs::write(path.join("missing"), b"still missing")?;
+    let mut child = fork.root;
+    for (req, reply) in &prefix {
+        assert_eq!(
+            fork.request_at(&mut child, req, Timestamp::default(), 5)?
+                .unwrap(),
+            *reply
+        );
+    }
+    assert_eq!(child, before);
+    let mut run = |req: &[u8]| -> Result<Vec<u8>> {
+        fork.request_at(&mut child, req, Timestamp::default(), 6)?
+            .context("no reply")
+    };
+    assert_eq!(le_u32(&run(&missing)?[4..]) as i32, -2);
+    assert_eq!(&run(&full)?[16..], b"ab2345");
+    assert_eq!(run(&second)?[40], b'c');
+    fs::write(path.join("z"), b"now present")?;
+    assert_eq!(le_u32(&run(&later)?[4..]), 0);
+    let saved = SourceConfig::recorded(dir.db(), fork.root).with_inputs(fork.inputs()?);
+    fs::remove_dir_all(path)?;
+    for (config, name, data, errno) in [
+        (parent, late.as_bytes()[0], b"abcdef", 2),
+        (saved, b'c', b"ab2345", 0),
+    ] {
+        let mut root = config.root;
+        for (req, reply) in &prefix {
+            assert_eq!(
+                config
+                    .request(&mut root, req, Timestamp::default())?
+                    .unwrap(),
+                *reply
+            );
+        }
+        assert_eq!(&dispatch(&config, &mut root, &full, 0)?[16..], data);
+        assert_eq!(dispatch(&config, &mut root, &second, 0)?[40], name);
+        dispatch(&config, &mut root, &later, errno)?;
+    }
     Ok(())
 }

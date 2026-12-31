@@ -164,6 +164,9 @@ impl<'de> Deserialize<'de> for FsHeader {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VirtioFs {
     header: FsHeader,
+    // Stamped before every cluster slice, including the first after restore.
+    #[serde(skip)]
+    pub(crate) slice_ns: u64,
     #[serde(skip)]
     sources: Option<std::sync::Arc<crate::source_fs::SourceConfig>>,
     cov_size: u64,
@@ -181,6 +184,17 @@ pub struct VirtioFs {
     dax_mappings: BTreeMap<u64, DaxMapping>,
 }
 
+pub(crate) struct FsAccess {
+    dax_align: u64,
+    now: crate::source_fs::Timestamp,
+}
+
+impl FsAccess {
+    pub(crate) fn new(dax_align: u64, epoch: u64, now_ns: u64) -> Self {
+        Self { dax_align, now: crate::source_fs::Timestamp::guest(epoch, now_ns) }
+    }
+}
+
 impl VirtioFs {
     /// Creates a new `virtio-fs` device backed by the coverage region at
     /// `[cov_addr, cov_addr + cov_size)`.
@@ -191,6 +205,7 @@ impl VirtioFs {
                 root: None,
             },
             sources: None,
+            slice_ns: 0,
             cov_size,
             device_features_sel: 0,
             driver_features: 0,
@@ -441,6 +456,21 @@ impl VirtioFs {
         ram_base: u64,
         ram: &mut Mapping,
         dax_align: u64,
+        on_dax_change: F,
+    ) -> Result<MmioWriteOutcome>
+    where
+        F: FnMut(&BTreeMap<u64, DaxMapping>, &BTreeMap<u64, DaxMapping>) -> Result<()>,
+    {
+        self.write_at(offset, val, ram_base, ram, FsAccess::new(dax_align, 0, 0), on_dax_change)
+    }
+
+    pub(crate) fn write_at<F>(
+        &mut self,
+        offset: u16,
+        val: u64,
+        ram_base: u64,
+        ram: &mut Mapping,
+        access: FsAccess,
         mut on_dax_change: F,
     ) -> Result<MmioWriteOutcome>
     where
@@ -512,7 +542,7 @@ impl VirtioFs {
                         qidx,
                         ram_base,
                         ram,
-                        dax_align,
+                        access,
                         &mut on_dax_change,
                         &mut outcome,
                     )?;
@@ -546,7 +576,7 @@ impl VirtioFs {
         qidx: usize,
         ram_base: u64,
         ram: &mut Mapping,
-        dax_align: u64,
+        access: FsAccess,
         on_dax_change: &mut F,
         outcome: &mut MmioWriteOutcome,
     ) -> Result<()>
@@ -573,12 +603,12 @@ impl VirtioFs {
             let req_bytes = read_chain_readable(&chain, MAX_FUSE_REQ_BYTES, ram_base, ram)?;
 
             let response = match (&self.sources, &mut self.header.root) {
-                (Some(fs), Some(root)) => fs.request(root, &req_bytes)?,
+                (Some(fs), Some(root)) => fs.request_at(root, &req_bytes, access.now, self.slice_ns)?,
                 (None, None) => None,
                 _ => bail!("VirtioFS source tree is detached"),
             };
             let reply =
-                response.unwrap_or_else(|| self.handle_fuse(&req_bytes, dax_align, on_dax_change));
+                response.unwrap_or_else(|| self.handle_fuse(&req_bytes, access.dax_align, on_dax_change));
             let written =
                 write_chain_prefix(&chain, &reply, ram_base, ram, &mut outcome.dirty_pages)?;
 

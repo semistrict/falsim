@@ -1,7 +1,45 @@
 use super::*;
 
 impl SourceConfig {
-    /// Restore, export and collection share the same validation walk.
+    // Local restart uses sealed layers. Check the chain and mount entries
+    // here, and check each payload when the guest actually reads it.
+    pub fn check_roots(&self, roots: &BTreeSet<Hash>, read_only: &[bool]) -> Result<()> {
+        ensure!(!read_only.is_empty(), "missing source mounts");
+        let mut all = roots.clone();
+        all.insert(self.root);
+        all.insert(self.inputs);
+        for key in all {
+            let db = Layer::child(&self.database, key, true)?;
+            ensure!(
+                (4..=LOCAL_COOKIE).contains(&db.state.next),
+                "invalid source inode count"
+            );
+            let root = read_inode(&db, ROOT)?;
+            let Data::Directory(mut dir) = root.data else {
+                anyhow::bail!("invalid source root")
+            };
+            ensure!(root.mount == 0 && root.read_only, "invalid source root");
+            for (i, &ro) in read_only.iter().enumerate() {
+                let name = format!("src{i}");
+                dir.lookup(&db, &name)?;
+                let id = i as u64 + 3;
+                ensure!(
+                    id < db.state.next && dir.entries.get(&name) == Some(&id),
+                    "invalid source mount"
+                );
+                let node = read_inode(&db, id)?;
+                ensure!(
+                    node.mount == id - 2
+                        && node.read_only == ro
+                        && !matches!(node.data, Data::Link(_)),
+                    "invalid source permissions"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Portable restore, export and collection share the full validation walk.
     pub fn visit(
         &self,
         roots: &BTreeSet<Hash>,
@@ -49,11 +87,17 @@ impl SourceConfig {
 fn validate(db: &Layer, read_only: &[bool], input: bool) -> Result<()> {
     let next = db.state.next;
     ensure!(
-        (4..=MAX_INODES).contains(&next),
+        (4..=LOCAL_COOKIE).contains(&next),
         "invalid source inode count"
     );
-    let mut parents = vec![0u64; next as usize];
-    let mut mounts = vec![0u64; next as usize];
+    // Use a disk-backed temporary index. A corrupt next_inode must never
+    // control a heap allocation, even when checking very large snapshots.
+    db.sql.execute_batch("PRAGMA temp_store=FILE; CREATE TEMP TABLE edges(child INTEGER PRIMARY KEY, parent INTEGER NOT NULL); CREATE INDEX temp.by_parent ON edges(parent)")?;
+    let _tx = db.sql.unchecked_transaction()?;
+    let mut edge = db.sql.prepare("INSERT INTO edges VALUES (?,?)")?;
+    let mut edges = 0u64;
+    let mut required = 0u64;
+    let mut attached = 0u64;
     for id in (1..next).filter(|v| *v != 2) {
         let node = read_inode(db, id)?;
         if id == ROOT {
@@ -66,18 +110,12 @@ fn validate(db: &Layer, read_only: &[bool], input: bool) -> Result<()> {
                 node.mount > 0 && read_only.get(node.mount as usize - 1) == Some(&node.read_only),
                 "invalid source permissions"
             );
-            if parents[id as usize] == ROOT {
-                ensure!(
-                    mounts[id as usize] == node.mount,
-                    "invalid source mount index"
-                )
-            }
-            mounts[id as usize] = node.mount;
+            required += u64::from(input || node.read_only);
         }
         if let Some(origin) = &node.origin {
             ensure!(
                 valid_relative(&origin.relative)
-                    && (3..MAX_INODES).contains(&origin.input)
+                    && (3..LOCAL_COOKIE).contains(&origin.input)
                     && (!input || origin.input == id),
                 "invalid source origin"
             );
@@ -86,27 +124,29 @@ fn validate(db: &Layer, read_only: &[bool], input: bool) -> Result<()> {
         }
         match node.data {
             Data::Directory(dir) => {
-                let mut last = String::new();
                 for cookie in 1..=dir.listing.count {
-                    let (name, kind) = dir.listing.entry(db, cookie)?;
+                    let (name, kind, boundary) = dir.listing.entry(db, cookie)?;
+                    ensure!(valid_name(&name) && kind <= 15, "invalid source listing");
                     ensure!(
-                        valid_name(&name) && name > last && kind <= 15,
-                        "invalid source listing"
+                        dir.listing.cookie(db, &name)? == Some(cookie),
+                        "duplicate source listing"
                     );
-                    last = name;
+                    if cookie == dir.listing.count && !dir.listing.eof {
+                        ensure!(boundary, "missing source page boundary");
+                    }
                 }
-                ensure!(last == dir.listing.last, "incorrect source listing length");
                 let mut after = String::new();
                 let mut count = 0;
                 while let Some((name, child)) = dir.next_entry(db, &after)? {
                     ensure!(valid_name(&name), "invalid source name");
                     after = name;
                     let Some(child) = child else { continue };
-                    ensure!(
-                        (3..next).contains(&child) && parents[child as usize] == 0,
-                        "invalid source child"
-                    );
-                    parents[child as usize] = id;
+                    ensure!((3..next).contains(&child), "invalid source child");
+                    edge.execute([child, id])
+                        .context("duplicate source child")?;
+                    edges += 1;
+                    let target = read_inode(db, child)?;
+                    attached += u64::from(input || target.read_only);
                     count += 1;
                     if id == ROOT {
                         let index = after
@@ -117,7 +157,13 @@ fn validate(db: &Layer, read_only: &[bool], input: bool) -> Result<()> {
                             index < read_only.len() && after == format!("src{index}"),
                             "invalid mount index"
                         );
-                        mounts[child as usize] = index as u64 + 1;
+                        ensure!(
+                            target.mount == index as u64 + 1
+                                && !matches!(target.data, Data::Link(_)),
+                            "invalid source mount index"
+                        );
+                    } else {
+                        ensure!(target.mount == node.mount, "invalid source parent");
                     }
                 }
                 ensure!(
@@ -155,39 +201,18 @@ fn validate(db: &Layer, read_only: &[bool], input: bool) -> Result<()> {
                 }
             }
             Data::Link(target) => ensure!(
-                !target.is_empty()
-                    && target.len() <= 4095
-                    && !target.contains(&0)
-                    && parents[id as usize] != ROOT,
+                !target.is_empty() && target.len() <= 4095 && !target.contains(&0),
                 "invalid source symlink"
             ),
         }
     }
-    let mut checked = vec![false; parents.len()];
-    let mut path = Vec::new();
-    for id in 3..parents.len() {
-        if parents[id] == 0 {
-            ensure!(
-                !input && !read_only[mounts[id] as usize - 1],
-                "detached source input"
-            );
-            continue;
-        }
-        let mut pos = id;
-        while pos > 1 && !checked[pos] {
-            path.push(pos);
-            let parent = parents[pos] as usize;
-            ensure!(
-                parent == 1 || (parent > 1 && mounts[pos] == mounts[parent]),
-                "invalid source parent"
-            );
-            parents[pos] = 0;
-            pos = parent;
-        }
-        for node in path.drain(..) {
-            checked[node] = true;
-            parents[node] = ROOT;
-        }
-    }
+    ensure!(required == attached, "detached source input");
+    // Each child has at most one parent. Cycles and detached subtrees
+    // therefore cannot be reached by a walk starting at the root.
+    let reached: u64 = db.sql.query_row(
+        "WITH RECURSIVE tree(id) AS (VALUES(1) UNION ALL SELECT child FROM edges JOIN tree ON parent=tree.id) SELECT count(*)-1 FROM tree",
+        [], |r| r.get(0),
+    )?;
+    ensure!(edges == reached, "invalid source parent");
     Ok(())
 }
