@@ -21,22 +21,26 @@ fn check_inputs(tokens: TokenStream) -> io::Result<()> {
 
 fn check_tokens(tokens: TokenStream, macro_argument: bool) -> io::Result<()> {
     let mut importing = false;
-    let mut after_bang = false;
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
-        let bang = matches!(&token, TokenTree::Punct(p) if p.as_char() == '!');
         match token {
-            // A macro can invoke a bare identifier passed to it, even when
-            // the caller wraps it in another group or passes several arguments.
             TokenTree::Group(group) => {
-                check_tokens(group.stream(), macro_argument || importing || after_bang)?;
+                check_tokens(group.stream(), macro_argument || importing)?;
             }
             TokenTree::Ident(name) if name == "use" => importing = true,
             TokenTree::Punct(p) if p.as_char() == ';' => importing = false,
             TokenTree::Ident(name) => {
-                let invoked =
-                    matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!');
-                if (invoked || importing || macro_argument)
+                // Only a macro name followed by ! and a group can forward
+                // identifiers. In particular, skip unary ! and comparisons.
+                let args = if matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                    && syn::parse2::<syn::Ident>(name.to_token_stream()).is_ok()
+                {
+                    tokens.next();
+                    tokens.next_if(|t| matches!(t, TokenTree::Group(_)))
+                } else {
+                    None
+                };
+                if (args.is_some() || importing || macro_argument)
                     && matches!(
                         name.to_string().trim_start_matches("r#"),
                         "env" | "option_env" | "include" | "include_str" | "include_bytes"
@@ -46,10 +50,12 @@ fn check_tokens(tokens: TokenStream, macro_argument: bool) -> io::Result<()> {
                         "inline eBPF modules must be self-contained: replace {name}! with a literal or a constant defined in the module"
                     )));
                 }
+                if let Some(TokenTree::Group(args)) = args {
+                    check_tokens(args.stream(), true)?;
+                }
             }
             _ => {}
         }
-        after_bang = bang;
     }
     Ok(())
 }
@@ -195,5 +201,10 @@ mod tests {
         }
         check_inputs(quote!(probe(c"env!"))).unwrap();
         check_inputs(quote!(let value = env as u32;)).unwrap();
+        check_inputs(quote!(let enabled = !(env == 0);)).unwrap();
+        check_inputs(quote!(if !(env == 0) {
+            return env != 1;
+        }))
+        .unwrap();
     }
 }
