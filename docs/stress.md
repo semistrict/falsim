@@ -2,9 +2,9 @@
 
 Use `tools/bench.py stress` to measure a simulator change. The
 [driver](../tools/stress/driver.py) generates inputs, injects faults and checks
-the results inside the cluster. The host times one `cluster run` per sample,
+the results inside the cluster. The host times one `falsim run` per sample,
 reads the driver's completion report and verifies the recording with
-`cluster replay --machine every`.
+`falsim replay RUN --machine every`.
 
 ## Run locally
 

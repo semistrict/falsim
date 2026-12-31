@@ -24,7 +24,7 @@
 //! }
 //! ```
 //!
-//! A probe counts how often the program got there, which `falsim cluster
+//! A probe counts how often the program got there, which `falsim
 //! explore` reads to tell a run that reached new code from one that did
 //! not. BUGGIFY is true only where the exploring host turned it on: each
 //! site is active in a branch or not, as a function of the branch's seed,

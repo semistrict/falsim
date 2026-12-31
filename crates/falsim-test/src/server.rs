@@ -53,11 +53,11 @@ impl Server {
         }
         let mut child = command
             .current_dir(dir)
-            .args(["cluster", "serve", "--exit-on-stdin-eof"])
+            .args(["serve", "--exit-on-stdin-eof"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .with_context(|| format!("starting {bin:?} cluster serve"))?;
+            .with_context(|| format!("starting {bin:?} serve"))?;
         let stdout = child.stdout.take().context("missing server stdout")?;
         // Keep the pipe in the startup future and then Server. Cancellation
         // delivers EOF even if the runtime stops polling the supervisor.
@@ -67,20 +67,17 @@ impl Server {
             let _ = cancelled.await;
             let Ok(status) = timeout(Duration::from_secs(5), child.wait()).await else {
                 child.kill().await?;
-                anyhow::bail!("timed out stopping falsim cluster serve");
+                anyhow::bail!("timed out stopping falsim serve");
             };
             let status = status?;
-            ensure!(
-                status.success(),
-                "falsim cluster serve exited with {status}"
-            );
+            ensure!(status.success(), "falsim serve exited with {status}");
             Ok(())
         });
         let mut lines = BufReader::new(stdout).lines();
         let ready = timeout(Duration::from_secs(30), lines.next_line())
             .await
-            .context("waiting for falsim cluster serve")??
-            .context("falsim cluster serve exited before announcing its socket")?;
+            .context("waiting for falsim serve")??
+            .context("falsim serve exited before announcing its socket")?;
         let ready: Value = serde_json::from_str(&ready)?;
         let endpoint = ready["endpoint"]
             .as_str()

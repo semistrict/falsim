@@ -1,6 +1,6 @@
 """Async Python SDK for Falsim multi-node deterministic cluster simulation.
 
-Speaks gRPC (``falsim.cluster.v1.ClusterService``) to ``falsim cluster serve``
+Speaks gRPC (``falsim.cluster.v1.ClusterService``) to ``falsim serve``
 over a Unix domain socket (default) or TCP using pure-Python ``grpclib``.
 
 Guest code inside cluster VMs can import ``from falsim.guest import meta,

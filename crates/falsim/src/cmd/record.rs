@@ -10,6 +10,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use falsim_core::cluster::ClusterRun;
+use falsim_core::hotbed_backend::ExecutionBackend;
 use falsim_core::run::{
     BASE_CMDLINE, DEFAULT_CORES, DEFAULT_QUANTUM, Handoff, LateLimit, Live, MAX_CORES,
     RestoreStore, Start, Store, default_epoch,
@@ -25,6 +27,7 @@ use falsim_trace::manifest::Layer;
 use falsim_trace::schedule::{Reseed, StallMax};
 use falsim_vmm::checkpoint::RetryPool;
 
+use super::cluster;
 use crate::color::{self, Paint, Same, Style};
 use crate::property::{self, Coverage, Judge, Property, Violation};
 use crate::{
@@ -32,9 +35,29 @@ use crate::{
     show, status,
 };
 
+/// Clap can waive a required argument when it conflicts with another
+/// input. Reject job options alongside either the spec or its overrides.
+const JOB_OPTIONS: [&str; 7] = [
+    "ImageArgs",
+    "layers",
+    "schedule_from",
+    "schedule_until",
+    "stall_max",
+    "preempt",
+    "kernel_args",
+];
+
 /// The arguments of `falsim run`.
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("spec_input")
+    .args(["spec", "max_virtual_ms", "nemesis", "buggify", "ebpf", "fork_cache_key", "fork_workers"])
+    .multiple(true)
+    .conflicts_with_all(JOB_OPTIONS)))]
 pub(crate) struct RunArgs {
+    /// JSON spec or Docker Compose YAML. Omit for a single command.
+    pub(crate) spec: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) options: cluster::SpecOptions,
     #[command(flatten)]
     pub(crate) image: ImageArgs,
     /// A store layer for a command over --store-path, as `falsim nix
@@ -59,11 +82,19 @@ pub(crate) struct RunArgs {
 
 pub(crate) fn run_command(home: &Home, args: RunArgs) -> Result<ExitCode> {
     let RunArgs {
+        spec,
+        options,
         image,
         layers,
         json,
         machine,
     } = args;
+    if ExecutionBackend::resolve(None)? == ExecutionBackend::Hotbed {
+        bail!("falsim run requires FALSIM_BACKEND=local, use falsim explore or the SDK for Hotbed");
+    }
+    if let Some(spec) = spec {
+        return cluster::run_spec(home, spec, options, machine, json);
+    }
     let guest = Guest::from_env()?;
     let workload = Workload::Image {
         args: Box::new(image),
@@ -71,9 +102,21 @@ pub(crate) fn run_command(home: &Home, args: RunArgs) -> Result<ExitCode> {
     };
     let run = run_workload(home, &guest, &workload, &machine, Report::of(json), None)?;
     if json {
-        println!("{}", json::run(&run)?);
+        println!("{}", command_json(&run)?);
     }
     Ok(exit_status(&run))
+}
+
+/// Keep the command result fields alongside the same node and network
+/// details that a spec run exposes. Check reports keep their compact rows.
+fn command_json(run: &Run) -> Result<serde_json::Value> {
+    let (recording, _) = run.cluster()?.context("missing command recording")?;
+    let mut out = serde_json::to_value(recording.manifest)?;
+    if let (Some(fields), serde_json::Value::Object(summary)) = (out.as_object_mut(), json::run(run)?)
+    {
+        fields.extend(summary);
+    }
+    Ok(out)
 }
 
 /// The arguments of `falsim nix`.
@@ -157,6 +200,12 @@ pub(crate) fn nix(home: &Home, args: NixArgs) -> Result<ExitCode> {
 /// The arguments of `falsim check`.
 #[derive(clap::Args)]
 pub(crate) struct CheckArgs {
+    /// Inject faults during perturbed host script trials.
+    #[arg(long)]
+    pub(crate) nemesis: bool,
+    /// Enable BUGGIFY during perturbed host script trials.
+    #[arg(long)]
+    pub(crate) buggify: bool,
     /// A .drv or installable; leave it out and give --image, --dockerfile,
     /// --root, or --store-path to check a container or command instead.
     pub(crate) installable: Option<String>,
@@ -182,8 +231,9 @@ pub(crate) struct CheckArgs {
     #[arg(long, value_name = "RUN", help = RUN_HELP, conflicts_with_all = RUN_FIXES)]
     pub(crate) run: Option<String>,
     /// How many perturbed schedules to try besides the unperturbed one.
-    #[arg(long, default_value_t = 64)]
-    pub(crate) schedules: u64,
+    /// Defaults to 64 for jobs and 16 for host scripts.
+    #[arg(long)]
+    pub(crate) schedules: Option<u64>,
     /// How many seeds of the VM's randomness to try, from --seed on. Each
     /// seed runs unperturbed and under every perturbed schedule, so the
     /// search makes seeds times (schedules + 1) runs.
@@ -413,7 +463,7 @@ impl Subject<'_> {
                 let machines = windows
                     .iter()
                     .map(|w| MachineArgs {
-                        schedule: w.seed,
+                        schedule: Some(w.seed),
                         schedule_from: w.from,
                         schedule_until: w.until,
                         ..machine.clone()
@@ -501,7 +551,48 @@ fn fork_window(
 }
 
 pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
+    if args.seeds == 0 {
+        bail!("--seeds needs at least one seed");
+    }
+    if args.installable.is_none()
+        && args.run.is_none()
+        && !args.image.has_workload_flags()
+        && !args.image.argv.is_empty()
+    {
+        let m = &args.machine;
+        if !args.layers.is_empty()
+            || !args.image.env.is_empty()
+            || args.image.cwd.is_some()
+            || args.image.tty
+            || args.dirents != 0
+            || !args.properties.is_empty()
+            || args.properties_file.is_some()
+            || args.show_where
+            || m.schedule.is_some()
+            || m.schedule_from != 0
+            || m.schedule_until != u64::MAX
+            || m.stall_max != StallMax::default()
+            || m.cpu.is_some()
+            || m.preempt
+            || m.mem.is_some()
+            || m.cores.is_some()
+            || m.epoch.is_some()
+            || m.name.is_some()
+            || m.quiet
+            || m.no_keyframes
+            || m.timeout.is_some()
+            || !m.kernel_args.is_empty()
+        {
+            bail!("job options require a guest workload, check -- PROGRAM runs a host script");
+        }
+        return cluster::check_script(home, args);
+    }
+    if args.nemesis || args.buggify {
+        bail!("--nemesis and --buggify require a host script after --");
+    }
     let CheckArgs {
+        nemesis: _,
+        buggify: _,
         installable,
         image,
         layers,
@@ -532,9 +623,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     } else {
         color::stdout()
     };
-    if seeds == 0 {
-        bail!("--seeds needs at least one seed");
-    }
+    let schedules = schedules.unwrap_or(64);
 
     // The keys --dirents tries replace the one key a run would otherwise
     // get from --kernel-args, so the two together are refused.
@@ -565,7 +654,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     let name = |seed: u64, key: u64, schedule: u64| run_name(varies, seed, key, schedule);
 
     // All workers restore from the same entry point's committed pages.
-    let selected = run.as_deref().map(|id| Run::find(home, id)).transpose()?;
+    let selected = run.as_deref().map(|id| command_run(home, id)).transpose()?;
     let scoped = if let Some(base) = &selected {
         home.for_recording(&base.dir)?
     } else if let Some(installable) = installable.as_deref() {
@@ -634,7 +723,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                 },
             };
             prepared = prepare(home, &guest, &workload, &mut machine)?;
-            machine.schedule = 0;
+            machine.schedule = Some(0);
             machine.schedule_from = 0;
             if seeds > 1 {
                 let plural = if schedules == 1 { "" } else { "s" };
@@ -856,7 +945,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
         // run: a seed alone can decide how a run ends.
         if i > 0 {
             let seed_machine = MachineArgs {
-                seed,
+                seed: Some(seed),
                 ..machine.clone()
             };
             status(&format!(
@@ -1634,7 +1723,7 @@ impl<'a> Seeded<'a> {
     ) -> Result<Seeded<'a>> {
         let start = show::start_step(base.trace()?).max(user_from);
         Ok(Seeded {
-            seed: machine.seed,
+            seed: machine.seed.unwrap_or(0),
             base,
             subject,
             machine,
@@ -1924,13 +2013,31 @@ fn thread_json(
     }
 }
 
+/// Step-based perturbations preserve command metadata. A node extracted
+/// from a spec cannot reproduce its peers or the switch on its own.
+fn command_run(home: &Home, query: &str) -> Result<Run> {
+    let run = ClusterRun::find(home, query)?;
+    if !run.is_command() {
+        bail!(
+            "step-based scheduling requires a command recording, use falsim fork {query} --at-ms MS for a spec"
+        );
+    }
+    run.node_run("")
+}
+
 /// The arguments of `falsim fork`.
 #[derive(clap::Args)]
 pub(crate) struct ForkArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
-    #[arg(help = STEP_HELP, long_help = STEP_LONG_HELP)]
-    pub(crate) step: u64,
+    #[arg(help = STEP_HELP, long_help = STEP_LONG_HELP, required_unless_present = "at_ms")]
+    pub(crate) step: Option<u64>,
+    /// Fork the whole run at this virtual time in milliseconds.
+    #[arg(long, conflicts_with_all = ["step", "timeout", "stall_max"])]
+    pub(crate) at_ms: Option<u64>,
+    /// Skip keyframes for a virtual-time fork.
+    #[arg(long, requires = "at_ms")]
+    pub(crate) no_keyframes: bool,
     /// The schedule seed for the new branch; 1 by default, or 0 with
     /// --seed.
     ///
@@ -1965,6 +2072,8 @@ pub(crate) struct ForkArgs {
 
 pub(crate) fn fork(home: &Home, args: ForkArgs) -> Result<ExitCode> {
     let ForkArgs {
+        at_ms,
+        no_keyframes,
         run,
         step,
         schedule,
@@ -1974,7 +2083,25 @@ pub(crate) fn fork(home: &Home, args: ForkArgs) -> Result<ExitCode> {
         json,
         timeout,
     } = args;
-    let parent = Run::find(home, &run)?;
+    if let Some(ms) = at_ms {
+        let parent = ClusterRun::find(home, &run)?;
+        let frames = if no_keyframes {
+            Keyframes::Skip
+        } else {
+            Keyframes::Take
+        };
+        let child = parent.fork(
+            home,
+            ms,
+            schedule.unwrap_or(1),
+            seed,
+            frames,
+            !quiet && !json,
+        )?;
+        return cluster::report_run(home, &child, json);
+    }
+    let step = step.context("supply a command step or --at-ms MS")?;
+    let parent = command_run(home, &run)?;
     let home = &home.for_recording(&parent.dir)?;
     let step = parent.check_step(step)?;
     let m = &parent.manifest;
@@ -2023,7 +2150,7 @@ pub(crate) fn fork(home: &Home, args: ForkArgs) -> Result<ExitCode> {
     )?;
     let first_difference = child.manifest.first_difference;
     if json {
-        println!("{}", json::run(&child)?);
+        println!("{}", command_json(&child)?);
         return Ok(exit_status(&child));
     }
     let stop = locate::describe_stall(home, &child);
@@ -2077,16 +2204,18 @@ fn refuse_unscheduled_stall_max(schedule: u64, stall_max: StallMax) -> Result<()
 /// this boot's self-test found the counter exact (or ARM64 software branch
 /// counting is enabled); for `auto`, hardware branch counter when exact,
 /// ARM64 software branch counting when enabled, else exit time with a warning.
-fn resolve_clock(
+pub(super) fn resolve_clock(
     home: &Home,
     guest: &Guest,
-    arg: ClockArg,
+    arg: Option<ClockArg>,
     swcount: Option<SwcountArg>,
 ) -> Result<falsim_vmm::ClockSource> {
+    use falsim_core::pmu::ClockPreference;
     let pref = match arg {
-        ClockArg::Auto => falsim_core::pmu::ClockPreference::Auto,
-        ClockArg::Exits => falsim_core::pmu::ClockPreference::Exits,
-        ClockArg::Branches => falsim_core::pmu::ClockPreference::Branches,
+        None => ClockPreference::from_env()?.unwrap_or(ClockPreference::Auto),
+        Some(ClockArg::Auto) => ClockPreference::Auto,
+        Some(ClockArg::Exits) => ClockPreference::Exits,
+        Some(ClockArg::Branches) => ClockPreference::Branches,
     };
     let sw_mode = match swcount {
         Some(s) => s.into(),
@@ -2100,14 +2229,14 @@ fn resolve_clock(
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-enum ClockArg {
+pub(crate) enum ClockArg {
     Auto,
     Exits,
     Branches,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SwcountArg {
+pub(crate) enum SwcountArg {
     #[default]
     Auto,
     On,
@@ -2125,7 +2254,7 @@ impl From<SwcountArg> for falsim_core::pmu::SwcountMode {
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
-enum CpuArg {
+pub(crate) enum CpuArg {
     /// A fixed x86-64-v3 CPU, the same on every host that has its features.
     V3,
     /// The v3 CPU without ERMS and PREFETCHW, for hosts that lack them.
@@ -2158,7 +2287,7 @@ fn v3_compat_notice(lacking: &str) -> String {
 /// against this host now, before a Nix closure is packed for minutes. With
 /// none given, the model is v3, or v3-compat with a line saying so where
 /// this host lacks only ERMS or PREFETCHW.
-fn resolve_cpu(arg: Option<CpuArg>) -> Result<falsim_vmm::CpuModel> {
+pub(super) fn resolve_cpu(arg: Option<CpuArg>) -> Result<falsim_vmm::CpuModel> {
     let kvm = falsim_vmm::kvm::open()?;
 
     // A model asked for by name, which this host must be able to show.
@@ -2185,8 +2314,8 @@ pub(crate) struct MachineArgs {
     ///
     /// Runs with the same inputs and seed are identical; a different seed
     /// explores a different run.
-    #[arg(long, default_value_t = 0)]
-    seed: u64,
+    #[arg(long)]
+    pub(super) seed: Option<u64>,
     /// The thread schedule to explore: a number that picks the steps the
     /// VM reschedules its threads at. 0 is the unperturbed schedule.
     ///
@@ -2195,8 +2324,8 @@ pub(crate) struct MachineArgs {
     /// where programs are loaded, can differ: the schedule decides which
     /// process draws first. `--kernel-args norandmaps` turns address
     /// randomization off, to tell an interleaving apart from a layout change.
-    #[arg(long, default_value_t = 0)]
-    schedule: u64,
+    #[arg(long)]
+    pub(super) schedule: Option<u64>,
     /// The first step a reschedule may be asked at; before it the run is the
     /// unperturbed one.
     #[arg(long, default_value_t = 0)]
@@ -2218,7 +2347,7 @@ pub(crate) struct MachineArgs {
     /// Defaults to v3, or to v3-compat on a machine that lacks only ERMS or
     /// PREFETCHW.
     #[arg(long, value_enum)]
-    cpu: Option<CpuArg>,
+    pub(super) cpu: Option<CpuArg>,
     /// The CPU model `cpu` resolved to, once per command.
     #[arg(skip)]
     resolved_cpu: Option<falsim_vmm::CpuModel>,
@@ -2228,8 +2357,8 @@ pub(crate) struct MachineArgs {
     ///
     /// `auto` uses the hardware counter when exact, ARM64 software branch
     /// counting when enabled (`--swcount auto`), else exit time.
-    #[arg(long, value_enum, default_value_t = ClockArg::Auto)]
-    clock: ClockArg,
+    #[arg(long, value_enum)]
+    pub(super) clock: Option<ClockArg>,
     /// ARM64 software branch counting (`auto`, `on`, or `off`; defaults to
     /// `FALSIM_SWCOUNT` or `auto`).
     ///
@@ -2237,7 +2366,7 @@ pub(crate) struct MachineArgs {
     /// branch PMU (macOS Apple Silicon HVF, Linux ARM64 KVM) and stays off on
     /// x86_64. Pass `off` to skip binary rewriting and use exit time.
     #[arg(long, value_enum)]
-    swcount: Option<SwcountArg>,
+    pub(super) swcount: Option<SwcountArg>,
     /// Preempt computing threads at reproducible user branch boundaries.
     /// Needs an exact branch counter (hardware PMU or ARM64 `--swcount`) and
     /// the Falsim guest kernel.
@@ -2251,35 +2380,35 @@ pub(crate) struct MachineArgs {
     #[arg(long, default_value_t = u64::MAX, hide_default_value = true)]
     schedule_until: u64,
     /// The VM's memory in MiB.
-    #[arg(long, default_value_t = DEFAULT_MEM_MIB)]
-    mem: u64,
+    #[arg(long)]
+    pub(super) mem: Option<u64>,
     /// The CPUs programs in the VM are told it has, and for a Nix build its
     /// NIX_BUILD_CORES, which stdenv passes to make, ninja and test runners
     /// as their job count.
     ///
     /// The VM still has one vCPU: the threads and jobs sized by the count
     /// interleave on it, so schedules can reorder them.
-    #[arg(long, default_value_t = DEFAULT_CORES,
+    #[arg(long,
           value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CORES)))]
-    cores: u32,
+    pub(super) cores: Option<u32>,
     /// The VM's wall clock at boot, in seconds since the Unix epoch.
     ///
     /// Defaults to the start of today, UTC.
     #[arg(long)]
-    epoch: Option<u64>,
+    pub(super) epoch: Option<u64>,
     /// A name to find the run by later.
     #[arg(long)]
-    name: Option<String>,
+    pub(super) name: Option<String>,
     /// Print nothing while the run executes.
     #[arg(long, short)]
-    quiet: bool,
+    pub(super) quiet: bool,
     /// Whether a quiet run shows a status line on a terminal; falsim check
     /// asks for one on the run every other starts from.
     #[arg(skip)]
     progress: Progress,
     /// Skip keyframes: faster, but seeking into the run starts from boot.
     #[arg(long)]
-    no_keyframes: bool,
+    pub(super) no_keyframes: bool,
     /// Whether a run that skips keyframes still takes one where the job
     /// exits; falsim check asks for one when a property reads the run's
     /// files there.
@@ -2293,7 +2422,7 @@ pub(crate) struct MachineArgs {
     /// Without it schedule 0 has no limit, and every other run gets ten
     /// times as long as schedule 0 took, and at least a minute.
     #[arg(long, value_name = "SECONDS")]
-    timeout: Option<u64>,
+    pub(super) timeout: Option<u64>,
     /// The time limit falsim check gives runs it starts before schedule 0
     /// has finished, without --timeout: set once schedule 0 has finished,
     /// to what `timeout` is set to then.
@@ -2320,7 +2449,7 @@ impl MachineArgs {
         if matches!(self.cpu, None | Some(CpuArg::Host)) {
             unpinned.push("--cpu");
         }
-        if self.clock == ClockArg::Auto {
+        if matches!(self.clock, None | Some(ClockArg::Auto)) {
             unpinned.push("--clock exits or --clock branches");
         }
         unpinned
@@ -2443,7 +2572,7 @@ pub(crate) struct ImageArgs {
     /// The command and its arguments (for `--image`/`--dockerfile`, replaces
     /// the image's Cmd when given).
     #[arg(last = true)]
-    argv: Vec<String>,
+    pub(super) argv: Vec<String>,
 }
 
 impl ImageArgs {
@@ -2584,7 +2713,7 @@ pub(super) fn run_workload(
     report: Report,
     at_exit: Option<&dyn AtExit>,
 ) -> Result<Run> {
-    refuse_unscheduled_stall_max(machine.schedule, machine.stall_max)?;
+    refuse_unscheduled_stall_max(machine.schedule.unwrap_or(0), machine.stall_max)?;
     let entry = match workload {
         Workload::Image { args, .. } => args.entry_point(),
         Workload::Nix { installable, .. } => PathBuf::from(installable),
@@ -2639,12 +2768,23 @@ fn prepare(
         Workload::Nix {
             installable,
             layers,
-        } => prepare_nix(home, installable, layers, machine.cores)?,
+        } => prepare_nix(
+            home,
+            installable,
+            layers,
+            machine.cores.unwrap_or(DEFAULT_CORES),
+        )?,
         Workload::Described {
             description,
             path,
             layers,
-        } => prepare_described(home, description, path, layers, machine.cores)?,
+        } => prepare_described(
+            home,
+            description,
+            path,
+            layers,
+            machine.cores.unwrap_or(DEFAULT_CORES),
+        )?,
         Workload::Image { args, layers } => prepare_image(home, args, layers)?,
     };
     let layers = match workload {
@@ -3215,12 +3355,12 @@ fn execute(
         image: prepared.image.clone(),
         image_hash: prepared.image_hash.clone(),
         layers: prepared.layers.clone(),
-        mem_mib: machine.mem,
-        cores: machine.cores,
-        seed: machine.seed,
+        mem_mib: machine.mem.unwrap_or(DEFAULT_MEM_MIB),
+        cores: machine.cores.unwrap_or(DEFAULT_CORES),
+        seed: machine.seed.unwrap_or(0),
         epoch: machine.epoch.unwrap_or_else(default_epoch),
         quantum: DEFAULT_QUANTUM,
-        schedule: machine.schedule,
+        schedule: machine.schedule.unwrap_or(0),
         schedule_from: machine.schedule_from,
         schedule_until: machine.schedule_until,
         stall_max: StallMax::default(),

@@ -3,7 +3,7 @@
 // Package lifecycle is a zero-dependency drop-in Falsim bridge for
 // github.com/antithesishq/antithesis-sdk-go/lifecycle. Calling SetupComplete
 // emits the "setup_complete" control signal, which pairs directly with
-// `falsim cluster explore --warm-until-signal setup_complete`.
+// `falsim explore --warm-until-signal setup_complete`.
 package lifecycle
 
 import "github.com/antithesishq/antithesis-sdk-go/internal/wire"

@@ -31,7 +31,7 @@ It keeps its files in `FALSIM_HOME`, beside the recordings.
 ## With the CLI
 
 While the UI runs, commands that record a cluster print a link to its page.
-`falsim cluster explore` writes its progress to `campaigns/` in the home, so an exploration started in a terminal shows on the Explore page.
+`falsim explore` writes its progress to `campaigns/` in the home, so an exploration started in a terminal shows on the Explore page.
 
 ## Access
 

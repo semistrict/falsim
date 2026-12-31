@@ -56,7 +56,7 @@ npx falsim explore examples/ebpf-direct-io/index.ts --case fix --branches 4
 
 # Or export a cluster spec with host mount paths to run with the Rust CLI:
 npx falsim run examples/ebpf-direct-io/index.ts --case bug --write-spec /tmp/ebpf_direct_io.json
-falsim cluster explore /tmp/ebpf_direct_io.json \
+falsim explore /tmp/ebpf_direct_io.json \
     --mode guided --warm-until-signal setup_complete \
     --trigger-probe 'ebpf_dio_*' --branches 4 --record-failure --json
 ```

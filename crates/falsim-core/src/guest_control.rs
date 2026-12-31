@@ -7,7 +7,7 @@
 //!   pre-fork snapshot caching uses only host-configured directories and keys.
 //! - Every fault and every HTTP response is recorded via
 //!   [`ClusterSession::apply_interactive_fault`] and `FaultKind::ControlRelease`
-//!   so `falsim cluster replay --machine every` reproduces runs bit-for-bit.
+//!   so `falsim replay --machine every` reproduces runs bit-for-bit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ pub(crate) const MAX_GUEST_INSPECT_STEPS: u64 = 2_000_000;
 /// JSON body returned with HTTP `409 Conflict` when a guest calls
 /// `POST /fork` during `falsim explore` (which owns the fork tree).
 pub(crate) const REJECT_EXPLORE_FORK_BODY: &str =
-    r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim cluster run or falsim test"}"#;
+    r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim run or falsim test"}"#;
 
 /// Deterministic guest projection of [`falsim_vmm::disk::DiskStats`] that omits
 /// host-dependent physical backing-file allocation (`backing_file_bytes`).
@@ -207,8 +207,8 @@ impl GuestControlResponse {
     }
 }
 
-/// Execution target shared by `ClusterSession` (`falsim cluster run`,
-/// `falsim test`, `falsim cluster serve`) and `WarmCluster` (`falsim explore`)
+/// Execution target shared by `ClusterSession` (`falsim run`,
+/// `falsim test`, `falsim serve`) and `WarmCluster` (`falsim explore`)
 /// so every `http://falsim/sim/<op>` guest control call goes through one
 /// authoritative dispatcher.
 pub(crate) trait GuestControlTarget {
@@ -1670,7 +1670,7 @@ fn first_leaf_matching(
 }
 
 /// Publishes one deterministic aggregate trial result to `FALSIM_RESULT_FILE`
-/// when a forked tree or test suite runs under `falsim cluster check -- <script>`,
+/// when a forked tree or test suite runs under `falsim check -- <script>`,
 /// avoiding concurrent overwrites by individual fork leaves and propagating
 /// write failures so missing result files can never masquerade as a pass.
 pub fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {

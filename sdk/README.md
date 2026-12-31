@@ -63,7 +63,7 @@ A probe or a BUGGIFY call is a few stores into it and makes no exit at all,
 so unlike the calls above it moves no step and can go in a hot loop.
 
 `probe(name)` (FoundationDB's `CODE_PROBE`) counts a hit of the probe named
-`name` in its own 64-bit count in the region's site table. `falsim cluster
+`name` in its own 64-bit count in the region's site table. `falsim
 explore` reads the counts to tell a run that reached something new from one
 that did not, and keeps the first kind to explore from (see
 `docs/design.md`).
@@ -161,7 +161,7 @@ clang -fsanitize-coverage=inline-8bit-counters,pc-table -fno-sanitize-link-runti
 ```
 
 Without the linker script only the section's whole pages are mapped, and
-`falsim cluster explore` warns how many counters it could not see. Each edge
+`falsim explore` warns how many counters it could not see. Each edge
 has a counter of its own: edge `i` of a module counts at index `i` of the
 module's run, and the binary's pc-table names it. The counter space holds
 about four million edges.
@@ -225,12 +225,12 @@ Fallback API:
     `--minimize-budget <secs>` (or `minimize_max_trials` / `minimize_budget_ms`)
     to bound inline `--minimize` after `--time-budget`.
   - `antithesis_guidance` (`numeric` and `boolean`, `hit: true`) feeds directly
-    into `falsim cluster explore`'s guided hill-climbing frontier so rich
+    into `falsim explore`'s guided hill-climbing frontier so rich
     assertions (`always_less_than`, `always_greater_than`, `sometimes_all`,
     `always_some`, etc.) steer schedules and faults toward extreme values,
     reported in `ExploreReport.guidance`.
   - `antithesis_setup` (`status: "complete"`) emits the `setup_complete` signal
-    for `falsim cluster explore --warm-until-signal setup_complete`. Custom single-key `send_event` payloads emit named signals too.
+    for `falsim explore --warm-until-signal setup_complete`. Custom single-key `send_event` payloads emit named signals too.
 - **Static `CGO_ENABLED=0` Go binaries, ARM64 Go binaries & Fallback JSONL API**:
   Set `ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/falsim` in the node's `env` so binaries
   that cannot `dlopen` `/usr/lib/libvoidstar.so` (including upstream
@@ -258,8 +258,8 @@ boot stock Linux OCI/Docker images directly with no Docker daemon required, use
 locally built Docker images by name, or build Dockerfiles/Containerfiles via
 `docker build --platform linux/<guest_arch>`. Set `"image"` or `"build"` (and
 optional `"entrypoint"`) on any node in a JSON cluster spec, pass `image=` or
-`build=` to `Cluster.add_node(...)` in Python, or point `falsim cluster run`
-and `falsim cluster explore` straight at a `docker-compose.yml` /
+`build=` to `Cluster.add_node(...)` in Python, or point `falsim run`
+and `falsim explore` straight at a `docker-compose.yml` /
 `compose.yaml` file (including `services.<name>.build` shorthand strings and
 `{ context, dockerfile, target, args }` objects):
 
@@ -267,10 +267,10 @@ and `falsim cluster explore` straight at a `docker-compose.yml` /
 falsim run --image mylib
 falsim run --dockerfile Containerfile
 falsim check --dockerfile Containerfile
-falsim cluster pull docker-compose.yml
-falsim cluster run docker-compose.yml
-falsim cluster explore docker-compose.yml --nemesis --warm-until-signal setup_complete
-falsim cluster from-compose docker-compose.yml -o cluster.json
+falsim pull docker-compose.yml
+falsim run docker-compose.yml
+falsim explore docker-compose.yml --nemesis --warm-until-signal setup_complete
+falsim from-compose docker-compose.yml -o cluster.json
 ```
 
 Supported image and build sources:
@@ -404,7 +404,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 Put a test like this in `tests/bank.rs`. Both runners discover it as one
 ordinary Rust test. Listing, filtering and `#[ignore]` work before any VM
-starts. Each selected case gets its own `falsim cluster serve` process,
+starts. Each selected case gets its own `falsim serve` process,
 including on a nextest retry.
 
 ```rust

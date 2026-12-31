@@ -124,7 +124,7 @@ pub struct ClusterSpecFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corpus_out: Option<PathBuf>,
     /// Optional probe names (exact, `*` glob, or `"syscall:<name>"`) that
-    /// trigger high-priority targeted fault forks during `falsim cluster explore`.
+    /// trigger high-priority targeted fault forks during `falsim explore`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_probes: Vec<String>,
     /// Cluster-wide declarative eBPF tracing & invariant detection programs

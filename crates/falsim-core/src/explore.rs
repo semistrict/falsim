@@ -1,6 +1,6 @@
 //! Coverage-guided warm cluster exploration over a pool of worker processes.
 //!
-//! Each worker runs in its own OS process (`falsim cluster _explore-worker`),
+//! Each worker runs in its own OS process (`falsim _explore-worker`),
 //! away from the others' Linux `mmap_lock` and KVM MMU notifier traffic. It
 //! boots the cluster once up to `root_until_ns`, takes one in-RAM
 //! [`Cluster::checkpoint`] there, and then runs lineages: rewind to the root,
@@ -1274,7 +1274,7 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option
     }
     if hdr[..4] != FRAME_MAGIC {
         bail!(
-            "invalid explore worker IPC magic {:?} (worker binary did not run `cluster _explore-worker`)",
+            "invalid explore worker IPC magic {:?} (worker binary did not run `falsim _explore-worker`)",
             &hdr[..4]
         );
     }
@@ -2335,7 +2335,7 @@ fn effective_branch_sample_ns(
 /// Lightweight [`crate::guest_control::GuestControlTarget`] adapter over a
 /// [`WarmCluster`]'s `Cluster` + `InMemoryJudgeObserver` so
 /// `http://falsim/sim/<op>` guest control calls execute identically under
-/// `falsim explore` and `falsim cluster run`.
+/// `falsim explore` and `falsim run`.
 struct WarmGuestControl<'a> {
     cluster: &'a mut Cluster,
     observer: &'a mut InMemoryJudgeObserver,
@@ -4400,7 +4400,7 @@ impl WarmCluster {
     }
 }
 
-/// Entrypoint for `falsim cluster _explore-worker`: boots one warm sequential
+/// Entrypoint for `falsim _explore-worker`: boots one warm sequential
 /// cluster, takes an in-RAM root checkpoint at `root_until_ns`, and serves
 /// lineage runs over stdin/stdout until `Shutdown` or EOF.
 pub fn run_explore_worker_stdio() -> Result<()> {
@@ -4600,7 +4600,7 @@ impl WorkerHandle {
         if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
             return Err(WorkerInitError::Fatal(anyhow!(
                 "refusing to recursively spawn explore worker process: binary ignored \
-                 `cluster _explore-worker` (dispatch `falsim_core::explore::run_explore_worker_stdio()` \
+                 `falsim _explore-worker` (dispatch `falsim_core::explore::run_explore_worker_stdio()` \
                  or set `FALSIM_EXPLORE_WORKER_BIN`)"
             )));
         }
@@ -4608,7 +4608,7 @@ impl WorkerHandle {
             falsim_vmm::affinity::pin_current_thread(cpu);
         }
         let mut child = Command::new(exe)
-            .args(["cluster", "_explore-worker"])
+            .args(["_explore-worker"])
             .env(WORKER_ACTIVE_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -5155,7 +5155,7 @@ pub struct SearchResult {
 pub const COVERAGE_DIGEST_VERSION: u32 = 1;
 
 /// Compact deterministic coverage digest emitted by one exploration shard so
-/// `falsim cluster merge-reports` computes exact cross-shard coverage unions.
+/// `falsim merge-reports` computes exact cross-shard coverage unions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExploreCoverageDigest {
     pub format_version: u32,
@@ -10613,7 +10613,7 @@ fn apply_quiesce_faults(
 }
 
 /// Result returned by [`replay_minimized_reproducer_with_record`] (shared by
-/// CLI `falsim cluster replay-repro` and gRPC `ClusterService.ReplayReproducer`).
+/// CLI `falsim replay-repro` and gRPC `ClusterService.ReplayReproducer`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayReproducerReport {
     pub name: String,
@@ -10630,7 +10630,7 @@ pub struct ReplayReproducerReport {
 }
 
 /// Result returned by [`minimize_reproducer_artifact`] (shared by CLI
-/// `falsim cluster minimize` and gRPC `ClusterService.MinimizeReproducer`).
+/// `falsim minimize` and gRPC `ClusterService.MinimizeReproducer`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MinimizeReproducerReport {
     pub name: String,
@@ -12534,7 +12534,7 @@ pub fn default_explore_jobs(node_count: usize) -> usize {
 }
 
 /// High-level options for [`explore_cluster_spec`] (shared by CLI
-/// `falsim cluster explore` and gRPC `ClusterService.Explore`).
+/// `falsim explore` and gRPC `ClusterService.Explore`).
 #[derive(Clone, Debug)]
 pub struct ExploreSpecOptions {
     pub mode: ExploreMode,
@@ -12614,8 +12614,8 @@ pub struct ExploreSpecOptions {
     pub minimize_out: Option<PathBuf>,
     /// Optional host path to atomically export the first failing branch as a
     /// standalone reproducer JSON without requiring inline minimization (so it
-    /// can be replayed or minimized later via `falsim cluster replay-repro` /
-    /// `falsim cluster minimize`).
+    /// can be replayed or minimized later via `falsim replay-repro` /
+    /// `falsim minimize`).
     pub repro_out: Option<PathBuf>,
     /// Optional host path to atomically write a self-contained HTML campaign
     /// property scorecard.
@@ -12633,7 +12633,7 @@ pub struct ExploreSpecOptions {
     /// Optional host path to atomically write the JSON [`ExploreReport`].
     pub report_out: Option<PathBuf>,
     /// Optional host path to atomically write a compact [`ExploreCoverageDigest`]
-    /// for exact cross-shard coverage merging in `falsim cluster merge-reports`.
+    /// for exact cross-shard coverage merging in `falsim merge-reports`.
     pub coverage_out: Option<PathBuf>,
     /// Optional host path to load a persisted exploration corpus JSON file
     /// (`--corpus-in`) to seed the run's frontier from prior runs. Overrides

@@ -50,8 +50,8 @@ npx falsim run examples/jepsen-nats/index.ts --scenario all --replay
 ## 3. Inspect a recorded cluster run
 
 ```bash
-falsim cluster show <cluster-id>
-falsim cluster net <cluster-id>
+falsim show <cluster-id>
+falsim net <cluster-id>
 falsim open <cluster-id> --node n1
 ```
 
