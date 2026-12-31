@@ -326,8 +326,6 @@ class ClusterInspection:
         target: Optional[str] = None,
         socket_path: Optional[str] = None,
         dedicated: bool = False,
-        backend: Optional[str] = None,
-        hotbed_url: Optional[str] = None,
     ) -> None:
         self._cluster_ref = cluster
         self._specs = [_normalize_forward_spec(f) for f in forward]
