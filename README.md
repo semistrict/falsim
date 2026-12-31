@@ -12,6 +12,7 @@
 <p align="center">
   <a href="docs/tutorial-nix.md">Nix tutorial</a> ·
   <a href="docs/tutorial-container.md">Container tutorial</a> ·
+  <a href="docs/recovery.md">Recovery testing</a> ·
   <a href="docs/design.md">Design</a> ·
   <a href="sdk/README.md">SDKs</a> ·
   <a href="https://github.com/semistrict/falsim/releases">Releases</a>

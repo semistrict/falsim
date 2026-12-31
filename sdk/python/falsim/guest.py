@@ -22,7 +22,7 @@ import json
 import os
 import pickle
 import threading
-from typing import Any, Awaitable, Callable, Dict, Iterable, Optional, Tuple, TypeVar, overload
+from typing import Any, Awaitable, Callable, Dict, Iterable, Literal, Mapping, Optional, Tuple, TypeVar, overload
 from urllib.parse import quote, urlsplit
 
 from .cov import (
@@ -342,6 +342,46 @@ class GuestClient:
             )
         return json.loads(body.decode("utf-8"))
 
+    async def wait_recovery(self, *, timeout: float = 30.0) -> int:
+        """Wait for the switch's recovery boundary, independent of guest clock skew."""
+        async def wait() -> int:
+            while True:
+                status, _, body = await _http_request(self.base_url, "GET", "/recovery")
+                if status != 200:
+                    raise ClusterError(f"GET /recovery failed ({status}), configure a recover fault")
+                state = json.loads(body)
+                if state["ready"]:
+                    return int(state["at_ns"])
+                await asyncio.sleep(min(0.05, (state["at_ns"] - state["now_ns"]) / 1e9))
+        return await asyncio.wait_for(wait(), timeout)
+
+    async def invoke(
+        self, key: str, op: Literal["read", "write", "delete"],
+        value: Optional[str] = None, *, deadline_ms: Optional[int] = None,
+    ) -> int:
+        """Begin an operation on a durable register. The switch assigns the ID."""
+        event = await self.signal("falsim.invoke", {
+            "key": key, "op": op, "value": value, "deadline_ms": deadline_ms,
+        })
+        return int(event["seq"])
+
+    async def complete(
+        self, operation: int, status: Literal["ok", "rejected", "unknown"],
+        value: Optional[str] = None,
+    ) -> None:
+        """Complete an invocation. Supply the read result or None for absence."""
+        await self.signal("falsim.return", {"id": operation, "status": status, "value": value})
+
+    async def owner(self, key: str, owner: str, epoch: int) -> None:
+        await self.signal("falsim.owner", {"key": key, "owner": owner, "epoch": epoch})
+
+    async def observe(self, key: str, value: Optional[str]) -> None:
+        """Report one final read after uncertain updates have settled."""
+        await self.signal("falsim.observe", {"key": key, "value": value})
+
+    async def verified(self) -> None:
+        await self.signal("falsim.verified")
+
     async def signal(
         self,
         name: str,
@@ -658,6 +698,28 @@ class GuestSimClient:
             err_msg = parsed.get("error", text) if isinstance(parsed, dict) else text
             raise ClusterError(f"POST /sim/{op} failed ({status}): {err_msg}")
         return parsed
+
+    async def compare_recovery(
+        self, observe: Callable[[], Awaitable[_T]],
+        variants: Mapping[str, Callable[[], Awaitable[Any]]],
+        *, equivalent: Optional[Callable[[_T, _T], bool]] = None,
+    ) -> _T:
+        """Compare disposable forks of one checkpoint against an untouched fork."""
+        if not variants:
+            raise ValueError("supply at least one recovery variant")
+
+        async def run(action: Callable[[], Awaitable[Any]]) -> _T:
+            await action()
+            return await observe()
+
+        branches = [self.fork(observe)]
+        for action in variants.values():
+            branches.append(self.fork(lambda action=action: run(action)))
+        baseline, *results = await asyncio.gather(*branches)
+        for name, result in zip(variants, results):
+            if not (equivalent(baseline, result) if equivalent else baseline == result):
+                raise AssertionError(f"recovery variant {name!r} differs from baseline")
+        return baseline
 
     @overload
     async def fork(self, branches: Callable[[], Awaitable[_T]]) -> _T: ...

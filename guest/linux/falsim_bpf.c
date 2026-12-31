@@ -21,6 +21,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/falsim_sdk.h>
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
@@ -599,3 +600,15 @@ static int __init falsim_bpf_init(void)
 late_initcall(falsim_bpf_init);
 
 #endif /* CONFIG_BPF_SYSCALL && CONFIG_DEBUG_INFO_BTF */
+
+/* The existing BUGGIFY control word and branch seed govern syscall faults. */
+int falsim_io_seed(u64 *seed)
+{
+#if IS_ENABLED(CONFIG_BPF_SYSCALL) && IS_ENABLED(CONFIG_DEBUG_INFO_BTF)
+	if (falsim_cov_base) {
+		*seed = READ_ONCE(*(u64 *)(falsim_cov_base + 24));
+		return READ_ONCE(*(u32 *)(falsim_cov_base + 8)) != 0;
+	}
+#endif
+	return -ENODEV;
+}

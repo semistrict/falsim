@@ -109,6 +109,7 @@ function ExploreCampaignsPage() {
   const [showImportBar, setShowImportBar] = React.useState(false);
   const [importPath, setImportPath] = React.useState("");
   const [importBusy, setImportBusy] = React.useState(false);
+  const [specRecovery, setSpecRecovery] = React.useState(false);
   const [specHasDisk, setSpecHasDisk] = React.useState<boolean | null>(null);
   const liveLogRef = React.useRef<HTMLPreElement>(null);
 
@@ -142,6 +143,7 @@ function ExploreCampaignsPage() {
   }, [search.campaign]);
 
   React.useEffect(() => {
+    setSpecRecovery(false);
     const p = config.specPath?.trim();
     if (!p || !p.endsWith(".json")) {
       setSpecHasDisk(null);
@@ -152,12 +154,14 @@ function ExploreCampaignsPage() {
       .then((res) => {
         if (cancelled) return;
         const parsed = JSON.parse(res.content) as {
+          faults?: Array<{ kind: string }>;
           nodes?: Array<{ disk_mib?: number | null; disk_image?: string | null }>;
         };
         const hasDisk = Boolean(
           Array.isArray(parsed.nodes) &&
             parsed.nodes.some((n) => (Number(n.disk_mib) || 0) > 0 || Boolean(n.disk_image)),
         );
+        setSpecRecovery(Boolean(parsed.faults?.some((f) => f.kind === "recover")));
         setSpecHasDisk(hasDisk);
         if (!hasDisk) {
           setConfig((prev) => {
@@ -239,7 +243,7 @@ function ExploreCampaignsPage() {
     setReproActionResult(null);
     setReproJsonText(null);
     try {
-      const job = await startCampaignFn({ data: config });
+      const job = await startCampaignFn({ data: specRecovery ? { ...config, quiesceMs: 0 } : config });
       setCampaigns((prev) => [job, ...prev]);
       setSelectedId(job.id);
       notifyStatusChanged();
@@ -546,10 +550,11 @@ function ExploreCampaignsPage() {
                   />
                 </div>
                 <div>
-                  <FieldLabel>Quiesce (ms)</FieldLabel>
+                  <FieldLabel>{specRecovery ? "Recovery set by spec" : "Quiesce (ms)"}</FieldLabel>
                   <Input
                     type="number"
-                    value={config.quiesceMs}
+                    disabled={specRecovery}
+                    value={specRecovery ? 0 : config.quiesceMs}
                     onChange={(e) =>
                       setConfig({ ...config, quiesceMs: Number(e.target.value) || 0 })
                     }

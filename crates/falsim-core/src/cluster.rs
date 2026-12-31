@@ -2215,6 +2215,9 @@ impl PreparedClusterTemplate {
             self.base_jitter_ns
         };
         cfg.network.fault_window = fault_window;
+        if let Some(end) = cfg.network.recovery_at_ns {
+            cfg.network.fault_window.end = cfg.network.fault_window.end.min(end);
+        }
         cfg.network.nemesis = self.effective_nemesis(schedule, nemesis_enabled);
         cfg.network.buggify_enabled = buggify_enabled;
 
@@ -2792,9 +2795,27 @@ pub fn prepare_cluster(
     }
 
     let mut faults = Vec::new();
+    let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
+    let mut recovery_at_ns = None;
     for f in &spec_file.faults {
         let at_ns = f.at_ms.saturating_mul(1_000_000);
         let kind = match f.kind.as_str() {
+            "recover" => {
+                if f.after_signal.is_some() || recovery_at_ns.is_some() || at_ns == 0
+                    || max_virtual_ns.is_none_or(|end| at_ns >= end)
+                    || !roles.contains(&NodeRole::Driver) {
+                    bail!("recover requires a driver and a single absolute 0 < at_ms < max_virtual_ms");
+                }
+                recovery_at_ns = Some(at_ns);
+                continue;
+            }
+            "buggify_on" => FaultKind::SetBuggify { enabled: true },
+            "buggify_off" => FaultKind::SetBuggify { enabled: false },
+            "pause" | "resume" => {
+                let target = f.node.as_ref().context("pause/resume requires a node")?;
+                let node = *name_to_idx.get(target).context("unknown pause/resume target")?;
+                if f.kind == "pause" { FaultKind::Pause { node } } else { FaultKind::Resume { node } }
+            }
             "partition" => {
                 let mut groups = Vec::new();
                 for g in &f.groups {
@@ -2899,6 +2920,13 @@ pub fn prepare_cluster(
             }
             other => bail!("unknown fault kind {other:?}"),
         };
+        if let Some(name) = &f.after_signal {
+            if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
+                bail!("after_signal needs a nonempty signal and until_ms greater than at_ms");
+            }
+            signal_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            continue;
+        }
         faults.push(ScheduledFault {
             at_ns,
             at_step: None,
@@ -3007,6 +3035,8 @@ pub fn prepare_cluster(
     }
     let switch_seed = mix64(opts.seed ^ opts.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let net_config = NetSwitchConfig {
+        recovery_at_ns,
+        signal_faults,
         node_count: spec_file.nodes.len(),
         latency_ns,
         jitter_ns: effective_jitter_ns,
@@ -3329,7 +3359,23 @@ pub fn prepare_cluster(
         falsim_vmm::cpu::check_nested(&kvm, opts.cpu)?;
     }
 
-    let network_json = serde_json::to_value(&net_config)?;
+    let mut cluster_config = ClusterConfig {
+        nodes: node_configs,
+        network: net_config,
+        stop_when,
+        max_virtual_ns,
+        stop_at_step: None,
+        slice_ns,
+        parallel: cluster_parallel_enabled(),
+    };
+
+    if let Some(at) = recovery_at_ns {
+        if cluster_config.network.faults.iter().any(|f| f.at_ns >= at) {
+            bail!("scripted faults must precede recovery");
+        }
+        crate::explore::schedule_recovery(&mut cluster_config, at);
+    }
+    let network_json = serde_json::to_value(&cluster_config.network)?;
     let id = compute_cluster_id(&node_manifests, &network_json, stop_when, max_virtual_ns, slice_ns);
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3364,16 +3410,6 @@ pub fn prepare_cluster(
         buggify_sites: BTreeMap::new(),
         explore_branch: None,
         recorded_by: crate::VERSION.to_string(),
-    };
-
-    let cluster_config = ClusterConfig {
-        nodes: node_configs,
-        network: net_config,
-        stop_when,
-        max_virtual_ns,
-        stop_at_step: None,
-        slice_ns,
-        parallel: cluster_parallel_enabled(),
     };
 
     Ok(PreparedCluster {
@@ -6806,15 +6842,13 @@ pub(crate) struct InMemoryJudgeObserver {
 }
 
 impl InMemoryJudgeObserver {
-    const MARK_SIGNAL_SEQ_BASE: u64 = 1u64 << 62;
-
     fn next_mark_seq_from(signals: &[falsim_vmm::control::ControlSignal]) -> u64 {
         signals
             .iter()
-            .filter(|s| s.seq >= Self::MARK_SIGNAL_SEQ_BASE)
+            .filter(|s| s.seq >= crate::guest_control::SYNTHETIC_MARK_SEQ_BASE)
             .map(|s| s.seq.saturating_add(1))
             .max()
-            .unwrap_or(Self::MARK_SIGNAL_SEQ_BASE)
+            .unwrap_or(crate::guest_control::SYNTHETIC_MARK_SEQ_BASE)
     }
 
     pub(crate) fn new(nodes: usize) -> Self {
@@ -6833,7 +6867,7 @@ impl InMemoryJudgeObserver {
             pending_guest_control: Vec::new(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
-            next_mark_signal_seq: Self::MARK_SIGNAL_SEQ_BASE,
+            next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
         }
     }
 
@@ -7343,6 +7377,13 @@ impl ClusterRun {
             failure_reasons.push("cluster paused unexpectedly before completion".into());
         }
 
+        crate::recovery::check(
+            cluster.switch_config().recovery_at_ns,
+            &outcome,
+            observer.signals(),
+            &mut failure_reasons,
+        );
+
         Ok(ClusterEvalResult {
             passed: failure_reasons.is_empty(),
             stop: outcome.stop,
@@ -7389,6 +7430,7 @@ impl ClusterRun {
             let started = Instant::now();
             let deadline = wall_timeout.map(|d| started + d);
             let stop_when = cfg.stop_when;
+            let recovery_at_ns = cfg.network.recovery_at_ns;
             let node_meta: Vec<(String, NodeRole)> = cfg
                 .nodes
                 .iter()
@@ -7437,6 +7479,13 @@ impl ClusterRun {
                 if outcome.stop == ClusterStop::Paused {
                     failure_reasons.push("cluster paused unexpectedly before completion".into());
                 }
+
+                crate::recovery::check(
+                    recovery_at_ns,
+                    &outcome,
+                    observer.signals(),
+                    &mut failure_reasons,
+                );
 
                 return Ok(ClusterEvalResult {
                     passed: failure_reasons.is_empty(),

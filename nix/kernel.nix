@@ -82,6 +82,7 @@ let
     # Deterministic scheduler and wakeup-order perturbation (futex, epoll,
     # userfaultfd) driven from falsim_shared with zero extra VM exits
     ../guest/linux/falsim-sched-fuzz.patch
+    ../guest/linux/falsim-io.patch
   ];
 
   x86Patches = [
@@ -149,11 +150,13 @@ kernelPkgs.stdenv.mkDerivation {
       cp ${guestLinuxSrc}/guest/linux/falsim_common.h arch/arm64/kernel/falsim_common.h
       cp ${guestLinuxSrc}/guest/linux/falsim_common.c arch/arm64/kernel/falsim_common.c
       cp ${guestLinuxSrc}/guest/linux/falsim_bpf.c arch/arm64/kernel/falsim_bpf.c
+      cp ${guestLinuxSrc}/guest/linux/falsim_io.c arch/arm64/kernel/falsim_io.c
       cp ${guestLinuxSrc}/guest/linux/arm64/falsim.c arch/arm64/kernel/falsim.c
     '' else ''
       cp ${guestLinuxSrc}/guest/linux/falsim_common.h arch/x86/kernel/cpu/falsim_common.h
       cp ${guestLinuxSrc}/guest/linux/falsim_common.c arch/x86/kernel/cpu/falsim_common.c
       cp ${guestLinuxSrc}/guest/linux/falsim_bpf.c arch/x86/kernel/cpu/falsim_bpf.c
+      cp ${guestLinuxSrc}/guest/linux/falsim_io.c arch/x86/kernel/cpu/falsim_io.c
       cp ${guestLinuxSrc}/guest/linux/x86/falsim.c arch/x86/kernel/cpu/falsim.c
     ''}
     patchShebangs scripts
@@ -319,7 +322,8 @@ kernelPkgs.stdenv.mkDerivation {
         arch/arm64/kernel/falsim.c \
         arch/arm64/kernel/falsim_common.c \
         arch/arm64/kernel/falsim_common.h \
-        arch/arm64/kernel/falsim_bpf.c; do
+        arch/arm64/kernel/falsim_bpf.c \
+        arch/arm64/kernel/falsim_io.c; do
         install -D -m 444 "$file" "$overlay/$file"
       done
     '' else ''
@@ -327,7 +331,8 @@ kernelPkgs.stdenv.mkDerivation {
         arch/x86/kernel/cpu/falsim.c \
         arch/x86/kernel/cpu/falsim_common.c \
         arch/x86/kernel/cpu/falsim_common.h \
-        arch/x86/kernel/cpu/falsim_bpf.c; do
+        arch/x86/kernel/cpu/falsim_bpf.c \
+        arch/x86/kernel/cpu/falsim_io.c; do
         install -D -m 444 "$file" "$overlay/$file"
       done
     ''}

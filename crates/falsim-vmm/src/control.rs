@@ -86,6 +86,24 @@ pub struct ControlSignal {
     pub conn_id: Option<u64>,
 }
 
+impl ControlSignal {
+    pub fn is_recovery_event(&self) -> bool {
+        !self.barrier && matches!(
+            self.name.as_str(),
+            "falsim.invoke" | "falsim.return" | "falsim.observe" | "falsim.owner" | "falsim.verified"
+        )
+    }
+
+    // Keep the existing checkpoint schema and record the host's boot identity
+    // before a later crash or replacement can change it.
+    pub fn stamp_recovery(&mut self, boot_count: u32, incarnation: u32) {
+        self.payload = format!(
+            r#"{{"boot_count":{boot_count},"incarnation":{incarnation},"payload":"{}"}}"#,
+            json_escape(&self.payload)
+        );
+    }
+}
+
 /// Connection 3-tuple identifying one guest TCP flow to `control_ip:80`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ControlConnKey {
@@ -200,6 +218,7 @@ pub(crate) struct ControlOutput {
 /// Switch-resident deterministic virtual coordinator (`http://falsim`).
 #[derive(Clone, Debug)]
 pub(crate) struct ControlPlane {
+    pub(crate) recovery_at_ns: Option<u64>,
     ip: Option<[u8; 4]>,
     nodes: Vec<ControlNodeMeta>,
     buggify_seed: u64,
@@ -217,6 +236,7 @@ impl ControlPlane {
         buggify_seed: u64,
     ) -> ControlPlane {
         ControlPlane {
+            recovery_at_ns: None,
             ip,
             nodes,
             buggify_seed,
@@ -237,6 +257,7 @@ impl ControlPlane {
         state: ControlPlaneState,
     ) -> ControlPlane {
         ControlPlane {
+            recovery_at_ns: None,
             ip,
             nodes,
             buggify_seed,
@@ -903,6 +924,11 @@ impl ControlPlane {
     ) -> HttpAction {
         let path_only = req.path.split('?').next().unwrap_or(&req.path);
         let payload_str = String::from_utf8_lossy(&req.body).into_owned();
+
+        if path_only == "/recovery" && let Some(start) = self.recovery_at_ns {
+            let body = format!(r#"{{"at_ns":{start},"now_ns":{now_ns},"ready":{}}}"#, now_ns >= start);
+            return HttpAction::Respond(format_http_response(200, "application/json", body.as_bytes()));
+        }
 
         if path_only == "/meta" || path_only == "/meta/" {
             let body = self.format_meta_json(src_node, ctrl_ip);

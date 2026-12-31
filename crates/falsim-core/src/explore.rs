@@ -3428,6 +3428,12 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
+        crate::recovery::check(
+            self.cluster.switch_config().recovery_at_ns,
+            &outcome,
+            observer.signals(),
+            &mut failure_reasons,
+        );
         let trace = match capture_trace_from_ns {
             Some(_) => Some(build_run_trace(
                 &mut self.cluster,
@@ -10548,6 +10554,15 @@ fn apply_quiesce_faults(
     root_until_ns: u64,
     quiesce_ms: u64,
 ) -> Result<Option<u64>> {
+    if let Some(at) = cfg.network.recovery_at_ns {
+        if root_until_ns >= at
+            || (quiesce_ms > 0
+                && cfg.max_virtual_ns != at.checked_add(quiesce_ms.saturating_mul(1_000_000)))
+        {
+            bail!("recover must follow warmup and agree with quiesce_ms");
+        }
+        return Ok(Some(at));
+    }
     if quiesce_ms == 0 {
         return Ok(None);
     }
@@ -10563,6 +10578,12 @@ fn apply_quiesce_faults(
         );
     }
     let quiesce_at_ns = max_ns - quiesce_ns;
+    schedule_recovery(cfg, quiesce_at_ns);
+    Ok(Some(quiesce_at_ns))
+}
+
+pub(crate) fn schedule_recovery(cfg: &mut ClusterConfig, quiesce_at_ns: u64) {
+    let strict = cfg.network.recovery_at_ns.is_some();
     let push = |faults: &mut Vec<falsim_vmm::net::ScheduledFault>, kind: FaultKind| {
         faults.push(falsim_vmm::net::ScheduledFault {
             at_ns: quiesce_at_ns,
@@ -10570,17 +10591,48 @@ fn apply_quiesce_faults(
             kind,
         });
     };
-    push(&mut cfg.network.faults, FaultKind::SetNemesis { enabled: false });
+    push(
+        &mut cfg.network.faults,
+        FaultKind::SetNemesis { enabled: false },
+    );
+    if strict {
+        cfg.network.fault_window.end = cfg.network.fault_window.end.min(quiesce_at_ns);
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetBuggify { enabled: false },
+        );
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetEdgePause {
+                ppm: 0,
+                adaptive: false,
+            },
+        );
+    }
     push(&mut cfg.network.faults, FaultKind::Heal);
     push(&mut cfg.network.faults, FaultKind::UnclogAll);
     for (idx, node) in cfg.nodes.iter().enumerate() {
-        if node.role == NodeRole::Driver {
+        if strict && node_has_disk(node) {
+            push(
+                &mut cfg.network.faults,
+                FaultKind::SetDiskFaults {
+                    node: idx,
+                    faults: Default::default(),
+                },
+            );
+        }
+        if !strict && node.role == NodeRole::Driver {
             continue;
         }
         push(&mut cfg.network.faults, FaultKind::Resume { node: idx });
-        push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        if node.role != NodeRole::Driver {
+            push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        }
         if node_has_disk(node) {
-            push(&mut cfg.network.faults, FaultKind::UnstallDisk { node: idx });
+            push(
+                &mut cfg.network.faults,
+                FaultKind::UnstallDisk { node: idx },
+            );
             push(
                 &mut cfg.network.faults,
                 FaultKind::SetDiskError {
@@ -10599,7 +10651,6 @@ fn apply_quiesce_faults(
         );
     }
     cfg.network.faults.sort_by_key(|f| f.at_ns);
-    Ok(Some(quiesce_at_ns))
 }
 
 /// Result returned by [`replay_minimized_reproducer_with_record`] (shared by

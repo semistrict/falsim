@@ -590,6 +590,7 @@ class SurfaceParityTests(unittest.TestCase):
             "faults": [
                 {
                     "at_ms": 500,
+                    "after_signal": "commit",
                     "kind": "set_disk_error",
                     "node": "n1",
                     "until_ms": 1_500,

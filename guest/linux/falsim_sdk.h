@@ -10,6 +10,8 @@
 #include <linux/types.h>
 
 struct mutex;
+int falsim_io_fault(const char *op, unsigned int fd, const char __user *path);
+int falsim_io_seed(u64 *seed);
 
 /* The node's KVM, after each exit of a guest: takes up the guest's marks. */
 void falsim_sdk_poll(void);

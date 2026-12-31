@@ -38,6 +38,7 @@ pub mod oci;
 pub mod pmu;
 pub mod progress;
 pub mod prune;
+mod recovery;
 pub mod run;
 pub mod scorecard;
 pub mod session_db;

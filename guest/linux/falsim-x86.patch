@@ -125,7 +125,7 @@ index 5b1070ec85d9..b939ead58553 100644
  obj-$(CONFIG_HYPERVISOR_GUEST)		+= vmware.o hypervisor.o mshyperv.o
  obj-$(CONFIG_BHYVE_GUEST)		+= bhyve.o
  obj-$(CONFIG_ACRN_GUEST)		+= acrn.o
-+obj-$(CONFIG_FALSIM_GUEST)		+= falsim.o falsim_common.o falsim_bpf.o
++obj-$(CONFIG_FALSIM_GUEST)		+= falsim.o falsim_common.o falsim_bpf.o falsim_io.o
  
  obj-$(CONFIG_DEBUG_FS)			+= debugfs.o
  

@@ -141,7 +141,7 @@ fn push_bytes_as_lines(bytes: &[u8], partial: &mut String, lines: &mut Vec<Strin
 /// Base sequence number for synthetic non-barrier [`ControlSignal`]s decoded
 /// from guest `/dev/falsim` Antithesis lifecycle/event marks, disjoint from
 /// switch-emitted `http://falsim` signal sequences (which start at 1).
-const MARK_SIGNAL_SEQ_BASE: u64 = 1u64 << 62;
+const MARK_SIGNAL_SEQ_BASE: u64 = crate::guest_control::SYNTHETIC_MARK_SEQ_BASE;
 
 fn next_mark_signal_seq(signals: &[ControlSignal]) -> u64 {
     signals
@@ -4675,8 +4675,11 @@ impl ClusterSession {
         }
         crate::cluster::append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
 
+        let before_checks = failure_reasons.len();
+        crate::recovery::check(net_cfg.recovery_at_ns, &outcome, &self.recorder.signals, &mut failure_reasons);
         let verdict = match verdict_override {
-            Some(true) => ClusterVerdict::Passed,
+            Some(true) if before_checks == failure_reasons.len() => ClusterVerdict::Passed,
+            Some(true) => ClusterVerdict::Failed { reasons: failure_reasons },
             Some(false) => {
                 if let Some(reason) = failure_reason {
                     failure_reasons.insert(0, reason);

@@ -363,6 +363,13 @@ fn finish(
     swcount_active: bool,
     ebpf_guards: ebpf::EbpfAttachments,
 ) -> Result<()> {
+    if let Some((_, rules)) = job.env.iter().find(|(key, _)| key == "FALSIM_SYSCALL_FAULTS") {
+        if rules.is_empty() {
+            return Err("empty FALSIM_SYSCALL_FAULTS".into());
+        }
+        fs::write("/proc/falsim-io", rules)
+            .map_err(|e| format!("installing FALSIM_SYSCALL_FAULTS: {e}"))?;
+    }
     let status = spawn_and_reap(job, root, swcount_active)?;
     // Detach eBPF hooks once the workload and all its children are reaped so
     // post-exit init housekeeping (`nar_hash`, `libc::sync`) never fires user
