@@ -93,8 +93,17 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         Source::Build { description, .. } => {
             return Ok(vec!["build".to_string(), description.clone()]);
         }
-        Source::Image { root } => {
-            flag(&mut args, "root", root.clone());
+        Source::Image { root, .. } => {
+            let root = if spec.layers.is_empty() {
+                root.clone()
+            } else {
+                spec.image
+                    .as_ref()
+                    .ok_or_else(|| Unset("a layered run without its top image".into()))?
+                    .display()
+                    .to_string()
+            };
+            flag(&mut args, "root", root);
             for layer in &spec.layers {
                 flag(&mut args, "layer", layer.path.display().to_string());
             }
@@ -354,6 +363,13 @@ pub(crate) mod tests {
         line.split(' ').map(String::from).collect()
     }
 
+    fn test_root() -> Source {
+        Source::Image {
+            root: "/r".into(),
+            oci_digest: None,
+        }
+    }
+
     #[test]
     fn a_command_over_store_paths_names_each_path() {
         // A run over two store paths whose job has the PATH such a run
@@ -415,6 +431,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_relocated_layered_command_uses_the_imported_paths() {
+        let mut s = spec(job(&["app"], &[], "/"));
+        s.job.layers = 1;
+        s.layers.push(Layer {
+            path: "/import/base".into(),
+            hash: "cd".into(),
+        });
+        let source = Source::Image {
+            root: "/original/top".into(),
+            oci_digest: Some("source".into()),
+        };
+        let args = command(&manifest("app", source, s)).unwrap();
+        assert_eq!(
+            &args[1..5],
+            ["--root", "/images/x.erofs", "--layer", "/import/base"]
+        );
+    }
+
+    #[test]
     fn a_command_in_a_root_spells_out_every_input() {
         // Every machine option away from its default, an environment
         // variable after the default PATH, a working directory, a
@@ -444,6 +479,7 @@ pub(crate) mod tests {
         let mut m = manifest(
             "make check",
             Source::Image {
+                oci_digest: None,
                 root: "mylib.tar".into(),
             },
             s,
@@ -556,7 +592,7 @@ pub(crate) mod tests {
         ] {
             let mut s = spec(job(&["sh"], &[], "/"));
             s.cpu = model;
-            let m = manifest("sh", Source::Image { root: "/r".into() }, s);
+            let m = manifest("sh", test_root(), s);
             let args = command(&m).unwrap();
             assert!(args.windows(2).any(|w| w == ["--cpu", name]), "{args:?}");
         }
@@ -575,7 +611,7 @@ pub(crate) mod tests {
             until: 400,
             stall_max: "100ms".parse().unwrap(),
         }];
-        let mut m = manifest("x (fork)", Source::Image { root: "/r".into() }, s);
+        let mut m = manifest("x (fork)", test_root(), s);
         m.parent = Some(Parent {
             run: falsim_core::run::RunId::parse("fedcba9876543210").unwrap(),
             step: 400,
@@ -596,7 +632,7 @@ pub(crate) mod tests {
 
     /// A fork of run fedcba9876543210 at step 400 under `spec`.
     fn fork_at_400(spec: Spec) -> Manifest {
-        let mut m = manifest("x (fork)", Source::Image { root: "/r".into() }, spec);
+        let mut m = manifest("x (fork)", test_root(), spec);
         m.parent = Some(Parent {
             run: falsim_core::run::RunId::parse("fedcba9876543210").unwrap(),
             step: 400,
@@ -650,12 +686,12 @@ pub(crate) mod tests {
         // The quantum and legacy non-VirtIO mode have no command-line options.
         let mut s = spec(job(&["sh"], &[], "/"));
         s.quantum = DEFAULT_QUANTUM + 1;
-        let m = manifest("sh", Source::Image { root: "/r".into() }, s);
+        let m = manifest("sh", test_root(), s);
         assert!(command(&m).unwrap_err().0.contains("quantum"));
 
         let mut legacy = spec(job(&["sh"], &[], "/"));
         legacy.virtio_devices = false;
-        let m = manifest("sh", Source::Image { root: "/r".into() }, legacy);
+        let m = manifest("sh", test_root(), legacy);
         assert!(command(&m).unwrap_err().0.contains("VirtIO"));
     }
 
@@ -668,12 +704,12 @@ pub(crate) mod tests {
         let mut s = spec(job(&["sh"], &[], "/"));
         s.cpu = falsim_vmm::CpuModel::Host;
         s.extras = falsim_vmm::Extras::Absent;
-        let m = manifest("sh", Source::Image { root: "/r".into() }, s.clone());
+        let m = manifest("sh", test_root(), s.clone());
         let args = command(&m).unwrap();
         assert!(args.windows(2).any(|w| w == ["--cpu", "host"]), "{args:?}");
 
         s.cpu = falsim_vmm::CpuModel::V3;
-        let m = manifest("sh", Source::Image { root: "/r".into() }, s);
+        let m = manifest("sh", test_root(), s);
         assert!(command(&m).unwrap_err().0.contains("shell --with"));
     }
 }

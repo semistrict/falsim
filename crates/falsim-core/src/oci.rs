@@ -740,7 +740,7 @@ fn parse_raw_image_config(bytes: &[u8], guest_arch: &str) -> Result<OciImageConf
 /// layer only when a name needs resolving.
 fn resolve_container_user(
     spec: &str,
-    read: impl Fn(&str) -> Result<String>,
+    mut read: impl FnMut(&str) -> Result<String>,
 ) -> Result<(Option<u32>, Option<u32>)> {
     let (u_part, g_part) = match spec.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
@@ -902,6 +902,7 @@ fn resolve_registry_image_with_mode(
         };
     let platform_manifest: OciManifest =
         serde_json::from_slice(&platform_bytes).context("parsing OCI platform manifest")?;
+    layers::check_count(platform_manifest.layers.len())?;
 
     let stage = TempStageDir::new(&home.disks().join("oci-staging"), "pull")?;
     // Fetch and verify config blob.
@@ -917,20 +918,12 @@ fn resolve_registry_image_with_mode(
     platform_manifest
         .config
         .check_size(config_bytes.len() as u64)?;
-    let mut layers = Vec::new();
-    for layer in &platform_manifest.layers {
-        let blob = cache::Blob::layer(home, layer, || {
-            fetch_layer(
-                &agent,
-                &rref.registry,
-                &rref.repository,
-                &layer.digest,
-                &mut bearer_token,
-            )
-        })?;
-        layers.push(blob);
-    }
-    layers::materialize(
+    let layers = platform_manifest
+        .layers
+        .iter()
+        .map(|layer| cache::Blob::registry(home, layer))
+        .collect::<Result<_>>()?;
+    layers::materialize_with_fetch(
         home,
         cache::Source {
             arch: guest_arch,
@@ -942,6 +935,18 @@ fn resolve_registry_image_with_mode(
         },
         None,
         &stage.path,
+        |i| {
+            let layer = &platform_manifest.layers[i];
+            cache::Blob::layer(home, layer, || {
+                fetch_layer(
+                    &agent,
+                    &rref.registry,
+                    &rref.repository,
+                    &layer.digest,
+                    &mut bearer_token,
+                )
+            })
+        },
     )
 }
 
@@ -1941,6 +1946,7 @@ fn resolve_extracted_oci_layout(
         }
         let manifest: OciManifest =
             serde_json::from_slice(&manifest_bytes).context("parsing OCI layout manifest")?;
+        layers::check_count(manifest.layers.len())?;
         let config_bytes = read_oci_layout_blob(layout_dir, &manifest.config.digest)?;
         manifest.config.check_size(config_bytes.len() as u64)?;
         for layer in &manifest.layers {
@@ -1975,6 +1981,7 @@ fn resolve_extracted_oci_layout(
             .into_iter()
             .next()
             .context("docker-save manifest.json is empty")?;
+        layers::check_count(entry.layers.len())?;
         let config_bytes = read_regular_in_dir(layout_dir, Path::new(&entry.config))
             .with_context(|| format!("reading docker-save config {}", entry.config))?;
         let raw_cfg: OciRawImageConfigFile =

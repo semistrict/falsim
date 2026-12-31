@@ -2737,6 +2737,7 @@ fn prepare_image(
     };
     let source = Source::Image {
         root: root.display().to_string(),
+        oci_digest: None,
     };
     Ok((args.argv.join(" "), source, Some(image), job))
 }
@@ -2812,6 +2813,7 @@ fn prepare_oci_workload(home: &Home, args: &ImageArgs, layers: &[PathBuf]) -> Re
     };
     let source = Source::Image {
         root: resolved.image_path.display().to_string(),
+        oci_digest: Some(resolved.digest),
     };
     Ok(Prepared {
         name,

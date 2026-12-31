@@ -170,8 +170,8 @@ pub struct Parent {
     pub step: u64,
 }
 
-/// A store layer: an image of store paths and its BLAKE3 hash, which is
-/// what makes the run's id, since the path can be reused.
+/// A lower filesystem and its BLAKE3 hash. The hash identifies the
+/// contents for replay even when the file moves.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layer {
     pub path: PathBuf,
@@ -191,8 +191,7 @@ pub struct Spec {
     /// run's id, since the path can be reused.
     pub image: Option<PathBuf>,
     pub image_hash: Option<String>,
-    /// Images of more store paths under the image, each as a device of
-    /// its own, which the guest's store stacks under the image's.
+    /// Additional store or OCI layers in mount order, newest first.
     pub layers: Vec<Layer>,
     pub mem_mib: u64,
     /// The CPUs the guest tells user space it has, through the affinity
@@ -264,7 +263,11 @@ pub struct ScheduleSegment {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Source {
     /// A command in a root filesystem.
-    Image { root: String },
+    Image {
+        root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oci_digest: Option<String>,
+    },
     /// A command over store paths: the paths `falsim run --store-path`
     /// was given, whose closure the VM has at /nix/store.
     Store { paths: Vec<String> },

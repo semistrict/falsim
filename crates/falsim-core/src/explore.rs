@@ -9929,6 +9929,8 @@ pub struct ReproducerNodeInput {
     pub root_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_image_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lower_hashes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9936,7 +9938,7 @@ pub struct ReproducerNodeInput {
 }
 
 impl ReproducerNodeInput {
-    fn from_manifest(manifest: &falsim_trace::cluster::ClusterManifest) -> Vec<Self> {
+    pub(crate) fn from_manifest(manifest: &falsim_trace::cluster::ClusterManifest) -> Vec<Self> {
         manifest
             .nodes
             .iter()
@@ -9944,6 +9946,7 @@ impl ReproducerNodeInput {
                 name: n.name.clone(),
                 root_image: n.spec.image.as_ref().map(|p| p.display().to_string()),
                 root_image_hash: n.spec.image_hash.clone(),
+                lower_hashes: n.spec.layers.iter().map(|l| l.hash.clone()).collect(),
                 disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
                 disk_image_hash: n.disk_image_hash.clone(),
             })
@@ -10271,8 +10274,22 @@ fn prepare_verified_reproducer_template(
         &repro.spec_source,
         &run_opts,
     )?;
+    let template = if template.base_id().as_str() != repro.base_cluster_id {
+        template.with_legacy_oci_roots(&repro.node_inputs)?
+    } else {
+        template
+    };
     let actual_nodes = &template.base_manifest().nodes;
     for (actual, expected) in actual_nodes.iter().zip(&repro.node_inputs) {
+        if actual
+            .spec
+            .layers
+            .iter()
+            .map(|layer| &layer.hash)
+            .ne(&expected.lower_hashes)
+        {
+            bail!("reproducer lower layer mismatch for node {:?}", actual.name);
+        }
         if actual.spec.image_hash != expected.root_image_hash {
             bail!(
                 "reproducer root image hash mismatch for node {:?}: expected {:?}, got {:?}",

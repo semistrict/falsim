@@ -103,8 +103,16 @@ def _sha256_digest(data: bytes) -> str:
 
 
 def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
-    """Creates a spec-compliant 2-layer gzipped OCI image layout tarball."""
+    """Creates a three-layer gzipped OCI image layout tarball."""
     bin_bytes = guest_bin.read_bytes()
+
+    # The next layer hides both a top-level name and an inherited subtree.
+    l0_raw = io.BytesIO()
+    with tarfile.open(fileobj=l0_raw, mode="w") as tf:
+        _add_tar_bytes(tf, "root-stale", b"hidden")
+        _add_tar_bytes(tf, "etc/old", b"hidden")
+    l0_gz = _gzip_bytes(l0_raw.getvalue())
+    l0_digest = _sha256_digest(l0_gz)
 
     # Layer 1: base filesystem + binary + /etc/passwd + files to whiteout.
     l1_raw = io.BytesIO()
@@ -122,6 +130,12 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
         _add_tar_bytes(tf, "etc/readonly.txt", b"ro\n", mode=0o444)
         _add_tar_bytes(tf, "etc/remove_me.txt", b"delete me\n")
         _add_tar_bytes(tf, "var/old/stale.txt", b"stale\n")
+        _add_tar_bytes(tf, ".wh..wh..opq", b"")
+        _add_tar_bytes(tf, "real/keep", b"kept")
+        alias = tarfile.TarInfo("alias")
+        alias.type = tarfile.SYMTYPE
+        alias.linkname = "real"
+        tf.addfile(alias)
     l1_gz = _gzip_bytes(l1_raw.getvalue())
     l1_diff_id = _sha256_digest(l1_raw.getvalue())
     l1_digest = _sha256_digest(l1_gz)
@@ -129,6 +143,9 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
     # Layer 2: whiteout + opaque dir + fresh file.
     l2_raw = io.BytesIO()
     with tarfile.open(fileobj=l2_raw, mode="w") as tf:
+        _add_tar_bytes(tf, "alias/.wh..wh..opq", b"")
+        _add_tar_dir(tf, "alias")
+        _add_tar_bytes(tf, "alias/new", b"added")
         _add_tar_bytes(tf, "etc/.wh.remove_me.txt", b"")
         _add_tar_bytes(tf, "etc/layer2.txt", b"layer2\n")
         link = tarfile.TarInfo("etc/keep-alias.txt")
@@ -157,7 +174,7 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
         },
         "rootfs": {
             "type": "layers",
-            "diff_ids": [l1_diff_id, l2_diff_id],
+            "diff_ids": [_sha256_digest(l0_raw.getvalue()), l1_diff_id, l2_diff_id],
         },
     }
     config_bytes = json.dumps(config_obj, sort_keys=True).encode("utf-8")
@@ -172,6 +189,11 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
             "size": len(config_bytes),
         },
         "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": l0_digest,
+                "size": len(l0_gz),
+            },
             {
                 "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
                 "digest": l1_digest,
@@ -208,6 +230,7 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
         for digest, blob in (
             (manifest_digest, manifest_bytes),
             (config_digest, config_bytes),
+            (l0_digest, l0_gz),
             (l1_digest, l1_gz),
             (l2_digest, l2_gz),
         ):
@@ -305,15 +328,15 @@ class OciAndComposeE2ETest(unittest.TestCase):
             catalog = sqlite3.connect(f"file:{home / 'falsim.sqlite'}?mode=ro", uri=True)
             try:
                 layer_ids = catalog.execute("SELECT blob_digest FROM layers ORDER BY ordinal").fetchall()
-                self.assertEqual(len(layer_ids), 2)
+                self.assertEqual(len(layer_ids), 3)
                 with tarfile.open(archive_path) as archive:
                     for (digest,) in layer_ids:
                         name = digest.removeprefix("sha256:")
                         original = archive.extractfile(f"blobs/sha256/{name}")
                         self.assertIsNotNone(original)
                         self.assertEqual((blobs / name).read_bytes(), original.read())
-                self.assertEqual(len(list(blobs.iterdir())), 4)
-                self.assertEqual(len(pulled[0]["layers"]), 1)
+                self.assertEqual(len(list(blobs.iterdir())), 6)
+                self.assertEqual(len(pulled[0]["layers"]), 2)
                 base = Path(pulled[0]["layers"][0]["path"])
                 self.assertNotEqual(base, erofs)
                 self.assertEqual(base.name, hashlib.sha256(base.read_bytes()).hexdigest())
@@ -608,9 +631,18 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             shown = _run_cmd([self.falsim_bin, "show", run1_meta["id"], "--json"], env=env)
             args = json.loads(shown.stdout)["commands"][0]["args"]
-            self.assertEqual(args.count("--layer"), 1)
+            self.assertEqual(args.count("--layer"), 2)
             replay_cmd = _run_cmd([self.falsim_bin, "run", "--json", *args[1:]], env=env)
-            self.assertEqual(json.loads(replay_cmd.stdout)["id"], run1_meta["id"])
+
+            # Recording IDs include the entry point (--image versus --root).
+            # The cluster ID covers the actual VM inputs in either recording.
+            def simulation(meta):
+                with sqlite3.connect(Path(meta["dir"]) / "falsim.sqlite") as db:
+                    return json.loads(db.execute("SELECT manifest_json FROM session").fetchone()[0])
+
+            original = simulation(run1_meta)
+            self.assertEqual(original["nodes"][0]["oci_digest"], img_id)
+            self.assertEqual(simulation(json.loads(replay_cmd.stdout))["id"], original["id"])
 
             # 2. Second run with CLI command override hits the cached EROFS without `docker save`.
             calls_before = [

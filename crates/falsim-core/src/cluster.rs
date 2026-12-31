@@ -2169,6 +2169,47 @@ impl PreparedClusterTemplate {
         &self.base.id
     }
 
+    /// Old minimized OCI reproducers pin one filesystem. Keep the resolved
+    /// runtime defaults, rebuild the original job archive and check the
+    /// resulting cluster ID against the artifact before starting any VM.
+    pub(crate) fn with_legacy_oci_roots(
+        mut self,
+        inputs: &[crate::explore::ReproducerNodeInput],
+    ) -> Result<Self> {
+        let manifest = &mut self.base.manifest;
+        let config = &mut self.base.cluster_config;
+        for ((node, machine), pinned) in manifest.nodes.iter_mut().zip(&mut config.nodes).zip(inputs)
+        {
+            if node.oci_digest.is_none() || !pinned.lower_hashes.is_empty() {
+                continue;
+            }
+            let (Some(path), Some(hash)) = (&pinned.root_image, &pinned.root_image_hash) else {
+                continue;
+            };
+            let path = Path::new(path);
+            if !path.is_file() || crate::image::hash_file(path)? != *hash {
+                continue;
+            }
+            node.spec.image = Some(path.to_owned());
+            node.spec.image_hash = Some(hash.clone());
+            node.spec.layers.clear();
+            node.spec.job.layers = 0;
+            let restored = node.spec.config()?;
+            machine.config.image = restored.image;
+            machine.config.layers = restored.layers;
+            machine.config.initrd = restored.initrd;
+        }
+        manifest.id = compute_cluster_id(
+            &manifest.nodes,
+            &manifest.network_json,
+            config.stop_when,
+            config.max_virtual_ns,
+            config.slice_ns,
+        );
+        self.base.id = manifest.id.clone();
+        Ok(self)
+    }
+
     fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
         if let Some(n) = &self.spec_nemesis {
             if schedule != 0 || nemesis_enabled {
@@ -3908,6 +3949,7 @@ impl ClusterRun {
                 .as_ref()
                 .map(|c| c.source.clone())
                 .unwrap_or_else(|| Source::Image {
+                    oci_digest: nm.oci_digest.clone(),
                     root: nm
                         .spec
                         .image
@@ -10631,6 +10673,52 @@ mod keyframe_file_tests {
             spec_err.to_string().contains("0..=1_000_000"),
             "ClusterSpecFile must reject sched_fuzz_ppm > 1_000_000: {spec_err}"
         );
+    }
+
+    #[test]
+    fn legacy_oci_reproducer_restores_only_the_verified_root() {
+        let dir = std::env::temp_dir().join(format!("falsim-oci-repro-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let guest = Guest {
+            kernel: dir.join("kernel"),
+            initrd: dir.join("initrd"),
+            kernel_debug: None,
+        };
+        let root = dir.join("old.erofs");
+        let top = dir.join("top.erofs");
+        for path in [&guest.kernel, &guest.initrd, &root, &top] {
+            fs::write(path, path.as_os_str().as_encoded_bytes()).unwrap();
+        }
+        let spec = serde_json::from_value(serde_json::json!({
+            "name": "repro",
+            "nodes": [{"name":"app", "root":root, "command":["/bin/app"]}]
+        })).unwrap();
+        let old = PreparedClusterTemplate::prepare(
+            &home, &guest, &spec, &dir, "{}", &ClusterRunOptions::default(),
+        ).unwrap();
+        let pinned = crate::explore::ReproducerNodeInput::from_manifest(old.base_manifest());
+        let mut layered = old.clone();
+        let node = &mut layered.base.manifest.nodes[0];
+        node.oci_digest = Some("source".into());
+        node.spec.image = Some(top.clone());
+        node.spec.image_hash = Some(crate::image::hash_file(&top).unwrap());
+        node.spec.layers.push(falsim_trace::manifest::Layer {
+            path: root.clone(),
+            hash: crate::image::hash_file(&root).unwrap(),
+        });
+        node.spec.job.layers = 1;
+        layered.base.cluster_config.nodes[0].config = node.spec.config().unwrap();
+        let restored = layered.clone().with_legacy_oci_roots(&pinned).unwrap();
+        assert_eq!(restored.base_id(), old.base_id());
+        let machine = &restored.base.cluster_config.nodes[0].config;
+        assert_eq!(machine.image.as_ref(), Some(&root));
+        assert!(machine.layers.is_empty());
+        assert_eq!(machine.initrd, old.base.cluster_config.nodes[0].config.initrd);
+        fs::write(&root, b"changed").unwrap();
+        let rejected = layered.with_legacy_oci_roots(&pinned).unwrap();
+        assert_ne!(rejected.base_id(), old.base_id());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

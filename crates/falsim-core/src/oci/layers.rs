@@ -80,7 +80,7 @@ fn index(file: File, layer: usize) -> Result<Index> {
     for item in archive.entries_with_seek()? {
         let item = item?;
         let path = sanitize_relative_path(&item.path()?)?;
-        if path.as_os_str().is_empty() {
+        if path.as_os_str().is_empty() && !item.header().entry_type().is_dir() {
             continue;
         }
         let header = item.header();
@@ -190,9 +190,36 @@ impl Tree {
     fn apply(&mut self, entries: Index, layer: usize) -> Result<Delta> {
         let mut delta = Delta::default();
         let mut ordinary = Vec::new();
+        // mkfs otherwise synthesizes / with the host user's UID and GID.
+        let root = PathBuf::new();
+        self.0.entry(root.clone()).or_insert(Entry {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+            kind: Kind::Directory,
+        });
+        delta.paths.insert(root.clone());
+        // A directory replacing a symlink owns its markers, even when
+        // those markers precede the directory header in the tar.
+        let directories: BTreeSet<_> = entries
+            .iter()
+            .filter_map(|(raw, entry)| {
+                matches!(entry.kind, Kind::Directory).then_some(Path::new(raw))
+            })
+            .collect();
+        for dir in directories {
+            let path = self.resolve(dir, false)?;
+            if matches!(self.0.get(&path).map(|e| &e.kind), Some(Kind::Symlink(_))) {
+                self.0.remove(&path);
+            }
+        }
         // Whiteouts only remove entries from lower layers, independent of tar order.
         for (raw, entry) in entries {
             let path = sanitize_relative_path(Path::new(&raw))?;
+            if path.as_os_str().is_empty() && matches!(entry.kind, Kind::Directory) {
+                self.0.insert(path, entry);
+                continue;
+            }
             let name = path.file_name().context("empty OCI path")?.as_bytes();
             let Some(target) = name.strip_prefix(b".wh.") else {
                 ordinary.push((path, entry));
@@ -200,6 +227,18 @@ impl Tree {
             };
             let parent = self.resolve(path.parent().unwrap_or(Path::new("")), true)?;
             if target == b".wh..opq" {
+                // OverlayFS always merges the mount root and mkfs rejects
+                // opaque markers there. Hide each inherited top-level name.
+                if parent.as_os_str().is_empty() {
+                    delta.deleted.extend(
+                        self.0
+                            .keys()
+                            .filter(|p| p.parent() == Some(Path::new("")))
+                            .cloned(),
+                    );
+                    self.remove(&parent, true);
+                    continue;
+                }
                 self.remove(&parent, true);
                 delta.opaque.insert(parent);
             } else {
@@ -278,17 +317,21 @@ impl Tree {
 // Seek only in private, decompressed tar files. On a cache hit we need
 // the original payload only for a cross-layer hardlink or account lookup.
 struct Inputs<'a> {
-    layers: &'a [cache::Blob],
+    layers: &'a mut [cache::Blob],
+    fetch: &'a mut dyn FnMut(usize) -> Result<cache::Blob>,
     stage: &'a Path,
     diff_ids: Option<&'a [String]>,
 }
 
 impl Inputs<'_> {
-    fn open(&self, i: usize) -> Result<File> {
+    fn open(&mut self, i: usize) -> Result<File> {
         let path = self.stage.join(format!("source-{i}.tar"));
         if !path.exists() {
-            let blob = self.layers.get(i).context("invalid OCI file layer")?;
-            let mut input = layer_reader(&blob.path)?;
+            let blob = self.layers.get_mut(i).context("invalid OCI file layer")?;
+            if blob.deferred() {
+                *blob = (self.fetch)(i)?;
+            }
+            let mut input = layer_reader(blob.input())?;
             let mut out = BufWriter::new(File::create_new(&path)?);
             if let Some(ids) = self.diff_ids {
                 let mut input = Sha256Reader::new(input);
@@ -302,7 +345,7 @@ impl Inputs<'_> {
         Ok(File::open(path)?)
     }
 
-    fn data(&self, data: Data) -> Result<io::Take<File>> {
+    fn data(&mut self, data: Data) -> Result<io::Take<File>> {
         let mut file = self.open(data.layer)?;
         ensure!(
             data.offset
@@ -316,7 +359,7 @@ impl Inputs<'_> {
     }
 }
 
-fn pack(tree: &Tree, delta: Delta, inputs: &Inputs<'_>, out: impl Write) -> Result<()> {
+fn pack(tree: &Tree, delta: Delta, inputs: &mut Inputs<'_>, out: impl Write) -> Result<()> {
     let mut tar = tar::Builder::new(BufWriter::new(out));
     let mut files = HashMap::new();
     let mut sources = HashMap::new();
@@ -333,7 +376,12 @@ fn pack(tree: &Tree, delta: Delta, inputs: &Inputs<'_>, out: impl Write) -> Resu
         match &entry.kind {
             Kind::Directory => {
                 header.set_entry_type(tar::EntryType::Directory);
-                tar.append_data(&mut header, path, io::empty())?;
+                let name = if path.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    &path
+                };
+                tar.append_data(&mut header, name, io::empty())?;
             }
             Kind::Symlink(target) => {
                 header.set_entry_type(tar::EntryType::Symlink);
@@ -394,21 +442,43 @@ pub(super) fn materialize(
     diff_ids: Option<&[String]>,
     stage: &Path,
 ) -> Result<ResolvedOciImage> {
+    materialize_with_fetch(home, source, diff_ids, stage, |_| {
+        bail!("missing local OCI layer")
+    })
+}
+
+pub(super) fn materialize_with_fetch(
+    home: &Home,
+    mut source: cache::Source<'_>,
+    diff_ids: Option<&[String]>,
+    stage: &Path,
+    mut fetch: impl FnMut(usize) -> Result<cache::Blob>,
+) -> Result<ResolvedOciImage> {
     check_count(source.layers.len())?;
+    if let Some(ids) = diff_ids {
+        ensure!(
+            ids.len() == source.layers.len(),
+            "OCI diff ID count mismatch"
+        );
+        for id in ids {
+            super::validate_sha256_digest(id)?;
+        }
+    }
     let mut config = parse_raw_image_config(source.config, source.arch)?;
     let mut tree = Tree::default();
     let mut parts = Vec::new();
-    let mut chain = blake3::Hasher::new_derive_key("falsim OCI erofs layer v1");
+    let mut chain = blake3::Hasher::new_derive_key("falsim OCI erofs ordered layers");
     chain.update(&[u8::from(diff_ids.is_some())]);
-    let inputs = Inputs {
-        layers: &source.layers,
+    let mut inputs = Inputs {
+        layers: &mut source.layers,
+        fetch: &mut fetch,
         stage,
         diff_ids,
     };
-    for i in 0..source.layers.len().max(1) {
+    for i in 0..inputs.layers.len().max(1) {
         // Lower metadata determines implicit parent modes, symlink traversal
         // and hardlink copy-up. Never reuse a conversion under other parents.
-        if let Some(layer) = source.layers.get(i) {
+        if let Some(layer) = inputs.layers.get(i) {
             chain.update(layer.digest.as_bytes());
             if let Some(ids) = diff_ids {
                 chain.update(ids[i].as_bytes());
@@ -421,7 +491,7 @@ pub(super) fn materialize(
             parts.push(part);
             continue;
         }
-        let entries = if source.layers.is_empty() {
+        let entries = if inputs.layers.is_empty() {
             Vec::new()
         } else {
             index(inputs.open(i)?, i)?
@@ -431,15 +501,15 @@ pub(super) fn materialize(
             .apply(entries, i)
             .with_context(|| format!("applying OCI layer {i}"))?;
         let blob = cache::Blob::build_erofs(home, |tmp| {
-            image::from_oci_layer(tmp, |out| pack(&tree, delta, &inputs, out))
+            image::from_oci_layer(tmp, |out| pack(&tree, delta, &mut inputs, out))
         })?;
-        let hash = image::hash_file(&blob.path)?;
+        let hash = image::hash_file(blob.input())?;
         parts.push(cache::Part {
             blob,
             hash,
             pending: Some((key, summary)),
         });
-        if !source.layers.is_empty() {
+        if !inputs.layers.is_empty() {
             fs::remove_file(stage.join(format!("source-{i}.tar")))?;
         }
     }

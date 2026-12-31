@@ -115,6 +115,11 @@ int main(int argc, char **argv) {
     }
     ok &= file_equals("/etc/layer2.txt", "layer2");
     ok &= file_absent("/etc/remove_me.txt");
+    ok &= file_absent("/root-stale");
+    ok &= file_absent("/etc/old");
+    ok &= file_equals("/real/keep", "kept");
+    ok &= file_equals("/alias/new", "added");
+    ok &= file_absent("/alias/keep");
     ok &= file_absent("/var/old/stale.txt");
     ok &= file_equals("/var/old/fresh.txt", "fresh");
 

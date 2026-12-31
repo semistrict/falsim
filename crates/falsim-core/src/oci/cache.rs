@@ -76,6 +76,7 @@ mod schema {
             runtime_json -> Text,
             last_access -> BigInt,
             lower_layers -> Nullable<Text>,
+            stack_hash -> Nullable<Text>,
         }
     }
     diesel::table! {
@@ -194,6 +195,15 @@ pub(super) fn remember_ref(home: &Home, arch: &str, name: &str, digest: &str) ->
     )
 }
 
+fn stack_hash(manifest: &str, top: &str, hash: &str, lower: &str) -> String {
+    let mut h = blake3::Hasher::new_derive_key("falsim OCI ordered stack");
+    for value in [manifest, top, hash, lower] {
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 pub(super) fn lookup(home: &Home, arch: &str, digest: &str) -> Result<Option<ResolvedOciImage>> {
     use filesystems as f;
     let mut db = falsim_store::connect_sqlite(&db_path(home), "rw")?;
@@ -205,15 +215,28 @@ pub(super) fn lookup(home: &Home, arch: &str, digest: &str) -> Result<Option<Res
             f::runtime_json,
             f::lower_layers,
             f::manifest_digest,
+            f::stack_hash,
         ))
-        .first::<(String, String, String, Option<String>, String)>(&mut db)
+        .first::<(
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        )>(&mut db)
         .optional()?;
-    let Some((erofs, image_hash, runtime, lower, manifest)) = row else {
+    let Some((erofs, image_hash, runtime, lower, manifest, checksum)) = row else {
         return Ok(None);
     };
     let Some(lower) = lower else {
+        ensure!(checksum.is_none(), "missing cached OCI stack");
         return upgrade(home, &mut db, arch, digest, &manifest);
     };
+    ensure!(
+        checksum == Some(stack_hash(&manifest, &erofs, &image_hash, &lower)),
+        "cached OCI stack failed integrity check"
+    );
     let Some(path) = verified_path(home, &erofs, &image_hash)? else {
         return Ok(None);
     };
@@ -270,6 +293,7 @@ fn upgrade(
         .first::<Vec<u8>>(db)?;
     super::verify_sha256(&manifest, manifest_digest)?;
     let parsed: super::OciManifest = serde_json::from_slice(&manifest)?;
+    super::layers::check_count(parsed.layers.len())?;
     let config = configs::table
         .find(&parsed.config.digest)
         .select(configs::body)
@@ -285,6 +309,14 @@ fn upgrade(
             bail!("missing cached OCI layer {}", desc.digest)
         })?);
     }
+    // Legacy Docker archives have a synthetic manifest. Reconstruct the
+    // same verified diff IDs and cache keys as a fresh Docker import.
+    let diff_ids = if docker_manifest(&config, &layers)? == manifest {
+        let config: super::OciRawImageConfigFile = serde_json::from_slice(&config)?;
+        config.rootfs.map(|r| r.diff_ids)
+    } else {
+        None
+    };
     let stage = super::TempStageDir::new(&home.disks().join("oci-staging"), "pull")?;
     super::layers::materialize(
         home,
@@ -296,7 +328,7 @@ fn upgrade(
             layers,
             origin: Origin::Upgrade,
         },
-        None,
+        diff_ids.as_deref(),
         &stage.path,
     )
     .map(Some)
@@ -345,6 +377,7 @@ pub(super) fn lookup_part(home: &Home, key: &str) -> Result<Option<(Part, Vec<u8
                 path,
                 digest,
                 size,
+                storage: Storage::Cached,
                 media_type: EROFS.to_string(),
             },
         },
@@ -352,14 +385,57 @@ pub(super) fn lookup_part(home: &Home, key: &str) -> Result<Option<(Part, Vec<u8
     )))
 }
 
+enum Storage {
+    Cached,
+    Staged(PathBuf),
+    Registry(Option<u64>),
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if let Self::Staged(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub(super) struct Blob {
     pub(super) path: PathBuf,
     pub(super) digest: String,
     media_type: String,
     size: i64,
+    storage: Storage,
 }
 
 impl Blob {
+    pub(super) fn registry(home: &Home, desc: &OciDescriptor) -> Result<Self> {
+        Ok(Self {
+            path: blob_path(home, &desc.digest)?,
+            digest: desc.digest.to_ascii_lowercase(),
+            media_type: desc.media_type.clone(),
+            size: 0,
+            storage: Storage::Registry(desc.size),
+        })
+    }
+
+    pub(super) fn deferred(&self) -> bool {
+        matches!(self.storage, Storage::Registry(_))
+    }
+
+    pub(super) fn input(&self) -> &Path {
+        match &self.storage {
+            Storage::Staged(tmp) => tmp,
+            _ => &self.path,
+        }
+    }
+
+    fn publish(&self) -> Result<()> {
+        if let Storage::Staged(tmp) = &self.storage {
+            image::place(tmp, &self.path)?;
+        }
+        Ok(())
+    }
+
     /// Verify the private copy before publishing. A local OCI layout may
     /// change while we read it, so never hard-link to a caller's file.
     fn install(
@@ -384,8 +460,8 @@ impl Blob {
                 );
             }
             let path = blob_path(home, &digest)?;
-            image::place(&tmp, &path)?;
             Ok(Self {
+                storage: Storage::Staged(tmp.clone()),
                 path,
                 digest,
                 media_type: media_type.to_owned(),
@@ -414,6 +490,7 @@ impl Blob {
             desc.check_size(meta.len())?;
             verify_file_sha256(&path, &desc.digest)?;
             return Ok(Self {
+                storage: Storage::Cached,
                 path,
                 digest: desc.digest.to_ascii_lowercase(),
                 media_type: desc.media_type.clone(),
@@ -445,8 +522,8 @@ impl Blob {
             let digest = super::file_sha256(&tmp)?;
             let size = tmp.metadata()?.len().try_into()?;
             let path = blob_path(home, &digest)?;
-            image::place(&tmp, &path)?;
             Ok(Self {
+                storage: Storage::Staged(tmp.clone()),
                 path,
                 digest,
                 size,
@@ -461,6 +538,19 @@ impl Blob {
 
     fn register(&self, db: &mut SqliteConnection, at: i64, evictable: bool) -> Result<()> {
         use blobs as b;
+        if let Storage::Registry(expected) = &self.storage {
+            // A reused part already has a verified raw descriptor. Preserve
+            // its eviction state and age when this pull never read the tar.
+            let size = b::table
+                .find(&self.digest)
+                .select(b::byte_len)
+                .first::<i64>(db)?;
+            ensure!(
+                expected.is_none_or(|n| n == size as u64),
+                "cached OCI descriptor size mismatch"
+            );
+            return Ok(());
+        }
         let touch = (
             b::verified_at.eq(at),
             b::last_access.eq(at),
@@ -552,6 +642,7 @@ impl Source<'_> {
                 .collect::<Vec<_>>(),
         )?;
         let runtime = serde_json::to_string(&config)?;
+        let checksum = stack_hash(&manifest_digest, &erofs.digest, &image_hash, &lower_layers);
         let manifest: serde_json::Value = serde_json::from_slice(self.manifest)?;
         let media_type = manifest
             .get("mediaType")
@@ -614,6 +705,7 @@ impl Source<'_> {
                 f::image_hash.eq(&image_hash),
                 f::runtime_json.eq(&runtime),
                 f::lower_layers.eq(&lower_layers),
+                f::stack_hash.eq(&checksum),
                 f::last_access.eq(at),
             );
             diesel::insert_into(f::table)
@@ -628,6 +720,9 @@ impl Source<'_> {
                 .execute(db)?;
             if let Origin::Registry(name) = self.origin {
                 update_ref(db, self.arch, name, self.digest)?;
+            }
+            for blob in self.layers.iter().chain(parts.iter().map(|p| &p.blob)) {
+                blob.publish()?;
             }
             Ok(())
         })?;
@@ -739,7 +834,8 @@ mod tests {
         fs::write(&tmp, data).unwrap();
         let blob = Blob::layer(home, &desc, || Ok(File::open(&tmp)?)).unwrap();
         fs::remove_file(tmp).unwrap();
-        assert_eq!(fs::read(&blob.path).unwrap(), data);
+        assert_eq!(fs::read(blob.input()).unwrap(), data);
+        blob.publish().unwrap();
         Blob::layer(home, &desc, || -> Result<File> {
             bail!("layer fetched twice")
         })

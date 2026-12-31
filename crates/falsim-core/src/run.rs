@@ -3046,7 +3046,10 @@ pub(crate) mod tests {
             id: self::id(id),
             name: name.into(),
             created,
-            source: Source::Image { root: "/".into() },
+            source: Source::Image {
+                root: "/".into(),
+                oci_digest: None,
+            },
             spec: spec(),
             parent: None,
             shared_keyframes: None,
