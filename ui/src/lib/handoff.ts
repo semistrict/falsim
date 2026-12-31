@@ -142,7 +142,7 @@ export function buildAgentHandoffMarkdown(
     `- **Verdict**: ${manifest.verdict?.state ?? "unknown"}`,
     `- **Virtual time**: ${formatNs(manifest.outcome?.cluster_ns ?? 0)} | **Nodes**: ${manifest.nodes.map((n) => n.name).join(", ")}`,
     `- **Seed / Schedule**: ${manifest.seed} / ${manifest.schedule}${manifest.explore_branch ? ` (explore branch seed=${manifest.explore_branch.seed}, sched=${manifest.explore_branch.schedule}, depth=${manifest.explore_branch.depth})` : ""}`,
-    `- **UI deep link**: ${pageUrl}`,
+    ...(pageUrl ? [`- **UI deep link**: ${pageUrl}`] : []),
   ];
   const reasons = manifest.verdict?.reasons ?? [];
   if (reasons.length > 0) {

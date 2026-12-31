@@ -1,3 +1,5 @@
+import { Browse } from "@/components/filePicker";
+import { desktop, choose } from "@/lib/desktop";
 import * as React from "react";
 import { createFileRoute, Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
@@ -181,7 +183,7 @@ function ClusterSetupPage() {
 
   // Compose import state
   const [composePath, setComposePath] = React.useState(
-    "ui/presets/alpine-compose-lab.compose.yml",
+    desktop ? "" : "ui/presets/alpine-compose-lab.compose.yml",
   );
   const [composeYaml, setComposeYaml] = React.useState("");
   const [composeOutName, setComposeOutName] = React.useState("");
@@ -222,23 +224,23 @@ function ClusterSetupPage() {
       const lower = trimmed.toLowerCase();
       const base = trimmed.split("/").pop() || "cluster.json";
       if (lower.endsWith(".yml") || lower.endsWith(".yaml")) {
-        setComposePath(trimmed);
         const f = await readSpecFileFn({ data: { path: trimmed, hydratePreset: false } });
-        setComposeYaml(f.content);
         const conv = await fromComposeFn({ data: { path: f.path } });
+        setComposePath(f.path);
+        setComposeYaml(desktop ? "" : f.content);
         const nextJson = JSON.stringify(conv.spec, null, 2);
         setSpecJson(nextJson);
         setSavedSnapshot(nextJson);
         setActivePath(f.path);
         setSaveFilename(base.replace(/\.ya?ml$/i, ".json"));
-        setStatusMsg({ kind: "ok", text: `Opened and converted Compose file ${f.path}` });
+        setStatusMsg({ kind: "ok", text: `Imported ${base}` });
       } else {
         const f = await readSpecFileFn({ data: { path: trimmed, hydratePreset: true } });
         setSpecJson(f.content);
         setSavedSnapshot(f.content);
         setActivePath(f.path);
         setSaveFilename(base);
-        setStatusMsg({ kind: "ok", text: `Opened host spec ${f.path}` });
+        setStatusMsg({ kind: "ok", text: `Opened ${base}` });
       }
     } catch (err) {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -342,6 +344,16 @@ function ClusterSetupPage() {
     setStatusMsg(null);
     try {
       JSON.parse(specJson);
+      if (desktop) {
+        const path = await window.falsimDesktop.saveSpec(saveFilename, specJson);
+        if (!path) return;
+        setActivePath(path);
+        setSaveFilename(path.split("/").pop() || "cluster.json");
+        setSavedSnapshot(specJson);
+        await refreshLists();
+        setStatusMsg({ kind: "ok", text: "Saved " + path });
+        return;
+      }
       const saved = await saveSpecFileFn({
         data: { filename: saveFilename || "cluster.json", content: specJson },
       });
@@ -353,6 +365,14 @@ function ClusterSetupPage() {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
+
+  React.useEffect(() => {
+    if (!desktop) return;
+    return window.falsimDesktop.onCommand((command) => {
+      if (command === "save") void handleSave();
+      if (command === "open") void choose("spec", handleOpenHostPath);
+    });
+  });
 
   const handlePullImages = async (useActiveSpec: boolean) => {
     setPullBusy(true);
@@ -554,13 +574,13 @@ function ClusterSetupPage() {
         <div className="min-w-0 flex-1">
           <h1 className="text-xl font-bold tracking-tight">Cluster setup</h1>
           <p className="mt-1 font-mono text-xs text-muted-foreground">
-            Author deterministic cluster specs, convert Docker Compose files, pull OCI images, or launch runs right away.
+            Define a cluster, import a Compose file, or pull container images.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => void handleSave()}>
             <Save className="h-3.5 w-3.5" />
-            Save Spec
+            {desktop ? "Save As…" : "Save Spec"}
           </Button>
           <Button
             size="sm"
@@ -754,6 +774,10 @@ function ClusterSetupPage() {
             </CardHeader>
             <CardContent className="p-2.5 space-y-2">
               <div className="flex items-center gap-1.5 border-b border-border/70 pb-2">
+                {desktop ? (
+                  <Browse kind="spec" label="Open…" onPick={handleOpenHostPath} />
+                ) : (
+                  <>
                 <Input
                   className="h-7 flex-1 text-[11px]"
                   placeholder="Open host path (/tmp/.../spec.json)"
@@ -773,6 +797,8 @@ function ClusterSetupPage() {
                 >
                   Open
                 </Button>
+                  </>
+                )}
               </div>
               <div className="max-h-80 overflow-auto space-y-1">
               {specs.map((entry) => (
@@ -824,11 +850,13 @@ function ClusterSetupPage() {
             </CardHeader>
             <CardContent className="space-y-2.5">
               <div>
-                <FieldLabel>Compose file path (repo-relative or absolute)</FieldLabel>
+                <FieldLabel>Compose file</FieldLabel>
+                <Browse kind="compose" label="Open Compose…" onPick={handleOpenHostPath} />
                 <Input
+                  readOnly={desktop}
                   value={composePath}
                   onChange={(e) => setComposePath(e.target.value)}
-                  placeholder="ui/presets/alpine-compose-lab.compose.yml"
+                  placeholder={desktop ? "Choose a YAML file" : "ui/presets/alpine-compose-lab.compose.yml"}
                 />
               </div>
               <div>
@@ -929,7 +957,7 @@ function ClusterSetupPage() {
           <Card>
             <CardContent className="flex flex-wrap items-end gap-3 p-3.5">
               <div className="w-44">
-                <FieldLabel>Save filename</FieldLabel>
+                <FieldLabel>{desktop ? "Spec name" : "Save filename"}</FieldLabel>
                 <Input value={saveFilename} onChange={(e) => setSaveFilename(e.target.value)} />
               </div>
               <div className="w-24">
@@ -1375,6 +1403,7 @@ function ClusterSetupPage() {
                               </div>
                               <div className="col-span-2">
                                 <FieldLabel>Root Path (.erofs / dir / .tar)</FieldLabel>
+                                <Browse kind="root" onPick={(root) => updateNode(idx, { root })} />
                                 <Input
                                   value={node.root ?? ""}
                                   placeholder="optional root filesystem path"
@@ -1511,6 +1540,7 @@ function ClusterSetupPage() {
                               </div>
                               {mounts.map((m, i) => (
                                 <div className="flex items-center gap-2" key={i}>
+                                  <Browse kind="mount" onPick={(source) => editMount(i, { source })} />
                                   <Input
                                     aria-label="Host source"
                                     placeholder="./src"

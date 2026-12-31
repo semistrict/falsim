@@ -4,8 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { toNodeHandler } from "srvx/node";
-import { staticMiddleware } from "srvx/static";
+import { installDialogs, handleLink } from "./dialogs.mjs";
 
 let broker;
 let window;
@@ -18,14 +17,37 @@ function fail(error) {
   app.quit();
 }
 
+async function serveUI(token) {
+  const { toNodeHandler } = await import("srvx/node");
+  const { staticMiddleware } = await import("srvx/static");
+  const { default: ui } = await import("./dist/server/server.js");
+  const assets = staticMiddleware({ dir: join(import.meta.dirname, "dist/client") });
+  const handle = toNodeHandler((request) => assets(request, () => ui.fetch(request)));
+  // Only the app's renderer can call the UI, even on a shared Mac.
+  const server = createServer((request, response) => {
+    if (request.headers["x-falsim-app"] !== token) {
+      response.writeHead(403).end();
+      return;
+    }
+    handle(request, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return "http://127.0.0.1:" + server.address().port;
+}
+
 async function start() {
+  const dev = !app.isPackaged;
+  const token = dev ? process.env.FALSIM_DEV_TOKEN : randomUUID();
+  if (!token) throw new Error("Start development with desktop/dev.sh");
+  delete process.env.FALSIM_DEV_TOKEN;
   const root = process.resourcesPath;
-  const bin = join(root, "bin/falsim");
+  const bin = dev ? process.env.FALSIM_BIN : join(root, "bin/falsim");
   Object.assign(process.env, {
     NODE_ENV: "production",
     FALSIM_BIN: bin,
     FALSIM_WORKDIR: process.env.FALSIM_WORKDIR || app.getPath("home"),
-    FALSIM_UI_ASSETS_DIR: root,
+    FALSIM_UI_ASSETS_DIR: dev ? process.env.FALSIM_UI_ASSETS_DIR : root,
     FALSIM_DESKTOP: "1",
   });
   broker = spawn(bin, ["--desktop-server"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -37,21 +59,8 @@ async function start() {
   broker.on("exit", () => fail(new Error(errors || "The VM server stopped.")));
   await once(broker.stdout, "data");
 
-  const { default: studio } = await import("./dist/server/server.js");
-  const assets = staticMiddleware({ dir: join(import.meta.dirname, "dist/client") });
-  const handle = toNodeHandler((request) => assets(request, () => studio.fetch(request)));
-  // Only the app's renderer can call Studio, even on a shared Mac.
-  const token = randomUUID();
-  const server = createServer((request, response) => {
-    if (request.headers["x-falsim-app"] !== token) {
-      response.writeHead(403).end();
-      return;
-    }
-    handle(request, response);
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const origin = "http://127.0.0.1:" + server.address().port;
+  const origin = dev ? new URL(process.env.FALSIM_UI_URL).origin : await serveUI(token);
+  const attachMenu = installDialogs(() => window, origin);
   process.env.FALSIM_UI_URL = origin;
   session.defaultSession.webRequest.onBeforeSendHeaders((details, done) => {
     if (new URL(details.url).origin === origin) details.requestHeaders["X-Falsim-App"] = token;
@@ -72,16 +81,27 @@ async function start() {
       backgroundColor: "#0e1015",
       minWidth: 840,
       minHeight: 520,
-      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+      webPreferences: {
+        preload: join(import.meta.dirname, "preload.cjs"),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
     });
-    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    attachMenu(window);
+    window.webContents.setWindowOpenHandler(({ url }) => handleLink(url, origin));
     window.webContents.on("will-navigate", (event, url) => {
       if (new URL(url).origin !== origin) event.preventDefault();
     });
     window.on("closed", () => {
       window = undefined;
     });
-    window.loadURL(origin).catch(fail);
+    const start = new URL(origin);
+    if (dev && process.env.FALSIM_DEV_SPEC) {
+      start.pathname = "/studio";
+      start.searchParams.set("specPath", process.env.FALSIM_DEV_SPEC);
+    }
+    window.loadURL(start.href).catch(fail);
   }
   app.on("activate", show);
   app.on("second-instance", show);

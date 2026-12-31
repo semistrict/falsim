@@ -1,3 +1,4 @@
+import { desktop } from "@/lib/desktop";
 import * as React from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
@@ -891,7 +892,7 @@ function ClusterForensicsDetailInner({
               variant="secondary"
               title="Copy structured markdown handoff (cluster ID, verdict, deep link, CLI commands)"
               onClick={() => {
-                const url = typeof window !== "undefined" ? window.location.href : "";
+                const url = !desktop && typeof window !== "undefined" ? window.location.href : "";
                 void navigator.clipboard?.writeText(
                   buildAgentHandoffMarkdown(manifest, cliContext, url),
                 );

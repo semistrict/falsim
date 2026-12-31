@@ -1,3 +1,5 @@
+import { Browse } from "@/components/filePicker";
+import { desktop, choose } from "@/lib/desktop";
 import * as React from "react";
 import { createFileRoute, Link, useSearch } from "@tanstack/react-router";
 import {
@@ -274,13 +276,13 @@ function ExploreCampaignsPage() {
     }
   };
 
-  const handleImportCliReport = async () => {
-    if (!importPath.trim()) return;
+  const handleImportCliReport = async (path = importPath) => {
+    if (!path.trim()) return;
     setImportBusy(true);
     setError(null);
     try {
       const imported = await importCampaignReportFn({
-        data: { reportPath: importPath.trim() },
+        data: { reportPath: path.trim() },
       });
       setImportPath("");
       setShowImportBar(false);
@@ -486,6 +488,7 @@ function ExploreCampaignsPage() {
                     <option value={config.specPath}>{config.specPath}</option>
                   ) : null}
                 </Select>
+                <Browse kind="spec" label="Open…" onPick={(specPath) => setConfig({ ...config, specPath })} />
               </div>
 
               <div className="grid grid-cols-3 gap-2">
@@ -804,7 +807,7 @@ function ExploreCampaignsPage() {
               <Button
                 size="xs"
                 variant="outline"
-                onClick={() => setShowImportBar((v) => !v)}
+                onClick={() => desktop ? void choose("report", handleImportCliReport) : setShowImportBar((v) => !v)}
               >
                 <FileJson className="h-3 w-3" />
                 {showImportBar ? "Close" : "Import CLI JSON"}
@@ -994,8 +997,8 @@ function ExploreCampaignsPage() {
                     ) : null}
                     {report?.report_html_path ? (
                       <a
-                        href={`/api/artifact?path=${encodeURIComponent(report.report_html_path)}`}
-                        target="_blank"
+                        href={`/api/artifact?path=${encodeURIComponent(report.report_html_path)}${desktop ? "&download=1" : ""}`}
+                        target={desktop ? undefined : "_blank"}
                         rel="noreferrer"
                         className={buttonVariants({ variant: "secondary", size: "xs" })}
                       >

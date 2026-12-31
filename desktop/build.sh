@@ -8,12 +8,7 @@ out=${3:?output directory}
 mkdir -p "$out"
 work=$(mktemp -d "$out/.desktop.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-zip=${ELECTRON_ZIP:-$work/electron.zip}
-if [[ ! -f "$zip" ]]; then
-  curl -fLsS --retry 3 https://github.com/electron/electron/releases/download/v44.13.3/electron-v44.13.3-darwin-arm64.zip -o "$zip"
-fi
-echo "ec1389a42e478861756d7d5d3ff57c32ae91ba925d364d6e3df1719fdef56ca6  $zip" | shasum -a 256 -c -
-ditto -xk "$zip" "$work"
+bash desktop/runtime.sh "$work"
 app="$work/Falsim.app"
 mv "$work/Electron.app" "$app"
 contents="$app/Contents"
@@ -41,7 +36,7 @@ cp -R "$work/falsim-aarch64-darwin/"{bin,libexec,share,LICENSE} "$resources/"
 cp "$work/LICENSE" "$resources/LICENSE.electron"
 cp "$work/LICENSES.chromium.html" "$resources/"
 mkdir "$resources/app"
-cp desktop/{main.mjs,package.json} "$resources/app/"
+cp desktop/{main.mjs,dialogs.mjs,preload.cjs,package.json} "$resources/app/"
 cp -R "$ui/dist" "$ui/node_modules" "$resources/app/"
 # pnpm links the source workspace outside the deployment tree.
 rm -f "$resources/app/node_modules/.pnpm/node_modules/falsim-ui"

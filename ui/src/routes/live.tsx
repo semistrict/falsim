@@ -1,3 +1,5 @@
+import { Browse } from "@/components/filePicker";
+import { desktop } from "@/lib/desktop";
 import * as React from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
@@ -545,7 +547,12 @@ function LiveClusterPage() {
               ? snapshotName.trim() || undefined
               : restoreTarget;
 
-      const res = await checkpointActionFn({ data: { action, name, branchJson } });
+      let path: string | undefined;
+      if (desktop && action === "saveSnapshot") {
+        path = await window.falsimDesktop.choose("saveSnapshot");
+        if (!path) return;
+      }
+      const res = await checkpointActionFn({ data: { action, name, path, branchJson } });
       commitLocalStatus(res.status);
       appendJournal({
         atNs: res.status.cluster_ns,
@@ -791,7 +798,11 @@ function LiveClusterPage() {
                       [{s.source}] {s.name}
                     </option>
                   ))}
+                  {selectedSpecPath && !specs.some((s) => s.path === selectedSpecPath) && (
+                    <option value={selectedSpecPath}>{selectedSpecPath}</option>
+                  )}
                 </Select>
+                <Browse kind="spec" label="Open…" onPick={setSelectedSpecPath} />
               </div>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <div>
@@ -832,7 +843,8 @@ function LiveClusterPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               <div>
-                <FieldLabel>Snapshot File Path</FieldLabel>
+                <FieldLabel>Snapshot file</FieldLabel>
+                <Browse kind="snapshot" onPick={setSnapshotBootPath} />
                 <Input
                   value={snapshotBootPath}
                   onChange={(e) => setSnapshotBootPath(e.target.value)}
