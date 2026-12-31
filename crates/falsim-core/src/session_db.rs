@@ -616,6 +616,62 @@ fn write_snapshot_stream_tx(
     Ok(())
 }
 
+/// A root and all of its intermediate snapshots share one SQLite transaction.
+pub(crate) struct SnapshotWriter<'a>(&'a mut SqliteConnection);
+
+impl SnapshotWriter<'_> {
+    pub(crate) fn write_fork_snapshot(
+        &mut self,
+        saved: ForkSnapshot<'_>,
+        keyframes: &[(u64, u64, Vec<u8>)],
+        events: &[NetEvent],
+        traces: &[Vec<(u64, Vec<u8>)>],
+    ) -> Result<i64> {
+        use schema::snapshots::dsl as snaps;
+        let conn = &mut *self.0;
+        let id = diesel::insert_into(snaps::snapshots)
+            .values(NewSnapshotRow {
+                parent_id: saved.parent_id,
+                run_id: None,
+                kind: SNAPSHOT_KIND_SAVED,
+                label: saved.label,
+                cluster_ns: saved.ns as i64,
+                cluster_step: saved.step as i64,
+                payload: saved.payload,
+            })
+            .returning(snaps::snap_id)
+            .get_result::<i64>(conn)?;
+        write_snapshot_stream_tx(
+            conn,
+            &snap_stream_id(id),
+            saved.parent_id,
+            keyframes,
+            events,
+            traces,
+        )?;
+        if let Some(entry) = saved.cache {
+            use schema::snapshot_cache::dsl as c;
+            let kind = if entry.fork_request.is_some() {
+                "fork"
+            } else {
+                "setup"
+            };
+            diesel::insert_into(c::snapshot_cache)
+                .values((
+                    c::kind.eq(kind),
+                    c::cache_key.eq(entry.key),
+                    c::snap_id.eq(id),
+                    c::fork_request.eq(entry.fork_request),
+                ))
+                .on_conflict((c::kind, c::cache_key))
+                .do_update()
+                .set((c::snap_id.eq(id), c::fork_request.eq(entry.fork_request)))
+                .execute(conn)?;
+        }
+        Ok(id)
+    }
+}
+
 impl SessionDb {
     /// Creates (or opens) a read-write [`SessionDb`] at `path`, applies all
     /// embedded Diesel migrations, and initializes the single-row `session` row.
@@ -986,57 +1042,12 @@ impl SessionDb {
         )
     }
 
-    /// A fork appears only when its state, keyframes and streams are complete.
-    pub(crate) fn write_fork_snapshot(
+    pub(crate) fn snapshot_transaction<T>(
         &mut self,
-        saved: ForkSnapshot<'_>,
-        keyframes: &[(u64, u64, Vec<u8>)],
-        events: &[NetEvent],
-        traces: &[Vec<(u64, Vec<u8>)>],
-    ) -> Result<i64> {
-        use schema::snapshots::dsl as snaps;
-        self.conn.transaction::<_, anyhow::Error, _>(|conn| {
-            let id = diesel::insert_into(snaps::snapshots)
-                .values(NewSnapshotRow {
-                    parent_id: saved.parent_id,
-                    run_id: None,
-                    kind: SNAPSHOT_KIND_SAVED,
-                    label: saved.label,
-                    cluster_ns: saved.ns as i64,
-                    cluster_step: saved.step as i64,
-                    payload: saved.payload,
-                })
-                .returning(snaps::snap_id)
-                .get_result::<i64>(conn)?;
-            write_snapshot_stream_tx(
-                conn,
-                &snap_stream_id(id),
-                saved.parent_id,
-                keyframes,
-                events,
-                traces,
-            )?;
-            if let Some(entry) = saved.cache {
-                use schema::snapshot_cache::dsl as c;
-                let kind = if entry.fork_request.is_some() {
-                    "fork"
-                } else {
-                    "setup"
-                };
-                diesel::insert_into(c::snapshot_cache)
-                    .values((
-                        c::kind.eq(kind),
-                        c::cache_key.eq(entry.key),
-                        c::snap_id.eq(id),
-                        c::fork_request.eq(entry.fork_request),
-                    ))
-                    .on_conflict((c::kind, c::cache_key))
-                    .do_update()
-                    .set((c::snap_id.eq(id), c::fork_request.eq(entry.fork_request)))
-                    .execute(conn)?;
-            }
-            Ok(id)
-        })
+        write: impl FnOnce(&mut SnapshotWriter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.conn
+            .transaction(|conn| write(&mut SnapshotWriter(conn)))
     }
 
     /// Inserts a row into `snapshots`, returning its assigned `snap_id`.
@@ -1769,26 +1780,43 @@ mod tests {
         let mut store = Store::open(&cluster_chunks_dir(&tree)).unwrap();
         let hash = store.put(&[7; 4096]).unwrap();
         let frame = [(42, 1, vec![8])];
-        let save = |db: &mut SessionDb| {
-            db.write_fork_snapshot(
-                ForkSnapshot {
-                    cache: Some(CacheEntry {
-                        key: "../suite/a",
-                        fork_request: None,
-                    }),
-                    parent_id: None,
-                    label: None,
-                    ns: 42,
-                    step: 1,
-                    payload: b"state",
-                },
-                &frame,
-                &[],
-                &[vec![(1, b"record".to_vec())]],
-            )
+        let save = |db: &mut SessionDb, stage_prefix: bool| {
+            db.snapshot_transaction(|writer| {
+                if stage_prefix {
+                    writer.write_fork_snapshot(
+                        ForkSnapshot {
+                            cache: None,
+                            parent_id: None,
+                            label: None,
+                            ns: 1,
+                            step: 1,
+                            payload: b"startup",
+                        },
+                        &frame,
+                        &[],
+                        &[vec![]],
+                    )?;
+                }
+                writer.write_fork_snapshot(
+                    ForkSnapshot {
+                        cache: Some(CacheEntry {
+                            key: "../suite/a",
+                            fork_request: None,
+                        }),
+                        parent_id: None,
+                        label: None,
+                        ns: 42,
+                        step: 1,
+                        payload: b"state",
+                    },
+                    &frame,
+                    &[],
+                    &[vec![(1, b"record".to_vec())]],
+                )
+            })
         };
         db.conn.batch_execute("CREATE TRIGGER reject_trace BEFORE INSERT ON node_trace_chunks BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
-        assert!(save(&mut db).is_err());
+        assert!(save(&mut db, true).is_err());
         assert!(
             db.load_all_snapshots_by_kind(SNAPSHOT_KIND_SAVED)
                 .unwrap()
@@ -1801,7 +1829,7 @@ mod tests {
         );
         db.conn.batch_execute("DROP TRIGGER reject_trace").unwrap();
         assert!(db.cached_snapshot("setup", "../suite/a").unwrap().is_none());
-        let id = save(&mut db).unwrap();
+        let id = save(&mut db, false).unwrap();
         assert_eq!(
             db.cached_snapshot("setup", "../suite/a").unwrap(),
             Some((id, None))
@@ -1809,7 +1837,7 @@ mod tests {
         assert!(db.cached_snapshot("setup", "../suite_a").unwrap().is_none());
         assert!(db.cached_snapshot("fork", "../suite/a").unwrap().is_none());
         db.conn.batch_execute("CREATE TRIGGER reject_update BEFORE UPDATE ON snapshot_cache BEGIN SELECT RAISE(ABORT,'injected'); END").unwrap();
-        assert!(save(&mut db).is_err());
+        assert!(save(&mut db, false).is_err());
         assert_eq!(
             db.cached_snapshot("setup", "../suite/a").unwrap(),
             Some((id, None))
@@ -1821,7 +1849,7 @@ mod tests {
             1
         );
         db.conn.batch_execute("DROP TRIGGER reject_update").unwrap();
-        let replacement = save(&mut db).unwrap();
+        let replacement = save(&mut db, false).unwrap();
         assert_ne!(id, replacement);
         assert_eq!(
             db.cached_snapshot("setup", "../suite/a").unwrap(),

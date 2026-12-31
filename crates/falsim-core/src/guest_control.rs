@@ -1185,7 +1185,9 @@ pub fn try_run_fork_tree_for_spec(
     };
     drop(db);
     if let Some((spec, base)) = inputs
-        && !crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
+        && (!crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
+            || (meta.startup.is_some()
+                && !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?))
     {
         return Ok(None);
     }
@@ -1734,9 +1736,10 @@ fn persist_fork_snapshot(
         .and_then(|s| s.to_str())
         .context("invalid entry directory")?
         .to_owned();
-    let request = if depth == 0 && opts.cache_key.is_some() {
-        Some(serde_json::to_string(&CachedForkMeta {
-            startup: session.startup_prefixes(),
+    let key = opts.cache_key.as_deref().filter(|_| depth == 0);
+    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), key, |startup| {
+        Ok(serde_json::to_string(&CachedForkMeta {
+            startup,
             node: node_name.to_owned(),
             barrier_name: barrier_name.to_owned(),
             name: req.name.clone(),
@@ -1744,17 +1747,7 @@ fn persist_fork_snapshot(
             max_workers: req.max_workers,
             reports: prefix_reports.to_vec(),
         })?)
-    } else {
-        None
-    };
-    let cache = request
-        .as_deref()
-        .zip(opts.cache_key.as_deref())
-        .map(|(request, key)| crate::session_db::CacheEntry {
-            key,
-            fork_request: Some(request),
-        });
-    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), cache)?;
+    })?;
     Ok((tree_dir, tree_dir_name, snap_id, Arc::new(decoded)))
 }
 

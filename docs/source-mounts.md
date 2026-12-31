@@ -221,6 +221,10 @@ A changed packet, including a broadcast, can cause another VM to run
 from boot. The driver disables Chromium background discovery and waits
 until Chromium is ready before polling the application.
 
+Falsim checks the boot identity and the saved trace before reusing a
+checkpoint. It publishes the intermediate snapshots and the fork together,
+so setup failures leave no saved checkpoints behind.
+
 If an input differs, Falsim discards the partial run and retries with
 more VMs running from boot. The journal has a 16 MiB budget split across
 the VMs. If it fills, whole
@@ -246,7 +250,7 @@ Set `FALSIM_KERNEL` and `FALSIM_INITRD` to guest artifacts with VirtioFS
 support. The first command uses a shell client and needs no container image.
 
 ```sh
-cargo test --locked -p falsim-core --example bench_independent -- --nocapture
+cargo test --locked -p falsim-core --test cluster_parallel -- independent_startup_reuse_and_offline_replay --nocapture
 docker build -t falsim-bench-playwright:local examples/umami-playwright/browser
 cargo run --locked -p falsim-core --example bench_independent -- --chrome
 ```

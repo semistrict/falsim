@@ -180,6 +180,7 @@ struct SessionRecorder {
     warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
     line_echo: Option<Vec<[String; 2]>>,
+    pending_echo: Option<Vec<(usize, usize)>>,
     echo: bool,
 }
 
@@ -203,6 +204,7 @@ impl SessionRecorder {
             warmup: None,
             command_output: None,
             line_echo: None,
+            pending_echo: None,
             echo,
         }
     }
@@ -228,6 +230,13 @@ impl SessionRecorder {
             .collect()
     }
 
+    fn echo_output(&self, node: usize, bytes: &[u8]) {
+        let name = &self.node_names[node];
+        for line in String::from_utf8_lossy(bytes).lines() {
+            eprintln!("[{name}] {line}");
+        }
+    }
+
     fn record_event(&mut self, node: usize, step: u64, record: &[u8]) {
         self.node_records[node].push((step, record.to_vec()));
         let Ok(event) = Event::decode(step, record) else {
@@ -249,12 +258,10 @@ impl SessionRecorder {
                             println!("[{name}] {line}");
                         }
                     });
+                } else if let Some(events) = &mut self.pending_echo {
+                    events.push((node, self.node_records[node].len() - 1));
                 } else if self.echo {
-                    let text = String::from_utf8_lossy(bytes);
-                    let name = &self.node_names[node];
-                    for line in text.lines() {
-                        eprintln!("[{name}] {line}");
-                    }
+                    self.echo_output(node, bytes);
                 }
             }
             EventKind::Console { text } => {
@@ -2278,6 +2285,7 @@ impl ClusterSession {
             warmup: None,
             command_output: None,
             line_echo: None,
+            pending_echo: None,
             echo,
         };
         let prepared = PreparedCluster {
@@ -2398,6 +2406,7 @@ impl ClusterSession {
             warmup: None,
             command_output: None,
             line_echo: None,
+            pending_echo: None,
             echo,
         };
         let prepared = PreparedCluster {
@@ -3079,8 +3088,8 @@ impl ClusterSession {
                 target_node: target_idx,
                 deadlock: &mut tracker,
                 checkpoint: false,
-                capture_signal: startup.is_some_and(|s| s.prefixes.cuts.len() < startup::MAX_CUTS),
-                first_contact: startup.filter(|s| s.prefixes.cuts.is_empty()).map(|_| {
+                capture_signal: startup.is_some_and(|s| s.len() < startup::MAX_CUTS),
+                first_contact: startup.filter(|s| s.len() == 0).map(|_| {
                     self.prepared
                         .cluster_config
                         .network
@@ -3925,10 +3934,33 @@ impl ClusterSession {
     pub(crate) fn persist_fork(
         &mut self,
         label: Option<&str>,
-        cache: Option<crate::session_db::CacheEntry<'_>>,
+        key: Option<&str>,
+        request: impl FnOnce(Option<startup::Prefixes>) -> Result<String>,
     ) -> Result<(i64, DecodedSavedSnapshot)> {
         self.capture_keyframe_now()?;
-        self.write_tree_branch(label, self.capture_branch_state()?, cache)
+        let branch = self.capture_branch_state()?;
+        let mut db = self.snapshot_db()?;
+        let id = db.snapshot_transaction(|writer| {
+            let json = if key.is_some() {
+                Some(request(self.publish_startup(writer)?)?)
+            } else {
+                None
+            };
+            let cache = key.map(|key| crate::session_db::CacheEntry {
+                key,
+                fork_request: json.as_deref(),
+            });
+            self.write_tree_branch(writer, label, &branch, cache)
+        })?;
+        let manifest = self.manifest_with_inputs(&branch.source_inputs);
+        Ok((id, Self::decode_branch(manifest, branch)))
+    }
+
+    fn snapshot_db(&self) -> Result<SessionDb> {
+        if let Some(store) = self.store.as_ref() {
+            store.sync()?;
+        }
+        SessionDb::open_readwrite(&cluster_db_path(&self.tree_dir))
     }
 
     /// Persist either the current state or a previously captured handle without
@@ -3956,7 +3988,9 @@ impl ClusterSession {
         });
         let ns = snap.branch.cluster_ns;
         let step = snap.branch.cluster_step;
-        let (id, _) = self.write_tree_branch(Some(&label), snap.branch.clone(), cache)?;
+        let id = self.snapshot_db()?.snapshot_transaction(|writer| {
+            self.write_tree_branch(writer, Some(&label), &snap.branch, cache)
+        })?;
         if !existing {
             self.snapshots.insert(label.clone(), snap);
         }
@@ -3965,15 +3999,13 @@ impl ClusterSession {
 
     fn write_tree_branch(
         &self,
+        writer: &mut crate::session_db::SnapshotWriter<'_>,
         label: Option<&str>,
-        branch: SessionBranchState,
+        branch: &SessionBranchState,
         cache: Option<crate::session_db::CacheEntry<'_>>,
-    ) -> Result<(i64, DecodedSavedSnapshot)> {
+    ) -> Result<i64> {
         let manifest = self.manifest_with_inputs(&branch.source_inputs);
         let parent_snap_id = self.parent_snap_id;
-        if let Some(store) = self.store.as_ref() {
-            store.sync()?;
-        }
         let manifest_json = serde_json::to_string(&manifest)?;
         let state = SavedSessionState {
             manifest_json: Some(manifest_json),
@@ -3991,14 +4023,12 @@ impl ClusterSession {
         };
         let state_bytes = bincode::serialize(&state)?;
 
-        let db_path = cluster_db_path(&self.tree_dir);
         let encoded = branch
             .keyframes
             .iter()
             .map(|ckf| Ok((ckf.cluster_ns, ckf.cluster_step, encode_keyframe(ckf)?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut db = SessionDb::open_readwrite(&db_path)?;
-        let snap_id = db.write_fork_snapshot(
+        writer.write_fork_snapshot(
             ForkSnapshot {
                 cache,
                 parent_id: parent_snap_id,
@@ -4010,8 +4040,7 @@ impl ClusterSession {
             &encoded,
             &branch.net_events,
             &branch.node_records,
-        )?;
-        Ok((snap_id, Self::decode_branch(manifest, branch)))
+        )
     }
 
     /// Callback children are temporary. Share the frozen pages in a single
@@ -6210,22 +6239,24 @@ mod saved_snapshot_tests {
         let keyframe = encode_keyframe(&snapshot.keyframes[0]).unwrap();
         let state = test_encode_saved_session_state(1, "[]");
         let save = |db: &mut SessionDb, payload: &[u8], fork_request: Option<&str>| {
-            db.write_fork_snapshot(
-                ForkSnapshot {
-                    cache: Some(CacheEntry {
-                        key: "suite",
-                        fork_request,
-                    }),
-                    parent_id: None,
-                    label: None,
-                    ns: 10,
-                    step: 1,
-                    payload,
-                },
-                &[(10, 1, keyframe.clone())],
-                &[],
-                &[vec![]],
-            )
+            db.snapshot_transaction(|writer| {
+                writer.write_fork_snapshot(
+                    ForkSnapshot {
+                        cache: Some(CacheEntry {
+                            key: "suite",
+                            fork_request,
+                        }),
+                        parent_id: None,
+                        label: None,
+                        ns: 10,
+                        step: 1,
+                        payload,
+                    },
+                    &[(10, 1, keyframe.clone())],
+                    &[],
+                    &[vec![]],
+                )
+            })
             .unwrap()
         };
         let stale = save(&mut db, b"old snapshot", None);

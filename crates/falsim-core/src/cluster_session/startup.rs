@@ -19,14 +19,45 @@ pub(crate) struct Prefixes {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Cut {
     snapshot: i64,
+    trace_hash: String,
     progress: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Startup {
-    pub(super) prefixes: Prefixes,
+    prefixes: Prefixes,
+    pending: Vec<PendingCut>,
+    logs: Option<Vec<Vec<u8>>>,
     pub(super) replaying: bool,
     pub(super) resumed_progress: Option<u64>,
+}
+
+struct PendingCut {
+    branch: SessionBranchState,
+    progress: u64,
+}
+
+impl Startup {
+    pub(super) fn len(&self) -> usize {
+        self.prefixes.cuts.len() + self.pending.len()
+    }
+}
+
+// Snapshot manifests replace source roots with observations. Recover the
+// original boot identity before checking the current kernel and initrd bytes.
+pub(crate) fn boot_matches(manifest: &falsim_trace::cluster::ClusterManifest) -> Result<bool> {
+    let mut nodes = manifest.nodes.clone();
+    for node in &mut nodes {
+        node.source_inputs = node.spec.job.sources.as_ref().map(|tree| tree.root);
+    }
+    Ok(manifest.id
+        == compute_cluster_id(
+            &nodes,
+            &manifest.network_json,
+            parse_stop_when(Some(&manifest.stop_when), false)?,
+            manifest.max_virtual_ns,
+            manifest.slice_ns,
+        ))
 }
 
 fn pack(snapshot: i64, logs: &[Vec<u8>]) -> Result<String> {
@@ -52,8 +83,31 @@ fn unpack(snapshot: i64, text: &str, nodes: usize) -> Result<Vec<Vec<u8>>> {
 }
 
 impl ClusterSession {
-    pub(crate) fn startup_prefixes(&self) -> Option<Prefixes> {
-        self.startup.as_ref().map(|s| s.prefixes.clone())
+    pub(super) fn publish_startup(
+        &self,
+        writer: &mut crate::session_db::SnapshotWriter<'_>,
+    ) -> Result<Option<Prefixes>> {
+        let Some(startup) = &self.startup else {
+            return Ok(None);
+        };
+        let mut prefixes = startup.prefixes.clone();
+        for pending in &startup.pending {
+            let branch = &pending.branch;
+            let snapshot = self.write_tree_branch(writer, None, branch, None)?;
+            if prefixes.cuts.is_empty() {
+                prefixes.journal = startup
+                    .logs
+                    .as_ref()
+                    .map(|logs| pack(snapshot, logs))
+                    .transpose()?;
+            }
+            prefixes.cuts.push(Cut {
+                snapshot,
+                progress: pending.progress,
+                trace_hash: compute_trace_hash_in_memory(&branch.net_events, &branch.node_records),
+            });
+        }
+        Ok(Some(prefixes))
     }
 
     pub(crate) fn begin_startup(
@@ -105,6 +159,9 @@ impl ClusterSession {
                     || old.schedule != new.schedule
                     || old.name != new.name
                     || !saved.recorded_faults.is_empty()
+                    || (old.id != new.id && !boot_matches(old)?)
+                    || cut.trace_hash
+                        != compute_trace_hash_in_memory(&saved.net_events, &saved.node_records)
                     || target
                         .is_some_and(|t| saved.keyframes.last().is_none_or(|k| k.cluster_ns >= t))
                 {
@@ -146,7 +203,7 @@ impl ClusterSession {
                     resumed.startup = Some(Startup {
                         resumed_progress: Some(cut.progress),
                         prefixes,
-                        replaying: false,
+                        ..Default::default()
                     });
                     *self = resumed;
                     return Ok(());
@@ -225,6 +282,7 @@ impl ClusterSession {
             replaying: true,
             ..Default::default()
         });
+        staged.recorder.pending_echo = self.recorder.echo.then(Vec::new);
         staged.cluster.record_startup();
         for (i, log) in logs.into_iter().enumerate() {
             if valid[i] {
@@ -292,7 +350,15 @@ impl ClusterSession {
         staged.suppress_result_file = self.suppress_result_file;
         staged.recorder.echo = self.recorder.echo;
         staged.save_startup(progress, logs)?;
-        if staged.recorder.echo {
+        if let Some(events) = staged.recorder.pending_echo.take() {
+            for (node, index) in events {
+                if !valid[node] {
+                    let (step, record) = &staged.recorder.node_records[node][index];
+                    if let EventKind::Output { bytes, .. } = Event::decode(*step, record)?.kind {
+                        staged.recorder.echo_output(node, &bytes);
+                    }
+                }
+            }
             let names: Vec<_> = staged
                 .node_names
                 .iter()
@@ -305,13 +371,13 @@ impl ClusterSession {
     }
 
     pub(super) fn save_startup(&mut self, progress: u64, logs: Option<Vec<Vec<u8>>>) -> Result<()> {
-        let (snapshot, _) = self.persist_fork(None, None)?;
+        let branch = self.capture_branch_state()?;
         let startup = self.startup.as_mut().context("missing startup state")?;
-        if startup.prefixes.cuts.is_empty() {
+        if startup.len() == 0 {
             startup.prefixes.periodic = self.keyframes_mode == Keyframes::Take;
-            startup.prefixes.journal = logs.map(|logs| pack(snapshot, &logs)).transpose()?;
+            startup.logs = logs;
         }
-        startup.prefixes.cuts.push(Cut { snapshot, progress });
+        startup.pending.push(PendingCut { branch, progress });
         startup.replaying = false;
         Ok(())
     }
