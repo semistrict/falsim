@@ -81,7 +81,7 @@ Silicon hosts build `linux/arm64` and x86_64 hosts build `linux/amd64`).
 Falsim caches each layer as a read-only EROFS filesystem. Changing the last
 layer reuses the converted base. Docker still checks the build context
 for `--dockerfile`. An unchanged image ID skips the export. In the JSON
-output of `falsim cluster pull`, `erofs_path` is the top layer and
+output of `falsim pull`, `erofs_path` is the top layer and
 `layers` lists any lower devices in mount order with their hashes.
 `falsim show` reproduces the stack with `--root` for the top image and
 one `--layer` per lower EROFS image, newest first. You can

@@ -131,7 +131,6 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             base_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(unmet_spec),
                     "--mode",
@@ -211,7 +210,6 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             strict_fail = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(unmet_spec),
                     "--mode",
@@ -241,7 +239,6 @@ class AntithesisGuidanceAndCatalogE2ETest(unittest.TestCase):
             strict_ok = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(ok_spec),
                     "--mode",

@@ -24,14 +24,16 @@
 //! }
 //! ```
 //!
-//! A probe counts how often the program got there, which `falsim cluster
+//! A probe counts how often the program got there, which `falsim
 //! explore` reads to tell a run that reached new code from one that did
 //! not. BUGGIFY is true only where the exploring host turned it on: each
 //! site is active in a branch or not, as a function of the branch's seed,
 //! and an active site fires on a share of its calls.
 
 pub mod cov;
+pub mod sim;
 pub use cov::{STATE_SLOTS, state_clear, state_tag, state_tag_str};
+pub use sim::{DEFAULT_CONTROL_ADDR, HttpResponse, SimClient};
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -165,6 +167,36 @@ pub fn test_end(name: &str, result: TestResult) {
         TestResult::Skip => "skip",
     };
     say(&format!("test-end {word} {name}"));
+}
+
+/// Run a test already inside a guest and mark its libtest result. A panic
+/// writes a failure as it unwinds and continues to the test harness.
+///
+/// ```
+/// #[test]
+/// fn balance() -> std::process::ExitCode {
+///     falsim_sdk::guest_test("balance", || assert_eq!(20 + 22, 42))
+/// }
+/// ```
+pub fn guest_test<T: std::process::Termination>(
+    name: &str,
+    body: impl FnOnce() -> T,
+) -> std::process::ExitCode {
+    struct Mark<'a>(&'a str, TestResult);
+
+    impl Drop for Mark<'_> {
+        fn drop(&mut self) {
+            test_end(self.0, self.1);
+        }
+    }
+
+    test_begin(name);
+    let mut mark = Mark(name, TestResult::Fail);
+    let code = body().report();
+    if code == std::process::ExitCode::SUCCESS {
+        mark.1 = TestResult::Pass;
+    }
+    code
 }
 
 /// `always!(cond, "id")` or `always!(cond, "id", "format", args...)`.

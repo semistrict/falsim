@@ -1,5 +1,5 @@
 /**
- * Async gRPC transport (`@grpc/grpc-js`) to `falsim cluster serve` over a
+ * Async gRPC transport (`@grpc/grpc-js`) to `falsim serve` over a
  * Unix domain socket (default) or TCP, plus zero-port bidirectional `Tunnel`
  * streams into read-only in-memory cluster forks.
  */
@@ -635,7 +635,7 @@ export interface AsyncGrpcClientOptions {
 }
 
 /**
- * Manages an async `@grpc/grpc-js` connection to `falsim cluster serve`.
+ * Manages an async `@grpc/grpc-js` connection to `falsim serve`.
  */
 export class AsyncGrpcClient {
   private readonly falsimBin?: string;
@@ -723,7 +723,7 @@ export class AsyncGrpcClient {
 
     if (endpoint === null) {
       const bin = findFalsimBin(this.falsimBin);
-      const args = ["cluster", "serve", "--exit-on-stdin-eof"];
+      const args = ["serve", "--exit-on-stdin-eof"];
       if (this.clock) args.push("--clock", this.clock);
       if (this.swcount) args.push("--swcount", this.swcount);
       if (this.cpu) args.push("--cpu", this.cpu);
@@ -751,16 +751,12 @@ export class AsyncGrpcClient {
 
         child.once("error", (err) => {
           this.proc = null;
-          done(new ClusterError(`failed to spawn ${bin} cluster serve: ${err.message}`));
+          done(new ClusterError(`failed to spawn ${bin} serve: ${err.message}`));
         });
 
         child.once("exit", (code, sig) => {
           this.proc = null;
-          done(
-            new ClusterError(
-              `falsim cluster serve exited before ready (code=${code}, signal=${sig})`,
-            ),
-          );
+          done(new ClusterError(`falsim serve exited before ready (code=${code}, signal=${sig})`));
         });
 
         rl.once("line", (line) => {
@@ -772,14 +768,14 @@ export class AsyncGrpcClient {
             };
             const ep = parsed.endpoint ?? parsed.address ?? parsed.listen;
             if (!ep) {
-              done(new ClusterError(`unexpected falsim cluster serve ready line: ${line}`));
+              done(new ClusterError(`unexpected falsim serve ready line: ${line}`));
               return;
             }
             done(null, ep);
           } catch (err) {
             done(
               new ClusterError(
-                `failed to parse falsim cluster serve ready line ${JSON.stringify(line)}: ${String(err)}`,
+                `failed to parse falsim serve ready line ${JSON.stringify(line)}: ${String(err)}`,
               ),
             );
           }

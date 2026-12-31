@@ -91,6 +91,55 @@ example cases and a property test. Each generated sequence of transfers and
 each fast-check shrink runs in a disposable copy of both VMs. Run the suite
 with `pnpm exec vp test run examples/seeded-users/index.test.ts`.
 
+## Cluster examples with directory mounts
+
+[Ping-pong](ping-pong/compose.yaml), [fragile RPC](fragile-rpc/compose.yaml)
+and [disk power loss](disk-power-loss/compose.yaml) run BusyBox from an OCI
+image. Each Compose file mounts its local `guest/` directory read-only at
+`/build`. Edit the scripts and rerun the TypeScript entry point from the
+repository root. The boot image stays the same.
+
+```console
+$ node npm/falsim/bin/falsim.js run examples/ping-pong/index.ts
+```
+
+[Nix HTTP](nix-http/compose.yaml) gets its programs from Nix and mounts
+the static site and client script separately. [Direct I/O](ebpf-direct-io/compose.yaml)
+mounts both the Python worker and the guest SDK.
+
+## control-http-rust
+
+The [Rust port of control-http](control-http-rust/README.md) runs two
+HTTP servers and a Tokio test driver. It checks partition isolation in
+disposable copies, then records and replays a recovery scenario per peer.
+Run `cargo nextest run --locked` or `cargo test --locked` from
+`examples/control-http-rust`.
+
+## disk-fault-recovery
+
+A two-node durable write-ahead log (`store` with a 16 MiB VirtIO-blk disk
+mounted at `/data`, plus an in-guest [driver](disk-fault-recovery/driver.ts)
+using `falsim/guest`). After seeding an initial committed record, the driver
+forks three isolated scenarios in parallel with `sim.fork(callback)`:
+
+1. **Disk stall and unstall**: `sim.node("store").stallDisk()` holds `fsync`
+   completions while `/health` stays responsive, then `unstallDisk()` drains
+   the queued I/O and persists the record.
+2. **Transient I/O error burst**: `sim.node("store").setDiskError(1_000_000)`
+   forces `EIO` (`500`) without corrupting the existing WAL, then clearing the
+   error lets subsequent writes succeed.
+3. **Power-loss crash recovery**: `crash()`, `diskStats()`, and `restart()`
+   verify committed records survive across reboot.
+
+Every scenario verifies on-disk state non-destructively across VMs via
+`sim.node("store").files("/data")` and `sim.node("store").cat(...)`. Run via:
+
+```console
+$ falsim test examples/disk-fault-recovery/compose.yaml --verify-replay every
+$ node npm/falsim/bin/falsim.js run examples/disk-fault-recovery/index.ts
+$ pnpm exec vp test run examples/disk-fault-recovery/index.test.ts
+```
+
 ## counter
 
 Two threads count hits on one counter. A hit reads the count and stores the
@@ -220,3 +269,10 @@ $ npx falsim explore ebpf-direct-io/index.ts --case fix --branches 4
 ```
 
 See [`ebpf-direct-io/README.md`](ebpf-direct-io/README.md).
+
+## ebpf-direct-io-rust
+
+The [Aya example](ebpf-direct-io-rust/README.md) uses the same Compose
+service with two kernel hooks written in Rust. Tokio tests replay a clean
+run and one where the third write reaches the page cache. The latter
+must fail the kernel invariant even though the worker exits successfully.

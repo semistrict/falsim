@@ -1,14 +1,14 @@
 #!/bin/sh
 set -eu
 probe() {
-  /falsim/tools/bin/nc -w 1 "$1" 7000 2>/dev/null || echo blocked
+  nc -w 1 "$1" 7000 2>/dev/null || echo blocked
 }
 ready() {
   until [ "$(probe "$1")" = "hello-from-$1" ]; do sleep 0.01; done
 }
 control() {
   printf 'POST /%s HTTP/1.1\r\nHost: falsim\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
-    "$1" "${#2}" "$2" | /falsim/tools/bin/nc falsim 80 | grep '"ok":true'
+    "$1" "${#2}" "$2" | nc falsim 80 | grep '"ok":true'
 }
 ready node1
 ready node2

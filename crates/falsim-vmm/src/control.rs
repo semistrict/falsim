@@ -10,7 +10,7 @@
 //! Legacy recordings can also contain explicit `/barrier/<name>` requests.
 //!
 //! Because all replies and TCP state live deterministically inside
-//! [`NetSwitchState`], cluster keyframes, snapshot restores, `falsim cluster
+//! [`NetSwitchState`], cluster keyframes, snapshot restores, `falsim
 //! replay`, `video`, and `pcap` reproduce every exchange bit-for-bit, and
 //! partitions between peer nodes never block a node from reaching the
 //! coordinator.
@@ -193,7 +193,7 @@ pub(crate) struct ControlOutput {
     /// Number of waiting barrier connections released (for `release_barrier`).
     pub released: usize,
     /// Guest frames addressed to `CONTROL_MAC` on non-80 TCP ports when an
-    /// ephemeral host TCP bridge (`falsim cluster forward`) is attached.
+    /// ephemeral host TCP bridge (`falsim inspect`) is attached.
     pub host_rx: Vec<(u64, usize, Vec<u8>)>,
 }
 
@@ -249,6 +249,14 @@ impl ControlPlane {
 
     pub(crate) fn ip(&self) -> Option<[u8; 4]> {
         self.ip
+    }
+
+    /// Reserves one monotonic sequence number in `ControlPlaneState` (used when
+    /// a synthetic Antithesis lifecycle mark arrives so subsequent `POST /signal`
+    /// acknowledgments stay strictly ahead of earlier marks in `/sim/signals`).
+    pub(crate) fn bump_signal_seq(&mut self) -> u64 {
+        self.state.next_signal_seq += 1;
+        self.state.next_signal_seq
     }
 
     pub(crate) fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
@@ -326,6 +334,18 @@ impl ControlPlane {
         let ctrl_ip = self.ip.unwrap_or([10, 0, 0, 254]);
         let req = match try_parse_http_request(req_bytes) {
             ParseHttp::Complete(req) => req,
+            ParseHttp::TooLarge => {
+                out.vsock_responses.push((
+                    src_node,
+                    conn_id,
+                    format_http_response(
+                        413,
+                        "application/json",
+                        br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
+                    ),
+                ));
+                return out;
+            }
             _ => {
                 out.vsock_responses.push((
                     src_node,
@@ -484,10 +504,12 @@ impl ControlPlane {
                 conn.tx_offset = 0;
                 conn.state = ControlConnState::Sending { fin_sent: false };
                 self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
-                flush_tx_segments(
+                let credit = conn.guest_wnd as usize;
+                flush_tx_segments_with_credit(
                     ctrl_ip,
                     key,
                     conn,
+                    credit,
                     &mut self.state.next_ip_id,
                     &mut frames_to_push,
                 );
@@ -548,7 +570,7 @@ impl ControlPlane {
         let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
         let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
         let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-        let _ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+        let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
         let data_off = ((tcp[12] >> 4) as usize) * 4;
         let flags = tcp[13];
         let window = u32::from(u16::from_be_bytes([tcp[14], tcp[15]]));
@@ -636,24 +658,45 @@ impl ControlPlane {
         };
         conn.src_mac = src_mac;
         conn.last_rx_ns = now_ns;
-        if window > 0 {
-            conn.guest_wnd = window;
-        }
+        conn.guest_wnd = window;
 
         let mut remove_conn = false;
 
         match conn.state.clone() {
             ControlConnState::Established => {
                 if !data.is_empty() {
+                    let mut overflowed = false;
                     if seq == conn.guest_seq {
                         let room = MAX_REQ_BYTES.saturating_sub(conn.req_buf.len());
                         let take = data.len().min(room);
+                        overflowed = data.len() > room;
                         conn.req_buf.extend_from_slice(&data[..take]);
                         conn.guest_seq = conn.guest_seq.wrapping_add(data.len() as u32);
                     }
                     match try_parse_http_request(&conn.req_buf) {
                         ParseHttp::Incomplete { expect_continue } => {
-                            if expect_continue && !conn.continue_sent {
+                            if overflowed || conn.req_buf.len() >= MAX_REQ_BYTES {
+                                conn.tx_buf = format_http_response(
+                                    413,
+                                    "application/json",
+                                    br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
+                                );
+                                conn.tx_offset = 0;
+                                conn.state = ControlConnState::Sending { fin_sent: false };
+                                let credit = conn.guest_wnd as usize;
+                                let mut frames = Vec::new();
+                                flush_tx_segments_with_credit(
+                                    ctrl_ip,
+                                    key,
+                                    &mut conn,
+                                    credit,
+                                    &mut self.state.next_ip_id,
+                                    &mut frames,
+                                );
+                                for f in frames {
+                                    out.frames.push((now_ns, src_node, f));
+                                }
+                            } else if expect_continue && !conn.continue_sent {
                                 conn.continue_sent = true;
                                 let cont = b"HTTP/1.1 100 Continue\r\n\r\n";
                                 self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
@@ -695,6 +738,28 @@ impl ControlPlane {
                         ParseHttp::Complete(req) => {
                             self.dispatch_http(now_ns, src_node, ctrl_ip, key, &mut conn, req, out);
                         }
+                        ParseHttp::TooLarge => {
+                            conn.tx_buf = format_http_response(
+                                413,
+                                "application/json",
+                                br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
+                            );
+                            conn.tx_offset = 0;
+                            conn.state = ControlConnState::Sending { fin_sent: false };
+                            let credit = conn.guest_wnd as usize;
+                            let mut frames = Vec::new();
+                            flush_tx_segments_with_credit(
+                                ctrl_ip,
+                                key,
+                                &mut conn,
+                                credit,
+                                &mut self.state.next_ip_id,
+                                &mut frames,
+                            );
+                            for f in frames {
+                                out.frames.push((now_ns, src_node, f));
+                            }
+                        }
                         ParseHttp::Invalid => {
                             conn.tx_buf = format_http_response(
                                 400,
@@ -703,11 +768,13 @@ impl ControlPlane {
                             );
                             conn.tx_offset = 0;
                             conn.state = ControlConnState::Sending { fin_sent: false };
+                            let credit = conn.guest_wnd as usize;
                             let mut frames = Vec::new();
-                            flush_tx_segments(
+                            flush_tx_segments_with_credit(
                                 ctrl_ip,
                                 key,
                                 &mut conn,
+                                credit,
                                 &mut self.state.next_ip_id,
                                 &mut frames,
                             );
@@ -768,17 +835,31 @@ impl ControlPlane {
                 }
             }
             ControlConnState::Sending { fin_sent } => {
-                if !fin_sent && conn.tx_offset < conn.tx_buf.len() {
-                    let mut frames = Vec::new();
-                    flush_tx_segments(
-                        ctrl_ip,
-                        key,
-                        &mut conn,
-                        &mut self.state.next_ip_id,
-                        &mut frames,
-                    );
-                    for f in frames {
-                        out.frames.push((now_ns, src_node, f));
+                // Virtual coordinator frames bypass link drop/jitter in NetSwitch,
+                // and every segment strictly stays within the guest's advertised
+                // receive window (`credit = guest_wnd - in_flight`), so all sender
+                // state lives in `ControlConn` and survives snapshot/fork restores
+                // bit-for-bit with zero out-of-band tracker state.
+                if !fin_sent && conn.tx_offset < conn.tx_buf.len() && (flags & TCP_ACK) != 0 {
+                    let tx_base_seq = conn.ctrl_seq.wrapping_sub(conn.tx_offset as u32);
+                    let acked_rel = ack.wrapping_sub(tx_base_seq) as usize;
+                    if acked_rel <= conn.tx_offset {
+                        let in_flight = conn.tx_offset.saturating_sub(acked_rel);
+                        let credit = (conn.guest_wnd as usize).saturating_sub(in_flight);
+                        if credit > 0 {
+                            let mut frames = Vec::new();
+                            flush_tx_segments_with_credit(
+                                ctrl_ip,
+                                key,
+                                &mut conn,
+                                credit,
+                                &mut self.state.next_ip_id,
+                                &mut frames,
+                            );
+                            for f in frames {
+                                out.frames.push((now_ns, src_node, f));
+                            }
+                        }
                     }
                 }
                 if (flags & TCP_FIN) != 0 {
@@ -974,8 +1055,16 @@ impl ControlPlane {
                 conn.tx_buf = resp;
                 conn.tx_offset = 0;
                 conn.state = ControlConnState::Sending { fin_sent: false };
+                let credit = conn.guest_wnd as usize;
                 let mut frames = Vec::new();
-                flush_tx_segments(ctrl_ip, key, conn, &mut self.state.next_ip_id, &mut frames);
+                flush_tx_segments_with_credit(
+                    ctrl_ip,
+                    key,
+                    conn,
+                    credit,
+                    &mut self.state.next_ip_id,
+                    &mut frames,
+                );
                 for f in frames {
                     out.frames.push((now_ns, src_node, f));
                 }
@@ -1133,6 +1222,7 @@ struct HttpRequest {
 enum ParseHttp {
     Incomplete { expect_continue: bool },
     Complete(HttpRequest),
+    TooLarge,
     Invalid,
 }
 
@@ -1167,7 +1257,8 @@ fn try_parse_http_request(buf: &[u8]) -> ParseHttp {
             if key.eq_ignore_ascii_case("content-length") {
                 content_len = match val.parse::<usize>() {
                     Ok(n) if n <= MAX_REQ_BYTES => n,
-                    _ => return ParseHttp::Invalid,
+                    Ok(_) => return ParseHttp::TooLarge,
+                    Err(_) => return ParseHttp::Invalid,
                 };
             } else if key.eq_ignore_ascii_case("expect")
                 && val.to_ascii_lowercase().contains("100-continue")
@@ -1178,6 +1269,9 @@ fn try_parse_http_request(buf: &[u8]) -> ParseHttp {
     }
 
     let body_start = hdr_end + 4;
+    if body_start.saturating_add(content_len) > MAX_REQ_BYTES {
+        return ParseHttp::TooLarge;
+    }
     if buf.len() < body_start + content_len {
         return ParseHttp::Incomplete { expect_continue };
     }
@@ -1194,6 +1288,8 @@ fn format_http_response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8>
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -1207,16 +1303,17 @@ fn format_http_response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8>
     resp
 }
 
-fn flush_tx_segments(
+fn flush_tx_segments_with_credit(
     ctrl_ip: [u8; 4],
     key: ControlConnKey,
     conn: &mut ControlConn,
+    credit: usize,
     ip_id: &mut u16,
     out: &mut Vec<Vec<u8>>,
 ) {
-    // Cap burst to guest window (and at most 16 MSS segments per ACK so we never
-    // overflow the guest's 64-slot paravirtual RX ring).
-    let max_burst = (conn.guest_wnd as usize).clamp(TCP_MSS, 16 * TCP_MSS);
+    // Cap burst to remaining guest receive credit (and at most 16 MSS segments
+    // per ACK so we never overflow the guest's 64-slot paravirtual RX ring).
+    let max_burst = credit.min(16 * TCP_MSS);
     let mut sent = 0usize;
     while conn.tx_offset < conn.tx_buf.len() && sent < max_burst {
         let rem = conn.tx_buf.len() - conn.tx_offset;
@@ -1896,5 +1993,256 @@ pub(crate) mod tests {
             b"POST /sim/ HTTP/1.1\r\nHost: falsim\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(bad.contains("not found"), "{bad}");
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper building a guest TCP segment with explicit receive window"
+    )]
+    fn guest_tcp_win(
+        src_mac: [u8; 6],
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = vec![0u8; 20 + payload.len()];
+        tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+        tcp[2..4].copy_from_slice(&CONTROL_PORT.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&window.to_be_bytes());
+        tcp[20..].copy_from_slice(payload);
+        let csum = tcp_checksum(src_ip, dst_ip, &tcp);
+        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+        build_ipv4_frame(CONTROL_MAC, src_mac, src_ip, dst_ip, IP_PROTO_TCP, 1, &tcp)
+    }
+
+    #[test]
+    fn tcp_sender_respects_window_credit_zero_window_and_snapshot_parity() {
+        let ctrl_ip = [10, 0, 0, 254];
+        let guest_ip = [10, 0, 0, 1];
+        let guest_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
+        let nodes = vec![ControlNodeMeta {
+            name: "n1".into(),
+            ip: "10.0.0.1".into(),
+            zone: None,
+            rack: None,
+            dc: None,
+        }];
+        let mut cp = ControlPlane::new(Some(ctrl_ip), nodes, false, 7);
+
+        let port = 46000;
+        let syn = guest_tcp_win(guest_mac, guest_ip, ctrl_ip, port, 1000, 0, TCP_SYN, 3000, &[]);
+        let syn_out = cp.on_frame(10, 0, &syn);
+        let (_, _, ctrl_isn) = tcp_payload_from_frame(&syn_out.frames[0].2);
+        let base_seq = ctrl_isn.wrapping_add(1);
+
+        let req = b"POST /sim/cat HTTP/1.1\r\nHost: falsim\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let req_out = cp.on_frame(
+            20,
+            0,
+            &guest_tcp_win(
+                guest_mac,
+                guest_ip,
+                ctrl_ip,
+                port,
+                1001,
+                base_seq,
+                TCP_ACK | TCP_PSH,
+                3000,
+                req,
+            ),
+        );
+        let barrier_name = req_out.signals[0].name.clone();
+        let guest_next_seq = 1001 + req.len() as u32;
+
+        // Release a 64 KiB raw payload while guest advertises only a 3000-byte window.
+        let body: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+        let rel = cp.release_barrier(
+            30,
+            &barrier_name,
+            Some(0),
+            200,
+            "application/octet-stream",
+            &body,
+        );
+        let mut received = BTreeMap::<u32, Vec<u8>>::new();
+        let mut initial_bytes = 0usize;
+        for (_, _, frame) in &rel.frames {
+            let (payload, _, seq) = tcp_payload_from_frame(frame);
+            initial_bytes += payload.len();
+            received.insert(seq.wrapping_sub(base_seq), payload.to_vec());
+        }
+        assert!(
+            initial_bytes <= 3000,
+            "initial burst {initial_bytes} must not exceed guest window 3000"
+        );
+
+        // Partial ACK with zero window must send 0 bytes (zero-window stall).
+        let first_seg_len = received[&0].len() as u32;
+        let zero_wnd_out = cp.on_frame(
+            40,
+            0,
+            &guest_tcp_win(
+                guest_mac,
+                guest_ip,
+                ctrl_ip,
+                port,
+                guest_next_seq,
+                base_seq.wrapping_add(first_seg_len),
+                TCP_ACK,
+                0,
+                &[],
+            ),
+        );
+        assert!(
+            zero_wnd_out.frames.is_empty(),
+            "zero window must not emit data segments"
+        );
+
+        // Mid-transfer snapshot/restore must emit bit-for-bit identical frames
+        // when fed the same subsequent ACK sequence.
+        let snap = cp.snapshot();
+        let mut restored = ControlPlane::restore(
+            Some(ctrl_ip),
+            vec![ControlNodeMeta {
+                name: "n1".into(),
+                ip: "10.0.0.1".into(),
+                zone: None,
+                rack: None,
+                dc: None,
+            }],
+            7,
+            snap,
+        );
+        let probe_ack = guest_tcp_win(
+            guest_mac,
+            guest_ip,
+            ctrl_ip,
+            port,
+            guest_next_seq,
+            base_seq.wrapping_add(first_seg_len),
+            TCP_ACK,
+            3000,
+            &[],
+        );
+        let orig_next = cp.on_frame(50, 0, &probe_ack);
+        let restored_next = restored.on_frame(50, 0, &probe_ack);
+        assert_eq!(orig_next.frames, restored_next.frames);
+        for (_, _, frame) in &orig_next.frames {
+            let (payload, _, seq) = tcp_payload_from_frame(frame);
+            if !payload.is_empty() {
+                received.insert(seq.wrapping_sub(base_seq), payload.to_vec());
+            }
+        }
+
+        // Drain the rest of the 64 KiB stream with 4096-byte windows until FIN.
+        let mut cum_acked = first_seg_len;
+        let mut saw_fin = false;
+        let mut tick = 100u64;
+        while !saw_fin {
+            // Advance cumulative ACK through contiguous received bytes.
+            while let Some(seg) = received.get(&cum_acked) {
+                if seg.is_empty() {
+                    break;
+                }
+                cum_acked += seg.len() as u32;
+            }
+            let out = cp.on_frame(
+                tick,
+                0,
+                &guest_tcp_win(
+                    guest_mac,
+                    guest_ip,
+                    ctrl_ip,
+                    port,
+                    guest_next_seq,
+                    base_seq.wrapping_add(cum_acked),
+                    TCP_ACK,
+                    4096,
+                    &[],
+                ),
+            );
+            tick += 10;
+            assert!(!out.frames.is_empty(), "stalled at cum_acked={cum_acked}");
+            let mut burst_bytes = 0usize;
+            for (_, _, frame) in &out.frames {
+                let (payload, flags, seq) = tcp_payload_from_frame(frame);
+                burst_bytes += payload.len();
+                if (flags & TCP_FIN) != 0 {
+                    saw_fin = true;
+                }
+                if !payload.is_empty() {
+                    received.insert(seq.wrapping_sub(base_seq), payload.to_vec());
+                }
+            }
+            assert!(
+                burst_bytes <= 4096,
+                "burst {burst_bytes} exceeded advertised window 4096"
+            );
+        }
+
+        // Reassemble the entire HTTP response and verify exact 64 KiB payload.
+        let mut assembled = Vec::new();
+        let mut cursor = 0u32;
+        while let Some(seg) = received.get(&cursor) {
+            assembled.extend_from_slice(seg);
+            cursor += seg.len() as u32;
+        }
+        let sep = assembled
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        assert_eq!(&assembled[sep + 4..], body.as_slice());
+
+        // Oversized incomplete request (> 64 KiB) immediately returns HTTP 413.
+        let syn2 = guest_tcp_win(guest_mac, guest_ip, ctrl_ip, 46001, 100, 0, TCP_SYN, 65535, &[]);
+        let syn2_out = cp.on_frame(5000, 0, &syn2);
+        let (_, _, ctrl_isn2) = tcp_payload_from_frame(&syn2_out.frames[0].2);
+        let mut seq2 = 101u32;
+        let big_head = b"POST /sim/report HTTP/1.1\r\nHost: falsim\r\nContent-Length: 100000\r\n\r\n";
+        let mut got_413 = false;
+        let mut first = true;
+        for i in 0..60 {
+            let chunk: Vec<u8> = if first {
+                first = false;
+                big_head.to_vec()
+            } else {
+                vec![b'a'; 1400]
+            };
+            let out = cp.on_frame(
+                5010 + i,
+                0,
+                &guest_tcp_win(
+                    guest_mac,
+                    guest_ip,
+                    ctrl_ip,
+                    46001,
+                    seq2,
+                    ctrl_isn2.wrapping_add(1),
+                    TCP_ACK | TCP_PSH,
+                    65535,
+                    &chunk,
+                ),
+            );
+            seq2 = seq2.wrapping_add(chunk.len() as u32);
+            for (_, _, f) in &out.frames {
+                let (p, _, _) = tcp_payload_from_frame(f);
+                if String::from_utf8_lossy(p).starts_with("HTTP/1.1 413") {
+                    got_413 = true;
+                }
+            }
+            if got_413 {
+                break;
+            }
+        }
+        assert!(got_413, "expected HTTP 413 for oversized incomplete request");
     }
 }

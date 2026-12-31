@@ -412,7 +412,7 @@ fn render_failures_section(report: &ExploreReport) -> String {
         for g in &report.failure_groups {
             let cmd = match g.recorded_run_id.as_deref() {
                 Some(id) => format!(
-                    "<code>falsim cluster replay {} --machine every</code>",
+                    "<code>falsim replay {} --machine every</code>",
                     escape_html(id)
                 ),
                 None => "<span class=\"muted\">not recorded</span>".to_string(),
@@ -449,7 +449,7 @@ fn render_failures_section(report: &ExploreReport) -> String {
     if let Some(ref repro) = report.reproducer_path {
         let _ = write!(
             s,
-            "<pre>falsim cluster replay-repro {} --record</pre>",
+            "<pre>falsim replay-repro {} --record</pre>",
             escape_html(repro)
         );
     }
@@ -686,8 +686,8 @@ mod tests {
         assert!(html.contains("demo &lt;cluster&gt;"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("sometimes_&lt;script&gt;"));
-        assert!(html.contains("falsim cluster replay deadbeef --machine every"));
-        assert!(html.contains("falsim cluster replay-repro /tmp/repro.json --record"));
+        assert!(html.contains("falsim replay deadbeef --machine every"));
+        assert!(html.contains("falsim replay-repro /tmp/repro.json --record"));
         assert!(html.contains("lag_max"));
         assert!(html.contains("42.5"));
 

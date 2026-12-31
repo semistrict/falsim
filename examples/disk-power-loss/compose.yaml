@@ -1,0 +1,24 @@
+name: disk-power-loss-demo
+
+x-falsim:
+  stop_when: driver
+  max_virtual_ms: 30000
+
+services:
+  n1:
+    image: busybox:1.37.0
+    command: ["/bin/sh", "/build/test_disk.sh"]
+    volumes:
+      - ./guest:/build:ro
+    x-falsim:
+      ip: 10.0.0.1
+      role: service
+      disk_mib: 16
+      disk_mount: /data
+
+  client:
+    image: busybox:1.37.0
+    command: ["/bin/sh", "/build/driver.sh"]
+    volumes:
+      - ./guest:/build:ro
+    x-falsim: { ip: 10.0.0.2, role: driver }

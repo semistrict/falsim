@@ -149,7 +149,6 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(pass_spec),
                     "--mode",
@@ -200,7 +199,6 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             fail_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(fail_spec),
                     "--mode",
@@ -231,7 +229,7 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             self.assertTrue(recorded_id, fail_report)
 
             replay = subprocess.run(
-                [falsim_bin, "cluster", "replay", str(recorded_id), "--machine", "every"],
+                [falsim_bin, "replay", str(recorded_id), "--machine", "every"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -267,7 +265,6 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             ov_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(oversized_spec),
                     "--mode",
@@ -317,7 +314,6 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
             og_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(ov_guid_spec),
                     "--mode",

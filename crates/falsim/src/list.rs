@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use falsim_core::Run;
-use falsim_core::run::{Unreadable, Verdict};
+use falsim_core::cluster::ClusterRun;
+use falsim_core::run::Verdict;
+use falsim_trace::cluster::ClusterVerdict;
 use falsim_trace::ending;
 
-use crate::color::{Paint, Style};
+use crate::color::Paint;
 
 /// How a run stands, as `falsim ls --status` picks runs by.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +99,33 @@ impl Entry {
         }
     }
 
-    pub(crate) fn unreadable(run: &Unreadable) -> Entry {
+    pub(crate) fn cluster(run: &ClusterRun) -> Result<Entry> {
+        let m = &run.manifest;
+        if run.is_command() && m.parent.is_none() {
+            return Ok(Self::of(&run.node_run("")?));
+        }
+        Ok(Entry {
+            id: m.id.to_string(),
+            name: Some(m.name.clone()),
+            created: m.created,
+            parent: run.parent_id().map(str::to_owned),
+            status: match m.verdict {
+                ClusterVerdict::Passed => Status::Passed,
+                ClusterVerdict::Failed { .. }
+                    if m.outcome
+                        .as_ref()
+                        .is_some_and(|o| o.nodes.iter().any(|n| n.verdict.timed_out())) =>
+                {
+                    Status::TimedOut
+                }
+                ClusterVerdict::Failed { .. } => Status::Failed,
+                ClusterVerdict::Unfinished => Status::Interrupted,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unreadable(run: &falsim_core::run::Unreadable) -> Entry {
         Entry {
             id: run.id.clone(),
             name: None,
@@ -140,53 +168,44 @@ impl Filter {
     }
 }
 
-/// A run as `falsim ls` lists it.
-pub(crate) enum Row<'a> {
-    Run(&'a Run),
-    Unreadable(&'a Unreadable),
-}
-
-/// A run's line: its summary, or for one whose manifest does not read,
-/// why, painted for standard output.
-pub(crate) fn line(row: &Row, paint: Paint) -> String {
-    match row {
-        Row::Run(run) => crate::show::summary(run, paint),
-        Row::Unreadable(u) => format!(
-            "{}  {}  {}",
-            u.id,
-            paint.paint(Style::Differs, "unreadable"),
-            u.reason
-        ),
-    }
-}
-
-/// A run as one JSON object, for `--json`.
-pub(crate) fn json(entry: &Entry, row: &Row) -> serde_json::Value {
-    let run = match row {
-        Row::Run(run) => run,
-        Row::Unreadable(u) => {
-            return serde_json::json!({
-                "id": u.id,
-                "dir": u.dir,
-                "state": entry.status.word(),
-                "reason": u.reason,
-            });
-        }
-    };
+/// Print one row per recording. Keep the command fields for consumers
+/// that read the job's exit status and step count directly.
+pub(crate) fn print(entry: &Entry, run: &ClusterRun, json: bool, paint: Paint) -> Result<()> {
     let m = &run.manifest;
-    let outcome = m.outcome.as_ref();
-    serde_json::json!({
-        "id": m.id,
-        "name": m.name,
-        "dir": run.dir,
-        "created": m.created,
-        "parent": m.parent,
-        "state": entry.status.word(),
-        "status": outcome.and_then(|o| o.status),
-        "ending": outcome.map(|o| ending::label(o, &m.verdict)),
-        "verdict": m.verdict,
-        "steps": outcome.map(|o| o.step),
-    })
+    if json {
+        let mut row = serde_json::to_value(m)?;
+        row["dir"] = serde_json::json!(run.dir);
+        row["state"] = entry.status.word().into();
+        if run.is_command() {
+            let command = run.node_run("")?.manifest;
+            let outcome = command.outcome.as_ref();
+            row["verdict"] = serde_json::json!(command.verdict);
+            if m.parent.is_none() {
+                row["parent"] = serde_json::json!(command.parent);
+            }
+            row["status"] = serde_json::json!(outcome.and_then(|o| o.status));
+            row["ending"] = serde_json::json!(outcome.map(|o| ending::label(o, &command.verdict)));
+            row["steps"] = serde_json::json!(outcome.map(|o| o.step));
+        }
+        println!("{row}");
+    } else if run.is_command() {
+        println!("{}", crate::show::summary(&run.node_run("")?, paint));
+    } else {
+        let ms = m
+            .outcome
+            .as_ref()
+            .map_or(0.0, |o| o.cluster_ns as f64 / 1_000_000.0);
+        println!(
+            "{}  {:<20}  {:<10}  {} nodes  {:>8.1}ms  sched={}",
+            m.id,
+            m.name,
+            entry.status.word(),
+            m.nodes.len(),
+            ms,
+            m.schedule
+        );
+    }
+    Ok(())
 }
 
 /// The runs forked from `root` among `entries`, and forks of those, by id.

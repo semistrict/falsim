@@ -1,6 +1,6 @@
 //! Coverage-guided warm cluster exploration over a pool of worker processes.
 //!
-//! Each worker runs in its own OS process (`falsim cluster _explore-worker`),
+//! Each worker runs in its own OS process (`falsim _explore-worker`),
 //! away from the others' Linux `mmap_lock` and KVM MMU notifier traffic. It
 //! boots the cluster once up to `root_until_ns`, takes one in-RAM
 //! [`Cluster::checkpoint`] there, and then runs lineages: rewind to the root,
@@ -1274,7 +1274,7 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option
     }
     if hdr[..4] != FRAME_MAGIC {
         bail!(
-            "invalid explore worker IPC magic {:?} (worker binary did not run `cluster _explore-worker`)",
+            "invalid explore worker IPC magic {:?} (worker binary did not run `falsim _explore-worker`)",
             &hdr[..4]
         );
     }
@@ -2332,12 +2332,452 @@ fn effective_branch_sample_ns(
     }
 }
 
+/// Lightweight [`crate::guest_control::GuestControlTarget`] adapter over a
+/// [`WarmCluster`]'s `Cluster` + `InMemoryJudgeObserver` so
+/// `http://falsim/sim/<op>` guest control calls execute identically under
+/// `falsim explore` and `falsim run`.
+struct WarmGuestControl<'a> {
+    cluster: &'a mut Cluster,
+    observer: &'a mut InMemoryJudgeObserver,
+    node_names: &'a [String],
+    node_meta: &'a [(String, NodeRole)],
+}
+
+impl WarmGuestControl<'_> {
+    fn apply_fault(&mut self, kind: FaultKind) -> Result<()> {
+        self.cluster.apply_fault_now(&kind, self.observer)
+    }
+
+    fn resolve_node(&self, name: &str) -> Result<usize> {
+        self.node_names
+            .iter()
+            .position(|n| n == name)
+            .with_context(|| {
+                format!(
+                    "unknown node {name:?} (nodes: {})",
+                    self.node_names.join(", ")
+                )
+            })
+    }
+}
+
+impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
+    fn node_zones(&self) -> Result<Vec<(String, Option<String>)>> {
+        let ctrl = &self.cluster.switch_config().control_nodes;
+        Ok(self
+            .node_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let zone = ctrl.get(i).and_then(|c| c.zone.clone());
+                (name.clone(), zone)
+            })
+            .collect())
+    }
+
+    fn partition(&mut self, a: &[String], b: Option<&[String]>, symmetric: bool) -> Result<usize> {
+        let a_idx: Vec<usize> = a
+            .iter()
+            .map(|n| self.resolve_node(n))
+            .collect::<Result<_>>()?;
+        let b_idx: Vec<usize> = match b {
+            Some(bs) => bs
+                .iter()
+                .map(|n| self.resolve_node(n))
+                .collect::<Result<_>>()?,
+            None => (0..self.node_names.len())
+                .filter(|i| !a_idx.contains(i))
+                .collect(),
+        };
+        let kind = if symmetric {
+            FaultKind::Partition {
+                groups: vec![a_idx, b_idx],
+            }
+        } else {
+            let mut blocked = Vec::new();
+            for &x in &a_idx {
+                for &y in &b_idx {
+                    if x != y {
+                        blocked.push((x, y));
+                    }
+                }
+            }
+            FaultKind::AsymmetricPartition { blocked }
+        };
+        self.apply_fault(kind)?;
+        Ok(self.cluster.active_partitions().len())
+    }
+
+    fn heal(&mut self, a: Option<&[String]>, b: Option<&[String]>) -> Result<()> {
+        let kind = match a {
+            None => FaultKind::Heal,
+            Some(a_names) => {
+                let a_idx: Vec<usize> = a_names
+                    .iter()
+                    .map(|n| self.resolve_node(n))
+                    .collect::<Result<_>>()?;
+                let b_idx: Vec<usize> = match b {
+                    Some(b_names) => b_names
+                        .iter()
+                        .map(|n| self.resolve_node(n))
+                        .collect::<Result<_>>()?,
+                    None => (0..self.node_names.len())
+                        .filter(|i| !a_idx.contains(i))
+                        .collect(),
+                };
+                let mut links = Vec::new();
+                for &x in &a_idx {
+                    for &y in &b_idx {
+                        links.push((x, y));
+                        links.push((y, x));
+                    }
+                }
+                FaultKind::HealLinks { links }
+            }
+        };
+        self.apply_fault(kind)
+    }
+
+    fn set_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        latency_ns: Option<u64>,
+        jitter_ns: Option<u64>,
+        drop_ppm: Option<u32>,
+        duplicate_ppm: Option<u32>,
+        bidirectional: bool,
+    ) -> Result<()> {
+        let from_idx = self.resolve_node(from)?;
+        let to_idx = self.resolve_node(to)?;
+        self.apply_fault(FaultKind::SetLink {
+            from: from_idx,
+            to: to_idx,
+            latency_ns,
+            jitter_ns,
+            drop_ppm,
+            duplicate_ppm,
+        })?;
+        if bidirectional {
+            self.apply_fault(FaultKind::SetLink {
+                from: to_idx,
+                to: from_idx,
+                latency_ns,
+                jitter_ns,
+                drop_ppm,
+                duplicate_ppm,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn clog_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        duration_ns: u64,
+        bidirectional: bool,
+    ) -> Result<u64> {
+        let from_idx = self.resolve_node(from)?;
+        let to_idx = self.resolve_node(to)?;
+        let until_ns = self.cluster.cluster_ns().saturating_add(duration_ns);
+        self.apply_fault(FaultKind::ClogLink {
+            from: from_idx,
+            to: to_idx,
+            until_ns,
+        })?;
+        if bidirectional {
+            self.apply_fault(FaultKind::ClogLink {
+                from: to_idx,
+                to: from_idx,
+                until_ns,
+            })?;
+        }
+        Ok(until_ns)
+    }
+
+    fn unclog_link(&mut self, from: &str, to: &str, bidirectional: bool) -> Result<()> {
+        let from_idx = self.resolve_node(from)?;
+        let to_idx = self.resolve_node(to)?;
+        self.apply_fault(FaultKind::UnclogLink {
+            from: from_idx,
+            to: to_idx,
+        })?;
+        if bidirectional {
+            self.apply_fault(FaultKind::UnclogLink {
+                from: to_idx,
+                to: from_idx,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn clog_node(&mut self, node: &str, duration_ns: u64, mode: ClogMode) -> Result<u64> {
+        let idx = self.resolve_node(node)?;
+        let until_ns = self.cluster.cluster_ns().saturating_add(duration_ns);
+        self.apply_fault(FaultKind::ClogNode {
+            node: idx,
+            until_ns,
+            mode,
+        })?;
+        Ok(until_ns)
+    }
+
+    fn unclog(&mut self, node: Option<&str>) -> Result<()> {
+        match node {
+            Some(n) => {
+                let idx = self.resolve_node(n)?;
+                self.apply_fault(FaultKind::UnclogNode { node: idx })
+            }
+            None => self.apply_fault(FaultKind::UnclogAll),
+        }
+    }
+
+    fn crash(&mut self, node: &str) -> Result<u32> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::Crash { node: idx })?;
+        Ok(self.cluster.node_boot_count(idx))
+    }
+
+    fn restart(&mut self, node: &str) -> Result<u32> {
+        let idx = self.resolve_node(node)?;
+        self.cluster
+            .restart_node_transactional(idx, self.observer)?;
+        self.observer.clear_status(idx);
+        Ok(self.cluster.node_boot_count(idx))
+    }
+
+    fn replace_node(&mut self, node: &str) -> Result<(u32, u32)> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::ReplaceNode { node: idx })?;
+        self.observer.clear_status(idx);
+        Ok((
+            self.cluster.node_boot_count(idx),
+            self.cluster.node_incarnation(idx),
+        ))
+    }
+
+    fn pause(&mut self, node: &str) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::Pause { node: idx })
+    }
+
+    fn resume(&mut self, node: &str) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::Resume { node: idx })
+    }
+
+    fn step_clock(&mut self, node: &str, delta_ns: u64) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::StepClock {
+            node: idx,
+            delta_ns,
+        })
+    }
+
+    fn set_clock_drift(&mut self, node: &str, drift_ppm: i32) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::SetClockDrift {
+            node: idx,
+            drift_ppm,
+        })
+    }
+
+    fn set_disk_faults(&mut self, node: &str, cfg: DiskFaultConfig) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::SetDiskFaults {
+            node: idx,
+            faults: cfg,
+        })
+    }
+
+    fn stall_disk(&mut self, node: &str, duration_ns: u64) -> Result<u64> {
+        let idx = self.resolve_node(node)?;
+        let until_ns = self.cluster.cluster_ns().saturating_add(duration_ns);
+        self.apply_fault(FaultKind::StallDisk {
+            node: idx,
+            until_ns,
+        })?;
+        Ok(until_ns)
+    }
+
+    fn unstall_disk(&mut self, node: &str) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::UnstallDisk { node: idx })
+    }
+
+    fn set_disk_error(
+        &mut self,
+        node: &str,
+        io_error_ppm: u32,
+        duration_ns: u64,
+    ) -> Result<u64> {
+        let idx = self.resolve_node(node)?;
+        let until_ns = if io_error_ppm == 0 {
+            self.cluster.cluster_ns()
+        } else {
+            self.cluster.cluster_ns().saturating_add(duration_ns)
+        };
+        self.apply_fault(FaultKind::SetDiskError {
+            node: idx,
+            io_error_ppm,
+            until_ns,
+        })?;
+        Ok(until_ns)
+    }
+
+    fn send_hid(&mut self, node: &str, events: Vec<falsim_vmm::net::HidEvent>) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::HidEvents { node: idx, events })
+    }
+
+    fn send_input(&mut self, node: &str, data: Vec<u8>) -> Result<()> {
+        let idx = self.resolve_node(node)?;
+        self.apply_fault(FaultKind::SendInput { node: idx, data })
+    }
+
+    fn set_nemesis(&mut self, enabled: bool) -> Result<()> {
+        self.apply_fault(FaultKind::SetNemesis { enabled })
+    }
+
+    fn set_buggify(&mut self, enabled: bool) -> Result<()> {
+        self.apply_fault(FaultKind::SetBuggify { enabled })
+    }
+
+    fn status_json(&self) -> Result<serde_json::Value> {
+        let roles: Vec<NodeRole> = self.node_meta.iter().map(|(_, r)| *r).collect();
+        crate::guest_control::explore_status_json(
+            self.cluster,
+            self.node_names,
+            &roles,
+            &self.observer.statuses,
+        )
+    }
+
+    fn probes(&self) -> Result<BTreeMap<String, u64>> {
+        self.cluster.probes()
+    }
+
+    fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
+        self.cluster.buggify_sites()
+    }
+
+    fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>> {
+        let idx = self.resolve_node(node)?;
+        self.cluster.node_disk_stats(idx)
+    }
+
+    fn signals_json(&self, since_seq: u64) -> serde_json::Value {
+        crate::guest_control::format_signals_json(
+            self.observer.signals(),
+            self.node_names,
+            since_seq,
+        )
+    }
+}
+
+/// Services all pending `http://falsim/sim/<op>` guest control calls and
+/// rejects any `POST /fork` calls cleanly with HTTP `409 Conflict` inside
+/// `WarmCluster`.
+fn service_warm_guest_control(
+    cluster: &mut Cluster,
+    observer: &mut InMemoryJudgeObserver,
+    node_names: &[String],
+    node_meta: &[(String, NodeRole)],
+) -> Result<bool> {
+    let mut serviced = false;
+    let pending_ctl = observer.drain_pending_guest_control();
+    if !pending_ctl.is_empty() {
+        for sig in pending_ctl {
+            serviced = true;
+            let resp = {
+                let mut target = WarmGuestControl {
+                    cluster,
+                    observer,
+                    node_names,
+                    node_meta,
+                };
+                crate::guest_control::dispatch_guest_control_on(&mut target, &sig)
+            };
+            let release = FaultKind::ControlRelease {
+                name: sig.name,
+                node: Some(sig.node),
+                status: resp.status,
+                content_type: Some(resp.content_type.into()),
+                body: resp.body,
+            };
+            cluster.apply_fault_now(&release, observer)?;
+        }
+    }
+    let pending_forks = observer.drain_pending_guest_fork();
+    if !pending_forks.is_empty() {
+        for sig in pending_forks {
+            serviced = true;
+            let release = FaultKind::ControlRelease {
+                name: sig.name,
+                node: Some(sig.node),
+                status: 409,
+                content_type: Some("application/json".into()),
+                body: crate::guest_control::REJECT_EXPLORE_FORK_BODY
+                    .as_bytes()
+                    .to_vec(),
+            };
+            cluster.apply_fault_now(&release, observer)?;
+        }
+    }
+    Ok(serviced)
+}
+
+pub(crate) fn run_warm_with_guest_control(
+    cluster: &mut Cluster,
+    observer: &mut InMemoryJudgeObserver,
+    node_names: &[String],
+    node_meta: &[(String, NodeRole)],
+    target_ns: Option<u64>,
+    deadline: Option<Instant>,
+) -> Result<ClusterOutcome> {
+    loop {
+        let mut out = cluster.run(observer, target_ns, deadline)?;
+        let serviced = service_warm_guest_control(cluster, observer, node_names, node_meta)?;
+        if observer.signal_matched() {
+            return Ok(out);
+        }
+        if out.stop != ClusterStop::Paused {
+            return Ok(out);
+        }
+        if target_ns.is_some_and(|t| cluster.cluster_ns() >= t) {
+            return Ok(out);
+        }
+        if serviced {
+            continue;
+        }
+        // When running without a virtual pause target, an unserviced `Paused`
+        // outcome comes from a transient slice interruption rather than normal
+        // completion; resume unless the wall deadline has expired.
+        if target_ns.is_none() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                out.stop = ClusterStop::TimedOut;
+                return Ok(out);
+            }
+            continue;
+        }
+        return Ok(out);
+    }
+}
+
 /// Runs `cluster` until `until_ns` (or its end), pausing at every multiple
-/// of `sample_ns` to sample its coverage. Pausing changes nothing about the
-/// run: a cluster run in pieces is the same run.
+/// of `sample_ns` to sample its coverage while servicing any in-guest
+/// `http://falsim/sim/<op>` control requests. Pausing changes nothing about
+/// the run: a cluster run in pieces is the same run.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal warm exploration loop takes cluster, observer, node metadata, sampler, and deadlines"
+)]
 fn run_sampled(
     cluster: &mut Cluster,
     observer: &mut InMemoryJudgeObserver,
+    node_names: &[String],
+    node_meta: &[(String, NodeRole)],
     sampler: &mut Sampler,
     sample_ns: Option<u64>,
     full_sample: bool,
@@ -2350,7 +2790,9 @@ fn run_sampled(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let out = cluster.run(observer, target, deadline)?;
+        let out = run_warm_with_guest_control(
+            cluster, observer, node_names, node_meta, target, deadline,
+        )?;
         if out.stop != ClusterStop::Paused {
             return Ok(out);
         }
@@ -2390,6 +2832,7 @@ struct WarmCluster {
     /// counted once while cache hits (whose restored carry starts at 0) do not
     /// under-count branch deltas.
     root_sched_fuzz_baseline: u64,
+    node_names: Vec<String>,
     node_meta: Vec<(String, NodeRole)>,
     stop_when: StopWhen,
     /// Checkpoints at the moments runs forked their parents, the most
@@ -2839,6 +3282,8 @@ impl WarmCluster {
                     let pre = run_sampled(
                         &mut self.cluster,
                         &mut observer,
+                        &self.node_names,
+                        &self.node_meta,
                         &mut sampler,
                         sample_ns,
                         full_sample,
@@ -2860,6 +3305,8 @@ impl WarmCluster {
                 let out = run_sampled(
                     &mut self.cluster,
                     &mut observer,
+                    &self.node_names,
+                    &self.node_meta,
                     &mut sampler,
                     sample_ns,
                     full_sample,
@@ -2923,6 +3370,8 @@ impl WarmCluster {
                         let pre = run_sampled(
                             &mut self.cluster,
                             &mut observer,
+                            &self.node_names,
+                            &self.node_meta,
                             &mut sampler,
                             sample_ns,
                             full_sample,
@@ -2948,6 +3397,8 @@ impl WarmCluster {
                     None => run_sampled(
                         &mut self.cluster,
                         &mut observer,
+                        &self.node_names,
+                        &self.node_meta,
                         &mut sampler,
                         sample_ns,
                         full_sample,
@@ -3080,6 +3531,8 @@ struct WarmRootMeta {
     edge_pauses: u64,
     #[serde(default)]
     sched_fuzz_events: u64,
+    #[serde(default)]
+    signals: Vec<falsim_vmm::control::ControlSignal>,
 }
 
 /// Envelope for the observer column, verifying that observer metadata was not
@@ -3386,6 +3839,9 @@ fn warm_root_cache_key_with_digests(
     let mut h = blake3::Hasher::new();
     h.update(b"falsim-warm-root-v");
     h.update(&WARM_ROOT_CACHE_VERSION.to_le_bytes());
+    // Invalidate pre-PR#63 warm roots that lacked guest-control signal tracking
+    // while keeping WARM_ROOT_CACHE_VERSION=1 so GC still scans legacy rows.
+    h.update(b"guest-ctl-v1");
     h.update(std::env::consts::OS.as_bytes());
     h.update(&[0]);
     h.update(std::env::consts::ARCH.as_bytes());
@@ -3538,6 +3994,7 @@ fn save_warm_root(
         properties: root_observer.properties.clone(),
         edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
         sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
+        signals: root_observer.signals().to_vec(),
     };
     warm_cache::publish(dir, cache_key, &WarmRootEnvelope::seal(&meta)?, &keyframe)
 }
@@ -3754,6 +4211,7 @@ fn load_warm_root(
         meta.node_slice_ns,
         meta.guidance,
         meta.properties,
+        meta.signals,
     );
     let boot_ms = boot_started.elapsed().as_millis() as u64;
     if falsim_vmm::profile_stats::enabled() {
@@ -3767,6 +4225,7 @@ fn load_warm_root(
         );
         falsim_vmm::profile_stats::STATS.reset();
     }
+    let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
     Ok((
         WarmCluster {
             cluster,
@@ -3777,6 +4236,7 @@ fn load_warm_root(
             root_edge_pauses: meta.edge_pauses,
             root_sched_fuzz_events: meta.sched_fuzz_events,
             root_sched_fuzz_baseline,
+            node_names,
             node_meta,
             stop_when,
             forks: ForkCache::default(),
@@ -3814,6 +4274,7 @@ impl WarmCluster {
             .iter()
             .map(|n| (n.name.clone(), n.role))
             .collect();
+        let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
         let boot_started = Instant::now();
         // Boot in huge-page DirtyLog::Off mode to avoid 4 KiB NPT page-fault
         // storms during kernel + service startup, enabling dirty logging only
@@ -3823,7 +4284,14 @@ impl WarmCluster {
         if let Some(sig) = warm_until_signal {
             root_observer.set_stop_on_signal(Some(sig.to_string()));
             let cap = (root_until_ns > 0).then_some(root_until_ns);
-            let out = cluster.run(&mut root_observer, cap, None)?;
+            let out = run_warm_with_guest_control(
+                &mut cluster,
+                &mut root_observer,
+                &node_names,
+                &node_meta,
+                cap,
+                None,
+            )?;
             if !root_observer.signal_matched() {
                 bail!(
                     "the cluster ended ({:?}) at {:.1} ms of virtual time before guest emitted \
@@ -3834,7 +4302,14 @@ impl WarmCluster {
             }
             root_observer.set_stop_on_signal(None);
         } else if root_until_ns > 0 {
-            let out = cluster.run(&mut root_observer, Some(root_until_ns), None)?;
+            let out = run_warm_with_guest_control(
+                &mut cluster,
+                &mut root_observer,
+                &node_names,
+                &node_meta,
+                Some(root_until_ns),
+                None,
+            )?;
             if out.stop != ClusterStop::Paused {
                 bail!(
                     "the cluster ended ({:?}) at {:.1} ms of virtual time, before the warm root \
@@ -3884,6 +4359,7 @@ impl WarmCluster {
                 root_edge_pauses,
                 root_sched_fuzz_events,
                 root_sched_fuzz_baseline: root_sched_fuzz_events,
+                node_names,
                 node_meta,
                 stop_when,
                 forks: ForkCache::default(),
@@ -3941,7 +4417,7 @@ impl WarmCluster {
     }
 }
 
-/// Entrypoint for `falsim cluster _explore-worker`: boots one warm sequential
+/// Entrypoint for `falsim _explore-worker`: boots one warm sequential
 /// cluster, takes an in-RAM root checkpoint at `root_until_ns`, and serves
 /// lineage runs over stdin/stdout until `Shutdown` or EOF.
 pub fn run_explore_worker_stdio() -> Result<()> {
@@ -4141,7 +4617,7 @@ impl WorkerHandle {
         if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
             return Err(WorkerInitError::Fatal(anyhow!(
                 "refusing to recursively spawn explore worker process: binary ignored \
-                 `cluster _explore-worker` (dispatch `falsim_core::explore::run_explore_worker_stdio()` \
+                 `falsim _explore-worker` (dispatch `falsim_core::explore::run_explore_worker_stdio()` \
                  or set `FALSIM_EXPLORE_WORKER_BIN`)"
             )));
         }
@@ -4149,7 +4625,7 @@ impl WorkerHandle {
             falsim_vmm::affinity::pin_current_thread(cpu);
         }
         let mut child = Command::new(exe)
-            .args(["cluster", "_explore-worker"])
+            .args(["_explore-worker"])
             .env(WORKER_ACTIVE_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -4696,7 +5172,7 @@ pub struct SearchResult {
 pub const COVERAGE_DIGEST_VERSION: u32 = 1;
 
 /// Compact deterministic coverage digest emitted by one exploration shard so
-/// `falsim cluster merge-reports` computes exact cross-shard coverage unions.
+/// `falsim merge-reports` computes exact cross-shard coverage unions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExploreCoverageDigest {
     pub format_version: u32,
@@ -5674,9 +6150,9 @@ struct Entry {
     features_count: usize,
     /// Compact hashes of novel features discovered by this entry (capped).
     novel_feature_hashes: Vec<u64>,
-    /// The host time its run took, about what a child of it costs: a child
-    /// replays the entry's run to its fork and runs on from there.
-    wall_ms: u64,
+    /// Absolute simulated work, including the prefix restored from a checkpoint.
+    /// Host elapsed time varies with load and must not affect seeded choices.
+    cluster_step: u64,
 }
 
 /// Key in the capped secondary frontier pool (cross-node concurrent probe pairs
@@ -6450,21 +6926,11 @@ impl<'a> Search<'a> {
     /// reuse across bursts.
     fn pick_target(&mut self, wid: usize) -> (Target, usize, u64, u16) {
         let root_ns = self.root_ns;
-        let full_ms = |e: &Entry| -> f64 {
-            let w = e.wall_ms.max(1) as f64;
-            if e.report.parent.is_none() {
-                return w;
-            }
-            let from = e.report.lineage.last().map_or(0, |s| s.from_ns);
-            let span = e.end_ns.saturating_sub(root_ns).max(1) as f64;
-            let rem = e.end_ns.saturating_sub(from).max(1) as f64;
-            // Scale a checkpoint-cached tail's wall time up to a full run's
-            // equivalent so late-forked entries don't get a 10x bias for
-            // having almost no runway left.
-            w * (span / rem).min(10.0)
-        };
-        let mean_ms =
-            self.corpus.iter().map(full_ms).sum::<f64>() / self.corpus.len().max(1) as f64;
+        // A restored worker resumes at the saved step. Its final step already
+        // includes the prefix, so only discount the next worker's cached part.
+        let full_steps = |e: &Entry| e.cluster_step.max(1) as f64;
+        let mean_steps =
+            self.corpus.iter().map(full_steps).sum::<f64>() / self.corpus.len().max(1) as f64;
         let completed = self.completed_runs.max(1);
         let root_runs = self.root_runs.max(1);
         let has_features = !self.earliest.is_empty();
@@ -6550,7 +7016,7 @@ impl<'a> Search<'a> {
                     };
                     let wins = self.secondary_wins.get(&key).copied().unwrap_or(0.0);
                     let entry = &self.corpus[pt.entry];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, pt.entry, pt.at_ns);
                     let expected = if cached_ns > root_ns {
@@ -6560,7 +7026,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway =
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
@@ -6645,7 +7111,7 @@ impl<'a> Search<'a> {
                 .map(|(idx, pt)| {
                     let progress = ((pt.value as f64 + 1.0) / (best + 1.0)).powi(2);
                     let entry = &self.corpus[pt.entry];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, pt.entry, pt.at_ns);
                     let expected = if cached_ns > root_ns {
@@ -6655,7 +7121,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway =
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
@@ -6853,7 +7319,7 @@ impl<'a> Search<'a> {
                     };
                     let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
                     let entry = &self.corpus[ep.entry];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, ep.entry, ep.at_ns);
                     let expected = if cached_ns > root_ns {
@@ -6863,7 +7329,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway =
                         (entry.end_ns.saturating_sub(ep.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let decay = (1.0 + picks) * (1.0 + picks);
@@ -6922,7 +7388,7 @@ impl<'a> Search<'a> {
                     let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
                     let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
                     let entry = &self.corpus[entry_idx];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, entry_idx, t);
                     let expected = if cached_ns > root_ns {
@@ -6932,7 +7398,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
                     let decay = (1.0 + picks) * (1.0 + picks);
                     (
@@ -8770,7 +9236,7 @@ impl<'a> Search<'a> {
                 drawn_buggify: coverage.buggify_sites,
                 features_count: total_run_features,
                 novel_feature_hashes,
-                wall_ms: outcome.wall_ms,
+                cluster_step: outcome.cluster_step,
             });
         }
         if admitted_to_corpus || total_new_features > 0 {
@@ -10157,7 +10623,7 @@ fn apply_quiesce_faults(
 }
 
 /// Result returned by [`replay_minimized_reproducer_with_record`] (shared by
-/// CLI `falsim cluster replay-repro` and gRPC `ClusterService.ReplayReproducer`).
+/// CLI `falsim replay-repro` and gRPC `ClusterService.ReplayReproducer`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayReproducerReport {
     pub name: String,
@@ -10174,7 +10640,7 @@ pub struct ReplayReproducerReport {
 }
 
 /// Result returned by [`minimize_reproducer_artifact`] (shared by CLI
-/// `falsim cluster minimize` and gRPC `ClusterService.MinimizeReproducer`).
+/// `falsim minimize` and gRPC `ClusterService.MinimizeReproducer`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MinimizeReproducerReport {
     pub name: String,
@@ -12092,7 +12558,7 @@ pub fn default_explore_jobs(node_count: usize) -> usize {
 }
 
 /// High-level options for [`explore_cluster_spec`] (shared by CLI
-/// `falsim cluster explore` and gRPC `ClusterService.Explore`).
+/// `falsim explore` and gRPC `ClusterService.Explore`).
 #[derive(Clone, Debug)]
 pub struct ExploreSpecOptions {
     pub mode: ExploreMode,
@@ -12172,8 +12638,8 @@ pub struct ExploreSpecOptions {
     pub minimize_out: Option<PathBuf>,
     /// Optional host path to atomically export the first failing branch as a
     /// standalone reproducer JSON without requiring inline minimization (so it
-    /// can be replayed or minimized later via `falsim cluster replay-repro` /
-    /// `falsim cluster minimize`).
+    /// can be replayed or minimized later via `falsim replay-repro` /
+    /// `falsim minimize`).
     pub repro_out: Option<PathBuf>,
     /// Optional host path to atomically write a self-contained HTML campaign
     /// property scorecard.
@@ -12191,7 +12657,7 @@ pub struct ExploreSpecOptions {
     /// Optional host path to atomically write the JSON [`ExploreReport`].
     pub report_out: Option<PathBuf>,
     /// Optional host path to atomically write a compact [`ExploreCoverageDigest`]
-    /// for exact cross-shard coverage merging in `falsim cluster merge-reports`.
+    /// for exact cross-shard coverage merging in `falsim merge-reports`.
     pub coverage_out: Option<PathBuf>,
     /// Optional host path to load a persisted exploration corpus JSON file
     /// (`--corpus-in`) to seed the run's frontier from prior runs. Overrides
@@ -12600,6 +13066,7 @@ fn record_failing_lineage(
         Keyframes::Take,
         false,
     )?;
+    session.set_explore_compat(true);
     let mut stopped = false;
     if let Some(sig) = warm_until_signal {
         if !session.warm_until_signal(sig, quiesce_at_ns)? {
@@ -14151,16 +14618,37 @@ mod tests {
         assert_eq!(s.earliest[&feature(2)], (0, 900));
     }
 
-    /// Of two features of the same kind, the one whose entry's run took a
-    /// tenth the time is picked about ten times as often.
+    #[test]
+    fn guided_targets_ignore_host_timing() {
+        let cfg = config(ExploreMode::Guided);
+        let choices = |times: [u64; 2]| {
+            let mut search = Search::new(&cfg, 0, 2, 1);
+            for (probe, wall_ms) in [1u16, 2].into_iter().zip(times) {
+                let job = search.next_job().expect("root");
+                let mut run = result(&[(feature(probe), 5)], 10);
+                run.outcome.wall_ms = wall_ms;
+                run.outcome.cluster_step = 100;
+                search.take(job, run);
+            }
+            (0..64)
+                .map(|_| search.pick_target(0).1)
+                .collect::<Vec<_>>()
+        };
+        let picks = choices([1, 100]);
+        assert!(picks.contains(&0) && picks.contains(&1));
+        assert_eq!(picks, choices([100, 1]));
+    }
+
+    /// Of two features of the same kind, the one whose run took a tenth
+    /// as many simulated steps is picked about ten times as often.
     #[test]
     fn cheap_entries_are_picked_more() {
         let cfg = config(ExploreMode::Guided);
         let mut s = Search::new(&cfg, 0, 0, 1);
-        for (probe, wall_ms) in [(1u16, 100u64), (2, 1_000)] {
+        for (probe, steps) in [(1u16, 100u64), (2, 1_000)] {
             let job = s.next_job().expect("a job");
             let mut r = result(&[(feature(probe), 5)], 10);
-            r.outcome.wall_ms = wall_ms;
+            r.outcome.cluster_step = steps;
             s.take(job, r);
         }
         let mut picks = [0u32; 2];
@@ -14292,7 +14780,7 @@ mod tests {
         for probe in [1u16, 2] {
             let job = s.next_job().expect("root");
             let mut r = result(&[(feature(probe), 800)], 1_000);
-            r.outcome.wall_ms = 500;
+            r.outcome.cluster_step = 500;
             s.take(job, r);
         }
         s.note_worker_cache(0, 0, 800);
@@ -14761,7 +15249,8 @@ mod tests {
                     // Random high-entropy noise max-probe.
                     r.coverage.max_values.push((0, 9003, noisy_max, noisy_max_at));
                 }
-                r.outcome.wall_ms = (t - ROOT_NS) / MS;
+                r.outcome.cluster_step = (t - ROOT_NS) / MS;
+                r.outcome.wall_ms = r.outcome.cluster_step;
                 if failed {
                     r.outcome.passed = false;
                     r.outcome.failure_reasons = vec!["streak".into()];
@@ -17202,6 +17691,7 @@ mod tests {
             properties: BTreeMap::new(),
             edge_pauses: 0,
             sched_fuzz_events: 0,
+            signals: Vec::new(),
         };
         let reset_entry = |meta: &WarmRootMeta, kf: &[u8]| {
             warm_cache::publish(&bad, &k_disk, &WarmRootEnvelope::seal(meta).unwrap(), kf).unwrap();

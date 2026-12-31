@@ -4,9 +4,9 @@ Covers:
 1. Hermetic offline multi-layer gzipped `oci-archive:` image with whiteouts,
    opaque directories, `/etc/passwd` user resolution, `Entrypoint`/`Cmd`/`Env`/
    `WorkingDir` defaults, Compose named volumes -> ext4 disk, relative file bind
-   mounts via VirtioFS, `falsim cluster from-compose`, `falsim cluster pull`,
-   `falsim cluster run docker-compose.yml`, `falsim cluster explore`,
-   `falsim cluster replay --machine every`, and Python SDK parity.
+   mounts via VirtioFS, `falsim from-compose`, `falsim pull`,
+   `falsim run docker-compose.yml`, `falsim explore`,
+   `falsim replay --machine every`, and Python SDK parity.
 2. Optional live Docker Hub `alpine:3.21` 2-node Compose run + offline cache hit
    + `--machine every` replay when `FALSIM_OCI_LIVE_TESTS=1`.
 """
@@ -301,7 +301,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             # 3. CLI: `from-compose` -> JSON file (profiled `optional_tool` excluded by default).
             converted_json = tmp / "converted.json"
             _run_cmd(
-                [self.falsim_bin, "cluster", "from-compose", str(compose_path), "-o", str(converted_json)],
+                [self.falsim_bin, "from-compose", str(compose_path), "-o", str(converted_json)],
                 env=env,
             )
             spec_obj = json.loads(converted_json.read_text(encoding="utf-8"))
@@ -315,7 +315,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             # 4. Pull the archive and verify the shared catalog preserves the original layer files.
             pull_out = _run_cmd(
-                [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
+                [self.falsim_bin, "pull", str(compose_path), "--json"],
                 env=env,
             )
             pulled = json.loads(pull_out.stdout)["images"]
@@ -345,7 +345,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             # 5. CLI: `run docker-compose.yml` directly + verify guest output & replay.
             run_out = _run_cmd(
-                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "run", str(compose_path), "--json"],
                 env=env,
             )
             manifest = json.loads(run_out.stdout)
@@ -355,19 +355,19 @@ class OciAndComposeE2ETest(unittest.TestCase):
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
-                [self.falsim_bin, "cluster", "logs", run_id, "--node", "probe"],
+                [self.falsim_bin, "logs", run_id, "--node", "probe"],
                 env=env,
             )
             self.assertIn("ARG1=custom-arg", logs_out.stdout)
             self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", logs_out.stdout)
             logs_pos = _run_cmd(
-                [self.falsim_bin, "cluster", "logs", run_id, "probe"],
+                [self.falsim_bin, "logs", run_id, "probe"],
                 env=env,
             )
             self.assertEqual(logs_pos.stdout, logs_out.stdout)
 
             replay_out = _run_cmd(
-                [self.falsim_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
+                [self.falsim_bin, "replay", run_id, "--machine", "every", "--json"],
                 env=env,
             )
             replay = json.loads(replay_out.stdout)
@@ -377,7 +377,6 @@ class OciAndComposeE2ETest(unittest.TestCase):
             explore_out = _run_cmd(
                 [
                     self.falsim_bin,
-                    "cluster",
                     "explore",
                     str(compose_path),
                     "--mode",
@@ -475,7 +474,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             # Pull from Docker Hub (no Docker daemon!).
             pull_out = _run_cmd(
-                [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
+                [self.falsim_bin, "pull", str(compose_path), "--json"],
                 env=env,
             )
             pulled = json.loads(pull_out.stdout)["images"]
@@ -486,7 +485,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             offline_env = env.copy()
             offline_env["FALSIM_OCI_OFFLINE"] = "1"
             run_out = _run_cmd(
-                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "run", str(compose_path), "--json"],
                 env=offline_env,
             )
             manifest = json.loads(run_out.stdout)
@@ -494,13 +493,13 @@ class OciAndComposeE2ETest(unittest.TestCase):
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
-                [self.falsim_bin, "cluster", "logs", run_id, "--node", "client"],
+                [self.falsim_bin, "logs", run_id, "--node", "client"],
                 env=offline_env,
             )
             self.assertIn("GOT:hello-from-compose", logs_out.stdout)
 
             replay_out = _run_cmd(
-                [self.falsim_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
+                [self.falsim_bin, "replay", run_id, "--machine", "every", "--json"],
                 env=offline_env,
             )
             replay = json.loads(replay_out.stdout)
@@ -523,7 +522,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             shutil.copyfile(FIXTURES / "oci_valkey_live.compose.yml", compose_path)
 
             run_out = _run_cmd(
-                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "run", str(compose_path), "--json"],
                 env=env,
             )
             manifest = json.loads(run_out.stdout)
@@ -531,13 +530,13 @@ class OciAndComposeE2ETest(unittest.TestCase):
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
-                [self.falsim_bin, "cluster", "logs", run_id, "--node", "client"],
+                [self.falsim_bin, "logs", run_id, "--node", "client"],
                 env=env,
             )
             self.assertIn("VALKEY_OK", logs_out.stdout)
 
             replay_out = _run_cmd(
-                [self.falsim_bin, "cluster", "replay", run_id, "--machine", "every", "--json"],
+                [self.falsim_bin, "replay", run_id, "--machine", "every", "--json"],
                 env=env,
             )
             replay = json.loads(replay_out.stdout)
@@ -545,7 +544,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
     def test_local_docker_image_and_dockerfile_workflows_e2e(self) -> None:
         """Hermetic E2E test of unprefixed local Docker images and Dockerfile builds
-        across `falsim run`, `falsim check`, `falsim cluster` (Compose `build:`),
+        across `falsim run`, `falsim check`, `falsim run` (Compose `build:`),
         and Python SDK `Cluster.add_node(build=...)`, using `mock_docker.py`."""
         if platform.system() != "Linux":
             self.skipTest("static Linux C probe compilation requires a Linux host")
@@ -764,7 +763,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             self.assertIn("--target", build_calls[-1])
             self.assertIn("BUILD_MODE=sim", build_calls[-1])
 
-            # 6. Compose `build:` + `falsim cluster pull` + `run` + `replay --machine every`.
+            # 6. Compose `build:` + `falsim pull` + `run` + `replay --machine every`.
             app_conf = ctx_dir / "app.conf"
             app_conf.write_text("mode=sim\n", encoding="utf-8")
             os.chmod(app_conf, 0o644)
@@ -778,7 +777,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             shutil.copyfile(FIXTURES / "oci_build.compose.yml", compose_path)
 
             pull_out = _run_cmd(
-                [self.falsim_bin, "cluster", "pull", str(compose_path), "--json"],
+                [self.falsim_bin, "pull", str(compose_path), "--json"],
                 env=env,
             )
             pulled = json.loads(pull_out.stdout)["images"]
@@ -786,7 +785,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             self.assertEqual(pulled[0]["image"], "my-built-app:dev")
 
             crun_out = _run_cmd(
-                [self.falsim_bin, "cluster", "run", str(compose_path), "--json"],
+                [self.falsim_bin, "run", str(compose_path), "--json"],
                 env=env,
             )
             cmanifest = json.loads(crun_out.stdout)
@@ -794,7 +793,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             cid = cmanifest["id"]
 
             clogs = _run_cmd(
-                [self.falsim_bin, "cluster", "logs", cid, "--node", "probe"],
+                [self.falsim_bin, "logs", cid, "--node", "probe"],
                 env=env,
             ).stdout
             self.assertIn("ARG1=custom-arg", clogs)
@@ -802,7 +801,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
 
             creplay = json.loads(
                 _run_cmd(
-                    [self.falsim_bin, "cluster", "replay", cid, "--machine", "every", "--json"],
+                    [self.falsim_bin, "replay", cid, "--machine", "every", "--json"],
                     env=env,
                 ).stdout
             )

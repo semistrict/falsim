@@ -41,7 +41,7 @@ echo "=== [L2] standalone virtio-console + virtio-rng + vGICv3 ==="
     -- /bin/sh -c 'set -eu; test -c /dev/hvc0; test -c /dev/hwrng; test ! -e /sys/devices/system/cpu/cpu0/cache/index3; printf "hello-l2-standalone\n" > /tmp/l2.txt; echo L2_STANDALONE_RUN_OK'
 
 L2_RUN_ID=l2-standalone
-/opt/nested/falsim cluster show "$L2_RUN_ID" --json > /tmp/l2-command.json
+/opt/nested/falsim show "$L2_RUN_ID" --json > /tmp/l2-command.json
 grep -q '"virtio_devices": true' /tmp/l2-command.json
 
 /opt/nested/falsim replay "$L2_RUN_ID" --machine every
@@ -70,12 +70,12 @@ rm -rf /tmp/l2-project/.falsim
 # 3. Verify L2 2-node cluster (virtio-blk, virtio-console, virtio-rng,
 #    virtio-net, virtio-fs) and L2 cluster replay --machine every.
 echo "=== [L2] 2-node cluster VirtIO matrix ==="
-/opt/nested/falsim cluster run /tmp/l2_cluster.json \
+/opt/nested/falsim run /tmp/l2_cluster.json \
     --seed 42 \
     --epoch 1700000000 \
     --cpu host \
     --clock exits
-/opt/nested/falsim cluster replay nested-l2-virtio --machine every
+/opt/nested/falsim replay nested-l2-virtio --machine every
 echo "L2_CLUSTER_ALL_OK"
 
 echo "NESTED_L2_VIRTIO_MATRIX_OK"

@@ -1,4 +1,4 @@
-//! Deterministic pixel-level video overlays for `falsim cluster video`:
+//! Deterministic pixel-level video overlays for `falsim video`:
 //!
 //! - Virtual-time HUD badge (`VT mm:ss.mmm`) in the top-right corner.
 //! - Optional paravirtual HID overlay (`--show-input`):

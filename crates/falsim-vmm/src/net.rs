@@ -310,7 +310,7 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Schedule-seed-driven nemesis configuration for `falsim cluster check`.
+/// Schedule-seed-driven nemesis configuration for `falsim check`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NemesisConfig {
     /// Virtual time between nemesis evaluation ticks.
@@ -394,7 +394,7 @@ pub struct NetSwitchConfig {
     pub seed: u64,
     /// Cluster virtual time window `[start, end)` during which stochastic
     /// perturbations (jitter, random drops, duplicates, and nemesis) are active.
-    /// `0..u64::MAX` for the whole run; narrowed during `falsim cluster check`
+    /// `0..u64::MAX` for the whole run; narrowed during `falsim check`
     /// bisection.
     pub fault_window: std::ops::Range<u64>,
     pub links: Vec<LinkOverride>,
@@ -1321,7 +1321,7 @@ impl NetSwitch {
     }
 
     /// Enables live host-to-guest TCP bridging on non-80 ports of `CONTROL_MAC`
-    /// (for read-only fork inspection via `falsim cluster forward`).
+    /// (for read-only fork inspection via `falsim inspect`).
     pub fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
         self.control.enable_host_bridge(fallback_ip);
     }
@@ -1335,6 +1335,13 @@ impl NetSwitch {
     /// the last call.
     pub fn drain_host_rx(&mut self) -> Vec<(u64, usize, Vec<u8>)> {
         std::mem::take(&mut self.host_rx)
+    }
+
+    /// Reserves one monotonic signal sequence number on the virtual coordinator
+    /// so synthetic Antithesis marks stay strictly ordered ahead of later
+    /// `POST /signal/<name>` acknowledgments.
+    pub(crate) fn bump_control_signal_seq(&mut self) -> u64 {
+        self.control.bump_signal_seq()
     }
 
     /// Pending branch-scheduled dynamic faults `(at_ns, kind)` sorted by `at_ns`.

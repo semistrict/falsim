@@ -1,0 +1,29 @@
+name: fragile-rpc
+
+x-falsim:
+  mem_mib: 128
+  stop_when: driver
+  max_virtual_ms: 10000
+  network: { latency_ms: 2, jitter_us: 200 }
+  nemesis:
+    tick_ms: 100
+    partition_prob_ppm: 250000
+    heal_prob_ppm: 250000
+    crash_prob_ppm: 150000
+    restart_prob_ppm: 300000
+    max_crashed: 1
+
+services:
+  server:
+    image: busybox:1.37.0
+    command: ["/bin/sh", "/build/server.sh"]
+    volumes:
+      - ./guest:/build:ro
+    x-falsim: { ip: 10.0.0.1, role: service }
+
+  client:
+    image: busybox:1.37.0
+    command: ["/bin/sh", "/build/client.sh"]
+    volumes:
+      - ./guest:/build:ro
+    x-falsim: { ip: 10.0.0.2, role: driver }

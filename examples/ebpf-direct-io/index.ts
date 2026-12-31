@@ -16,11 +16,11 @@
  *   # Confirm the fixed service passes with zero buffered writes:
  *   npx falsim explore examples/ebpf-direct-io/index.ts --case fix --branches 4
  *
- *   # Or export a self-contained ClusterSpecFile JSON for the CLI:
+ *   # Or export a ClusterSpecFile with host mount paths for the CLI:
  *   npx falsim run examples/ebpf-direct-io/index.ts --case bug --write-spec /tmp/ebpf_direct_io.json
  */
 
-import { defineNode, defineWorkload, readRelativeFile } from "falsim";
+import { defineWorkload } from "falsim";
 import {
   and,
   counter,
@@ -36,6 +36,7 @@ import {
   proc,
   retval,
 } from "falsim/ebpf";
+import compose from "./compose.yaml";
 
 const directIoGuard = defineEbpf(
   {
@@ -89,25 +90,13 @@ export default defineWorkload((args) => {
 
   return {
     name: `ebpf-direct-io-${variant}`,
-    memMib: 256,
-    cores: 1,
-    stopWhen: "driver",
-    maxVirtual: "15s",
-    sliceUs: 5_000,
-    network: { subnet: "10.0.0.0/24", latencyUs: 500 },
-    node: defineNode({
-      name: "storage",
-      ip: "10.0.0.1",
-      role: "driver",
-      image: "python:3.12-alpine",
-      command: ["python3", "-B", "/build/storage.py", variant, rounds],
-      disk: { sizeMib: 16, mount: "/data" },
-      ebpf: directIoGuard,
-      files: {
-        "/build/storage.py": readRelativeFile(import.meta.url, "./storage.py"),
-        "/build/cov.py": readRelativeFile(import.meta.url, "../../sdk/python/falsim/cov.py"),
+    compose,
+    services: {
+      storage: {
+        command: ["python3", "-B", "/build/storage.py", variant, rounds],
+        ebpf: directIoGuard,
       },
-    }),
+    },
     explore: {
       mode: "guided",
       warmUntilSignal: "setup_complete",

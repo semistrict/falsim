@@ -117,7 +117,7 @@ class FalsimGrpcBridge {
 
     const child = spawn(
       paths.falsimBin,
-      ["cluster", "serve", "--listen", "127.0.0.1:0", "--exit-on-stdin-eof"],
+      ["serve", "--listen", "127.0.0.1:0", "--exit-on-stdin-eof"],
       {
         cwd: paths.repoRoot,
         env: buildFalsimEnv(paths),
@@ -136,7 +136,7 @@ class FalsimGrpcBridge {
       const timer = setTimeout(() => {
         reject(
           new Error(
-            `Timed out waiting for falsim cluster serve to start. stderr: ${this.stderrTail.join(" | ")}`,
+            `Timed out waiting for falsim serve to start. stderr: ${this.stderrTail.join(" | ")}`,
           ),
         );
       }, 15_000);
@@ -153,7 +153,7 @@ class FalsimGrpcBridge {
           }
           resolve(addr);
         } catch (err) {
-          reject(new Error(`Failed to parse falsim cluster serve ready line "${line}": ${String(err)}`));
+          reject(new Error(`Failed to parse falsim serve ready line "${line}": ${String(err)}`));
         }
       });
 
@@ -164,7 +164,7 @@ class FalsimGrpcBridge {
         this.address = null;
         reject(
           new Error(
-            `falsim cluster serve exited early (code=${code}, sig=${sig}): ${this.stderrTail.join(" | ")}`,
+            `falsim serve exited early (code=${code}, sig=${sig}): ${this.stderrTail.join(" | ")}`,
           ),
         );
       });

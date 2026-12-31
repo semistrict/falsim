@@ -1,0 +1,13 @@
+[package]
+name = "control-http-rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+falsim-test = { path = "../../crates/falsim-test" }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[workspace]
