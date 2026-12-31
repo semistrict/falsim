@@ -195,7 +195,17 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     };
     let mut stores = Vec::new();
     let mut sources = Vec::new();
-    for (dir, live, reachable) in assets.entries {
+    let mut obsolete = Vec::new();
+    for LiveEntry {
+        dir,
+        pages: live,
+        sources: reachable,
+        unused_startups: unused,
+    } in assets.entries
+    {
+        if !unused.is_empty() {
+            obsolete.push((crate::session_db::cluster_db_path(&dir), unused));
+        }
         sources.push((crate::session_db::cluster_db_path(&dir), reachable));
         let chunks = crate::session_db::cluster_chunks_dir(&dir);
         if chunks.is_dir() {
@@ -204,6 +214,13 @@ pub fn collect(home: &Home, act: Act) -> Result<Garbage> {
     }
     if let Some(collector) = collector {
         stores.push((collector, assets.live_pages));
+    }
+    // Drop private references only after validation and all exclusive locks,
+    // before sweeping any pages or source objects they used to reference.
+    if act == Act::Remove {
+        for (path, ids) in obsolete {
+            crate::session_db::SessionDb::open_readwrite(&path)?.remove_startups(&ids)?;
+        }
     }
     let mut pages = Collected::default();
     for (collector, live) in stores {
@@ -283,9 +300,16 @@ pub fn unused_images(home: &Home) -> Result<Vec<Image>> {
     Ok(images)
 }
 
+struct LiveEntry {
+    dir: PathBuf,
+    pages: PageSet,
+    sources: PageSet,
+    unused_startups: HashSet<i64>,
+}
+
 struct LiveAssets {
     run_ids: HashSet<String>,
-    entries: Vec<(PathBuf, PageSet, PageSet)>,
+    entries: Vec<LiveEntry>,
     used_images: HashSet<(u64, u64)>,
     live_pages: PageSet,
     unreadable_keyframes: usize,
@@ -383,7 +407,12 @@ fn scan_live_assets(home: &Home, collect_pages: bool) -> Result<LiveAssets> {
                 named.extend(assets.images);
                 run_ids.extend(assets.run_ids);
                 if collect_pages {
-                    entries.push((dir, assets.hashes.into_iter().collect(), assets.sources));
+                    entries.push(LiveEntry {
+                        dir,
+                        pages: assets.hashes.into_iter().collect(),
+                        sources: assets.sources,
+                        unused_startups: assets.unused_startups,
+                    });
                 }
             }
             Err(err) => issues.push(ScanIssue {

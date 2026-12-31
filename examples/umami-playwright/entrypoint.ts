@@ -19,8 +19,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { chromium } from "@playwright/test";
-import { sim } from "falsim/guest";
-import { loginToUmami } from "./tests/fixtures.ts";
+import { signal, sim } from "falsim/guest";
 
 const CDP_PORT = 9222;
 const CDP_URL = `http://127.0.0.1:${CDP_PORT}`;
@@ -122,6 +121,8 @@ async function launchLocalChromium(): Promise<ChildProcess> {
     "--disable-gpu",
     "--disable-background-networking",
     "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-features=MediaRouter,DialMediaRouteProvider,OptimizationHints",
     "--disable-default-apps",
     "--disable-sync",
     "--no-first-run",
@@ -342,7 +343,12 @@ async function runSinglePlaywrightSpec(spec: DiscoveredSpec): Promise<{
 }
 
 async function main(): Promise<void> {
-  const [chrome] = await Promise.all([launchLocalChromium(), waitForHttp200(WAIT_URL, 180_000)]);
+  // Let the application boot concurrently without polling it from Chromium's VM.
+  const chrome = await launchLocalChromium();
+  await signal("browser-ready");
+  await waitForHttp200(WAIT_URL, 180_000);
+  await signal("services-ready");
+  const { loginToUmami } = await import("./tests/fixtures.ts");
 
   // Log into Umami ONCE before snapshotting & forking.
   const browser = await chromium.connectOverCDP(CDP_URL);
@@ -353,6 +359,8 @@ async function main(): Promise<void> {
   } finally {
     await browser.close();
   }
+
+  await signal("logged-in");
 
   // Discover all vanilla `@playwright/test` targets while warming page cache.
   const specs = discoverPlaywrightTests();
