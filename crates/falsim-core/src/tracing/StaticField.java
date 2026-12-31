@@ -20,6 +20,9 @@ class StaticField {
                         Object value = field.getClass().getMethod("getValue", Oop.class)
                             .invoke(field, klass.getJavaMirror());
                         String text = String.valueOf(value instanceof Oop oop ? oop.getHandle() : value);
+                        if (value instanceof Character c && Character.isSurrogate(c)) {
+                            text = String.format("\\u%04X", (int) c);
+                        }
                         System.out.println("FALSIM_FIELD=" + Base64.getEncoder()
                             .encodeToString(text.getBytes(StandardCharsets.UTF_8)));
                         return;

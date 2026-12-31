@@ -271,7 +271,10 @@ impl Runtime {
         let mut stacks: Vec<Stack> = Vec::new();
         for line in text.lines() {
             let line = line.trim().trim_start_matches("* ");
-            if matches!(self, Self::Java) && line.contains("Error occurred during stack walking") {
+            if matches!(self, Self::Java)
+                && (line.contains("Error occurred during stack walking")
+                    || line.contains("Error accessing address 0x"))
+            {
                 bail!("{line}");
             }
             let (header, frame) = match self {
@@ -415,8 +418,8 @@ impl Runtime {
                     ensure!(
                         result
                             .split_once(":<")
-                            .and_then(|(addr, _)| heap_address(addr))
-                            == Some(expected),
+                            .is_some_and(|(addr, value)| heap_address(addr) == Some(expected)
+                                && value != "unknown>"),
                         "LLNode did not resolve heap object {query}"
                     );
                 }
@@ -521,6 +524,11 @@ mod tests {
         assert_eq!(Runtime::Java.stacks(&valid).unwrap()[0].frames, [method]);
         assert!(
             Runtime::Java
+                .stacks(&format!("{valid}\n\"next\" Error accessing address 0x1234"))
+                .is_err()
+        );
+        assert!(
+            Runtime::Java
                 .stacks(&format!(
                     "{valid}\nError occurred during stack walking: failed"
                 ))
@@ -546,6 +554,8 @@ mod tests {
         };
         assert!(node("<Smi: 0>").is_err());
         assert!(node("0x103:<Object>").is_err());
+        assert!(node("0x101:<unknown>").is_err());
+        assert!(node("0x101:<String: \"<unknown>\">").is_ok());
         assert!(node("0x0101:<Object>").is_ok());
     }
 

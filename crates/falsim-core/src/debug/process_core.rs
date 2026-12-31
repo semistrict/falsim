@@ -21,6 +21,18 @@ pub(crate) enum CoreMappings {
 }
 
 impl CoreMappings {
+    fn segment_flags(self, permissions: u64) -> u64 {
+        // Linux libsaproc read_lib_segments replaces matching PT_LOADs with
+        // the host library, even for a modified page. Mark our resident
+        // segments with an OS-specific ELF flag so it keeps the core bytes.
+        // The read, write and execute bits still describe the guest mapping.
+        const RESIDENT: u64 = 1 << 20;
+        match self {
+            Self::HotSpot => permissions | RESIDENT,
+            Self::Named | Self::ResidentOnly => permissions,
+        }
+    }
+
     fn library(self, path: &str, flags: u64) -> Option<File> {
         // HotSpot's ELF loader conflicts with sparse copies of library text.
         // Leave only verified clean pages for it to reconstruct.
@@ -200,6 +212,7 @@ impl Debuggee<'_> {
             );
             let mut page = [0u8; PAGE as usize];
             let library = mappings.library(path, flags);
+            let flags = mappings.segment_flags(flags);
             for address in (start..end).step_by(PAGE as usize) {
                 let read = self.machine.read_virtual_in(space, address, &mut page)?;
                 if read == 0 {
@@ -302,5 +315,16 @@ mod tests {
         page[0] = 42;
         assert!(!clean_page(&lib, 0, &page));
         Ok(())
+    }
+
+    #[test]
+    fn hotspot_segments_retain_guest_permissions_and_prevent_library_substitution() {
+        for flags in 1..=7 {
+            let marked = CoreMappings::HotSpot.segment_flags(flags);
+            assert_eq!(marked & 7, flags);
+            assert_ne!(marked, flags);
+            assert_eq!(CoreMappings::ResidentOnly.segment_flags(flags), flags);
+            assert_eq!(CoreMappings::Named.segment_flags(flags), flags);
+        }
     }
 }
