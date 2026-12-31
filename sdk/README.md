@@ -544,6 +544,12 @@ rustup toolchain with `rust-src` and a compatible `bpf-linker` on `PATH`.
 Tests without the attribute need no BPF tools. If you already have a
 compiled ELF, you can still pass `EbpfSpec::Object` directly.
 
+Give every hook an explicit target. The macro checks the linked program
+sections and rejects unsupported hooks, including sleepable probes. Keep
+constants in the module. Environment and file macros such as `env!`,
+`option_env!` and `include_bytes!` would hide inputs from the host Cargo
+build, so the inline compiler rejects them.
+
 Inside a hook, `probe` counts hits, `probe_max` tracks a high-water mark
 for exploration and `state_set` and `state_clear` share state slots with
 userspace. Use `always` or `fail` to record an assertion failure at the

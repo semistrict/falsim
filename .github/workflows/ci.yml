@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
+      rust_examples: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust_examples == 'true' }}
       python_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.python_sdk == 'true' }}
       web_ui: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web_ui == 'true' }}
       vm_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.python_sdk == 'true' || steps.filter.outputs.go_sdk == 'true' }}
@@ -55,6 +56,18 @@ jobs:
               - 'flake.lock'
               - '.github/workflows/ci.yml'
               - 'tools/ci/**'
+            rust_examples:
+              - 'examples/control-http-rust/**'
+              - 'examples/ebpf-direct-io-rust/**'
+              - 'examples/ebpf-direct-io/**'
+              - 'crates/falsim-test*/**'
+              - 'crates/falsim-trace/**'
+              - 'crates/falsim-init/**'
+              - 'sdk/rust/**'
+              - 'sdk/rust-ebpf/**'
+              - 'Cargo.toml'
+              - 'tools/set-version'
+              - '.github/workflows/ci.yml'
             python_sdk:
               - 'tools/bench*.py'
               - 'tools/stress/**'
@@ -138,6 +151,32 @@ jobs:
 
       - name: Release script unit tests
         run: python3 -m unittest -v tools/test_publish_release.py
+
+  rust-examples:
+    needs: [changes]
+    if: needs.changes.outputs.rust_examples == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      FALSIM_BPF_TOOLCHAIN: nightly-2026-10-12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust BPF tools
+        run: |
+          rustup toolchain install "$FALSIM_BPF_TOOLCHAIN" --profile minimal --component rust-src
+          # Link against the same LLVM that emits the BPF bitcode.
+          export LLVM_PREFIX="$RUNNER_TEMP/bpf-llvm"
+          mkdir -p "$LLVM_PREFIX/lib"
+          sysroot=$(rustc +"$FALSIM_BPF_TOOLCHAIN" --print sysroot)
+          ln -s "$sysroot"/lib/libLLVM.so.*-rust-* "$LLVM_PREFIX/lib/libLLVM.so"
+          cargo +"$FALSIM_BPF_TOOLCHAIN" install --locked --debug bpf-linker --version '=0.13.0'
+      - name: Build and discover both Rust suites
+        run: |
+          cargo test --locked --manifest-path examples/control-http-rust/Cargo.toml -- --list
+          cargo test --locked --manifest-path examples/ebpf-direct-io-rust/Cargo.toml -- --list
 
   # Share the build steps, but keep separate job outputs so each VM job can
   # restore its own architecture's guest as soon as it is ready.

@@ -5,14 +5,82 @@ use std::io::{self, Error};
 use std::path::Path;
 use std::process::Command;
 
+use object::{Object, ObjectSection, SectionKind, read::elf::ElfFile64};
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
+
 const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk/rust-ebpf");
 const TARGET: &str = "bpfel-unknown-none";
 const BIN: &str = "falsim-inline";
+
+// The outer Cargo build sees only the returned byte literal. Reject external
+// inputs even inside another macro, where a syntax-tree visitor would stop.
+fn check_inputs(tokens: TokenStream) -> io::Result<()> {
+    check_tokens(tokens, false)
+}
+
+fn check_tokens(tokens: TokenStream, mut importing: bool) -> io::Result<()> {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Group(group) => check_tokens(group.stream(), importing)?,
+            TokenTree::Ident(name) if name == "use" => importing = true,
+            TokenTree::Punct(p) if p.as_char() == ';' => importing = false,
+            TokenTree::Ident(name) => {
+                let invoked =
+                    matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                if (invoked || importing)
+                    && matches!(
+                        name.to_string().trim_start_matches("r#"),
+                        "env" | "option_env" | "include" | "include_str" | "include_bytes"
+                    )
+                {
+                    return Err(Error::other(format!(
+                        "inline eBPF modules must be self-contained: replace {name}! with a literal or a constant defined in the module"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// The guest skips unknown sections. Inspect the actual linked programs so
+// aliases and macros that emit several hooks get the same checks.
+fn check_hooks<'a>(sections: impl Iterator<Item = io::Result<&'a str>>) -> io::Result<()> {
+    let mut found = false;
+    for section in sections {
+        let section = section?;
+        if section == ".text" {
+            continue;
+        }
+        match section.split_once('/') {
+            Some(("fentry" | "fexit" | "raw_tp" | "raw_tracepoint", target))
+                if !target.is_empty() && !target.contains('/') =>
+            {
+                found = true
+            }
+            _ => {
+                return Err(Error::other(format!(
+                    "unsupported inline eBPF program section {section:?}: specify a target for each fentry, fexit or raw tracepoint hook and omit sleepable"
+                )));
+            }
+        }
+    }
+    if !found {
+        return Err(Error::other(
+            "inline eBPF module contains no supported hooks",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn compile(module: &syn::ItemMod) -> io::Result<Vec<u8>> {
     if module.content.is_none() {
         return Err(Error::other("expected an inline eBPF module"));
     }
+    check_inputs(module.to_token_stream())?;
     let source = prettyplease::unparse(&syn::File {
         shebang: None,
         attrs: Vec::new(),
@@ -69,5 +137,52 @@ pub(super) fn compile(module: &syn::ItemMod) -> io::Result<Vec<u8>> {
             String::from_utf8_lossy(&result.stderr)
         )));
     }
-    fs::read(target.join(TARGET).join("release").join(BIN))
+    let bytes = fs::read(target.join(TARGET).join("release").join(BIN))?;
+    let elf = ElfFile64::<object::LittleEndian>::parse(bytes.as_slice()).map_err(Error::other)?;
+    check_hooks(
+        elf.sections()
+            .filter(|section| section.kind() == SectionKind::Text && section.size() > 0)
+            .map(|section| section.name().map_err(Error::other)),
+    )?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::quote;
+
+    #[test]
+    fn every_hook_needs_a_supported_target() {
+        let valid = [
+            ".text",
+            "fentry/a",
+            "fexit/b",
+            "raw_tp/c",
+            "raw_tracepoint/d",
+        ];
+        check_hooks(valid.into_iter().map(Ok)).unwrap();
+        assert!(check_hooks([Ok(".text")].into_iter()).is_err());
+        for bad in ["fentry", "fexit/", "fentry.s/a", "kprobe/a", "raw_tp"] {
+            assert!(check_hooks([Ok("fentry/a"), Ok(bad)].into_iter()).is_err());
+        }
+    }
+
+    #[test]
+    fn external_inputs_cannot_leave_stale_hook_bytes() {
+        for input in [
+            quote!(option_env!("STRICT_IO")),
+            quote!(
+                use core::option_env as flag;
+            ),
+            quote!(concat!(core::env!("MODE"), "x")),
+            quote!(include_bytes!("data")),
+            quote!(include_str!("name")),
+            quote!(include!("body.rs")),
+        ] {
+            assert!(check_inputs(input).is_err());
+        }
+        check_inputs(quote!(probe(c"env!"))).unwrap();
+        check_inputs(quote!(let value = env as u32;)).unwrap();
+    }
 }
