@@ -197,7 +197,6 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(pass_spec),
                     "--mode",
@@ -232,7 +231,6 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             eps_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(eps_spec),
                     "--mode",
@@ -269,7 +267,6 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             adap_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(eps_spec),
                     "--mode",
@@ -309,7 +306,6 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             guided_adap_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(eps_spec),
                     "--mode",
@@ -348,7 +344,6 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             rec_res = subprocess.run(
                 [
                     falsim_bin,
-                    "cluster",
                     "explore",
                     str(fail_spec),
                     "--mode",
@@ -379,7 +374,7 @@ class AntithesisV2LeasesAndEpsE2ETest(unittest.TestCase):
             self.assertTrue(recorded_id, rec_report)
 
             replay = subprocess.run(
-                [falsim_bin, "cluster", "replay", str(recorded_id), "--machine", "every"],
+                [falsim_bin, "replay", str(recorded_id), "--machine", "every"],
                 env=env,
                 capture_output=True,
                 text=True,

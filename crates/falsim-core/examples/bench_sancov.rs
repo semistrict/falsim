@@ -178,8 +178,7 @@ fn make_spec(root: &Path, touch_pages: u32) -> ClusterSpecFile {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("cluster")
-        && args.get(2).map(String::as_str) == Some("_explore-worker")
+    if args.get(1).map(String::as_str) == Some("_explore-worker")
     {
         return falsim_core::explore::run_explore_worker_stdio();
     }

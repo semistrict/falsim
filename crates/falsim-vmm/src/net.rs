@@ -310,7 +310,7 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Schedule-seed-driven nemesis configuration for `falsim cluster check`.
+/// Schedule-seed-driven nemesis configuration for `falsim check`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NemesisConfig {
     /// Virtual time between nemesis evaluation ticks.
@@ -394,7 +394,7 @@ pub struct NetSwitchConfig {
     pub seed: u64,
     /// Cluster virtual time window `[start, end)` during which stochastic
     /// perturbations (jitter, random drops, duplicates, and nemesis) are active.
-    /// `0..u64::MAX` for the whole run; narrowed during `falsim cluster check`
+    /// `0..u64::MAX` for the whole run; narrowed during `falsim check`
     /// bisection.
     pub fault_window: std::ops::Range<u64>,
     pub links: Vec<LinkOverride>,
@@ -1337,7 +1337,7 @@ impl NetSwitch {
     }
 
     /// Enables live host-to-guest TCP bridging on non-80 ports of `CONTROL_MAC`
-    /// (for read-only fork inspection via `falsim cluster forward`).
+    /// (for read-only fork inspection via `falsim inspect`).
     pub fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
         self.control.enable_host_bridge(fallback_ip);
     }

@@ -3,7 +3,7 @@ name = "quorum"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "A small replicated key-value store with bugs planted in it, for comparing falsim cluster explore's modes"
+description = "A small replicated key-value store with bugs planted in it, for comparing falsim explore's modes"
 publish = false
 
 [features]

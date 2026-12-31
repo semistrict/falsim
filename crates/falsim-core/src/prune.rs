@@ -9,10 +9,85 @@ use std::fs;
 
 use anyhow::{Context, Result};
 
+use crate::cluster::ClusterRun;
 use crate::home::{Home, Removing};
 use crate::run::{Run, Unreadable};
 
 pub use falsim_trace::prune::{Member, Reads, Refusal, Removal, identical, removal_set};
+
+impl ClusterRun {
+    pub fn parent_id(&self) -> Option<&str> {
+        let m = &self.manifest;
+        if let Some(parent) = &m.parent {
+            return Some(parent.cluster.as_str());
+        }
+        m.nodes
+            .first()?
+            .command
+            .as_ref()?
+            .parent
+            .as_ref()
+            .map(|p| p.run.as_str())
+    }
+
+    fn member(&self) -> Member {
+        Member {
+            id: self.manifest.id.to_string(),
+            parent: self.parent_id().map(str::to_owned),
+            shares: None,
+            created: self.manifest.created,
+            trace_hash: self.manifest.trace_hash.clone(),
+            finished: self.manifest.outcome.is_some(),
+            executing: false, // remove_selected checks the entry's exclusive lease.
+        }
+    }
+}
+
+/// Plan within each selected entry, then validate all leases before deletion.
+pub fn remove_recordings(home: &Home, queries: &[String], dry_run: bool) -> Result<Vec<String>> {
+    let _held = home.removing()?;
+    let runs = ClusterRun::list(home)?;
+    let mut roots = std::collections::BTreeMap::new();
+    for query in queries {
+        let run = ClusterRun::selected(&runs, query)?;
+        roots
+            .entry(&run.dir)
+            .or_insert_with(Vec::new)
+            .push(run.manifest.id.as_str());
+    }
+    let mut targets = Vec::new();
+    for (dir, ids) in roots {
+        let family: Vec<_> = runs.iter().filter(|r| &r.dir == dir).collect();
+        let members = family.iter().map(|r| r.member()).collect::<Vec<_>>();
+        for id in removal_set(&ids, &members).map_err(|r| anyhow::anyhow!(r.message()))? {
+            let run = family
+                .iter()
+                .find(|r| r.manifest.id.as_str() == id)
+                .with_context(|| format!("recording {id} is outside the project or was removed"))?;
+            targets.push(*run);
+        }
+    }
+    ClusterRun::remove_selected(home, &targets, dry_run)
+}
+
+pub fn prune_identical_recordings(home: &Home, query: &str, dry_run: bool) -> Result<Vec<Removal>> {
+    let _held = home.removing()?;
+    let runs = ClusterRun::list(home)?;
+    let root = ClusterRun::selected(&runs, query)?;
+    let family: Vec<_> = runs.iter().filter(|r| r.dir == root.dir).collect();
+    let members = family.iter().map(|r| r.member()).collect::<Vec<_>>();
+    let removals = identical(&root.manifest.id, &members);
+    let targets = family
+        .into_iter()
+        .filter(|r| {
+            removals
+                .iter()
+                .any(|item| r.manifest.id.as_str() == item.id)
+        })
+        .collect::<Vec<_>>();
+    ClusterRun::remove_selected(home, &targets, dry_run)?;
+    Ok(removals)
+}
 
 /// What pruning needs to know about the run `run`.
 fn member(run: &Run) -> Member {
@@ -154,7 +229,7 @@ fn delete(home: &Home, id: &str) -> Result<()> {
     if dir.is_dir() {
         fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
     } else {
-        crate::cluster::ClusterRun::remove_many(home, &[id.to_owned()])?;
+        ClusterRun::remove_many(home, &[id.to_owned()])?;
     }
     let inputs = home.inputs().join(id);
     if inputs.exists() {

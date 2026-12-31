@@ -3,8 +3,8 @@
 
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
-use falsim_core::{Home, Run};
+use anyhow::Result;
+use falsim_core::Home;
 
 use crate::{RUN_HELP, RUN_LONG_HELP, show};
 
@@ -12,10 +12,13 @@ use crate::{RUN_HELP, RUN_LONG_HELP, show};
 #[derive(clap::Args)]
 pub(crate) struct PruneArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
-    pub(crate) run: String,
+    #[arg(requires = "identical", conflicts_with = "ClusterPruneArgs")]
+    pub(crate) run: Option<String>,
+    #[command(flatten)]
+    pub(crate) filter: super::cluster::ClusterPruneArgs,
     /// Remove forks whose trace is the same as an older fork's in the
     /// family, or the run's own.
-    #[arg(long)]
+    #[arg(long, requires = "run")]
     pub(crate) identical: bool,
     /// Show what would be removed and remove nothing.
     #[arg(long)]
@@ -29,23 +32,15 @@ pub(crate) struct PruneArgs {
 pub(crate) fn prune(home: &Home, args: PruneArgs) -> Result<ExitCode> {
     let PruneArgs {
         run,
-        identical,
+        filter,
+        identical: _,
         dry_run,
         json,
     } = args;
-    if !identical {
-        bail!("say what to prune: --identical removes forks that ran the same");
-    }
-    let root = Run::find(home, &run)?;
-
-    // The runs are held from the plan to the last removal, so no fork of
-    // a run that goes is registered between the two.
-    let held = home.removing()?;
-    let removals = falsim_core::prune::plan_identical(home, &held, &root)?;
-    if !dry_run {
-        falsim_core::prune::remove(home, &held, &removals)?;
-    }
-    drop(held);
+    let Some(run) = run else {
+        return super::cluster::prune(home, filter, dry_run, json);
+    };
+    let removals = falsim_core::prune::prune_identical_recordings(home, &run, dry_run)?;
     if json {
         let ids: Vec<&str> = removals.iter().map(|r| r.id.as_str()).collect();
         println!("{}", serde_json::json!(ids));
@@ -59,7 +54,7 @@ pub(crate) fn prune(home: &Home, args: PruneArgs) -> Result<ExitCode> {
         eprintln!(
             "{} no fork of {} needs pruning",
             crate::color::stderr().prefix(),
-            root.manifest.id
+            run
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -89,21 +84,7 @@ pub(crate) fn remove(home: &Home, args: RemoveArgs) -> Result<ExitCode> {
         dry_run,
         json,
     } = args;
-    // Every run named must resolve before any is removed. One whose
-    // manifest does not read is named by its id or a prefix of it.
-    let runs = runs
-        .iter()
-        .map(|run| match Run::find(home, run) {
-            Ok(found) => Ok(found.manifest.id.to_string()),
-            Err(e) => Run::find_unreadable(home, run).map(|u| u.id).ok_or(e),
-        })
-        .collect::<Result<Vec<String>>>()?;
-    let act = if dry_run {
-        falsim_core::prune::Act::DryRun
-    } else {
-        falsim_core::prune::Act::Remove
-    };
-    let removed = falsim_core::prune::remove_with_forks(home, &runs, act)?;
+    let removed = falsim_core::prune::remove_recordings(home, &runs, dry_run)?;
     if json {
         println!("{}", serde_json::json!({ "removed": removed }));
         return Ok(ExitCode::SUCCESS);

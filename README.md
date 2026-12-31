@@ -23,9 +23,9 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 
 - **Deterministic single-node and multi-node VMs**: runs real unmodified Linux binaries, containers, and Nix derivations on stock Linux KVM (`x86_64`/`arm64`) and macOS Apple Silicon HVF.
 - **Multi-node cluster simulation**: virtual Ethernet switch with deterministic latency, jitter, packet drops, asymmetric partitions, clock skew/drift, crash/restart, VirtIO disk power-loss and torn writes, and nemesis fault injection.
-- **Sub-10ms branching exploration**: in-RAM dirty-page checkpointing and parallel coverage-guided exploration (`falsim cluster explore`) with automatic failure deduplication and delta-debugging reproducer minimization.
+- **Sub-10ms branching exploration**: in-RAM dirty-page checkpointing and parallel coverage-guided exploration (`falsim explore`) with automatic failure deduplication and delta-debugging reproducer minimization.
 - **Antithesis SDK compatibility**: built-in universal zero-dependency `/usr/lib/libvoidstar.so` shim, JSONL assertion/property catalog, guidance hill-climbing, v2 coverage leases, and deterministic edge pausing.
-- **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsim cluster serve` and `from falsim import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
+- **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsim serve` and `from falsim import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
 - **Time-travel debugging**: exact replay, [retroactive tracing](docs/tracing.md), `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
 
 ## Install
@@ -58,6 +58,12 @@ On Linux, `/dev/kvm` must be readable and writable by your user. On AMD Ryzen an
 
 ## Quick start
 
+Every job runs as a cluster. A command has one node called `main`.
+Use the same commands for a job, a JSON spec or a Compose file.
+`falsim ls` lists all recordings together, newest first. Select one by
+name, ID, unique ID prefix, or position (`@` for the first, `@2` for the second).
+If you used the old CLI, drop the `cluster` word before the command.
+
 ```console
 # Build and run a Dockerfile or Containerfile deterministically
 $ falsim run --dockerfile examples/mylib/Containerfile
@@ -85,11 +91,20 @@ $ falsim fork <run> <step> --schedule 2
 $ falsim replay <run>
 
 # Run or explore a multi-node cluster from a JSON spec or compose.yaml (including `build:`)
-$ falsim cluster run compose.yaml
-$ falsim cluster explore cluster.json --jobs 4 --budget 60s
+$ falsim run compose.yaml
+$ falsim log @                       # all nodes, with prefixes
+$ falsim log @ --node api --tail 20
+$ falsim events @ --node api
+$ falsim net @ --faults
+$ falsim replay @ --machine every
+$ falsim fork @ --at-ms 200 --schedule 2
+$ falsim explore cluster.json --jobs 4 --time-budget 60
+
+# With no guest source, check runs a test script on the host for each trial
+$ falsim check --schedules 4 --nemesis -- python3 test.py
 
 # Start the gRPC cluster server (used by the Python SDK)
-$ falsim cluster serve
+$ falsim serve
 ```
 
 ## Web UI

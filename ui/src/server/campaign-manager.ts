@@ -190,7 +190,7 @@ class CampaignManager {
     }
     const parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as ExploreReport;
     if (!parsed || typeof parsed.total_branches !== "number" || !Array.isArray(parsed.outcomes)) {
-      throw new Error("File is not a valid falsim cluster explore --json report");
+      throw new Error("File is not a valid falsim explore --json report");
     }
     if (params.reproPath?.trim() && !parsed.reproducer_path) {
       parsed.reproducer_path = params.reproPath.trim();
@@ -225,7 +225,7 @@ class CampaignManager {
       finishedAt: st.mtimeMs,
       config,
       specPath: params.specPath?.trim() || resolved,
-      commandPreview: `falsim cluster explore ${params.specPath?.trim() || "<spec>"} --json > ${resolved}`,
+      commandPreview: `falsim explore ${params.specPath?.trim() || "<spec>"} --json > ${resolved}`,
       progressLines: [
         `[import] Loaded CLI explore report from ${resolved}`,
         `[import] ${parsed.total_branches} branches (${parsed.passed} passed / ${parsed.failed} failed), ${parsed.features} features, ${parsed.corpus_size} corpus entries`,
@@ -276,7 +276,7 @@ class CampaignManager {
       throw new Error("Explore requires either a spec path or inline spec JSON");
     }
 
-    const args: string[] = ["--progress", "json", "cluster", "explore", resolvedSpecPath, "--json"];
+    const args: string[] = ["--progress", "json", "explore", resolvedSpecPath, "--json"];
     args.push("--mode", config.mode || "guided");
     if (config.branches != null || !config.timeBudgetSecs) {
       args.push("--branches", String(Math.max(1, config.branches ?? 16)));
@@ -516,7 +516,7 @@ class CampaignManager {
           const tail = job.progressLines.slice(-8).join("\n");
           job.error =
             job.error ??
-            `falsim cluster explore exited with code=${code} signal=${signal ?? "none"}\n${tail}`;
+            `falsim explore exited with code=${code} signal=${signal ?? "none"}\n${tail}`;
         }
       }
       this.persist(job);

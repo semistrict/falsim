@@ -171,7 +171,7 @@ class ExploreEfficiencyE2ETest(unittest.TestCase):
                     rec_id = fail_report.get("recorded_run_id")
                     self.assertTrue(rec_id, f"expected recorded_run_id in {fail_report}")
                     replay = subprocess.run(
-                        [falsim_bin, "cluster", "replay", rec_id, "--machine", "every"],
+                        [falsim_bin, "replay", rec_id, "--machine", "every"],
                         env={**os.environ, "FALSIM_HOME": tmp},
                         capture_output=True,
                         text=True,

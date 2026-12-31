@@ -1,4 +1,4 @@
-//! Language-agnostic gRPC server (`falsim cluster serve`) driving an
+//! Language-agnostic gRPC server (`falsim serve`) driving an
 //! interactive [`ClusterSession`], recorded cluster queries/exports, and
 //! zero-port bidirectional TCP tunnels into read-only in-memory cluster forks.
 //!
@@ -71,7 +71,7 @@ const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Server defaults inherited from CLI flags and environment variables (such as
 /// `FALSIM_SEED`, `FALSIM_SCHEDULE`, `FALSIM_NEMESIS`, `FALSIM_FAULT_FROM_MS`,
-/// `FALSIM_FAULT_UNTIL_MS`, `FALSIM_KEYFRAMES` injected by `falsim cluster check`).
+/// `FALSIM_FAULT_UNTIL_MS`, `FALSIM_KEYFRAMES` injected by `falsim check`).
 #[derive(Clone, Debug)]
 pub struct ServeDefaults {
     pub home: Home,
@@ -81,7 +81,7 @@ pub struct ServeDefaults {
     pub workdir: PathBuf,
 }
 
-/// Bind target for `falsim cluster serve`.
+/// Bind target for `falsim serve`.
 #[derive(Clone, Debug)]
 pub enum GrpcBind {
     /// Listen on a Unix domain socket (cleaned up on exit).

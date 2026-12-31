@@ -13,7 +13,7 @@ directory. Choose an unused case directory.
 ```sh
 CASE=/work/ledger-case
 python3 examples/ledger-retry/prepare.py "$CASE"
-falsim cluster explore "$CASE/cluster.json" --seed 91 --branches 1 --jobs 1 \
+falsim explore "$CASE/cluster.json" --seed 91 --branches 1 --jobs 1 \
   --warm-ms 1 --record-failure --report-out "$CASE/report.json"
 ```
 

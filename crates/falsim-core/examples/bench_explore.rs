@@ -231,12 +231,10 @@ fn bench_old_record(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("cluster") {
-        match args.get(2).map(String::as_str) {
-            Some("_worker") => return falsim_vmm::cluster::run_process_worker_stdio(),
-            Some("_explore-worker") => return falsim_core::explore::run_explore_worker_stdio(),
-            _ => {}
-        }
+    match args.get(1).map(String::as_str) {
+        Some("_worker") => return falsim_vmm::cluster::run_process_worker_stdio(),
+        Some("_explore-worker") => return falsim_core::explore::run_explore_worker_stdio(),
+        _ => {}
     }
     let warm_only = args.iter().any(|a| a == "--warm-only");
     let guest = resolve_guest()?;

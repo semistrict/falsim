@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare `falsim cluster explore`'s modes on the same workloads under the
+"""Compare `falsim explore`'s modes on the same workloads under the
 same wall-clock budget and worker count.
 
     python3 tools/explore_bench.py --workload maze --budget-s 300 --seeds 1,2,3 \\
@@ -138,7 +138,6 @@ def explore(
         "timeout",
         str(timeout_s),
         str(binary),
-        "cluster",
         "explore",
         str(spec),
         "--json",
