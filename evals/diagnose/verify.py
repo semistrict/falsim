@@ -15,6 +15,7 @@ from falsim import Cluster
 HERE = Path(__file__).resolve().parent
 CLI = os.environ.get("FALSIM_BIN", "falsim")
 DUMP = "/tmp/threads.json"
+ENV = ["B=app-B", "pid=app-pid", "count=app-count", "dir=app-dir", "code=app-code"]
 JDK = Path(shutil.which("javac")).resolve().parent.parent
 
 
@@ -40,7 +41,7 @@ def record(case):
         "-Djdk.virtualThreadScheduler.maxPoolSize=1", "-XX:ActiveProcessorCount=1",
         "-cp", "/", "Ledger",
     ]
-    node = {"name": "ledger", "role": "driver", "root": "root", "command": command}
+    node = {"name": "ledger", "role": "driver", "root": "root", "command": command, "env": ENV}
     spec = case / "spec.json"
     spec.write_text(json.dumps({"name": "java", "nodes": [node], "max_virtual_ms": 90000}))
     result = subprocess.run([CLI, "run", spec, "--mem", "1024", "--seed", "91"],
@@ -99,6 +100,16 @@ async def verify(case, run):
     # The helper must not shadow a requested command with a shell function.
     absent = subprocess.run([*cmd, "--", "invoke", "true"], capture_output=True)
     assert absent.returncode == 127 and b"invoke" in absent.stderr, absent
+    # Older recordings of this fixture had none of these variables.
+    env = subprocess.check_output([*cmd, "--", "env"], text=True).splitlines()
+    keys = {pair.split("=", 1)[0] for pair in ENV}
+    actual = sorted(pair for pair in env if pair.split("=", 1)[0] in keys)
+    assert actual == sorted(ENV) or (len(sys.argv) > 1 and not actual), actual
+    for index, path in enumerate(["-", "./-"]):
+        dest = case / f"dash-{index}"
+        subprocess.run([*cmd, "-o", dest, f"--export={path}", "--", "sh", "-c",
+                        "printf artifact > ./-"], check=True)
+        assert (dest / "artifacts/-").read_bytes() == b"artifact"
     for extra, reason in [
         (["--timeout-ms", "250", "--", "sh", "-c", "while :; do :; done"], b"timed out"),
         (["--export", DUMP, "--", "true"], b"missing diagnostic file"),

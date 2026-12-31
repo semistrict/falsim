@@ -1,22 +1,24 @@
-# The host supplies positional arguments (pid, file count, paths, command).
+# The host supplies BusyBox, pid, file count, paths and command.
 # All output except our framed archive stays off the inspection console.
 set -eu
-pid=$1
-count=$2
-shift 2
-dir=$("$B" mktemp -d /tmp/falsim-diagnose.XXXXXX)
-# Shift off the paths only in the subshell that runs the command.
+# Keep helper state in positional parameters until the command finishes.
+# Assigning an inherited shell variable would also change its exported value.
+set -- "$("$1" mktemp -d /tmp/falsim-diagnose.XXXXXX)" "$@"
+[ -n "$1" ] || exit 1
+kill -CONT "$3"
 (
-    shift "$count"
-    kill -CONT "$pid"
-    code=0
-    ("$@") </dev/null >"$dir/stdout" 2>"$dir/stderr" || code=$?
-    printf '%s\n' "$code" >"$dir/status"
-)
+    shift "$((4 + $4))"
+    "$@"
+) </dev/null >"$1/stdout" 2>"$1/stderr" && code=0 || code=$?
+dir=$1
+B=$2
+count=$4
+shift 4
+printf '%s\n' "$code" >"$dir/status"
 i=0
 while [ "$i" -lt "$count" ]; do
     if [ -f "$1" ]; then
-        "$B" cat -- "$1" >"$dir/file-$i"
+        "$B" cat <"$1" >"$dir/file-$i"
     else
         : >"$dir/missing-$i"
     fi

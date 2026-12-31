@@ -60,7 +60,7 @@ impl Request {
             self.argv.first().is_some_and(|s| !s.is_empty()),
             "missing diagnostic command"
         );
-        let mut script = format!("set -- {} {}", self.pid, self.artifacts.len());
+        let mut script = format!("set -- \"$1\" {} {}", self.pid, self.artifacts.len());
         for arg in self.artifacts.iter().chain(&self.argv) {
             ensure!(!arg.contains('\0'), "NUL in diagnostic argument");
             script.push_str(" '");
@@ -75,7 +75,7 @@ impl Request {
         ensure!(encoded.len() <= 64 * 1024, "diagnostic arguments too long");
         let lines = encoded.as_bytes().chunks(512);
         let mut bytes = format!(
-            "B=/.falsim-tools/busybox; [ -x $B ] || B=/falsim/tools/busybox; export B; $B stty -echo -opost && $B head -n {} | $B base64 -d | $B ash; exit\n",
+            "set -- /.falsim-tools/busybox; [ -x \"$1\" ] || set -- /falsim/tools/busybox; \"$1\" stty -echo -opost && \"$1\" head -n {} | \"$1\" base64 -d | \"$1\" ash -s \"$1\"; exit\n",
             lines.len()
         ).into_bytes();
         for line in lines {
