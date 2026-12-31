@@ -1,6 +1,6 @@
 {
   "name": "falsim",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Deterministic Linux VMs and multi-node clusters for simulation testing, replay, and branching exploration",
   "keywords": [
     "determinism",
