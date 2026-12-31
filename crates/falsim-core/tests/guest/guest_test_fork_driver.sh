@@ -24,7 +24,7 @@ printf 'branch-%s\n' "$branch" > /tmp/branch.txt
 
 cat_resp=$(post_json "/sim/cat" '{"node":"driver","path":"/tmp/branch.txt"}')
 case "$cat_resp" in
-    *"branch-$branch"*) ;;
+    *'Content-Type: application/octet-stream'*'branch-'"$branch"*) ;;
     *)
         echo "CAT_FAIL $cat_resp" >&2
         exit 1

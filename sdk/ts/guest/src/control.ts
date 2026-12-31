@@ -558,18 +558,7 @@ export class GuestNodeControl {
     return this.sim.diskStats(this.name);
   }
 
-  cat(
-    filePath: string,
-    opts: { pid?: number } = {},
-  ): Promise<{
-    ok: true;
-    node: string;
-    path: string;
-    found: boolean;
-    content: string | null;
-    content_base64: string | null;
-    error: string | null;
-  }> {
+  cat(filePath: string, opts: { pid?: number } = {}): Promise<Buffer> {
     return this.sim.cat(this.name, filePath, opts);
   }
 
@@ -904,22 +893,30 @@ export class GuestSimClient {
     return this.call("disk-stats", { node });
   }
 
-  cat(
-    node: string,
-    filePath: string,
-    opts: { pid?: number } = {},
-  ): Promise<{
-    ok: true;
-    node: string;
-    path: string;
-    found: boolean;
-    content: string | null;
-    content_base64: string | null;
-    error: string | null;
-  }> {
-    const body: Record<string, unknown> = { node, path: filePath };
-    if (opts.pid !== undefined) body.pid = Math.trunc(opts.pid);
-    return this.call("cat", body);
+  async cat(node: string, filePath: string, opts: { pid?: number } = {}): Promise<Buffer> {
+    const payload: Record<string, unknown> = { node, path: filePath };
+    if (opts.pid !== undefined) payload.pid = Math.trunc(opts.pid);
+    const res = await httpRequest(this.baseUrl, "POST", "/sim/cat", {
+      body: Buffer.from(JSON.stringify(payload), "utf8"),
+      contentType: "application/json",
+      timeoutMs: 30_000,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const text = res.body.toString("utf8");
+      let msg = text || `HTTP ${res.status}`;
+      if (text.length > 0) {
+        try {
+          const parsed = JSON.parse(text) as { error?: unknown };
+          if (parsed && typeof parsed === "object" && "error" in parsed) {
+            msg = String(parsed.error);
+          }
+        } catch {
+          // Keep raw response text.
+        }
+      }
+      throw new GuestError(`POST /sim/cat failed (${res.status}): ${msg}`, res.status);
+    }
+    return res.body;
   }
 
   files(

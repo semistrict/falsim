@@ -24,7 +24,8 @@ use falsim_vmm::net::{ClogMode, HidEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cluster_session::{CatResult, ClusterSession, FilesResult, LogStream};
+use crate::cluster_session::{ClusterSession, FilesResult, LogStream};
+use crate::inspect::Inspection;
 use crate::{Home, Keyframes};
 
 /// Default maximum nested `sim.fork(...)` depth to prevent fork bombs.
@@ -33,13 +34,36 @@ pub const DEFAULT_MAX_FORK_DEPTH: usize = 8;
 /// Maximum branch fan-out allowed in a single guest `POST /fork` call.
 pub const MAX_BRANCHES_PER_FORK: usize = 256;
 
-/// Maximum raw file size (1 MiB) returned inline by `POST /sim/cat`.
-const MAX_GUEST_CAT_BYTES: usize = 1024 * 1024;
-
 /// JSON body returned with HTTP `409 Conflict` when a guest calls
 /// `POST /fork` during `falsim explore` (which owns the fork tree).
 pub(crate) const REJECT_EXPLORE_FORK_BODY: &str =
     r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim cluster run or falsim test"}"#;
+
+/// HTTP response returned to a guest for one `POST http://falsim/sim/<op>` call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GuestControlResponse {
+    pub(crate) status: u16,
+    pub(crate) content_type: &'static str,
+    pub(crate) body: Vec<u8>,
+}
+
+impl GuestControlResponse {
+    pub(crate) fn json(status: u16, value: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()),
+        }
+    }
+
+    pub(crate) fn bytes(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: "application/octet-stream",
+            body,
+        }
+    }
+}
 
 /// Execution target shared by `ClusterSession` (`falsim cluster run`,
 /// `falsim test`, `falsim cluster serve`) and `WarmCluster` (`falsim explore`)
@@ -123,7 +147,7 @@ pub(crate) trait GuestControlTarget {
     ) -> Result<Value> {
         bail!("events are not recorded during warm exploration")
     }
-    fn cat_file(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<CatResult> {
+    fn cat_file(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<Inspection> {
         bail!("cat is not available during warm exploration")
     }
     fn list_files(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<FilesResult> {
@@ -279,6 +303,9 @@ impl GuestControlTarget for ClusterSession {
     }
 
     fn net_events_json(&self, since: usize, limit: Option<usize>) -> Result<Value> {
+        if self.is_explore_compat() {
+            bail!("net-events is not recorded during warm exploration");
+        }
         let (events, next) = self.net_event_page(since, limit.unwrap_or(usize::MAX));
         Ok(json!({ "ok": true, "events": events, "next": next }))
     }
@@ -290,6 +317,9 @@ impl GuestControlTarget for ClusterSession {
         since: usize,
         limit: Option<usize>,
     ) -> Result<Value> {
+        if self.is_explore_compat() {
+            bail!("logs are not recorded during warm exploration");
+        }
         let (mut lines, full_next) = self.logs(node, stream, since)?;
         let full_len = lines.len();
         if let Some(max) = limit
@@ -306,6 +336,9 @@ impl GuestControlTarget for ClusterSession {
     }
 
     fn ps_json(&self, node: &str, step: Option<u64>, all: bool) -> Result<Value> {
+        if self.is_explore_compat() {
+            bail!("ps is not recorded during warm exploration");
+        }
         let trace = self.node_trace(node)?;
         Ok(processes_json(&trace, step, all))
     }
@@ -317,6 +350,9 @@ impl GuestControlTarget for ClusterSession {
         to: u64,
         limit: Option<usize>,
     ) -> Result<Value> {
+        if self.is_explore_compat() {
+            bail!("events are not recorded during warm exploration");
+        }
         let trace = self.node_trace(node)?;
         let mut events: Vec<_> = trace
             .events
@@ -331,11 +367,17 @@ impl GuestControlTarget for ClusterSession {
         Ok(json!({ "ok": true, "node": node, "events": events }))
     }
 
-    fn cat_file(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<CatResult> {
-        ClusterSession::cat(self, node, path, pid)
+    fn cat_file(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<Inspection> {
+        if self.is_explore_compat() {
+            bail!("cat is not available during warm exploration");
+        }
+        ClusterSession::cat_inspection(self, node, path, pid)
     }
 
     fn list_files(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<FilesResult> {
+        if self.is_explore_compat() {
+            bail!("files is not available during warm exploration");
+        }
         ClusterSession::files(self, node, path, pid)
     }
 
@@ -557,26 +599,60 @@ fn err_resp(err: anyhow::Error) -> (u16, Value) {
 }
 
 /// Dispatches one `http://falsim/sim/<op>` guest control request
-/// against `session`, returning `(http_status, json_body)`.
+/// against `session`, returning an HTTP response (JSON or raw bytes for `cat`).
 pub(crate) fn dispatch_guest_control(
     session: &mut ClusterSession,
     sig: &ControlSignal,
-) -> (u16, Value) {
+) -> GuestControlResponse {
     dispatch_guest_control_on(session, sig)
 }
 
 /// Dispatches one `http://falsim/sim/<op>` guest control request against any
-/// [`GuestControlTarget`] (`ClusterSession` or `WarmCluster`), returning
-/// `(http_status, json_body)`.
+/// [`GuestControlTarget`] (`ClusterSession` or `WarmCluster`).
 pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
     session: &mut T,
     sig: &ControlSignal,
-) -> (u16, Value) {
+) -> GuestControlResponse {
     let op = extract_guest_control_op(&sig.name);
     let body = match parse_body_object(&sig.payload) {
         Ok(v) => v,
-        Err(e) => return e,
+        Err((status, val)) => return GuestControlResponse::json(status, val),
     };
+
+    if op == "cat" {
+        let node = match required_string(&body, "node") {
+            Ok(v) => v,
+            Err((status, val)) => return GuestControlResponse::json(status, val),
+        };
+        let path = match required_string(&body, "path") {
+            Ok(v) => v,
+            Err((status, val)) => return GuestControlResponse::json(status, val),
+        };
+        let pid = body.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+        return match session.cat_file(&node, &path, pid) {
+            Ok(Inspection::Contents(bytes)) => GuestControlResponse::bytes(200, bytes),
+            Ok(Inspection::NotFound(msg)) => {
+                GuestControlResponse::json(404, json!({ "ok": false, "error": msg }))
+            }
+            Ok(Inspection::Failed(msg)) => {
+                GuestControlResponse::json(400, json!({ "ok": false, "error": msg }))
+            }
+            Err(e) => {
+                let (status, val) = err_resp(e);
+                GuestControlResponse::json(status, val)
+            }
+        };
+    }
+
+    let (status, val) = dispatch_guest_control_json(session, op, body);
+    GuestControlResponse::json(status, val)
+}
+
+fn dispatch_guest_control_json<T: GuestControlTarget>(
+    session: &mut T,
+    op: &str,
+    body: Value,
+) -> (u16, Value) {
 
     match op {
         // --- Network control ---
@@ -1130,53 +1206,6 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
                 .map(|v| v as usize);
             match session.events_json(&node, from, to, limit) {
                 Ok(val) => (200, val),
-                Err(e) => err_resp(e),
-            }
-        }
-        "cat" => {
-            let node = match required_string(&body, "node") {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let path = match required_string(&body, "path") {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let pid = body.get("pid").and_then(Value::as_u64).map(|p| p as u32);
-            match session.cat_file(&node, &path, pid) {
-                Ok(res) => {
-                    let raw_bytes = res
-                        .content_base64
-                        .as_deref()
-                        .map(|b64| {
-                            let pad = b64.bytes().rev().take(2).filter(|&b| b == b'=').count();
-                            (b64.len() / 4).saturating_mul(3).saturating_sub(pad)
-                        })
-                        .unwrap_or(0);
-                    if raw_bytes > MAX_GUEST_CAT_BYTES {
-                        return (
-                            413,
-                            json!({
-                                "ok": false,
-                                "error": format!(
-                                    "file {path:?} on {node:?} is {raw_bytes} bytes, exceeding the {MAX_GUEST_CAT_BYTES}-byte inline guest cat limit"
-                                ),
-                            }),
-                        );
-                    }
-                    (
-                        200,
-                        json!({
-                            "ok": true,
-                            "node": node,
-                            "path": path,
-                            "found": res.found,
-                            "content": res.content,
-                            "content_base64": res.content_base64,
-                            "error": res.error,
-                        }),
-                    )
-                }
                 Err(e) => err_resp(e),
             }
         }
@@ -2739,7 +2768,7 @@ mod tests {
     #[derive(Default)]
     struct MockTarget {
         calls: Vec<String>,
-        cat_result: Option<CatResult>,
+        cat_result: Option<Inspection>,
         files_result: Option<FilesResult>,
     }
 
@@ -2859,13 +2888,11 @@ mod tests {
         fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
             Ok(BTreeMap::new())
         }
-        fn cat_file(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<CatResult> {
-            Ok(self.cat_result.clone().unwrap_or(CatResult {
-                found: true,
-                content: Some("hello".into()),
-                content_base64: Some("aGVsbG8=".into()),
-                error: None,
-            }))
+        fn cat_file(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<Inspection> {
+            Ok(self
+                .cat_result
+                .take()
+                .unwrap_or_else(|| Inspection::Contents(b"hello\x00world".to_vec())))
         }
         fn list_files(
             &mut self,
@@ -2901,74 +2928,73 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_disk_and_file_ops_validate_and_enforce_bounds() {
+    fn dispatch_disk_and_file_ops_validate_and_return_raw_cat_bytes() {
         let mut target = MockTarget::default();
+        let parse_json = |resp: &GuestControlResponse| -> Value {
+            assert_eq!(resp.content_type, "application/json");
+            serde_json::from_slice(&resp.body).expect("json response")
+        };
 
-        let (st, body) = dispatch_guest_control_on(
+        let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("stall-disk", json!({ "node": "n1", "duration_ms": 25 })),
         );
-        assert_eq!(st, 200);
-        assert_eq!(body["until_ns"], json!(25_001_000));
+        assert_eq!(resp.status, 200);
+        assert_eq!(parse_json(&resp)["until_ns"], json!(25_001_000));
 
-        let (st, _) = dispatch_guest_control_on(
+        let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("unstall-disk", json!({ "node": "n1" })),
         );
-        assert_eq!(st, 200);
+        assert_eq!(resp.status, 200);
 
-        let (st, body) = dispatch_guest_control_on(
+        let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig(
                 "set-disk-error",
                 json!({ "node": "n1", "io_error_ppm": 500_000, "duration_ms": 10 }),
             ),
         );
-        assert_eq!(st, 200);
-        assert_eq!(body["io_error_ppm"], json!(500_000));
+        assert_eq!(resp.status, 200);
+        assert_eq!(parse_json(&resp)["io_error_ppm"], json!(500_000));
 
         // Reject out-of-range ppm or missing duration when io_error_ppm > 0.
-        let (st, _) = dispatch_guest_control_on(
+        let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig(
                 "set-disk-error",
                 json!({ "node": "n1", "io_error_ppm": 2_000_000, "duration_ms": 10 }),
             ),
         );
-        assert_eq!(st, 400);
-        let (st, _) = dispatch_guest_control_on(
+        assert_eq!(resp.status, 400);
+        let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("set-disk-error", json!({ "node": "n1", "io_error_ppm": 100 })),
         );
-        assert_eq!(st, 400);
+        assert_eq!(resp.status, 400);
 
-        // cat and files happy paths.
-        let (st, body) = dispatch_guest_control_on(
+        // cat returns raw file bytes directly without JSON or base64 wrapping.
+        let resp = dispatch_guest_control_on(
             &mut target,
-            &ctl_sig("cat", json!({ "node": "n1", "path": "/etc/hostname" })),
+            &ctl_sig("cat", json!({ "node": "n1", "path": "/bin/data" })),
         );
-        assert_eq!(st, 200);
-        assert_eq!(body["content"], json!("hello"));
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type, "application/octet-stream");
+        assert_eq!(resp.body, b"hello\x00world");
 
-        let (st, body) = dispatch_guest_control_on(
+        // Missing file returns HTTP 404.
+        target.cat_result = Some(Inspection::NotFound("/missing: no such file".into()));
+        let resp = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("cat", json!({ "node": "n1", "path": "/missing" })),
+        );
+        assert_eq!(resp.status, 404);
+
+        let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("files", json!({ "node": "n1", "path": "/etc" })),
         );
-        assert_eq!(st, 200);
-        assert_eq!(body["found"], json!(true));
-
-        // cat rejects payloads over 1 MiB with HTTP 413.
-        let oversized_b64 = "A".repeat(((MAX_GUEST_CAT_BYTES + 4) / 3) * 4);
-        target.cat_result = Some(CatResult {
-            found: true,
-            content: None,
-            content_base64: Some(oversized_b64),
-            error: None,
-        });
-        let (st, _) = dispatch_guest_control_on(
-            &mut target,
-            &ctl_sig("cat", json!({ "node": "n1", "path": "/huge" })),
-        );
-        assert_eq!(st, 413);
+        assert_eq!(resp.status, 200);
+        assert_eq!(parse_json(&resp)["found"], json!(true));
     }
 }

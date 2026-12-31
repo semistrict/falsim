@@ -32,42 +32,18 @@ from .cov import (
     state_clear,
     state_tag,
 )
+from .marks import (
+    FAIL,
+    PASS,
+    SKIP,
+    always,
+    point,
+    sometimes,
+    test_begin,
+    test_end,
+    unreachable,
+)
 from .types import ClusterError
-
-try:
-    from falsim_sdk import (
-        FAIL,
-        PASS,
-        SKIP,
-        always,
-        point,
-        sometimes,
-        test_begin,
-        test_end,
-        unreachable,
-    )
-except ImportError:
-    PASS = "pass"
-    FAIL = "fail"
-    SKIP = "skip"
-
-    def always(cond: bool, id: str, message: str = "") -> bool:
-        return bool(cond)
-
-    def sometimes(cond: bool, id: str) -> bool:
-        return bool(cond)
-
-    def unreachable(id: str, message: str = "") -> None:
-        return None
-
-    def point() -> None:
-        return None
-
-    def test_begin(name: str) -> None:
-        return None
-
-    def test_end(name: str, result: str) -> None:
-        return None
 
 _T = TypeVar("_T")
 
@@ -465,7 +441,7 @@ class GuestNodeControl:
 
     async def cat(
         self, path: str, *, pid: Optional[int] = None
-    ) -> Dict[str, Any]:
+    ) -> bytes:
         return await self._sim.cat(self.name, path, pid=pid)
 
     async def files(
@@ -740,12 +716,33 @@ class GuestSimClient:
         return await self.call("disk-stats", {"node": node})
 
     async def cat(
-        self, node: str, path: str, *, pid: Optional[int] = None
-    ) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"node": node, "path": path}
+        self,
+        node: str,
+        path: str,
+        *,
+        pid: Optional[int] = None,
+        timeout: Optional[float] = 30.0,
+    ) -> bytes:
+        payload: Dict[str, Any] = {"node": node, "path": path}
         if pid is not None:
-            body["pid"] = int(pid)
-        return await self.call("cat", body)
+            payload["pid"] = int(pid)
+        status, _, resp_body = await _http_request(
+            self.base_url,
+            "POST",
+            "/sim/cat",
+            body=json.dumps(payload).encode("utf-8"),
+            content_type="application/json",
+            timeout=timeout,
+        )
+        if not (200 <= status < 300):
+            text = resp_body.decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(text) if text else {}
+            except ValueError:
+                parsed = text
+            err_msg = parsed.get("error", text) if isinstance(parsed, dict) else text
+            raise ClusterError(f"POST /sim/cat failed ({status}): {err_msg}")
+        return resp_body
 
     async def files(
         self, node: str, path: str, *, pid: Optional[int] = None

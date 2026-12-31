@@ -54,8 +54,16 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             await sim.node("db").stall_disk(duration_ms=50)
             await sim.node("db").unstall_disk()
             await sim.node("db").set_disk_error(250_000, duration_ms=100)
-            await sim.node("db").cat("/etc/hostname")
             await sim.node("db").files("/etc", pid=1)
+
+        with mock.patch.object(
+            guest,
+            "_http_request",
+            return_value=(200, {"content-type": "application/octet-stream"}, b"raw\x00bytes"),
+        ) as http_mock:
+            data = await sim.node("db").cat("/etc/hostname")
+            self.assertEqual(data, b"raw\x00bytes")
+            http_mock.assert_awaited_once()
 
         self.assertEqual(
             calls,
@@ -66,7 +74,6 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
                     "set-disk-error",
                     {"node": "db", "io_error_ppm": 250_000, "duration_ms": 100},
                 ),
-                ("cat", {"node": "db", "path": "/etc/hostname"}),
                 ("files", {"node": "db", "path": "/etc", "pid": 1}),
             ],
         )

@@ -56,9 +56,8 @@ const seededDir = await store.files("/data");
 assert.equal(seededDir.found, true);
 assert.ok(seededDir.entries.some((e) => e.path === "wal.log"));
 
-const seededWal = await store.cat("/data/wal.log");
-assert.equal(seededWal.found, true);
-assert.equal(seededWal.content, "genesis\n");
+const seededWal = (await store.cat("/data/wal.log")).toString("utf8");
+assert.equal(seededWal, "genesis\n");
 
 // Fork three independent disk-fault scenarios in parallel from the seeded state.
 const scenarios = await Promise.all([
@@ -84,9 +83,8 @@ const scenarios = await Promise.all([
     const res = await pendingWrite;
     assert.equal(res.status, 200);
 
-    const wal = await store.cat("/data/wal.log");
-    assert.equal(wal.found, true);
-    assert.equal(wal.content, "genesis\nafter-stall\n");
+    const wal = (await store.cat("/data/wal.log")).toString("utf8");
+    assert.equal(wal, "genesis\nafter-stall\n");
     return "disk-stall";
   }),
 
@@ -103,13 +101,12 @@ const scenarios = await Promise.all([
     const healed = await appendRecord("after-eio-heal", "healed.txt");
     assert.equal(healed.status, 200);
 
-    const healedFile = await store.cat("/data/healed.txt");
-    assert.equal(healedFile.found, true);
-    assert.equal(healedFile.content, "after-eio-heal\n");
+    const healedFile = (await store.cat("/data/healed.txt")).toString("utf8");
+    assert.equal(healedFile, "after-eio-heal\n");
 
     // Existing WAL stayed intact through the transient I/O error burst.
-    const wal = await store.cat("/data/wal.log");
-    assert.equal(wal.content, "genesis\n");
+    const wal = (await store.cat("/data/wal.log")).toString("utf8");
+    assert.equal(wal, "genesis\n");
     return "disk-io-error";
   }),
 
@@ -132,8 +129,8 @@ const scenarios = await Promise.all([
     assert.equal(dir.found, true);
     assert.ok(dir.entries.some((e) => e.path === "wal.log"));
 
-    const wal = await store.cat("/data/wal.log");
-    assert.equal(wal.content, "genesis\nbefore-crash\n");
+    const wal = (await store.cat("/data/wal.log")).toString("utf8");
+    assert.equal(wal, "genesis\nbefore-crash\n");
     return "crash-recovery";
   }),
 ]);

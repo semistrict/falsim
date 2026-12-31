@@ -22,6 +22,9 @@ func TestSimClientControlCalls(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true, "index": 0, "total": 2, "branch": "a", "depth": 1,
 			})
+		case "/sim/cat":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("raw\x00bytes"))
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		}
@@ -45,8 +48,9 @@ func TestSimClientControlCalls(t *testing.T) {
 	if _, err := client.SetDiskError("db", 500_000, 10*time.Millisecond); err != nil {
 		t.Fatalf("SetDiskError() error: %v", err)
 	}
-	if _, err := client.Cat("db", "/etc/hostname"); err != nil {
-		t.Fatalf("Cat() error: %v", err)
+	raw, err := client.Cat("db", "/etc/hostname")
+	if err != nil || string(raw) != "raw\x00bytes" {
+		t.Fatalf("Cat() = %q, %v", raw, err)
 	}
 	if _, err := client.Files("db", "/etc"); err != nil {
 		t.Fatalf("Files() error: %v", err)

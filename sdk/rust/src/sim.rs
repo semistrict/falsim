@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Zero-dependency in-guest cluster control (`http://falsim/sim/*`,
-//! `POST http://falsim/fork`, `signal`, `meta`) over plain `std::net::TcpStream`.
+//! In-guest cluster control (`http://falsim/sim/*`, `POST http://falsim/fork`,
+//! `signal`, `meta`) over plain `std::net::TcpStream` with typed `serde_json`
+//! payloads and raw-byte `cat`.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+
+use serde_json::{Value, json};
 
 /// Default host:port for the virtual cluster coordinator inside a guest VM.
 pub const DEFAULT_CONTROL_ADDR: &str = "falsim:80";
@@ -12,10 +15,10 @@ pub const DEFAULT_CONTROL_ADDR: &str = "falsim:80";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
-/// Zero-dependency client talking HTTP/1.1 to `http://falsim` inside a cluster VM.
+/// Client talking HTTP/1.1 to `http://falsim` inside a cluster VM.
 #[derive(Clone, Debug)]
 pub struct SimClient {
     addr: String,
@@ -86,90 +89,157 @@ impl SimClient {
                     format!("invalid HTTP status line: {status_line:?}"),
                 )
             })?;
-        let body = String::from_utf8_lossy(&raw[sep + 4..]).into_owned();
+        let body = raw[sep + 4..].to_vec();
         Ok(HttpResponse { status, body })
     }
 
-    fn post_json(&self, path: &str, json_body: &str) -> io::Result<String> {
-        let resp = self.request("POST", path, Some("application/json"), json_body.as_bytes())?;
-        if (200..300).contains(&resp.status) {
-            Ok(resp.body)
-        } else {
-            Err(io::Error::other(format!(
+    fn post_json(&self, path: &str, payload: &Value) -> io::Result<Value> {
+        let encoded = serde_json::to_vec(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let resp = self.request("POST", path, Some("application/json"), &encoded)?;
+        if !(200..300).contains(&resp.status) {
+            let text = String::from_utf8_lossy(&resp.body);
+            return Err(io::Error::other(format!(
                 "POST {path} failed ({}): {}",
                 resp.status,
-                resp.body.trim()
-            )))
+                text.trim()
+            )));
         }
+        if resp.body.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// Invokes `POST /sim/<op>` with a raw JSON object string.
-    pub fn call(&self, op: &str, json_body: &str) -> io::Result<String> {
-        self.post_json(&format!("/sim/{op}"), json_body)
+    /// Invokes `POST /sim/<op>` with a JSON object payload.
+    pub fn call(&self, op: &str, payload: Value) -> io::Result<Value> {
+        self.post_json(&format!("/sim/{op}"), &payload)
     }
 
-    /// Fetches `GET /meta` as raw JSON.
-    pub fn meta(&self) -> io::Result<String> {
+    /// Fetches `GET /meta`.
+    pub fn meta(&self) -> io::Result<Value> {
         let resp = self.request("GET", "/meta", None, &[])?;
-        if (200..300).contains(&resp.status) {
-            Ok(resp.body)
-        } else {
-            Err(io::Error::other(format!(
+        if !(200..300).contains(&resp.status) {
+            let text = String::from_utf8_lossy(&resp.body);
+            return Err(io::Error::other(format!(
                 "GET /meta failed ({}): {}",
                 resp.status,
-                resp.body.trim()
-            )))
+                text.trim()
+            )));
         }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// Emits `POST /signal/<name>` with an optional payload.
-    pub fn signal(&self, name: &str, payload: &str) -> io::Result<String> {
+    /// Emits `POST /signal/<name>` with an optional JSON payload.
+    pub fn signal(&self, name: &str, payload: Option<Value>) -> io::Result<Value> {
+        let encoded = match payload {
+            Some(v) => serde_json::to_vec(&v)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            None => Vec::new(),
+        };
         let resp = self.request(
             "POST",
             &format!("/signal/{name}"),
-            Some("text/plain; charset=utf-8"),
-            payload.as_bytes(),
+            Some("application/json"),
+            &encoded,
         )?;
-        if (200..300).contains(&resp.status) {
-            Ok(resp.body)
-        } else {
-            Err(io::Error::other(format!(
+        if !(200..300).contains(&resp.status) {
+            let text = String::from_utf8_lossy(&resp.body);
+            return Err(io::Error::other(format!(
                 "POST /signal/{name} failed ({}): {}",
                 resp.status,
-                resp.body.trim()
-            )))
+                text.trim()
+            )));
         }
+        if resp.body.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// Invokes `POST /fork` with a raw JSON body.
-    pub fn fork_raw(&self, json_body: &str) -> io::Result<String> {
-        self.post_json("/fork", json_body)
+    /// Forks the whole cluster into parallel CoW child branches via `POST /fork`.
+    pub fn fork(
+        &self,
+        branches: &[Value],
+        name: Option<&str>,
+        max_workers: Option<usize>,
+    ) -> io::Result<Value> {
+        let mut body = json!({ "branches": branches });
+        if let Some(n) = name {
+            body["name"] = json!(n);
+        }
+        if let Some(w) = max_workers {
+            body["max_workers"] = json!(w);
+        }
+        self.post_json("/fork", &body)
     }
 
-    pub fn heal(&self) -> io::Result<String> {
-        self.call("heal", "{}")
+    pub fn partition(&self, a: &[&str], b: Option<&[&str]>, symmetric: bool) -> io::Result<Value> {
+        let mut body = json!({ "a": a, "symmetric": symmetric });
+        if let Some(peers) = b {
+            body["b"] = json!(peers);
+        }
+        self.call("partition", body)
     }
 
-    pub fn crash(&self, node: &str) -> io::Result<String> {
-        self.call("crash", &format!("{{\"node\":{}}}", json_str(node)))
+    pub fn heal(&self) -> io::Result<Value> {
+        self.call("heal", json!({}))
     }
 
-    pub fn restart(&self, node: &str) -> io::Result<String> {
-        self.call("restart", &format!("{{\"node\":{}}}", json_str(node)))
-    }
-
-    pub fn stall_disk(&self, node: &str, duration_ms: u64) -> io::Result<String> {
+    pub fn partition_zone(&self, zone: &str, symmetric: bool) -> io::Result<Value> {
         self.call(
-            "stall-disk",
-            &format!(
-                "{{\"node\":{},\"duration_ms\":{duration_ms}}}",
-                json_str(node)
-            ),
+            "partition-zone",
+            json!({ "zone": zone, "symmetric": symmetric }),
         )
     }
 
-    pub fn unstall_disk(&self, node: &str) -> io::Result<String> {
-        self.call("unstall-disk", &format!("{{\"node\":{}}}", json_str(node)))
+    pub fn crash(&self, node: &str) -> io::Result<Value> {
+        self.call("crash", json!({ "node": node }))
+    }
+
+    pub fn restart(&self, node: &str) -> io::Result<Value> {
+        self.call("restart", json!({ "node": node }))
+    }
+
+    pub fn replace(&self, node: &str) -> io::Result<Value> {
+        self.call("replace", json!({ "node": node }))
+    }
+
+    pub fn pause(&self, node: &str) -> io::Result<Value> {
+        self.call("pause", json!({ "node": node }))
+    }
+
+    pub fn resume(&self, node: &str) -> io::Result<Value> {
+        self.call("resume", json!({ "node": node }))
+    }
+
+    pub fn step_clock_ms(&self, node: &str, delta_ms: u64) -> io::Result<Value> {
+        self.call("step-clock", json!({ "node": node, "delta_ms": delta_ms }))
+    }
+
+    pub fn set_clock_drift(&self, node: &str, drift_ppm: i32) -> io::Result<Value> {
+        self.call(
+            "set-clock-drift",
+            json!({ "node": node, "drift_ppm": drift_ppm }),
+        )
+    }
+
+    pub fn set_disk_faults(&self, node: &str, faults: Value) -> io::Result<Value> {
+        self.call("set-disk-faults", json!({ "node": node, "faults": faults }))
+    }
+
+    pub fn stall_disk(&self, node: &str, duration_ms: u64) -> io::Result<Value> {
+        self.call(
+            "stall-disk",
+            json!({ "node": node, "duration_ms": duration_ms }),
+        )
+    }
+
+    pub fn unstall_disk(&self, node: &str) -> io::Result<Value> {
+        self.call("unstall-disk", json!({ "node": node }))
     }
 
     pub fn set_disk_error(
@@ -177,59 +247,65 @@ impl SimClient {
         node: &str,
         io_error_ppm: u32,
         duration_ms: u64,
-    ) -> io::Result<String> {
+    ) -> io::Result<Value> {
         self.call(
             "set-disk-error",
-            &format!(
-                "{{\"node\":{},\"io_error_ppm\":{io_error_ppm},\"duration_ms\":{duration_ms}}}",
-                json_str(node)
-            ),
+            json!({
+                "node": node,
+                "io_error_ppm": io_error_ppm,
+                "duration_ms": duration_ms,
+            }),
         )
     }
 
-    pub fn cat(&self, node: &str, path: &str) -> io::Result<String> {
-        self.call(
-            "cat",
-            &format!("{{\"node\":{},\"path\":{}}}", json_str(node), json_str(path)),
-        )
+    pub fn set_nemesis(&self, enabled: bool) -> io::Result<Value> {
+        self.call("set-nemesis", json!({ "enabled": enabled }))
     }
 
-    pub fn files(&self, node: &str, path: &str) -> io::Result<String> {
-        self.call(
-            "files",
-            &format!("{{\"node\":{},\"path\":{}}}", json_str(node), json_str(path)),
-        )
+    pub fn set_buggify(&self, enabled: bool) -> io::Result<Value> {
+        self.call("set-buggify", json!({ "enabled": enabled }))
     }
 
-    pub fn status(&self) -> io::Result<String> {
-        self.call("status", "{}")
-    }
-
-    pub fn signals(&self, since_seq: u64) -> io::Result<String> {
-        self.call("signals", &format!("{{\"since_seq\":{since_seq}}}"))
-    }
-
-    pub fn report_raw(&self, json_value: &str) -> io::Result<String> {
-        self.call("report", &format!("{{\"data\":{json_value}}}"))
-    }
-}
-
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    /// Reads raw file bytes from `node`'s filesystem via `POST /sim/cat`.
+    pub fn cat(&self, node: &str, path: &str) -> io::Result<Vec<u8>> {
+        let encoded = serde_json::to_vec(&json!({ "node": node, "path": path }))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let resp = self.request("POST", "/sim/cat", Some("application/json"), &encoded)?;
+        if (200..300).contains(&resp.status) {
+            Ok(resp.body)
+        } else {
+            let text = String::from_utf8_lossy(&resp.body);
+            Err(io::Error::other(format!(
+                "POST /sim/cat failed ({}): {}",
+                resp.status,
+                text.trim()
+            )))
         }
     }
-    out.push('"');
-    out
+
+    pub fn files(&self, node: &str, path: &str) -> io::Result<Value> {
+        self.call("files", json!({ "node": node, "path": path }))
+    }
+
+    pub fn status(&self) -> io::Result<Value> {
+        self.call("status", json!({}))
+    }
+
+    pub fn probes(&self) -> io::Result<Value> {
+        self.call("probes", json!({}))
+    }
+
+    pub fn disk_stats(&self, node: &str) -> io::Result<Value> {
+        self.call("disk-stats", json!({ "node": node }))
+    }
+
+    pub fn signals(&self, since_seq: u64) -> io::Result<Value> {
+        self.call("signals", json!({ "since_seq": since_seq }))
+    }
+
+    pub fn report(&self, data: Value) -> io::Result<Value> {
+        self.call("report", json!({ "data": data }))
+    }
 }
 
 #[cfg(test)]
@@ -238,10 +314,12 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    use serde_json::json;
+
     use super::SimClient;
 
     #[test]
-    fn sim_client_sends_http_requests_and_checks_status() {
+    fn sim_client_sends_typed_json_and_raw_cat_bytes() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control server");
         let addr = listener.local_addr().unwrap();
 
@@ -278,7 +356,7 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
                 } else if expected == 1 {
                     assert!(req.starts_with("POST /sim/cat HTTP/1.1"));
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"found\":true}"
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 9\r\n\r\nraw\x00bytes"
                 } else {
                     "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"ok\":false}"
                 };
@@ -288,9 +366,9 @@ mod tests {
         });
 
         let client = SimClient::new(addr.to_string());
-        assert_eq!(client.stall_disk("db", 20).unwrap(), "{\"ok\":true}");
-        assert_eq!(client.cat("db", "/etc/hostname").unwrap(), "{\"found\":true}");
-        assert!(client.fork_raw("{\"branches\":[\"a\"]}").is_err());
+        assert_eq!(client.stall_disk("db", 20).unwrap(), json!({ "ok": true }));
+        assert_eq!(client.cat("db", "/etc/hostname").unwrap(), b"raw\x00bytes");
+        assert!(client.fork(&[json!("a")], None, None).is_err());
 
         server.join().expect("server thread");
     }

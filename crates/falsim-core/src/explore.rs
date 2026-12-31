@@ -2773,7 +2773,7 @@ fn service_warm_guest_control(
     if !pending_ctl.is_empty() {
         for sig in pending_ctl {
             serviced = true;
-            let (status, payload) = {
+            let resp = {
                 let mut target = WarmGuestControl {
                     cluster,
                     observer,
@@ -2782,13 +2782,12 @@ fn service_warm_guest_control(
                 };
                 crate::guest_control::dispatch_guest_control_on(&mut target, &sig)
             };
-            let body = serde_json::to_vec(&payload)?;
             let release = FaultKind::ControlRelease {
                 name: sig.name,
                 node: Some(sig.node),
-                status,
-                content_type: Some("application/json".into()),
-                body,
+                status: resp.status,
+                content_type: Some(resp.content_type.into()),
+                body: resp.body,
             };
             cluster.apply_fault_now(&release, observer)?;
         }
@@ -13113,7 +13112,7 @@ fn record_failing_lineage(
         Keyframes::Take,
         false,
     )?;
-    session.set_reject_guest_fork(true);
+    session.set_explore_compat(true);
     let mut stopped = false;
     if let Some(sig) = warm_until_signal {
         if !session.warm_until_signal(sig, quiesce_at_ns)? {

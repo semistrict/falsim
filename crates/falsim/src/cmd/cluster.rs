@@ -57,8 +57,6 @@ pub(crate) enum ClusterAction {
     /// Bind source files or directories with Compose volumes or JSON node mounts.
     /// Guest writes to writable mounts stay in the simulation branch.
     Run(ClusterRunArgs),
-    /// Run a guest-driven deterministic test suite (with optional snapshot caching, filtering, JUnit XML, and replay verification).
-    Test(ClusterTestArgs),
     /// Convert a `docker-compose.yml` / `compose.yaml` file into a Falsim JSON cluster spec.
     #[command(name = "from-compose")]
     FromCompose(ClusterFromComposeArgs),
@@ -885,7 +883,6 @@ impl ClusterArgs {
             self.action,
             ClusterAction::Serve(_)
                 | ClusterAction::Run(_)
-                | ClusterAction::Test(_)
                 | ClusterAction::Pull(_)
                 | ClusterAction::Check(_)
                 | ClusterAction::Explore(_)
@@ -912,7 +909,6 @@ pub(crate) fn dispatch(
         ClusterAction::Explore(a) => cmd_explore(home, *a, progress),
         ClusterAction::MergeReports(a) => cmd_merge_reports(a),
         ClusterAction::Run(a) => cmd_run(home, a),
-        ClusterAction::Test(a) => cmd_test(home, a),
         ClusterAction::FromCompose(a) => cmd_from_compose(a),
         ClusterAction::Pull(a) => cmd_pull(home, a),
         ClusterAction::Replay(a) => cmd_replay(home, a),

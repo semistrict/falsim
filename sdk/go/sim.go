@@ -278,8 +278,12 @@ func (c *SimClient) Signals(sinceSeq uint64) (map[string]any, error) {
 	return c.Call("signals", map[string]any{"since_seq": sinceSeq})
 }
 
-func (c *SimClient) Cat(node, path string) (map[string]any, error) {
-	return c.Call("cat", map[string]any{"node": node, "path": path})
+func (c *SimClient) Cat(node, path string) ([]byte, error) {
+	raw, err := json.Marshal(map[string]any{"node": node, "path": path})
+	if err != nil {
+		return nil, err
+	}
+	return c.postJSON("/sim/cat", raw)
 }
 
 func (c *SimClient) Files(node, path string) (map[string]any, error) {
