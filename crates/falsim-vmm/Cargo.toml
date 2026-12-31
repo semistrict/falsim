@@ -18,9 +18,9 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 # Content-addressed page store, opened directly by cluster workers during
 # parallel snapshot capture and restore instead of copying raw pages over IPC.
-falsim-store = { version = "0.5.0", path = "../falsim-store" }
+falsim-store = { version = "0.6.0", path = "../falsim-store" }
 # The machine a run's spec describes, in the types its manifest records.
-falsim-trace = { version = "0.5.0", path = "../falsim-trace" }
+falsim-trace = { version = "0.6.0", path = "../falsim-trace" }
 anyhow = "1"
 bincode = "1"
 blake3 = "1"
