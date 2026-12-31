@@ -9,4 +9,4 @@ else
   [ "$(cat /data/durable.txt)" = HELLO_DURABLE ]
   echo recovered > /tmp/state
 fi
-while true; do /falsim/tools/bin/nc -l -p 7000 -e /bin/sh -c 'cat /tmp/state'; done
+while true; do nc -l -p 7000 -e /bin/sh -c 'cat /tmp/state'; done

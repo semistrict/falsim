@@ -1512,53 +1512,9 @@ impl Default for ForkRunOptions {
     }
 }
 
-/// Outcome of one branch (or nested fork subtree) spawned by `POST /fork`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ForkBranchResult {
-    pub index: usize,
-    pub depth: usize,
-    pub branch: Value,
-    pub verdict: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cluster_id: Option<String>,
-    pub cluster_ns: u64,
-    pub wall_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reports: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub driver_logs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<ForkBranchResult>,
-    #[serde(skip)]
-    pub recorded: bool,
-    #[serde(skip)]
-    pub tx_frames: u64,
-    #[serde(skip)]
-    pub dropped_frames: u64,
-}
-
-/// Aggregated report returned by [`run_fork_tree`] / gRPC `RunForkTree`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ForkRunReport {
-    pub verdict: String,
-    pub cache_hit: bool,
-    pub total_leaves: usize,
-    pub passed_leaves: usize,
-    pub failed_leaves: usize,
-    pub wall_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_cluster_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reports: Vec<Value>,
-    #[serde(default)]
-    pub branches: Vec<ForkBranchResult>,
-    #[serde(skip)]
-    pub root_run: Option<crate::cluster::ClusterRun>,
-}
+pub use falsim_trace::cluster::ForkBranchResult;
+/// The server retains the local root recording alongside the wire report.
+pub type ForkRunReport = falsim_trace::cluster::ForkRunReport<crate::cluster::ClusterRun>;
 
 #[derive(Clone, Debug, Deserialize)]
 struct GuestForkRequest {

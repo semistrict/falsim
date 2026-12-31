@@ -23,7 +23,11 @@ FULL_CARGO_ARGS = [
     "falsim-vmm",
     "-p",
     "falsim-core",
+    "-p",
+    "falsim-test",
     "--lib",
+    "--test",
+    "rust_suite",
     "--test",
     "explore",
     "--test",
@@ -46,6 +50,10 @@ SDK_ONLY_CARGO_ARGS = [
     "--message-format=json-render-diagnostics",
     "-p",
     "falsim",
+    "-p",
+    "falsim-test",
+    "--test",
+    "rust_suite",
     "--test",
     "explore",
 ]
@@ -54,6 +62,7 @@ SDK_ONLY_CARGO_ARGS = [
 FULL_TARGETS = {
     "falsim": (False, "bin", "falsim"),
     "explore": (True, "test", "explore"),
+    "rust_suite": (True, "test", "rust_suite"),
     "standalone_virtio": (True, "test", "standalone_virtio"),
     "coverage": (True, "test", "coverage"),
     "go_gc": (True, "test", "go_gc"),
@@ -66,6 +75,7 @@ FULL_TARGETS = {
 SDK_ONLY_TARGETS = {
     "falsim": (False, "bin", "falsim"),
     "explore": (True, "test", "explore"),
+    "rust_suite": (True, "test", "rust_suite"),
 }
 
 # Maps tarball name -> list of (logical name, archive member path)
@@ -82,6 +92,7 @@ FULL_BUNDLES = {
     "vm-bins-sdk.tar": [
         ("falsim", "target/debug/falsim"),
         ("explore", ".ci-bins/explore"),
+        ("rust_suite", ".ci-bins/rust_suite"),
     ],
     "vm-bins-nested-kvm-x86.tar": [
         ("nested_kvm_x86", ".ci-bins/nested_kvm_x86"),
@@ -164,7 +175,7 @@ def main():
     ap.add_argument(
         "--sdk-only",
         action="store_true",
-        help="build and pack only the falsim CLI and explore test binary",
+        help="build and pack only the falsim CLI and SDK test binaries",
     )
     args = ap.parse_args()
 

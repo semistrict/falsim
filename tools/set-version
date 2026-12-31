@@ -83,17 +83,14 @@ def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool =
         crate_toml.write_text(new_text, encoding="utf-8")
 
     if run_cargo:
-        subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=root, check=True)
-        subprocess.run(
-            ["cargo", "update", "--workspace", "--quiet"],
-            cwd=root / "crates" / "falsim-init",
-            check=True,
-        )
-        subprocess.run(
-            ["cargo", "update", "--workspace", "--quiet"],
-            cwd=root / "crates" / "falsim-swcount",
-            check=True,
-        )
+        for workspace in (
+            root,
+            root / "crates" / "falsim-init",
+            root / "crates" / "falsim-swcount",
+            root / "examples" / "control-http-rust",
+            root / "examples" / "ebpf-direct-io-rust",
+        ):
+            subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=workspace, check=True)
 
 
 def main(argv: list[str] | None = None) -> None:

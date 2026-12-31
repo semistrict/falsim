@@ -1,0 +1,32 @@
+name: ping-pong-sdk
+
+x-falsim:
+  mem_mib: 128
+  stop_when: driver
+  max_virtual_ms: 20000
+  network: { latency_ms: 2, jitter_us: 200 }
+
+x-common: &common
+  image: busybox:1.37.0
+  volumes:
+    - ./guest:/build:ro
+
+services:
+  node1:
+    <<: *common
+    command: ["/bin/sh", "/build/server.sh", "node1"]
+    x-falsim: { ip: 10.0.0.1, role: service }
+
+  node2:
+    <<: *common
+    command: ["/bin/sh", "/build/server.sh", "node2"]
+    x-falsim:
+      ip: 10.0.0.2
+      role: service
+      clock_skew_ms: 25
+      clock_drift_ppm: 500
+
+  client:
+    <<: *common
+    command: ["/bin/sh", "/build/client.sh"]
+    x-falsim: { ip: 10.0.0.10, role: driver }

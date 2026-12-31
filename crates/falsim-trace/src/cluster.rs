@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ebpf::EbpfSpec;
 use crate::machine::{ClockSource, CpuModel};
@@ -29,6 +30,54 @@ pub const CLUSTER_KEYFRAME_EXT: &str = "ckf";
 
 /// Version of the cluster manifest format.
 pub const CLUSTER_MANIFEST_VERSION: u32 = 1;
+
+/// Outcome of one branch (or nested fork subtree) spawned by `POST /fork`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForkBranchResult {
+    pub index: usize,
+    pub depth: usize,
+    pub branch: Value,
+    pub verdict: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+    pub cluster_ns: u64,
+    pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driver_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ForkBranchResult>,
+    #[serde(skip)]
+    pub recorded: bool,
+    #[serde(skip)]
+    pub tx_frames: u64,
+    #[serde(skip)]
+    pub dropped_frames: u64,
+}
+
+/// Aggregated report returned by `run_fork_tree` / gRPC `RunForkTree`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForkRunReport<R = ()> {
+    pub verdict: String,
+    pub cache_hit: bool,
+    pub total_leaves: usize,
+    pub passed_leaves: usize,
+    pub failed_leaves: usize,
+    pub wall_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_cluster_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Value>,
+    #[serde(default)]
+    pub branches: Vec<ForkBranchResult>,
+    #[serde(skip)]
+    pub root_run: Option<R>,
+}
 
 /// User-facing declarative cluster specification (loaded from `.toml` or `.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,7 +456,7 @@ pub struct ClusterManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_at_step: Option<u64>,
     pub slice_ns: u64,
-    pub network_json: serde_json::Value,
+    pub network_json: Value,
     pub nodes: Vec<ClusterNodeManifest>,
     pub parent: Option<ClusterParent>,
     pub outcome: Option<ClusterRunOutcome>,

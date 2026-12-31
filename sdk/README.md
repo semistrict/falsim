@@ -34,8 +34,8 @@ retry after shutdown, a fallback that should never trigger.
 
 `test_begin(name)` and `test_end(name, result)` mark a test's boundaries
 and result. A test that passed in schedule 0 and fails, or never
-finishes, in another run violates the `sdk` property. The pytest plugin
-and the JUnit 5 extension make these calls for you.
+finishes, in another run violates the `sdk` property. The pytest plugin, the Rust
+test attribute and the JUnit 5 extension make these calls for you.
 
 `point()` is a schedule point. Falsim switches threads only where the
 guest makes an exit, such as a system call it reports, so two threads that
@@ -391,6 +391,197 @@ falsim-sdk 1 test-end pass|fail|skip <name>
 
 A message and a test's name are the rest of the line. The device keeps a
 write of up to 4096 bytes as one line.
+
+## Rust tests with Cargo and nextest
+
+Add the test runner to the crate that owns your tests.
+
+```toml
+[dev-dependencies]
+falsim-test = { git = "https://github.com/semistrict/falsim" }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+```
+
+Put a test like this in `tests/bank.rs`. Both runners discover it as one
+ordinary Rust test. Listing, filtering and `#[ignore]` work before any VM
+starts. Each selected case gets its own `falsim serve` process,
+including on a nextest retry.
+
+```rust
+use falsim_test::{Replay, Result, Suite, sim};
+
+#[falsim_test::test(Suite::default().verify_replay(Replay::Every))]
+async fn independent_deposits() -> Result<()> {
+    let mut balance = 100;
+    let totals = sim::fork_map_async(&[10, 20], async |deposit| {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        balance += deposit;
+        balance
+    }).await?;
+    assert_eq!(totals, [110, 120]);
+    assert_eq!(balance, 100);
+    Ok(())
+}
+```
+
+```sh
+cargo test --test bank independent_deposits
+cargo nextest list --test bank
+cargo nextest run --test bank -E 'test(=independent_deposits)'
+```
+
+Use `#[falsim_test::test]` for the default single driver. The body can be a
+zero-argument `fn` or `async fn` returning `()` or `Result`. Async bodies run
+on a current-thread Tokio runtime in the guest. Use only the Falsim attribute
+on guest functions. For a host-side `#[tokio::test]`, use `Suite::run_async`.
+Assertions, panics and returned errors
+reach the host harness. The SDK also marks the case in the recording.
+For a test already running in a guest, wrap its body with
+`falsim_sdk::guest_test(name, body)` and return the resulting `ExitCode`.
+
+On Linux, the runner uses `ldd` and mounts the current test binary and its
+shared libraries read-only through VirtioFS. Use a matching Falsim CLI,
+kernel and initrd with source mounts. Set `FALSIM_BIN` to select a CLI
+outside `PATH`. On Apple Silicon, build the same test target for
+`aarch64-unknown-linux-musl` with `cargo test --no-run` and set
+`FALSIM_TEST_BINARY` to the resulting static Linux test executable. The
+override selects one binary, so run just its test target.
+
+### Cluster tests and replay
+
+Pass `Suite::from_path("compose.yaml")` or a JSON cluster file to the
+attribute to run alongside your services. The Rust test adds the
+`falsim-test` driver and the cluster stops when it finishes. Use
+`sim::meta()` for peer addresses, `sim::call(op, payload)` for guest control,
+and `sim::report(value)` to attach JSON to the recording. The blocking
+`sim::fork` and `sim::fork_map` return JSON-serializable results to the parent.
+A batch accepts 1 to 256 inputs. Each encoded result must fit in 48,000 bytes.
+The encoded request path and JSON body together must fit in 65,024 bytes.
+The runner reserves the rest of the switch's 64 KiB buffer for HTTP headers.
+
+Use `sim::signal(name, payload)` to send a named JSON event.
+For Tokio use `meta_async`, `signal_async`, `call_async`, `report_async`, `branches_async`,
+`fork_async` and `fork_map_async` in the same module. Control requests use
+async HTTP on Tokio. Async callbacks run on the calling task and can
+borrow local variables across awaits. Each copy gets its own runtime state.
+
+For separate recordings use `sim::branches(&values)`. Each copy continues
+with its own `branch`, `index`, `total` and `depth`. A failed leaf fails
+the case. Set `FALSIM_VERIFY_REPLAY=every` or use
+`verify_replay(Replay::Every)` to replay the root or every leaf and compare
+machine state. This includes failed leaves. The runner reports replay errors
+alongside the original workload failure. `Replay::Every` requires recorded
+keyframes and rejects `FALSIM_KEYFRAMES=0`. `Replay::Trace` compares the trace alone.
+
+If the workload already has a driver, check its report in a host test.
+`Suite::new(spec)` takes a typed `ClusterSpecFile`. In a Tokio test,
+use `run_async().await`. It returns an error if any branch fails.
+For a single run with an expected failure, `record_async().await` returns
+the recording's manifest with its verdict, node outcomes and probe counts.
+It checks replay even for a failed verdict and rejects branch trees.
+
+```rust
+#[tokio::test]
+async fn transfers() -> falsim_test::Result<()> {
+    let report = falsim_test::Suite::from_path("compose.yaml")
+        .seed(42)
+        .max_workers(2)
+        .cache_key("fixtures-v1")
+        .run_async().await?;
+    assert_eq!(report.passed_leaves, 5);
+    Ok(())
+}
+```
+
+Paths start at the Cargo package directory. File workloads run from the
+spec directory, so relative binds and the project-local `.falsim` store
+live there. The runner scopes recordings by source file and case name.
+`cache_key` opts into reusing the first branch-list snapshot. The key
+includes the resolved configuration, virtual timeout and maximum fork
+depth. The server checks mounted inputs.
+Change the salt when replacing external inputs such as an image tag,
+build directory, kernel or CLI. Set `FALSIM_NO_SNAPSHOT_CACHE=1` for a cold run.
+
+Run the [HTTP partition example](../examples/control-http-rust/README.md)
+to exercise two real services. The [integration tests](../crates/falsim-test/tests/rust_suite.rs)
+also cover async callbacks and failure handling.
+
+### Rust eBPF hooks
+
+Define an Aya module beside your test. The attribute gives the host a
+function with the module's name. Pass its result to `node_ebpf`.
+
+```rust
+#[falsim_test::ebpf]
+mod syncs {
+    use aya_ebpf::{macros::fentry, programs::FEntryContext};
+
+    #[fentry(function = "ext4_sync_file")]
+    pub fn track_sync(_: FEntryContext) -> u32 {
+        falsim_ebpf::probe(c"ext4_sync");
+        0
+    }
+}
+
+#[tokio::test]
+async fn writes_are_synced() -> falsim_test::Result<()> {
+    let run = falsim_test::Suite::from_path("compose.yaml")
+        .node_ebpf("storage", syncs())
+        .record_async().await?;
+    assert!(run.verdict.passed());
+    assert!(run.probes.contains_key("ext4_sync"));
+    Ok(())
+}
+```
+
+The [direct-I/O example](../examples/ebpf-direct-io-rust/README.md) covers
+toolchain setup and both passing and failing runs. The host test only
+needs the usual `falsim-test` and Tokio dependencies. The macro builds
+the self-contained module with `core`, `aya_ebpf` and
+[`falsim_ebpf`](rust-ebpf/src/lib.rs) for the guest kernel and embeds the
+result in the host test. Use `FALSIM_BPF_TOOLCHAIN` to select a different
+rustup toolchain with `rust-src` and a compatible `bpf-linker` on `PATH`.
+Tests without the attribute need no BPF tools. If you already have a
+compiled ELF, you can still pass `EbpfSpec::Object` directly.
+
+Give every hook an explicit target. The macro checks the linked program
+sections and rejects unsupported hooks, including sleepable probes. Keep
+constants in the module. Environment and file macros such as `env!`,
+`option_env!` and `include_bytes!` would hide inputs from the host Cargo
+build, so the inline compiler rejects them.
+
+Inside a hook, `probe` counts hits, `probe_max` tracks a high-water mark
+for exploration and `state_set` and `state_clear` share state slots with
+userspace. Use `always` or `fail` to record an assertion failure at the
+event that broke the invariant. These calls execute in the simulated
+kernel. The host test can await the recording and inspect its verdict.
+
+The [Rust eBPF types](../crates/falsim-trace/src/ebpf.rs) describe the
+same hooks as the TypeScript and Python builders. Add a program to
+`spec.ebpf` for every node, or to one node's `ebpf` list before passing the
+spec to `Suite::new`. For example, this hook records a probe on each entry
+to the guest kernel's `ext4_sync_file` function.
+
+```rust
+use falsim_test::ebpf::{EbpfAttach, EbpfHook, EbpfProgram, EbpfSpec, EbpfStmt};
+
+fn trace_syncs(spec: &mut falsim_test::ClusterSpecFile) {
+    spec.ebpf.push(EbpfSpec::Program(EbpfProgram {
+        hooks: vec![EbpfHook {
+            attach: EbpfAttach::Fentry { func: "ext4_sync_file".into() },
+            filter: None,
+            ops: vec![EbpfStmt::Probe { name: "ext4_sync".into() }],
+        }],
+        ..Default::default()
+    }));
+}
+```
+
+The host compiles the program to a BPF ELF object. Falsim records the
+compiled bytes for replay and supplies them to the guest during boot.
+`falsim-init` uses the kernel's BTF type information to attach the hooks
+before the workload starts. Use `EbpfStmt::Fail` to fail a branch when a
+kernel event violates an invariant.
 
 ## TypeScript SDK and Declarative Workloads
 

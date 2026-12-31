@@ -1,0 +1,22 @@
+[package]
+name = "falsim-test-macros"
+description = "Test attributes for falsim-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = "1"
+object = { version = "0.39", default-features = false, features = ["read_core", "elf", "std"] }
+prettyplease = "0.2"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

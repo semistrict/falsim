@@ -6,10 +6,12 @@ members = [
     "crates/falsim",
     "crates/falsim-core",
     "crates/falsim-store",
+    "crates/falsim-test",
+    "crates/falsim-test-macros",
     "crates/falsim-trace",
     "crates/falsim-vmm",
 ]
-exclude = ["crates/falsim-init", "crates/falsim-swcount"]
+exclude = ["crates/falsim-init", "crates/falsim-swcount", "sdk/rust"]
 
 [workspace.package]
 version = "0.4.0"

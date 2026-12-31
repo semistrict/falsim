@@ -1,4 +1,4 @@
-"""Guest storage worker for the declarative eBPF O_DIRECT example.
+"""Guest storage worker for the TypeScript and Rust eBPF O_DIRECT examples.
 
 Writes aligned 4 KiB blocks to ``/data/store.bin`` on an ext4 VirtIO-blk disk
 using ``O_DIRECT`` so writes bypass the Linux page cache:
@@ -8,9 +8,9 @@ using ``O_DIRECT`` so writes bypass the Linux page cache:
   searches branches until one trips the buffered fallback.
 - ``fix``: every open uses ``O_DIRECT`` (zero buffered writes).
 
-Notice there is zero eBPF C code, zero clang, and zero guest BPF loader here:
-Falsim compiles the declarative eBPF script in ``index.ts`` on the host and
-attaches it in ``falsim-init`` before this script even starts.
+The TypeScript example defines declarative hooks. The Rust example supplies
+compiled Aya hooks. In both cases falsim-init attaches them before this worker
+starts.
 """
 
 from __future__ import annotations
@@ -20,8 +20,7 @@ import os
 import sys
 import time
 
-sys.path.insert(0, "/build")
-import cov  # noqa: E402 -- staged in /build by index.ts
+from falsim.guest import buggify, state_tag
 
 BLOCK_SIZE = 4096
 STORE_PATH = "/data/store.bin"
@@ -66,7 +65,7 @@ def main() -> int:
             if mode == "bug":
                 use_direct = r != 3
             elif mode == "buggify":
-                use_direct = not cov.buggify("buffered_fallback", 0.35)
+                use_direct = not buggify("buffered_fallback", 0.35)
             else:
                 use_direct = True
 
@@ -74,8 +73,8 @@ def main() -> int:
             buf.seek(0)
             buf.write(bytes([fill_byte]) * BLOCK_SIZE)
 
-            # Userspace semantic state slot 0 pairs with kernel eBPF slot 24.
-            cov.state_tag(0, r)
+            # The TypeScript guard pairs this with kernel eBPF slot 24.
+            state_tag(0, r)
             write_block(STORE_PATH, (r - 1) * BLOCK_SIZE, buf, use_direct)
             time.sleep(0.005)
     finally:

@@ -5,16 +5,19 @@ invariant detection inside `defineWorkload`, detecting a kernel-internal
 `O_DIRECT` violation during `falsim explore` with **zero C eBPF code, zero
 `clang`/LLVM, zero `libbpf`, and zero guest loader boilerplate**.
 
+The [Rust version](../ebpf-direct-io-rust/README.md) runs this same worker
+with Aya hooks and checks both verdicts from Tokio tests.
+
 ## What it tests
 
-A small Python storage worker ([`storage.py`](storage.py)) writes page-aligned
+A small Python storage worker ([`storage.py`](guest/storage.py)) writes page-aligned
 4 KiB blocks to `/data/store.bin` on an ext4 VirtIO-blk disk using `O_DIRECT`
 so writes bypass the Linux page cache:
 
 - **`bug` mode**: round 3 omits `O_DIRECT` and writes through the Linux page
   cache. Userspace `os.pwrite()` and `os.fsync()` both succeed, so userspace
   assertions miss it.
-- **`buggify` mode**: uses `cov.buggify("buffered_fallback", 0.35)` so guided
+- **`buggify` mode**: uses `buggify("buffered_fallback", 0.35)` so guided
   exploration searches branches until one trips the fallback.
 - **`fix` mode**: every open uses `O_DIRECT`; zero buffered writes occur.
 
@@ -51,7 +54,7 @@ npx falsim explore examples/ebpf-direct-io/index.ts --case buggify --branches 16
 # Verify the fixed service passes with zero buffered writes:
 npx falsim explore examples/ebpf-direct-io/index.ts --case fix --branches 4
 
-# Or export a self-contained cluster spec JSON to run with the Rust CLI:
+# Or export a cluster spec with host mount paths to run with the Rust CLI:
 npx falsim run examples/ebpf-direct-io/index.ts --case bug --write-spec /tmp/ebpf_direct_io.json
 falsim explore /tmp/ebpf_direct_io.json \
     --mode guided --warm-until-signal setup_complete \

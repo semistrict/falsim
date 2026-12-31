@@ -1,0 +1,13 @@
+name: control-http-rust
+services:
+  east:
+    image: busybox:1.37.0
+    command: ["httpd", "-f", "-p", "8080", "-h", "/www"]
+    volumes:
+      - ./east:/www:ro
+
+  west:
+    image: busybox:1.37.0
+    command: ["httpd", "-f", "-p", "8080", "-h", "/www"]
+    volumes:
+      - ./west:/www:ro

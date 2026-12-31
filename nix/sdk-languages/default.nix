@@ -15,19 +15,16 @@ let
     $CC -Wall -Werror -I${sdk}/c ${./demo.c} -o $out/bin/demo-c
   '';
 
-  rust =
-    pkgs.runCommand "sdk-languages-rust"
-      {
-        nativeBuildInputs = [
-          pkgs.rustc
-          pkgs.stdenv.cc
-        ];
-      }
-      ''
-        mkdir -p $out/bin
-        rustc --edition 2021 --crate-type rlib --crate-name falsim_sdk ${sdk}/rust/src/lib.rs -o libfalsim_sdk.rlib
-        rustc --edition 2021 ${./demo.rs} --extern falsim_sdk=libfalsim_sdk.rlib -o $out/bin/demo-rust
-      '';
+  rust = pkgs.rustPlatform.buildRustPackage {
+    pname = "sdk-languages-rust";
+    version = "0.1.0";
+    src = ../../sdk/rust;
+    cargoLock.lockFile = ../../sdk/rust/Cargo.lock;
+    postPatch = ''
+      mkdir -p src/bin
+      cp ${./demo.rs} src/bin/demo-rust.rs
+    '';
+  };
 
   go =
     pkgs.runCommand "sdk-languages-go"
