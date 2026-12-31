@@ -53,7 +53,7 @@ export const Route = createFileRoute("/studio")({
   validateSearch: (search: Record<string, unknown>): { specPath?: string } => ({
     specPath: typeof search.specPath === "string" ? search.specPath : undefined,
   }),
-  component: SpecsAndOciStudioPage,
+  component: ClusterSetupPage,
 });
 
 const EMPTY_SPEC: ClusterSpecFile = {
@@ -160,7 +160,7 @@ function JsonCommandInput({
   );
 }
 
-function SpecsAndOciStudioPage() {
+function ClusterSetupPage() {
   const navigate = useNavigate();
   const search = useSearch({ from: "/studio" });
   const [specs, setSpecs] = React.useState<WorkspaceSpecEntry[]>([]);
@@ -552,7 +552,7 @@ function SpecsAndOciStudioPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h1 className="text-xl font-bold tracking-tight">Specs, Compose &amp; OCI Images</h1>
+          <h1 className="text-xl font-bold tracking-tight">Cluster setup</h1>
           <p className="mt-1 font-mono text-xs text-muted-foreground">
             Author deterministic cluster specs, convert Docker Compose files, pull OCI images, or launch runs right away.
           </p>

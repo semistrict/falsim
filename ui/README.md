@@ -6,7 +6,7 @@ Build a cluster and run it, step a live one, start and follow explorations, and 
 | Page | What it is for |
 |---|---|
 | Host (`/`) | Whether this machine can record, what is on disk, cached images |
-| Studio (`/studio`) | Write a cluster spec, import a Compose file, run it once |
+| Cluster setup (`/studio`) | Write a cluster spec, import a Compose file, run it once |
 | Live (`/live`) | Advance a running cluster, open consoles, inject faults, rewind |
 | Explore (`/explore`) | Start explorations and follow them, including ones started from the CLI |
 | Forensics (`/forensics`) | Logs, packets, processes, files, replay and comparison of recorded runs |

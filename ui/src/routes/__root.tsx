@@ -52,7 +52,7 @@ const NAV_ITEMS = [
   },
   {
     to: "/studio",
-    label: "Studio",
+    label: "Cluster setup",
     desc: "JSON, Compose, Pull",
     icon: Layers,
     exact: false,

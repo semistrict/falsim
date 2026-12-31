@@ -75,8 +75,8 @@ export function CommandPalette({
     {
       id: "nav-studio",
       group: "Navigate",
-      title: "Specs, Compose & OCI",
-      subtitle: "Author cluster JSON, import Docker Compose, pull OCI images",
+      title: "Cluster setup",
+      subtitle: "Write cluster specs in JSON, import Docker Compose, pull OCI images",
       icon: Layers,
       onSelect: () => go("/studio"),
     },
