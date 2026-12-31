@@ -4243,7 +4243,7 @@ impl ClusterSession {
         let wall_ms = self.started.elapsed().as_millis() as u64;
 
         // Fold all recorded interactive faults & barriers into network_json so
-        // `falsim cluster replay` reproduces the exact session standalone.
+        // `falsim replay` reproduces the exact session standalone.
         let mut net_cfg: NetSwitchConfig =
             serde_json::from_value(self.prepared.manifest.network_json.clone())?;
         net_cfg.faults.extend(self.recorded_faults.clone());
@@ -4447,7 +4447,7 @@ impl ClusterSession {
         };
         self.finished = true;
 
-        // If launched by `falsim cluster check -- <script>`, report the
+        // If launched by `falsim check -- <script>`, report the
         // recorded run ID and verdict back to the check coordinator.
         if !self.suppress_result_file
             && let Ok(result_file) = std::env::var("FALSIM_RESULT_FILE")

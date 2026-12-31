@@ -49,7 +49,6 @@ export interface ForensicsCliContext {
   clusterId: string;
   tab: string;
   node: string;
-  logStream: string;
   logStep: string;
   netNode: string;
   netFaultsOnly: boolean;
@@ -73,17 +72,15 @@ export function buildForensicsCliCommand(ctx: ForensicsCliContext): string {
   const id = ctx.clusterId;
   switch (ctx.tab) {
     case "logs": {
-      const parts = ["falsim", "cluster", "logs", id, "--node", ctx.node];
-      if (ctx.logStream && ctx.logStream !== "output") {
-        parts.push("--stream", ctx.logStream);
-      }
+      const parts = ["falsim", "log", id];
+      if (ctx.node) parts.push("--node", ctx.node);
       if (ctx.logStep.trim()) {
         parts.push("--step", ctx.logStep.trim());
       }
       return parts.join(" ");
     }
     case "net": {
-      const parts = ["falsim", "cluster", "net", id];
+      const parts = ["falsim", "net", id];
       if (ctx.netNode && ctx.netNode !== "all") parts.push("--node", ctx.netNode);
       if (ctx.netFaultsOnly) parts.push("--faults");
       if (ctx.netDropsOnly) parts.push("--drops");
@@ -92,7 +89,7 @@ export function buildForensicsCliCommand(ctx: ForensicsCliContext): string {
       return parts.join(" ");
     }
     case "pcap": {
-      const parts = ["falsim", "cluster", "pcap", id, "-o", `${id.slice(0, 12)}.pcap`];
+      const parts = ["falsim", "pcap", id, "-o", `${id.slice(0, 12)}.pcap`];
       if (ctx.pcapNode && ctx.pcapNode !== "all") parts.push("--node", ctx.pcapNode);
       if (ctx.pcapFromMs.trim()) parts.push("--from-ms", ctx.pcapFromMs.trim());
       if (ctx.pcapToMs.trim()) parts.push("--to-ms", ctx.pcapToMs.trim());
@@ -105,19 +102,21 @@ export function buildForensicsCliCommand(ctx: ForensicsCliContext): string {
       return parts.join(" ");
     }
     case "fs": {
-      if (ctx.catPath.trim()) {
-        const parts = ["falsim", "cat", id, "--node", ctx.node, ctx.catPath.trim()];
-        if (ctx.fsStep.trim()) parts.push("--step", ctx.fsStep.trim());
-        return parts.join(" ");
-      }
-      const parts = ["falsim", "files", id, "--node", ctx.node, ctx.fsPath.trim() || "/"];
-      if (ctx.fsStep.trim()) parts.push("--step", ctx.fsStep.trim());
-      return parts.join(" ");
+      const file = ctx.catPath.trim();
+      const step = ctx.fsStep.trim() || "<step>";
+      return [
+        "falsim",
+        file ? "cat" : "files",
+        id,
+        step,
+        file || ctx.fsPath.trim() || "/",
+        "--node",
+        ctx.node,
+      ].join(" ");
     }
     case "inspect": {
       const parts = [
         "falsim",
-        "cluster",
         "inspect",
         id,
         "--at-ms",
@@ -128,7 +127,7 @@ export function buildForensicsCliCommand(ctx: ForensicsCliContext): string {
       return parts.join(" ");
     }
     default:
-      return `falsim cluster show ${id}`;
+      return `falsim show ${id}`;
   }
 }
 
@@ -155,7 +154,7 @@ export function buildAgentHandoffMarkdown(
   lines.push("");
   lines.push("## Focused CLI Commands");
   lines.push(`- Current view (\`${ctx.tab}\`): \`${buildForensicsCliCommand(ctx)}\``);
-  lines.push(`- Replay check: \`falsim cluster replay ${manifest.id} --machine every\``);
-  lines.push(`- Cluster summary: \`falsim cluster show ${manifest.id}\``);
+  lines.push(`- Replay check: \`falsim replay ${manifest.id} --machine every\``);
+  lines.push(`- Cluster summary: \`falsim show ${manifest.id}\``);
   return lines.join("\n");
 }

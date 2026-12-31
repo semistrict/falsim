@@ -1,6 +1,4 @@
-//! The `falsim cluster` subcommands: interactive gRPC control server (`serve`),
-//! parallel script/nemesis exploration & bisection (`check`), standalone
-//! replay, forking, listing, showing, and network inspection.
+//! Spec execution, script checks, exploration and recorded run operations.
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -27,77 +25,12 @@ use falsim_core::{Guest, Home, Keyframes};
 use falsim_trace::cluster::ClusterVerdict;
 use falsim_vmm::disk::DiskFaultConfig;
 use falsim_vmm::net::NetEvent;
-use falsim_vmm::{ClockSource, CpuModel};
 
+use super::record::{CheckArgs, ClockArg, CpuArg, MachineArgs, SwcountArg, resolve_clock, resolve_cpu};
 use crate::cmd::ui;
 use crate::cmd::view::MachineArg;
 use crate::color;
 use crate::exit;
-
-/// Top-level `falsim cluster` command.
-#[derive(clap::Args)]
-pub(crate) struct ClusterArgs {
-    #[command(subcommand)]
-    pub(crate) action: ClusterAction,
-}
-
-#[derive(clap::Subcommand)]
-pub(crate) enum ClusterAction {
-    /// Start the interactive gRPC cluster controller (Unix socket or TCP).
-    Serve(ClusterServeArgs),
-    /// Explore schedules, seeds, and nemesis faults by running a test script in parallel.
-    Check(ClusterCheckArgs),
-    /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
-    Explore(Box<ClusterExploreArgs>),
-    /// Merge sharded `cluster explore` reports (and optional coverage digests / reproducers) into one authoritative report.
-    #[command(name = "merge-reports")]
-    MergeReports(ClusterMergeReportsArgs),
-    /// Boot and run a cluster from a JSON spec or Docker Compose YAML file.
-    ///
-    /// Bind source files or directories with Compose volumes or JSON node mounts.
-    /// Guest writes to writable mounts stay in the simulation branch.
-    Run(ClusterRunArgs),
-    /// Convert a `docker-compose.yml` / `compose.yaml` file into a Falsim JSON cluster spec.
-    #[command(name = "from-compose")]
-    FromCompose(ClusterFromComposeArgs),
-    /// Pre-pull and cache OCI/Docker images referenced by a cluster spec or Compose file into `$FALSIM_HOME/blobs/sha256/`.
-    Pull(ClusterPullArgs),
-    /// Replay a recorded cluster run standalone and verify every node and network event matches.
-    Replay(ClusterReplayArgs),
-    /// Replay an exported standalone reproducer JSON artifact (from `explore --repro-out` or `--minimize-out`).
-    #[command(name = "replay-repro")]
-    ReplayRepro(ClusterReplayReproArgs),
-    /// Delta-debug an exported reproducer JSON artifact post-hoc across a warm worker pool.
-    Minimize(ClusterMinimizeArgs),
-    /// Fork a recorded cluster run from a virtual timestamp under another schedule or seed.
-    Fork(ClusterForkArgs),
-    /// List recorded cluster runs.
-    Ls(ClusterLsArgs),
-    /// Show details, node outcomes, and network summary of a cluster run.
-    Show(ClusterShowArgs),
-    /// Show the deterministic network packet & fault timeline of a cluster run.
-    Net(ClusterNetArgs),
-    /// Show captured stdout/stderr logs for a node in a recorded cluster run.
-    Logs(ClusterLogsArgs),
-    /// Reconstruct a full Ethernet `.pcap` capture (for Wireshark/tshark) by replaying a cluster run.
-    Pcap(ClusterPcapArgs),
-    /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, `.bmp`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
-    Video(ClusterVideoArgs),
-    /// Build a low-res, deduplicated WebP scrub frame strip for instant desktop scrubbing.
-    Frames(ClusterFramesArgs),
-    /// Open a read-only in-memory fork of a recorded cluster at a virtual timestamp and forward host TCP ports to guest services (CDP/Playwright, SSH, PostgreSQL, HTTP, etc.).
-    Inspect(ClusterInspectArgs),
-    /// Remove recorded cluster runs.
-    Remove(ClusterRemoveArgs),
-    /// Prune recorded cluster runs by age, count, name, verdict, or validation status.
-    Prune(ClusterPruneArgs),
-    /// Internal per-node HVF worker process (spawned automatically on macOS).
-    #[command(name = "_worker", hide = true)]
-    Worker,
-    /// Internal warm-cluster stdio worker process used by `ExplorePool`.
-    #[command(name = "_explore-worker", hide = true)]
-    ExploreWorker,
-}
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterServeArgs {
@@ -113,7 +46,7 @@ pub(crate) struct ClusterServeArgs {
     /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
     #[arg(long, value_enum)]
     pub(crate) cpu: Option<CpuArg>,
-    /// Virtual clock source (`exits` or `branches`).
+    /// Virtual clock source (`auto`, `exits` or `branches`).
     #[arg(long, value_enum)]
     pub(crate) clock: Option<ClockArg>,
     /// ARM64 software branch counting (`auto`, `on`, or `off`).
@@ -122,100 +55,27 @@ pub(crate) struct ClusterServeArgs {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct ClusterCommonArgs {
-    /// Cluster RNG seed (each node derives its own deterministic seed from this).
-    #[arg(long, default_value_t = 0)]
-    pub(crate) seed: u64,
-    /// Schedule & fault perturbation seed (0 = unperturbed).
-    #[arg(long, default_value_t = 0)]
-    pub(crate) schedule: u64,
-    /// Boot wall clock in seconds since Unix epoch.
-    #[arg(long)]
-    pub(crate) epoch: Option<u64>,
-    /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
-    #[arg(long, value_enum)]
-    pub(crate) cpu: Option<CpuArg>,
-    /// Virtual clock source (`exits` or `branches`).
-    #[arg(long, value_enum)]
-    pub(crate) clock: Option<ClockArg>,
-    /// ARM64 software branch counting (`auto`, `on`, or `off`).
-    #[arg(long, value_enum, env = "FALSIM_SWCOUNT")]
-    pub(crate) swcount: Option<SwcountArg>,
-    /// Override per-node RAM in MiB.
-    #[arg(long)]
-    pub(crate) mem: Option<u64>,
-    /// Override virtual core count reported to each node.
-    #[arg(long)]
-    pub(crate) cores: Option<u32>,
-    /// Override maximum cluster virtual time in milliseconds.
-    #[arg(long)]
+#[group(conflicts_with_all = super::record::JOB_OPTIONS)]
+pub(crate) struct SpecOptions {
+    /// Override the maximum virtual time in milliseconds.
+    #[arg(long, requires = "spec")]
     pub(crate) max_virtual_ms: Option<u64>,
-    /// Enable schedule-driven nemesis (random partitions, heals, node crashes & restarts).
-    #[arg(long)]
+    /// Enable schedule-driven partitions, heals, crashes and restarts.
+    #[arg(long, requires = "spec")]
     pub(crate) nemesis: bool,
-    /// Turn BUGGIFY on: guests' BUGGIFY sites fire, drawn from the seed.
-    #[arg(long)]
+    /// Enable BUGGIFY sites in the guest.
+    #[arg(long, requires = "spec")]
     pub(crate) buggify: bool,
-    /// Host wall-clock timeout in seconds.
-    #[arg(long)]
-    pub(crate) timeout: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-pub(crate) enum CpuArg {
-    V3,
-    V3Compat,
-    Host,
-}
-
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-pub(crate) enum ClockArg {
-    Exits,
-    Branches,
-}
-
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-pub(crate) enum SwcountArg {
-    Auto,
-    On,
-    Off,
-}
-
-impl From<SwcountArg> for falsim_core::pmu::SwcountMode {
-    fn from(arg: SwcountArg) -> Self {
-        match arg {
-            SwcountArg::Auto => Self::Auto,
-            SwcountArg::On => Self::On,
-            SwcountArg::Off => Self::Off,
-        }
-    }
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ClusterRunArgs {
-    /// Path to a JSON cluster spec or Docker Compose YAML file (`.json`, `.yml`, `.yaml`).
-    pub(crate) spec: PathBuf,
-    /// Skip taking cluster keyframes (faster, disables mid-run seeking).
-    #[arg(long)]
-    pub(crate) no_keyframes: bool,
-    /// Suppress live node stdout/stderr echo.
-    #[arg(long, short)]
-    pub(crate) quiet: bool,
-    /// Print the cluster manifest (or fork report) as JSON on stdout.
-    #[arg(long)]
-    pub(crate) json: bool,
     /// Reuse the pre-fork snapshot for this key in the spec’s store.
-    #[arg(long, value_name = "KEY")]
+    #[arg(long, requires = "spec", value_name = "KEY")]
     pub(crate) fork_cache_key: Option<String>,
     /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
-    #[arg(long, value_name = "N")]
+    #[arg(long, requires = "spec", value_name = "N")]
     pub(crate) fork_workers: Option<usize>,
     /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
     /// every node in the cluster (repeatable).
-    #[arg(long = "ebpf", value_name = "PATH")]
+    #[arg(long = "ebpf", requires = "spec", value_name = "PATH")]
     pub(crate) ebpf: Vec<PathBuf>,
-    #[command(flatten)]
-    pub(crate) common: ClusterCommonArgs,
 }
 
 #[derive(clap::Args)]
@@ -235,46 +95,6 @@ pub(crate) struct ClusterPullArgs {
     /// Print resolved image metadata as JSON on stdout.
     #[arg(long)]
     pub(crate) json: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ClusterCheckArgs {
-    /// Starting RNG seed.
-    #[arg(long, default_value_t = 0)]
-    pub(crate) seed: u64,
-    /// Number of perturbed schedules to explore besides schedule 0.
-    #[arg(long, default_value_t = 16)]
-    pub(crate) schedules: u64,
-    /// Number of cluster RNG seeds to try.
-    #[arg(long, default_value_t = 1)]
-    pub(crate) seeds: u64,
-    /// Enable schedule-driven nemesis on perturbed runs (schedule > 0).
-    #[arg(long)]
-    pub(crate) nemesis: bool,
-    /// Turn BUGGIFY on in perturbed runs (schedule > 0).
-    #[arg(long)]
-    pub(crate) buggify: bool,
-    /// Parallel script executions across host cores.
-    #[arg(long, short)]
-    pub(crate) jobs: Option<usize>,
-    /// Run every schedule instead of stopping at the first differing verdict.
-    #[arg(long)]
-    pub(crate) all: bool,
-    /// Skip bisecting the deciding virtual-time fault window.
-    #[arg(long)]
-    pub(crate) no_narrow: bool,
-    /// Virtual clock source forwarded to `FALSIM_CLOCK` (`exits` or `branches`).
-    #[arg(long, value_enum)]
-    pub(crate) clock: Option<ClockArg>,
-    /// ARM64 software branch counting forwarded to `FALSIM_SWCOUNT` (`auto`, `on`, or `off`).
-    #[arg(long, value_enum, env = "FALSIM_SWCOUNT")]
-    pub(crate) swcount: Option<SwcountArg>,
-    /// Print results as JSON.
-    #[arg(long)]
-    pub(crate) json: bool,
-    /// Command to run for each trial (e.g. `-- python3 examples/cluster/fragile_rpc.py`).
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-    pub(crate) command: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -345,7 +165,7 @@ pub(crate) struct ClusterExploreArgs {
     #[arg(long = "report-out", value_name = "PATH")]
     pub(crate) report_out: Option<PathBuf>,
     /// Write a compact merged-ready coverage digest JSON atomically to this
-    /// path (used with `falsim cluster merge-reports --coverage`).
+    /// path (used with `falsim merge-reports --coverage`).
     #[arg(long = "coverage-out", value_name = "PATH")]
     pub(crate) coverage_out: Option<PathBuf>,
     /// Load a persisted exploration corpus JSON file from a prior run to seed
@@ -504,7 +324,7 @@ pub(crate) struct ClusterExploreArgs {
     pub(crate) minimize_out: Option<PathBuf>,
     /// Export the first failing branch as a standalone reproducer JSON artifact
     /// without running inline minimization (can be replayed or minimized later
-    /// with `falsim cluster replay-repro` / `falsim cluster minimize`).
+    /// with `falsim replay-repro` / `falsim minimize`).
     #[arg(long = "repro-out", value_name = "PATH")]
     pub(crate) repro_out: Option<PathBuf>,
     /// Write a self-contained HTML campaign property scorecard to this path.
@@ -519,7 +339,7 @@ pub(crate) struct ClusterExploreArgs {
     /// CPU model shown to every node (`v3`, `v3-compat`, or `host`).
     #[arg(long, value_enum)]
     pub(crate) cpu: Option<CpuArg>,
-    /// Virtual clock source (`exits` or `branches`).
+    /// Virtual clock source (`auto`, `exits` or `branches`).
     #[arg(long, value_enum)]
     pub(crate) clock: Option<ClockArg>,
     /// ARM64 software branch counting (`auto`, `on`, or `off`).
@@ -565,17 +385,6 @@ pub(crate) struct ClusterMergeReportsArgs {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct ClusterReplayArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
-    /// Where to compare machine & switch state (`every`, `last`, or `none`).
-    #[arg(long, value_enum, default_value_t = MachineArg::Every)]
-    pub(crate) machine: MachineArg,
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(clap::Args)]
 pub(crate) struct ClusterReplayReproArgs {
     /// Path to an exported MinimizedReproducer JSON artifact.
     pub(crate) path: PathBuf,
@@ -615,42 +424,9 @@ pub(crate) struct ClusterMinimizeArgs {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct ClusterForkArgs {
-    /// Parent cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
-    /// Cluster virtual timestamp (ms) from which the new schedule takes effect.
-    #[arg(long = "at-ms", value_name = "MS")]
-    pub(crate) at_ms: u64,
-    /// New schedule seed from `at-ms` onward.
-    #[arg(long, default_value_t = 1)]
-    pub(crate) schedule: u64,
-    /// Optional new cluster RNG seed.
-    #[arg(long)]
-    pub(crate) seed: Option<u64>,
-    #[arg(long)]
-    pub(crate) no_keyframes: bool,
-    #[arg(long, short)]
-    pub(crate) quiet: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ClusterLsArgs {
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ClusterShowArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(clap::Args)]
 pub(crate) struct ClusterNetArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
+    #[arg(help = crate::RUN_HELP, long_help = crate::RUN_LONG_HELP)]
+    pub(crate) run: String,
     /// Filter events involving this node name.
     #[arg(long)]
     pub(crate) node: Option<String>,
@@ -673,8 +449,8 @@ pub(crate) struct ClusterNetArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterPcapArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
+    #[arg(help = crate::RUN_HELP, long_help = crate::RUN_LONG_HELP)]
+    pub(crate) run: String,
     /// Output `.pcap` file path (or `-` to write raw pcap bytes to stdout).
     #[arg(short, long, value_name = "PATH")]
     pub(crate) output: PathBuf,
@@ -691,11 +467,11 @@ pub(crate) struct ClusterPcapArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterVideoArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
-    /// Node whose `/dev/fb0` framebuffer to record.
+    #[arg(help = crate::RUN_HELP, long_help = crate::RUN_LONG_HELP)]
+    pub(crate) run: String,
+    /// Node whose `/dev/fb0` framebuffer to record. Optional for one node.
     #[arg(long, value_name = "NAME")]
-    pub(crate) node: String,
+    pub(crate) node: Option<String>,
     /// Output video or image path (`.mp4`, `.webm`, `.gif`, `.png`, or `.raw`).
     #[arg(short, long, value_name = "PATH")]
     pub(crate) output: PathBuf,
@@ -717,36 +493,12 @@ pub(crate) struct ClusterVideoArgs {
 }
 
 #[derive(clap::Args)]
-pub(crate) struct ClusterLogsArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
-    /// Optional positional node name (shorthand for `--node <NAME>`).
-    #[arg(value_name = "NODE", conflicts_with = "node")]
-    pub(crate) node_pos: Option<String>,
-    /// Node name inside the cluster run (omit to print all nodes with prefixes).
+pub(crate) struct ClusterFramesArgs {
+    #[arg(help = crate::RUN_HELP, long_help = crate::RUN_LONG_HELP)]
+    pub(crate) run: String,
+    /// Node whose `/dev/fb0` framebuffer to sample. Optional for one node.
     #[arg(long, value_name = "NAME")]
     pub(crate) node: Option<String>,
-    /// Show only the last N lines per node.
-    #[arg(long, value_name = "N")]
-    pub(crate) tail: Option<usize>,
-    /// Skip the first N lines per node (0-based line offset).
-    #[arg(long, default_value_t = 0, value_name = "N")]
-    pub(crate) since: usize,
-    /// Stop reading output at this node step.
-    #[arg(long, value_name = "STEP")]
-    pub(crate) step: Option<u64>,
-    /// Print JSON output on stdout.
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct ClusterFramesArgs {
-    /// Cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
-    /// Node whose `/dev/fb0` framebuffer to sample.
-    #[arg(long, value_name = "NAME")]
-    pub(crate) node: String,
     /// Virtual frames per second to sample (default 10).
     #[arg(long, default_value_t = falsim_core::frame_strip::DEFAULT_STRIP_FPS)]
     pub(crate) fps: u32,
@@ -763,8 +515,8 @@ pub(crate) struct ClusterFramesArgs {
 
 #[derive(clap::Args)]
 pub(crate) struct ClusterInspectArgs {
-    /// Recorded cluster run id, prefix, name, or `@N`.
-    pub(crate) cluster: String,
+    #[arg(help = crate::RUN_HELP, long_help = crate::RUN_LONG_HELP)]
+    pub(crate) run: String,
     /// Virtual timestamp (ms) at which to open the read-only in-memory fork.
     #[arg(long = "at-ms", default_value_t = 0, value_name = "MS")]
     pub(crate) at_ms: u64,
@@ -828,106 +580,9 @@ pub(crate) struct ClusterPruneArgs {
     /// clusters written by a newer build of falsim).
     #[arg(long)]
     pub(crate) invalid: bool,
-    /// Show what would be removed without deleting anything.
-    #[arg(long)]
-    pub(crate) dry_run: bool,
-    /// Print the prune report as JSON on stdout.
-    #[arg(long)]
-    pub(crate) json: bool,
 }
 
-impl ClusterArgs {
-    pub(crate) fn holds_home(&self) -> bool {
-        matches!(
-            self.action,
-            ClusterAction::Serve(_)
-                | ClusterAction::Run(_)
-                | ClusterAction::Pull(_)
-                | ClusterAction::Check(_)
-                | ClusterAction::Explore(_)
-                | ClusterAction::Replay(_)
-                | ClusterAction::ReplayRepro(_)
-                | ClusterAction::Minimize(_)
-                | ClusterAction::Fork(_)
-                | ClusterAction::Pcap(_)
-                | ClusterAction::Video(_)
-                | ClusterAction::Frames(_)
-                | ClusterAction::Inspect(_)
-        )
-    }
-}
-
-pub(crate) fn dispatch(
-    home: &Home,
-    args: ClusterArgs,
-    progress: crate::progress::Format,
-) -> Result<ExitCode> {
-    match args.action {
-        ClusterAction::Serve(a) => cmd_serve(home, a),
-        ClusterAction::Check(a) => cmd_check(home, a),
-        ClusterAction::Explore(a) => cmd_explore(home, *a, progress),
-        ClusterAction::MergeReports(a) => cmd_merge_reports(a),
-        ClusterAction::Run(a) => cmd_run(home, a),
-        ClusterAction::FromCompose(a) => cmd_from_compose(a),
-        ClusterAction::Pull(a) => cmd_pull(home, a),
-        ClusterAction::Replay(a) => cmd_replay(home, a),
-        ClusterAction::ReplayRepro(a) => cmd_replay_repro(home, a),
-        ClusterAction::Minimize(a) => cmd_minimize(home, a),
-        ClusterAction::Fork(a) => cmd_fork(home, a),
-        ClusterAction::Ls(a) => cmd_ls(home, a),
-        ClusterAction::Show(a) => cmd_show(home, a),
-        ClusterAction::Net(a) => cmd_net(home, a),
-        ClusterAction::Logs(a) => cmd_logs(home, a),
-        ClusterAction::Pcap(a) => cmd_pcap(home, a),
-        ClusterAction::Video(a) => cmd_video(home, a),
-        ClusterAction::Frames(a) => cmd_frames(home, a),
-        ClusterAction::Inspect(a) => cmd_inspect(home, a),
-        ClusterAction::Remove(a) => cmd_remove(home, a),
-        ClusterAction::Prune(a) => cmd_prune(home, a),
-        ClusterAction::Worker => {
-            falsim_vmm::cluster::run_process_worker_stdio()?;
-            Ok(ExitCode::SUCCESS)
-        }
-        ClusterAction::ExploreWorker => {
-            falsim_core::explore::run_explore_worker_stdio()?;
-            Ok(ExitCode::SUCCESS)
-        }
-    }
-}
-
-fn resolve_cpu(arg: Option<CpuArg>) -> Result<CpuModel> {
-    match arg {
-        Some(CpuArg::V3) => Ok(CpuModel::V3),
-        Some(CpuArg::V3Compat) => Ok(CpuModel::V3Compat),
-        Some(CpuArg::Host) => Ok(CpuModel::Host),
-        None => {
-            let kvm = falsim_vmm::kvm::open()?;
-            falsim_vmm::cpu::default_model(&kvm)
-        }
-    }
-}
-
-fn resolve_clock(
-    home: &Home,
-    guest: &Guest,
-    arg: Option<ClockArg>,
-    swcount: Option<SwcountArg>,
-) -> Result<ClockSource> {
-    use falsim_core::pmu::{self, ClockPreference, SwcountMode};
-    let pref = match arg {
-        Some(ClockArg::Exits) => ClockPreference::Exits,
-        Some(ClockArg::Branches) => ClockPreference::Branches,
-        None => ClockPreference::from_env()?.unwrap_or(ClockPreference::Auto),
-    };
-    let sw_mode = match swcount {
-        Some(s) => s.into(),
-        None => SwcountMode::from_env()?.unwrap_or(SwcountMode::Auto),
-    };
-    let (clock, _warning) = pmu::resolve_clock(home, guest, pref, sw_mode)?;
-    Ok(clock)
-}
-
-fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_serve(home: &Home, args: ClusterServeArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
     let defaults = ServeDefaults {
@@ -1005,7 +660,7 @@ fn run_script_trial(
 
     let (prog, rest) = command
         .split_first()
-        .context("cluster check requires a command after `--`")?;
+        .context("check requires a command after `--`")?;
     let mut cmd = Command::new(prog);
     cmd.args(rest)
         .env("FALSIM_BIN", falsim_bin)
@@ -1031,6 +686,7 @@ fn run_script_trial(
         cmd.env(
             "FALSIM_CLOCK",
             match c {
+                ClockArg::Auto => "auto",
                 ClockArg::Exits => "exits",
                 ClockArg::Branches => "branches",
             },
@@ -1096,7 +752,7 @@ fn run_script_trial(
     })
 }
 
-fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
+pub(super) fn check_script(home: &Home, args: CheckArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
     let falsim_bin = std::env::current_exe().context("locating current rewind executable")?;
     let jobs = args.jobs.unwrap_or_else(|| {
@@ -1109,10 +765,10 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
     let baseline = run_script_trial(
         home,
         &falsim_bin,
-        &args.command,
-        args.clock,
-        args.swcount,
-        args.seed,
+        &args.image.argv,
+        args.machine.clock,
+        args.machine.swcount,
+        args.machine.seed,
         0,
         false,
         false,
@@ -1126,11 +782,11 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
 
     let mut work: Vec<(u64, u64)> = Vec::new();
     for s_off in 0..args.seeds {
-        let seed = args.seed + s_off;
+        let seed = args.machine.seed + s_off;
         if s_off > 0 {
             work.push((seed, 0));
         }
-        for sched in 1..=args.schedules {
+        for sched in 1..=args.schedules.unwrap_or(16) {
             work.push((seed, sched));
         }
     }
@@ -1148,9 +804,9 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
     let mut first_diff: Option<ScriptTrial> = None;
 
     let bin_ref = &falsim_bin;
-    let cmd_ref: &[String] = &args.command;
-    let clock = args.clock;
-    let swcount = args.swcount;
+    let cmd_ref: &[String] = &args.image.argv;
+    let clock = args.machine.clock;
+    let swcount = args.machine.swcount;
     let nemesis = args.nemesis;
     let buggify = args.buggify;
     let run_all = args.all;
@@ -1357,7 +1013,7 @@ fn cmd_check(home: &Home, args: ClusterCheckArgs) -> Result<ExitCode> {
             if let Some(r) = run {
                 println!("  failing: cluster {}", r.manifest.id);
                 println!(
-                    "  inspect: falsim cluster net {} --from-ms {} --to-ms {}",
+                    "  inspect: falsim net {} --from-ms {} --to-ms {}",
                     r.manifest.id,
                     from_ms.saturating_sub(50),
                     until_ms + 50
@@ -1385,7 +1041,8 @@ fn print_trial_line(t: &ScriptTrial) {
 fn build_options(
     home: &Home,
     guest: &Guest,
-    common: &ClusterCommonArgs,
+    common: &MachineArgs,
+    spec: &SpecOptions,
     keyframes: Keyframes,
     echo: bool,
 ) -> Result<ClusterRunOptions> {
@@ -1399,9 +1056,9 @@ fn build_options(
         clock: resolve_clock(home, guest, common.clock, common.swcount)?,
         mem_mib_override: common.mem,
         cores_override: common.cores,
-        max_virtual_ms_override: common.max_virtual_ms,
-        nemesis_enabled: common.nemesis,
-        buggify_enabled: common.buggify,
+        max_virtual_ms_override: spec.max_virtual_ms,
+        nemesis_enabled: spec.nemesis,
+        buggify_enabled: spec.buggify,
         jitter_ns: None,
         link_overrides: Vec::new(),
         keyframes,
@@ -1436,7 +1093,7 @@ fn load_cli_ebpf_file(path: &std::path::Path) -> Result<falsim_trace::ebpf::Ebpf
     Ok(falsim_trace::ebpf::EbpfSpec::Program(prog))
 }
 
-fn cmd_explore(
+pub(crate) fn cmd_explore(
     home: &Home,
     args: ClusterExploreArgs,
     progress: crate::progress::Format,
@@ -1454,6 +1111,12 @@ fn cmd_explore(
     };
 
     if backend == ExecutionBackend::Hotbed {
+        if args.cpu.is_some() || args.clock.is_some() || args.swcount.is_some() {
+            bail!("--cpu, --clock and --swcount require --backend local");
+        }
+        if args.shard.is_some() || args.coverage_out.is_some() {
+            bail!("--shard and --coverage-out require --backend local, use --shards on Hotbed");
+        }
         // Extract probe names from any local --sites-from binaries client-side
         // so guest ELFs never need to be shipped to remote L0 workers.
         for bin in &args.sites_from {
@@ -1944,7 +1607,7 @@ fn cmd_explore(
     ))
 }
 
-fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCode> {
     let report = merge_explore_report_files(
         &args.reports,
         &args.coverage,
@@ -2015,7 +1678,7 @@ fn print_explore_summary(
             String::new()
         };
         println!(
-            "cluster explore {} ({} mode, {} workers, {warm_str}{quiesce_str}, avg boot {:.0}ms):",
+            "explore {} ({} mode, {} workers, {warm_str}{quiesce_str}, avg boot {:.0}ms):",
             report.name, report.mode, report.workers, report.boot_ms
         );
         if let Some(reason) = &report.aborted_reason {
@@ -2341,7 +2004,7 @@ fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
     }
 }
 
-fn cmd_from_compose(args: ClusterFromComposeArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_from_compose(args: ClusterFromComposeArgs) -> Result<ExitCode> {
     let spec = falsim_core::compose::from_compose_file(&args.compose, args.output.as_deref())?;
     if let Some(out) = &args.output {
         eprintln!(
@@ -2355,7 +2018,7 @@ fn cmd_from_compose(args: ClusterFromComposeArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut spec_paths = Vec::new();
     let mut images = Vec::new();
@@ -2403,27 +2066,35 @@ fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
-    let home = &home.with_entry_point(&args.spec)?;
+pub(super) fn run_spec(
+    home: &Home,
+    spec: PathBuf,
+    args: SpecOptions,
+    machine: MachineArgs,
+    json: bool,
+) -> Result<ExitCode> {
+    let home = &home.with_entry_point(&spec)?;
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
-    let mut spec_file = parse_spec_file(&args.spec)?;
+    let mut spec_file = parse_spec_file(&spec)?;
+    if let Some(name) = machine.name.as_ref() {
+        spec_file.name = name.clone();
+    }
     for path in &args.ebpf {
         spec_file.ebpf.push(load_cli_ebpf_file(path)?);
     }
-    let spec_dir = args
-        .spec
+    let spec_dir = spec
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let keyframes = if args.no_keyframes {
+    let keyframes = if machine.no_keyframes {
         Keyframes::Skip
     } else {
         Keyframes::Take
     };
-    let echo = !args.quiet && !args.json;
-    let opts = build_options(home, &guest, &args.common, keyframes, echo)?;
+    let echo = !machine.quiet && !json;
+    let opts = build_options(home, &guest, &machine, &args, keyframes, echo)?;
     let fork_opts = falsim_core::guest_control::ForkRunOptions {
         cache_key: args.fork_cache_key.clone(),
         branches_override: None,
@@ -2455,18 +2126,10 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     if report.branches.is_empty()
         && let Some(run) = report.root_run
     {
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&run.manifest)?);
-        } else {
-            print_cluster_summary(home, &run);
-        }
-        if run.manifest.verdict.failed() {
-            return Ok(ExitCode::from(exit::DIFFERS));
-        }
-        return Ok(ExitCode::SUCCESS);
+        return report_run(home, &run, json);
     }
 
-    if args.json {
+    if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
@@ -2497,12 +2160,29 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_replay(home: &Home, args: ClusterReplayArgs) -> Result<ExitCode> {
-    falsim_vmm::kvm::open()?;
-    let run = ClusterRun::find(home, &args.cluster)?;
-    let replayed = run.replay(home, args.machine.into())?;
+pub(super) fn report_run(home: &Home, run: &ClusterRun, json: bool) -> Result<ExitCode> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&run.manifest)?);
+    } else {
+        print_cluster_summary(home, run);
+    }
+    Ok(if run.manifest.verdict.failed() {
+        ExitCode::from(exit::DIFFERS)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
 
-    if args.json {
+pub(super) fn replay(
+    home: &Home,
+    run: ClusterRun,
+    machine: MachineArg,
+    json: bool,
+) -> Result<ExitCode> {
+    falsim_vmm::kvm::open()?;
+    let replayed = run.replay(home, machine.into())?;
+
+    if json {
         let out = serde_json::json!({
             "cluster": run.manifest.id.as_str(),
             "identical": replayed.identical,
@@ -2540,10 +2220,14 @@ fn cmd_replay(home: &Home, args: ClusterReplayArgs) -> Result<ExitCode> {
         }
         return Ok(ExitCode::from(exit::DIFFERS));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(if replayed.identical {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(exit::DIFFERS)
+    })
 }
 
-fn cmd_replay_repro(home: &Home, args: ClusterReplayReproArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_replay_repro(home: &Home, args: ClusterReplayReproArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
     let repro = falsim_core::explore::MinimizedReproducer::load(&args.path)?;
@@ -2575,7 +2259,7 @@ fn cmd_replay_repro(home: &Home, args: ClusterReplayReproArgs) -> Result<ExitCod
             println!("  reason: {r}");
         }
         if let Some(id) = &report.recorded_run_id {
-            println!("  recorded: {id} (inspect with `falsim cluster show {id}` or `falsim cluster replay {id}`)");
+            println!("  recorded: {id} (inspect with `falsim show {id}` or `falsim replay {id}`)");
             if let Some(ui_url) = ui::active_url(home) {
                 println!("  ui: {ui_url}/forensics/{id}");
             }
@@ -2588,7 +2272,7 @@ fn cmd_replay_repro(home: &Home, args: ClusterReplayReproArgs) -> Result<ExitCod
     }
 }
 
-fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
     let guest = Guest::from_env()?;
     let repro = falsim_core::explore::MinimizedReproducer::load(&args.path)?;
@@ -2672,63 +2356,8 @@ fn cmd_minimize(home: &Home, args: ClusterMinimizeArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_fork(home: &Home, args: ClusterForkArgs) -> Result<ExitCode> {
-    falsim_vmm::kvm::open()?;
-    let parent = ClusterRun::find(home, &args.cluster)?;
-    let keyframes = if args.no_keyframes {
-        Keyframes::Skip
-    } else {
-        Keyframes::Take
-    };
-    let forked = parent.fork(
-        home,
-        args.at_ms,
-        args.schedule,
-        args.seed,
-        keyframes,
-        !args.quiet,
-    )?;
-    print_cluster_summary(home, &forked);
-    if forked.manifest.verdict.failed() {
-        return Ok(ExitCode::from(exit::DIFFERS));
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_ls(home: &Home, args: ClusterLsArgs) -> Result<ExitCode> {
-    let runs = ClusterRun::list(home)?;
-    for run in &runs {
-        if args.json {
-            println!("{}", serde_json::to_string(&run.manifest)?);
-        } else {
-            let status = verdict_tag(&run.manifest.verdict);
-            let nodes = run.manifest.nodes.len();
-            let ms = run
-                .manifest
-                .outcome
-                .as_ref()
-                .map_or(0.0, |o| o.cluster_ns as f64 / 1_000_000.0);
-            println!(
-                "{}  {:<20}  {:<10}  {} nodes  {:>8.1}ms  sched={}",
-                run.manifest.id, run.manifest.name, status, nodes, ms, run.manifest.schedule
-            );
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_show(home: &Home, args: ClusterShowArgs) -> Result<ExitCode> {
-    let run = ClusterRun::find(home, &args.cluster)?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&run.manifest)?);
-        return Ok(ExitCode::SUCCESS);
-    }
-    print_cluster_summary(home, &run);
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_net(home: &Home, args: ClusterNetArgs) -> Result<ExitCode> {
-    let run = ClusterRun::find(home, &args.cluster)?;
+pub(crate) fn cmd_net(home: &Home, args: ClusterNetArgs) -> Result<ExitCode> {
+    let run = ClusterRun::find(home, &args.run)?;
     let events = run.net_events()?;
     let names: Vec<String> = run.manifest.nodes.iter().map(|n| n.name.clone()).collect();
     let idx_map = node_index_map(&run.manifest);
@@ -2775,79 +2404,9 @@ fn cmd_net(home: &Home, args: ClusterNetArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_logs(home: &Home, args: ClusterLogsArgs) -> Result<ExitCode> {
-    let run = ClusterRun::find(home, &args.cluster)?;
-    let selected_node = args.node.as_deref().or(args.node_pos.as_deref());
-    let target_nodes: Vec<String> = match selected_node {
-        Some(name) => vec![name.to_string()],
-        None => run.manifest.nodes.iter().map(|n| n.name.clone()).collect(),
-    };
-    let multi = target_nodes.len() > 1;
-    if args.json {
-        let mut out = serde_json::Map::new();
-        for name in &target_nodes {
-            let node_run = run.node_run(name)?;
-            let mut lines = Vec::new();
-            node_run.output_lines(args.step, &mut |line| {
-                lines.push(line.text.to_string());
-            })?;
-            let next_offset = lines.len();
-            let start = args.since.min(next_offset);
-            let mut slice = lines[start..].to_vec();
-            if let Some(t) = args.tail
-                && slice.len() > t
-            {
-                slice = slice[slice.len() - t..].to_vec();
-            }
-            if !multi {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "node": name,
-                        "lines": slice,
-                        "next_offset": next_offset,
-                    }))?
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            out.insert(
-                name.clone(),
-                serde_json::json!({
-                    "lines": slice,
-                    "next_offset": next_offset,
-                }),
-            );
-        }
-        println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(ExitCode::SUCCESS);
-    }
-    for name in &target_nodes {
-        let node_run = run.node_run(name)?;
-        let mut lines = Vec::new();
-        node_run.output_lines(args.step, &mut |line| {
-            lines.push(line.text.to_string());
-        })?;
-        let start = args.since.min(lines.len());
-        let mut slice = &lines[start..];
-        if let Some(t) = args.tail
-            && slice.len() > t
-        {
-            slice = &slice[slice.len() - t..];
-        }
-        for line in slice {
-            if multi {
-                println!("[{name}] {line}");
-            } else {
-                println!("{line}");
-            }
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_pcap(home: &Home, args: ClusterPcapArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_pcap(home: &Home, args: ClusterPcapArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
-    let run = ClusterRun::find(home, &args.cluster)?;
+    let run = ClusterRun::find(home, &args.run)?;
     let to_stdout = args.output.as_os_str() == "-";
     let stats = if to_stdout {
         let stdout = std::io::stdout();
@@ -2884,9 +2443,9 @@ fn cmd_pcap(home: &Home, args: ClusterPcapArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_video(home: &Home, args: ClusterVideoArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_video(home: &Home, args: ClusterVideoArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
-    let run = ClusterRun::find(home, &args.cluster)?;
+    let (run, node) = ClusterRun::find_node(home, &args.run, args.node.as_deref())?;
     let opts = VideoExportOptions {
         fps: args.fps,
         from_ms: args.from_ms,
@@ -2894,7 +2453,12 @@ fn cmd_video(home: &Home, args: ClusterVideoArgs) -> Result<ExitCode> {
         timestamp_overlay: args.timestamp,
         input_overlay: args.show_input,
     };
-    let stats = run.export_video(home, &args.node, &args.output, &opts)?;
+    let stats = run.export_video(
+        home,
+        run.resolve_node_name(node.unwrap_or_default())?,
+        &args.output,
+        &opts,
+    )?;
     eprintln!(
         "wrote {} ({}x{}, {} frames @ {} fps, {} non-blank, {:.3}ms..{:.3}ms)",
         args.output.display(),
@@ -2909,10 +2473,16 @@ fn cmd_video(home: &Home, args: ClusterVideoArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_frames(home: &Home, args: ClusterFramesArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_frames(home: &Home, args: ClusterFramesArgs) -> Result<ExitCode> {
     falsim_vmm::kvm::open()?;
-    let run = ClusterRun::find(home, &args.cluster)?;
-    let stats = run.export_frame_strip(home, &args.node, args.fps, args.max_width, !args.no_input)?;
+    let (run, node) = ClusterRun::find_node(home, &args.run, args.node.as_deref())?;
+    let stats = run.export_frame_strip(
+        home,
+        run.resolve_node_name(node.unwrap_or_default())?,
+        args.fps,
+        args.max_width,
+        !args.no_input,
+    )?;
     if args.json {
         println!("{}", serde_json::to_string(&stats)?);
     } else {
@@ -2930,7 +2500,7 @@ fn cmd_frames(home: &Home, args: ClusterFramesArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
+pub(crate) fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -2942,7 +2512,7 @@ fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
         .map(|s| falsim_core::forward::ForwardSpec::parse(s))
         .collect::<Result<Vec<_>>>()?;
 
-    let run = ClusterRun::find(home, &args.cluster)?;
+    let run = ClusterRun::find(home, &args.run)?;
     let (mut cluster, mut bridge, ready) = run.prepare_forward_with_options(
         home,
         args.at_ms,
@@ -2990,21 +2560,12 @@ fn cmd_inspect(home: &Home, args: ClusterInspectArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_remove(home: &Home, args: ClusterRemoveArgs) -> Result<ExitCode> {
-    let removed = ClusterRun::remove_many(home, &args.clusters)?;
-    for id in &removed {
-        println!("removed cluster {id}");
-    }
-    if !removed.is_empty() {
-        eprintln!(
-            "{} `falsim gc` removes the pages and images no run uses any more",
-            color::stderr().prefix()
-        );
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_prune(home: &Home, args: ClusterPruneArgs) -> Result<ExitCode> {
+pub(super) fn prune(
+    home: &Home,
+    args: ClusterPruneArgs,
+    dry_run: bool,
+    json: bool,
+) -> Result<ExitCode> {
     let older_than = args
         .older_than
         .as_deref()
@@ -3017,16 +2578,12 @@ fn cmd_prune(home: &Home, args: ClusterPruneArgs) -> Result<ExitCode> {
         verdict: args.verdict.map(Into::into),
         invalid: args.invalid,
     };
-    let report = prune_clusters(home, &filter, args.dry_run)?;
-    if args.json {
+    let report = prune_clusters(home, &filter, dry_run)?;
+    if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(ExitCode::SUCCESS);
     }
-    let verb = if args.dry_run {
-        "would remove"
-    } else {
-        "removed"
-    };
+    let verb = if dry_run { "would remove" } else { "removed" };
     for item in &report.removed {
         let label = item
             .name
@@ -3056,13 +2613,13 @@ fn cmd_prune(home: &Home, args: ClusterPruneArgs) -> Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    let summary_verb = if args.dry_run { "would free" } else { "freed" };
+    let summary_verb = if dry_run { "would free" } else { "freed" };
     println!(
         "{summary_verb} {} across {} cluster(s)",
         crate::show::size(report.bytes),
         report.removed.len()
     );
-    if !args.dry_run {
+    if !dry_run {
         eprintln!(
             "{} `falsim gc` removes the pages and images no run uses any more",
             color::stderr().prefix()
@@ -3134,7 +2691,7 @@ fn verdict_tag(v: &ClusterVerdict) -> String {
     }
 }
 
-fn print_cluster_summary(home: &Home, run: &ClusterRun) {
+pub(super) fn print_cluster_summary(home: &Home, run: &ClusterRun) {
     let m = &run.manifest;
     println!("cluster {} ({})", m.id, m.name);
     println!(
@@ -3212,19 +2769,13 @@ fn print_cluster_summary(home: &Home, run: &ClusterRun) {
     }
 }
 
-/// Resolves either a single-node `Run` (when `node` is `None`) or one node's
-/// `Run` view inside a multi-node `ClusterRun` (when `node` is `Some(name)`).
-pub(crate) fn resolve_run_or_node(
+pub(super) fn resolve_run_or_node(
     home: &Home,
     query: &str,
     node: Option<&str>,
 ) -> Result<falsim_core::Run> {
-    if let Some(name) = node {
-        let cluster = ClusterRun::find(home, query)?;
-        cluster.node_run(name)
-    } else {
-        falsim_core::Run::find(home, query)
-    }
+    let (recording, node) = ClusterRun::find_node(home, query, node)?;
+    recording.node_run(node.unwrap_or_default())
 }
 
 #[cfg(test)]

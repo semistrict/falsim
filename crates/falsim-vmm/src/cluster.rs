@@ -219,7 +219,7 @@ pub trait ClusterObserver {
         false
     }
     /// Optional exact guest step at which `node` must pause mid-slice (used by
-    /// `falsim cluster seek` / `cat` / `files` / `gdb` in parallel mode).
+    /// `falsim shell` / `cat` / `files` / `gdb` in parallel mode).
     fn node_step_limit(&self, _node: usize) -> Option<u64> {
         None
     }
@@ -2692,7 +2692,7 @@ fn worker_loop(
 /// each OS process may hold at most one VM).
 #[cfg(not(target_os = "macos"))]
 pub fn run_process_worker_stdio() -> Result<()> {
-    bail!("cluster _worker is only used on macOS Hypervisor.framework")
+    bail!("_worker is only used on macOS Hypervisor.framework")
 }
 
 #[cfg(target_os = "macos")]
@@ -3018,7 +3018,7 @@ mod proc_worker {
         }
         if hdr[..4] != FRAME_MAGIC {
             bail!(
-                "invalid cluster worker IPC magic {:?} (worker binary did not run `cluster _worker`)",
+                "invalid cluster worker IPC magic {:?} (worker binary did not run `falsim _worker`)",
                 &hdr[..4]
             );
         }
@@ -3045,7 +3045,7 @@ mod proc_worker {
             if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
                 bail!(
                     "refusing to recursively spawn macOS HVF cluster worker for node {name}: \
-                     the spawned binary ignored `cluster _worker` (dispatch \
+                     the spawned binary ignored `falsim _worker` (dispatch \
                      `falsim_vmm::cluster::run_process_worker_stdio()` or set \
                      `FALSIM_CLUSTER_WORKER_BIN` to the `falsim` executable)"
                 );
@@ -3055,7 +3055,7 @@ mod proc_worker {
                 _ => std::env::current_exe().context("locating current rewind executable")?,
             };
             let mut child = Command::new(&exe)
-                .args(["cluster", "_worker"])
+                .args(["_worker"])
                 .env(WORKER_ACTIVE_ENV, "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -13261,7 +13261,7 @@ impl Cluster {
     }
 
     /// Enables live host-to-guest TCP bridging on non-80 ports of `CONTROL_MAC`
-    /// for interactive read-only fork inspection (`falsim cluster forward`).
+    /// for interactive read-only fork inspection (`falsim inspect`).
     pub fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
         self.switch.enable_host_bridge(fallback_ip);
     }

@@ -17,7 +17,7 @@ services:
       role: driver
 ```
 
-Run `falsim cluster run compose.yaml`. After editing `main.py`, repeat that
+Run `falsim run compose.yaml`. After editing `main.py`, repeat that
 command with the same image. The source mount uses VirtioFS directly,
 without an OverlayFS layer.
 
@@ -69,7 +69,7 @@ fetches unread bytes. Branches from a live snapshot inherit observations
 through the snapshot and record new ones independently. Restarting a node
 drops guest writes and keeps the inputs already observed by that branch.
 
-For a finished recording, `cluster fork` reruns the original schedule up
+For a finished recording, `falsim fork` reruns the original schedule up
 to the requested time. It rebuilds the fork’s input history from the
 parent’s recorded answers to those requests. The new schedule and live
 host access begin at the fork boundary. This replay costs time and can

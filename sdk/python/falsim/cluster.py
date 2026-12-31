@@ -2776,7 +2776,7 @@ class Cluster:
         forward_progress: Union[bool, Dict[str, Any]] = False,
     ) -> Dict[str, Any]:
         """Explores the cluster from a warm root over worker processes, as
-        ``falsim cluster explore`` does.
+        ``falsim explore`` does.
 
         ``mode="guided"`` keeps the runs that reach coverage no run reached
         (probes, BUGGIFY sites and sanitizer edges, read from each node's

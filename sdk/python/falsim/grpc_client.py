@@ -1,4 +1,4 @@
-"""Async pure-Python gRPC transport (``grpclib``) to ``falsim cluster serve``
+"""Async pure-Python gRPC transport (``grpclib``) to ``falsim serve``
 over a Unix domain socket or TCP."""
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ async def _falsim_socket_responds_to_ping(path: Path) -> bool:
 
 
 def default_app_socket() -> Optional[str]:
-    """Returns the live Unix domain socket exposed by a running ``falsim cluster
+    """Returns the live Unix domain socket exposed by a running ``falsim
     serve`` daemon (``FALSIM_CLUSTER_SOCK``, or ``<project>/.falsim/.staging/falsim.sock``
     owned by a Falsim server), or ``None`` if no live Falsim socket is found."""
     env_sock = os.environ.get("FALSIM_CLUSTER_SOCK")
@@ -350,7 +350,7 @@ class TunnelWriter:
 
 
 class AsyncGrpcClient:
-    """Manages an async pure-Python ``grpclib`` connection to ``falsim cluster serve``."""
+    """Manages an async pure-Python ``grpclib`` connection to ``falsim serve``."""
 
     def __init__(
         self,
@@ -432,7 +432,6 @@ class AsyncGrpcClient:
                 falsim_bin = self._falsim_bin or await asyncio.to_thread(find_falsim_bin)
                 cmd = [
                     falsim_bin,
-                    "cluster",
                     "serve",
                     "--exit-on-stdin-eof",
                 ]
@@ -453,7 +452,7 @@ class AsyncGrpcClient:
                 if not raw:
                     rc = await self._proc.wait()
                     raise ClusterError(
-                        f"falsim cluster serve exited before ready (code {rc})"
+                        f"falsim serve exited before ready (code {rc})"
                     )
                 ready = json.loads(raw.decode("utf-8"))
                 endpoint = str(ready["endpoint"])

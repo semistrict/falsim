@@ -1,4 +1,4 @@
-"""Guest callback isolation, ordered results, and replay through cluster serve."""
+"""Guest callback isolation, ordered results, and replay through falsim serve."""
 
 import os
 import tempfile

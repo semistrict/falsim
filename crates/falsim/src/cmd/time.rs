@@ -5,7 +5,7 @@
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use falsim_core::{Home, Run};
+use falsim_core::Home;
 use falsim_trace::critical::TimeError;
 use falsim_trace::machine::ClockSource;
 use falsim_trace::time_report::{
@@ -19,6 +19,9 @@ use crate::{RUN_HELP, RUN_LONG_HELP};
 pub(crate) struct TimeArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
+    /// Select a node in a multi-node run.
+    #[arg(long)]
+    pub(crate) node: Option<String>,
     /// Look inside one process: its pid, a program's name, or a word of
     /// its command line, which picks the process of that name the
     /// critical path spends the most in.
@@ -73,7 +76,7 @@ const BAR_WIDTH: usize = 24;
 const ALL_COMPUTING: f64 = 0.98;
 
 pub(crate) fn time(home: &Home, args: TimeArgs) -> Result<ExitCode> {
-    let run = Run::find(home, &args.run)?;
+    let run = super::cluster::resolve_run_or_node(home, &args.run, args.node.as_deref())?;
     if run.manifest.spec.clock == ClockSource::Exits {
         bail!("{}", TimeError::ExitClock);
     }

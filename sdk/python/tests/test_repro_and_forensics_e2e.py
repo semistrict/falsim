@@ -166,7 +166,7 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
 
                         # Show reports branch coordinates alongside base seed/schedule.
                         show = subprocess.run(
-                            [falsim_bin, "cluster", "show", rec_id],
+                            [falsim_bin, "show", rec_id],
                             capture_output=True,
                             text=True,
                             check=True,
@@ -194,7 +194,7 @@ class ReproAndForensicsE2ETest(unittest.TestCase):
 
                         # CLI replay-repro on minimized file exits 0.
                         cli_rep = subprocess.run(
-                            [falsim_bin, "cluster", "replay-repro", min_path, "--json"],
+                            [falsim_bin, "replay-repro", min_path, "--json"],
                             capture_output=True,
                             text=True,
                             check=False,

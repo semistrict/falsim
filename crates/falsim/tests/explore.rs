@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `falsim cluster explore --record-failure`
+//! End-to-end integration tests for `falsim explore --record-failure`
 //! on real KVM/HVF clusters (Finding #1424).
 
 use std::fs;
@@ -76,7 +76,7 @@ fn build_cov_probes(root: &Path) {
     assert!(status.success(), "{cc} failed to build cov_probes: {status}");
 }
 
-/// Finding #1424: `falsim cluster explore --record-failure` replays the exact
+/// Finding #1424: `falsim explore --record-failure` replays the exact
 /// failing lineage from the baseline warm prefix `[0, warm_ms]` through every
 /// branch step (including BUGGIFY activation after warm-up) and publishes a
 /// recorded run whose verdict matches the explored failure.
@@ -156,7 +156,6 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
     let output = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             spec_path.to_str().unwrap(),
             "--mode",
@@ -176,8 +175,8 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
             "--json",
         ])
         .output()
-        .expect("running falsim cluster explore");
-    // `falsim cluster explore` exits 1 when a bug is found while still writing
+        .expect("running falsim explore");
+    // `falsim explore` exits 1 when a bug is found while still writing
     // the full `ExploreReport` JSON to stdout.
     assert_eq!(
         output.status.code(),
@@ -318,7 +317,6 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
     let output = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "guided",
@@ -336,7 +334,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         ])
         .arg(&spec_path)
         .output()
-        .expect("running falsim cluster explore");
+        .expect("running falsim explore");
 
     assert!(
         output.status.success(),
@@ -383,7 +381,6 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         let out = home_dir
             .falsim()
             .args([
-                "cluster",
                 "explore",
                 "--mode",
                 "guided",
@@ -401,7 +398,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
             ])
             .arg(&spec_path)
             .output()
-            .expect("running cold-root falsim cluster explore");
+            .expect("running cold-root falsim explore");
         assert!(
             out.status.success(),
             "cold-root explore exited {}: stderr={}",
@@ -537,7 +534,6 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
     let out1 = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "guided",
@@ -619,7 +615,6 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
     let out2 = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "guided",
@@ -660,10 +655,10 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
 /// End-to-end CLI exploration test for `--sched-fuzz-ppm`:
 /// - At `--sched-fuzz-ppm 0`, `sched_fuzz_race all` passes deterministically
 ///   across explored branches with `sched_fuzz_events == 0`.
-/// - At `--sched-fuzz-ppm 500000`, `falsim cluster explore` catches the hidden
+/// - At `--sched-fuzz-ppm 500000`, `falsim explore` catches the hidden
 ///   multi-threaded race with `sched_fuzz_events > 0`, records full keyframes
 ///   via `--record-failure`, replays bit-for-bit under `CompareMachine::Every`,
-///   and reproduces identically via `falsim cluster replay-repro`.
+///   and reproduces identically via `falsim replay-repro`.
 #[cfg(target_os = "linux")]
 #[test]
 fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
@@ -744,7 +739,6 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     let base_out = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "flat",
@@ -765,7 +759,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         ])
         .arg(&spec_path)
         .output()
-        .expect("running baseline falsim cluster explore");
+        .expect("running baseline falsim explore");
     assert!(
         base_out.status.success(),
         "baseline explore failed ({}): stderr={}",
@@ -783,7 +777,6 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     let fuzz_out = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "flat",
@@ -807,7 +800,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         .arg("--json")
         .arg(&spec_path)
         .output()
-        .expect("running perturbed falsim cluster explore");
+        .expect("running perturbed falsim explore");
     assert!(
         !fuzz_out.status.success(),
         "perturbed explore should exit non-zero on caught race"
@@ -869,10 +862,10 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
     // 4. Standalone reproducer replay preserves sched_fuzz_ppm and reproduces.
     let repro_out = home_dir
         .falsim()
-        .args(["cluster", "replay-repro", "--json"])
+        .args(["replay-repro", "--json"])
         .arg(&repro_path)
         .output()
-        .expect("running falsim cluster replay-repro");
+        .expect("running falsim replay-repro");
     assert!(
         repro_out.status.success(),
         "replay-repro failed ({}): stderr={}",
@@ -1025,7 +1018,6 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
     let out = home_dir
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "guided",
@@ -1048,7 +1040,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
         ])
         .arg(&spec_path)
         .output()
-        .expect("running falsim cluster explore --trigger-probe");
+        .expect("running falsim explore --trigger-probe");
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -1203,7 +1195,6 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         let out = home_dir
             .falsim()
             .args([
-                "cluster",
                 "explore",
                 "--mode",
                 "guided",
@@ -1224,7 +1215,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             ])
             .arg(&spec_path)
             .output()
-            .expect("running falsim cluster explore warm_explore");
+            .expect("running falsim explore warm_explore");
         assert!(
             out.status.success(),
             "warm_explore failed: {:?}\nstderr={}\nstdout={}",
@@ -1275,7 +1266,6 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         let out = home_dir
             .falsim()
             .args([
-                "cluster",
                 "explore",
                 "--mode",
                 "guided",
@@ -1293,7 +1283,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             ])
             .arg(&spec_path)
             .output()
-            .expect("running falsim cluster explore fail mode");
+            .expect("running falsim explore fail mode");
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -1340,7 +1330,6 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         let out = home_dir
             .falsim()
             .args([
-                "cluster",
                 "explore",
                 "--mode",
                 "guided",
@@ -1357,7 +1346,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
             ])
             .arg(&spec_path)
             .output()
-            .expect("running falsim cluster explore fail_long_id");
+            .expect("running falsim explore fail_long_id");
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -1399,7 +1388,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
     }
 }
 
-/// Verifies `falsim cluster explore` with pure-Rust host-compiled declarative
+/// Verifies `falsim explore` with pure-Rust host-compiled declarative
 /// eBPF probes (both spec-inline `ebpf` and CLI `--ebpf <program.json>`)
 /// attached automatically by `falsim-init` before workload start (zero clang,
 /// zero guest loader).
@@ -1518,7 +1507,6 @@ fn declarative_ebpf_explore_and_cli_flag() {
     let out = tmp
         .falsim()
         .args([
-            "cluster",
             "explore",
             "--mode",
             "guided",
@@ -1539,7 +1527,7 @@ fn declarative_ebpf_explore_and_cli_flag() {
         .arg("--json")
         .arg(&spec_path)
         .output()
-        .expect("running falsim cluster explore declarative ebpf");
+        .expect("running falsim explore declarative ebpf");
     assert!(
         out.status.success(),
         "declarative explore failed: {:?}\nstderr={}\nstdout={}",
@@ -1567,4 +1555,127 @@ fn declarative_ebpf_explore_and_cli_flag() {
         "expected probe_max=2 across rewound branches: {:?}",
         report.max_probes
     );
+}
+
+#[test]
+fn commands_and_specs_share_selection_inspection_replay_and_removal() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("cli-root");
+    build_cov_probes(&root.0);
+    fs::write(root.0.join("marker"), "from the guest").unwrap();
+    let project = TempDir::new("cli-project");
+    let cli = |args: &[&str]| {
+        let output = project.falsim().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json = |args: &[&str]| serde_json::from_str::<serde_json::Value>(&cli(args)).unwrap();
+    let command = [
+        "run",
+        "--root",
+        root.0.to_str().unwrap(),
+        "--name",
+        "job",
+        "--json",
+        "--clock",
+        "exits",
+        "--epoch",
+        "1700000000",
+        "--mem",
+        "128",
+        "--",
+        "/cov_probes",
+        "plain",
+        "3",
+    ];
+    let job = json(&command);
+    assert_eq!(job["nodes"][0]["name"], "main");
+    assert_eq!(json(&command)["id"], job["id"]);
+    let job_id = job["id"].as_str().unwrap();
+    let step = job["steps"].to_string();
+    assert_eq!(cli(&["cat", "job", &step, "/marker"]), "from the guest");
+    assert_eq!(
+        cli(&["log", "job"]),
+        cli(&["log", job_id, "--node", "main"])
+    );
+    assert_eq!(json(&["show", "job", "--json"])["nodes"][0]["name"], "main");
+
+    let node = |name| {
+        serde_json::json!({
+            "name": name, "root": root.0, "command": ["/cov_probes", "plain", "5"]
+        })
+    };
+    let spec = serde_json::json!({
+        "name": "pair", "mem_mib": 128, "cores": 1, "stop_when": "all",
+        "nodes": [node("one"), node("two")]
+    });
+    fs::write(project.0.join("pair.json"), spec.to_string()).unwrap();
+    let pair = json(&[
+        "run",
+        "pair.json",
+        "--clock",
+        "exits",
+        "--epoch",
+        "1700000000",
+        "--json",
+    ]);
+    assert_eq!(pair["nodes"][0]["spec"]["mem_mib"], 128);
+    let pair_id = pair["id"].as_str().unwrap();
+    let pair_step = pair["outcome"]["nodes"][0]["steps"].to_string();
+    assert_eq!(
+        cli(&["cat", "pair", &pair_step, "/marker", "--node", "one"]),
+        "from the guest"
+    );
+    assert_eq!(cli(&["log", "pair:one"]), cli(&["logs", "pair", "one"]));
+    assert!(cli(&["log", "pair"]).contains("[two]"));
+    assert_eq!(
+        json(&["log", "pair", "--tail", "0", "--json"])["two"]["lines"],
+        serde_json::json!([])
+    );
+    assert!(
+        !project
+            .falsim()
+            .args(["events", "pair"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    cli(&["events", &pair_id[..12], "--node", "one", "--to", "1"]);
+    cli(&["net", "pair", "--json"]);
+
+    let listing = cli(&["ls", "--json"]);
+    assert_eq!(listing.lines().count(), 2);
+    for (i, line) in listing.lines().enumerate() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let query = if i == 0 { "@" } else { "@2" };
+        assert_eq!(json(&["show", query, "--json"])["id"], row["id"]);
+        assert_eq!(
+            cli(&["log", query]),
+            cli(&["log", row["id"].as_str().unwrap()])
+        );
+        assert_eq!(
+            json(&["replay", query, "--machine", "every", "--json"])["identical"],
+            true
+        );
+    }
+    assert!(
+        !project
+            .falsim()
+            .args(["remove", "job", "absent"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    cli(&["remove", "job", "pair", "--dry-run"]);
+    assert_eq!(listing, cli(&["ls", "--json"]));
+    let branch = json(&["fork", "pair", "--at-ms", "0", "--schedule", "4", "--json"]);
+    assert_eq!(branch["parent"]["cluster"], pair_id);
+    assert_eq!(
+        json(&["ls", "--forks-of", pair_id, "--json"])["id"],
+        branch["id"]
+    );
+    cli(&["remove", job_id, pair_id]);
+    assert!(cli(&["ls"]).is_empty());
 }

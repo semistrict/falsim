@@ -7,7 +7,7 @@
 //!   pre-fork snapshot caching uses only host-configured directories and keys.
 //! - Every fault and every HTTP response is recorded via
 //!   [`ClusterSession::apply_interactive_fault`] and `FaultKind::ControlRelease`
-//!   so `falsim cluster replay --machine every` reproduces runs bit-for-bit.
+//!   so `falsim replay --machine every` reproduces runs bit-for-bit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1030,7 +1030,7 @@ fn first_leaf_matching(
 }
 
 /// Publishes one deterministic aggregate trial result to `FALSIM_RESULT_FILE`
-/// when a forked tree runs under `falsim cluster check -- <script>`, avoiding
+/// when a forked tree runs under `falsim check -- <script>`, avoiding
 /// concurrent overwrites by individual fork leaves and propagating write
 /// failures so missing result files can never masquerade as a pass.
 fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {

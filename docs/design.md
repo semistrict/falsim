@@ -1772,7 +1772,7 @@ A cluster search needs to know when a run did something no run did before,
 and the SDK's lines cannot tell it cheaply: every line is an exit, and an
 exit is a step, so counting a hot path's hits would add steps and move every
 perturbation after them. Hashing the machine's memory, the first signal
-`falsim cluster explore` tried, told too much: two runs that differ in a
+`falsim explore` tried, told too much: two runs that differ in a
 clock, a counter or an allocator's address hash differently, so nearly every
 state was new and deduplicating by it pruned nothing.
 
@@ -1837,7 +1837,7 @@ A crash takes a node's RAM and its region with it, so the cluster keeps the
 coverage the node's earlier boots counted, adds it to the next boot's, and
 checkpoints and keyframes carry it.
 
-`falsim cluster explore` buckets each node's probe hit counts and edge
+`falsim explore` buckets each node's probe hit counts and edge
 counters as AFL does (1, 2, 3, 4 to 7, 8 to 15, 16 to 31, 32 to 127, 128 or
 more) into (node, point, bucket) features, a point being a probe or an edge,
 and keeps one virgin map of the features every run of every worker has set.
