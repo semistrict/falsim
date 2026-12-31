@@ -58,6 +58,7 @@ pub(super) struct Startup {
 }
 
 struct PendingCut {
+    checkpoint: Option<ClusterCheckpointId>,
     branch: SessionBranchState,
     progress: u64,
 }
@@ -111,6 +112,7 @@ impl ClusterSession {
     pub(super) fn publish_startup(
         &self,
         writer: &mut crate::session_db::SnapshotWriter<'_>,
+        digests: &mut Vec<String>,
     ) -> Result<Option<Prefixes>> {
         let Some(startup) = &self.startup else {
             return Ok(None);
@@ -118,8 +120,9 @@ impl ClusterSession {
         let mut prefixes = startup.prefixes.clone();
         for pending in &startup.pending {
             let branch = &pending.branch;
-            let snapshot =
+            let (snapshot, digest) =
                 self.write_tree_branch(writer, SNAPSHOT_KIND_STARTUP, None, branch, None)?;
+            digests.push(digest);
             if prefixes.cuts.is_empty() {
                 prefixes.journal = startup
                     .logs
@@ -133,6 +136,24 @@ impl ClusterSession {
             });
         }
         Ok(Some(prefixes))
+    }
+
+    // Bind in-memory handles to the exact bytes committed by the transaction.
+    // Until commit the pending branches remain usable for a retry.
+    pub(super) fn commit_warm_cuts(&mut self, digests: Vec<String>) {
+        if let Some(startup) = &mut self.startup {
+            for (digest, pending) in digests.into_iter().zip(startup.pending.drain(..)) {
+                if let Some(id) = pending.checkpoint {
+                    self.warm_cuts.push((
+                        digest,
+                        SessionCheckpoint {
+                            id,
+                            branch: pending.branch,
+                        },
+                    ));
+                }
+            }
+        }
     }
 
     pub(crate) fn begin_startup(
@@ -210,15 +231,20 @@ impl ClusterSession {
                     );
                 }
                 if valid.iter().all(|&v| v) {
-                    let mut resumed = Self::start_from_tree_snapshot(
-                        self.home.clone(),
-                        self.tree_dir.clone(),
-                        Some(cut.snapshot),
-                        &saved,
-                        None,
-                        self.keyframes_mode,
-                        self.recorder.echo,
-                    )?;
+                    let mut resumed = if let Some(warm) = self.resume_warm_cut(&saved, cut.snapshot)
+                    {
+                        warm
+                    } else {
+                        Self::start_from_tree_snapshot(
+                            self.home.clone(),
+                            self.tree_dir.clone(),
+                            Some(cut.snapshot),
+                            &saved,
+                            None,
+                            self.keyframes_mode,
+                            self.recorder.echo,
+                        )?
+                    };
                     resumed.started = self.started;
                     resumed.suppress_result_file = self.suppress_result_file;
                     if self.recorder.echo {
@@ -401,7 +427,16 @@ impl ClusterSession {
             startup.prefixes.periodic = self.keyframes_mode == Keyframes::Take;
             startup.logs = logs;
         }
-        startup.pending.push(PendingCut { branch, progress });
+        let checkpoint = match self.cluster.checkpoint() {
+            Ok(id) => Some(id),
+            Err(error) if self.cluster.is_poisoned() => return Err(error),
+            Err(_) => None,
+        };
+        startup.pending.push(PendingCut {
+            branch,
+            progress,
+            checkpoint,
+        });
         startup.replaying = false;
         Ok(())
     }

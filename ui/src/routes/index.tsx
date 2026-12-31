@@ -624,7 +624,7 @@ function HostOverviewPage() {
                         {img.reference}
                       </span>
                       <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                        {formatBytes(img.erofsBytes)}
+                        {img.erofsLayers > 1 && `${img.erofsLayers} layers · `}{formatBytes(img.erofsBytes)}
                       </span>
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">

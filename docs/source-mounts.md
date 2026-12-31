@@ -231,8 +231,33 @@ If an input differs, Falsim discards the partial run and retries with
 more VMs running from boot. The journal has a 16 MiB budget split across
 the VMs. If it fills, whole
 checkpoints remain usable. Sessions with scheduled faults or a nemesis
-skip intermediate caching. The report sets `cache_hit` only when it
-restores the final fork directly.
+skip intermediate caching. The report sets `cache_hit` when the final
+fork matches, including when all the leaves can reuse their results.
+
+### Repeating a test
+
+With a cache key, source mounts and normal keyframe recording, Falsim
+can reuse a passing leaf without starting a VM. It checks the exact
+fork state, the reply the guest received, the saved recording manifest
+and the files the leaf observed. An edit to a file read by only one test
+reruns that test. Adding a test changes the branch count visible to the
+guest, so discovery and the branches run again from the login checkpoint.
+Pruning the recording also removes the ability to reuse its result.
+
+Reused leaves report zero execution time and keep their original recording
+IDs. A branch override, a custom depth limit, a timeout or
+`--verify-replay` requests fresh execution. Falsim also runs a leaf again
+if it failed, forked recursively or inspected mounted files through a
+separate inspection VM.
+
+One host handle can keep a checkpointed worker for up to 15 idle seconds.
+The next matching branch rewinds the VMs, switch, recorder and source
+observations before releasing the fork barrier. The worker also keeps up
+to four startup checkpoints. After an edit it can rewind directly to the
+last checkpoint whose recorded inputs still match. The server can reuse the
+worker across requests. A new CLI process can use saved results and
+snapshots, but starts its own workers. Concurrent restores in one process
+map private copies of an immutable RAM image for each distinct page layout.
 
 ## Benchmarks
 
@@ -256,6 +281,17 @@ cargo test --locked -p falsim-core --test cluster_parallel -- independent_startu
 docker build -t falsim-bench-playwright:local examples/umami-playwright/browser
 cargo run --locked -p falsim-core --example bench_independent -- --chrome
 ```
+
+For wall-clock measurements, add `--release` before `--example` and
+`--timing` after `--`. Omit `--chrome` for the shell client. Each CSV row
+gives the operation, elapsed milliseconds from cache lookup through return,
+runner milliseconds, the sum of branch milliseconds, the longest branch
+and the sum of recorded session milliseconds. Branch time includes
+any restore inside the branch and publishing the recording. The session
+timer starts after worker creation or rewind and runs through the final
+keyframe and store sync. The parallel row forces fresh recordings so it
+exercises both workers. The three unchanged rows use the ordinary result
+cache.
 
 ### Compare source mount costs
 

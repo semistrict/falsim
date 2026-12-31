@@ -2101,6 +2101,9 @@ pub(crate) fn cmd_pull(home: &Home, args: ClusterPullArgs) -> Result<ExitCode> {
                 short_hash,
                 item.erofs_path.display()
             );
+            for layer in &item.layers {
+                println!("  lower {} -> {}", &layer.hash[..12], layer.path.display());
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

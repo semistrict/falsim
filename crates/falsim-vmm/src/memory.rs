@@ -12,6 +12,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::layout::PAGE_SIZE;
 
+mod fork;
+pub(crate) use fork::RamImage;
+pub use fork::{ForkImages, ForkPages, Pages};
+
 /// Returns `true` if every byte in `page` is zero, scanning 64-bit words.
 #[inline]
 pub fn page_is_zero(page: &[u8]) -> bool {

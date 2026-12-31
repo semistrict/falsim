@@ -1450,6 +1450,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
             name: n.name.clone(),
             root_image: n.spec.image.as_ref().map(|p| p.display().to_string()),
             root_image_hash: n.spec.image_hash.clone(),
+            lower_hashes: n.spec.layers.iter().map(|layer| layer.hash.clone()).collect(),
             disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
             disk_image_hash: n.disk_image_hash.clone(),
         })

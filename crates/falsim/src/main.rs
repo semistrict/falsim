@@ -251,6 +251,9 @@ enum Command {
     /// where it was. Nothing done in it changes the run: it happens in a
     /// throwaway fork.
     Shell(cmd::inspect::ShellArgs),
+    /// Resume one process in a disposable fork and run a diagnostic command.
+    /// The result describes the fork after the selected process resumes.
+    Diagnose(cmd::inspect::DiagnoseArgs),
     /// gdb on a fork of a run at a step.
     ///
     /// It debugs one x86-64 CPU and every thread of the process, the VM's
@@ -450,6 +453,7 @@ impl Command {
             Command::Cat(_)
             | Command::Files(_)
             | Command::Shell(_)
+            | Command::Diagnose(_)
             | Command::Gdb(_)
             | Command::Where(_)
             | Command::Threads(_)
@@ -512,6 +516,7 @@ impl Command {
             | Command::Cat(_)
             | Command::Files(_)
             | Command::Shell(_)
+            | Command::Diagnose(_)
             | Command::Gdb(_)
             | Command::Where(_)
             | Command::Threads(_)
@@ -669,6 +674,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Cat(args) => cmd::inspect::cat(&home, args),
         Command::Files(args) => cmd::inspect::files(&home, args),
         Command::Shell(args) => cmd::inspect::shell(&home, args),
+        Command::Diagnose(args) => cmd::inspect::diagnose(&home, args),
         Command::Gdb(args) => cmd::inspect::gdb(&home, args),
         Command::Where(args) => cmd::inspect::r#where(&home, args),
         Command::Threads(args) => cmd::inspect::threads(&home, args),
@@ -769,12 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_layer_goes_with_a_derivation_or_with_store_paths() {
-        // A layer holds store paths for a derivation's builder, as with
-        // `falsim nix --layer`, or for a command over store paths. Parses
-        // run and check with a layer beside each, and beside a root: a
-        // command in a root filesystem has no store to layer, and a run
-        // recorded already has its layers.
+    fn layers_go_with_a_derivation_store_paths_or_a_prepared_root() {
         let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
         assert!(parses("falsim check nixpkgs#hello --layer a.erofs"));
         assert!(parses(
@@ -787,8 +788,10 @@ mod tests {
         assert!(parses(
             "falsim run --store-path p --layer a.erofs --layer b.erofs -- true"
         ));
-        assert!(!parses("falsim run --layer a.erofs --root r -- true"));
-        assert!(!parses("falsim check --layer a.erofs --root r -- true"));
+        assert!(parses("falsim run --layer a.erofs --root r -- true"));
+        assert!(parses("falsim check --layer a.erofs --root r -- true"));
+        assert!(!parses("falsim run --layer a.erofs --image app -- true"));
+        assert!(!parses("falsim check --layer a.erofs --dockerfile f -- true"));
         assert!(!parses("falsim check --run abc --layer a.erofs"));
     }
 

@@ -144,6 +144,29 @@ pub fn from_tar_preserve_owner(tar: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// x86 boot_params has 128 E820 entries. Reserve seven for low and high
+/// RAM, the legacy hole, coverage, framebuffer and the extras slot.
+pub const MAX_ROOT_IMAGES: usize = 121;
+
+/// Let erofs-utils translate OCI deletion markers into OverlayFS metadata.
+/// mkfs accepts a truncated pipe, so require success on both sides.
+pub(crate) fn from_oci_layer(
+    out: &Path,
+    write: impl FnOnce(std::process::ChildStdin) -> Result<()>,
+) -> Result<()> {
+    let mut mkfs = mkfs_erofs_base()
+        .args(["--tar=f", "--aufs", "--ovlfs-strip=0"])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("running mkfs.erofs for an OCI layer")?;
+    let result = write(mkfs.stdin.take().context("missing mkfs.erofs stdin")?);
+    if !mkfs.wait()?.success() {
+        bail!("building OCI layer failed, mkfs.erofs must support --aufs and --ovlfs-strip=0");
+    }
+    result
+}
+
 /// An image of store paths, laid out as they appear under /nix/store: the
 /// guest mounts it there. `store` is where this machine has the paths'
 /// files: /nix/store itself, or the directory a store kept somewhere else

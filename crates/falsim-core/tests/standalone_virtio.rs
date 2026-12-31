@@ -172,6 +172,7 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
             &tmp.home,
             tag.to_string(),
             Source::Image {
+                oci_digest: None,
                 root: "initramfs".into(),
             },
             spec,
@@ -415,6 +416,7 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
             &tmp.home,
             tag.to_string(),
             Source::Image {
+                oci_digest: None,
                 root: "initramfs".into(),
             },
             spec,
@@ -504,6 +506,7 @@ fn determinism_counter_traps_sysgenid_and_getrandom() {
         &tmp_a.home,
         "det-fork-reseed".to_string(),
         Source::Image {
+            oci_digest: None,
             root: "initramfs".into(),
         },
         fork_spec,

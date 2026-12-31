@@ -470,6 +470,32 @@ pub fn shell_on_machine(
     input: Box<dyn Input>,
     console: Console,
 ) -> Result<()> {
+    run_shell(machine, step, session, input, Answer {
+        console: Some(console),
+        ..Answer::default()
+    })
+}
+
+pub(crate) fn capture_shell(
+    machine: &mut Machine,
+    step: u64,
+    session: Session,
+    input: Box<dyn Input>,
+    output: &mut dyn std::io::Write,
+) -> Result<()> {
+    run_shell(machine, step, session, input, Answer {
+        capture: Some(output),
+        ..Answer::default()
+    })
+}
+
+fn run_shell(
+    machine: &mut Machine,
+    step: u64,
+    session: Session,
+    input: Box<dyn Input>,
+    mut answer: Answer<'_>,
+) -> Result<()> {
     let Session {
         pid,
         size: (cols, rows),
@@ -485,10 +511,6 @@ pub fn shell_on_machine(
     };
     machine.request_inspection(&request.args())?;
 
-    let mut answer = Answer {
-        console: Some(console),
-        ..Answer::default()
-    };
     machine.set_input(Box::new(UntilDone {
         input,
         done: answer.done.clone(),
@@ -526,6 +548,9 @@ fn finish(
         let outcome = machine.run(Some(until), answer)?;
         if let Some(refused) = answer.tree.as_mut().and_then(|tree| tree.refused.take()) {
             return Err(refused).context("writing the tree");
+        }
+        if let Some(error) = answer.write_error.take() {
+            return Err(error).context("writing diagnostic output");
         }
         if answer.stdout_overflow {
             let cap = answer.max_stdout_bytes.unwrap_or(0);
@@ -596,6 +621,8 @@ struct Answer<'a> {
     status: Option<InspectStatus>,
     /// Where a shell's output goes, as it arrives.
     console: Option<Console>,
+    capture: Option<&'a mut dyn std::io::Write>,
+    write_error: Option<std::io::Error>,
     /// Where a tree goes, as it arrives, in place of `stdout`.
     tree: Option<TreeAnswer<'a>>,
     /// Set with the status, for the input to stop waiting.
@@ -645,7 +672,7 @@ impl Observer for Answer<'_> {
             .tree
             .as_ref()
             .is_some_and(|tree| tree.refused.is_some());
-        self.status.is_some() || self.stdout_overflow || refused
+        self.status.is_some() || self.write_error.is_some() || self.stdout_overflow || refused
     }
 
     fn record(&mut self, step: u64, record: &[u8]) {
@@ -680,6 +707,9 @@ impl Observer for Answer<'_> {
             {
                 if let Some(console) = &mut self.console {
                     console(bytes);
+                }
+                if let Some(output) = &mut self.capture && self.write_error.is_none() {
+                    self.write_error = output.write_all(bytes).err();
                 }
                 return;
             }

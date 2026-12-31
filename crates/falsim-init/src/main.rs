@@ -707,7 +707,8 @@ fn image_root(job: &Job, image_device: &str) -> Result<()> {
         0,
         &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
-    default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
+    // The image can have a hosts file in any of its read-only layers.
+    default_hosts(Path::new(IMAGE_ROOT), Path::new(IMAGE_ROOT))?;
     default_libvoidstar(Path::new(IMAGE_ROOT), &job.env)?;
     for dir in ["/dev", "/proc", "/sys"] {
         let target = format!("{IMAGE_ROOT}{dir}");

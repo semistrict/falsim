@@ -5,6 +5,7 @@
 
 mod command;
 pub(crate) mod startup;
+pub(crate) mod warm;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -863,6 +864,8 @@ struct ValidatedSavedSnapshot {
 /// already migrated into the content-addressed page store.
 #[derive(Clone)]
 pub(crate) struct DecodedSavedSnapshot {
+    images: std::sync::Arc<falsim_vmm::memory::ForkImages>,
+    pub(crate) fingerprint: Option<String>,
     pub(crate) manifest: falsim_trace::cluster::ClusterManifest,
     pub(crate) keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
@@ -1479,6 +1482,8 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
         crate::cluster::hydrate_node_monitor_idle(ckf);
     }
     Ok(DecodedSavedSnapshot {
+        images: Default::default(),
+        fingerprint: None,
         manifest: validated.manifest,
         keyframes,
         node_encoders: validated.node_encoders,
@@ -1716,18 +1721,16 @@ pub(crate) fn read_tree_snapshot(
         ))
         .context(payload);
     }
-    if kind == SNAPSHOT_KIND_STARTUP {
-        let digest = startup::digest(
-            &saved_row.payload,
-            kf_rows
-                .iter()
-                .map(|row| (row.cluster_ns, row.cluster_step, row.payload.as_slice())),
-            &net_events,
-            &node_records,
-        );
-        if saved_row.label.as_ref() != Some(&digest) {
-            return Err(anyhow::anyhow!("damaged startup snapshot")).context(payload);
-        }
+    let digest = startup::digest(
+        &saved_row.payload,
+        kf_rows
+            .iter()
+            .map(|row| (row.cluster_ns, row.cluster_step, row.payload.as_slice())),
+        &net_events,
+        &node_records,
+    );
+    if kind == SNAPSHOT_KIND_STARTUP && saved_row.label.as_ref() != Some(&digest) {
+        return Err(anyhow::anyhow!("damaged startup snapshot")).context(payload);
     }
     let raw = RawSavedSnapshot {
         manifest_json,
@@ -1758,6 +1761,8 @@ pub(crate) fn read_tree_snapshot(
         crate::cluster::hydrate_node_monitor_idle(ckf);
     }
     Ok(DecodedSavedSnapshot {
+        images: Default::default(),
+        fingerprint: Some(digest),
         manifest: validated.manifest,
         keyframes,
         node_encoders: validated.node_encoders,
@@ -1805,6 +1810,8 @@ fn decode_saved_snapshot_sqlite(path: &Path) -> Result<(DecodedSavedSnapshot, Op
     };
     Ok((
         DecodedSavedSnapshot {
+            images: Default::default(),
+            fingerprint: None,
             manifest: validated.manifest,
             keyframes,
             node_encoders: validated.node_encoders,
@@ -2041,6 +2048,7 @@ pub struct ClusterSession {
     finished: bool,
     suppress_result_file: bool,
     startup: Option<startup::Startup>,
+    warm_cuts: Vec<(String, SessionCheckpoint)>,
     force_record: bool,
     last_recorded: bool,
     guest_inspected_mounted_sources: bool,
@@ -2153,6 +2161,7 @@ impl ClusterSession {
             finished: false,
             suppress_result_file: false,
             startup: None,
+            warm_cuts: Vec::new(),
             force_record: false,
             last_recorded: false,
             guest_inspected_mounted_sources: false,
@@ -2377,6 +2386,7 @@ impl ClusterSession {
             finished: false,
             suppress_result_file: false,
             startup: None,
+            warm_cuts: Vec::new(),
             force_record: false,
             last_recorded: false,
             guest_inspected_mounted_sources: false,
@@ -2418,6 +2428,10 @@ impl ClusterSession {
         let pages = LayeredPages {
             local: Some(&store),
             ancestor: None,
+        };
+        let pages = falsim_vmm::memory::ForkPages {
+            pages: &pages,
+            images: &decoded.images,
         };
         let mut cluster = Cluster::restore(
             cluster_config.clone(),
@@ -2491,6 +2505,7 @@ impl ClusterSession {
             finished: false,
             suppress_result_file: false,
             startup: None,
+            warm_cuts: Vec::new(),
             force_record: false,
             last_recorded: false,
             guest_inspected_mounted_sources: false,
@@ -4171,9 +4186,10 @@ impl ClusterSession {
         self.capture_keyframe_now()?;
         let branch = self.capture_branch_state()?;
         let mut db = self.snapshot_db()?;
-        let id = db.snapshot_transaction(|writer| {
+        let mut digests = Vec::new();
+        let (id, fingerprint) = db.snapshot_transaction(|writer| {
             let json = if key.is_some() {
-                Some(request(self.publish_startup(writer)?)?)
+                Some(request(self.publish_startup(writer, &mut digests)?)?)
             } else {
                 None
             };
@@ -4184,7 +4200,10 @@ impl ClusterSession {
             self.write_tree_branch(writer, SNAPSHOT_KIND_SAVED, label, &branch, cache)
         })?;
         let manifest = self.manifest_with_inputs(&branch.source_inputs);
-        Ok((id, Self::decode_branch(manifest, branch)))
+        self.commit_warm_cuts(digests);
+        let mut decoded = Self::decode_branch(manifest, branch);
+        decoded.fingerprint = Some(fingerprint);
+        Ok((id, decoded))
     }
 
     fn snapshot_db(&self) -> Result<SessionDb> {
@@ -4219,7 +4238,7 @@ impl ClusterSession {
         });
         let ns = snap.branch.cluster_ns;
         let step = snap.branch.cluster_step;
-        let id = self.snapshot_db()?.snapshot_transaction(|writer| {
+        let (id, _) = self.snapshot_db()?.snapshot_transaction(|writer| {
             self.write_tree_branch(
                 writer,
                 SNAPSHOT_KIND_SAVED,
@@ -4241,7 +4260,7 @@ impl ClusterSession {
         label: Option<&str>,
         branch: &SessionBranchState,
         cache: Option<crate::session_db::CacheEntry<'_>>,
-    ) -> Result<i64> {
+    ) -> Result<(i64, String)> {
         let manifest = self.manifest_with_inputs(&branch.source_inputs);
         let parent_snap_id = if kind == SNAPSHOT_KIND_STARTUP {
             None
@@ -4270,7 +4289,7 @@ impl ClusterSession {
             .iter()
             .map(|ckf| Ok((ckf.cluster_ns, ckf.cluster_step, encode_keyframe(ckf)?)))
             .collect::<Result<Vec<_>>>()?;
-        let digest = (kind == SNAPSHOT_KIND_STARTUP).then(|| {
+        let digest = {
             startup::digest(
                 &state_bytes,
                 encoded
@@ -4279,13 +4298,17 @@ impl ClusterSession {
                 &branch.net_events,
                 &branch.node_records,
             )
-        });
-        writer.write_fork_snapshot(
+        };
+        let id = writer.write_fork_snapshot(
             ForkSnapshot {
                 kind,
                 cache,
                 parent_id: parent_snap_id,
-                label: digest.as_deref().or(label),
+                label: if kind == SNAPSHOT_KIND_STARTUP {
+                    Some(&digest)
+                } else {
+                    label
+                },
                 ns: branch.cluster_ns,
                 step: branch.cluster_step,
                 payload: &state_bytes,
@@ -4293,7 +4316,8 @@ impl ClusterSession {
             &encoded,
             &branch.net_events,
             &branch.node_records,
-        )
+        )?;
+        Ok((id, digest))
     }
 
     /// Callback children are temporary. Share the frozen pages in a single
@@ -4351,6 +4375,8 @@ impl ClusterSession {
             crate::cluster::hydrate_node_monitor_idle(ckf);
         }
         DecodedSavedSnapshot {
+            images: Default::default(),
+            fingerprint: None,
             manifest,
             keyframes,
             node_encoders: branch.node_encoders,
@@ -4485,6 +4511,14 @@ impl ClusterSession {
             .get(name)
             .with_context(|| format!("unknown cluster checkpoint {name:?}"))?
             .clone();
+        self.rewind_checkpoint(cp, branch)
+    }
+
+    fn rewind_checkpoint(
+        &mut self,
+        cp: SessionCheckpoint,
+        branch: Option<&BranchConfig>,
+    ) -> Result<(u64, u64, usize)> {
         struct BranchNetCollector(Vec<NetEvent>);
         impl ClusterObserver for BranchNetCollector {
             fn net_event(&mut self, event: &NetEvent) {
@@ -5184,6 +5218,7 @@ fn open_cluster_lock_file(home: &Home, id: &str) -> Result<(PathBuf, LockFile)> 
 
 /// Block readers during an import that also installs external inputs.
 pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<LockFile> {
+    home.forks.evict(id);
     let (lock_path, file) = open_cluster_lock_file(home, id)?;
     file.lock()
         .with_context(|| format!("acquiring exclusive cluster lock {}", lock_path.display()))?;
@@ -5194,6 +5229,7 @@ pub(crate) fn lock_cluster_exclusive(home: &Home, id: &str) -> Result<LockFile> 
 /// cluster `id`. Returns `Ok(None)` when another process is currently
 /// recording, publishing, or reading (`lock_cluster_read`) that cluster.
 pub(crate) fn try_lock_cluster_exclusive(home: &Home, id: &str) -> Result<Option<LockFile>> {
+    home.forks.evict(id);
     let (lock_path, file) = open_cluster_lock_file(home, id)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
