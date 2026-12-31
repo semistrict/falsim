@@ -43,7 +43,7 @@ npx falsim run examples/jepsen-nats/index.ts --scenario ab --replay
 # Healthy baseline (no faults): Jepsen queue checker passes (:valid? true, 0 lost)
 npx falsim run examples/jepsen-nats/index.ts --scenario healthy
 
-# Full Jepsen nemesis (partition + pause + clock + kill) driven by jepsen.falsim
+# Crash all replicas after the quiet period, then mix partition, pause, clock and kill faults.
 npx falsim run examples/jepsen-nats/index.ts --scenario chaos
 
 # Run all scenarios and verify deterministic bit-for-bit replay

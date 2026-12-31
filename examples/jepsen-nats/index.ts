@@ -90,7 +90,7 @@ export default defineWorkload({
         finalTimeLimit: 12,
         nemesisInterval: 3,
         syncInterval,
-        expectValid: false,
+        expectValid: syncInterval === "always",
         verifyReplay,
       });
     }
