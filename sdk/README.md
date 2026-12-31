@@ -456,6 +456,8 @@ attribute to run alongside your services. The Rust test adds the
 and `sim::report(value)` to attach JSON to the recording. The blocking
 `sim::fork` and `sim::fork_map` return JSON-serializable results to the parent.
 A batch accepts 1 to 256 inputs. Each encoded result must fit in 48,000 bytes.
+The encoded request path and JSON body together must fit in 65,024 bytes.
+The runner reserves the rest of the switch's 64 KiB buffer for HTTP headers.
 
 Use `sim::signal(name, payload)` to send a named JSON event.
 For Tokio use `meta_async`, `signal_async`, `call_async`, `report_async`, `branches_async`,
@@ -467,7 +469,9 @@ For separate recordings use `sim::branches(&values)`. Each copy continues
 with its own `branch`, `index`, `total` and `depth`. A failed leaf fails
 the case. Set `FALSIM_VERIFY_REPLAY=every` or use
 `verify_replay(Replay::Every)` to replay the root or every leaf and compare
-machine state. `Replay::Trace` compares the trace alone.
+machine state. This includes failed leaves. The runner reports replay errors
+alongside the original workload failure. `Replay::Every` requires recorded
+keyframes and rejects `FALSIM_KEYFRAMES=0`. `Replay::Trace` compares the trace alone.
 
 If the workload already has a driver, check its report in a host test.
 `Suite::new(spec)` takes a typed `ClusterSpecFile`. In a Tokio test,
@@ -493,7 +497,8 @@ Paths start at the Cargo package directory. File workloads run from the
 spec directory, so relative binds and the project-local `.falsim` store
 live there. The runner scopes recordings by source file and case name.
 `cache_key` opts into reusing the first branch-list snapshot. The key
-includes the resolved configuration and the server checks mounted inputs.
+includes the resolved configuration, virtual timeout and maximum fork
+depth. The server checks mounted inputs.
 Change the salt when replacing external inputs such as an image tag,
 build directory, kernel or CLI. Set `FALSIM_NO_SNAPSHOT_CACHE=1` for a cold run.
 

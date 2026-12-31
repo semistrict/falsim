@@ -11,8 +11,21 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 const MAX_RESPONSE: usize = 32 << 20;
+// The switch buffers 64 KiB including the request line and headers. Reserve
+// space for the fixed HTTP fields emitted by both guest clients.
+const MAX_PATH_AND_BODY: usize = 64 * 1024 - 512;
+
+fn encode_request(path: &str, body: Option<Value>) -> Result<Option<Vec<u8>>> {
+    let bytes = body.as_ref().map(serde_json::to_vec).transpose()?;
+    ensure!(
+        path.len() + bytes.as_ref().map_or(0, Vec::len) <= MAX_PATH_AND_BODY,
+        "guest control request exceeds {MAX_PATH_AND_BODY} bytes for path and body"
+    );
+    Ok(bytes)
+}
 
 fn request(path: &str, body: Option<Value>) -> Result<Value> {
+    let body = encode_request(path, body)?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
@@ -24,7 +37,7 @@ fn request(path: &str, body: Option<Value>) -> Result<Value> {
         Some(payload) => agent
             .post(&url)
             .content_type("application/json")
-            .send(serde_json::to_vec(&payload)?)?,
+            .send(payload)?,
         None => agent.get(&url).call()?,
     };
     let status = response.status();
@@ -37,11 +50,12 @@ fn request(path: &str, body: Option<Value>) -> Result<Value> {
 }
 
 async fn request_async(path: &str, body: Option<Value>) -> Result<Value> {
+    let body = encode_request(path, body)?;
     let stream = TcpStream::connect(("falsim", 80)).await?;
     exchange(stream, path, body).await
 }
 
-async fn exchange(stream: TcpStream, path: &str, body: Option<Value>) -> Result<Value> {
+async fn exchange(stream: TcpStream, path: &str, body: Option<Vec<u8>>) -> Result<Value> {
     let builder = Request::builder()
         .uri(path)
         .header("Host", "falsim")
@@ -50,7 +64,7 @@ async fn exchange(stream: TcpStream, path: &str, body: Option<Value>) -> Result<
         Some(payload) => builder
             .method("POST")
             .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&payload)?)))?,
+            .body(Full::new(Bytes::from(payload)))?,
         None => builder.body(Full::new(Bytes::new()))?,
     };
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
@@ -342,6 +356,29 @@ mod tests {
                 .to_string()
                 .contains("48000")
         );
+    }
+
+    #[tokio::test]
+    async fn control_request_limit_includes_the_encoded_path_and_body() -> Result<()> {
+        let path = signal_path("x /?");
+        let value = "x".repeat(MAX_PATH_AND_BODY - path.len() - 2);
+        encode_request(&path, Some(json!(value)))?;
+        let too_big = json!(value + "x");
+        for result in [
+            signal("x /?", too_big.clone()),
+            signal_async("x /?", too_big).await,
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("guest control request exceeds")
+            );
+        }
+        assert!(encode_request(&"x".repeat(MAX_PATH_AND_BODY + 1), None).is_err());
+        let envelope = callback_result(Ok("x".repeat(47_990)))?;
+        encode_request("/fork", Some(envelope))?;
+        Ok(())
     }
 
     #[tokio::test]

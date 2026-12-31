@@ -7,7 +7,9 @@ use anyhow::{Context, Result, ensure};
 use prost::Message;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tonic::client::Grpc;
 use tonic::codegen::http::uri::PathAndQuery;
@@ -19,7 +21,10 @@ use super::proto::{
 };
 
 pub(super) struct Server {
-    child: Child,
+    #[cfg(test)]
+    socket: std::path::PathBuf,
+    shutdown: oneshot::Sender<()>,
+    exit: JoinHandle<Result<()>>,
     client: Grpc<Channel>,
 }
 
@@ -50,10 +55,27 @@ impl Server {
             .args(["cluster", "serve", "--exit-on-stdin-eof"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {bin:?} cluster serve"))?;
-        let stdout = child.stdout.as_mut().context("missing server stdout")?;
+        let stdout = child.stdout.take().context("missing server stdout")?;
+        // A cancelled startup or RPC drops the sender. Give the server EOF
+        // so it can unlink its private socket before resorting to a kill.
+        // If the entire runtime exits, dropping the pipe still delivers EOF.
+        let (shutdown, cancelled) = oneshot::channel();
+        let exit = tokio::spawn(async move {
+            let _ = cancelled.await;
+            drop(child.stdin.take());
+            let Ok(status) = timeout(Duration::from_secs(5), child.wait()).await else {
+                child.kill().await?;
+                anyhow::bail!("timed out stopping falsim cluster serve");
+            };
+            let status = status?;
+            ensure!(
+                status.success(),
+                "falsim cluster serve exited with {status}"
+            );
+            Ok(())
+        });
         let mut lines = BufReader::new(stdout).lines();
         let ready = timeout(Duration::from_secs(30), lines.next_line())
             .await
@@ -68,7 +90,16 @@ impl Server {
             .connect()
             .await?;
         let client = Grpc::new(channel).max_decoding_message_size(64 * 1024 * 1024);
-        Ok(Self { child, client })
+        Ok(Self {
+            #[cfg(test)]
+            socket: ready["socket"]
+                .as_str()
+                .context("missing Unix socket")?
+                .into(),
+            shutdown,
+            exit,
+            client,
+        })
     }
 
     pub(super) async fn close(mut self) -> Result<()> {
@@ -80,15 +111,8 @@ impl Server {
             self.call::<_, ShutdownResponse>("Shutdown", ShutdownRequest {}),
         )
         .await;
-        drop(self.child.stdin.take());
-        let status = timeout(Duration::from_secs(5), self.child.wait())
-            .await
-            .context("stopping falsim cluster serve")??;
-        ensure!(
-            status.success(),
-            "falsim cluster serve exited with {status}"
-        );
-        Ok(())
+        drop(self.shutdown);
+        self.exit.await?
     }
 
     async fn call<Req, Res>(&mut self, method: &str, request: Req) -> Result<Res>
@@ -149,10 +173,63 @@ impl Server {
             )
             .await
             .with_context(|| format!("replaying {id}"))?;
-        ensure!(
-            response["identical"] == true,
-            "replay mismatch for {id} ({mode}): {response}"
-        );
+        verify_replay(id, replay, &response)
+    }
+}
+
+fn verify_replay(id: &str, replay: Replay, response: &Value) -> Result<()> {
+    ensure!(
+        response["identical"] == true,
+        "replay mismatch for {id} ({replay:?}): {response}"
+    );
+    ensure!(
+        replay != Replay::Every
+            || response["keyframes_compared"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+        "replay of {id} compared no machine keyframes"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "requires a Falsim CLI and guest images"]
+    async fn cancellation_reaps_the_server_and_removes_its_socket() -> Result<()> {
+        let (ready, socket) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let server = Server::start(std::path::Path::new(".")).await.unwrap();
+            ready.send(server.socket.clone()).unwrap();
+            std::future::pending::<()>().await;
+            server.close().await.unwrap();
+        });
+        let path = socket.await?;
+        assert!(path.exists());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        timeout(Duration::from_secs(8), async {
+            while path.parent().unwrap().exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
         Ok(())
+    }
+
+    #[test]
+    fn machine_replay_requires_an_actual_comparison() {
+        let mut response = json!({"identical": true});
+        assert!(verify_replay("id", Replay::Every, &response).is_err());
+        response["keyframes_compared"] = json!(0);
+        assert!(verify_replay("id", Replay::Every, &response).is_err());
+        assert!(verify_replay("id", Replay::Trace, &response).is_ok());
+        response["keyframes_compared"] = json!(1);
+        verify_replay("id", Replay::Every, &response).unwrap();
+        response["identical"] = json!(false);
+        assert!(verify_replay("id", Replay::Every, &response).is_err());
     }
 }

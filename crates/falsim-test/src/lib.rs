@@ -289,6 +289,14 @@ impl Suite {
             Some(mode) => mode,
             None => Replay::from_env()?,
         };
+        ensure!(
+            replay != Replay::Every
+                || !matches!(
+                    std::env::var("FALSIM_KEYFRAMES").as_deref(),
+                    Ok("0" | "false" | "no" | "off")
+                ),
+            "Replay::Every requires keyframes. Remove the FALSIM_KEYFRAMES override"
+        );
         let mut workload: ClusterSpecFile = match self.workload {
             Some(Workload::Path(path)) if path.extension().is_some_and(|e| e == "json") => {
                 let data = tokio::fs::read(&path)
@@ -345,7 +353,7 @@ impl Suite {
         request.start_params_json = Some(serde_json::to_string(&spec)?);
         request.keyframes = Some(true);
         if let Some(key) = self.cache {
-            request.cache_key = cache_key(&spec, &key)?;
+            request.cache_key = cache_key(&spec, &key, &request)?;
         }
         let response = server.json("RunForkTree", request).await?;
         let report: Report = serde_json::from_value(response)?;
@@ -355,6 +363,7 @@ impl Suite {
     async fn run_on(self, server: &mut Server, test: Option<&str>) -> Result<Report> {
         let (report, drivers, replay) = self.run_tree(server, test).await?;
         let leaves = leaves(&report.branches);
+        let mut errors = Vec::new();
         if report.verdict != "passed"
             || report.passed_leaves != report.total_leaves
             || report.failed_leaves != 0
@@ -367,43 +376,53 @@ impl Suite {
                     }
                 }
             }
-            bail!(
+            errors.push(format!(
                 "Falsim workload failed: {}",
                 serde_json::to_string_pretty(&report)?
-            );
+            ));
         }
-        ensure!(
-            report.total_leaves == leaves.len().max(1),
-            "invalid Falsim leaf count"
-        );
-        if let Some(name) = test {
-            driver::check_completion(&report, &leaves, name)?;
+        if report.total_leaves != leaves.len().max(1) {
+            errors.push("invalid Falsim leaf count".into());
+        }
+        if let Some(name) = test
+            && let Err(e) = driver::check_completion(&report, &leaves, name)
+        {
+            errors.push(e.to_string());
         }
         if replay != Replay::Off {
-            if leaves.is_empty() {
-                server
-                    .replay(
-                        report
-                            .root_cluster_id
-                            .as_deref()
-                            .context("missing root recording")?,
-                        replay,
-                    )
-                    .await?;
-            }
-            for leaf in leaves {
-                server
-                    .replay(
-                        leaf.cluster_id
-                            .as_deref()
-                            .context("missing branch recording")?,
-                        replay,
-                    )
-                    .await?;
-            }
+            errors.extend(
+                replay_recordings(&report, &leaves, async |id| server.replay(id, replay).await)
+                    .await,
+            );
         }
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
         Ok(report)
     }
+}
+
+// Keep the workload failure and check every available recording, even if
+// another leaf failed to record or diverged during replay.
+async fn replay_recordings(
+    report: &Report,
+    leaves: &[&ForkBranchResult],
+    mut replay: impl AsyncFnMut(&str) -> Result<()>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let root = leaves
+        .is_empty()
+        .then_some(report.root_cluster_id.as_deref());
+    let branches = leaves.iter().map(|leaf| leaf.cluster_id.as_deref());
+    for (index, id) in root.into_iter().chain(branches).enumerate() {
+        match id {
+            Some(id) => {
+                if let Err(e) = replay(id).await {
+                    errors.push(format!("replay of {id} failed: {e:#}"));
+                }
+            }
+            None => errors.push(format!("missing recording for leaf {index}")),
+        }
+    }
+    errors
 }
 
 fn leaves(branches: &[ForkBranchResult]) -> Vec<&ForkBranchResult> {
@@ -418,7 +437,7 @@ fn leaves(branches: &[ForkBranchResult]) -> Vec<&ForkBranchResult> {
     out
 }
 
-fn cache_key(spec: &Value, salt: &str) -> Result<Option<String>> {
+fn cache_key(spec: &Value, salt: &str, request: &RunForkTreeRequest) -> Result<Option<String>> {
     if std::env::var("FALSIM_NO_SNAPSHOT_CACHE").as_deref() == Ok("1")
         || std::env::var("FALSIM_SNAPSHOT_CACHE").as_deref() == Ok("0")
     {
@@ -442,13 +461,69 @@ fn cache_key(spec: &Value, salt: &str) -> Result<Option<String>> {
     ] {
         env.insert(key, std::env::var(format!("FALSIM_{key}")).ok());
     }
+    Ok(Some(cache_digest(spec, salt, request, day, &env)?))
+}
+
+fn cache_digest(
+    spec: &Value,
+    salt: &str,
+    request: &RunForkTreeRequest,
+    day: u64,
+    env: &BTreeMap<&str, Option<String>>,
+) -> Result<String> {
     let bytes = serde_json::to_vec(&(
-        "falsim-rust-v1",
+        "falsim-rust-v2",
         std::env::consts::ARCH,
         day,
         spec,
         salt,
         env,
+        request.timeout_ms,
+        request.max_depth,
     ))?;
-    Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, Report, Suite, cache_digest, ensure, json, leaves, replay_recordings};
+
+    #[test]
+    fn warm_setup_is_scoped_to_timeout_and_depth() {
+        let digest = |suite: Suite| {
+            cache_digest(&json!({}), "salt", &suite.request, 1, &BTreeMap::new()).unwrap()
+        };
+        let suite = Suite::default().timeout_ms(1_000).max_depth(4);
+        let original = digest(suite.clone());
+        assert_ne!(original, digest(suite.clone().timeout_ms(100)));
+        assert_ne!(original, digest(suite.clone().max_depth(1)));
+        assert_eq!(original, digest(suite.branches(&[json!(2)])));
+    }
+
+    #[tokio::test]
+    async fn failed_leaves_and_replay_errors_do_not_skip_other_recordings() {
+        let branch = |id: Option<&str>| {
+            json!({
+                "branch": 0, "index": 0, "depth": 1, "cluster_id": id,
+                "verdict": "failed", "cluster_ns": 0, "wall_ms": 0
+            })
+        };
+        let report: Report = serde_json::from_value(json!({
+            "verdict": "failed", "total_leaves": 3, "passed_leaves": 0,
+            "failed_leaves": 3, "wall_ms": 0, "cache_hit": false,
+            "branches": [branch(Some("first")), branch(None), branch(Some("last"))]
+        }))
+        .unwrap();
+        let mut calls = Vec::new();
+        let errors = replay_recordings(&report, &leaves(&report.branches), async |id| {
+            calls.push(id.to_owned());
+            ensure!(id != "first", "divergence");
+            Ok(())
+        })
+        .await;
+        assert_eq!(calls, ["first", "last"]);
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].contains("divergence"));
+        assert!(errors[1].contains("missing recording"));
+    }
 }
