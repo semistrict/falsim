@@ -4779,6 +4779,11 @@ struct LiveNode {
     /// `self.backend` on macOS.
     #[cfg(target_os = "macos")]
     restart_worker_meta: Option<ActiveTemplateMeta>,
+    /// True while `restart_node_transactional` holds a detached local HVF VM
+    /// outside `self.backend` so `boot_fresh` stages any cold replacement in a
+    /// child worker instead of colliding with this process's single HVF slot.
+    #[cfg(target_os = "macos")]
+    local_slot_held_for_restart: bool,
     /// Set on macOS when the guest `initrd` does not emit `falsim-pre-mount`.
     #[cfg(target_os = "macos")]
     restart_unsupported: bool,
@@ -5773,7 +5778,9 @@ impl LiveNode {
         // child worker process and promote `self.backend` only on commit.
         #[cfg(target_os = "macos")]
         let macos_promoted_cold: Option<(NodeMeta, Option<Box<Coverage>>)> =
-            if matches!(self.backend, NodeBackend::Local(Some(_))) {
+            if matches!(self.backend, NodeBackend::Local(Some(_)))
+                || self.local_slot_held_for_restart
+            {
                 let xfer = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
                     {
@@ -6108,6 +6115,24 @@ impl LiveNode {
     ) -> Result<bool> {
         #[cfg(not(target_os = "macos"))]
         let _ = has_cluster_checkpoints;
+        // On macOS HVF (1 VM/process), run the local checkpoint guard BEFORE
+        // the `fast_restart` early return so even a cold restart cannot drop a
+        // checkpointed local VM when promoting to a child worker (#8161, #8162).
+        #[cfg(target_os = "macos")]
+        if let NodeBackend::Local(opt) = &self.backend
+            && opt.is_some()
+            && (has_cluster_checkpoints
+                || !self.parked_machines.is_empty()
+                || !self.disk_checkpoints.is_empty()
+                || opt.as_ref().is_some_and(|m| m.has_checkpoints()))
+        {
+            bail!(
+                "cannot restart checkpointed local macOS HVF node {} \
+                 (Hypervisor.framework allows only one VM per process; \
+                 release checkpoints or use the worker backend)",
+                self.cfg.name
+            );
+        }
         if !self.cfg.config.fast_restart {
             return Ok(true);
         }
@@ -6120,24 +6145,6 @@ impl LiveNode {
                     .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()));
                 #[cfg(target_os = "macos")]
                 if opt.is_some() {
-                    // If this local HVF VM or cluster holds checkpoints,
-                    // crashing it would park the local VM (occupying this
-                    // process's sole HVF VM slot) and promoting to a child
-                    // worker would detach local disk checkpoints (#8161, #8162).
-                    // Reject before Crash mutates any state so the cluster
-                    // stays unpoisoned and existing checkpoints remain usable.
-                    if has_cluster_checkpoints
-                        || !self.parked_machines.is_empty()
-                        || !self.disk_checkpoints.is_empty()
-                        || opt.as_ref().is_some_and(|m| m.has_checkpoints())
-                    {
-                        bail!(
-                            "cannot restart checkpointed local macOS HVF node {} \
-                             (Hypervisor.framework allows only one VM per process; \
-                             release checkpoints or use the worker backend)",
-                            self.cfg.name
-                        );
-                    }
                     // macOS HVF allows only one VM per process, so stage the
                     // pre-mount template in a dedicated child worker process
                     // while the local VM stays live. This enforces `deadline`
@@ -7827,6 +7834,8 @@ impl Cluster {
                     #[cfg(target_os = "macos")]
                     restart_worker_meta: None,
                     #[cfg(target_os = "macos")]
+                    local_slot_held_for_restart: false,
+                    #[cfg(target_os = "macos")]
                     restart_unsupported: !node_cfg.config.fast_restart,
                     disk: None,
                     disk_checkpoints: BTreeMap::new(),
@@ -7903,6 +7912,8 @@ impl Cluster {
                     restart_worker: None,
                     #[cfg(target_os = "macos")]
                     restart_worker_meta: None,
+                    #[cfg(target_os = "macos")]
+                    local_slot_held_for_restart: false,
                     #[cfg(target_os = "macos")]
                     restart_unsupported: !node_cfg.config.fast_restart,
                     disk,
@@ -8095,6 +8106,7 @@ impl Cluster {
                     parked_workers: BTreeMap::new(),
                     restart_worker: None,
                     restart_worker_meta: None,
+                    local_slot_held_for_restart: false,
                     restart_unsupported: !fast_restart,
                     disk: None,
                     disk_checkpoints: BTreeMap::new(),
@@ -8280,6 +8292,8 @@ impl Cluster {
                 restart_worker: None,
                 #[cfg(target_os = "macos")]
                 restart_worker_meta: None,
+                #[cfg(target_os = "macos")]
+                local_slot_held_for_restart: false,
                 #[cfg(target_os = "macos")]
                 restart_unsupported: !fast_restart,
                 disk: None,
@@ -12063,6 +12077,381 @@ impl Cluster {
         }
     }
 
+    /// Transactionally restarts `idx` (crashing it first if it is currently
+    /// running). Pre-warms any reusable restart template and validates boot
+    /// counters before mutating state; for live local nodes, holds the live VM
+    /// and a disk checkpoint until the replacement VM boots so a failed restart
+    /// restores the pre-request VM, unflushed disk, switch, and step intact.
+    ///
+    /// Returns `Ok(did_crash)` indicating whether a `FaultKind::Crash` was
+    /// applied before `FaultKind::Restart`.
+    pub fn restart_node_transactional(
+        &mut self,
+        idx: usize,
+        obs: &mut dyn ClusterObserver,
+    ) -> Result<bool> {
+        self.ensure_not_poisoned()?;
+        let Some(node) = self.nodes.get(idx) else {
+            bail!("restart target node index {idx} out of range");
+        };
+        node.boot_count.checked_add(1).ok_or_else(|| {
+            anyhow!("node {} boot_count overflow during Restart", node.cfg.name)
+        })?;
+        self.prewarm_restart_templates(&[idx], None)?;
+
+        if self.node_is_crashed(idx) {
+            self.apply_fault_now(&FaultKind::Restart { node: idx }, obs)?;
+            return Ok(false);
+        }
+
+        let saved_switch = self.switch.clone();
+        let saved_step = self.cluster_step;
+        let saved_disk_cp = if let Some(d) = self.nodes[idx].disk.as_ref() {
+            let mut g = d.lock().map_err(|_| {
+                anyhow!("virtual disk lock poisoned on {}", self.nodes[idx].cfg.name)
+            })?;
+            Some(g.checkpoint())
+        } else {
+            None
+        };
+
+        // For local VMs (including active template boots), always hold the live
+        // Machine outside `on_crash` so `reclaim_or_park` / `checkout_and_rewind`
+        // cannot overwrite or drop it before `Restart` succeeds.
+        // For worker-backed nodes, stage a temporary rollback checkpoint on the
+        // worker before `Crash` so a recoverable `Boot` failure rewinds the
+        // original VM and disk without poisoning the cluster.
+        let is_local = matches!(self.nodes[idx].backend, NodeBackend::Local(_));
+        let mut held_machine: Option<(u64, Box<Machine>)> = None;
+        let saved_active_template_gen: Option<u64> = match &self.nodes[idx].restart_template {
+            RestartTemplate::Ready { active_vm_gen, .. } => *active_vm_gen,
+            _ => None,
+        };
+        let saved_node_fields = {
+            let n = &self.nodes[idx];
+            (
+                n.meta.clone(),
+                n.paused,
+                n.step_base,
+                n.coverage_carry.clone(),
+                n.carry_gen,
+                n.sched_fuzz_carry,
+                n.sched_fuzz_boot_base,
+                n.pending_rx.clone(),
+                n.pending_vsock_responses.clone(),
+                n.vm_gen,
+                n.next_vm_gen,
+            )
+        };
+        let mut worker_rollback_cp: Option<(Option<CheckpointId>, Option<u64>)> = None;
+        if is_local {
+            let n = &mut self.nodes[idx];
+            let saved_vm_gen = n.vm_gen;
+            // Capture live carry/steps before detaching `m` so `on_crash`
+            // records identical step_base and coverage carry.
+            let live_cov = n.coverage()?.map(Box::new);
+            let live_sf = n.sched_fuzz_events()?;
+            if let NodeBackend::Local(opt) = &mut n.backend
+                && let Some(m) = opt.take()
+            {
+                let live_steps = m.step();
+                n.coverage_carry = live_cov;
+                n.sched_fuzz_carry = live_sf;
+                n.step_base = n.step_base.saturating_add(live_steps);
+                #[cfg(target_os = "macos")]
+                {
+                    n.local_slot_held_for_restart = true;
+                }
+                held_machine = Some((saved_vm_gen, m));
+            }
+        } else if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+            w.send(WorkerReq::Checkpoint)?;
+            match w.recv()? {
+                WorkerResp::Checkpointed(res) => {
+                    worker_rollback_cp = Some(res?);
+                }
+                _ => bail!(
+                    "unexpected response to Checkpoint before restart on node {}",
+                    self.nodes[idx].cfg.name
+                ),
+            }
+        }
+
+        let at_ns = self.cluster_ns;
+        let mut crash_events = Vec::new();
+        let crash_res = {
+            let mut hooks = ClusterFaultHooks {
+                nodes: &mut self.nodes,
+                poisoned: &mut self.poisoned,
+                cluster_ns: self.cluster_ns,
+                min_skew_ns: self.min_skew_ns,
+                dirty_log: self.dirty_log,
+                edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                deadline: None,
+                has_cluster_checkpoints: !self.checkpoints.is_empty(),
+            };
+            self.switch.apply_immediate_fault_with(
+                at_ns,
+                &FaultKind::Crash { node: idx },
+                &mut crash_events,
+                &mut hooks,
+            )
+        };
+        if let Err(err) = crash_res {
+            self.switch = saved_switch;
+            self.cluster_step = saved_step;
+            #[cfg(target_os = "macos")]
+            {
+                self.nodes[idx].local_slot_held_for_restart = false;
+            }
+            if let (Some(d), Some(cp)) = (self.nodes[idx].disk.as_ref(), saved_disk_cp.as_ref())
+                && let Ok(mut g) = d.lock()
+            {
+                g.rewind(cp);
+            }
+            let (
+                saved_meta,
+                saved_paused,
+                saved_step_base,
+                saved_cov_carry,
+                saved_carry_gen,
+                saved_sf_carry,
+                saved_sf_base,
+                saved_rx,
+                saved_vsock,
+                saved_vm_gen,
+                saved_next_vm_gen,
+            ) = saved_node_fields;
+            if is_local && let Some((_, m)) = held_machine.take() {
+                let n = &mut self.nodes[idx];
+                n.backend = NodeBackend::Local(Some(m));
+                n.vm_gen = saved_vm_gen;
+                n.next_vm_gen = saved_next_vm_gen;
+                n.meta = saved_meta;
+                n.paused = saved_paused;
+                n.step_base = saved_step_base;
+                n.coverage_carry = saved_cov_carry;
+                n.carry_gen = saved_carry_gen;
+                n.sched_fuzz_carry = saved_sf_carry;
+                n.sched_fuzz_boot_base = saved_sf_base;
+                n.pending_rx = saved_rx;
+                n.pending_vsock_responses = saved_vsock;
+                if let RestartTemplate::Ready { active_vm_gen, .. } = &mut n.restart_template {
+                    *active_vm_gen = saved_active_template_gen;
+                }
+            } else if let Some((cp_id, disk_cp)) = worker_rollback_cp.take()
+                && let NodeBackend::Worker(w) = &self.nodes[idx].backend
+            {
+                let rolled_back = w
+                    .send(WorkerReq::RollbackCheckpoint {
+                        id: cp_id,
+                        vm_gen: saved_vm_gen,
+                        disk_cp,
+                    })
+                    .and_then(|()| w.recv())
+                    .is_ok_and(|r| matches!(r, WorkerResp::Unit));
+                if !rolled_back {
+                    self.poisoned = Some(format!(
+                        "failed to roll back temporary restart checkpoint on node {}",
+                        self.nodes[idx].cfg.name
+                    ));
+                }
+            }
+            return Err(err);
+        }
+        self.cluster_step = self.cluster_step.saturating_add(1);
+
+        let mut restart_events = Vec::new();
+        let restart_res = {
+            let mut hooks = ClusterFaultHooks {
+                nodes: &mut self.nodes,
+                poisoned: &mut self.poisoned,
+                cluster_ns: self.cluster_ns,
+                min_skew_ns: self.min_skew_ns,
+                dirty_log: self.dirty_log,
+                edge_pause_ppm: self.switch.config().edge_pause_ppm,
+                edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
+                deadline: None,
+                has_cluster_checkpoints: !self.checkpoints.is_empty(),
+            };
+            self.switch.apply_immediate_fault_with(
+                at_ns,
+                &FaultKind::Restart { node: idx },
+                &mut restart_events,
+                &mut hooks,
+            )
+        };
+        match restart_res {
+            Ok(_) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.nodes[idx].local_slot_held_for_restart = false;
+                }
+                if let Some((vm_gen, m)) = held_machine.take() {
+                    let n = &mut self.nodes[idx];
+                    if matches!(n.backend, NodeBackend::Local(_)) {
+                        n.restart_template.reclaim_or_park(
+                            vm_gen,
+                            m,
+                            &mut n.parked_machines,
+                            &mut n.parked_restart_gens,
+                        );
+                    }
+                }
+                if let Some((cp_id, disk_cp)) = worker_rollback_cp.take() {
+                    let saved_vm_gen = saved_node_fields.9;
+                    let n = &mut self.nodes[idx];
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some(parked_w) = n.parked_workers.get(&saved_vm_gen) {
+                            let _ = parked_w.send(WorkerReq::ReleaseCheckpoint {
+                                id: cp_id,
+                                vm_gen: saved_vm_gen,
+                                disk_cp,
+                                parked: true,
+                            });
+                            if let Ok(WorkerResp::Released(Ok(false))) = parked_w.recv() {
+                                n.parked_workers.remove(&saved_vm_gen);
+                            }
+                        } else if let NodeBackend::Worker(w) = &n.backend {
+                            let _ = w.send(WorkerReq::ReleaseCheckpoint {
+                                id: cp_id,
+                                vm_gen: saved_vm_gen,
+                                disk_cp,
+                                parked: false,
+                            });
+                            let _ = w.recv();
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if let NodeBackend::Worker(w) = &n.backend {
+                            let _ = w.send(WorkerReq::ReleaseCheckpoint {
+                                id: cp_id,
+                                vm_gen: saved_vm_gen,
+                                disk_cp,
+                            });
+                            let _ = w.recv();
+                        }
+                    }
+                }
+                self.cluster_step = self.cluster_step.saturating_add(1);
+                self.flush_net_events(&mut crash_events, obs);
+                self.flush_net_events(&mut restart_events, obs);
+                Ok(true)
+            }
+            Err(err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.nodes[idx].local_slot_held_for_restart = false;
+                }
+                let (
+                    saved_meta,
+                    saved_paused,
+                    saved_step_base,
+                    saved_cov_carry,
+                    saved_carry_gen,
+                    saved_sf_carry,
+                    saved_sf_base,
+                    saved_rx,
+                    saved_vsock,
+                    saved_vm_gen,
+                    saved_next_vm_gen,
+                ) = saved_node_fields;
+                let mut fully_restored = false;
+                if is_local {
+                    let n = &mut self.nodes[idx];
+                    let restored = held_machine
+                        .take()
+                        .map(|(_, m)| m)
+                        .or_else(|| n.parked_machines.remove(&saved_vm_gen));
+                    if let Some(m) = restored {
+                        n.backend = NodeBackend::Local(Some(m));
+                        n.vm_gen = saved_vm_gen;
+                        n.next_vm_gen = saved_next_vm_gen;
+                        n.meta = saved_meta;
+                        n.paused = saved_paused;
+                        n.step_base = saved_step_base;
+                        n.coverage_carry = saved_cov_carry;
+                        n.carry_gen = saved_carry_gen;
+                        n.sched_fuzz_carry = saved_sf_carry;
+                        n.sched_fuzz_boot_base = saved_sf_base;
+                        n.pending_rx = saved_rx;
+                        n.pending_vsock_responses = saved_vsock;
+                        if let RestartTemplate::Ready { active_vm_gen, .. } =
+                            &mut n.restart_template
+                        {
+                            *active_vm_gen = saved_active_template_gen;
+                        }
+                        fully_restored = true;
+                    }
+                } else if let Some((cp_id, disk_cp)) = worker_rollback_cp.take()
+                    && let NodeBackend::Worker(w) = &self.nodes[idx].backend
+                {
+                    let rewound_meta = w
+                        .send(WorkerReq::Rewind {
+                            id: cp_id,
+                            vm_gen: saved_vm_gen,
+                            disk_cp,
+                            schedule: None,
+                            disk_faults: None,
+                        })
+                        .and_then(|()| w.recv())
+                        .ok()
+                        .and_then(|resp| match resp {
+                            WorkerResp::Rewound(Ok((meta, _))) => Some(meta),
+                            _ => None,
+                        });
+                    if let Some(meta) = rewound_meta {
+                        // Rewinding makes `cp_id` the active leaf anchor, so clean
+                        // it up with `RollbackCheckpoint` (not `ReleaseCheckpoint`,
+                        // which rejects the active anchor).
+                        let cleaned = w
+                            .send(WorkerReq::RollbackCheckpoint {
+                                id: cp_id,
+                                vm_gen: saved_vm_gen,
+                                disk_cp,
+                            })
+                            .and_then(|()| w.recv())
+                            .is_ok_and(|r| matches!(r, WorkerResp::Unit));
+                        if cleaned {
+                            let n = &mut self.nodes[idx];
+                            n.vm_gen = saved_vm_gen;
+                            n.next_vm_gen = saved_next_vm_gen;
+                            n.meta = meta.or(saved_meta);
+                            n.paused = saved_paused;
+                            n.step_base = saved_step_base;
+                            n.coverage_carry = saved_cov_carry;
+                            n.carry_gen = saved_carry_gen;
+                            n.sched_fuzz_carry = saved_sf_carry;
+                            n.sched_fuzz_boot_base = saved_sf_base;
+                            n.pending_rx = saved_rx;
+                            n.pending_vsock_responses = saved_vsock;
+                            fully_restored = true;
+                        }
+                    }
+                }
+                if fully_restored {
+                    self.switch = saved_switch;
+                    self.cluster_step = saved_step;
+                    if let (Some(d), Some(cp)) =
+                        (self.nodes[idx].disk.as_ref(), saved_disk_cp.as_ref())
+                        && let Ok(mut g) = d.lock()
+                    {
+                        g.rewind(cp);
+                    }
+                } else {
+                    self.poisoned = Some(format!(
+                        "transactional restart failed on node {}: {err}",
+                        self.nodes[idx].cfg.name
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Immediately applies an interactive fault (partition, heal, set_link,
     /// crash, restart) at the cluster's current `(cluster_ns, cluster_step)`
     /// and bumps `cluster_step` so each fault has a unique deterministic point.
@@ -12835,6 +13224,11 @@ impl Cluster {
                         falsim_trace::io_records::mark_reset(&mut rec);
                         self.nodes[idx].reset_io_next = false;
                     }
+                    if let Ok(ev) = falsim_trace::Event::decode(step, &rec)
+                        && ev.antithesis_signal().is_some()
+                    {
+                        self.switch.bump_control_signal_seq();
+                    }
                     obs.node_record(idx, step, &rec);
                 }
                 for (step, byte) in &reply.events.serial {
@@ -13572,9 +13966,10 @@ impl Cluster {
                 .note_dropped(frame.deliver_at_ns, &frame, DropReason::Partitioned, events);
             return Ok(());
         }
+        let is_control_frame = frame.src == crate::control::CONTROL_SRC_NODE;
         // Paused nodes freeze their vCPU and queue arriving packets until resumed.
         if self.nodes[dst].paused {
-            if self.nodes[dst].pending_rx.len() < 512 {
+            if is_control_frame || self.nodes[dst].pending_rx.len() < 512 {
                 self.nodes[dst].pending_rx.push_back(frame);
             } else {
                 self.switch
@@ -13592,7 +13987,7 @@ impl Cluster {
         self.drain_pending_rx(dst, events)?;
         let delivered_at = frame.deliver_at_ns.max(self.nodes[dst].cluster_ns);
         if !self.nodes[dst].pending_rx.is_empty() {
-            if self.nodes[dst].pending_rx.len() < 512 {
+            if is_control_frame || self.nodes[dst].pending_rx.len() < 512 {
                 self.nodes[dst].pending_rx.push_back(frame);
             } else {
                 self.switch
@@ -13624,7 +14019,7 @@ impl Cluster {
         let delivered = self.nodes[dst].deliver_rx_frame(&frame.frame)?;
         if delivered {
             self.switch.note_delivered_at(delivered_at, &frame, events);
-        } else if self.nodes[dst].pending_rx.len() < 512 {
+        } else if is_control_frame || self.nodes[dst].pending_rx.len() < 512 {
             self.nodes[dst].pending_rx.push_back(frame);
         } else {
             self.switch
@@ -13927,6 +14322,8 @@ mod tests {
             restart_worker: None,
             #[cfg(target_os = "macos")]
             restart_worker_meta: None,
+            #[cfg(target_os = "macos")]
+            local_slot_held_for_restart: false,
             #[cfg(target_os = "macos")]
             restart_unsupported: true,
             disk,
@@ -14369,6 +14766,8 @@ mod tests {
             #[cfg(target_os = "macos")]
             restart_worker_meta: None,
             #[cfg(target_os = "macos")]
+            local_slot_held_for_restart: false,
+            #[cfg(target_os = "macos")]
             restart_unsupported: true,
             disk: None,
             disk_checkpoints: BTreeMap::new(),
@@ -14459,6 +14858,155 @@ mod tests {
                 .is_err()
         );
         assert!(cluster.branch_in_place(&BranchConfig::default()).is_err());
+    }
+
+    #[test]
+    fn failed_transactional_restart_preserves_dynamic_faults_and_switch_coverage() {
+        let w1 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n1", |req| match req {
+                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(9)),
+                        Some(3),
+                    )))),
+                    proc_worker::WireReq::RollbackCheckpoint { .. } => Some(WorkerResp::Unit),
+                    proc_worker::WireReq::ReadCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    proc_worker::WireReq::Crash => {
+                        Some(WorkerResp::Crashed(Err(anyhow!("injected power-loss I/O failure"))))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n1", |req| match req {
+                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(9)),
+                        Some(3),
+                    )))),
+                    WorkerReq::RollbackCheckpoint { .. } => Some(WorkerResp::Unit),
+                    WorkerReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    WorkerReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    WorkerReq::Crash => {
+                        Some(WorkerResp::Crashed(Err(anyhow!("injected power-loss I/O failure"))))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+        let n0 = dummy_live_node(0, "n0", NodeBackend::Local(None));
+        let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        cluster.switch.enable_coverage();
+        cluster.switch.schedule_dynamic_fault(10_000, FaultKind::Heal);
+        let step_before = cluster.cluster_step;
+
+        struct NoopObs;
+        impl ClusterObserver for NoopObs {}
+        assert!(cluster.restart_node_transactional(1, &mut NoopObs).is_err());
+        assert!(!cluster.is_poisoned(), "failed crash rollback must keep cluster usable");
+        assert_eq!(cluster.cluster_step, step_before);
+        assert!(
+            cluster.switch.coverage().is_some(),
+            "switch coverage must stay enabled after failed restart rollback"
+        );
+        assert_eq!(
+            cluster.switch.dynamic_faults().len(),
+            1,
+            "scheduled delayed faults must survive failed restart rollback"
+        );
+        assert_eq!(cluster.switch.dynamic_faults()[0].0, 10_000);
+    }
+
+    #[test]
+    fn failed_worker_boot_after_crash_rolls_back_without_poisoning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rewound = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let rewound_c = rewound.clone();
+        let released_c = released.clone();
+        let w1 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n1", move |req| match req {
+                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(11)),
+                        Some(4),
+                    )))),
+                    proc_worker::WireReq::ReadCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    proc_worker::WireReq::DiskStats => Some(WorkerResp::DiskStats(None)),
+                    proc_worker::WireReq::HasCheckpoints => Some(WorkerResp::ResultBool(Ok(false))),
+                    proc_worker::WireReq::Crash => Some(WorkerResp::Crashed(Ok((5, None)))),
+                    proc_worker::WireReq::Boot { .. } => {
+                        Some(WorkerResp::Booted(Err(anyhow!("injected Boot failure"))))
+                    }
+                    proc_worker::WireReq::Rewind { .. } => {
+                        rewound_c.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::Rewound(Ok((None, 0))))
+                    }
+                    proc_worker::WireReq::RollbackCheckpoint { .. } => {
+                        released_c.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::Unit)
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n1", move |req| match req {
+                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                        Some(CheckpointId::from_raw_for_test(11)),
+                        Some(4),
+                    )))),
+                    WorkerReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    WorkerReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    WorkerReq::DiskStats => Some(WorkerResp::DiskStats(None)),
+                    WorkerReq::Crash => Some(WorkerResp::Crashed(Ok((5, None)))),
+                    WorkerReq::Boot { .. } => {
+                        Some(WorkerResp::Booted(Err(anyhow!("injected Boot failure"))))
+                    }
+                    WorkerReq::Rewind { .. } => {
+                        rewound_c.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::Rewound(Ok((None, 0))))
+                    }
+                    WorkerReq::RollbackCheckpoint { .. } => {
+                        released_c.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::Unit)
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+        let n0 = dummy_live_node(0, "n0", NodeBackend::Local(None));
+        let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        cluster.switch.enable_coverage();
+        cluster.switch.schedule_dynamic_fault(20_000, FaultKind::Heal);
+        let step_before = cluster.cluster_step;
+
+        struct NoopObs;
+        impl ClusterObserver for NoopObs {}
+        assert!(cluster.restart_node_transactional(1, &mut NoopObs).is_err());
+        assert!(rewound.load(Ordering::SeqCst), "worker must rewind on Boot error");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "temporary rollback checkpoint must be released after rewind"
+        );
+        assert!(
+            !cluster.is_poisoned(),
+            "recoverable worker Boot failure must not poison cluster"
+        );
+        assert!(!cluster.node_is_crashed(1));
+        assert_eq!(cluster.cluster_step, step_before);
+        assert!(cluster.switch.coverage().is_some());
+        assert_eq!(cluster.switch.dynamic_faults().len(), 1);
     }
 
     /// Finding #1418: a failed commit during `release_checkpoint` keeps the
