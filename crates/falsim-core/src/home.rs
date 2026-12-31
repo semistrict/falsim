@@ -70,6 +70,7 @@ pub struct Alone {
 
 #[derive(Clone, Debug)]
 pub struct Home {
+    pub(crate) forks: crate::cluster_session::warm::Slot,
     root: PathBuf,
     oci: PathBuf,
     project: PathBuf,
@@ -127,6 +128,7 @@ impl Home {
 
     fn new(root: PathBuf, project: PathBuf, oci: PathBuf) -> Result<Self> {
         Ok(Home {
+            forks: Default::default(),
             root,
             project: project.canonicalize()?,
             oci,

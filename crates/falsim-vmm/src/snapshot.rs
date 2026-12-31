@@ -23,21 +23,7 @@ use crate::layout::PAGE_SIZE;
 use crate::pv::Clock;
 use crate::{Config, DirtyLog, Machine};
 
-/// Where keyframe pages go: a content-addressed page store.
-pub trait Pages {
-    /// Stores pages and returns their hashes, in order: [`ZERO_PAGE`] for
-    /// a page of zeros, which needs storing nowhere. A keyframe puts many
-    /// pages at once, so a store can spread them over threads.
-    fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>>;
-    /// Reads the page with this hash into `out`.
-    fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()>;
-    /// Optional path to a `falsim-store` directory backing these pages.
-    /// Cluster workers can open it directly in parallel instead of copying raw
-    /// page bytes across IPC channels.
-    fn store_path(&self) -> Option<&std::path::Path> {
-        None
-    }
-}
+pub use crate::memory::Pages;
 
 /// Puts the attributes of FS, GS, LDTR and TR in `sregs` back as the CPU had
 /// them, when `nested`, captured with it, shows them.
@@ -672,7 +658,11 @@ impl Machine {
         let refs: Vec<&Keyframe> = chain.iter().collect();
         let ram_pages = crate::ram_pages_for_mem_bytes(config.mem_bytes)?;
         let restored = validate_keyframe_chain(&refs, ram_pages)?;
-        let mut m = Self::create(config, dirty_log)?;
+        let image = pages
+            .fork_images()
+            .map(|cache| cache.image(ram_pages * PAGE_SIZE, &restored, pages))
+            .transpose()?;
+        let mut m = Self::create_with_image(config, dirty_log, image.as_deref())?;
         debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
 
         // Memory: each page once, with the contents the last keyframe that
@@ -682,9 +672,11 @@ impl Machine {
                 m.dev.ram.mark_page(*page as usize);
             }
         }
-        read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
+        if image.is_none() {
+            read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
+        }
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());
-        m.cache_restored_origin_pages();
+        m.keep_restore_image(image);
         // Start the dirty log, when there is one, afresh from the restored
         // memory.
         if m.dirty_log == DirtyLog::On {

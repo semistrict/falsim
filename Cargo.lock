@@ -765,10 +765,12 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "memmap2",
  "object",
  "rusqlite",
  "rustix",
  "serde",
+ "tempfile",
  "zstd",
 ]
 

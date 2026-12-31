@@ -369,6 +369,14 @@ fn map_region(vm: &VmFd, slot: u32, gpa: u64, mapping: &Mapping, flags: u32) -> 
 
 impl Machine {
     pub(crate) fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
+        Self::create_with_image(config, dirty_log, None)
+    }
+
+    pub(crate) fn create_with_image(
+        config: &Config,
+        dirty_log: DirtyLog,
+        image: Option<&crate::memory::RamImage>,
+    ) -> Result<Machine> {
         if config.mem_bytes > MEM_MAX || config.mem_bytes < (64 << 20) {
             bail!("VM memory must be between 64 MiB and {} MiB", MEM_MAX >> 20);
         }
@@ -401,7 +409,7 @@ impl Machine {
         let manual_dirty_log = crate::kvm_dirty::enable_manual_dirty_log_protect(&vm);
 
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
-        let ram = Mapping::anonymous(ram_len)?;
+        let ram = Mapping::for_machine(ram_len, image)?;
         if dirty_log == DirtyLog::Off {
             let _advice = ram.prefer_huge_pages();
         }

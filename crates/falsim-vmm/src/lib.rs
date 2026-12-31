@@ -1500,6 +1500,14 @@ impl Machine {
     /// Creates the VM with its memory and devices, but no guest state:
     /// either [`Machine::boot`] or a snapshot restore supplies that.
     pub(crate) fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
+        Self::create_with_image(config, dirty_log, None)
+    }
+
+    pub(crate) fn create_with_image(
+        config: &Config,
+        dirty_log: DirtyLog,
+        image: Option<&memory::RamImage>,
+    ) -> Result<Machine> {
         if config.clock == ClockSource::Branches(CounterEvent::SoftwareConditionalBranches) {
             bail!("software branch counting is only supported on ARM64 guests");
         }
@@ -1527,7 +1535,7 @@ impl Machine {
         // The mapping is indexed by guest physical address, so it spans the
         // MMIO hole too when the RAM goes above it (`ram_span`). The guest
         // never touches the hole, so it costs no host memory.
-        let ram = Mapping::anonymous(ram_span(config.mem_bytes) as usize)?;
+        let ram = Mapping::for_machine(ram_span(config.mem_bytes) as usize, image)?;
         // Huge pages speed up `DirtyLog::Off` runs where KVM maps RAM in 2 MiB
         // pages. Under `DirtyLog::On`, KVM splits RAM to 4 KiB anyway, while
         // `MADV_HUGEPAGE` under Linux's default `defrag=madvise` forces
