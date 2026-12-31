@@ -1,0 +1,51 @@
+name: disk-fault-recovery
+
+x-falsim:
+  mem_mib: 256
+  stop_when: driver
+  max_virtual_ms: 30000
+  slice_us: 250
+  network:
+    subnet: 10.0.0.0/24
+    latency_ms: 1
+
+services:
+  store:
+    image: node:22-alpine
+    command:
+      - node
+      - /build/store.ts
+    volumes:
+      - ./store.ts:/build/store.ts:ro
+      - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+      - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+    networks:
+      default:
+        ipv4_address: 10.0.0.1
+    x-falsim:
+      role: service
+      disk_mib: 16
+      disk_mount: /data
+
+  driver:
+    image: node:22-alpine
+    command:
+      - node
+      - /build/driver.ts
+    volumes:
+      - ./driver.ts:/build/driver.ts:ro
+      - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
+      - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
+      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
+      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
+      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
+      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+    networks:
+      default:
+        ipv4_address: 10.0.0.2
+    x-falsim:
+      role: driver

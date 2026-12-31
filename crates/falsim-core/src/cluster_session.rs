@@ -176,6 +176,7 @@ struct SessionRecorder {
     next_mark_signal_seq: u64,
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
+    explore_compat: bool,
     guest_reports: Vec<serde_json::Value>,
     warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
@@ -200,6 +201,7 @@ impl SessionRecorder {
             next_mark_signal_seq: MARK_SIGNAL_SEQ_BASE,
             pending_guest_control: Vec::new(),
             pending_guest_fork: std::collections::VecDeque::new(),
+            explore_compat: false,
             guest_reports: Vec::new(),
             warmup: None,
             command_output: None,
@@ -355,6 +357,7 @@ impl ClusterObserver for SessionRecorder {
 
     fn stop(&self) -> bool {
         !self.pending_guest_control.is_empty()
+            || (self.explore_compat && !self.pending_guest_fork.is_empty())
             || self.warmup.as_ref().is_some_and(|w| w.matched)
             || self.command_output.as_ref().is_some_and(|command| {
                 (command.wait_start && command.start.is_some())
@@ -2038,6 +2041,9 @@ pub struct ClusterSession {
     finished: bool,
     suppress_result_file: bool,
     startup: Option<startup::Startup>,
+    force_record: bool,
+    last_recorded: bool,
+    guest_inspected_mounted_sources: bool,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -2076,7 +2082,7 @@ impl ClusterSession {
 
     /// Boots a new interactive multi-node cluster directly from an already
     /// prepared [`PreparedCluster`].
-    pub(crate) fn start_prepared(
+    pub fn start_prepared(
         home: Home,
         mut prepared: PreparedCluster,
         keyframes_mode: Keyframes,
@@ -2147,6 +2153,9 @@ impl ClusterSession {
             finished: false,
             suppress_result_file: false,
             startup: None,
+            force_record: false,
+            last_recorded: false,
+            guest_inspected_mounted_sources: false,
         })
     }
 
@@ -2316,6 +2325,7 @@ impl ClusterSession {
             next_mark_signal_seq,
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
+            explore_compat: false,
             guest_reports: saved.guest_reports,
             warmup: None,
             command_output: None,
@@ -2367,6 +2377,9 @@ impl ClusterSession {
             finished: false,
             suppress_result_file: false,
             startup: None,
+            force_record: false,
+            last_recorded: false,
+            guest_inspected_mounted_sources: false,
         })
     }
 
@@ -2437,6 +2450,7 @@ impl ClusterSession {
             next_mark_signal_seq,
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
+            explore_compat: false,
             guest_reports: saved.guest_reports,
             warmup: None,
             command_output: None,
@@ -2477,6 +2491,9 @@ impl ClusterSession {
             finished: false,
             suppress_result_file: false,
             startup: None,
+            force_record: false,
+            last_recorded: false,
+            guest_inspected_mounted_sources: false,
         })
     }
 
@@ -2493,6 +2510,26 @@ impl ClusterSession {
     /// fork orchestrator publishes a single deterministic aggregate verdict.
     pub(crate) fn set_suppress_result_file(&mut self, suppress: bool) {
         self.suppress_result_file = suppress;
+    }
+
+    /// Forces on-disk recording even when `FALSIM_SKIP_RECORD_IF_PASSED` is
+    /// set (used by `falsim test --verify-replay` so replay always reads a
+    /// freshly published recording).
+    pub(crate) fn set_force_record(&mut self, force: bool) {
+        self.force_record = force;
+    }
+
+    /// Returns whether the completed session wrote a recording to disk.
+    pub(crate) fn was_recorded(&self) -> bool {
+        self.last_recorded
+    }
+
+    /// Returns true if an in-guest `/sim/cat` or `/sim/files` call inspected a
+    /// node with VirtioFS source mounts, whose reads are isolated from the
+    /// live VM's demanded-input tracker and therefore cannot be validated by
+    /// `sources_match` on pre-fork cache reuse.
+    pub(crate) fn guest_inspected_mounted_sources(&self) -> bool {
+        self.guest_inspected_mounted_sources
     }
 
     pub fn id(&self) -> &str {
@@ -2553,19 +2590,52 @@ impl ClusterSession {
         self.recorder.pending_guest_fork.drain(..).collect()
     }
 
+    pub(crate) fn set_explore_compat(&mut self, enabled: bool) {
+        self.recorder.explore_compat = enabled;
+    }
+
+    pub(crate) fn is_explore_compat(&self) -> bool {
+        self.recorder.explore_compat
+    }
+
     /// Services all pending `http://falsim/sim/<op>` guest control RPCs
     /// immediately and records both their faults and `ControlRelease` replies.
+    /// When `explore_compat` is set (explore failure re-recording), also
+    /// replies HTTP `409 Conflict` to any `POST /fork` request and rejects
+    /// trace-backed ops identically to `WarmCluster`.
     /// Returns `true` if at least one request was serviced.
     fn service_pending_guest_control(&mut self) -> Result<bool> {
-        if self.recorder.pending_guest_control.is_empty() {
-            return Ok(false);
+        let mut serviced = false;
+        if !self.recorder.pending_guest_control.is_empty() {
+            let pending = std::mem::take(&mut self.recorder.pending_guest_control);
+            for sig in pending {
+                serviced = true;
+                let resp = crate::guest_control::dispatch_guest_control(self, &sig);
+                self.reply_to_guest_raw(
+                    &sig.name,
+                    sig.node,
+                    resp.status,
+                    resp.content_type,
+                    resp.body,
+                )?;
+            }
         }
-        let pending = std::mem::take(&mut self.recorder.pending_guest_control);
-        for sig in pending {
-            let (status, payload) = crate::guest_control::dispatch_guest_control(self, &sig);
-            self.reply_to_guest(&sig.name, sig.node, status, payload)?;
+        if self.recorder.explore_compat && !self.recorder.pending_guest_fork.is_empty() {
+            let pending: Vec<_> = self.recorder.pending_guest_fork.drain(..).collect();
+            for sig in pending {
+                serviced = true;
+                self.reply_to_guest_raw(
+                    &sig.name,
+                    sig.node,
+                    409,
+                    "application/json",
+                    crate::guest_control::REJECT_EXPLORE_FORK_BODY
+                        .as_bytes()
+                        .to_vec(),
+                )?;
+            }
         }
-        Ok(true)
+        Ok(serviced)
     }
 
     pub fn node_names(&self) -> &[String] {
@@ -2593,6 +2663,29 @@ impl ClusterSession {
     /// Current effective virtual switch configuration (including active branch overrides).
     pub fn switch_config(&self) -> &NetSwitchConfig {
         self.cluster.switch_config()
+    }
+
+    /// Returns the canonical explore-mode `/sim/status` JSON payload shared
+    /// with `WarmCluster` so `record_failing_lineage` produces byte-identical
+    /// responses to warm exploration.
+    pub(crate) fn explore_status_json(&self) -> Result<serde_json::Value> {
+        let roles: Vec<falsim_vmm::cluster::NodeRole> = self
+            .prepared
+            .manifest
+            .nodes
+            .iter()
+            .map(|n| parse_role(Some(&n.role)))
+            .collect::<Result<_>>()?;
+        crate::guest_control::explore_status_json(
+            &self.cluster,
+            &self.node_names,
+            &roles,
+            &self.recorder.statuses,
+        )
+    }
+
+    pub(crate) fn raw_signals(&self) -> &[ControlSignal] {
+        &self.recorder.signals
     }
 
     /// Returns the live status of the cluster and every node.
@@ -3347,13 +3440,34 @@ impl ClusterSession {
         Ok(self.cluster.node_boot_count(idx))
     }
 
-    /// Cold-reboots `node` (crashing it first if it is currently running).
+    /// Cold-reboots `node` transactionally (crashing it first if it is
+    /// currently running). If restarting fails, the live VM, unflushed disk,
+    /// switch state, and recorded fault timeline remain unchanged.
     pub fn restart(&mut self, node: &str) -> Result<u32> {
         let idx = self.node_index(node)?;
-        if !self.cluster.node_is_crashed(idx) {
-            self.apply_interactive_fault(FaultKind::Crash { node: idx })?;
+        let at_ns = self.cluster.cluster_ns();
+        let at_step_crash = self.cluster.cluster_step();
+        let did_crash = self
+            .cluster
+            .restart_node_transactional(idx, &mut self.recorder)?;
+        if did_crash {
+            self.recorded_faults.push(ScheduledFault {
+                at_ns,
+                at_step: Some(at_step_crash),
+                kind: FaultKind::Crash { node: idx },
+            });
+            self.recorded_faults.push(ScheduledFault {
+                at_ns,
+                at_step: Some(at_step_crash.saturating_add(1)),
+                kind: FaultKind::Restart { node: idx },
+            });
+        } else {
+            self.recorded_faults.push(ScheduledFault {
+                at_ns,
+                at_step: Some(at_step_crash),
+                kind: FaultKind::Restart { node: idx },
+            });
         }
-        self.apply_interactive_fault(FaultKind::Restart { node: idx })?;
         // Reset exit status for the new boot so wait_exit tracks the rebooted process.
         self.recorder.statuses[idx] = None;
         Ok(self.cluster.node_boot_count(idx))
@@ -3596,6 +3710,23 @@ impl ClusterSession {
     }
 
     /// Record a deterministic HTTP reply at the current simulation step.
+    pub(crate) fn reply_to_guest_raw(
+        &mut self,
+        name: &str,
+        node: usize,
+        status: u16,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<()> {
+        self.apply_interactive_fault(FaultKind::ControlRelease {
+            name: name.to_string(),
+            node: Some(node),
+            status,
+            content_type: Some(content_type.to_string()),
+            body,
+        })
+    }
+
     pub(crate) fn reply_to_guest(
         &mut self,
         name: &str,
@@ -3603,13 +3734,13 @@ impl ClusterSession {
         status: u16,
         payload: serde_json::Value,
     ) -> Result<()> {
-        self.apply_interactive_fault(FaultKind::ControlRelease {
-            name: name.to_string(),
-            node: Some(node),
+        self.reply_to_guest_raw(
+            name,
+            node,
             status,
-            content_type: Some("application/json".into()),
-            body: serde_json::to_vec(&payload)?,
-        })
+            "application/json",
+            serde_json::to_vec(&payload)?,
+        )
     }
 
     /// Lists recorded `http://falsim` guest signals with `seq > since_seq`.
@@ -3706,6 +3837,37 @@ impl ClusterSession {
         cat_on_machine(&mut cloned, step, pid, path)
     }
 
+    /// Reads raw file bytes from a live node's filesystem via a non-destructive
+    /// VM clone, enforcing stdout byte and execution step limits for guest calls.
+    pub(crate) fn cat_inspection_bounded(
+        &mut self,
+        node: &str,
+        path: &str,
+        pid: Option<u32>,
+        max_bytes: usize,
+        max_steps: u64,
+    ) -> Result<Inspection> {
+        let idx = self.node_index(node)?;
+        if self.prepared.cluster_config.nodes[idx]
+            .config
+            .sources
+            .is_some()
+        {
+            self.guest_inspected_mounted_sources = true;
+        }
+        let (mut cloned, step) = self
+            .cluster
+            .clone_node_machine(idx, &self.recorder.node_records[idx])?;
+        crate::inspect::cat_on_machine_bounded(
+            &mut cloned,
+            step,
+            pid,
+            path,
+            Some(max_bytes),
+            Some(max_steps),
+        )
+    }
+
     /// Reads a file from a live node's filesystem via a non-destructive VM
     /// clone (zero perturbation to the live simulation!).
     pub fn cat(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<CatResult> {
@@ -3720,6 +3882,40 @@ impl ClusterSession {
             .cluster
             .clone_node_machine(idx, &self.recorder.node_records[idx])?;
         files_result_from_inspection(path, list_on_machine(&mut cloned, step, pid, path)?)
+    }
+
+    /// Like [`ClusterSession::files`], enforcing output byte and execution step
+    /// limits for in-guest `/sim/files` calls.
+    pub(crate) fn files_bounded(
+        &mut self,
+        node: &str,
+        path: &str,
+        pid: Option<u32>,
+        max_bytes: usize,
+        max_steps: u64,
+    ) -> Result<FilesResult> {
+        let idx = self.node_index(node)?;
+        if self.prepared.cluster_config.nodes[idx]
+            .config
+            .sources
+            .is_some()
+        {
+            self.guest_inspected_mounted_sources = true;
+        }
+        let (mut cloned, step) = self
+            .cluster
+            .clone_node_machine(idx, &self.recorder.node_records[idx])?;
+        files_result_from_inspection(
+            path,
+            crate::inspect::list_on_machine_bounded(
+                &mut cloned,
+                step,
+                pid,
+                path,
+                Some(max_bytes),
+                Some(max_steps),
+            )?,
+        )
     }
 
     fn source_inputs(&self) -> Result<Vec<Option<falsim_store::Hash>>> {
@@ -4510,13 +4706,15 @@ impl ClusterSession {
             return Ok(None);
         }
 
-        let skip_disk = self.keyframes_mode == Keyframes::Skip
+        let skip_disk = !self.force_record
+            && self.keyframes_mode == Keyframes::Skip
             && match std::env::var("FALSIM_SKIP_RECORD_IF_PASSED").as_deref() {
                 Ok("all" | "*") => true,
                 Ok("1" | "true") => verdict.passed(),
                 Ok("0" | "false") => !verdict.passed(),
                 _ => false,
             };
+        self.last_recorded = !skip_disk;
 
         let mut encoded_kfs: Vec<(u64, u64, Vec<u8>)> = Vec::new();
         let trace_hash = if skip_disk {

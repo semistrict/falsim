@@ -3478,6 +3478,80 @@ pub(crate) fn compute_cluster_id(
     RunId::of_hash(&hex).expect("BLAKE3 hex is longer than RunId")
 }
 
+/// Computes a stable cache identity digest for `prepared` that hashes every
+/// resolved simulation input (kernel, initrd, root EROFS/tar/dir/OCI/Nix image,
+/// disk image, options, network/fault config, and keyframes) while normalizing
+/// VirtioFS `sources.root` so `sources_match` can validate only demanded pre-fork
+/// files on cache lookup without prematurely invalidating un-read mounts.
+///
+/// Returns `None` (bypassing automatic cache reuse fail-closed) when any node
+/// uses an unpinned block device or NBD/URI root without an explicit `root_hash`.
+pub fn test_cache_identity(
+    spec_file: &ClusterSpecFile,
+    prepared: &PreparedCluster,
+    keyframes: Keyframes,
+    salt: Option<&str>,
+) -> Option<String> {
+    for (node_spec, node_manifest) in spec_file.nodes.iter().zip(&prepared.manifest.nodes) {
+        let has_pin = node_spec
+            .root_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty());
+        let unpinned_remote_or_blk = !has_pin
+            && (node_manifest.root_blk
+                || node_manifest
+                    .spec
+                    .image_hash
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("uri:") || h.starts_with("blk:")));
+        if unpinned_remote_or_blk {
+            return None;
+        }
+    }
+    let mut nodes = prepared.manifest.nodes.clone();
+    for n in &mut nodes {
+        n.source_inputs = None;
+        if let Some(ref mut src) = n.spec.job.sources {
+            src.root = [0u8; 32];
+        }
+    }
+    let stop_when =
+        parse_stop_when(Some(&prepared.manifest.stop_when), false).unwrap_or(StopWhen::Driver);
+    let base_id = compute_cluster_id(
+        &nodes,
+        &prepared.manifest.network_json,
+        stop_when,
+        prepared.manifest.max_virtual_ns,
+        prepared.manifest.slice_ns,
+    );
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"falsim-test-cache-v3");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(base_id.as_str().as_bytes());
+    hasher.update(&[u8::from(keyframes == Keyframes::Take)]);
+    for n in &nodes {
+        if let Some(ref digest) = n.oci_digest {
+            hasher.update(b"oci:");
+            hasher.update(digest.as_bytes());
+            hasher.update(&[0]);
+        }
+    }
+    if let Some(s) = salt {
+        hasher.update(b"salt:");
+        hasher.update(s.as_bytes());
+    }
+    let digest = hasher.finalize().to_hex();
+    let slug = if prepared.manifest.name.is_empty() {
+        "suite"
+    } else {
+        prepared.manifest.name.as_str()
+    };
+    Some(format!("{slug}-{}", &digest[..16]))
+}
+
 /// Verifies that a node's base `disk_image` still matches its recorded BLAKE3
 /// digest and returns the parsed 32-byte digest so `VirtualDisk::open` also
 /// validates the exact open file descriptor attached to the guest.
@@ -6671,9 +6745,29 @@ pub(crate) struct InMemoryJudgeObserver {
     signal_matched: bool,
     /// Optional per-round watcher for `syscall:<name>` trigger patterns.
     syscall_trigger_watch: Option<SyscallTriggerWatch>,
+    /// Pending `http://falsim/sim/<op>` control barrier requests.
+    pending_guest_control: Vec<falsim_vmm::control::ControlSignal>,
+    /// Pending `POST http://falsim/fork` requests (rejected cleanly in explore).
+    pending_guest_fork: Vec<falsim_vmm::control::ControlSignal>,
+    /// Non-internal guest control signals (and synthetic Antithesis lifecycle
+    /// mark signals) recorded so far in this branch.
+    signals: Vec<falsim_vmm::control::ControlSignal>,
+    /// Next sequence number for synthetic mark signals (matches `SessionRecorder`).
+    next_mark_signal_seq: u64,
 }
 
 impl InMemoryJudgeObserver {
+    const MARK_SIGNAL_SEQ_BASE: u64 = 1u64 << 62;
+
+    fn next_mark_seq_from(signals: &[falsim_vmm::control::ControlSignal]) -> u64 {
+        signals
+            .iter()
+            .filter(|s| s.seq >= Self::MARK_SIGNAL_SEQ_BASE)
+            .map(|s| s.seq.saturating_add(1))
+            .max()
+            .unwrap_or(Self::MARK_SIGNAL_SEQ_BASE)
+    }
+
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             statuses: vec![None; nodes],
@@ -6687,6 +6781,10 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            pending_guest_control: Vec::new(),
+            pending_guest_fork: Vec::new(),
+            signals: Vec::new(),
+            next_mark_signal_seq: Self::MARK_SIGNAL_SEQ_BASE,
         }
     }
 
@@ -6697,8 +6795,10 @@ impl InMemoryJudgeObserver {
         node_slice_ns: Vec<u64>,
         guidance: Vec<GuidanceBranchObs>,
         properties: BTreeMap<String, PropertyBranchObs>,
+        signals: Vec<falsim_vmm::control::ControlSignal>,
     ) -> Self {
         let nodes = statuses.len();
+        let next_mark_signal_seq = Self::next_mark_seq_from(&signals);
         let guidance_map = guidance
             .into_iter()
             .map(|g| ((g.node, g.id.clone()), g))
@@ -6715,6 +6815,10 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            pending_guest_control: Vec::new(),
+            pending_guest_fork: Vec::new(),
+            signals,
+            next_mark_signal_seq,
         }
     }
 
@@ -6825,6 +6929,8 @@ impl InMemoryJudgeObserver {
         let mut out = self.clone();
         out.guidance.clear();
         out.syscall_trigger_watch = None;
+        out.pending_guest_control.clear();
+        out.pending_guest_fork.clear();
         for prop in out.properties.values_mut() {
             prop.hits = 0;
             prop.true_hits = 0;
@@ -6835,6 +6941,33 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn signal_matched(&self) -> bool {
         self.signal_matched
+    }
+
+    pub(crate) fn drain_pending_guest_control(
+        &mut self,
+    ) -> Vec<falsim_vmm::control::ControlSignal> {
+        std::mem::take(&mut self.pending_guest_control)
+    }
+
+    pub(crate) fn drain_pending_guest_fork(&mut self) -> Vec<falsim_vmm::control::ControlSignal> {
+        std::mem::take(&mut self.pending_guest_fork)
+    }
+
+    pub(crate) fn has_pending_guest_rpc(&self) -> bool {
+        !self.pending_guest_control.is_empty() || !self.pending_guest_fork.is_empty()
+    }
+
+    pub(crate) fn signals(&self) -> &[falsim_vmm::control::ControlSignal] {
+        &self.signals
+    }
+
+    pub(crate) fn clear_status(&mut self, node: usize) {
+        if let Some(slot) = self.statuses.get_mut(node) {
+            *slot = None;
+        }
+        if let Some(marks) = self.init_marks.get_mut(node) {
+            *marks = falsim_trace::InitMarks::default();
+        }
     }
 
     pub(crate) fn node_slice_ns(&self) -> &[u64] {
@@ -6866,6 +6999,15 @@ impl ClusterObserver for InMemoryJudgeObserver {
     }
 
     fn control_signal(&mut self, signal: &falsim_vmm::control::ControlSignal) {
+        if crate::guest_control::is_internal_guest_control_signal(signal) {
+            self.pending_guest_control.push(signal.clone());
+            return;
+        }
+        if crate::guest_control::is_guest_fork_signal(signal) {
+            self.pending_guest_fork.push(signal.clone());
+            return;
+        }
+        self.signals.push(signal.clone());
         if !signal.barrier
             && self.stop_on_signal.as_deref() == Some(signal.name.as_str())
         {
@@ -6875,6 +7017,8 @@ impl ClusterObserver for InMemoryJudgeObserver {
 
     fn stop(&self) -> bool {
         self.signal_matched
+            || !self.pending_guest_control.is_empty()
+            || !self.pending_guest_fork.is_empty()
     }
 
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
@@ -6980,12 +7124,20 @@ impl ClusterObserver for InMemoryJudgeObserver {
                             hits: 1,
                         });
                 }
-                if !self.signal_matched
-                    && let Some(target) = self.stop_on_signal.as_deref()
-                    && let Some((name, _)) = event.antithesis_signal()
-                    && name == target
-                {
-                    self.signal_matched = true;
+                if let Some((name, payload)) = event.antithesis_signal() {
+                    let seq = self.next_mark_signal_seq;
+                    self.next_mark_signal_seq = seq.saturating_add(1);
+                    let ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
+                    let sig = falsim_vmm::control::ControlSignal {
+                        seq,
+                        ns,
+                        node,
+                        name,
+                        payload,
+                        barrier: false,
+                        conn_id: None,
+                    };
+                    self.control_signal(&sig);
                 }
             }
             _ => {}
@@ -7105,10 +7257,18 @@ impl ClusterRun {
             .iter()
             .map(|n| (n.name.clone(), n.role))
             .collect();
+        let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
 
         let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
         let mut observer = InMemoryJudgeObserver::new(node_meta.len());
-        let outcome = cluster.run(&mut observer, None, deadline)?;
+        let outcome = crate::explore::run_warm_with_guest_control(
+            &mut cluster,
+            &mut observer,
+            &node_names,
+            &node_meta,
+            None,
+            deadline,
+        )?;
         let wall_ms = started.elapsed().as_millis() as u64;
 
         let mut failure_reasons = Vec::new();
@@ -7130,6 +7290,9 @@ impl ClusterRun {
             }
         }
         append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
+        if outcome.stop == ClusterStop::Paused {
+            failure_reasons.push("cluster paused unexpectedly before completion".into());
+        }
 
         Ok(ClusterEvalResult {
             passed: failure_reasons.is_empty(),
@@ -7137,6 +7300,150 @@ impl ClusterRun {
             cluster_ns: outcome.cluster_ns,
             cluster_step: outcome.cluster_step,
             wall_ms,
+            failure_reasons,
+        })
+    }
+
+    /// Evaluates one `cluster check` / narrowing trial with the exact same
+    /// guest-control contract as the recorded baseline: runs purely in memory
+    /// when the guest never calls `/sim/*` or `/fork`, and falls back to an
+    /// unpublished `ClusterSession` when it does so `/sim/report`, `/sim/cat`,
+    /// `/sim/files`, `/sim/coverage`, and full `/sim/status` behave identically
+    /// to `ClusterRun::record`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "check trial evaluator takes template, schedule parameters, and wall timeout"
+    )]
+    fn evaluate_for_check(
+        home: &Home,
+        template: &PreparedClusterTemplate,
+        seed: u64,
+        schedule: u64,
+        fault_window: Range<u64>,
+        nemesis_enabled: bool,
+        buggify_enabled: bool,
+        parallel: bool,
+        wall_timeout: Option<Duration>,
+        skip_in_memory_probe: bool,
+    ) -> Result<ClusterEvalResult> {
+        let mut needs_full_session = skip_in_memory_probe;
+        if !needs_full_session {
+            let mut cfg = template.materialize_config(
+                seed,
+                schedule,
+                fault_window.clone(),
+                nemesis_enabled,
+                buggify_enabled,
+                parallel,
+            );
+            crate::cluster_session::branch_sources(&mut cfg)?;
+            let started = Instant::now();
+            let deadline = wall_timeout.map(|d| started + d);
+            let stop_when = cfg.stop_when;
+            let node_meta: Vec<(String, NodeRole)> = cfg
+                .nodes
+                .iter()
+                .map(|n| (n.name.clone(), n.role))
+                .collect();
+
+            let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
+            let mut observer = InMemoryJudgeObserver::new(node_meta.len());
+            let outcome = loop {
+                let mut out = cluster.run(&mut observer, None, deadline)?;
+                if observer.has_pending_guest_rpc() {
+                    needs_full_session = true;
+                    break out;
+                }
+                if out.stop != ClusterStop::Paused {
+                    break out;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    out.stop = ClusterStop::TimedOut;
+                    break out;
+                }
+            };
+            drop(cluster);
+
+            if !needs_full_session {
+                let wall_ms = started.elapsed().as_millis() as u64;
+                let mut failure_reasons = Vec::new();
+                for (idx, (name, role)) in node_meta.iter().enumerate() {
+                    let no = &outcome.nodes[idx];
+                    let assertions = std::mem::take(&mut observer.failed_assertions[idx]);
+                    let node_verdict = judge_cluster_node_with_assertions(
+                        *role,
+                        stop_when,
+                        outcome.stop,
+                        observer.statuses[idx],
+                        no.crashed,
+                        assertions,
+                    );
+                    if let Verdict::Failed { reasons } = &node_verdict {
+                        for r in reasons {
+                            failure_reasons.push(format!("node {name}: {}", format_reason(r)));
+                        }
+                    }
+                }
+                append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
+                if outcome.stop == ClusterStop::Paused {
+                    failure_reasons.push("cluster paused unexpectedly before completion".into());
+                }
+
+                return Ok(ClusterEvalResult {
+                    passed: failure_reasons.is_empty(),
+                    stop: outcome.stop,
+                    cluster_ns: outcome.cluster_ns,
+                    cluster_step: outcome.cluster_step,
+                    wall_ms,
+                    failure_reasons,
+                });
+            }
+        }
+
+        // Authoritative single-execution fallback using the exact same
+        // `ClusterSession` guest-control contract and full `wall_timeout`
+        // budget as the recorded baseline and differing reruns.
+        let started = Instant::now();
+        let prepared = template.materialize(
+            seed,
+            schedule,
+            fault_window,
+            nemesis_enabled,
+            buggify_enabled,
+            parallel,
+        )?;
+        let mut session = crate::cluster_session::ClusterSession::start_prepared(
+            home.clone(),
+            prepared,
+            Keyframes::Skip,
+            false,
+        )?;
+        session.set_suppress_result_file(true);
+        let adv = session.advance(None, None, wall_timeout)?;
+        let mut captured: Option<(bool, ClusterStop, Vec<String>)> = None;
+        let _ = session.finish_if(None, None, |verdict, stop| {
+            let mut reasons = match verdict {
+                ClusterVerdict::Passed => Vec::new(),
+                ClusterVerdict::Failed { reasons } => reasons.clone(),
+                ClusterVerdict::Unfinished => vec!["cluster unfinished".into()],
+            };
+            if stop == ClusterStop::Paused {
+                reasons.push("cluster paused unexpectedly before completion".into());
+            }
+            captured = Some((reasons.is_empty(), stop, reasons));
+            false
+        })?;
+        let (passed, stop, failure_reasons) = captured.unwrap_or((
+            false,
+            session.last_stop(),
+            vec!["missing session verdict".into()],
+        ));
+        Ok(ClusterEvalResult {
+            passed,
+            stop,
+            cluster_ns: adv.cluster_ns,
+            cluster_step: adv.cluster_step,
+            wall_ms: started.elapsed().as_millis() as u64,
             failure_reasons,
         })
     }
@@ -7248,6 +7555,15 @@ pub fn check_cluster(
         base_opts.wall_timeout,
     )?;
     let base_passed = baseline.manifest.verdict.passed();
+    let baseline_used_guest_control = serde_json::from_value::<NetSwitchConfig>(
+        baseline.manifest.network_json.clone(),
+    )
+    .ok()
+    .is_some_and(|cfg| {
+        cfg.faults
+            .iter()
+            .any(|f| matches!(f.kind, FaultKind::ControlRelease { .. }))
+    });
 
     let mut work_items: Vec<(u64, u64)> = Vec::new();
     for s_off in 0..seeds {
@@ -7307,15 +7623,19 @@ pub fn check_cluster(
                             break;
                         }
                         let (seed, schedule) = work_ref[idx];
-                        let cfg = template_ref.materialize_config(
+                        let res = ClusterRun::evaluate_for_check(
+                            home,
+                            template_ref,
                             seed,
                             schedule,
                             fw.clone(),
                             nemesis_enabled,
                             buggify_enabled,
                             worker_parallel,
-                        );
-                        let res = ClusterRun::evaluate_in_memory(cfg, wall_timeout).map(|eval| {
+                            wall_timeout,
+                            baseline_used_guest_control,
+                        )
+                        .map(|eval| {
                             let differs = eval.passed != base_passed;
                             if differs && !all {
                                 stop_ref.store(true, Ordering::Release);
@@ -7427,7 +7747,9 @@ pub fn check_cluster(
                                         cpus_ref[i % cpus_ref.len()],
                                     );
                                 }
-                                let cfg = template_ref.materialize_config(
+                                ClusterRun::evaluate_for_check(
+                                    home,
+                                    template_ref,
                                     seed,
                                     schedule,
                                     from_ms.saturating_mul(1_000_000)
@@ -7435,8 +7757,9 @@ pub fn check_cluster(
                                     nemesis_enabled,
                                     buggify_enabled,
                                     probe_parallel,
-                                );
-                                ClusterRun::evaluate_in_memory(cfg, wall_timeout)
+                                    wall_timeout,
+                                    baseline_used_guest_control,
+                                )
                             })
                         })
                         .collect();
@@ -10502,6 +10825,7 @@ mod keyframe_file_tests {
             obs.node_slice_ns().to_vec(),
             obs.guidance.values().cloned().collect(),
             obs.properties.clone(),
+            obs.signals().to_vec(),
         );
         assert_eq!(restored.guidance.len(), 3);
         assert_eq!(restored.properties.len(), 3);
