@@ -2,6 +2,8 @@
 import sun.jvm.hotspot.HotSpotAgent;
 import sun.jvm.hotspot.oops.*;
 import sun.jvm.hotspot.utilities.SystemDictionaryHelper;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 class StaticField {
     public static void main(String[] args) throws Exception {
@@ -17,7 +19,9 @@ class StaticField {
                         // Each primitive field type has its own getValue return type.
                         Object value = field.getClass().getMethod("getValue", Oop.class)
                             .invoke(field, klass.getJavaMirror());
-                        System.out.println(value instanceof Oop oop ? oop.getHandle() : value);
+                        String text = String.valueOf(value instanceof Oop oop ? oop.getHandle() : value);
+                        System.out.println("FALSIM_FIELD=" + Base64.getEncoder()
+                            .encodeToString(text.getBytes(StandardCharsets.UTF_8)));
                         return;
                     }
                 }

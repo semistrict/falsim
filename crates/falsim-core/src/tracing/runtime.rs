@@ -1,8 +1,9 @@
 //! Runtime tools see only an offline core. All adapters share selection,
 //! replay, address-space capture, output limits and publication.
 use super::*;
-use crate::debug::{Debuggee, Scope};
+use crate::debug::{CoreMappings, Debuggee, Scope};
 use crate::inspect::{self, Inspection};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -58,10 +59,8 @@ impl Snapshot {
         out: &mut Collector,
     ) -> Result<()> {
         let name = run.resolve_node_name(&self.node)?;
-        let program = base
-            .join(&self.program)
-            .canonicalize()
-            .with_context(|| format!("opening runtime executable {}", self.program.display()))?;
+        let symbols = debugger_directory(&std::env::temp_dir())?;
+        let program = pin_program(&base.join(&self.program), symbols.path())?;
         let mut previous = None;
         for &step in &self.steps {
             let seek = || -> Result<_> {
@@ -77,11 +76,13 @@ impl Snapshot {
             // A proc read runs the inspection helper. Consume each fork before
             // the next seek so even a single-VM host can do this. Only the
             // untouched final stop supplies process memory and registers.
-            let read = |mut machine, file: &str| -> Result<Vec<u8>> {
+            let read = |mut machine: falsim_vmm::Machine, file: &str| -> Result<Vec<u8>> {
                 let path = format!("/proc/{}/{file}", self.pid);
+                // Inspection budgets are local to this boot, unlike node steps.
+                let local_step = machine.step();
                 match inspect::cat_on_machine_bounded(
                     &mut machine,
-                    step,
+                    local_step,
                     Some(self.pid),
                     &path,
                     Some(8 << 20),
@@ -103,7 +104,12 @@ impl Snapshot {
             let machine = repeat()?;
             let local_ns = machine.now();
             let mut process = Debuggee::new(machine, vec![], Scope::Process(self.pid))?;
-            process.process_core(&core, std::str::from_utf8(&maps)?, &auxv)?;
+            let mappings = match self.runtime {
+                Runtime::Go => CoreMappings::ResidentOnly,
+                Runtime::Java => CoreMappings::HotSpot,
+                Runtime::Node => CoreMappings::Named,
+            };
+            process.process_core(&core, std::str::from_utf8(&maps)?, &auxv, mappings)?;
             drop(process);
             let (stacks, values) = self
                 .runtime
@@ -125,6 +131,13 @@ impl Snapshot {
 
 type Values = serde_json::Map<String, Value>;
 
+fn pin_program(source: &Path, dir: &Path) -> Result<PathBuf> {
+    let program = dir.join("program");
+    fs::copy(source, &program)
+        .with_context(|| format!("copying runtime executable {}", source.display()))?;
+    Ok(program.canonicalize()?)
+}
+
 fn changes(previous: Option<&(u32, Values)>, boot: u32, values: &Values) -> Option<Vec<String>> {
     let (_, old) = previous.filter(|(epoch, _)| *epoch == boot)?;
     Some(
@@ -136,10 +149,29 @@ fn changes(previous: Option<&(u32, Values)>, boot: u32, values: &Values) -> Opti
     )
 }
 
-fn address(expr: &str) -> bool {
-    expr.strip_prefix("0x").is_some_and(|hex| {
-        hex.bytes().all(|b| b.is_ascii_hexdigit()) && u64::from_str_radix(hex, 16).is_ok()
-    })
+fn heap_address(expr: &str) -> Option<u64> {
+    let hex = expr.strip_prefix("0x")?;
+    // V8 uses the low bit to distinguish heap references from small integers.
+    let addr = u64::from_str_radix(hex, 16).ok()?;
+    (hex.bytes().all(|b| b.is_ascii_hexdigit()) && addr & 1 != 0).then_some(addr)
+}
+
+// A field inside a slice or struct can fail even when the outer value prints.
+// Ignore the same words in a quoted Go string.
+fn unreadable_value(line: &str) -> bool {
+    let mut quoted = false;
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            '(' if !quoted && line[i..].starts_with("(unreadable ") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn argument(expr: &str) -> Option<(&str, u8)> {
@@ -171,7 +203,7 @@ fn valid_watch(runtime: Runtime, expr: &str) -> bool {
                             .all(|b| b.is_ascii_alphanumeric() || b"_$".contains(&b))
                 })
         }
-        Runtime::Node => address(expr) || argument(expr).is_some(),
+        Runtime::Node => heap_address(expr).is_some() || argument(expr).is_some(),
     }
 }
 
@@ -184,7 +216,7 @@ struct Stack {
 // Resolve the argument again on each sample, since V8 can move its objects.
 // Only accept unambiguous argument lists and pass a validated address to LLDB.
 fn node_address<'a>(stacks: &'a [Stack], expr: &'a str) -> Result<&'a str> {
-    if address(expr) {
+    if heap_address(expr).is_some() {
         return Ok(expr);
     }
     let (name, index) = argument(expr).context("invalid Node argument")?;
@@ -208,7 +240,7 @@ fn node_address<'a>(stacks: &'a [Stack], expr: &'a str) -> Result<&'a str> {
         .next()
         .and_then(|field| field.split_once(":<"))
         .map(|(addr, _)| addr)
-        .filter(|addr| address(addr))
+        .filter(|addr| heap_address(addr).is_some())
         .with_context(|| format!("{expr} is not a heap object"))
 }
 
@@ -239,6 +271,9 @@ impl Runtime {
         let mut stacks: Vec<Stack> = Vec::new();
         for line in text.lines() {
             let line = line.trim().trim_start_matches("* ");
+            if matches!(self, Self::Java) && line.contains("Error occurred during stack walking") {
+                bail!("{line}");
+            }
             let (header, frame) = match self {
                 Self::Go => (
                     line.starts_with("Goroutine "),
@@ -246,7 +281,7 @@ impl Runtime {
                 ),
                 Self::Java => (
                     line.starts_with('"') && line.contains("tid="),
-                    line.starts_with("- "),
+                    line.starts_with("- ") && line.contains(" @bci="),
                 ),
                 Self::Node => (line.starts_with("thread #"), line.starts_with("frame #")),
             };
@@ -318,7 +353,7 @@ impl Runtime {
                     cmd
                 } else {
                     let mut cmd = Command::new("jhsdb");
-                    cmd.args(["jstack", "--locks", "--exe"])
+                    cmd.args(["jstack", "--exe"])
                         .arg(program)
                         .arg("--core")
                         .arg(core);
@@ -351,22 +386,49 @@ impl Runtime {
         };
         cmd.current_dir(core.parent().context("missing core directory")?);
         let text = execute(cmd, &input)?;
+        self.parse_response(&text, watch)
+    }
+
+    fn parse_response(self, text: &str, watch: Option<&str>) -> Result<String> {
         let text = match self {
             Self::Go => {
                 let (_, body) = text.split_once("(dlv) ").context("no dlv response")?;
                 let body = body.trim().trim_end_matches("(dlv)").trim();
-                ensure!(!body.starts_with("Command failed:"), "{body}");
-                body.replace("\x1b[1m", "").replace("\x1b[0m", "")
+                let body = body.replace("\x1b[1m", "").replace("\x1b[0m", "");
+                for line in body.lines().map(str::trim_start) {
+                    ensure!(
+                        !line.starts_with("Command failed:")
+                            && !line.starts_with("error:")
+                            && !unreadable_value(line),
+                        "{line}"
+                    );
+                }
+                body
             }
             Self::Node => {
                 let (_, body) = text
                     .split_once("(lldb) v8 ")
                     .context("no LLNode response")?;
-                body.split_once('\n')
-                    .context("missing V8 output")?
-                    .1
-                    .trim()
-                    .to_owned()
+                let result = body.split_once('\n').context("missing V8 output")?.1.trim();
+                if let Some(query) = watch {
+                    let expected = heap_address(query).context("invalid V8 heap address")?;
+                    ensure!(
+                        result
+                            .split_once(":<")
+                            .and_then(|(addr, _)| heap_address(addr))
+                            == Some(expected),
+                        "LLNode did not resolve heap object {query}"
+                    );
+                }
+                result.to_owned()
+            }
+            Self::Java if watch.is_some() => {
+                let mut records = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("FALSIM_FIELD="));
+                let value = records.next().context("missing Java field result")?;
+                ensure!(records.next().is_none(), "multiple Java field results");
+                return Ok(String::from_utf8(STANDARD.decode(value)?)?);
             }
             Self::Java => text.trim().to_owned(),
         };
@@ -418,6 +480,74 @@ fn execute(mut cmd: Command, input: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_the_program_cannot_change_later_samples() -> Result<()> {
+        let dir = debugger_directory(&std::env::temp_dir())?;
+        let source = dir.path().join("source");
+        fs::write(&source, b"first")?;
+        let pinned = pin_program(&source, dir.path())?;
+        fs::write(&source, b"second")?;
+        assert_eq!(fs::read(&pinned)?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn go_rejects_partial_stacks_and_unreadable_fields() {
+        for err in [
+            "error: missing page",
+            "Command failed: bad goroutine",
+            "(unreadable address)",
+        ] {
+            let text = format!("(dlv) Goroutine 1\n 0  0x10 in main.credit\n  {err}\n(dlv)");
+            assert!(Runtime::Go.parse_response(&text, None).is_err());
+        }
+        assert!(
+            Runtime::Go
+                .parse_response("(dlv) (unreadable address)", Some("x"))
+                .is_err()
+        );
+        assert!(unreadable_value("Account {balance: (unreadable address)}"));
+        assert!(!unreadable_value(r#"Account {name: "(unreadable text)"}"#));
+    }
+
+    #[test]
+    fn java_separates_method_frames_and_field_values_from_diagnostics() {
+        let header = "\"main\" tid=1\n";
+        let locks = "Locked ownable synchronizers:\n - None";
+        let method = "- Ledger.credit(int) @bci=2";
+        assert!(Runtime::Java.stacks(&format!("{header}{locks}")).is_err());
+        let valid = format!("{header}{method}\n{locks}");
+        assert_eq!(Runtime::Java.stacks(&valid).unwrap()[0].frames, [method]);
+        assert!(
+            Runtime::Java
+                .stacks(&format!(
+                    "{valid}\nError occurred during stack walking: failed"
+                ))
+                .is_err()
+        );
+        let field = Some("Ledger.value");
+        let log = "Picked up JAVA_TOOL_OPTIONS: -Xmx512m\nFALSIM_FIELD=IA==\n";
+        assert_eq!(Runtime::Java.parse_response(log, field).unwrap(), " ");
+        assert!(Runtime::Java.parse_response(&log.repeat(2), field).is_err());
+        assert!(
+            Runtime::Java
+                .parse_response("launcher warning", field)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn node_checks_the_returned_heap_address() {
+        assert!(!valid_watch(Runtime::Node, "0x1000"));
+        let node = |value| {
+            Runtime::Node
+                .parse_response(&format!("(lldb) v8 inspect 0x101\n{value}"), Some("0x101"))
+        };
+        assert!(node("<Smi: 0>").is_err());
+        assert!(node("0x103:<Object>").is_err());
+        assert!(node("0x0101:<Object>").is_ok());
+    }
 
     #[test]
     fn reject_commands_and_unknown_inputs() {

@@ -4,12 +4,51 @@
 
 use super::*;
 use anyhow::ensure;
+use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 const PAGE: u64 = 4096;
 const MAX_SEGMENTS: usize = 65534;
 const MAX_BYTES: u64 = 4 << 30;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CoreMappings {
+    ResidentOnly,
+    Named,
+    HotSpot,
+}
+
+impl CoreMappings {
+    fn library(self, path: &str, flags: u64) -> Option<File> {
+        // HotSpot's ELF loader conflicts with sparse copies of library text.
+        // Leave only verified clean pages for it to reconstruct.
+        if self != Self::HotSpot || flags & 2 != 0 || !path.starts_with('/') {
+            return None;
+        }
+        let name = path.rsplit('/').next()?;
+        if !name.ends_with(".so") && !name.contains(".so.") {
+            return None;
+        }
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut magic = [0; 4];
+        file.read_exact_at(&mut magic, 0).ok()?;
+        (magic == *b"\x7fELF").then_some(file)
+    }
+}
+
+fn clean_page(file: &File, offset: u64, page: &[u8]) -> bool {
+    let mut original = [0; PAGE as usize];
+    file.read_exact_at(&mut original, offset).is_ok() && original == page
+}
 
 fn words(out: &mut Vec<u8>, values: &[u64]) {
     for value in values {
@@ -86,7 +125,13 @@ impl Debuggee<'_> {
         Ok(status)
     }
 
-    pub(crate) fn process_core(&mut self, path: &Path, maps: &str, auxv: &[u8]) -> Result<()> {
+    pub(crate) fn process_core(
+        &mut self,
+        path: &Path,
+        maps: &str,
+        auxv: &[u8],
+        mappings: CoreMappings,
+    ) -> Result<()> {
         let pid = self.process.context("a process is required")?;
         let space = self.space.context("process has no address space")?;
         let mut notes = Vec::new();
@@ -109,7 +154,11 @@ impl Debuggee<'_> {
         );
         note(&mut notes, 6, auxv);
 
-        let mut file = std::fs::File::create_new(path)?;
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
         // Reserve a sparse prefix so the segment table can be finalized
         // after a single walk of the resident pages.
         let mut offset = (64 + 56 * MAX_SEGMENTS as u64).next_multiple_of(PAGE);
@@ -131,19 +180,14 @@ impl Debuggee<'_> {
                 start < end && start.is_multiple_of(PAGE) && end.is_multiple_of(PAGE),
                 "invalid process map bounds"
             );
-            if path.starts_with('/') {
+            // The Go debugger treats every NT_FILE range as backed by the executable.
+            // Do not supply those fallbacks to a resident-only reader.
+            if mappings != CoreMappings::ResidentOnly && path.starts_with('/') {
                 words(&mut files, &[start, end, mapped / PAGE]);
                 names.extend(path.as_bytes());
                 names.push(0u8);
             }
-            // Let the debugger map clean shared-library text and constants
-            // from the matching files, as Linux core dumps do. Partial copies
-            // of demand-paged segments conflict with HotSpot's ELF loader.
-            let library = path
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name.ends_with(".so") || name.contains(".so."));
-            if flags == 0 || start >= USER_END || (library && flags & 2 == 0) {
+            if flags == 0 || start >= USER_END {
                 continue;
             }
             ensure!(end <= USER_END, "process mapping crosses user space");
@@ -155,12 +199,19 @@ impl Debuggee<'_> {
                 "readable process mappings exceed 4 GiB"
             );
             let mut page = [0u8; PAGE as usize];
+            let library = mappings.library(path, flags);
             for address in (start..end).step_by(PAGE as usize) {
                 let read = self.machine.read_virtual_in(space, address, &mut page)?;
                 if read == 0 {
                     continue;
                 }
                 ensure!(read == page.len(), "partial process page at {address:#x}");
+                if let Some(lib) = &library
+                    && let Some(pos) = mapped.checked_add(address - start)
+                    && clean_page(lib, pos, &page)
+                {
+                    continue;
+                }
                 if let Some(last) = segments.last_mut()
                     && address != start
                     && last.start + last.len == address
@@ -187,7 +238,9 @@ impl Debuggee<'_> {
         words(&mut desc, &[(files.len() / 24) as u64, PAGE]);
         desc.extend(files);
         desc.extend(names);
-        note(&mut notes, 0x46494c45, &desc);
+        if mappings != CoreMappings::ResidentOnly {
+            note(&mut notes, 0x46494c45, &desc);
+        }
         file.write_all(&notes)?;
         let mut header = Vec::from(*b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
         header.extend(4u16.to_le_bytes());
@@ -226,4 +279,28 @@ struct Load {
     offset: u64,
     len: u64,
     flags: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_hotspot_can_omit_verified_library_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ledger.so");
+        let mut page = [0; PAGE as usize];
+        page[..4].copy_from_slice(b"\x7fELF");
+        std::fs::write(&path, page)?;
+        let name = path.to_str().unwrap();
+        assert!(CoreMappings::ResidentOnly.library(name, 4).is_none());
+        assert!(CoreMappings::Named.library(name, 4).is_none());
+        assert!(CoreMappings::HotSpot.library(name, 6).is_none());
+        let lib = CoreMappings::HotSpot.library(name, 4).unwrap();
+        assert!(clean_page(&lib, 0, &page));
+        assert!(!clean_page(&lib, PAGE, &page));
+        page[0] = 42;
+        assert!(!clean_page(&lib, 0, &page));
+        Ok(())
+    }
 }
