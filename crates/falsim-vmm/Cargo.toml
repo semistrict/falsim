@@ -24,6 +24,8 @@ falsim-trace = { version = "0.5.0", path = "../falsim-trace" }
 anyhow = "1"
 bincode = "1"
 blake3 = "1"
+memmap2 = "0.9"
+tempfile = "3"
 serde = { version = "1", features = ["derive", "rc"] }
 rusqlite = "0.32.1"
 

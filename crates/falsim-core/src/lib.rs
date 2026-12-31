@@ -15,6 +15,7 @@ pub mod compose;
 pub mod coverage;
 pub mod cpio;
 pub mod debug;
+pub mod diagnose;
 pub mod debuginfod_cache;
 pub mod ebpf;
 pub mod explore;

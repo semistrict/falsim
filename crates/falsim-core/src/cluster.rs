@@ -2592,19 +2592,10 @@ fn parse_env_list(items: &[String]) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
-fn prepare_sources(
-    home: &Home,
+fn source_bindings(
     n: &falsim_trace::cluster::NodeSpecFile,
     spec_dir: &Path,
-    uid: u32,
-    gid: u32,
-) -> Result<(
-    Option<falsim_init::SourceTree>,
-    Option<falsim_vmm::source_fs::SourceConfig>,
-)> {
-    if n.mounts.is_empty() {
-        return Ok((None, None));
-    }
+) -> Result<Vec<(PathBuf, bool)>> {
     let mut inputs = Vec::new();
     let mut targets: Vec<&Path> = Vec::new();
     if (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() != Some("") {
@@ -2641,6 +2632,23 @@ fn prepare_sources(
         inputs.push((path, m.read_only));
     }
 
+    Ok(inputs)
+}
+
+fn prepare_sources(
+    home: &Home,
+    n: &falsim_trace::cluster::NodeSpecFile,
+    spec_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<(
+    Option<falsim_init::SourceTree>,
+    Option<falsim_vmm::source_fs::SourceConfig>,
+)> {
+    if n.mounts.is_empty() {
+        return Ok((None, None));
+    }
+    let inputs = source_bindings(n, spec_dir)?;
     let dir = crate::cluster_session::recording_dir(home)?;
     let db = crate::session_db::cluster_db_path(&dir);
     crate::session_db::SessionDb::create(&db, "fork_tree")?;
@@ -2665,20 +2673,57 @@ pub(crate) fn sources_match(
     base: &Path,
     saved: &ClusterManifest,
 ) -> Result<bool> {
+    leaf_sources_match(home, spec, base, saved, None)
+}
+
+pub(crate) fn leaf_sources_match(
+    home: &Home,
+    spec: &ClusterSpecFile,
+    base: &Path,
+    saved: &ClusterManifest,
+    checked: Option<&ClusterManifest>,
+) -> Result<bool> {
     if spec.nodes.iter().all(|n| n.mounts.is_empty()) {
         return Ok(saved.nodes.iter().all(|n| n.spec.job.sources.is_none()));
     }
     if spec.nodes.len() != saved.nodes.len() {
         return Ok(false);
     }
-    for (n, prev) in spec.nodes.iter().zip(&saved.nodes) {
+    for (i, (n, prev)) in spec.nodes.iter().zip(&saved.nodes).enumerate() {
         let job = &prev.spec.job;
+        // The root was checked against this exact spec in the same lookup.
+        // Only branches that observed more inputs need another host scan.
+        if checked.and_then(|m| m.nodes.get(i)).is_some_and(|root| {
+            root.name == prev.name
+                && root.spec.job.sources == job.sources
+                && root.source_inputs == prev.source_inputs
+        }) {
+            continue;
+        }
         if n.name != prev.name {
             return Ok(false);
         }
-        let (tree, config) = prepare_sources(home, n, base, job.uid, job.gid)?;
-        if !node_sources_match(prev, tree.as_ref(), config.as_ref())? {
-            return Ok(false);
+        match (&job.sources, prev.source_inputs) {
+            (None, None) if n.mounts.is_empty() => {}
+            (Some(tree), Some(inputs))
+                if tree.mounts.len() == n.mounts.len()
+                    && tree
+                        .mounts
+                        .iter()
+                        .zip(&n.mounts)
+                        .all(|(a, b)| a.target == b.target && a.read_only == b.read_only) =>
+            {
+                let dir = crate::cluster_session::recording_dir(home)?;
+                let source = falsim_vmm::source_fs::SourceConfig::recorded(
+                    crate::session_db::cluster_db_path(&dir),
+                    tree.root,
+                )
+                .with_inputs(inputs);
+                if !source.matches_mounts(&source_bindings(n, base)?)? {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
         }
     }
     Ok(true)
@@ -3481,6 +3526,7 @@ pub(crate) fn compute_cluster_id(
     slice_ns: u64,
 ) -> RunId {
     let mut hasher = blake3::Hasher::new();
+    let mut boot_files = HashMap::new();
     for n in nodes {
         if n.spec.job.sources.is_some() {
             hasher.update(b"virtiofs-sources-v2");
@@ -3556,7 +3602,7 @@ pub(crate) fn compute_cluster_id(
         if n.root_blk {
             hasher.update(b"root_blk=1");
         }
-        hasher.update(n.spec.id().as_bytes());
+        hasher.update(crate::run::spec_id(&n.spec, &mut boot_files).as_bytes());
     }
     hasher.update(network_json.to_string().as_bytes());
     hasher.update(stop_when_str(stop_when).as_bytes());

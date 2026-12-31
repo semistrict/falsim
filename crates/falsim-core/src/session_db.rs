@@ -1040,6 +1040,26 @@ impl SessionDb {
             .optional()?)
     }
 
+    /// Publish only if the fork and its metadata still belong to this run.
+    pub(crate) fn update_fork_request(
+        &mut self,
+        key: &str,
+        id: i64,
+        before: &str,
+        after: &str,
+    ) -> Result<()> {
+        use schema::snapshot_cache::dsl as c;
+        diesel::update(
+            c::snapshot_cache
+                .find(("fork", key))
+                .filter(c::snap_id.eq(id))
+                .filter(c::fork_request.eq(before)),
+        )
+        .set(c::fork_request.eq(after))
+        .execute(&mut self.conn)?;
+        Ok(())
+    }
+
     /// A recording or another fork may still reference this snapshot.
     pub(crate) fn clear_cache(&mut self, kind: &str, key: &str) -> Result<()> {
         use schema::snapshot_cache::dsl as c;
@@ -1842,6 +1862,46 @@ mod tests {
         assert!(err.downcast_ref::<NewerFormatVersionError>().is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stale_workers_cannot_overwrite_newer_fork_results() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("falsim-fork-results-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let mut db = SessionDb::create(&cluster_db_path(&dir), "fork_tree")?;
+        let save = |db: &mut SessionDb| {
+            db.snapshot_transaction(|writer| {
+                writer.write_fork_snapshot(
+                    ForkSnapshot {
+                        kind: SNAPSHOT_KIND_SAVED,
+                        cache: Some(CacheEntry {
+                            key: "suite",
+                            fork_request: Some("initial"),
+                        }),
+                        parent_id: None,
+                        label: None,
+                        ns: 42,
+                        step: 1,
+                        payload: b"state",
+                    },
+                    &[(42, 1, vec![8])],
+                    &[],
+                    &[vec![]],
+                )
+            })
+        };
+        let first = save(&mut db)?;
+        let next = save(&mut db)?;
+        db.update_fork_request("suite", first, "initial", "obsolete")?;
+        db.update_fork_request("suite", next, "initial", "completed")?;
+        db.update_fork_request("suite", next, "initial", "stale")?;
+        assert_eq!(
+            db.cached_snapshot("fork", "suite")?,
+            Some((next, Some("completed".into())))
+        );
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

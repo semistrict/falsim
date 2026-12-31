@@ -251,6 +251,9 @@ enum Command {
     /// where it was. Nothing done in it changes the run: it happens in a
     /// throwaway fork.
     Shell(cmd::inspect::ShellArgs),
+    /// Resume one process in a disposable fork and run a diagnostic command.
+    /// The result describes the fork after the selected process resumes.
+    Diagnose(cmd::inspect::DiagnoseArgs),
     /// gdb on a fork of a run at a step.
     ///
     /// It debugs one x86-64 CPU and every thread of the process, the VM's
@@ -448,6 +451,7 @@ impl Command {
             Command::Cat(_)
             | Command::Files(_)
             | Command::Shell(_)
+            | Command::Diagnose(_)
             | Command::Gdb(_)
             | Command::Where(_)
             | Command::Threads(_)
@@ -510,6 +514,7 @@ impl Command {
             | Command::Cat(_)
             | Command::Files(_)
             | Command::Shell(_)
+            | Command::Diagnose(_)
             | Command::Gdb(_)
             | Command::Where(_)
             | Command::Threads(_)
@@ -667,6 +672,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Cat(args) => cmd::inspect::cat(&home, args),
         Command::Files(args) => cmd::inspect::files(&home, args),
         Command::Shell(args) => cmd::inspect::shell(&home, args),
+        Command::Diagnose(args) => cmd::inspect::diagnose(&home, args),
         Command::Gdb(args) => cmd::inspect::gdb(&home, args),
         Command::Where(args) => cmd::inspect::r#where(&home, args),
         Command::Threads(args) => cmd::inspect::threads(&home, args),

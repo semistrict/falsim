@@ -632,6 +632,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -657,6 +658,7 @@ dependencies = [
  "nix-derivation",
  "nix-narinfo",
  "prost",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -765,10 +767,12 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "memmap2",
  "object",
  "rusqlite",
  "rustix",
  "serde",
+ "tempfile",
  "zstd",
 ]
 

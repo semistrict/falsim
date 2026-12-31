@@ -12,17 +12,7 @@ use crate::hvf::sys;
 use crate::pv::Clock;
 use crate::{Config, DirtyLog, Machine};
 
-/// Where keyframe pages go: a content-addressed page store.
-pub trait Pages {
-    fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>>;
-    fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()>;
-    /// Optional path to a `falsim-store` directory backing these pages.
-    /// Out-of-process cluster workers open it directly in parallel instead of
-    /// streaming raw page bytes over pipes.
-    fn store_path(&self) -> Option<&std::path::Path> {
-        None
-    }
-}
+pub use crate::memory::Pages;
 
 /// The hash the all-zero page goes by; see falsim-store.
 pub const ZERO_PAGE: [u8; 32] = [0; 32];
@@ -599,7 +589,11 @@ impl Machine {
         let refs: Vec<&Keyframe> = chain.iter().collect();
         let ram_pages = crate::ram_pages_for_mem_bytes(config.mem_bytes)?;
         let restored = validate_keyframe_chain(&refs, ram_pages)?;
-        let mut m = Self::create(config, dirty_log)?;
+        let image = pages
+            .fork_images()
+            .map(|cache| cache.image(ram_pages * PAGE_SIZE, &restored, pages))
+            .transpose()?;
+        let mut m = Self::create_with_image(config, dirty_log, image.as_deref())?;
         debug_assert_eq!(m.dev.ram.len() / PAGE_SIZE, ram_pages);
         crate::hvf::cpu::configure_feature_id_regs(&m.vcpu, config.nested_kvm, m.vm.gic_enabled())?;
 
@@ -608,9 +602,11 @@ impl Machine {
                 m.dev.ram.mark_page(*page as usize);
             }
         }
-        read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
+        if image.is_none() {
+            read_pages(m.dev.ram.as_mut_slice(), &restored, pages)?;
+        }
         m.origin = crate::Origin::Restored(restored.into_iter().map(|(i, h)| (i, *h)).collect());
-        m.cache_restored_origin_pages();
+        m.keep_restore_image(image);
         if m.dirty_log == DirtyLog::On {
             m.dirty.arm_all(&m.vm)?;
         }

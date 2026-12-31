@@ -17,66 +17,7 @@ pub(crate) fn exercise(
     mut guest: Guest,
     mut opts: ClusterRunOptions,
 ) -> Result<()> {
-    let home = if chrome {
-        // Share the existing Playwright OCI cache across invocations.
-        Home::open()?.with_entry_point(&root.join("suite"))?
-    } else {
-        Home::at(root.to_owned())?.with_entry_point(&root.join("suite"))?
-    };
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/independent");
-    fs::create_dir(root.join("app"))?;
-    fs::create_dir_all(root.join("browser/tests"))?;
-    let service = if chrome { "service.mjs" } else { "service.sh" };
-    let app = root.join("app").join(service);
-    if chrome {
-        fs::copy(fixtures.join(service), &app)?;
-    } else {
-        fs::write(&app, include_bytes!("service.sh"))?;
-        let initrd = root.join("initrd");
-        // The replacement test needs a writable copy even for read-only Nix inputs.
-        std::io::copy(
-            &mut fs::File::open(&guest.initrd)?,
-            &mut fs::File::create_new(&initrd)?,
-        )?;
-        guest.initrd = initrd;
-    }
-    fs::write(root.join("browser/client.sh"), include_bytes!("client.sh"))?;
-    fs::write(root.join("browser/setup"), "alice")?;
-    let mut spec: falsim_trace::cluster::ClusterSpecFile =
-        serde_json::from_value(serde_json::json!({
-            "name":"independent", "mem_mib":128, "max_virtual_ms":30000, "stop_when":"driver",
-            "network":{"latency_ms":1},
-            "nodes":[
-                {"name":"app","role":"service","command":["/bin/sh","/src/service.sh"],
-                 "mounts":[{"source":"app","target":"/src","read_only":true}]},
-                {"name":"browser","role":"driver","command":["/bin/sh","/src/client.sh"],
-                 "mounts":[{"source":"browser","target":"/src","read_only":true}]}
-            ]
-        }))?;
-    if chrome {
-        let app = &mut spec.nodes[0];
-        app.image = Some("docker-daemon:falsim-bench-playwright:local".into());
-        app.mem_mib = Some(384);
-        app.command = vec!["node".into(), "/src/service.mjs".into()];
-        let driver = &mut spec.nodes[1];
-        driver.image = Some("docker-daemon:falsim-bench-playwright:local".into());
-        driver.mem_mib = Some(1024);
-        driver.command = vec!["node".into(), "/build/browser.mjs".into()];
-        driver.env = vec!["HOME=/tmp".into()];
-        driver.mounts.push(falsim_trace::cluster::SourceMount {
-            source: fixtures.join("browser.mjs"),
-            target: "/build/browser.mjs".into(),
-            read_only: true,
-        });
-    }
-    opts.echo = true;
-    opts.epoch = Some(1780000000);
-    let options = ForkRunOptions {
-        cache_key: Some("source-suite".into()),
-        max_workers: Some(1),
-        echo: true,
-        ..Default::default()
-    };
+    let (home, spec, options, app) = prepare(root, chrome, &mut guest, &mut opts)?;
     let snapshots = || -> Result<_> {
         let path = cluster_db_path(home.entry_dir().context("missing entry")?);
         let mut db = SessionDb::open_readonly(&path)?;
@@ -154,7 +95,7 @@ pub(crate) fn exercise(
         root.join("browser/tests/response.mjs"),
         include_bytes!("response.mjs"),
     )?;
-    trial("RESULT alice v1", 2, false, &options)?;
+    let discovery = trial("RESULT alice v1", 2, false, &options)?;
     let added = snapshots()?;
     ensure!(
         added.len() == 4 && added.iter().any(|s| s.parent_id == Some(login)),
@@ -162,7 +103,7 @@ pub(crate) fn exercise(
     );
     drop(added);
     fs::write(root.join("browser/setup"), "bob")?;
-    trial("RESULT bob v1", 2, false, &options)?;
+    let setup = trial("RESULT bob v1", 2, false, &options)?;
     let changed = snapshots()?;
     ensure!(
         changed.len() == 6 && changed.iter().any(|s| s.parent_id == Some(ready)),
@@ -204,7 +145,56 @@ pub(crate) fn exercise(
     fs::write(&app, fs::read_to_string(&app)?.replace("v1", "v2"))?;
     let edited = trial(&format!("RESULT {user} v2"), 2, false, &options)?;
     trial(&format!("RESULT {user} v2"), 2, true, &options)?;
-    let mut replay_runs = vec![edited];
+    let mut replay_runs = vec![discovery, setup, edited];
+    if !chrome {
+        eprintln!("Editing a leaf");
+        fs::write(root.join("browser/leaf"), "changed leaf\n")?;
+        let partial = try_run_fork_tree_for_guest(&home, &options, &guest, &spec, root)?
+            .context("editing a leaf invalidated login")?;
+        ensure!(
+            partial.passed_leaves == 2
+                && partial.branches[1]
+                    .driver_logs
+                    .iter()
+                    .any(|line| line.contains("changed leaf")),
+            "{partial:?}"
+        );
+        let serial = partial
+            .branches
+            .iter()
+            .map(|branch| {
+                ClusterRun::find(
+                    &home,
+                    branch
+                        .cluster_id
+                        .as_deref()
+                        .context("missing serial recording")?,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        eprintln!("Forcing fresh recordings");
+        let mut forced = options.clone();
+        forced.force_record = true;
+        forced.max_workers = Some(2);
+        let replayed = try_run_fork_tree_for_guest(&home, &forced, &guest, &spec, root)?
+            .context("missing forced fork")?;
+        ensure!(replayed.passed_leaves == 2);
+        for branch in &replayed.branches {
+            let run = ClusterRun::find(
+                &home,
+                branch
+                    .cluster_id
+                    .as_deref()
+                    .context("missing parallel recording")?,
+            )?;
+            ensure!(
+                run.manifest.trace_hash.is_some()
+                    && run.manifest.trace_hash == serial[branch.index].manifest.trace_hash
+            );
+            replay_runs.push(run);
+        }
+        eprintln!("Finished forced recordings");
+    }
     let mut cold_snapshots = 0;
     if !chrome {
         // A new connection to the driver before its first signal invalidates
@@ -298,4 +288,79 @@ pub(crate) fn exercise(
         trial("RESULT carol v3", 1, true, &options)?;
     }
     Ok(())
+}
+
+pub(crate) fn prepare(
+    root: &Path,
+    chrome: bool,
+    guest: &mut Guest,
+    opts: &mut ClusterRunOptions,
+) -> Result<(
+    Home,
+    falsim_trace::cluster::ClusterSpecFile,
+    ForkRunOptions,
+    std::path::PathBuf,
+)> {
+    let home = if chrome {
+        // Share the existing Playwright OCI cache across invocations.
+        Home::open()?.with_entry_point(&root.join("suite"))?
+    } else {
+        Home::at(root.to_owned())?.with_entry_point(&root.join("suite"))?
+    };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/independent");
+    fs::create_dir(root.join("app"))?;
+    fs::create_dir_all(root.join("browser/tests"))?;
+    let service = if chrome { "service.mjs" } else { "service.sh" };
+    let app = root.join("app").join(service);
+    if chrome {
+        fs::copy(fixtures.join(service), &app)?;
+    } else {
+        fs::write(&app, include_bytes!("service.sh"))?;
+        let initrd = root.join("initrd");
+        // The replacement test needs a writable copy even for read-only Nix inputs.
+        std::io::copy(
+            &mut fs::File::open(&guest.initrd)?,
+            &mut fs::File::create_new(&initrd)?,
+        )?;
+        guest.initrd = initrd;
+    }
+    fs::write(root.join("browser/client.sh"), include_bytes!("client.sh"))?;
+    fs::write(root.join("browser/leaf"), "original leaf\n")?;
+    fs::write(root.join("browser/setup"), "alice")?;
+    let mut spec: falsim_trace::cluster::ClusterSpecFile =
+        serde_json::from_value(serde_json::json!({
+            "name":"independent", "mem_mib":128, "max_virtual_ms":30000, "stop_when":"driver",
+            "network":{"latency_ms":1},
+            "nodes":[
+                {"name":"app","role":"service","command":["/bin/sh","/src/service.sh"],
+                 "mounts":[{"source":"app","target":"/src","read_only":true}]},
+                {"name":"browser","role":"driver","command":["/bin/sh","/src/client.sh"],
+                 "mounts":[{"source":"browser","target":"/src","read_only":true}]}
+            ]
+        }))?;
+    if chrome {
+        let app = &mut spec.nodes[0];
+        app.image = Some("docker-daemon:falsim-bench-playwright:local".into());
+        app.mem_mib = Some(384);
+        app.command = vec!["node".into(), "/src/service.mjs".into()];
+        let driver = &mut spec.nodes[1];
+        driver.image = Some("docker-daemon:falsim-bench-playwright:local".into());
+        driver.mem_mib = Some(1024);
+        driver.command = vec!["node".into(), "/build/browser.mjs".into()];
+        driver.env = vec!["HOME=/tmp".into()];
+        driver.mounts.push(falsim_trace::cluster::SourceMount {
+            source: fixtures.join("browser.mjs"),
+            target: "/build/browser.mjs".into(),
+            read_only: true,
+        });
+    }
+    opts.echo = true;
+    opts.epoch = Some(1780000000);
+    let options = ForkRunOptions {
+        cache_key: Some("source-suite".into()),
+        max_workers: Some(1),
+        echo: true,
+        ..Default::default()
+    };
+    Ok((home, spec, options, app))
 }

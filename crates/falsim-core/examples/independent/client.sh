@@ -15,5 +15,8 @@ branches='"first"'
 if [ -f /src/tests/response.mjs ]; then
     branches="$branches,\"response.mjs\""
 fi
-post_json /fork "{\"branches\":[$branches]}" >/dev/null
+reply=$(post_json /fork "{\"branches\":[$branches]}")
+case "$reply" in
+    *response.mjs*) cat /src/leaf ;;
+esac
 echo "RESULT $setup $version"

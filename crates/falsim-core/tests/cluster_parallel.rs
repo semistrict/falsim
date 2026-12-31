@@ -6573,6 +6573,27 @@ fn independent_startup_reuse_and_offline_replay() -> anyhow::Result<()> {
         1,
         "{echo}"
     );
+    // The added test and setup edit rewind to login and readiness. A
+    // damaged readiness trace must force a new boot even with a warm worker.
+    assert_eq!(echo.matches("rewound warm startup worker").count(), 2, "{echo}");
+    let (prior, changed) = echo.split_once("Editing a leaf").unwrap();
+    assert!(
+        prior.contains("reused passed fork branch 0")
+            && prior.contains("reused passed fork branch 1"),
+        "{echo}"
+    );
+    let (partial, forced) = changed.split_once("Forcing fresh recordings").unwrap();
+    assert!(partial.contains("reused passed fork branch 0"), "{echo}");
+    assert!(!partial.contains("reused passed fork branch 1"), "{echo}");
+    assert!(partial.contains("reused fork worker"), "{echo}");
+    assert!(
+        !forced
+            .split_once("Finished forced recordings")
+            .unwrap()
+            .0
+            .contains("reused passed fork branch"),
+        "{echo}"
+    );
     let edit = echo
         .split_once("Editing the app")
         .unwrap()

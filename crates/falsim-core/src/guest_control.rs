@@ -9,6 +9,8 @@
 //!   [`ClusterSession::apply_interactive_fault`] and `FaultKind::ControlRelease`
 //!   so `falsim replay --machine every` reproduces runs bit-for-bit.
 
+mod passes;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1528,6 +1530,8 @@ struct GuestForkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    passes: Vec<Option<passes::Pass>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<crate::cluster_session::startup::Prefixes>,
     node: String,
@@ -1883,7 +1887,6 @@ fn try_run_cached_tree(
     else {
         return Ok(None);
     };
-    drop(db);
     if let Some((spec, base)) = inputs
         && !crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
     {
@@ -1910,20 +1913,20 @@ fn try_run_cached_tree(
             return Ok(None);
         }
     }
+    let hits = passes::lookup(&mut db, home, inputs, &snapshot, opts, &meta)?;
+    drop(db);
     let decoded = Arc::new(snapshot);
 
     // Derive the exact same guest-visible cluster name for branch 0 as a cold
     // run so warm cache hits are bit-for-bit identical in `sim.status().name`.
     let first_name = derive_branch_run_name(meta.name.as_deref(), 0, &branches[0]);
-    let probe = ClusterSession::start_from_tree_snapshot(
-        home.clone(),
-        tree_dir.clone(),
-        Some(snap_id),
-        &decoded,
-        Some(first_name),
-        opts.keyframes,
-        opts.echo,
-    )?;
+    let probe = if hits.first().is_some_and(Option::is_some) {
+        None
+    } else {
+        Some(ClusterSession::start_fork_child(
+            home, &tree_dir, snap_id, &decoded, first_name, opts,
+        )?)
+    };
 
     let t0 = Instant::now();
     let host_parallel = std::thread::available_parallelism()
@@ -1944,7 +1947,8 @@ fn try_run_cached_tree(
         meta.max_workers,
         opts,
         &sem,
-        Some(probe),
+        probe,
+        &hits,
     );
     drop(read_lease);
     let results = results_res?;
@@ -2107,8 +2111,12 @@ pub fn run_fork_tree_in_place(
                 .branches_override
                 .clone()
                 .unwrap_or_else(|| req.branches.clone());
-            // Commit handoff and release root HVF/KVM vCPUs and RAM before fan-out.
-            let _ = session_slot.take();
+            // The root is at the exact barrier just published. Hand its live
+            // workers to the first child when they can be checkpointed.
+            let first = session_slot.take().and_then(|session| {
+                let name = derive_branch_run_name(req.name.as_deref(), 0, &branches[0]);
+                session.into_fork_child(snap_id, &decoded, name, opts)
+            });
 
             let children_res = fan_out_fork_children(
                 &home,
@@ -2123,7 +2131,8 @@ pub fn run_fork_tree_in_place(
                 req.max_workers,
                 opts,
                 &sem,
-                None,
+                first,
+                &[],
             );
             drop(tree_lease);
             let results = children_res?;
@@ -2472,6 +2481,7 @@ fn persist_fork_snapshot(
         .filter(|_| depth == 0 && !session.guest_inspected_mounted_sources());
     let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), key, |startup| {
         Ok(serde_json::to_string(&CachedForkMeta {
+            passes: Vec::new(),
             startup,
             node: node_name.to_owned(),
             barrier_name: barrier_name.to_owned(),
@@ -2502,6 +2512,7 @@ fn fan_out_fork_children(
     opts: &ForkRunOptions,
     sem: &Arc<WorkerSemaphore>,
     first_preopened: Option<ClusterSession>,
+    hits: &[Option<ForkBranchResult>],
 ) -> Result<Vec<ForkBranchResult>> {
     if branches.is_empty() {
         bail!("fork requires at least one branch");
@@ -2517,14 +2528,22 @@ fn fan_out_fork_children(
 
     let total = branches.len();
     let preopened = Mutex::new(first_preopened);
-    Ok(parallel_map(sem, total, workers, |i, _: &mut (), _| {
+    let cache = depth == 1 && passes::eligible(decoded, opts);
+    let (results, hashes): (Vec<_>, Vec<_>) = parallel_map(sem, total, workers, |i, _: &mut (), _| {
+        if let Some(Some(hit)) = hits.get(i) {
+            if opts.echo {
+                eprintln!("reused passed fork branch {i}");
+            }
+            return (hit.clone(), None);
+        }
+        let mut hash = None;
         let branch_val = branches[i].clone();
         let initial_session = if i == 0 {
             preopened.lock().ok().and_then(|mut g| g.take())
         } else {
             None
         };
-        run_single_fork_branch(
+        let result = run_single_fork_branch(
             home,
             tree_dir,
             snap_id,
@@ -2539,8 +2558,18 @@ fn fan_out_fork_children(
             opts,
             sem,
             initial_session,
-        )
-    }))
+            cache.then_some(&mut hash),
+        );
+        (result, hash)
+    })
+    .into_iter()
+    .unzip();
+    if hashes.iter().any(Option::is_some)
+        && let Some(key) = &opts.cache_key
+    {
+        passes::publish(tree_dir, key, snap_id, decoded, &results, hashes, hits)?;
+    }
+    Ok(results)
 }
 
 #[allow(
@@ -2562,42 +2591,38 @@ fn run_single_fork_branch(
     opts: &ForkRunOptions,
     sem: &Arc<WorkerSemaphore>,
     preopened: Option<ClusterSession>,
+    pass: Option<&mut Option<String>>,
 ) -> ForkBranchResult {
     let t0 = Instant::now();
     let run_name = derive_branch_run_name(fork_name, index, &branch);
 
     let mut session = match preopened {
         Some(s) => s,
-        None => match ClusterSession::start_from_tree_snapshot(
-            home.clone(),
-            tree_dir.to_path_buf(),
-            Some(snap_id),
-            decoded,
-            Some(run_name),
-            opts.keyframes,
-            opts.echo,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                return ForkBranchResult {
-                    index,
-                    depth,
-                    branch,
-                    verdict: "failed".into(),
-                    exit_code: None,
-                    cluster_id: None,
-                    cluster_ns: 0,
-                    wall_ms: t0.elapsed().as_millis() as u64,
-                    error: Some(format!("failed to fork snapshot: {e:#}")),
-                    reports: Vec::new(),
-                    driver_logs: Vec::new(),
-                    children: Vec::new(),
-                    recorded: false,
-                    tx_frames: 0,
-                    dropped_frames: 0,
-                };
+        None => {
+            match ClusterSession::start_fork_child(home, tree_dir, snap_id, decoded, run_name, opts)
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    return ForkBranchResult {
+                        index,
+                        depth,
+                        branch,
+                        verdict: "failed".into(),
+                        exit_code: None,
+                        cluster_id: None,
+                        cluster_ns: 0,
+                        wall_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(format!("failed to fork snapshot: {e:#}")),
+                        reports: Vec::new(),
+                        driver_logs: Vec::new(),
+                        children: Vec::new(),
+                        recorded: false,
+                        tx_frames: 0,
+                        dropped_frames: 0,
+                    };
+                }
             }
-        },
+        }
     };
     session.set_suppress_result_file(true);
     let prefix_reports_len = session.guest_reports().len();
@@ -2675,6 +2700,13 @@ fn run_single_fork_branch(
                     match finish_res {
                         Ok(run) => {
                             let passed = matches!(run.manifest.verdict, ClusterVerdict::Passed);
+                            if passed
+                                && session.was_recorded()
+                                && !session.guest_inspected_mounted_sources()
+                                && let Some(slot) = pass
+                            {
+                                *slot = passes::manifest_hash(&run.manifest).ok();
+                            }
                             let reason = match &run.manifest.verdict {
                                 ClusterVerdict::Passed => None,
                                 ClusterVerdict::Failed { reasons } => {
@@ -2714,6 +2746,9 @@ fn run_single_fork_branch(
                             0,
                         ),
                     };
+                if depth == 1 && final_verdict == "passed" {
+                    session.park_fork_child(decoded);
+                }
                 return ForkBranchResult {
                     index,
                     depth,
@@ -2797,6 +2832,7 @@ fn run_single_fork_branch(
                     opts,
                     sem,
                     None,
+                    &[],
                 );
                 match nested {
                     Ok(children) => {
