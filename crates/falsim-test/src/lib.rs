@@ -47,7 +47,6 @@ pub mod sim;
     reason = "generated protobuf and tonic gRPC service stubs"
 )]
 #[rustfmt::skip]
-#[path = "../../falsim-core/src/cluster_proto.rs"]
 mod proto;
 
 use proto::{FromComposeRequest, OptionalClusterRequest, RunForkTreeRequest};

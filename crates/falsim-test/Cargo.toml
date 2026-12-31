@@ -1,11 +1,10 @@
 [package]
 name = "falsim-test"
 description = "Rust tests in Falsim guests for cargo test and cargo nextest"
-version.workspace = true
+version = "0.9.0-rc.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [lints]
 workspace = true
@@ -14,9 +13,9 @@ workspace = true
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
-falsim-sdk = { path = "../../sdk/rust" }
-falsim-test-macros = { path = "../falsim-test-macros" }
-falsim-trace = { path = "../falsim-trace" }
+falsim-sdk = { version = "0.9.0-rc.1", path = "../../sdk/rust" }
+falsim-test-macros = { version = "0.9.0-rc.1", path = "../falsim-test-macros" }
+falsim-trace = { version = "0.8.0", path = "../falsim-trace" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
