@@ -24,7 +24,8 @@ const steps = [
     <div>
       <p class="label">Quick start</p>
       <h2>Test a cluster</h2>
-      <a href={repo + "#install"}>Installation guide ↗</a>
+      <a href="/docs/installation/">Installation guide →</a><br />
+      <a href="/docs/agent-quickstart/">Agent quickstart →</a>
     </div>
     <div>
       {steps.map(([title, copy, command], i) => (
@@ -43,22 +44,7 @@ const steps = [
     </div>
   </div>
 </section>
-<script>
-  for (const button of document.querySelectorAll<HTMLButtonElement>(".command button")) {
-    const code = button.previousElementSibling!;
-    button.hidden = false;
-    button.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(code.textContent ?? "");
-        button.textContent = "Copied";
-      } catch {
-        window.getSelection()?.selectAllChildren(code);
-        button.textContent = "Select & copy";
-      }
-      setTimeout(() => { button.textContent = "Copy"; }, 2200);
-    });
-  }
-</script>
+
 <style>
   section { padding-block: clamp(56px, 6vw, 100px); border-block:1px solid var(--line); background: #fffcef; color:#1125ae; --line:#1125ae52; }
   .wrap { display:grid; grid-template-columns: 40% 1fr; gap:6%; }

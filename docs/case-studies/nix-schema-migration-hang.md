@@ -9,8 +9,6 @@ hang to `SQLITE_BUSY_SNAPSHOT`, and checks showed why the first fix,
 [#15694](https://github.com/NixOS/nix/pull/15694), left the hang in place and
 the second, [#15967](https://github.com/NixOS/nix/pull/15967), removed it.
 
-Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsim/viewer/?url=examples/nix-schema-migration-hang.fls).
-
 ## The code
 
 On a new store, every `nix` process runs the schema migrations while holding
@@ -167,8 +165,8 @@ inside a read transaction, and nothing else is in its way.
 
 `falsim shell` opens a shell in a throwaway fork of the run at a step. gdb
 attaches to 221 there, stops it where it handles SQLite's next busy
-answer, and catches the retry after that. The shell reads these
-lines from [gdb.sh](../templates/nix-schema-migration-hang-gdb.sh); typed in, they do the same:
+answer, and catches the retry after that. The transcript shows the commands from `gdb.sh`.
+You can also enter them in the shell.
 
 ```console
 $ falsim shell 1a9a2e2b 200000 --pid 221 < gdb.sh
@@ -309,23 +307,4 @@ schedule   0: exited:0            36497 steps  a50a5ab6d992  run 3751b34375d1413
 ...
 0 of 256 other schedules ended differently
 same result under all 257 schedules
-```
-
-## The recording
-
-Both files are in the
-[case-studies release](https://github.com/semistrict/falsim/releases/tag/case-studies):
-
-- [nix-schema-migration-hang.fls](https://github.com/semistrict/falsim/releases/download/case-studies/nix-schema-migration-hang.fls)
-  (223.1 KB), the trace, for `falsim events`, `falsim log` and the app; the
-  [viewer](https://github.com/semistrict/falsim/viewer/?url=examples/nix-schema-migration-hang.fls) opens it in a browser.
-- [nix-schema-migration-hang-replayable.fls](https://github.com/semistrict/falsim/releases/download/case-studies/nix-schema-migration-hang-replayable.fls)
-  (526.4 MB), with the kernel, input image and keyframes, for `falsim replay`
-  and `falsim shell` on an AMD Zen 2 or later.
-
-```console
-$ falsim import https://github.com/semistrict/falsim/releases/download/case-studies/nix-schema-migration-hang-replayable.fls
-$ falsim replay 1a9a2e2b
-$ falsim shell 1a9a2e2b <step>
-$ falsim-app https://github.com/semistrict/falsim/releases/download/case-studies/nix-schema-migration-hang.fls
 ```

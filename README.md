@@ -10,6 +10,8 @@
 </p>
 
 <p align="center">
+  <a href="https://falsim.semistrict.com/docs/">Documentation</a> ·
+  <a href="docs/agent-quickstart.md">Agent quickstart</a> ·
   <a href="docs/tutorial-nix.md">Nix tutorial</a> ·
   <a href="docs/tutorial-container.md">Container tutorial</a> ·
   <a href="docs/recovery.md">Recovery testing</a> ·
@@ -92,7 +94,7 @@ $ falsim check --dockerfile examples/mylib/Containerfile
 
 # Run a local Docker image or registry OCI image directly (inherits Entrypoint/Cmd/Env/WorkingDir/User)
 $ falsim run --image mylib
-$ falsim run --image alpine:3.21 -- echo hello
+$ falsim run --image alpine:3.21 -- /bin/busybox echo hello
 
 # Check a Nix derivation across thread schedules and find the deciding step
 $ falsim check --epoch 1790985600 github:semistrict/falsim#mylib

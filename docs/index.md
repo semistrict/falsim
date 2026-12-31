@@ -1,39 +1,41 @@
-# Falsim documentation
+# Documentation
 
-1. [Tutorial: a flaky Nix build](tutorial-nix.md): install, find the
-   interleaving that breaks a derivation's tests, look at it step by step,
-   fork it, and check the fix.
-2. [Tutorial: a flaky test in a container](tutorial-container.md): the same
-   with a Docker image and no Nix.
-3. [Tutorial: property-based testing](tutorial-properties.md): properties,
-   assertions from inside the program with the Falsim SDK, and seeds.
-4. [Tutorial: schedule points](tutorial-points.md): one line that puts a
-   thread switch where no system call is.
-5. [Tutorial: reproducible builds](tutorial-repro.md): build under several
-   seeds and directory orders, see what differs, and find the program that
-   wrote it.
-6. [Tutorial: deterministic derivations](tutorial-derivations.md): have Nix
-   pin a build's environment with `inFalsim` and check that a rebuild
-   produces the same bytes.
-7. [Tutorial: advanced features](tutorial-advanced.md): the rest of the tools,
-   recipe by recipe.
-8. [Time inside the VM](pmu.md): exit time and counter time, and the one
-   setting AMD machines need.
-9. [Design](design.md): how the machine is made deterministic, what a run is
-   on disk, keyframes and the page store, exploring interleavings, limits,
-   and the product.
+Falsim runs real Linux services in a deterministic cluster. Vary the timing of requests, interrupt a write or isolate a node to find bugs that ordinary tests miss.
 
-[VirtioFS source mounts](source-mounts.md) explains how to edit code between
-runs, give a guest a writable working tree and fork it from a snapshot.
+## Start here
 
-[Cluster performance and stress tests](stress.md) covers guest workloads,
-comparing simulator builds, profiling and the nightly runs.
+- [Installation](installation.md) · Set up the CLI and check your host.
+- [Agent quickstart](agent-quickstart.md) · Give a coding agent a two-node cluster and a failure to investigate.
 
-[Nix build reference](nix-builds.md): machine settings, runtime identity,
-the external builder, and exporting a recorded build's files.
+## Testing clusters
 
-[Prebuilt releases and commit snapshots](releases.md): stable `v*` archives,
-automated `main` `sha-<short12>` Linux prereleases, URL layout, and SHA-256
-verification.
+- [Recovery testing](recovery.md) · Check what survives a crash.
+- [Trace a failure](tracing.md) · Add observations to a recorded execution.
+- [Live diagnostics](diagnose.md) · Run a command in a disposable copy of a VM.
+- [SDKs](../sdk/README.md) · Learn how to write assertions and control a cluster from code.
+- [Source mounts](source-mounts.md) · Learn how to change code between runs and fork a writable working tree.
 
-[Notes](notes/README.md): dated audits, reviews and design investigations.
+## Tutorials
+
+- [A flaky container test](tutorial-container.md) · Find a race in a C thread pool built with Docker.
+- [A flaky Nix build](tutorial-nix.md) · Find the same race in a Nix derivation.
+- [Property-based testing](tutorial-properties.md) · Check assertions from inside a guest.
+- [Schedule points](tutorial-points.md) · Expose a race between two system calls.
+- [Reproducible builds](tutorial-repro.md) · Compare build outputs across seeds and directory orders.
+- [Deterministic derivations](tutorial-derivations.md) · Pin a build environment with `inFalsim`.
+- [Advanced techniques](tutorial-advanced.md) · Use watchpoints, thread scheduling and run comparisons.
+
+## Case studies
+
+- [Lost output in devenv](case-studies/devenv-task-output-race.md)
+- [Nix schema migration hang](case-studies/nix-schema-migration-hang.md)
+- [SIGPIPE in Nix](case-studies/nix-gc-closure-sigpipe.md)
+
+## Reference
+
+- [Design](design.md) · See how the VM records runs and explores alternative schedules.
+- [Time inside the VM](pmu.md) · Understand virtual clocks and retired branch counters.
+- [Nix builds](nix-builds.md) · Explore machine settings and exporting files.
+- [Stress tests](stress.md) · Explore workloads, profiling and the nightly runs.
+- [Releases](releases.md) · Check the archive formats and verification steps.
+- [Surface parity](internals/surface-parity.md) · Learn how to keep interfaces consistent when contributing.

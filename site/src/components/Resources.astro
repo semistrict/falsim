@@ -1,18 +1,16 @@
 ---
-import { repo } from "../links";
-
 const guides = [
-  ["Test recovery", "Crash a database after a write and check which records survive the restart.", "docs/recovery.md"],
-  ["Trace a failure", "Add a trace point to a recording and inspect what the program did before it failed.", "docs/tracing.md"],
-  ["Check a property", "Write an assertion in your application and test it across seeds and thread schedules.", "docs/tutorial-properties.md"],
+  ["Test recovery", "Crash a database after a write and check which records survive the restart.", "/docs/recovery/"],
+  ["Trace a failure", "Add a trace point to a recording and inspect what the program did before it failed.", "/docs/tracing/"],
+  ["Check a property", "Write an assertion in your application and test it across seeds and thread schedules.", "/docs/tutorial-properties/"],
 ];
 ---
 <section class="wrap" aria-labelledby="guides">
   <h2 class="label" id="guides">Field guides</h2>
   <div>
     {guides.map(([title, detail, path]) => (
-      <a href={repo + "/blob/main/" + path}>
-        <h3>{title} <span aria-hidden="true">↗</span></h3>
+      <a href={path}>
+        <h3>{title} <span aria-hidden="true">→</span></h3>
         <p>{detail}</p>
       </a>
     ))}

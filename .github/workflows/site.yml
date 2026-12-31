@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "docs/**/*.md"
+      - "sdk/README.md"
       - "assets/icon.svg"
       - "package.json"
       - "pnpm-lock.yaml"

@@ -7,8 +7,6 @@ by the maintainer in [cachix/devenv#2296](https://github.com/cachix/devenv/pull/
 Falsim reproduced it, gdb in the VM shows `tokio::select!` taking the
 child's exit with a line still buffered, and the fix passes every schedule.
 
-Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsim/viewer/?url=examples/devenv-task-output-race.fls).
-
 ## The code
 
 `devenv-tasks` runs each task as a child process and reads its output a line
@@ -210,7 +208,7 @@ a request to switch threads at that step takes the CPU from the shell in the mid
 its exit: thread 41 runs ahead, and the shell gets the CPU back to
 finish only at step 1599. The app's Threads tab shows the same:
 
-![The Threads tab on the failing and passing runs: the task's shell, 43, on the CPU from step 1579 in both, and again at 1599 only in the passing run](../../site/img/devenv-threads.png)
+> The Threads tab on the failing and passing runs: the task's shell, 43, on the CPU from step 1579 in both, and again at 1599 only in the passing run
 
 Perturbing only from step 1533, where the run forks the task's shell,
 still lets some schedules pass, so the outcome is decided after the task
@@ -335,22 +333,3 @@ same result under all 257 schedules
 
 On the host the unfixed test passed 1000 of 1000 runs on 16 CPUs, and 1000 of
 1000 pinned to one CPU.
-
-## The recording
-
-Both files are in the
-[case-studies release](https://github.com/semistrict/falsim/releases/tag/case-studies):
-
-- [devenv-task-output-race.fls](https://github.com/semistrict/falsim/releases/download/case-studies/devenv-task-output-race.fls)
-  (16.6 KB), the trace, for `falsim events`, `falsim log` and the app; the
-  [viewer](https://github.com/semistrict/falsim/viewer/?url=examples/devenv-task-output-race.fls) opens it in a browser.
-- [devenv-task-output-race-replayable.fls](https://github.com/semistrict/falsim/releases/download/case-studies/devenv-task-output-race-replayable.fls)
-  (212.7 MB), with the kernel, input image and keyframes, for `falsim replay`,
-  `falsim gdb` and `falsim shell`.
-
-```console
-$ falsim import https://github.com/semistrict/falsim/releases/download/case-studies/devenv-task-output-race-replayable.fls
-$ falsim replay e346bbf3
-$ falsim gdb e346bbf3 1530
-$ falsim-app https://github.com/semistrict/falsim/releases/download/case-studies/devenv-task-output-race.fls
-```

@@ -126,7 +126,7 @@ $ falsim open 0d621bf7 --compare 481c8e67
 
 The Compare tab's Files that differ link lists what `diff --outputs` does:
 
-![The app on seed 0's tiles run, compared with seed 2's, with the Files that differ tab listing both copies of tiles.pc](../site/img/app-repro-files.png)
+> The app on seed 0's tiles run, compared with seed 2's, with the Files that differ tab listing both copies of tiles.pc
 
 A click on a file opens it from both runs. One under the other puts each
 run's copy of a changed line together, this run's in amber and the other's
@@ -134,7 +134,7 @@ in blue. Go to the write moves the playhead to the step whose write set the
 first byte that differs. For `/build/tiles/tiles.pc` that is step
 3,083, with `python3 gen-pc.py` in the process tree:
 
-![The app at step 3,083, where python3 writes tiles.pc, with the file from both runs one under the other and the Requires.private line in amber and blue](../site/img/app-repro-write.png)
+> The app at step 3,083, where python3 writes tiles.pc, with the file from both runs one under the other and the Requires.private line in amber and blue
 
 ## Fix it
 
