@@ -1568,3 +1568,190 @@ fn declarative_ebpf_explore_and_cli_flag() {
         report.max_probes
     );
 }
+
+#[test]
+fn explore_dispatches_guest_control_and_falsim_test_runs_fork_suite() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempDir::new("guest-ctl-explore");
+    let explore_spec_path = tmp.0.join("explore-guest-control.json");
+    let test_spec_path = tmp.0.join("test-fork.json");
+    let junit_path = tmp.0.join("junit.xml");
+
+    let mk_sh_node = |name: &str, ip: &str, role: &str, disk_mib: Option<u64>, script: &str| {
+        NodeSpecFile {
+            name: name.into(),
+            ip: Some(ip.into()),
+            root: None,
+            root_hash: None,
+            packages: Vec::new(),
+            image: None,
+            build: None,
+            entrypoint: None,
+            cwd: None,
+            command: vec!["/bin/sh".into(), "/run.sh".into()],
+            env: Vec::new(),
+            uid: None,
+            gid: None,
+            mem_mib: Some(128),
+            cores: Some(1),
+            clock_skew_ms: 0,
+            clock_drift_ppm: 0,
+            role: Some(role.into()),
+            zone: None,
+            rack: None,
+            dc: None,
+            display: false,
+            display_width: None,
+            display_height: None,
+            disk_mib,
+            disk_image: None,
+            disk_mount: None,
+            nested_kvm: false,
+            files: vec![falsim_trace::cluster::NodeFileSpec {
+                path: "/run.sh".into(),
+                contents: script.into(),
+                mode: Some(0o755),
+            }],
+            mounts: Vec::new(),
+            aliases: Vec::new(),
+            extra_hosts: Vec::new(),
+            ebpf: Vec::new(),
+        }
+    };
+
+    let explore_spec = ClusterSpecFile {
+        name: "explore-guest-control".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
+        nodes: vec![
+            mk_sh_node(
+                "driver",
+                "10.0.0.1",
+                "driver",
+                None,
+                include_str!("../../falsim-core/tests/guest/guest_control_explore_driver.sh"),
+            ),
+            mk_sh_node(
+                "svc",
+                "10.0.0.2",
+                "service",
+                Some(16),
+                include_str!("../../falsim-core/tests/guest/guest_control_explore_svc.sh"),
+            ),
+        ],
+    };
+    fs::write(
+        &explore_spec_path,
+        serde_json::to_string_pretty(&explore_spec).unwrap(),
+    )
+    .unwrap();
+
+    let out = tmp
+        .falsim()
+        .args([
+            "cluster",
+            "explore",
+            "--mode",
+            "flat",
+            "--warm-ms",
+            "0",
+            "--branches",
+            "2",
+            "--jobs",
+            "1",
+            "--seed",
+            "7",
+            "--no-warm-cache",
+            "--json",
+        ])
+        .arg(&explore_spec_path)
+        .output()
+        .expect("running falsim cluster explore guest control");
+    assert!(
+        out.status.success(),
+        "explore with guest control failed: {:?}\nstderr={}\nstdout={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: ExploreReport =
+        serde_json::from_slice(&out.stdout).expect("parse guest-control ExploreReport");
+    assert_eq!(report.verdict, "passed");
+    assert_eq!(report.passed, 2);
+    assert_eq!(report.failed, 0);
+
+    // Exercise top-level `falsim test` CLI with POST /fork + /sim/cat + JUnit XML + replay verification.
+    let test_spec = ClusterSpecFile {
+        name: "cli-test-fork".into(),
+        mem_mib: Some(128),
+        cores: Some(1),
+        stop_when: Some("driver".into()),
+        max_virtual_ms: Some(10_000),
+        slice_us: None,
+        sched_fuzz_ppm: 0,
+        packages: Vec::new(),
+        network: NetworkSpecFile {
+            subnet: Some("10.0.0.0/24".into()),
+            latency_ms: Some(1),
+            ..NetworkSpecFile::default()
+        },
+        faults: Vec::new(),
+        nemesis: None,
+        corpus_in: None,
+        corpus_out: None,
+        trigger_probes: Vec::new(),
+        ebpf: Vec::new(),
+        nodes: vec![mk_sh_node(
+            "driver",
+            "10.0.0.1",
+            "driver",
+            None,
+            include_str!("../../falsim-core/tests/guest/guest_test_fork_driver.sh"),
+        )],
+    };
+    fs::write(
+        &test_spec_path,
+        serde_json::to_string_pretty(&test_spec).unwrap(),
+    )
+    .unwrap();
+
+    let test_out = tmp
+        .falsim()
+        .args(["test", "--verify-replay", "every", "--junit"])
+        .arg(&junit_path)
+        .arg("--json")
+        .arg(&test_spec_path)
+        .output()
+        .expect("running falsim test CLI");
+    assert!(
+        test_out.status.success(),
+        "falsim test failed: {:?}\nstderr={}\nstdout={}",
+        test_out.status,
+        String::from_utf8_lossy(&test_out.stderr),
+        String::from_utf8_lossy(&test_out.stdout)
+    );
+    let junit = fs::read_to_string(&junit_path).expect("read junit.xml");
+    assert!(junit.contains("testsuite name=\"cli-test-fork\""));
+    assert!(junit.contains("tests=\"2\""));
+    assert!(junit.contains("failures=\"0\""));
+    assert!(junit.contains("name=\"alpha\""));
+    assert!(junit.contains("name=\"beta\""));
+}

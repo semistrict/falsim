@@ -134,6 +134,8 @@ enum Command {
     Run(cmd::record::RunArgs),
     /// Run, check, replay, fork, and inspect a multi-node networked cluster.
     Cluster(cmd::cluster::ClusterArgs),
+    /// Run a guest-driven deterministic test suite from a Compose file or cluster spec.
+    Test(cmd::cluster::ClusterTestArgs),
     /// Build a Nix derivation in the deterministic VM.
     Nix(cmd::record::NixArgs),
     /// Run one build for Nix in the deterministic VM, and copy its outputs
@@ -408,6 +410,7 @@ impl Command {
             // execute runs or replay to compare traces.
             Command::Run(_)
             | Command::Cluster(_)
+            | Command::Test(_)
             | Command::Nix(_)
             | Command::Build(_)
             | Command::Layer(_)
@@ -438,6 +441,7 @@ impl Command {
     fn home_hold(&self) -> HomeHold {
         match self {
             Command::Run(_)
+            | Command::Test(_)
             | Command::Nix(_)
             | Command::Check(_)
             | Command::Fork(_)
@@ -562,6 +566,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match command {
         Command::Run(args) => cmd::record::run_command(&home, args),
         Command::Cluster(args) => cmd::cluster::dispatch(&home, args, progress),
+        Command::Test(args) => cmd::cluster::cmd_test(&home, args),
         Command::Nix(args) => cmd::record::nix(&home, args),
         Command::Build(args) => cmd::build::build(args),
         Command::Layer(args) => cmd::build::layer(&args),

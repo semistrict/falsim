@@ -40,6 +40,11 @@ class ReproAndForensicsUnitTests(unittest.TestCase):
             else:
                 sys.modules[name] = prev
 
+    def test_inspection_rejects_unsupported_hotbed_options(self) -> None:
+        for key, value in (("backend", "hotbed"), ("hotbed_url", "https://example.test")):
+            with self.subTest(key=key), self.assertRaisesRegex(TypeError, key):
+                self.cluster_mod.ClusterInspection(cluster="abcd", **{key: value})
+
     def test_sdk_wires_repro_out_replay_minimize_and_inspect_keep_alive(self) -> None:
         captured: dict[str, object] = {}
 

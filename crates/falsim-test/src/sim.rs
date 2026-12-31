@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 const MAX_RESPONSE: usize = 32 << 20;
 // The switch buffers 64 KiB including the request line and headers. Reserve
 // space for the fixed HTTP fields emitted by both guest clients.
-const MAX_PATH_AND_BODY: usize = 64 * 1024 - 512;
+const MAX_PATH_AND_BODY: usize = falsim_sdk::sim::MAX_REQUEST_BYTES - 512;
 
 fn encode_request(path: &str, body: Option<Value>) -> Result<Option<Vec<u8>>> {
     let bytes = body.as_ref().map(serde_json::to_vec).transpose()?;

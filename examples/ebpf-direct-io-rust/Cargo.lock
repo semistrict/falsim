@@ -184,6 +184,9 @@ dependencies = [
 [[package]]
 name = "falsim-sdk"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "falsim-test"

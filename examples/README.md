@@ -115,6 +115,31 @@ disposable copies, then records and replays a recovery scenario per peer.
 Run `cargo nextest run --locked` or `cargo test --locked` from
 `examples/control-http-rust`.
 
+## disk-fault-recovery
+
+A two-node durable write-ahead log (`store` with a 16 MiB VirtIO-blk disk
+mounted at `/data`, plus an in-guest [driver](disk-fault-recovery/driver.ts)
+using `falsim/guest`). After seeding an initial committed record, the driver
+forks three isolated scenarios in parallel with `sim.fork(callback)`:
+
+1. **Disk stall and unstall**: `sim.node("store").stallDisk()` holds `fsync`
+   completions while `/health` stays responsive, then `unstallDisk()` drains
+   the queued I/O and persists the record.
+2. **Transient I/O error burst**: `sim.node("store").setDiskError(1_000_000)`
+   forces `EIO` (`500`) without corrupting the existing WAL, then clearing the
+   error lets subsequent writes succeed.
+3. **Power-loss crash recovery**: `crash()`, `diskStats()`, and `restart()`
+   verify committed records survive across reboot.
+
+Every scenario verifies on-disk state non-destructively across VMs via
+`sim.node("store").files("/data")` and `sim.node("store").cat(...)`. Run via:
+
+```console
+$ falsim test examples/disk-fault-recovery/compose.yaml --verify-replay every
+$ node npm/falsim/bin/falsim.js run examples/disk-fault-recovery/index.ts
+$ pnpm exec vp test run examples/disk-fault-recovery/index.test.ts
+```
+
 ## counter
 
 Two threads count hits on one counter. A hit reads the count and stores the

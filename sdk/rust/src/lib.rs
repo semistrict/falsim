@@ -31,7 +31,9 @@
 //! and an active site fires on a share of its calls.
 
 pub mod cov;
+pub mod sim;
 pub use cov::{STATE_SLOTS, state_clear, state_tag, state_tag_str};
+pub use sim::{DEFAULT_CONTROL_ADDR, HttpResponse, SimClient};
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
