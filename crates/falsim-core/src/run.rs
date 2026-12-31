@@ -2513,6 +2513,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn missing_recording_names_the_selector_and_search_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let home = Home::at(root.path().to_owned()).unwrap();
+        let scoped = home.with_entry_point(Path::new("ledger.ts")).unwrap();
+        let project = home.clusters();
+        for (scope, dir) in [(&home, project.as_path()), (&scoped, scoped.entry_dir().unwrap())] {
+            let message = Run::find(scope, "missing").unwrap_err().to_string();
+            assert!(message.contains("no run matches \"missing\""), "{message}");
+            assert!(message.contains(&dir.display().to_string()), "{message}");
+        }
+    }
+
+    #[test]
     fn identical_run_ids_require_an_entry_point_or_index() {
         use crate::session_db::{SessionDb, cluster_db_path};
         let root = std::env::temp_dir().join(format!("falsim-scope-{}", std::process::id()));

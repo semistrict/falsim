@@ -3922,8 +3922,11 @@ impl ClusterRun {
             return ClusterRun::open(&path.canonicalize()?);
         }
         let mut runs = Self::list(home)?;
-        let index = Self::index(&runs, query)
-            .with_context(|| format!("looking up {query:?} in {}", home.clusters().display()))?;
+        let index = Self::index(&runs, query).map_err(|error| {
+            let root = home.clusters();
+            let searched = home.entry_dir().unwrap_or(&root);
+            anyhow::anyhow!("{error} (searched {})", searched.display())
+        })?;
         Ok(runs.swap_remove(index))
     }
 
