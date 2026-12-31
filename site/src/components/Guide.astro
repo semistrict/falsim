@@ -1,0 +1,86 @@
+---
+import { repo } from "../links";
+const steps = [
+  ["Check your host", "Use Linux with KVM or an Apple Silicon Mac. Run the diagnostic first to check the local virtualization setup.", "pnpm dlx falsim doctor"],
+  [
+    "Start a cluster",
+    "From the repository root, start the fragile RPC example. A client sends five requests to a server and expects an OK response each time.",
+    "pnpm dlx falsim run examples/fragile-rpc/compose.yaml",
+  ],
+  [
+    "Search for failures",
+    "Falsim tries different combinations of network partitions and node crashes. The first failing run is saved for inspection.",
+    "pnpm dlx falsim explore examples/fragile-rpc/compose.yaml --nemesis --branches 16 --record-failure",
+  ],
+  [
+    "Inspect the failure",
+    "If the search found a failure, check the network faults in the latest recording. Look for a partition between the client and server.",
+    "pnpm dlx falsim net @ --faults",
+  ],
+];
+---
+<section id="start">
+  <div class="wrap">
+    <div>
+      <p class="label">Quick start</p>
+      <h2>Test a cluster</h2>
+      <a href={repo + "#install"}>Installation guide ↗</a>
+    </div>
+    <div>
+      {steps.map(([title, copy, command], i) => (
+        <details open={i === 0}>
+          <summary><span>0{i + 1}</span>{title}</summary>
+          <p>{copy}</p>
+          <div class="command">
+            <code>{command.split(/(--[a-z-]+)/g).map(part =>
+              part.startsWith("--") ? <span>{part}</span> : part
+            )}</code>
+            <button aria-label={`Copy ${command}`} hidden>Copy</button>
+          </div>
+        </details>
+      ))}
+      <a href={repo + "/tree/main/examples/fragile-rpc"}>View the RPC example ↗</a>
+    </div>
+  </div>
+</section>
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>(".command button")) {
+    const code = button.previousElementSibling!;
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent ?? "");
+        button.textContent = "Copied";
+      } catch {
+        window.getSelection()?.selectAllChildren(code);
+        button.textContent = "Select & copy";
+      }
+      setTimeout(() => { button.textContent = "Copy"; }, 2200);
+    });
+  }
+</script>
+<style>
+  section { padding-block: clamp(56px, 6vw, 100px); border-block:1px solid var(--line); background: #fffcef; color:#1125ae; --line:#1125ae52; }
+  .wrap { display:grid; grid-template-columns: 40% 1fr; gap:6%; }
+  h2 { font-size:clamp(40px,4.3vw,68px); letter-spacing:-.04em; line-height:1.07; margin: 18px 0 26px; font-weight:400; font-family: "Archivo Black", sans-serif; }
+  a { font-size: 15px; font-weight: 650; }
+  details { border-bottom: 1px solid var(--line); padding: 22px 0; }
+  details:first-child { padding-top:0; }
+  details:last-of-type { margin-bottom:24px; }
+  summary { display:flex; align-items:center; gap:22px; font-size: 21px; font-weight:700; cursor:pointer; letter-spacing:-.035em; }
+  summary::-webkit-details-marker { display:none; }
+  summary::after { content:"+"; margin-left:auto; }
+  [open] summary::after { content:"−"; }
+  summary span { font:500 13px var(--mono); }
+  details p { margin: 14px 0 20px; color:var(--sub); font-size:16px; }
+  .command { padding: 12px 16px; background: color-mix(in srgb,currentColor 6%,transparent); display:flex; align-items:center; justify-content:space-between; gap: 8px; }
+  code,button { font:500 14px/1.5 var(--mono); }
+  code { overflow-wrap:anywhere; }
+  code span { white-space:nowrap; }
+  button { font-size:12px; color:inherit; background:none; border:1px solid var(--line); padding:7px 10px; cursor:pointer; }
+  button:hover { border-color:currentColor; }
+  @media(max-width:800px) {
+    .wrap { grid-template-columns: 1fr; gap:40px; }
+    summary { font-size:19px; gap:15px; }
+  }
+</style>
