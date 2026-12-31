@@ -37,6 +37,40 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
         writer.close.assert_called_once()
         writer.wait_closed.assert_awaited_once()
 
+    async def test_unified_marks_and_disk_file_control_methods(self) -> None:
+        self.assertTrue(guest.always(True, "unified-mark"))
+        self.assertEqual(guest.PASS, "pass")
+        self.assertEqual(guest.FAIL, "fail")
+        self.assertEqual(guest.SKIP, "skip")
+
+        calls = []
+
+        async def fake_call(op, payload=None, *, timeout=30.0):
+            calls.append((op, payload))
+            return {"ok": True}
+
+        sim = guest.GuestSimClient("http://falsim")
+        with mock.patch.object(sim, "call", side_effect=fake_call):
+            await sim.node("db").stall_disk(duration_ms=50)
+            await sim.node("db").unstall_disk()
+            await sim.node("db").set_disk_error(250_000, duration_ms=100)
+            await sim.node("db").cat("/etc/hostname")
+            await sim.node("db").files("/etc", pid=1)
+
+        self.assertEqual(
+            calls,
+            [
+                ("stall-disk", {"node": "db", "duration_ms": 50}),
+                ("unstall-disk", {"node": "db"}),
+                (
+                    "set-disk-error",
+                    {"node": "db", "io_error_ppm": 250_000, "duration_ms": 100},
+                ),
+                ("cat", {"node": "db", "path": "/etc/hostname"}),
+                ("files", {"node": "db", "path": "/etc", "pid": 1}),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

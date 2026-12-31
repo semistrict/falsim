@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT
+
+package falsim
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestSimClientControlCalls(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/meta":
+			_ = json.NewEncoder(w).Encode(map[string]any{"node": "n1", "ip": "10.0.0.1"})
+		case "/fork":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "index": 0, "total": 2, "branch": "a", "depth": 1,
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		}
+	}))
+	defer srv.Close()
+
+	client := NewSimClient(srv.URL)
+	meta, err := client.Meta()
+	if err != nil || meta["node"] != "n1" {
+		t.Fatalf("Meta() = %v, %v", meta, err)
+	}
+	if _, err := client.Signal("ready", map[string]any{"step": 1}); err != nil {
+		t.Fatalf("Signal() error: %v", err)
+	}
+	if _, err := client.StallDisk("db", 25*time.Millisecond); err != nil {
+		t.Fatalf("StallDisk() error: %v", err)
+	}
+	if _, err := client.UnstallDisk("db"); err != nil {
+		t.Fatalf("UnstallDisk() error: %v", err)
+	}
+	if _, err := client.SetDiskError("db", 500_000, 10*time.Millisecond); err != nil {
+		t.Fatalf("SetDiskError() error: %v", err)
+	}
+	if _, err := client.Cat("db", "/etc/hostname"); err != nil {
+		t.Fatalf("Cat() error: %v", err)
+	}
+	if _, err := client.Files("db", "/etc"); err != nil {
+		t.Fatalf("Files() error: %v", err)
+	}
+	forkRes, err := client.Fork([]any{"a", "b"}, "suite", 2)
+	if err != nil || !forkRes.OK || forkRes.Total != 2 {
+		t.Fatalf("Fork() = %+v, %v", forkRes, err)
+	}
+	if len(paths) != 8 {
+		t.Fatalf("expected 8 requests, got %d: %v", len(paths), paths)
+	}
+}

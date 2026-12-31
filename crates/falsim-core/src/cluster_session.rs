@@ -175,6 +175,7 @@ struct SessionRecorder {
     next_mark_signal_seq: u64,
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
+    reject_guest_fork: bool,
     guest_reports: Vec<serde_json::Value>,
     warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
@@ -198,6 +199,7 @@ impl SessionRecorder {
             next_mark_signal_seq: MARK_SIGNAL_SEQ_BASE,
             pending_guest_control: Vec::new(),
             pending_guest_fork: std::collections::VecDeque::new(),
+            reject_guest_fork: false,
             guest_reports: Vec::new(),
             warmup: None,
             command_output: None,
@@ -347,6 +349,7 @@ impl ClusterObserver for SessionRecorder {
 
     fn stop(&self) -> bool {
         !self.pending_guest_control.is_empty()
+            || (self.reject_guest_fork && !self.pending_guest_fork.is_empty())
             || self.warmup.as_ref().is_some_and(|w| w.matched)
             || self.command_output.as_ref().is_some_and(|command| {
                 (command.wait_start && command.start.is_some())
@@ -2240,6 +2243,7 @@ impl ClusterSession {
             next_mark_signal_seq,
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
+            reject_guest_fork: false,
             guest_reports: saved.guest_reports,
             warmup: None,
             command_output: None,
@@ -2359,6 +2363,7 @@ impl ClusterSession {
             next_mark_signal_seq,
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
+            reject_guest_fork: false,
             guest_reports: saved.guest_reports,
             warmup: None,
             command_output: None,
@@ -2473,19 +2478,37 @@ impl ClusterSession {
         self.recorder.pending_guest_fork.drain(..).collect()
     }
 
+    pub(crate) fn set_reject_guest_fork(&mut self, reject: bool) {
+        self.recorder.reject_guest_fork = reject;
+    }
+
     /// Services all pending `http://falsim/sim/<op>` guest control RPCs
     /// immediately and records both their faults and `ControlRelease` replies.
+    /// When `reject_guest_fork` is set (explore failure re-recording), also
+    /// replies HTTP `409 Conflict` to any `POST /fork` request so re-recording
+    /// reproduces `WarmCluster` bit-for-bit.
     /// Returns `true` if at least one request was serviced.
     fn service_pending_guest_control(&mut self) -> Result<bool> {
-        if self.recorder.pending_guest_control.is_empty() {
-            return Ok(false);
+        let mut serviced = false;
+        if !self.recorder.pending_guest_control.is_empty() {
+            let pending = std::mem::take(&mut self.recorder.pending_guest_control);
+            for sig in pending {
+                serviced = true;
+                let (status, payload) = crate::guest_control::dispatch_guest_control(self, &sig);
+                self.reply_to_guest(&sig.name, sig.node, status, payload)?;
+            }
         }
-        let pending = std::mem::take(&mut self.recorder.pending_guest_control);
-        for sig in pending {
-            let (status, payload) = crate::guest_control::dispatch_guest_control(self, &sig);
-            self.reply_to_guest(&sig.name, sig.node, status, payload)?;
+        if self.recorder.reject_guest_fork && !self.recorder.pending_guest_fork.is_empty() {
+            let pending: Vec<_> = self.recorder.pending_guest_fork.drain(..).collect();
+            let payload: serde_json::Value =
+                serde_json::from_str(crate::guest_control::REJECT_EXPLORE_FORK_BODY)
+                    .unwrap_or_else(|_| serde_json::json!({ "ok": false }));
+            for sig in pending {
+                serviced = true;
+                self.reply_to_guest(&sig.name, sig.node, 409, payload.clone())?;
+            }
         }
-        Ok(true)
+        Ok(serviced)
     }
 
     pub fn node_names(&self) -> &[String] {

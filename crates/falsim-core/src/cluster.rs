@@ -6638,6 +6638,14 @@ pub(crate) struct InMemoryJudgeObserver {
     signal_matched: bool,
     /// Optional per-round watcher for `syscall:<name>` trigger patterns.
     syscall_trigger_watch: Option<SyscallTriggerWatch>,
+    /// Pending `http://falsim/sim/<op>` control barrier requests.
+    pending_guest_control: Vec<falsim_vmm::control::ControlSignal>,
+    /// Pending `POST http://falsim/fork` requests (rejected cleanly in explore).
+    pending_guest_fork: Vec<falsim_vmm::control::ControlSignal>,
+    /// Non-internal guest control signals recorded so far in this branch.
+    signals: Vec<falsim_vmm::control::ControlSignal>,
+    /// Structured payloads submitted via `POST /sim/report`.
+    guest_reports: Vec<serde_json::Value>,
 }
 
 impl InMemoryJudgeObserver {
@@ -6654,6 +6662,10 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            pending_guest_control: Vec::new(),
+            pending_guest_fork: Vec::new(),
+            signals: Vec::new(),
+            guest_reports: Vec::new(),
         }
     }
 
@@ -6664,6 +6676,7 @@ impl InMemoryJudgeObserver {
         node_slice_ns: Vec<u64>,
         guidance: Vec<GuidanceBranchObs>,
         properties: BTreeMap<String, PropertyBranchObs>,
+        signals: Vec<falsim_vmm::control::ControlSignal>,
     ) -> Self {
         let nodes = statuses.len();
         let guidance_map = guidance
@@ -6682,6 +6695,10 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            pending_guest_control: Vec::new(),
+            pending_guest_fork: Vec::new(),
+            signals,
+            guest_reports: Vec::new(),
         }
     }
 
@@ -6792,6 +6809,8 @@ impl InMemoryJudgeObserver {
         let mut out = self.clone();
         out.guidance.clear();
         out.syscall_trigger_watch = None;
+        out.pending_guest_control.clear();
+        out.pending_guest_fork.clear();
         for prop in out.properties.values_mut() {
             prop.hits = 0;
             prop.true_hits = 0;
@@ -6802,6 +6821,33 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn signal_matched(&self) -> bool {
         self.signal_matched
+    }
+
+    pub(crate) fn drain_pending_guest_control(
+        &mut self,
+    ) -> Vec<falsim_vmm::control::ControlSignal> {
+        std::mem::take(&mut self.pending_guest_control)
+    }
+
+    pub(crate) fn drain_pending_guest_fork(&mut self) -> Vec<falsim_vmm::control::ControlSignal> {
+        std::mem::take(&mut self.pending_guest_fork)
+    }
+
+    pub(crate) fn signals(&self) -> &[falsim_vmm::control::ControlSignal] {
+        &self.signals
+    }
+
+    pub(crate) fn record_guest_report(&mut self, payload: serde_json::Value) {
+        self.guest_reports.push(payload);
+    }
+
+    pub(crate) fn clear_status(&mut self, node: usize) {
+        if let Some(slot) = self.statuses.get_mut(node) {
+            *slot = None;
+        }
+        if let Some(marks) = self.init_marks.get_mut(node) {
+            *marks = falsim_trace::InitMarks::default();
+        }
     }
 
     pub(crate) fn node_slice_ns(&self) -> &[u64] {
@@ -6833,6 +6879,15 @@ impl ClusterObserver for InMemoryJudgeObserver {
     }
 
     fn control_signal(&mut self, signal: &falsim_vmm::control::ControlSignal) {
+        if crate::guest_control::is_internal_guest_control_signal(signal) {
+            self.pending_guest_control.push(signal.clone());
+            return;
+        }
+        if crate::guest_control::is_guest_fork_signal(signal) {
+            self.pending_guest_fork.push(signal.clone());
+            return;
+        }
+        self.signals.push(signal.clone());
         if !signal.barrier
             && self.stop_on_signal.as_deref() == Some(signal.name.as_str())
         {
@@ -6842,6 +6897,8 @@ impl ClusterObserver for InMemoryJudgeObserver {
 
     fn stop(&self) -> bool {
         self.signal_matched
+            || !self.pending_guest_control.is_empty()
+            || !self.pending_guest_fork.is_empty()
     }
 
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
@@ -10469,6 +10526,7 @@ mod keyframe_file_tests {
             obs.node_slice_ns().to_vec(),
             obs.guidance.values().cloned().collect(),
             obs.properties.clone(),
+            obs.signals().to_vec(),
         );
         assert_eq!(restored.guidance.len(), 3);
         assert_eq!(restored.properties.len(), 3);

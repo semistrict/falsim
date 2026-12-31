@@ -513,6 +513,23 @@ export class GuestNodeControl {
     return this.sim.setDiskFaults(this.name, faults);
   }
 
+  stallDisk(
+    duration: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; until_ns: number }> {
+    return this.sim.stallDisk(this.name, duration);
+  }
+
+  unstallDisk(): Promise<{ ok: true; node: string }> {
+    return this.sim.unstallDisk(this.name);
+  }
+
+  setDiskError(
+    ioErrorPpm: number,
+    duration?: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; io_error_ppm: number; until_ns: number }> {
+    return this.sim.setDiskError(this.name, ioErrorPpm, duration);
+  }
+
   sendInput(data: string): Promise<{ ok: true; node: string }> {
     return this.sim.sendInput(this.name, data);
   }
@@ -539,6 +556,35 @@ export class GuestNodeControl {
 
   diskStats(): Promise<Record<string, unknown>> {
     return this.sim.diskStats(this.name);
+  }
+
+  cat(
+    filePath: string,
+    opts: { pid?: number } = {},
+  ): Promise<{
+    ok: true;
+    node: string;
+    path: string;
+    found: boolean;
+    content: string | null;
+    content_base64: string | null;
+    error: string | null;
+  }> {
+    return this.sim.cat(this.name, filePath, opts);
+  }
+
+  files(
+    dirPath: string,
+    opts: { pid?: number } = {},
+  ): Promise<{
+    ok: true;
+    node: string;
+    path: string;
+    found: boolean;
+    entries: Array<Record<string, unknown>>;
+    error: string | null;
+  }> {
+    return this.sim.files(this.name, dirPath, opts);
   }
 }
 
@@ -746,6 +792,41 @@ export class GuestSimClient {
     return this.call("set-disk-faults", { node, faults: normalizeDiskFaultsBody(faults) });
   }
 
+  stallDisk(
+    node: string,
+    duration: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; until_ns: number }> {
+    const body: Record<string, unknown> = { node };
+    if (typeof duration === "number") {
+      body.duration_ms = Math.trunc(duration);
+    } else {
+      if (duration.durationMs !== undefined) body.duration_ms = Math.trunc(duration.durationMs);
+      if (duration.durationUs !== undefined) body.duration_us = Math.trunc(duration.durationUs);
+      if (duration.durationNs !== undefined) body.duration_ns = Math.trunc(duration.durationNs);
+    }
+    return this.call("stall-disk", body);
+  }
+
+  unstallDisk(node: string): Promise<{ ok: true; node: string }> {
+    return this.call("unstall-disk", { node });
+  }
+
+  setDiskError(
+    node: string,
+    ioErrorPpm: number,
+    duration?: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; io_error_ppm: number; until_ns: number }> {
+    const body: Record<string, unknown> = { node, io_error_ppm: Math.trunc(ioErrorPpm) };
+    if (typeof duration === "number") {
+      body.duration_ms = Math.trunc(duration);
+    } else if (duration) {
+      if (duration.durationMs !== undefined) body.duration_ms = Math.trunc(duration.durationMs);
+      if (duration.durationUs !== undefined) body.duration_us = Math.trunc(duration.durationUs);
+      if (duration.durationNs !== undefined) body.duration_ns = Math.trunc(duration.durationNs);
+    }
+    return this.call("set-disk-error", body);
+  }
+
   sendInput(node: string, data: string): Promise<{ ok: true; node: string }> {
     return this.call("send-input", { node, data });
   }
@@ -821,6 +902,41 @@ export class GuestSimClient {
 
   diskStats(node: string): Promise<Record<string, unknown>> {
     return this.call("disk-stats", { node });
+  }
+
+  cat(
+    node: string,
+    filePath: string,
+    opts: { pid?: number } = {},
+  ): Promise<{
+    ok: true;
+    node: string;
+    path: string;
+    found: boolean;
+    content: string | null;
+    content_base64: string | null;
+    error: string | null;
+  }> {
+    const body: Record<string, unknown> = { node, path: filePath };
+    if (opts.pid !== undefined) body.pid = Math.trunc(opts.pid);
+    return this.call("cat", body);
+  }
+
+  files(
+    node: string,
+    dirPath: string,
+    opts: { pid?: number } = {},
+  ): Promise<{
+    ok: true;
+    node: string;
+    path: string;
+    found: boolean;
+    entries: Array<Record<string, unknown>>;
+    error: string | null;
+  }> {
+    const body: Record<string, unknown> = { node, path: dirPath };
+    if (opts.pid !== undefined) body.pid = Math.trunc(opts.pid);
+    return this.call("files", body);
   }
 
   signals(sinceSeq?: number): Promise<{ ok: true; signals: unknown[] }> {

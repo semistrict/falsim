@@ -439,6 +439,57 @@ describe("in-guest http://falsim control-plane client", () => {
           res.end(JSON.stringify({ ok: true, node: parsed.node }));
           return;
         }
+        if (req.url === "/sim/stall-disk") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, node: parsed.node, until_ns: 25_000_000 }));
+          return;
+        }
+        if (req.url === "/sim/unstall-disk") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, node: parsed.node }));
+          return;
+        }
+        if (req.url === "/sim/set-disk-error") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              node: parsed.node,
+              io_error_ppm: parsed.io_error_ppm,
+              until_ns: 50_000_000,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/sim/cat") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              node: parsed.node,
+              path: parsed.path,
+              found: true,
+              content: "ok\n",
+              content_base64: "b2sK",
+              error: null,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/sim/files") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              node: parsed.node,
+              path: parsed.path,
+              found: true,
+              entries: [],
+              error: null,
+            }),
+          );
+          return;
+        }
         if (req.url === "/sim/crash") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: "unknown node" }));
@@ -510,6 +561,16 @@ describe("in-guest http://falsim control-plane client", () => {
 
       const rep = await sim.report({ passed: 1 });
       assert.equal(rep.ok, true);
+
+      const stalled = await sim.node("db").stallDisk(25);
+      assert.equal(stalled.until_ns, 25_000_000);
+      assert.equal((await sim.node("db").unstallDisk()).ok, true);
+      const diskErr = await sim.node("db").setDiskError(100_000, { durationMs: 50 });
+      assert.equal(diskErr.io_error_ppm, 100_000);
+      const file = await sim.node("db").cat("/etc/hostname");
+      assert.equal(file.content, "ok\n");
+      const dir = await sim.node("db").files("/etc");
+      assert.equal(dir.found, true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

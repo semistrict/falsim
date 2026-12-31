@@ -36,6 +36,17 @@ _fd = None
 _opened = False
 
 
+def _reset_after_fork():
+    """Re-initialize module lock after os.fork() so a child process never
+    inherits a lock held by another thread in the parent."""
+    global _lock
+    _lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 def _device():
     """The device's descriptor, opened once; None outside Falsim."""
     global _fd, _opened

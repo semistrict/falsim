@@ -24,7 +24,7 @@ use falsim_vmm::net::{ClogMode, HidEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cluster_session::{ClusterSession, LogStream};
+use crate::cluster_session::{CatResult, ClusterSession, FilesResult, LogStream};
 use crate::{Home, Keyframes};
 
 /// Default maximum nested `sim.fork(...)` depth to prevent fork bombs.
@@ -32,6 +32,326 @@ pub const DEFAULT_MAX_FORK_DEPTH: usize = 8;
 
 /// Maximum branch fan-out allowed in a single guest `POST /fork` call.
 pub const MAX_BRANCHES_PER_FORK: usize = 256;
+
+/// Maximum raw file size (1 MiB) returned inline by `POST /sim/cat`.
+const MAX_GUEST_CAT_BYTES: usize = 1024 * 1024;
+
+/// JSON body returned with HTTP `409 Conflict` when a guest calls
+/// `POST /fork` during `falsim explore` (which owns the fork tree).
+pub(crate) const REJECT_EXPLORE_FORK_BODY: &str =
+    r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim cluster run or falsim test"}"#;
+
+/// Execution target shared by `ClusterSession` (`falsim cluster run`,
+/// `falsim test`, `falsim cluster serve`) and `WarmCluster` (`falsim explore`)
+/// so every `http://falsim/sim/<op>` guest control call goes through one
+/// authoritative dispatcher.
+pub(crate) trait GuestControlTarget {
+    fn node_zones(&self) -> Result<Vec<(String, Option<String>)>>;
+    fn partition(&mut self, a: &[String], b: Option<&[String]>, symmetric: bool) -> Result<usize>;
+    fn heal(&mut self, a: Option<&[String]>, b: Option<&[String]>) -> Result<()>;
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors ClusterSession::set_link fault parameters"
+    )]
+    fn set_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        latency_ns: Option<u64>,
+        jitter_ns: Option<u64>,
+        drop_ppm: Option<u32>,
+        duplicate_ppm: Option<u32>,
+        bidirectional: bool,
+    ) -> Result<()>;
+    fn clog_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        duration_ns: u64,
+        bidirectional: bool,
+    ) -> Result<u64>;
+    fn unclog_link(&mut self, from: &str, to: &str, bidirectional: bool) -> Result<()>;
+    fn clog_node(&mut self, node: &str, duration_ns: u64, mode: ClogMode) -> Result<u64>;
+    fn unclog(&mut self, node: Option<&str>) -> Result<()>;
+
+    fn crash(&mut self, node: &str) -> Result<u32>;
+    fn restart(&mut self, node: &str) -> Result<u32>;
+    fn replace_node(&mut self, node: &str) -> Result<(u32, u32)>;
+    fn pause(&mut self, node: &str) -> Result<()>;
+    fn resume(&mut self, node: &str) -> Result<()>;
+    fn step_clock(&mut self, node: &str, delta_ns: u64) -> Result<()>;
+    fn set_clock_drift(&mut self, node: &str, drift_ppm: i32) -> Result<()>;
+    fn set_disk_faults(&mut self, node: &str, cfg: DiskFaultConfig) -> Result<()>;
+    fn stall_disk(&mut self, node: &str, duration_ns: u64) -> Result<u64>;
+    fn unstall_disk(&mut self, node: &str) -> Result<()>;
+    fn set_disk_error(
+        &mut self,
+        node: &str,
+        io_error_ppm: u32,
+        duration_ns: u64,
+    ) -> Result<u64>;
+    fn send_hid(&mut self, node: &str, events: Vec<HidEvent>) -> Result<()>;
+    fn send_input(&mut self, node: &str, data: Vec<u8>) -> Result<()>;
+    fn set_nemesis(&mut self, enabled: bool) -> Result<()>;
+    fn set_buggify(&mut self, enabled: bool) -> Result<()>;
+
+    fn status_json(&self) -> Result<Value>;
+    fn coverage(&self) -> Result<BTreeMap<String, falsim_vmm::coverage::Coverage>>;
+    fn probes(&self) -> Result<BTreeMap<String, u64>>;
+    fn buggify_sites(&self) -> Result<BTreeMap<String, bool>>;
+    fn net_events_json(&self, _since: usize, _limit: Option<usize>) -> Result<Value> {
+        bail!("net-events is not recorded during warm exploration")
+    }
+    fn logs_json(
+        &self,
+        _node: &str,
+        _stream: LogStream,
+        _since: usize,
+        _limit: Option<usize>,
+    ) -> Result<Value> {
+        bail!("logs are not recorded during warm exploration")
+    }
+    fn ps_json(&self, _node: &str, _step: Option<u64>, _all: bool) -> Result<Value> {
+        bail!("ps is not recorded during warm exploration")
+    }
+    fn events_json(
+        &self,
+        _node: &str,
+        _from: u64,
+        _to: u64,
+        _limit: Option<usize>,
+    ) -> Result<Value> {
+        bail!("events are not recorded during warm exploration")
+    }
+    fn cat_file(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<CatResult> {
+        bail!("cat is not available during warm exploration")
+    }
+    fn list_files(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<FilesResult> {
+        bail!("files is not available during warm exploration")
+    }
+    fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>>;
+    fn signals_json(&self, since_seq: u64) -> Value;
+    fn record_guest_report(&mut self, payload: Value);
+}
+
+impl GuestControlTarget for ClusterSession {
+    fn node_zones(&self) -> Result<Vec<(String, Option<String>)>> {
+        let status = self.status()?;
+        Ok(status
+            .nodes
+            .into_iter()
+            .map(|n| (n.name, n.zone))
+            .collect())
+    }
+
+    fn partition(&mut self, a: &[String], b: Option<&[String]>, symmetric: bool) -> Result<usize> {
+        ClusterSession::partition(self, a, b, symmetric)
+    }
+
+    fn heal(&mut self, a: Option<&[String]>, b: Option<&[String]>) -> Result<()> {
+        ClusterSession::heal(self, a, b)
+    }
+
+    fn set_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        latency_ns: Option<u64>,
+        jitter_ns: Option<u64>,
+        drop_ppm: Option<u32>,
+        duplicate_ppm: Option<u32>,
+        bidirectional: bool,
+    ) -> Result<()> {
+        ClusterSession::set_link(
+            self,
+            from,
+            to,
+            latency_ns,
+            jitter_ns,
+            drop_ppm,
+            duplicate_ppm,
+            bidirectional,
+        )
+    }
+
+    fn clog_link(
+        &mut self,
+        from: &str,
+        to: &str,
+        duration_ns: u64,
+        bidirectional: bool,
+    ) -> Result<u64> {
+        ClusterSession::clog_link(self, from, to, duration_ns, bidirectional)
+    }
+
+    fn unclog_link(&mut self, from: &str, to: &str, bidirectional: bool) -> Result<()> {
+        ClusterSession::unclog_link(self, from, to, bidirectional)
+    }
+
+    fn clog_node(&mut self, node: &str, duration_ns: u64, mode: ClogMode) -> Result<u64> {
+        ClusterSession::clog_node(self, node, duration_ns, mode)
+    }
+
+    fn unclog(&mut self, node: Option<&str>) -> Result<()> {
+        ClusterSession::unclog(self, node)
+    }
+
+    fn crash(&mut self, node: &str) -> Result<u32> {
+        ClusterSession::crash(self, node)
+    }
+
+    fn restart(&mut self, node: &str) -> Result<u32> {
+        ClusterSession::restart(self, node)
+    }
+
+    fn replace_node(&mut self, node: &str) -> Result<(u32, u32)> {
+        ClusterSession::replace_node(self, node)
+    }
+
+    fn pause(&mut self, node: &str) -> Result<()> {
+        ClusterSession::pause(self, node)
+    }
+
+    fn resume(&mut self, node: &str) -> Result<()> {
+        ClusterSession::resume(self, node)
+    }
+
+    fn step_clock(&mut self, node: &str, delta_ns: u64) -> Result<()> {
+        ClusterSession::step_clock(self, node, delta_ns)
+    }
+
+    fn set_clock_drift(&mut self, node: &str, drift_ppm: i32) -> Result<()> {
+        ClusterSession::set_clock_drift(self, node, drift_ppm)
+    }
+
+    fn set_disk_faults(&mut self, node: &str, cfg: DiskFaultConfig) -> Result<()> {
+        ClusterSession::set_disk_faults(self, node, cfg)
+    }
+
+    fn stall_disk(&mut self, node: &str, duration_ns: u64) -> Result<u64> {
+        ClusterSession::stall_disk(self, node, duration_ns)
+    }
+
+    fn unstall_disk(&mut self, node: &str) -> Result<()> {
+        ClusterSession::unstall_disk(self, node)
+    }
+
+    fn set_disk_error(
+        &mut self,
+        node: &str,
+        io_error_ppm: u32,
+        duration_ns: u64,
+    ) -> Result<u64> {
+        ClusterSession::set_disk_error(self, node, io_error_ppm, duration_ns)
+    }
+
+    fn send_hid(&mut self, node: &str, events: Vec<HidEvent>) -> Result<()> {
+        ClusterSession::send_hid(self, node, events)
+    }
+
+    fn send_input(&mut self, node: &str, data: Vec<u8>) -> Result<()> {
+        ClusterSession::send_input(self, node, data)
+    }
+
+    fn set_nemesis(&mut self, enabled: bool) -> Result<()> {
+        ClusterSession::set_nemesis(self, enabled)
+    }
+
+    fn set_buggify(&mut self, enabled: bool) -> Result<()> {
+        ClusterSession::set_buggify(self, enabled)
+    }
+
+    fn status_json(&self) -> Result<Value> {
+        let st = ClusterSession::status(self)?;
+        Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+    }
+
+    fn coverage(&self) -> Result<BTreeMap<String, falsim_vmm::coverage::Coverage>> {
+        ClusterSession::coverage(self)
+    }
+
+    fn probes(&self) -> Result<BTreeMap<String, u64>> {
+        ClusterSession::probes(self)
+    }
+
+    fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
+        ClusterSession::buggify_sites(self)
+    }
+
+    fn net_events_json(&self, since: usize, limit: Option<usize>) -> Result<Value> {
+        let (events, next) = self.net_event_page(since, limit.unwrap_or(usize::MAX));
+        Ok(json!({ "ok": true, "events": events, "next": next }))
+    }
+
+    fn logs_json(
+        &self,
+        node: &str,
+        stream: LogStream,
+        since: usize,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let (mut lines, full_next) = self.logs(node, stream, since)?;
+        let full_len = lines.len();
+        if let Some(max) = limit
+            && lines.len() > max
+        {
+            lines.truncate(max);
+        }
+        let next = if lines.len() < full_len {
+            since.saturating_add(lines.len())
+        } else {
+            full_next
+        };
+        Ok(json!({ "ok": true, "node": node, "lines": lines, "next": next }))
+    }
+
+    fn ps_json(&self, node: &str, step: Option<u64>, all: bool) -> Result<Value> {
+        let trace = self.node_trace(node)?;
+        Ok(processes_json(&trace, step, all))
+    }
+
+    fn events_json(
+        &self,
+        node: &str,
+        from: u64,
+        to: u64,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let trace = self.node_trace(node)?;
+        let mut events: Vec<_> = trace
+            .events
+            .iter()
+            .filter(|e| (from..=to).contains(&e.step))
+            .collect();
+        if let Some(max) = limit
+            && events.len() > max
+        {
+            events.truncate(max);
+        }
+        Ok(json!({ "ok": true, "node": node, "events": events }))
+    }
+
+    fn cat_file(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<CatResult> {
+        ClusterSession::cat(self, node, path, pid)
+    }
+
+    fn list_files(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<FilesResult> {
+        ClusterSession::files(self, node, path, pid)
+    }
+
+    fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>> {
+        ClusterSession::disk_stats(self, node)
+    }
+
+    fn signals_json(&self, since_seq: u64) -> Value {
+        let signals = ClusterSession::signals(self, since_seq);
+        json!({ "ok": true, "signals": signals })
+    }
+
+    fn record_guest_report(&mut self, payload: Value) {
+        ClusterSession::record_guest_report(self, payload);
+    }
+}
 
 /// Returns `true` if `sig` is an internal `http://falsim/sim/<op>` guest
 /// cluster-control barrier request.
@@ -242,6 +562,16 @@ pub(crate) fn dispatch_guest_control(
     session: &mut ClusterSession,
     sig: &ControlSignal,
 ) -> (u16, Value) {
+    dispatch_guest_control_on(session, sig)
+}
+
+/// Dispatches one `http://falsim/sim/<op>` guest control request against any
+/// [`GuestControlTarget`] (`ClusterSession` or `WarmCluster`), returning
+/// `(http_status, json_body)`.
+pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
+    session: &mut T,
+    sig: &ControlSignal,
+) -> (u16, Value) {
     let op = extract_guest_control_op(&sig.name);
     let body = match parse_body_object(&sig.payload) {
         Ok(v) => v,
@@ -297,17 +627,17 @@ pub(crate) fn dispatch_guest_control(
                 .get("symmetric")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let status = match session.status() {
-                Ok(st) => st,
+            let node_zones = match session.node_zones() {
+                Ok(zs) => zs,
                 Err(e) => return err_resp(e),
             };
             let mut isolated = Vec::new();
             let mut peers = Vec::new();
-            for n in &status.nodes {
-                if n.zone.as_deref() == Some(zone.as_str()) {
-                    isolated.push(n.name.clone());
+            for (name, node_zone) in node_zones {
+                if node_zone.as_deref() == Some(zone.as_str()) {
+                    isolated.push(name);
                 } else {
-                    peers.push(n.name.clone());
+                    peers.push(name);
                 }
             }
             if isolated.is_empty() {
@@ -583,6 +913,74 @@ pub(crate) fn dispatch_guest_control(
                 Err(e) => err_resp(e),
             }
         }
+        "stall-disk" | "stall_disk" => {
+            let node = match required_string(&body, "node") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(duration_ns) =
+                duration_ns_field(&body, "duration_ns", "duration_ms", Some("duration_us"))
+            else {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "stall_disk requires duration_ns, duration_us, or duration_ms" }),
+                );
+            };
+            match session.stall_disk(&node, duration_ns) {
+                Ok(until_ns) => (200, json!({ "ok": true, "node": node, "until_ns": until_ns })),
+                Err(e) => err_resp(e),
+            }
+        }
+        "unstall-disk" | "unstall_disk" => {
+            let node = match required_string(&body, "node") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            match session.unstall_disk(&node) {
+                Ok(()) => (200, json!({ "ok": true, "node": node })),
+                Err(e) => err_resp(e),
+            }
+        }
+        "set-disk-error" | "set_disk_error" => {
+            let node = match required_string(&body, "node") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(ppm_u64) = body.get("io_error_ppm").and_then(Value::as_u64) else {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "set_disk_error requires integer `io_error_ppm` in 0..=1_000_000" }),
+                );
+            };
+            if ppm_u64 > 1_000_000 {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "io_error_ppm must be in 0..=1_000_000" }),
+                );
+            }
+            let io_error_ppm = ppm_u64 as u32;
+            let duration_ns =
+                duration_ns_field(&body, "duration_ns", "duration_ms", Some("duration_us"))
+                    .unwrap_or(0);
+            if io_error_ppm > 0 && duration_ns == 0 {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "set_disk_error with io_error_ppm > 0 requires duration_ns, duration_us, or duration_ms" }),
+                );
+            }
+            match session.set_disk_error(&node, io_error_ppm, duration_ns) {
+                Ok(until_ns) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "node": node,
+                        "io_error_ppm": io_error_ppm,
+                        "until_ns": until_ns,
+                    }),
+                ),
+                Err(e) => err_resp(e),
+            }
+        }
         "hid" => {
             let node = match required_string(&body, "node") {
                 Ok(v) => v,
@@ -651,8 +1049,8 @@ pub(crate) fn dispatch_guest_control(
         }
 
         // --- Introspection & structured reporting ---
-        "status" => match session.status() {
-            Ok(st) => (200, serde_json::to_value(st).unwrap_or_else(|_| json!({}))),
+        "status" => match session.status_json() {
+            Ok(val) => (200, val),
             Err(e) => err_resp(e),
         },
         "coverage" => {
@@ -676,8 +1074,10 @@ pub(crate) fn dispatch_guest_control(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let (events, next) = session.net_event_page(since, limit.unwrap_or(usize::MAX));
-            (200, json!({ "ok": true, "events": events, "next": next }))
+            match session.net_events_json(since, limit) {
+                Ok(val) => (200, val),
+                Err(e) => err_resp(e),
+            }
         }
         "logs" => {
             let node = match required_string(&body, "node") {
@@ -697,24 +1097,8 @@ pub(crate) fn dispatch_guest_control(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            match session.logs(&node, stream, since) {
-                Ok((mut lines, full_next)) => {
-                    let full_len = lines.len();
-                    if let Some(max) = limit
-                        && lines.len() > max
-                    {
-                        lines.truncate(max);
-                    }
-                    let next = if lines.len() < full_len {
-                        since.saturating_add(lines.len())
-                    } else {
-                        full_next
-                    };
-                    (
-                        200,
-                        json!({ "ok": true, "node": node, "lines": lines, "next": next }),
-                    )
-                }
+            match session.logs_json(&node, stream, since, limit) {
+                Ok(val) => (200, val),
                 Err(e) => err_resp(e),
             }
         }
@@ -725,8 +1109,8 @@ pub(crate) fn dispatch_guest_control(
             };
             let step = body.get("step").and_then(Value::as_u64);
             let all = body.get("all").and_then(Value::as_bool).unwrap_or(false);
-            match session.node_trace(&node) {
-                Ok(trace) => (200, processes_json(&trace, step, all)),
+            match session.ps_json(&node, step, all) {
+                Ok(val) => (200, val),
                 Err(e) => err_resp(e),
             }
         }
@@ -744,20 +1128,80 @@ pub(crate) fn dispatch_guest_control(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            match session.node_trace(&node) {
-                Ok(trace) => {
-                    let mut events: Vec<_> = trace
-                        .events
-                        .iter()
-                        .filter(|e| (from..=to).contains(&e.step))
-                        .collect();
-                    if let Some(max) = limit
-                        && events.len() > max
-                    {
-                        events.truncate(max);
+            match session.events_json(&node, from, to, limit) {
+                Ok(val) => (200, val),
+                Err(e) => err_resp(e),
+            }
+        }
+        "cat" => {
+            let node = match required_string(&body, "node") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let path = match required_string(&body, "path") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let pid = body.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+            match session.cat_file(&node, &path, pid) {
+                Ok(res) => {
+                    let raw_bytes = res
+                        .content_base64
+                        .as_deref()
+                        .map(|b64| {
+                            let pad = b64.bytes().rev().take(2).filter(|&b| b == b'=').count();
+                            (b64.len() / 4).saturating_mul(3).saturating_sub(pad)
+                        })
+                        .unwrap_or(0);
+                    if raw_bytes > MAX_GUEST_CAT_BYTES {
+                        return (
+                            413,
+                            json!({
+                                "ok": false,
+                                "error": format!(
+                                    "file {path:?} on {node:?} is {raw_bytes} bytes, exceeding the {MAX_GUEST_CAT_BYTES}-byte inline guest cat limit"
+                                ),
+                            }),
+                        );
                     }
-                    (200, json!({ "ok": true, "node": node, "events": events }))
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "node": node,
+                            "path": path,
+                            "found": res.found,
+                            "content": res.content,
+                            "content_base64": res.content_base64,
+                            "error": res.error,
+                        }),
+                    )
                 }
+                Err(e) => err_resp(e),
+            }
+        }
+        "files" => {
+            let node = match required_string(&body, "node") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let path = match required_string(&body, "path") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let pid = body.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+            match session.list_files(&node, &path, pid) {
+                Ok(res) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "node": node,
+                        "path": path,
+                        "found": res.found,
+                        "entries": res.entries,
+                        "error": res.error,
+                    }),
+                ),
                 Err(e) => err_resp(e),
             }
         }
@@ -773,8 +1217,7 @@ pub(crate) fn dispatch_guest_control(
         }
         "signals" => {
             let since_seq = body.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
-            let signals = session.signals(since_seq);
-            (200, json!({ "ok": true, "signals": signals }))
+            (200, session.signals_json(since_seq))
         }
         "report" => {
             let payload = body.get("data").cloned().unwrap_or(body);
@@ -2291,5 +2734,241 @@ mod tests {
         };
         let val = serde_json::to_value(&rep).unwrap();
         assert_eq!(val["branches"], json!([]));
+    }
+
+    #[derive(Default)]
+    struct MockTarget {
+        calls: Vec<String>,
+        cat_result: Option<CatResult>,
+        files_result: Option<FilesResult>,
+    }
+
+    impl GuestControlTarget for MockTarget {
+        fn node_zones(&self) -> Result<Vec<(String, Option<String>)>> {
+            Ok(vec![
+                ("n1".into(), Some("z1".into())),
+                ("n2".into(), Some("z2".into())),
+            ])
+        }
+        fn partition(
+            &mut self,
+            a: &[String],
+            b: Option<&[String]>,
+            symmetric: bool,
+        ) -> Result<usize> {
+            self.calls.push(format!("partition:{a:?}:{b:?}:{symmetric}"));
+            Ok(1)
+        }
+        fn heal(&mut self, _a: Option<&[String]>, _b: Option<&[String]>) -> Result<()> {
+            self.calls.push("heal".into());
+            Ok(())
+        }
+        fn set_link(
+            &mut self,
+            _from: &str,
+            _to: &str,
+            _latency_ns: Option<u64>,
+            _jitter_ns: Option<u64>,
+            _drop_ppm: Option<u32>,
+            _duplicate_ppm: Option<u32>,
+            _bidirectional: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn clog_link(
+            &mut self,
+            _from: &str,
+            _to: &str,
+            duration_ns: u64,
+            _bidirectional: bool,
+        ) -> Result<u64> {
+            Ok(duration_ns)
+        }
+        fn unclog_link(&mut self, _from: &str, _to: &str, _bidirectional: bool) -> Result<()> {
+            Ok(())
+        }
+        fn clog_node(&mut self, _node: &str, duration_ns: u64, _mode: ClogMode) -> Result<u64> {
+            Ok(duration_ns)
+        }
+        fn unclog(&mut self, _node: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn crash(&mut self, _node: &str) -> Result<u32> {
+            Ok(1)
+        }
+        fn restart(&mut self, _node: &str) -> Result<u32> {
+            Ok(2)
+        }
+        fn replace_node(&mut self, _node: &str) -> Result<(u32, u32)> {
+            Ok((2, 1))
+        }
+        fn pause(&mut self, _node: &str) -> Result<()> {
+            Ok(())
+        }
+        fn resume(&mut self, _node: &str) -> Result<()> {
+            Ok(())
+        }
+        fn step_clock(&mut self, _node: &str, _delta_ns: u64) -> Result<()> {
+            Ok(())
+        }
+        fn set_clock_drift(&mut self, _node: &str, _drift_ppm: i32) -> Result<()> {
+            Ok(())
+        }
+        fn set_disk_faults(&mut self, _node: &str, _cfg: DiskFaultConfig) -> Result<()> {
+            Ok(())
+        }
+        fn stall_disk(&mut self, node: &str, duration_ns: u64) -> Result<u64> {
+            self.calls.push(format!("stall-disk:{node}:{duration_ns}"));
+            Ok(1_000 + duration_ns)
+        }
+        fn unstall_disk(&mut self, node: &str) -> Result<()> {
+            self.calls.push(format!("unstall-disk:{node}"));
+            Ok(())
+        }
+        fn set_disk_error(
+            &mut self,
+            node: &str,
+            io_error_ppm: u32,
+            duration_ns: u64,
+        ) -> Result<u64> {
+            self.calls
+                .push(format!("set-disk-error:{node}:{io_error_ppm}:{duration_ns}"));
+            Ok(1_000 + duration_ns)
+        }
+        fn send_hid(&mut self, _node: &str, _events: Vec<HidEvent>) -> Result<()> {
+            Ok(())
+        }
+        fn send_input(&mut self, _node: &str, _data: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+        fn set_nemesis(&mut self, _enabled: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_buggify(&mut self, _enabled: bool) -> Result<()> {
+            Ok(())
+        }
+        fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn coverage(&self) -> Result<BTreeMap<String, falsim_vmm::coverage::Coverage>> {
+            Ok(BTreeMap::new())
+        }
+        fn probes(&self) -> Result<BTreeMap<String, u64>> {
+            Ok(BTreeMap::new())
+        }
+        fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
+            Ok(BTreeMap::new())
+        }
+        fn cat_file(&mut self, _node: &str, _path: &str, _pid: Option<u32>) -> Result<CatResult> {
+            Ok(self.cat_result.clone().unwrap_or(CatResult {
+                found: true,
+                content: Some("hello".into()),
+                content_base64: Some("aGVsbG8=".into()),
+                error: None,
+            }))
+        }
+        fn list_files(
+            &mut self,
+            _node: &str,
+            _path: &str,
+            _pid: Option<u32>,
+        ) -> Result<FilesResult> {
+            Ok(self.files_result.clone().unwrap_or(FilesResult {
+                found: true,
+                entries: Vec::new(),
+                error: None,
+            }))
+        }
+        fn disk_stats(&self, _node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>> {
+            Ok(None)
+        }
+        fn signals_json(&self, _since_seq: u64) -> Value {
+            json!({ "ok": true, "signals": [] })
+        }
+        fn record_guest_report(&mut self, _payload: Value) {}
+    }
+
+    fn ctl_sig(op: &str, payload: Value) -> ControlSignal {
+        ControlSignal {
+            seq: 1,
+            ns: 1_000,
+            node: 0,
+            name: format!("{GUEST_CONTROL_BARRIER_PREFIX}1:{op}"),
+            payload: payload.to_string(),
+            barrier: true,
+            conn_id: None,
+        }
+    }
+
+    #[test]
+    fn dispatch_disk_and_file_ops_validate_and_enforce_bounds() {
+        let mut target = MockTarget::default();
+
+        let (st, body) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("stall-disk", json!({ "node": "n1", "duration_ms": 25 })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["until_ns"], json!(25_001_000));
+
+        let (st, _) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("unstall-disk", json!({ "node": "n1" })),
+        );
+        assert_eq!(st, 200);
+
+        let (st, body) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig(
+                "set-disk-error",
+                json!({ "node": "n1", "io_error_ppm": 500_000, "duration_ms": 10 }),
+            ),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["io_error_ppm"], json!(500_000));
+
+        // Reject out-of-range ppm or missing duration when io_error_ppm > 0.
+        let (st, _) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig(
+                "set-disk-error",
+                json!({ "node": "n1", "io_error_ppm": 2_000_000, "duration_ms": 10 }),
+            ),
+        );
+        assert_eq!(st, 400);
+        let (st, _) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("set-disk-error", json!({ "node": "n1", "io_error_ppm": 100 })),
+        );
+        assert_eq!(st, 400);
+
+        // cat and files happy paths.
+        let (st, body) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("cat", json!({ "node": "n1", "path": "/etc/hostname" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["content"], json!("hello"));
+
+        let (st, body) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("files", json!({ "node": "n1", "path": "/etc" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["found"], json!(true));
+
+        // cat rejects payloads over 1 MiB with HTTP 413.
+        let oversized_b64 = "A".repeat(((MAX_GUEST_CAT_BYTES + 4) / 3) * 4);
+        target.cat_result = Some(CatResult {
+            found: true,
+            content: None,
+            content_base64: Some(oversized_b64),
+            error: None,
+        });
+        let (st, _) = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("cat", json!({ "node": "n1", "path": "/huge" })),
+        );
+        assert_eq!(st, 413);
     }
 }

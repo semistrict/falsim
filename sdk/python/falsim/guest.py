@@ -34,23 +34,67 @@ from .cov import (
 )
 from .types import ClusterError
 
+try:
+    from falsim_sdk import (
+        FAIL,
+        PASS,
+        SKIP,
+        always,
+        point,
+        sometimes,
+        test_begin,
+        test_end,
+        unreachable,
+    )
+except ImportError:
+    PASS = "pass"
+    FAIL = "fail"
+    SKIP = "skip"
+
+    def always(cond: bool, id: str, message: str = "") -> bool:
+        return bool(cond)
+
+    def sometimes(cond: bool, id: str) -> bool:
+        return bool(cond)
+
+    def unreachable(id: str, message: str = "") -> None:
+        return None
+
+    def point() -> None:
+        return None
+
+    def test_begin(name: str) -> None:
+        return None
+
+    def test_end(name: str, result: str) -> None:
+        return None
+
 _T = TypeVar("_T")
 
 __all__ = [
+    "FAIL",
     "GuestClient",
     "GuestNetworkControl",
     "GuestNodeControl",
     "GuestSimClient",
+    "PASS",
+    "SKIP",
+    "always",
     "buggify",
     "meta",
     "node_incarnation",
+    "point",
     "probe",
     "probe_max",
     "probe_min",
     "signal",
     "sim",
+    "sometimes",
     "state_clear",
     "state_tag",
+    "test_begin",
+    "test_end",
+    "unreachable",
 ]
 
 DEFAULT_CONTROL_URL = "http://falsim"
@@ -353,6 +397,39 @@ class GuestNodeControl:
     async def set_disk_faults(self, faults: Dict[str, Any]) -> Dict[str, Any]:
         return await self._sim.set_disk_faults(self.name, faults)
 
+    async def stall_disk(
+        self,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.stall_disk(
+            self.name,
+            duration_ms=duration_ms,
+            duration_us=duration_us,
+            duration_ns=duration_ns,
+        )
+
+    async def unstall_disk(self) -> Dict[str, Any]:
+        return await self._sim.unstall_disk(self.name)
+
+    async def set_disk_error(
+        self,
+        io_error_ppm: int,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.set_disk_error(
+            self.name,
+            io_error_ppm,
+            duration_ms=duration_ms,
+            duration_us=duration_us,
+            duration_ns=duration_ns,
+        )
+
     async def send_input(self, data: str) -> Dict[str, Any]:
         return await self._sim.send_input(self.name, data)
 
@@ -385,6 +462,16 @@ class GuestNodeControl:
 
     async def disk_stats(self) -> Dict[str, Any]:
         return await self._sim.disk_stats(self.name)
+
+    async def cat(
+        self, path: str, *, pid: Optional[int] = None
+    ) -> Dict[str, Any]:
+        return await self._sim.cat(self.name, path, pid=pid)
+
+    async def files(
+        self, path: str, *, pid: Optional[int] = None
+    ) -> Dict[str, Any]:
+        return await self._sim.files(self.name, path, pid=pid)
 
 
 class GuestSimClient:
@@ -538,6 +625,44 @@ class GuestSimClient:
     ) -> Dict[str, Any]:
         return await self.call("set-disk-faults", {"node": node, "faults": faults})
 
+    async def stall_disk(
+        self,
+        node: str,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node}
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        if duration_us is not None:
+            body["duration_us"] = int(duration_us)
+        if duration_ns is not None:
+            body["duration_ns"] = int(duration_ns)
+        return await self.call("stall-disk", body)
+
+    async def unstall_disk(self, node: str) -> Dict[str, Any]:
+        return await self.call("unstall-disk", {"node": node})
+
+    async def set_disk_error(
+        self,
+        node: str,
+        io_error_ppm: int,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "io_error_ppm": int(io_error_ppm)}
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        if duration_us is not None:
+            body["duration_us"] = int(duration_us)
+        if duration_ns is not None:
+            body["duration_ns"] = int(duration_ns)
+        return await self.call("set-disk-error", body)
+
     async def send_input(self, node: str, data: str) -> Dict[str, Any]:
         return await self.call("send-input", {"node": node, "data": data})
 
@@ -613,6 +738,22 @@ class GuestSimClient:
 
     async def disk_stats(self, node: str) -> Dict[str, Any]:
         return await self.call("disk-stats", {"node": node})
+
+    async def cat(
+        self, node: str, path: str, *, pid: Optional[int] = None
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "path": path}
+        if pid is not None:
+            body["pid"] = int(pid)
+        return await self.call("cat", body)
+
+    async def files(
+        self, node: str, path: str, *, pid: Optional[int] = None
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "path": path}
+        if pid is not None:
+            body["pid"] = int(pid)
+        return await self.call("files", body)
 
     async def signals(self, *, since_seq: Optional[int] = None) -> Dict[str, Any]:
         body = {"since_seq": int(since_seq)} if since_seq is not None else {}
