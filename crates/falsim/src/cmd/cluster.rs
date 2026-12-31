@@ -2435,10 +2435,12 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         echo,
     };
 
-    let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
+    let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_guest(
         home,
         &fork_opts,
-        Some((&spec_file, &spec_dir)),
+        &guest,
+        &spec_file,
+        &spec_dir,
     )? {
         cached
     } else {

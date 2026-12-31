@@ -1158,6 +1158,26 @@ pub fn try_run_fork_tree_for_spec(
     opts: &ForkRunOptions,
     inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
 ) -> Result<Option<ForkRunReport>> {
+    try_run_cached_tree(home, opts, inputs, None)
+}
+
+/// Use the same resolved boot artifacts for the cache probe and a fresh boot.
+pub fn try_run_fork_tree_for_guest(
+    home: &Home,
+    opts: &ForkRunOptions,
+    guest: &crate::Guest,
+    spec: &falsim_trace::cluster::ClusterSpecFile,
+    base: &Path,
+) -> Result<Option<ForkRunReport>> {
+    try_run_cached_tree(home, opts, Some((spec, base)), Some(guest))
+}
+
+fn try_run_cached_tree(
+    home: &Home,
+    opts: &ForkRunOptions,
+    inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
+    guest: Option<&crate::Guest>,
+) -> Result<Option<ForkRunReport>> {
     if let Some(over) = &opts.branches_override
         && over.is_empty()
     {
@@ -1202,9 +1222,21 @@ pub fn try_run_fork_tree_for_spec(
         .nodes
         .iter()
         .any(|n| n.spec.job.sources.is_some())
-        && !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?
     {
-        return Ok(None);
+        let Some(guest) = guest.cloned().or_else(|| crate::Guest::from_env().ok()) else {
+            return Ok(None);
+        };
+        // Restore opens the recorded paths. A different selection must go
+        // through preparation even if the old files still exist.
+        if snapshot
+            .manifest
+            .nodes
+            .iter()
+            .any(|node| node.spec.kernel != guest.kernel || node.spec.initrd != guest.initrd)
+            || !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?
+        {
+            return Ok(None);
+        }
     }
     let decoded = Arc::new(snapshot);
 

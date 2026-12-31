@@ -1703,6 +1703,16 @@ pub(crate) fn read_tree_snapshot(
     for idx in 0..manifest_parsed.nodes.len() {
         node_records.push(db.load_node_trace(&stream_id, idx)?);
     }
+    // A missing fork frame can leave a structurally valid earlier checkpoint
+    // without the pending barrier that the child must release.
+    if keyframes.last().is_none_or(|frame| {
+        frame.cluster_step != saved_row.cluster_step || frame.cluster_ns != saved_row.cluster_ns
+    }) {
+        return Err(anyhow::anyhow!(
+            "snapshot does not end at its saved coordinates"
+        ))
+        .context(payload);
+    }
     if kind == SNAPSHOT_KIND_STARTUP {
         let digest = startup::digest(
             &saved_row.payload,
@@ -1712,12 +1722,7 @@ pub(crate) fn read_tree_snapshot(
             &net_events,
             &node_records,
         );
-        if saved_row.label.as_ref() != Some(&digest)
-            || keyframes.last().is_none_or(|frame| {
-                frame.cluster_step != saved_row.cluster_step
-                    || frame.cluster_ns != saved_row.cluster_ns
-            })
-        {
+        if saved_row.label.as_ref() != Some(&digest) {
             return Err(anyhow::anyhow!("damaged startup snapshot")).context(payload);
         }
     }
@@ -6306,11 +6311,11 @@ mod saved_snapshot_tests {
             &[],
             &[vec![]],
         );
-        let mut save = |chain: &[(u64, u64, Vec<u8>)]| {
+        let mut save = |kind, chain: &[(u64, u64, Vec<u8>)]| {
             db.snapshot_transaction(|writer| {
                 writer.write_fork_snapshot(
                     ForkSnapshot {
-                        kind: SNAPSHOT_KIND_STARTUP,
+                        kind,
                         cache: None,
                         parent_id: None,
                         label: Some(&digest),
@@ -6324,13 +6329,17 @@ mod saved_snapshot_tests {
                 )
             })
         };
-        let valid = save(&frames)?;
-        let missing_tail = save(&frames[..1])?;
+        let missing_fork = save(SNAPSHOT_KIND_SAVED, &frames[..1])?;
+        let valid = save(SNAPSHOT_KIND_STARTUP, &frames)?;
+        let missing_tail = save(SNAPSHOT_KIND_STARTUP, &frames[..1])?;
         let mut changed = frames.clone();
         frame.switch.in_flight[0].frame[41] = 1;
         changed[1].2 = encode_keyframe(&frame)?;
         assert_eq!(changed[1].2.len(), frames[1].2.len());
-        let changed_packet = save(&changed)?;
+        let changed_packet = save(SNAPSHOT_KIND_STARTUP, &changed)?;
+        assert!(decode_cached_tree_snapshot(&mut db, missing_fork)?.is_none());
+        assert!(decode_tree_snapshot(dir, missing_fork).is_err());
+        assert!(crate::cluster::scan_cluster_dir_assets(dir).is_err());
         assert!(decode_cached_kind(&mut db, valid, SNAPSHOT_KIND_STARTUP)?.is_some());
         let mut session: SavedSessionState = crate::cluster::bincode_deserialize_exact(&state)?;
         session.next_kf_ns = 1;

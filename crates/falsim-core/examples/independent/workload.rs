@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use falsim_core::cluster::{ClusterRun, ClusterRunOptions};
 use falsim_core::cluster_session::ClusterSession;
-use falsim_core::guest_control::{ForkRunOptions, run_fork_tree, try_run_fork_tree_for_spec};
+use falsim_core::guest_control::{ForkRunOptions, run_fork_tree, try_run_fork_tree_for_guest};
 use falsim_core::run::CompareMachine;
 use falsim_core::session_db::{
     SNAPSHOT_KIND_SAVED, SNAPSHOT_KIND_STARTUP, SessionDb, cluster_db_path,
@@ -103,7 +103,7 @@ pub(crate) fn exercise(
         fs::write(root.join("browser/setup"), "alice")?;
     }
     let trial = |expected: &str, leaves, hit, options: &ForkRunOptions| -> Result<ClusterRun> {
-        let report = match try_run_fork_tree_for_spec(&home, options, Some((&spec, root)))? {
+        let report = match try_run_fork_tree_for_guest(&home, options, &guest, &spec, root)? {
             Some(hit) => hit,
             None => run_fork_tree(
                 ClusterSession::start(home.clone(), &guest, &spec, root, &opts)?,
@@ -233,13 +233,24 @@ pub(crate) fn exercise(
         use std::io::Write;
         fs::rename(root.join("app-offline"), root.join("app"))?;
         fs::rename(root.join("browser-offline"), root.join("browser"))?;
+        let mut other = guest.clone();
+        other.initrd = root.join("other-initrd");
+        fs::copy(&guest.initrd, &other.initrd)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&other.initrd)?
+            .write_all(&[0; 4])?;
+        ensure!(
+            try_run_fork_tree_for_guest(&home, &options, &other, &spec, root)?.is_none(),
+            "stale fork after selecting a different initrd"
+        );
         // Padding changes the boot bytes without changing the path or guest files.
         fs::OpenOptions::new()
             .append(true)
             .open(&guest.initrd)?
             .write_all(&[0; 4])?;
         ensure!(
-            try_run_fork_tree_for_spec(&home, &options, Some((&spec, root)))?.is_none(),
+            try_run_fork_tree_for_guest(&home, &options, &guest, &spec, root)?.is_none(),
             "stale fork after initrd replacement"
         );
         fs::remove_file(root.join("browser/tests/response.mjs"))?;

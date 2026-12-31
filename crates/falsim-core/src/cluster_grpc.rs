@@ -1517,13 +1517,12 @@ fn handle_worker_op(
                     .context("invalid start_params_json for RunForkTree")?;
                 let home = entry_home(defaults, parsed.entry_point.take())?;
                 if fork_opts.cache_key.is_some()
-                    && let Some(report) = crate::guest_control::try_run_fork_tree_for_spec(
+                    && let Some(report) = crate::guest_control::try_run_fork_tree_for_guest(
                         &home,
                         &fork_opts,
-                        Some((
-                            &start_params_into_spec(parsed.clone(), defaults).0,
-                            &defaults.workdir,
-                        )),
+                        &defaults.guest,
+                        &start_params_into_spec(parsed.clone(), defaults).0,
+                        &defaults.workdir,
                     )?
                 {
                     *last_recording = None;
@@ -2173,10 +2172,12 @@ fn handle_worker_op(
             };
 
             *last_recording = None;
-            let report = if let Some(cached) = crate::guest_control::try_run_fork_tree_for_spec(
+            let report = if let Some(cached) = crate::guest_control::try_run_fork_tree_for_guest(
                 &home,
                 &fork_opts,
-                Some((&spec_file, &spec_dir)),
+                &defaults.guest,
+                &spec_file,
+                &spec_dir,
             )? {
                 cached
             } else {
