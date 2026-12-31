@@ -45,6 +45,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["build_macos"], "false")
         self.assertEqual(plan["reused_binaries"], "false")
         self.assertEqual(plan["run_npm"], "false")
+        self.assertEqual(plan["publish_cargo"], "false")
         self.assertEqual(plan["publish_npm"], "false")
         self.assertEqual(plan["commit"], SAMPLE_SHA)
         self.assertEqual(plan["short_commit"], SAMPLE_SHORT)
@@ -68,6 +69,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["build_debug"], "true")
         self.assertEqual(plan["build_macos"], "true")
         self.assertEqual(plan["run_npm"], "true")
+        self.assertEqual(plan["publish_cargo"], "true")
         self.assertEqual(plan["publish_npm"], "true")
 
     def test_push_version_tag_supports_decoupled_npm_and_rust_versions(self) -> None:
@@ -84,6 +86,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(npm_bumped["version"], "0.3.0")
         self.assertEqual(npm_bumped["npm_version"], "0.3.1")
         self.assertEqual(npm_bumped["release_version"], "0.3.1")
+        self.assertEqual(npm_bumped["publish_cargo"], "false")
 
         rust_bumped = pr.compute_plan(
             event_name="push",
@@ -95,6 +98,7 @@ class PlanTests(unittest.TestCase):
         )
         self.assertEqual(rust_bumped["tag"], "v0.4.0")
         self.assertEqual(rust_bumped["release_version"], "0.4.0")
+        self.assertEqual(rust_bumped["publish_cargo"], "true")
 
         with self.assertRaises(ValueError):
             pr.compute_plan(
@@ -105,6 +109,19 @@ class PlanTests(unittest.TestCase):
                 version="0.4.0",
                 npm_version="0.3.1",
             )
+
+    def test_manual_release_does_not_publish_crates(self) -> None:
+        for publish in ("true", "false"):
+            plan = pr.compute_plan(
+                event_name="workflow_dispatch",
+                ref_type="branch",
+                ref_name="main",
+                sha=SAMPLE_SHA,
+                version="0.6.0",
+                input_mode="release",
+                input_publish=publish,
+            )
+            self.assertEqual(plan["publish_cargo"], "false")
 
     def test_dispatch_release_defaults_to_higher_version_and_respects_force_native(self) -> None:
         plan = pr.compute_plan(

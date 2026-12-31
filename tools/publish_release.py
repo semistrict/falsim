@@ -265,6 +265,7 @@ def compute_plan(
         "build_macos": "true" if is_release else "false",
         "run_npm": "true" if (is_release and publish) else "false",
         "publish_npm": "true" if (is_release and publish) else "false",
+        "publish_cargo": "true" if event_name == "push" and ref_type == "tag" and tag == f"v{version}" else "false",
         "force_native_build": "true" if force_native_build else "false",
     }
 

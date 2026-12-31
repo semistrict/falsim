@@ -1,4 +1,4 @@
-# Builds and publishes GitHub and npm releases:
+# Builds and publishes GitHub, npm and crates.io releases:
 # - On push to main: immutable Linux (x86_64, aarch64) prereleases tagged
 #   sha-<short12> with flat binaries, guest kernel/initrd, tarballs,
 #   SHA256SUMS, and manifest.json (never marked latest; skips debug and macOS).
@@ -65,6 +65,7 @@ jobs:
       build_macos: ${{ steps.meta.outputs.build_macos }}
       run_npm: ${{ steps.meta.outputs.run_npm }}
       publish_npm: ${{ steps.meta.outputs.publish_npm }}
+      publish_cargo: ${{ steps.meta.outputs.publish_cargo }}
       force_native_build: ${{ steps.meta.outputs.force_native_build }}
     steps:
       - uses: actions/checkout@v4
@@ -533,6 +534,36 @@ jobs:
           path: release-assets/checksums.json
           retention-days: 7
           if-no-files-found: error
+
+  publish-cargo:
+    name: Publish Rust crates
+    needs: [check-version, publish]
+    if: |
+      !cancelled() &&
+      needs.publish.result == 'success' &&
+      needs.check-version.outputs.publish_cargo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify both workspaces before uploading
+        run: |
+          cargo publish --locked --dry-run --manifest-path crates/falsim-init/Cargo.toml
+          cargo publish --locked --dry-run --workspace --config 'patch.crates-io.falsim-init.path="crates/falsim-init"'
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish guest init before its dependents
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          cargo publish --locked --manifest-path crates/falsim-init/Cargo.toml
+          cargo publish --locked --workspace
 
   publish-npm:
     name: Publish npm package
