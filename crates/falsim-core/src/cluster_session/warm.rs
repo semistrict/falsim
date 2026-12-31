@@ -80,6 +80,29 @@ impl Slot {
     }
 }
 
+// OCI resolution verifies the content-addressed stack. The boot identity
+// and fork fingerprint include the ordered layer hashes, so warm lookups
+// can use the pinned images without resolving a moving tag again.
+fn pinned_root(node: &falsim_trace::cluster::ClusterNodeManifest) -> bool {
+    let spec = &node.spec;
+    if spec.job.layers as usize != spec.layers.len() {
+        return false;
+    }
+    if spec.image.is_none() {
+        return spec.layers.is_empty();
+    }
+    node.oci_digest.is_some()
+        && spec.job.root == falsim_init::Root::Image
+        && spec
+            .image_hash
+            .as_ref()
+            .is_some_and(|h| blake3::Hash::from_hex(h).is_ok())
+        && spec
+            .layers
+            .iter()
+            .all(|l| blake3::Hash::from_hex(&l.hash).is_ok())
+}
+
 impl DecodedSavedSnapshot {
     pub(crate) fn reusable_fork(&self) -> bool {
         self.fingerprint.is_some()
@@ -89,13 +112,33 @@ impl DecodedSavedSnapshot {
                 .nodes
                 .iter()
                 .any(|n| n.spec.job.sources.is_some())
-            && self.manifest.nodes.iter().all(|n| {
-                n.disk_image.is_none()
-                    && !n.root_blk
-                    && n.spec.layers.is_empty()
-                    && (n.spec.image.is_none() || n.oci_digest.is_some())
-            })
+            && self
+                .manifest
+                .nodes
+                .iter()
+                .all(|n| n.disk_image.is_none() && !n.root_blk && pinned_root(n))
     }
+}
+
+#[test]
+fn warm_roots_require_a_complete_pinned_oci_stack() {
+    let mut manifest = test_cluster_manifest(&["browser"]);
+    let node = &mut manifest.nodes[0];
+    node.spec.job.root = falsim_init::Root::Image;
+    node.spec.image = Some("top.erofs".into());
+    node.spec.image_hash = Some(blake3::hash(b"top").to_string());
+    assert!(!pinned_root(node));
+    node.oci_digest = Some("pinned".into());
+    assert!(pinned_root(node));
+    node.spec.layers.push(falsim_trace::manifest::Layer {
+        path: "lower.erofs".into(),
+        hash: blake3::hash(b"lower").to_string(),
+    });
+    assert!(!pinned_root(node));
+    node.spec.job.layers = 1;
+    assert!(pinned_root(node));
+    node.spec.layers[0].hash.clear();
+    assert!(!pinned_root(node));
 }
 
 impl ClusterSession {
