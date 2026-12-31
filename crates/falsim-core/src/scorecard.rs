@@ -408,22 +408,25 @@ fn render_failures_section(report: &ExploreReport) -> String {
     let mut s = String::new();
     s.push_str("<section><h2>Failures &amp; Reproducers</h2>");
     if !report.failure_groups.is_empty() {
-        s.push_str("<table><thead><tr><th>Count</th><th>Signature</th><th>Replay Command</th></tr></thead><tbody>");
+        s.push_str("<table><thead><tr><th>Count</th><th>Signature</th><th>Replay verification</th></tr></thead><tbody>");
         for g in &report.failure_groups {
-            let cmd = match g.recorded_run_id.as_deref() {
-                Some(id) => format!(
-                    "<code>falsim replay {} --machine every</code>",
-                    escape_html(id)
-                ),
-                None => "<span class=\"muted\">not recorded</span>".to_string(),
-            };
             let _ = write!(
                 s,
-                "<tr><td class=\"num\">{}x</td><td><code>{}</code></td><td>{}</td></tr>",
+                "<tr><td class=\"num\">{}x</td><td><code>{}</code></td><td>",
                 g.count,
                 escape_html(&g.signature),
-                cmd
             );
+            for (id, verification) in g.verifications() {
+                let _ = write!(s, "<pre>{}</pre>", escape_html(&verification.to_string()));
+                if let Some(id) = id {
+                    let _ = write!(
+                        s,
+                        "<code>falsim replay {} --machine every</code>",
+                        escape_html(id),
+                    );
+                }
+            }
+            s.push_str("</td></tr>");
         }
         s.push_str("</tbody></table>");
     }
@@ -647,6 +650,10 @@ mod tests {
                 first_cluster_ns: 400_000_000,
                 failure_reasons: vec!["always \"always_broken\" failed".to_string()],
                 recorded_run_id: Some("deadbeef".to_string()),
+                verification: crate::explore::FailureVerification::Error {
+                    message: "reading <script>".into(),
+                },
+                additional_verifications: Vec::new(),
             }],
             errors: 0,
             first_error: None,
@@ -686,6 +693,7 @@ mod tests {
         assert!(html.contains("demo &lt;cluster&gt;"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("sometimes_&lt;script&gt;"));
+        assert!(html.contains("verification error: reading &lt;script&gt;"));
         assert!(html.contains("falsim replay deadbeef --machine every"));
         assert!(html.contains("falsim replay-repro /tmp/repro.json --record"));
         assert!(html.contains("lag_max"));

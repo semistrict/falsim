@@ -47,7 +47,7 @@ use falsim_vmm::{ClockSource, CpuModel, DirtyLog};
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{
-    ClusterRunOptions, GuidanceBranchObs, InMemoryJudgeObserver, LifecycleResetKind,
+    ClusterRun, ClusterRunOptions, GuidanceBranchObs, InMemoryJudgeObserver, LifecycleResetKind,
     PreparedClusterTemplate, PropertyBranchObs, TracedLogLine, TracedNetEvent,
     append_cluster_stop_failure, format_reason, judge_cluster_node_with_assertions,
 };
@@ -3510,6 +3510,8 @@ impl WarmCluster {
     }
 }
 
+mod verification;
+pub use verification::{FailureVerification, ShardVerification};
 mod warm_cache;
 pub(crate) use warm_cache::{has_warm_roots, scan_warm_roots};
 
@@ -10985,6 +10987,7 @@ pub fn replay_minimized_reproducer_with_record(
             effective_timeout,
             &outcome,
         )?
+        .map(|run| run.manifest.id.as_str().to_owned())
     } else {
         None
     };
@@ -11178,6 +11181,7 @@ pub fn minimize_reproducer_artifact_with_progress(
             effective_timeout,
             &min_outcome,
         )?
+        .map(|run| run.manifest.id.as_str().to_owned())
     } else {
         None
     };
@@ -12754,6 +12758,10 @@ pub struct FailureGroup {
     pub failure_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_run_id: Option<String>,
+    #[serde(default)]
+    pub verification: FailureVerification,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_verifications: Vec<ShardVerification>,
 }
 
 /// Deduplicates failing outcomes by [`failure_signature`] in first-seen order,
@@ -12781,6 +12789,8 @@ fn group_failures(outcomes: &[BranchOutcome]) -> Vec<(FailureGroup, BranchOutcom
                     first_cluster_ns: o.cluster_ns,
                     failure_reasons: o.failure_reasons.clone(),
                     recorded_run_id: None,
+                    verification: FailureVerification::default(),
+                    additional_verifications: Vec::new(),
                 },
                 o.clone(),
             ));
@@ -12809,7 +12819,7 @@ pub struct ExploreReport {
     /// Wall time (ms) spent in inline minimization + divergence diffing.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub minimize_ms: u64,
-    /// Wall time (ms) spent re-recording failing lineages with full keyframes.
+    /// Wall time (ms) spent recording and verifying failing lineages.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub record_ms: u64,
     pub branches_per_sec: f64,
@@ -12902,7 +12912,7 @@ pub struct ExploreReport {
     pub minimized_failure: Option<MinimizedFailure>,
     /// Distinct failure signatures observed across failing branches, in
     /// first-seen order. When `--record-failure` is enabled, the first
-    /// signature receives a recorded cluster run ID by default (configurable
+    /// signature is recorded and verified by default (configurable
     /// via `--record-max-groups`, up to 16).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_groups: Vec<FailureGroup>,
@@ -13082,7 +13092,7 @@ fn record_failing_lineage(
     edge_pause_adaptive: bool,
     wall_timeout: Option<Duration>,
     fail: &BranchOutcome,
-) -> Result<Option<String>> {
+) -> Result<Option<ClusterRun>> {
     let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
     base_prep.manifest.explore_branch = Some(falsim_trace::cluster::ExploreBranchMeta {
         seed: fail.seed,
@@ -13161,10 +13171,9 @@ fn record_failing_lineage(
     }
     // Validate verdict & stop before publishing so a mismatch never writes or
     // deletes another publisher's recording under `home.clusters()`.
-    let run = session.finish_if(None, None, |verdict, stop| {
+    session.finish_if(None, None, |verdict, stop| {
         recorded_matches_failure_with_stop(verdict, stop, fail)
-    })?;
-    Ok(run.map(|r| r.manifest.id.as_str().to_string()))
+    })
 }
 
 /// Warm multi-process exploration of a [`ClusterSpecFile`], flat or
@@ -13625,17 +13634,13 @@ pub fn explore_cluster_spec(
         0
     };
     let record_started = Instant::now();
-    if record_limit > 0 {
-        for (idx, (group, rep)) in grouped.iter_mut().take(record_limit).enumerate() {
-            let target = if idx == 0 {
-                minimized_failure
-                    .as_ref()
-                    .map(|m| &m.outcome)
-                    .unwrap_or(rep)
-            } else {
-                rep
-            };
-            group.recorded_run_id = record_failing_lineage(
+    verification::record_groups(
+        home,
+        &mut grouped,
+        record_limit,
+        minimized_failure.as_ref().map(|m| &m.outcome),
+        |target| {
+            record_failing_lineage(
                 home,
                 &template,
                 &branch_template,
@@ -13647,9 +13652,9 @@ pub fn explore_cluster_spec(
                 opts.edge_pause_mode.is_adaptive(),
                 opts.wall_timeout,
                 target,
-            )?;
-        }
-    }
+            )
+        },
+    );
     let record_ms = if record_limit > 0 && !grouped.is_empty() {
         record_started.elapsed().as_millis() as u64
     } else {
@@ -14045,11 +14050,7 @@ pub fn merge_explore_reports(
 
         for fg in &r.failure_groups {
             if let Some(&gidx) = failure_group_index.get(&fg.signature) {
-                let dst = &mut failure_groups[gidx];
-                dst.count = dst.count.saturating_add(fg.count);
-                if dst.recorded_run_id.is_none() && fg.recorded_run_id.is_some() {
-                    dst.recorded_run_id = fg.recorded_run_id.clone();
-                }
+                failure_groups[gidx].merge_shard(fg);
             } else {
                 let gidx = failure_groups.len();
                 failure_group_index.insert(fg.signature.clone(), gidx);
@@ -18270,7 +18271,7 @@ mod tests {
             mk(6, false, vec!["node n0: crash"], None),
             mk(7, false, vec!["node drv: exit status 1"], None),
         ];
-        let groups = group_failures(&outcomes);
+        let mut groups = group_failures(&outcomes);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].0.count, 3);
         assert_eq!(groups[0].0.first_seed, 2);
@@ -18278,6 +18279,34 @@ mod tests {
         assert_eq!(groups[1].0.count, 2);
         assert_eq!(groups[1].0.first_seed, 3);
         assert_eq!(groups[1].0.signature, "Completed: node n0: crash");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path().to_owned()).unwrap();
+        let mut limited = groups.clone();
+        verification::record_groups(&home, &mut limited, 1, None, |o| {
+            assert_eq!(o.seed, 2);
+            Ok(None)
+        });
+        assert_eq!(limited[0].0.verification, FailureVerification::DidNotReproduce);
+        assert!(matches!(limited[1].0.verification, FailureVerification::Unverified { .. }));
+
+        // A recording error must leave the failure intact and allow the next group.
+        let mut attempted = Vec::new();
+        verification::record_groups(&home, &mut groups, 2, Some(&outcomes[3]), |o| {
+            attempted.push(o.seed);
+            if o.seed == 4 {
+                bail!("disk full");
+            }
+            Ok(None)
+        });
+        assert_eq!(attempted, [4, 3]);
+        assert!(matches!(
+            &groups[0].0.verification,
+            FailureVerification::Error { message } if message.contains("disk full")
+        ));
+        assert_eq!(groups[0].0.failure_reasons, outcomes[1].failure_reasons);
+        assert_eq!(groups[1].0.verification, FailureVerification::DidNotReproduce);
+        assert!(groups.iter().all(|(g, _)| g.recorded_run_id.is_none()));
     }
 
     #[test]
@@ -19328,6 +19357,8 @@ mod tests {
                         first_cluster_ns: 250_000_000,
                         failure_reasons: vec!["panic: invariant".into()],
                         recorded_run_id: None,
+                        verification: FailureVerification::default(),
+                        additional_verifications: Vec::new(),
                     }]
                 } else {
                     Vec::new()

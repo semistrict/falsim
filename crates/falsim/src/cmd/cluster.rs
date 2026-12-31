@@ -340,10 +340,10 @@ pub(crate) struct ClusterExploreArgs {
     /// VM exits.
     #[arg(long = "sched-fuzz-ppm", default_value_t = 0)]
     pub(crate) sched_fuzz_ppm: u32,
-    /// Re-record the first failing branch with full keyframes for replay/inspection.
+    /// Record the first failure and verify its replay from boot at every keyframe.
     #[arg(long = "record-failure")]
     pub(crate) record_failure: bool,
-    /// Maximum distinct failure groups to record with full keyframes (defaults
+    /// Maximum distinct failure groups to record and verify (defaults
     /// to 1 when `--record-failure` is set; `0` records all up to 16; implies
     /// `--record-failure`).
     #[arg(long = "record-max-groups", value_name = "N")]
@@ -1685,6 +1685,7 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
             report.probes.len(),
             report.syscall_features
         );
+        print_failure_groups(&report);
         if let Some(ref out) = args.output {
             println!("  merged report: {}", out.display());
         }
@@ -1699,6 +1700,20 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
         report.failed + usize::from(report.properties_failed),
         report.errors,
     ))
+}
+
+fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
+    if report.failure_groups.is_empty() {
+        return;
+    }
+    println!("  distinct failure signatures ({}):", report.failure_groups.len());
+    for group in &report.failure_groups {
+        println!("    {}x {}", group.count, group.signature);
+        for (id, verification) in group.verifications() {
+            let recording = id.map(|id| format!(" [recorded {id}]")).unwrap_or_default();
+            println!("      replay{recording}: {verification}");
+        }
+    }
 }
 
 fn print_explore_summary(
@@ -1934,17 +1949,7 @@ fn print_explore_summary(
                 print_divergence_diff(diff);
             }
         }
-        if report.failure_groups.len() > 1 {
-            println!("  distinct failure signatures ({}):", report.failure_groups.len());
-            for g in &report.failure_groups {
-                let rec = g
-                    .recorded_run_id
-                    .as_deref()
-                    .map(|id| format!(" [recorded {id}]"))
-                    .unwrap_or_default();
-                println!("    {}x {}{rec}", g.count, g.signature);
-            }
-        }
+        print_failure_groups(report);
         if let Some(ref err) = report.first_error {
             let path: Vec<String> = err
                 .lineage

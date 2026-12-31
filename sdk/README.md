@@ -251,6 +251,34 @@ For Go repositories that prefer compile-time substitution without CGO or
 replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsim/sdk/go/antithesis-sdk-go
 ```
 
+## Exploration replay results
+
+Use `--record-failure` in the CLI, `record_failure=True` in Python or
+`recordFailure: true` in TypeScript to record the first failure group.
+To record more groups, set `--record-max-groups`, `record_max_groups` or
+`recordMaxGroups`. Zero selects all groups up to the limit of 16.
+Falsim uses the minimized first failure when available. It replays each
+recorded representative once from boot, including on Hotbed. Passing branches
+and duplicates within a shard add no verification work. The `record_ms`
+timing includes verification.
+
+Check `failure_groups[i].verification.status` separately from the workload
+`verdict`. The original failure reasons, exit status and any published
+`recorded_run_id` survive a replay mismatch or error.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | Every node trace, network and fault event, and recorded machine keyframe matched. `keyframes_compared` is positive. |
+| `diverged` | Inspect `node_diffs`, `net_diff` and `machine_diff` for the first differences. A mismatch alone cannot identify the cause. |
+| `did_not_reproduce` | Recreating the lineage for recording failed to reproduce the explored failure. Falsim published no recording for this attempt. |
+| `error` | Recording or replay could not finish. See `message`. |
+| `unverified` | Recording was disabled, the group exceeded the limit, or replay compared no machine keyframes. See `reason`. Treat a missing verification in an older report as unverified. |
+
+When shards report the same signature, the merged group keeps the first
+available recording and its verification together. Inspect
+`additional_verifications` for other attempts and their recording IDs.
+Merging reports never runs a VM.
+
 ## OCI images, Dockerfiles, and Docker Compose
 
 Both single-node commands (`falsim run` / `falsim check`) and cluster nodes can

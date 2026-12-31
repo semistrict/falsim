@@ -130,6 +130,12 @@ class ExploreMinimizeAndDedupE2ETest(unittest.TestCase):
                         # Recorded failure has keyframes and passes full-machine replay.
                         rep = await c.replay(rec_id, machine="every")
                         self.assertTrue(rep["identical"], f"replay mismatch: {rep}")
+                        self.assertEqual(
+                            groups[0]["verification"],
+                            {"status": "verified", "keyframes_compared": rep["keyframes_compared"]},
+                        )
+                        for skipped in groups[1:]:
+                            self.assertEqual(skipped["verification"]["status"], "unverified")
                         self.assertGreaterEqual(
                             rep["keyframes_compared"],
                             1,

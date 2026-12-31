@@ -180,6 +180,7 @@ export {
   type ExploreCorpusEntry,
   type ExploreDivergenceDiff,
   type ExploreFailureGroup,
+  type ExploreFailureVerification,
   type ExploreGrowthPoint,
   type ExploreGuidanceSummary,
   type ExploreLineageStep,
