@@ -2,10 +2,11 @@
 
 ## Surface Parity
 
-Every programmatic capability, spec field, fault primitive, or hypervisor behavior must ship across all applicable surfaces in the same PR: CLI (`crates/falsim/src/cmd/cluster.rs`), gRPC (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`), Python SDK (`sdk/python/falsim/`), TypeScript SDK (`sdk/ts/sdk/`, exported via `npm/falsim/`), declarative specs & Compose (`ClusterSpecFile`, `crates/falsim-core/src/compose.rs`), Hotbed backend, Web UI (`ui/`), and all three hypervisor backends (x86_64 KVM, ARM64 KVM, macOS HVF).
+Read [docs/internals/surface-parity.md](docs/internals/surface-parity.md). Identify the groups affected by the change and ship parity within each in the same PR. Explain the scope in the **Surfaces** section of [the PR template](.github/pull_request_template.md).
 
-- Read [docs/internals/surface-parity.md](docs/internals/surface-parity.md) for the full contract, narrow allowed exemptions (CLI-only interactive/host-setup commands, SDK-only reactive orchestration, fail-closed Hotbed exemptions), and automated parity tests.
-- When changing `cluster.proto`, regenerate `crates/falsim-core/src/cluster_proto.rs`, `sdk/python/falsim/_proto/`, and TypeScript bindings (`sdk/ts/sdk/src/cluster.ts`, `sdk/ts/sdk/src/node.ts`, `sdk/ts/sdk/src/grpcClient.ts`) in the same commit, and fill out the **Surfaces** checklist in `.github/pull_request_template.md`.
+- Host operations belong to the CLI, gRPC and Python and TypeScript host SDKs. Guest controls belong to `http://falsim` and the Python and TypeScript guest SDKs. Neither group needs a copy of the other's API. Language and framework integrations can stay specific to their ecosystem.
+- Check declarative specs and Compose, local and Hotbed execution, existing Web UI views and engine behavior wherever affected. Never silently discard options or fall back to local execution. Preserve determinism and replay across x86_64 KVM, ARM64 KVM and macOS HVF.
+- When changing `cluster.proto`, regenerate the Rust and Python bindings in the same commit. TypeScript loads the proto at runtime. Update affected handwritten clients and types and run `pnpm run build:sdk` to stage the proto for npm.
 
 ## File-Path Bulk I/O
 
@@ -16,14 +17,14 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 ## Python SDK Architecture
 
 - Keep `sdk/python/falsim/` **async-only** (`asyncio` + pure-Python `grpclib`/`protobuf`; keep `falsim.guest` inside cluster VMs pure Python stdlib with zero third-party dependencies).
-- Keep the package modular by concern (`cluster.py`, `node.py`, `grpc_client.py`, `hid.py`, `types.py`, `guest.py`, `_proto/`): host callers import `from falsim import Cluster`; guest code inside cluster VMs imports `from falsim.guest import meta, signal, barrier`.
+- Keep the package modular by concern (`cluster.py`, `node.py`, `grpc_client.py`, `hid.py`, `types.py`, `guest.py`, `_proto/`). Host callers import `from falsim import Cluster`. Guest code inside cluster VMs imports `from falsim.guest import meta, signal, sim`.
 - Keep in-guest locks fork-safe (`os.register_at_fork`) so multithreaded guests that call `fork()` never inherit a locked probe or region mutex.
-- Before finishing any CLI or SDK change, verify Rust clippy (`cargo clippy --workspace --lib --bins --tests -- -D warnings`) and exercise the affected SDK methods end-to-end against `falsim cluster serve`.
+- Before finishing any CLI or SDK change, run Clippy as described below and exercise affected methods end-to-end through their actual interfaces. Test local host RPCs against `falsim cluster serve` and guest controls inside a running cluster.
 
 ## TypeScript SDK Architecture
 
 - The repository root is a pnpm monorepo (`pnpm-workspace.yaml` with `catalog:` for shared tooling deps) with separate packages: `sdk/ts/guest` (zero third-party runtime dependencies, exported as `falsim/guest`), `sdk/ts/sdk` (host orchestrator, declarative `defineWorkload` DSL, Docker Compose `.d.yaml.ts` typed codegen, direct `.yaml` import hook, and workload CLI runner, exported as `falsim`), `npm/falsim`, `ui`, and `examples`.
-- Keep `sdk/ts/guest` strictly zero-dependency (Node.js built-ins only) and safe no-ops outside Falsim.
+- Keep `sdk/ts/guest` strictly zero-dependency (Node.js built-ins only). Marks and probes are safe no-ops outside Falsim. Guest control calls must report transport errors.
 - Follow the shared `tsconfig.base.json` (`erasableSyntaxOnly`, `verbatimModuleSyntax`, `allowArbitraryExtensions`), `lowerCamelCase` TypeScript module filenames, and Vite+ (`vp fmt` / `vp lint` configured in `vite.config.ts`).
 - Rebuild and stage SDK outputs with `pnpm run build:sdk`, format with `pnpm run fmt`, verify formatting/lint/types with `pnpm run check`, and run unit tests with `pnpm run test:sdk && pnpm run test:npm`.
 

@@ -15,22 +15,17 @@ multiple surfaces, explain why they belong in the same PR. -->
 
 ## Surfaces
 
-<!-- For each line, say "done", or name the specific exemption from
-docs/internals/surface-parity.md ("CLI-only interactive command", "local-only;
-Hotbed fails closed", "no Web UI view for X", "internal refactor only").
-"N/A", "deferred", "separate PR", or a follow-up link is not a reason: every
-applicable surface ships in this PR.
-Delete this section only when the PR touches no CLI, proto/spec, SDK, backend,
-UI, or hypervisor code (for example docs-only or CI-only changes). -->
+<!-- Follow docs/internals/surface-parity.md. Keep only affected groups.
+Name the interfaces updated and explain any exceptions within each group
+(e.g. Vitest adapter only, or Hotbed explicitly rejects a local path).
+Ship all applicable changes together. Omit this section if no group changes. -->
 
-- CLI (`crates/falsim/src/cmd/`):
-- gRPC / proto (`proto/falsim/cluster/v1/cluster.proto`, `cluster_grpc.rs`):
-- Python SDK (`sdk/python/falsim/`):
-- TypeScript SDK (`sdk/ts/`, when present):
-- Declarative spec & Compose (`ClusterSpecFile`, `compose.rs`):
-- Hotbed backend (`hotbed_backend.rs`, `sdk/python/falsim/hotbed.py`):
-- Web UI (`ui/`):
-- Hypervisor backends (x86_64 KVM / ARM64 KVM / macOS HVF):
+- Host orchestration (CLI, gRPC, Python and TypeScript host SDKs)
+- Guest orchestration (http://falsim, Python and TypeScript guest SDKs)
+- Declarative configuration (specs, Compose, SDK loaders and workloads)
+- Execution backends (local and Hotbed)
+- Web UI (affected views)
+- Engine behavior (x86_64 KVM, ARM64 KVM, macOS HVF, determinism and replay)
 
 ## Verification
 
