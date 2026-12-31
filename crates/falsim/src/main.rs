@@ -335,8 +335,10 @@ enum Command {
     /// Trace a recording without changing the workload. Verify every keyframe.
     ///
     /// By default export process events, network events and transmitted Ethernet
-    /// frames for every node. A JSON plan can select events, network, packets
-    /// and hardware tracepoints. Each target names a node, a matching host
+    /// frames for every node. A JSON plan can select events, network, packets,
+    /// hardware tracepoints and runtime snapshots. For Go, Java and Node.js
+    /// stacks and watches, supply snapshots with runtime, program, pid, steps
+    /// and optional node and watch. Each hardware target names a node, a matching host
     /// program and points with at (function or file:line), print (expressions),
     /// when, assert and stack (frame count). See docs/tracing.md.
     #[command(after_help = "Example plan for a binary with debug symbols:\n{\"targets\":[{\"node\":\"ledger\",\"program\":\"server/ledger\",\"points\":[{\"at\":\"credit\",\"print\":[\"id\",\"slots[slot]\"],\"stack\":3}]}]}")]

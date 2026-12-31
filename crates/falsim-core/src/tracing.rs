@@ -1,6 +1,8 @@
 //! Post-hoc observation uses the same full replay and comparisons as replay.
 //! Keep observations private until all machine and network checks succeed.
 
+mod runtime;
+
 use anyhow::{Context, Result, bail, ensure};
 use falsim_vmm::tracepoint::{Hit, Tracepoints};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ struct Plan {
     network: bool,
     packets: bool,
     targets: Vec<Target>,
+    snapshots: Vec<runtime::Snapshot>,
     from_ns: u64,
     to_ns: Option<u64>,
 }
@@ -178,11 +181,12 @@ impl Collector {
         self.debuggers[node].as_ref().map(|d| &d.config)
     }
 
+    fn selected(&self, ns: u64) -> bool {
+        ns >= self.plan.from_ns && self.plan.to_ns.is_none_or(|end| ns <= end)
+    }
+
     fn add(&mut self, ns: u64, mut row: Value) {
-        if ns < self.plan.from_ns
-            || self.plan.to_ns.is_some_and(|end| ns > end)
-            || self.error.is_some()
-        {
+        if !self.selected(ns) || self.error.is_some() {
             return;
         }
         if row["type"] == "hit" {
@@ -293,13 +297,21 @@ pub fn write_trace(
         )
     };
     ensure!(
-        plan.events || plan.network || plan.packets || !plan.targets.is_empty(),
+        plan.events
+            || plan.network
+            || plan.packets
+            || !plan.targets.is_empty()
+            || !plan.snapshots.is_empty(),
         "trace plan selects no observations"
     );
     ensure!(
         plan.to_ns.is_none_or(|end| end >= plan.from_ns),
         "to_ns precedes from_ns"
     );
+    let snapshots = std::mem::take(&mut plan.snapshots);
+    for target in &snapshots {
+        target.validate(run)?;
+    }
     let names: Vec<_> = run.manifest.nodes.iter().map(|n| n.name.clone()).collect();
     let mut debuggers: Vec<_> = names.iter().map(|_| None).collect();
     for target in &mut plan.targets {
@@ -330,6 +342,9 @@ pub fn write_trace(
             replay.net_diff,
             replay.machine_diff
         );
+    }
+    for target in snapshots {
+        target.collect(home, run, base, &mut collector)?;
     }
     if let Some(error) = collector.error {
         return Err(error);

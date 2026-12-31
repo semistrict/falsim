@@ -5052,6 +5052,17 @@ impl ClusterRun {
         target_step: u64,
         observer: &mut dyn falsim_vmm::Observer,
     ) -> Result<(Machine, u64)> {
+        let (machine, step, _, _) = self.seek_node_position(home, node_name, target_step, observer)?;
+        Ok((machine, step))
+    }
+
+    pub(crate) fn seek_node_position(
+        &self,
+        home: &Home,
+        node_name: &str,
+        target_step: u64,
+        observer: &mut dyn falsim_vmm::Observer,
+    ) -> Result<(Machine, u64, u64, u32)> {
         let node_name = self.resolve_node_name(node_name)?;
         let _read_lease = crate::cluster_session::lock_cluster_read(
             home,
@@ -5109,8 +5120,10 @@ impl ClusterRun {
             let _ = cluster.run(&mut seeker, None, None)?;
         }
         let actual_step = cluster.node_steps(node_idx);
+        let ns = cluster.node_cluster_ns(node_idx);
+        let boot = cluster.node_boot_count(node_idx);
         let machine = cluster.take_node_machine(node_idx)?;
-        Ok((machine, actual_step))
+        Ok((machine, actual_step, ns, boot))
     }
 
     /// Forks this cluster run at virtual time `at_ms` under a new `schedule`

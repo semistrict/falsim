@@ -11583,6 +11583,11 @@ impl Cluster {
         self.nodes.get(node).map_or(0, LiveNode::total_steps)
     }
 
+    /// Committed virtual time of this node at its current slice boundary.
+    pub fn node_cluster_ns(&self, node: usize) -> u64 {
+        self.nodes[node].cluster_ns
+    }
+
     pub fn node_boot_count(&self, node: usize) -> u32 {
         self.nodes.get(node).map_or(0, |n| n.boot_count)
     }
