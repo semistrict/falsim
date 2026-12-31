@@ -7,7 +7,7 @@
 use anyhow::{Result, bail};
 use falsim_trace::slices::TASK_COMM_LEN;
 pub use falsim_trace::slices::{Exec, OnTheCpu, Slice, held_over};
-use falsim_vmm::pv::{TaskLayout, pt_regs};
+use crate::pv::{TaskLayout, pt_regs};
 
 /// The most entries a kernel list is followed through. A list longer than
 /// any the VM can have was being changed, or is not a list.
@@ -22,6 +22,18 @@ const PID_LEN: usize = 4;
 /// The VM kernel's memory, by kernel virtual address.
 pub trait Memory {
     fn read(&self, address: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+/// The VM kernel's memory, as the vCPU's page tables map it; the kernel's
+/// half is the same in every process's.
+impl Memory for crate::Machine {
+    fn read(&self, address: u64, buf: &mut [u8]) -> Result<()> {
+        let n = self.read_virtual(address, buf)?;
+        if n < buf.len() {
+            anyhow::bail!("{:#x} is not mapped", address + n as u64);
+        }
+        Ok(())
+    }
 }
 
 /// One thread of a process: its id, its task struct, and its name.

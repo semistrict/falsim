@@ -12,6 +12,8 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+gdbstub = "0.7"
+gdbstub_arch = "0.3"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 # Content-addressed page store, opened directly by cluster workers during

@@ -799,6 +799,7 @@ enum WorkerOp {
     RemoveClusters(RemoveClustersRequest),
     PruneClusters(PruneClustersRequest),
     Replay(ReplayRequest),
+    Trace(TraceRequest),
     Fork(ForkRequest),
     ExportPcap(ExportPcapRequest),
     ExportVideo(ExportVideoRequest),
@@ -2306,6 +2307,13 @@ fn handle_worker_op(
             }
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
+        WorkerOp::Trace(p) => {
+            let run = resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Trace")?;
+            let plan = (!p.plan.is_empty()).then(|| resolve_path(p.plan.into(), defaults));
+            let output = resolve_path(p.output.into(), defaults);
+            let report = crate::tracing::trace(&defaults.home, &run, plan.as_deref(), &output)?;
+            Ok(WorkerResp::Json(report.to_string()))
+        }
         WorkerOp::Replay(p) => {
             let compare = match p.machine.as_deref().unwrap_or("every") {
                 "every" => CompareMachine::Every,
@@ -3061,6 +3069,13 @@ impl ClusterService for ClusterGrpcService {
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::PruneClusters(req.into_inner()))
             .await
+    }
+
+    async fn trace(
+        &self,
+        req: Request<TraceRequest>,
+    ) -> Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::Trace(req.into_inner())).await
     }
 
     async fn replay(

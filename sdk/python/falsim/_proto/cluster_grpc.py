@@ -227,6 +227,10 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def Trace(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.TraceRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
+        pass
+
+    @abc.abstractmethod
     async def Fork(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.ForkRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
         pass
 
@@ -572,6 +576,12 @@ class ClusterServiceBase(abc.ABC):
                 self.Replay,
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReplayRequest,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
+            ),
+            '/falsim.cluster.v1.ClusterService/Trace': grpclib.const.Handler(
+                self.Trace,
+                grpclib.const.Cardinality.UNARY_UNARY,
+                falsim_dot_cluster_dot_v1_dot_cluster__pb2.TraceRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
             ),
             '/falsim.cluster.v1.ClusterService/Fork': grpclib.const.Handler(
@@ -938,6 +948,12 @@ class ClusterServiceStub:
             channel,
             '/falsim.cluster.v1.ClusterService/Replay',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReplayRequest,
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
+        )
+        self.Trace = grpclib.client.UnaryUnaryMethod(
+            channel,
+            '/falsim.cluster.v1.ClusterService/Trace',
+            falsim_dot_cluster_dot_v1_dot_cluster__pb2.TraceRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
         )
         self.Fork = grpclib.client.UnaryUnaryMethod(

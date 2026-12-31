@@ -189,6 +189,11 @@ pub struct QuiescentState {
 
 /// Receives per-node trace records and cluster-wide network/fault events.
 pub trait ClusterObserver {
+    fn tracepoints(&self, _node: usize) -> Option<&crate::tracepoint::Tracepoints> {
+        None
+    }
+    fn trace_hit(&mut self, _node: usize, _boot: u32, _ns: u64, _hit: crate::tracepoint::Hit) {}
+    fn trace_event(&mut self, _node: usize, _boot: u32, _ns: u64, _event: &falsim_trace::Event) {}
     /// Called right before delivering a node's slice trace records and serial
     /// bytes at canonical cluster virtual timestamp `cluster_ns`.
     fn node_slice_time(&mut self, _node: usize, _cluster_ns: u64) {}
@@ -391,6 +396,10 @@ impl SliceOutcome {
 /// Buffered trace records and serial bytes produced by one node during a slice.
 #[derive(Default, Serialize, Deserialize)]
 struct SliceEvents {
+    // Keep replay observations out of the persisted startup journal.
+    // Process workers return them separately in WireResp::Slice.
+    #[serde(skip)]
+    hits: Vec<crate::tracepoint::Hit>,
     records: Vec<(u64, Vec<u8>)>,
     serial: Vec<(u64, u8)>,
 }
@@ -401,6 +410,25 @@ struct BufferingObserver {
     step_base: u64,
     wants_trace_records: bool,
     events: SliceEvents,
+}
+
+impl BufferingObserver {
+    fn run(
+        &mut self,
+        m: &mut Machine,
+        horizon: u64,
+        steps: u64,
+        idle: bool,
+        points: Option<&crate::tracepoint::Tracepoints>,
+    ) -> Result<Outcome> {
+        let Some(points) = points else {
+            return m.run_cluster_slice(horizon, steps, idle, self);
+        };
+        let mut hits = Vec::new();
+        let outcome = points.run(m, horizon, steps, idle, self, &mut hits)?;
+        self.events.hits = hits;
+        Ok(outcome)
+    }
 }
 
 impl Observer for BufferingObserver {
@@ -972,6 +1000,7 @@ enum WorkerReq {
         step_base: u64,
         allow_idle_skip: bool,
         wants_trace_records: bool,
+        points: Option<Box<crate::tracepoint::Tracepoints>>,
     },
     DeliverRx {
         frame: Vec<u8>,
@@ -2015,6 +2044,7 @@ fn worker_loop(
                 step_base,
                 allow_idle_skip,
                 wants_trace_records,
+                points,
             } => {
                 let res = match machine.as_mut() {
                     Some(m) => {
@@ -2031,12 +2061,7 @@ fn worker_loop(
                             .unwrap_or(true);
                         let run_res = if should_run {
                             let res = m.set_coverage_now(horizon_cluster_ns).and_then(|()| {
-                                m.run_cluster_slice(
-                                    horizon_local,
-                                    max_steps,
-                                    allow_idle_skip,
-                                    &mut obs,
-                                )
+                                obs.run(m, horizon_local, max_steps, allow_idle_skip, points.as_deref())
                             });
                             if let Ok(mut g) = shared_intr.lock() {
                                 g.leave_slice(slice_id);
@@ -2829,6 +2854,7 @@ mod proc_worker {
             step_base: u64,
             allow_idle_skip: bool,
             wants_trace_records: bool,
+            points: Option<Box<crate::tracepoint::Tracepoints>>,
         },
         DeliverRx {
             frame: Vec<u8>,
@@ -2970,7 +2996,10 @@ mod proc_worker {
             std::result::Result<(), (bool, String)>,
         ),
         RestoredInPlace(std::result::Result<(NodeMeta, usize), String>),
-        Slice(Box<std::result::Result<SliceReply, String>>),
+        Slice(
+            Box<std::result::Result<SliceReply, String>>,
+            Vec<crate::tracepoint::Hit>,
+        ),
         DeliverRx(std::result::Result<(bool, NodeMeta), String>),
         DeliverVsock(std::result::Result<NodeMeta, String>),
         Keyframe(Box<std::result::Result<Option<IpcKeyframe>, String>>),
@@ -3099,7 +3128,10 @@ mod proc_worker {
                                     WireResp::RestoredInPlace(r) => {
                                         WorkerResp::RestoredInPlace(r.map_err(|e| anyhow!(e)))
                                     }
-                                    WireResp::Slice(r) => {
+                                    WireResp::Slice(mut r, hits) => {
+                                        if let Ok(reply) = &mut *r {
+                                            reply.events.hits = hits;
+                                        }
                                         WorkerResp::Slice(Box::new((*r).map_err(|e| anyhow!(e))))
                                     }
                                     WireResp::DeliverRx(r) => {
@@ -3271,6 +3303,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
+                    points,
                 } => WireReq::RunSlice {
                     slice_id,
                     horizon_local,
@@ -3279,6 +3312,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
+                    points,
                 },
                 WorkerReq::DeliverRx { frame } => WireReq::DeliverRx { frame },
                 WorkerReq::DeliverVsock { conn_id, resp } => {
@@ -3773,6 +3807,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
+                    points,
                 } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => {
@@ -3789,12 +3824,7 @@ mod proc_worker {
                                 .unwrap_or(true);
                             let run_res = if should_run {
                                 let res = m.set_coverage_now(horizon_cluster_ns).and_then(|()| {
-                                    m.run_cluster_slice(
-                                        horizon_local,
-                                        max_steps,
-                                        allow_idle_skip,
-                                        &mut obs,
-                                    )
+                                    obs.run(m, horizon_local, max_steps, allow_idle_skip, points.as_deref())
                                 });
                                 if let Ok(mut g) = shared_intr.lock() {
                                     g.leave_slice(slice_id);
@@ -3821,7 +3851,12 @@ mod proc_worker {
                         }
                         None => Err(anyhow!("worker has no live Machine for RunSlice")),
                     };
-                    WireResp::Slice(Box::new(res.map_err(|e| format!("{e:#}"))))
+                    let mut res = res.map_err(|e| format!("{e:#}"));
+                    let hits = match &mut res {
+                        Ok(reply) => std::mem::take(&mut reply.events.hits),
+                        Err(_) => Vec::new(),
+                    };
+                    WireResp::Slice(Box::new(res), hits)
                 }
                 WireReq::DeliverRx { frame } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -12756,7 +12791,6 @@ impl Cluster {
         self.ensure_not_poisoned()?;
         let mut net_events = Vec::new();
         let n = self.nodes.len();
-        let wants_trace_records = obs.wants_trace_records();
 
         // Start a single watchdog thread for the entire `Cluster::run()` call
         // instead of spawning and joining a new OS thread on every local node
@@ -13247,7 +13281,7 @@ impl Cluster {
                 &batch,
                 deadline,
                 deadline_expired,
-                wants_trace_records,
+                obs,
             )?;
 
             // Record whether any node hit a wall-clock deadline or external
@@ -13270,6 +13304,12 @@ impl Cluster {
                     .cluster_ns
                     .max(self.nodes[idx].local_to_cluster_ns(reply.meta.now));
                 obs.node_slice_time(idx, slice_cns);
+                let node = &self.nodes[idx];
+                for mut hit in reply.events.hits {
+                    hit.step += node.step_base;
+                    let ns = node.cluster_ns.max(node.local_to_cluster_ns(hit.local_ns));
+                    obs.trace_hit(idx, node.boot_count, ns, hit);
+                }
 
                 for (step, mut rec) in reply.events.records {
                     if self.nodes[idx].reset_switches_next
@@ -13282,10 +13322,13 @@ impl Cluster {
                         falsim_trace::io_records::mark_reset(&mut rec);
                         self.nodes[idx].reset_io_next = false;
                     }
-                    if let Ok(ev) = falsim_trace::Event::decode(step, &rec)
-                        && ev.antithesis_signal().is_some()
-                    {
-                        self.switch.bump_control_signal_seq();
+                    if let Ok(ev) = falsim_trace::Event::decode(step, &rec) {
+                        if ev.antithesis_signal().is_some() {
+                            self.switch.bump_control_signal_seq();
+                        }
+                        let node = &self.nodes[idx];
+                        let ns = node.cluster_ns.max(node.local_to_cluster_ns(ev.ns));
+                        obs.trace_event(idx, node.boot_count, ns, &ev);
                     }
                     obs.node_record(idx, step, &rec);
                 }
@@ -13415,6 +13458,7 @@ impl Cluster {
         allow_idle_skip: bool,
         deadline_expired: Option<&std::sync::atomic::AtomicBool>,
         wants_trace_records: bool,
+        points: Option<&crate::tracepoint::Tracepoints>,
     ) -> Result<SliceReply> {
         let mut buf = BufferingObserver {
             command: m.config().net.is_none(),
@@ -13429,7 +13473,7 @@ impl Cluster {
             SliceOutcome::Interrupted
         } else {
             m.set_coverage_now(horizon_cluster_ns)?;
-            let res = m.run_cluster_slice(horizon_local, max_steps, allow_idle_skip, &mut buf);
+            let res = buf.run(m, horizon_local, max_steps, allow_idle_skip, points);
             SliceOutcome::from_outcome(res?)?
         };
         let tx_frames = m.take_tx_frames();
@@ -13451,8 +13495,9 @@ impl Cluster {
         batch: &[(usize, u64, u64, u64, bool)],
         deadline: Option<Instant>,
         deadline_expired: Option<&std::sync::atomic::AtomicBool>,
-        wants_trace_records: bool,
+        obs: &dyn ClusterObserver,
     ) -> Result<Vec<(usize, SliceReply)>> {
+        let wants_trace_records = obs.wants_trace_records();
         let mut results: HashMap<usize, SliceReply> = HashMap::with_capacity(batch.len());
         if self.config.parallel {
             // Dispatch all worker-backed nodes concurrently first.
@@ -13469,6 +13514,7 @@ impl Cluster {
                         step_base,
                         allow_idle_skip,
                         wants_trace_records,
+                        points: obs.tracepoints(idx).cloned().map(Box::new),
                     })?;
                     dispatched_workers.push((idx, slice_id));
                 }
@@ -13490,6 +13536,7 @@ impl Cluster {
                         allow_idle_skip,
                         deadline_expired,
                         wants_trace_records,
+                        obs.tracepoints(idx),
                     )?;
                     results.insert(idx, reply);
                 }
@@ -13597,6 +13644,7 @@ impl Cluster {
                             allow_idle_skip,
                             deadline_expired,
                             wants_trace_records,
+                            obs.tracepoints(idx),
                         )?
                     }
                     NodeBackend::Worker(w) => {
@@ -13609,6 +13657,7 @@ impl Cluster {
                             step_base,
                             allow_idle_skip,
                             wants_trace_records,
+                            points: obs.tracepoints(idx).cloned().map(Box::new),
                         })?;
                         let resp = if let Some(d) = deadline {
                             let rem = d.saturating_duration_since(Instant::now());

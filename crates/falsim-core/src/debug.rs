@@ -66,11 +66,6 @@ pub use reverse::{History, RunHistory};
 /// Ctrl-C in gdb stops a VM that is running free.
 const CHUNK_STEPS: u64 = 10_000;
 
-/// The order gdb's x86-64 description lists the general purpose
-/// registers in.
-#[cfg(target_arch = "x86_64")]
-const GPR_COUNT: usize = 16;
-
 /// The most bytes one debug register watches.
 const MAX_PIECE: u64 = 8;
 
@@ -406,18 +401,6 @@ fn being_saved(saving: &Saving, cpu: &falsim_vmm::debug::kvm_regs) -> [u64; pt_r
         words[pt_regs::RDI] = cpu.rdi;
     }
     words
-}
-
-/// The VM kernel's memory, as the vCPU's page tables map it; the kernel's
-/// half is the same in every process's.
-impl Memory for Machine {
-    fn read(&self, address: u64, buf: &mut [u8]) -> Result<()> {
-        let n = self.read_virtual(address, buf)?;
-        if n < buf.len() {
-            anyhow::bail!("{:#x} is not mapped", address + n as u64);
-        }
-        Ok(())
-    }
 }
 
 /// What gdb asked the fork to do next.
@@ -1672,30 +1655,7 @@ impl MultiThreadBase for Debuggee<'_> {
             return Ok(());
         }
 
-        let r = self.machine.registers().map_err(fatal)?;
-        let s = self.machine.special_registers().map_err(fatal)?;
-        // gdb's order: rax rbx rcx rdx rsi rdi rbp rsp r8 to r15.
-        let gprs: [u64; GPR_COUNT] = [
-            r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11,
-            r.r12, r.r13, r.r14, r.r15,
-        ];
-        let core = &mut regs.core;
-        core.regs = gprs;
-        core.rip = r.rip;
-        core.eflags = r.rflags as u32;
-        core.segments.cs = s.cs.selector.into();
-        core.segments.ss = s.ss.selector.into();
-        core.segments.ds = s.ds.selector.into();
-        core.segments.es = s.es.selector.into();
-        core.segments.fs = s.fs.selector.into();
-        core.segments.gs = s.gs.selector.into();
-
-        // The CPU's own bases: a thread's in user space, the kernel's per-CPU
-        // GS base in the kernel. The CPU has no orig_rax; only a thread
-        // that entered the kernel saved one.
-        regs.orig_rax = None;
-        regs.fs_base = Some(s.fs.base);
-        regs.gs_base = Some(s.gs.base);
+        crate::gdb_regs::read_cpu(&self.machine, regs).map_err(fatal)?;
         Ok(())
     }
 
@@ -1715,14 +1675,7 @@ impl MultiThreadBase for Debuggee<'_> {
             return Ok(());
         }
 
-        let r = self.machine.arm64_registers().map_err(fatal)?;
-        regs.x = r.x;
-        regs.sp = r.sp;
-        regs.pc = r.pc;
-        regs.cpsr = r.cpsr;
-        regs.v = r.v;
-        regs.fpcr = r.fpcr;
-        regs.fpsr = r.fpsr;
+        crate::gdb_regs::read_cpu(&self.machine, regs).map_err(fatal)?;
         Ok(())
     }
 

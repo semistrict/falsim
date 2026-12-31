@@ -12,6 +12,7 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+tempfile = "3"
 falsim-init = { version = "0.4.0", path = "../falsim-init" }
 falsim-trace = { version = "0.4.0", path = "../falsim-trace" }
 falsim-store = { version = "0.4.0", path = "../falsim-store" }

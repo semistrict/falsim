@@ -870,11 +870,29 @@ fn tcp_flags_class(flags: u8) -> u8 {
     }
 }
 
-/// Extracts a compact protocol key from an Ethernet frame for black-box switch
-/// coverage. Validates IP version, declared packet/transport lengths, IPv4
-/// fragmentation, and complete TCP/UDP headers so Ethernet padding, truncated
-/// packets, and non-initial fragments never produce false switch features.
 fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
+    let packet = transport(frame)?;
+    Some(FrameCoverageKey {
+        proto: packet.proto,
+        src_port: norm_port(packet.src_port),
+        dst_port: norm_port(packet.dst_port),
+        flags_class: packet.flags_class,
+        size_bucket: payload_size_bucket(packet.payload.len()),
+    })
+}
+
+/// A TCP segment or UDP datagram, without Ethernet padding.
+#[derive(Debug)]
+pub struct Transport<'a> {
+    pub proto: u8,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub payload: &'a [u8],
+    flags_class: u8,
+}
+
+/// Use the same header and length checks for coverage and replay tracing.
+pub fn transport(frame: &[u8]) -> Option<Transport<'_>> {
     if frame.len() < 14 {
         return None;
     }
@@ -925,13 +943,12 @@ fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
             if data_off < 20 || l4.checked_add(data_off)? > l4_end {
                 return None;
             }
-            let payload_len = l4_end - (l4 + data_off);
-            Some(FrameCoverageKey {
+            Some(Transport {
                 proto,
-                src_port: norm_port(sp),
-                dst_port: norm_port(dp),
+                src_port: sp,
+                dst_port: dp,
                 flags_class: tcp_flags_class(frame[l4 + 13]),
-                size_bucket: payload_size_bucket(payload_len),
+                payload: &frame[l4 + data_off..l4_end],
             })
         }
         17 => {
@@ -944,13 +961,12 @@ fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
             if udp_len < 8 || l4.checked_add(udp_len)? > l4_end {
                 return None;
             }
-            let payload_len = udp_len - 8;
-            Some(FrameCoverageKey {
+            Some(Transport {
                 proto,
-                src_port: norm_port(sp),
-                dst_port: norm_port(dp),
+                src_port: sp,
+                dst_port: dp,
                 flags_class: 0,
-                size_bucket: payload_size_bucket(payload_len),
+                payload: &frame[l4 + 8..l4 + udp_len],
             })
         }
         _ => None,
@@ -4222,6 +4238,7 @@ mod tests {
         let base_udp = udp_frame(0, 1, 7000, 7001, 4);
         let mut padded_udp = base_udp.clone();
         padded_udp.resize(base_udp.len() + 200, 0);
+        assert_eq!(transport(&padded_udp).unwrap().payload, &base_udp[base_udp.len() - 4..]);
         assert_eq!(
             parse_frame_coverage_key(&base_udp),
             parse_frame_coverage_key(&padded_udp),
@@ -4253,6 +4270,9 @@ mod tests {
         opt_tcp[l4 + 2..l4 + 4].copy_from_slice(&4222u16.to_be_bytes());
         opt_tcp[l4 + 12] = 0x60; // data_off=24
         opt_tcp[l4 + 13] = 0x18; // PSH+ACK
+        let segment = transport(&opt_tcp).unwrap();
+        assert_eq!(segment.src_port, 49_152);
+        assert_eq!(segment.payload, &opt_tcp[l4 + 24..l4 + 64]);
         let parsed = parse_frame_coverage_key(&opt_tcp).expect("valid options TCP");
         assert_eq!(parsed.src_port, 0);
         assert_eq!(parsed.dst_port, 4222);
