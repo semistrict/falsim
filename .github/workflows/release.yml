@@ -353,6 +353,19 @@ jobs:
           export FALSIM_COMMIT="${FALSIM_COMMIT:0:12}"
           cargo build --locked --release -p falsim --bin falsim
 
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Stage local Studio for Electron
+        run: |
+          pnpm install --frozen-lockfile
+          VITE_FALSIM_DESKTOP=1 pnpm run build:ui
+          pnpm --filter falsim-ui deploy --legacy --prod "$RUNNER_TEMP/studio"
+          rm -rf "$RUNNER_TEMP/studio/dist"
+          cp -R ui/dist "$RUNNER_TEMP/studio/"
+
       - name: Import macOS signing certificate
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -411,6 +424,7 @@ jobs:
             --bin target/release/falsim \
             --guest-dir "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim" \
             --out dist/falsim-aarch64-darwin.tar.gz
+          desktop/build.sh dist/falsim-aarch64-darwin.tar.gz "$RUNNER_TEMP/studio" dist
 
       - name: Remove temporary signing keychain
         if: always()
@@ -423,7 +437,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-aarch64-darwin
-          path: dist/falsim-aarch64-darwin.tar.gz
+          path: |
+            dist/falsim-aarch64-darwin.tar.gz
+            dist/Falsim-arm64.zip
           retention-days: 7
           if-no-files-found: error
 

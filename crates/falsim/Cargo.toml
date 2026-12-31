@@ -34,3 +34,6 @@ tempfile = "3"
 blake3 = "1"
 libc = "0.2"
 roxmltree = "0.21.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["net"] }

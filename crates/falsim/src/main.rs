@@ -4,6 +4,8 @@ mod answers;
 mod cmd;
 mod color;
 mod debuginfod_client;
+#[cfg(target_os = "macos")]
+mod desktop;
 mod diff_files;
 mod doctor;
 mod downloads;
@@ -570,6 +572,15 @@ const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const TERM_EXIT: i32 = 128 + libc::SIGTERM;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    match desktop::dispatch() {
+        Ok(Some(status)) => return status,
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("falsim: desktop: {error:#}");
+            return ExitCode::from(exit::ERROR);
+        }
+    }
     // SIGTERM, as the desktop app's Cancel sends it, stops a machine
     // between two instructions, where a guest computing without exits
     // would otherwise run on, and the command ends as interrupted.

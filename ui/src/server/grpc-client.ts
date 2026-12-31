@@ -40,6 +40,8 @@ class FalsimGrpcBridge {
   }
 
   private writeUiDiscovery(address: string): void {
+    // The desktop window authenticates requests. A browser cannot open its links.
+    if (process.versions.electron) return;
     try {
       const paths = getFalsimPaths();
       const url = (process.env.FALSIM_UI_URL?.trim() || "http://127.0.0.1:3180").replace(/\/+$/, "");
