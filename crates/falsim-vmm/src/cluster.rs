@@ -12115,13 +12115,18 @@ impl Cluster {
             None
         };
 
-        // For non-template local VMs, hold the live Machine outside `on_crash`
-        // so `reclaim_or_park` cannot drop it before `Restart` succeeds.
+        // For local VMs (including active template boots), always hold the live
+        // Machine outside `on_crash` so `reclaim_or_park` / `checkout_and_rewind`
+        // cannot overwrite or drop it before `Restart` succeeds.
         // For worker-backed nodes, stage a temporary rollback checkpoint on the
         // worker before `Crash` so a recoverable `Boot` failure rewinds the
         // original VM and disk without poisoning the cluster.
         let is_local = matches!(self.nodes[idx].backend, NodeBackend::Local(_));
         let mut held_machine: Option<(u64, Box<Machine>)> = None;
+        let saved_active_template_gen: Option<u64> = match &self.nodes[idx].restart_template {
+            RestartTemplate::Ready { active_vm_gen, .. } => *active_vm_gen,
+            _ => None,
+        };
         let saved_node_fields = {
             let n = &self.nodes[idx];
             (
@@ -12142,29 +12147,22 @@ impl Cluster {
         if is_local {
             let n = &mut self.nodes[idx];
             let saved_vm_gen = n.vm_gen;
-            let is_active_template = matches!(
-                &n.restart_template,
-                RestartTemplate::Ready { active_vm_gen, .. }
-                    if *active_vm_gen == Some(saved_vm_gen)
-            );
-            if !is_active_template {
-                // Capture live carry/steps before detaching `m` so `on_crash`
-                // records identical step_base and coverage carry.
-                let live_cov = n.coverage()?.map(Box::new);
-                let live_sf = n.sched_fuzz_events()?;
-                if let NodeBackend::Local(opt) = &mut n.backend
-                    && let Some(m) = opt.take()
+            // Capture live carry/steps before detaching `m` so `on_crash`
+            // records identical step_base and coverage carry.
+            let live_cov = n.coverage()?.map(Box::new);
+            let live_sf = n.sched_fuzz_events()?;
+            if let NodeBackend::Local(opt) = &mut n.backend
+                && let Some(m) = opt.take()
+            {
+                let live_steps = m.step();
+                n.coverage_carry = live_cov;
+                n.sched_fuzz_carry = live_sf;
+                n.step_base = n.step_base.saturating_add(live_steps);
+                #[cfg(target_os = "macos")]
                 {
-                    let live_steps = m.step();
-                    n.coverage_carry = live_cov;
-                    n.sched_fuzz_carry = live_sf;
-                    n.step_base = n.step_base.saturating_add(live_steps);
-                    #[cfg(target_os = "macos")]
-                    {
-                        n.local_slot_held_for_restart = true;
-                    }
-                    held_machine = Some((saved_vm_gen, m));
+                    n.local_slot_held_for_restart = true;
                 }
+                held_machine = Some((saved_vm_gen, m));
             }
         } else if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
             w.send(WorkerReq::Checkpoint)?;
@@ -12239,17 +12237,26 @@ impl Cluster {
                 n.sched_fuzz_boot_base = saved_sf_base;
                 n.pending_rx = saved_rx;
                 n.pending_vsock_responses = saved_vsock;
+                if let RestartTemplate::Ready { active_vm_gen, .. } = &mut n.restart_template {
+                    *active_vm_gen = saved_active_template_gen;
+                }
             } else if let Some((cp_id, disk_cp)) = worker_rollback_cp.take()
                 && let NodeBackend::Worker(w) = &self.nodes[idx].backend
             {
-                let _ = w.send(WorkerReq::ReleaseCheckpoint {
-                    id: cp_id,
-                    vm_gen: saved_vm_gen,
-                    disk_cp,
-                    #[cfg(target_os = "macos")]
-                    parked: false,
-                });
-                let _ = w.recv();
+                let rolled_back = w
+                    .send(WorkerReq::RollbackCheckpoint {
+                        id: cp_id,
+                        vm_gen: saved_vm_gen,
+                        disk_cp,
+                    })
+                    .and_then(|()| w.recv())
+                    .is_ok_and(|r| matches!(r, WorkerResp::Unit));
+                if !rolled_back {
+                    self.poisoned = Some(format!(
+                        "failed to roll back temporary restart checkpoint on node {}",
+                        self.nodes[idx].cfg.name
+                    ));
+                }
             }
             return Err(err);
         }
@@ -12372,6 +12379,11 @@ impl Cluster {
                         n.sched_fuzz_boot_base = saved_sf_base;
                         n.pending_rx = saved_rx;
                         n.pending_vsock_responses = saved_vsock;
+                        if let RestartTemplate::Ready { active_vm_gen, .. } =
+                            &mut n.restart_template
+                        {
+                            *active_vm_gen = saved_active_template_gen;
+                        }
                         fully_restored = true;
                     }
                 } else if let Some((cp_id, disk_cp)) = worker_rollback_cp.take()
@@ -12392,27 +12404,32 @@ impl Cluster {
                             _ => None,
                         });
                     if let Some(meta) = rewound_meta {
-                        let _ = w.send(WorkerReq::ReleaseCheckpoint {
-                            id: cp_id,
-                            vm_gen: saved_vm_gen,
-                            disk_cp,
-                            #[cfg(target_os = "macos")]
-                            parked: false,
-                        });
-                        let _ = w.recv();
-                        let n = &mut self.nodes[idx];
-                        n.vm_gen = saved_vm_gen;
-                        n.next_vm_gen = saved_next_vm_gen;
-                        n.meta = meta.or(saved_meta);
-                        n.paused = saved_paused;
-                        n.step_base = saved_step_base;
-                        n.coverage_carry = saved_cov_carry;
-                        n.carry_gen = saved_carry_gen;
-                        n.sched_fuzz_carry = saved_sf_carry;
-                        n.sched_fuzz_boot_base = saved_sf_base;
-                        n.pending_rx = saved_rx;
-                        n.pending_vsock_responses = saved_vsock;
-                        fully_restored = true;
+                        // Rewinding makes `cp_id` the active leaf anchor, so clean
+                        // it up with `RollbackCheckpoint` (not `ReleaseCheckpoint`,
+                        // which rejects the active anchor).
+                        let cleaned = w
+                            .send(WorkerReq::RollbackCheckpoint {
+                                id: cp_id,
+                                vm_gen: saved_vm_gen,
+                                disk_cp,
+                            })
+                            .and_then(|()| w.recv())
+                            .is_ok_and(|r| matches!(r, WorkerResp::Unit));
+                        if cleaned {
+                            let n = &mut self.nodes[idx];
+                            n.vm_gen = saved_vm_gen;
+                            n.next_vm_gen = saved_next_vm_gen;
+                            n.meta = meta.or(saved_meta);
+                            n.paused = saved_paused;
+                            n.step_base = saved_step_base;
+                            n.coverage_carry = saved_cov_carry;
+                            n.carry_gen = saved_carry_gen;
+                            n.sched_fuzz_carry = saved_sf_carry;
+                            n.sched_fuzz_boot_base = saved_sf_base;
+                            n.pending_rx = saved_rx;
+                            n.pending_vsock_responses = saved_vsock;
+                            fully_restored = true;
+                        }
                     }
                 }
                 if fully_restored {
@@ -13207,6 +13224,11 @@ impl Cluster {
                         falsim_trace::io_records::mark_reset(&mut rec);
                         self.nodes[idx].reset_io_next = false;
                     }
+                    if let Ok(ev) = falsim_trace::Event::decode(step, &rec)
+                        && ev.antithesis_signal().is_some()
+                    {
+                        self.switch.bump_control_signal_seq();
+                    }
                     obs.node_record(idx, step, &rec);
                 }
                 for (step, byte) in &reply.events.serial {
@@ -13944,9 +13966,10 @@ impl Cluster {
                 .note_dropped(frame.deliver_at_ns, &frame, DropReason::Partitioned, events);
             return Ok(());
         }
+        let is_control_frame = frame.src == crate::control::CONTROL_SRC_NODE;
         // Paused nodes freeze their vCPU and queue arriving packets until resumed.
         if self.nodes[dst].paused {
-            if self.nodes[dst].pending_rx.len() < 512 {
+            if is_control_frame || self.nodes[dst].pending_rx.len() < 512 {
                 self.nodes[dst].pending_rx.push_back(frame);
             } else {
                 self.switch
@@ -13964,7 +13987,7 @@ impl Cluster {
         self.drain_pending_rx(dst, events)?;
         let delivered_at = frame.deliver_at_ns.max(self.nodes[dst].cluster_ns);
         if !self.nodes[dst].pending_rx.is_empty() {
-            if self.nodes[dst].pending_rx.len() < 512 {
+            if is_control_frame || self.nodes[dst].pending_rx.len() < 512 {
                 self.nodes[dst].pending_rx.push_back(frame);
             } else {
                 self.switch
@@ -13996,7 +14019,7 @@ impl Cluster {
         let delivered = self.nodes[dst].deliver_rx_frame(&frame.frame)?;
         if delivered {
             self.switch.note_delivered_at(delivered_at, &frame, events);
-        } else if self.nodes[dst].pending_rx.len() < 512 {
+        } else if is_control_frame || self.nodes[dst].pending_rx.len() < 512 {
             self.nodes[dst].pending_rx.push_back(frame);
         } else {
             self.switch
@@ -14847,9 +14870,7 @@ mod tests {
                         Some(CheckpointId::from_raw_for_test(9)),
                         Some(3),
                     )))),
-                    proc_worker::WireReq::ReleaseCheckpoint { .. } => {
-                        Some(WorkerResp::Released(Ok(false)))
-                    }
+                    proc_worker::WireReq::RollbackCheckpoint { .. } => Some(WorkerResp::Unit),
                     proc_worker::WireReq::ReadCoverage => {
                         Some(WorkerResp::Coverage(Box::new(Ok(None))))
                     }
@@ -14867,7 +14888,7 @@ mod tests {
                         Some(CheckpointId::from_raw_for_test(9)),
                         Some(3),
                     )))),
-                    WorkerReq::ReleaseCheckpoint { .. } => Some(WorkerResp::Released(Ok(false))),
+                    WorkerReq::RollbackCheckpoint { .. } => Some(WorkerResp::Unit),
                     WorkerReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
                     WorkerReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
                     WorkerReq::Crash => {
@@ -14930,9 +14951,9 @@ mod tests {
                         rewound_c.store(true, Ordering::SeqCst);
                         Some(WorkerResp::Rewound(Ok((None, 0))))
                     }
-                    proc_worker::WireReq::ReleaseCheckpoint { .. } => {
+                    proc_worker::WireReq::RollbackCheckpoint { .. } => {
                         released_c.store(true, Ordering::SeqCst);
-                        Some(WorkerResp::Released(Ok(false)))
+                        Some(WorkerResp::Unit)
                     }
                     _ => Some(WorkerResp::Unit),
                 })
@@ -14955,9 +14976,9 @@ mod tests {
                         rewound_c.store(true, Ordering::SeqCst);
                         Some(WorkerResp::Rewound(Ok((None, 0))))
                     }
-                    WorkerReq::ReleaseCheckpoint { .. } => {
+                    WorkerReq::RollbackCheckpoint { .. } => {
                         released_c.store(true, Ordering::SeqCst);
-                        Some(WorkerResp::Released(Ok(false)))
+                        Some(WorkerResp::Unit)
                     }
                     _ => Some(WorkerResp::Unit),
                 })

@@ -3460,7 +3460,11 @@ pub fn test_cache_identity(
     salt: Option<&str>,
 ) -> Option<String> {
     for (node_spec, node_manifest) in spec_file.nodes.iter().zip(&prepared.manifest.nodes) {
-        let unpinned_remote_or_blk = node_spec.root_hash.is_none()
+        let has_pin = node_spec
+            .root_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty());
+        let unpinned_remote_or_blk = !has_pin
             && (node_manifest.root_blk
                 || node_manifest
                     .spec

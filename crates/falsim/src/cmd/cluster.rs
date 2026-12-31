@@ -124,11 +124,11 @@ pub(crate) struct ClusterServeArgs {
 #[derive(clap::Args)]
 pub(crate) struct ClusterCommonArgs {
     /// Cluster RNG seed (each node derives its own deterministic seed from this).
-    #[arg(long, default_value_t = 0)]
-    pub(crate) seed: u64,
+    #[arg(long)]
+    pub(crate) seed: Option<u64>,
     /// Schedule & fault perturbation seed (0 = unperturbed).
-    #[arg(long, default_value_t = 0)]
-    pub(crate) schedule: u64,
+    #[arg(long)]
+    pub(crate) schedule: Option<u64>,
     /// Boot wall clock in seconds since Unix epoch.
     #[arg(long)]
     pub(crate) epoch: Option<u64>,
@@ -1431,8 +1431,8 @@ fn build_options(
     echo: bool,
 ) -> Result<ClusterRunOptions> {
     Ok(ClusterRunOptions {
-        seed: common.seed,
-        schedule: common.schedule,
+        seed: common.seed.unwrap_or(0),
+        schedule: common.schedule.unwrap_or(0),
         fault_window_from_ns: 0,
         fault_window_until_ns: u64::MAX,
         epoch: common.epoch,
@@ -2810,15 +2810,11 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
     };
     let echo = !args.quiet && !args.json;
     let mut common = args.common;
-    if common.seed == 0
-        && let Some(seed) = env_u64("FALSIM_SEED")?
-    {
-        common.seed = seed;
+    if common.seed.is_none() {
+        common.seed = env_u64("FALSIM_SEED")?;
     }
-    if common.schedule == 0
-        && let Some(schedule) = env_u64("FALSIM_SCHEDULE")?
-    {
-        common.schedule = schedule;
+    if common.schedule.is_none() {
+        common.schedule = env_u64("FALSIM_SCHEDULE")?;
     }
     if !common.nemesis && env_bool("FALSIM_NEMESIS") == Some(true) {
         common.nemesis = true;

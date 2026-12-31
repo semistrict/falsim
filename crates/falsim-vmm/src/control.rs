@@ -251,6 +251,14 @@ impl ControlPlane {
         self.ip
     }
 
+    /// Reserves one monotonic sequence number in `ControlPlaneState` (used when
+    /// a synthetic Antithesis lifecycle mark arrives so subsequent `POST /signal`
+    /// acknowledgments stay strictly ahead of earlier marks in `/sim/signals`).
+    pub(crate) fn bump_signal_seq(&mut self) -> u64 {
+        self.state.next_signal_seq += 1;
+        self.state.next_signal_seq
+    }
+
     pub(crate) fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
         if self.ip.is_none() {
             self.ip = Some(fallback_ip);
@@ -2017,7 +2025,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tcp_sender_respects_window_credit_zero_window_and_retransmits_on_dup_ack() {
+    fn tcp_sender_respects_window_credit_zero_window_and_snapshot_parity() {
         let ctrl_ip = [10, 0, 0, 254];
         let guest_ip = [10, 0, 0, 1];
         let guest_mac = [0x52, 0x54, 0x00, 0x00, 0x00, 0x01];
