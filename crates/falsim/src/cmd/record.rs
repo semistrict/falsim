@@ -37,15 +37,14 @@ use crate::{
 pub(crate) struct RunArgs {
     #[command(flatten)]
     pub(crate) image: ImageArgs,
-    /// A store layer for a command over --store-path, as `falsim nix
-    /// --layer` takes one: an image of store paths that the VM mounts
-    /// below the run's own image, which then leaves those paths out.
+    /// A read-only EROFS layer below --root, or a store layer for a
+    /// command over --store-path. Store images omit paths in the layer.
     ///
     /// Repeatable; the first layer given is the uppermost.
     #[arg(
         long = "layer",
         value_name = "IMAGE",
-        conflicts_with_all = ["root", "image", "dockerfile", "build_context"]
+        conflicts_with_all = ["image", "dockerfile", "build_context"]
     )]
     pub(crate) layers: Vec<PathBuf>,
     /// Print the run as one JSON object on standard output once it
@@ -162,15 +161,14 @@ pub(crate) struct CheckArgs {
     pub(crate) installable: Option<String>,
     #[command(flatten)]
     pub(crate) image: ImageArgs,
-    /// A store layer for the installable or for a command over
-    /// --store-path, as `falsim nix --layer` takes one: every run of the
-    /// search mounts it below the run's own image.
+    /// A read-only EROFS layer below --root, or a store layer for the
+    /// installable or for a command over --store-path.
     ///
     /// Repeatable; the first layer given is the uppermost.
     #[arg(
         long = "layer",
         value_name = "IMAGE",
-        conflicts_with_all = ["root", "image", "dockerfile", "build_context"]
+        conflicts_with_all = ["image", "dockerfile", "build_context"]
     )]
     pub(crate) layers: Vec<PathBuf>,
     /// Check a run recorded already instead of recording a job: each
@@ -2554,7 +2552,7 @@ struct Prepared {
     source: Source,
     image: Option<PathBuf>,
     image_hash: Option<String>,
-    /// The store layers below the image, each with its hash.
+    /// The read-only layers below the image, each with its hash.
     layers: Vec<Layer>,
     job: Job,
 }
@@ -2645,6 +2643,13 @@ fn prepare(
             path,
             layers,
         } => prepare_described(home, description, path, layers, machine.cores)?,
+        Workload::Image { args, layers } if args.has_oci_or_dockerfile() => {
+            let mut prepared = prepare_oci_workload(home, args, layers)?;
+            if let Some(name) = &machine.name {
+                prepared.name.clone_from(name);
+            }
+            return Ok(prepared);
+        }
         Workload::Image { args, layers } => prepare_image(home, args, layers)?,
     };
     let layers = match workload {
@@ -2681,9 +2686,6 @@ fn prepare_image(
     args: &ImageArgs,
     layers: &[PathBuf],
 ) -> Result<(String, Source, Option<PathBuf>, Job)> {
-    if args.has_oci_or_dockerfile() {
-        return prepare_oci_workload(home, args, layers);
-    }
     if args.argv.is_empty() {
         bail!("give the command to run after --");
     }
@@ -2691,12 +2693,10 @@ fn prepare_image(
         return prepare_store_command(home, args, layers);
     }
 
-    // A root filesystem is one image, with no store for a layer to sit
-    // under.
-    if !layers.is_empty() {
+    if layers.len() >= image::MAX_ROOT_IMAGES {
         bail!(
-            "--layer goes with --store-path or a derivation: give the store paths the command \
-             needs with --store-path"
+            "the VM supports at most {} read-only images",
+            image::MAX_ROOT_IMAGES
         );
     }
     let root = args.root.as_ref().context(
@@ -2707,6 +2707,9 @@ fn prepare_image(
         None => (0, 0),
     };
     let (image, root_blk) = root_image(home, root)?;
+    if root_blk && !layers.is_empty() {
+        bail!("--layer needs a file-backed root image");
+    }
     let job = Job {
         program: None,
         boot: None,
@@ -2726,7 +2729,7 @@ fn prepare_image(
             Output::Plain
         },
         sandbox: falsim_init::Sandbox::Shared,
-        layers: 0,
+        layers: layers.len().try_into()?,
         net: None,
         disk_mount: None,
         root_blk,
@@ -2740,16 +2743,9 @@ fn prepare_image(
 
 /// Resolves an `--image` or `--dockerfile`/`--context` workload into a cached
 /// EROFS root and a [`Job`] inheriting OCI runtime defaults.
-fn prepare_oci_workload(
-    home: &Home,
-    args: &ImageArgs,
-    layers: &[PathBuf],
-) -> Result<(String, Source, Option<PathBuf>, Job)> {
+fn prepare_oci_workload(home: &Home, args: &ImageArgs, layers: &[PathBuf]) -> Result<Prepared> {
     if !layers.is_empty() {
-        bail!(
-            "--layer goes with --store-path or a derivation: give the store paths the command \
-             needs with --store-path"
-        );
+        bail!("--image and --dockerfile supply their own layers");
     }
     let cwd_host = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let arch = falsim_core::oci::default_guest_arch();
@@ -2808,7 +2804,7 @@ fn prepare_oci_workload(
             Output::Plain
         },
         sandbox: falsim_init::Sandbox::Shared,
-        layers: 0,
+        layers: resolved.layers.len().try_into()?,
         net: None,
         disk_mount: None,
         root_blk: false,
@@ -2817,7 +2813,14 @@ fn prepare_oci_workload(
     let source = Source::Image {
         root: resolved.image_path.display().to_string(),
     };
-    Ok((name, source, Some(resolved.image_path), job))
+    Ok(Prepared {
+        name,
+        source,
+        image: Some(resolved.image_path),
+        image_hash: Some(resolved.image_hash),
+        layers: resolved.layers,
+        job,
+    })
 }
 
 fn docker_build_spec_from_args(
@@ -3141,7 +3144,7 @@ fn store_image(home: &Home, store: &Path, paths: &[PathBuf], name: &str) -> Resu
     Ok(image)
 }
 
-/// The store layers a command line names, each by the absolute path of
+/// The layers a command line names, each by the absolute path of
 /// its file with every symlink followed. The run's manifest names the
 /// layers by these paths, and a replay started in another directory, or
 /// after a `result` link is gone, reads them there.
@@ -3150,7 +3153,7 @@ fn resolved_layers(layers: &[PathBuf]) -> Result<Vec<PathBuf>> {
         .iter()
         .map(|layer| {
             std::fs::canonicalize(layer)
-                .with_context(|| format!("resolving the store layer {}", layer.display()))
+                .with_context(|| format!("resolving the layer {}", layer.display()))
         })
         .collect()
 }

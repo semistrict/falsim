@@ -912,7 +912,7 @@ function SpecsAndOciStudioPage() {
                       >
                         <span className="truncate text-foreground">{img.reference}</span>
                         <span className="shrink-0 text-muted-foreground">
-                          {formatBytes(img.erofsBytes)}
+                          {img.erofsLayers > 1 && `${img.erofsLayers} layers · `}{formatBytes(img.erofsBytes)}
                         </span>
                       </div>
                     ))}

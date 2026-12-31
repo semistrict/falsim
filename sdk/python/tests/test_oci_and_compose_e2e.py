@@ -131,6 +131,10 @@ def _build_oci_archive(guest_bin: Path, out_tar: Path) -> None:
     with tarfile.open(fileobj=l2_raw, mode="w") as tf:
         _add_tar_bytes(tf, "etc/.wh.remove_me.txt", b"")
         _add_tar_bytes(tf, "etc/layer2.txt", b"layer2\n")
+        link = tarfile.TarInfo("etc/keep-alias.txt")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "etc/keep.txt"
+        tf.addfile(link)
         _add_tar_bytes(tf, "var/old/.wh..wh..opq", b"")
         _add_tar_bytes(tf, "var/old/fresh.txt", b"fresh\n")
     l2_gz = _gzip_bytes(l2_raw.getvalue())
@@ -308,7 +312,11 @@ class OciAndComposeE2ETest(unittest.TestCase):
                         original = archive.extractfile(f"blobs/sha256/{name}")
                         self.assertIsNotNone(original)
                         self.assertEqual((blobs / name).read_bytes(), original.read())
-                self.assertEqual(len(list(blobs.iterdir())), 3)
+                self.assertEqual(len(list(blobs.iterdir())), 4)
+                self.assertEqual(len(pulled[0]["layers"]), 1)
+                base = Path(pulled[0]["layers"][0]["path"])
+                self.assertNotEqual(base, erofs)
+                self.assertEqual(base.name, hashlib.sha256(base.read_bytes()).hexdigest())
             finally:
                 catalog.close()
 
@@ -320,6 +328,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
             manifest = json.loads(run_out.stdout)
             self.assertEqual(manifest["verdict"]["state"], "passed", f"manifest={manifest}")
             self.assertEqual(manifest["nodes"][0]["oci_digest"], pulled[0]["digest"])
+            self.assertEqual(manifest["nodes"][0]["spec"]["layers"], pulled[0]["layers"])
             run_id = manifest["id"]
 
             logs_out = _run_cmd(
@@ -383,6 +392,7 @@ class OciAndComposeE2ETest(unittest.TestCase):
                         self.assertEqual(conv["spec"]["name"], "oci-e2e")
                         imgs = await c.pull(spec_path=compose_path)
                         self.assertEqual(len(imgs), 1)
+                        self.assertEqual(imgs[0]["layers"], pulled[0]["layers"])
                         c.add_node(
                             "sdkprobe",
                             ["sdk-arg"],
@@ -595,6 +605,12 @@ class OciAndComposeE2ETest(unittest.TestCase):
             log1 = _run_cmd([self.falsim_bin, "log", run1_meta["id"]], env=env).stdout
             self.assertIn("ARG1=default-arg", log1)
             self.assertIn("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app", log1)
+
+            shown = _run_cmd([self.falsim_bin, "show", run1_meta["id"], "--json"], env=env)
+            args = json.loads(shown.stdout)["commands"][0]["args"]
+            self.assertEqual(args.count("--layer"), 1)
+            replay_cmd = _run_cmd([self.falsim_bin, "run", "--json", *args[1:]], env=env)
+            self.assertEqual(json.loads(replay_cmd.stdout)["id"], run1_meta["id"])
 
             # 2. Second run with CLI command override hits the cached EROFS without `docker save`.
             calls_before = [

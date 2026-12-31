@@ -783,6 +783,9 @@ pub struct PulledImageInfo {
     pub digest: String,
     pub image_hash: String,
     pub erofs_path: PathBuf,
+    /// Additional EROFS devices below erofs_path, in OverlayFS priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<falsim_trace::manifest::Layer>,
 }
 
 /// Pre-pulls and caches every OCI `image` (and builds every `build` Dockerfile)
@@ -829,6 +832,7 @@ pub fn pull_cluster_images(
             digest: resolved.digest,
             image_hash: resolved.image_hash,
             erofs_path: resolved.image_path,
+            layers: resolved.layers,
         });
     }
     Ok(out)
@@ -862,6 +866,7 @@ pub fn pull_targets(
             digest: img.digest,
             image_hash: img.image_hash,
             erofs_path: img.image_path,
+            layers: img.layers,
         });
     }
     Ok(out)
@@ -1931,8 +1936,8 @@ fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
 /// Validates the pure-data manifest invariants enforced by
 /// [`config_from_manifest`] (format version, network config JSON, `stop_when`,
 /// per-node `role`, memory bounds, and `(disk_image, disk_image_hash)` pairs)
-/// and returns every image path (`spec.image` and `disk_image`) named by
-/// `manifest`.
+/// and returns every image path (`spec.image`, `spec.layers` and `disk_image`)
+/// named by `manifest`.
 pub(crate) fn validate_manifest_and_collect_images(
     manifest: &ClusterManifest,
 ) -> Result<Vec<PathBuf>> {
@@ -1945,6 +1950,12 @@ pub(crate) fn validate_manifest_and_collect_images(
     for node in &manifest.nodes {
         parse_role(Some(&node.role))?;
         validate_manifest_node_root(node)?;
+        anyhow::ensure!(
+            node.spec.job.layers as usize == node.spec.layers.len(),
+            "layer count mismatch for node {:?}",
+            node.name
+        );
+        images.extend(node.spec.layers.iter().map(|l| l.path.clone()));
         if let Some(img) = &node.spec.image {
             images.push(img.clone());
         }
@@ -3016,6 +3027,7 @@ pub fn prepare_cluster(
             );
         }
         let mut oci_digest = None;
+        let mut layers = Vec::new();
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
         let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
@@ -3045,6 +3057,7 @@ pub fn prepare_cluster(
                 r
             };
             oci_digest = Some(resolved.digest);
+            layers = resolved.layers;
             oci_config = Some(resolved.config);
             (
                 Some(resolved.image_path),
@@ -3150,7 +3163,7 @@ pub fn prepare_cluster(
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: Sandbox::Shared,
-            layers: 0,
+            layers: layers.len().try_into()?,
             boot: None,
             net: Some(NetConfig {
                 interface: "eth0".into(),
@@ -3212,7 +3225,7 @@ pub fn prepare_cluster(
             kernel_debug: guest.kernel_debug.clone(),
             image,
             image_hash,
-            layers: Vec::new(),
+            layers,
             mem_mib: n.mem_mib.unwrap_or(default_mem),
             cores: n.cores.unwrap_or(default_cores),
             seed: node_seed,

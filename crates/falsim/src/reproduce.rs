@@ -95,6 +95,9 @@ pub(crate) fn command(m: &Manifest) -> Result<Vec<String>, Unset> {
         }
         Source::Image { root } => {
             flag(&mut args, "root", root.clone());
+            for layer in &spec.layers {
+                flag(&mut args, "layer", layer.path.display().to_string());
+            }
             job_flags(&mut args, &spec.job, crate::cmd::record::DEFAULT_PATH);
             None
         }

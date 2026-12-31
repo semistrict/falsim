@@ -1238,6 +1238,17 @@ its original compression in a whole file under `blobs/sha256/`. Each EROFS
 image is also one whole file so a VM can read it directly. The global
 cache never packs these files as guest memory pages.
 
+Each OCI layer becomes a separate EROFS device. The top layer is the
+job's image. The job lists its lower layers in mount order, newest first.
+The guest mounts them with OverlayFS and a writable tmpfs upper directory.
+The host uses `mkfs.erofs --aufs --ovlfs-strip=0` to translate whiteouts
+and opaque directories. A hardlink to a lower file brings that inode and
+its visible names into the new layer. A layer's cache key includes its
+parents because they determine link targets and directory permissions.
+At most 121 read-only images fit the common boot memory map budget.
+Larger stacks fail before conversion. Old recordings keep their original
+filesystem paths and hashes.
+
 Each row in `chunks` describes up to 1,024 consecutive zstd frames with
 the same original length. It records the pack number, starting offset and
 original length once, then a hash and compressed length for each frame.

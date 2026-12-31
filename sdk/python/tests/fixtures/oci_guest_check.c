@@ -107,6 +107,12 @@ int main(int argc, char **argv) {
     ok &= env_equals("EXTRA_VAR", "ok");
 
     ok &= file_equals("/etc/keep.txt", "keep");
+    struct stat original, alias;
+    if (stat("/etc/keep.txt", &original) || stat("/etc/keep-alias.txt", &alias)
+        || original.st_dev != alias.st_dev || original.st_ino != alias.st_ino) {
+        fprintf(stderr, "cross-layer hardlink lost its target\n");
+        ok = 0;
+    }
     ok &= file_equals("/etc/layer2.txt", "layer2");
     ok &= file_absent("/etc/remove_me.txt");
     ok &= file_absent("/var/old/stale.txt");
