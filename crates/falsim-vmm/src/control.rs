@@ -10,7 +10,7 @@
 //! Legacy recordings can also contain explicit `/barrier/<name>` requests.
 //!
 //! Because all replies and TCP state live deterministically inside
-//! [`NetSwitchState`], cluster keyframes, snapshot restores, `falsim cluster
+//! [`NetSwitchState`], cluster keyframes, snapshot restores, `falsim
 //! replay`, `video`, and `pcap` reproduce every exchange bit-for-bit, and
 //! partitions between peer nodes never block a node from reaching the
 //! coordinator.
@@ -193,7 +193,7 @@ pub(crate) struct ControlOutput {
     /// Number of waiting barrier connections released (for `release_barrier`).
     pub released: usize,
     /// Guest frames addressed to `CONTROL_MAC` on non-80 TCP ports when an
-    /// ephemeral host TCP bridge (`falsim cluster forward`) is attached.
+    /// ephemeral host TCP bridge (`falsim inspect`) is attached.
     pub host_rx: Vec<(u64, usize, Vec<u8>)>,
 }
 

@@ -1,6 +1,6 @@
 """End-to-end Linux KVM test for the pure-Go `-cover` / `/dev/falsim-cov` bridge
 (`sdk/go` + `sdk/go/autocov`), `NetEvent::DiskPowerLoss` crash forensics, and
-`falsim cluster logs` CLI parity.
+`falsim logs` CLI parity.
 
 Skips cleanly unless `/dev/kvm`, `go`, `FALSIM_BIN`, `FALSIM_KERNEL`, and
 `FALSIM_INITRD` are available.
@@ -117,8 +117,8 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                         )
 
                     # 2. Interactive crash after dirty /dev/rwd0 write -> verify
-                    # NetEvent::DiskPowerLoss in net_events & CLI `cluster net --faults`,
-                    # and verify `falsim cluster logs` CLI parity.
+                    # NetEvent::DiskPowerLoss in net_events & CLI `falsim net --faults`,
+                    # and verify `falsim logs` CLI parity.
                     c2 = Cluster(
                         "sdk-gocov-crash",
                         mem_mib=128,
@@ -179,28 +179,27 @@ class GoCovAndCrashForensicsE2ETest(unittest.TestCase):
                     cli_env = os.environ.copy()
                     cli_env["FALSIM_HOME"] = tmp
 
-                    # Check `falsim cluster net <id> --faults` shows DISKLOSS.
+                    # Check `falsim net <id> --faults` shows DISKLOSS.
                     net_out = subprocess.check_output(
-                        [falsim_bin, "cluster", "net", cluster_id, "--faults"],
+                        [falsim_bin, "net", cluster_id, "--faults"],
                         env=cli_env,
                         text=True,
                     )
                     self.assertIn("DISKLOSS", net_out)
 
-                    # Check `falsim cluster logs <id> --node svc` shows Go output.
+                    # Check `falsim logs <id> --node svc` shows Go output.
                     logs_out = subprocess.check_output(
-                        [falsim_bin, "cluster", "logs", cluster_id, "--node", "svc"],
+                        [falsim_bin, "logs", cluster_id, "--node", "svc"],
                         env=cli_env,
                         text=True,
                     )
                     self.assertIn("go-cov-ready", logs_out)
 
-                    # Check JSON mode of `falsim cluster logs`.
+                    # Check JSON mode of `falsim logs`.
                     logs_json = json.loads(
                         subprocess.check_output(
                             [
                                 falsim_bin,
-                                "cluster",
                                 "logs",
                                 cluster_id,
                                 "--node",

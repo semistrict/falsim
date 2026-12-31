@@ -32,7 +32,7 @@ use falsim_core::Home;
 const RUN_HELP: &str = "The run: its id or the start of one, its name, @ for the newest";
 const RUN_LONG_HELP: &str = "The run: its id or the start of one, its name for the newest run \
      with that name, @ for the newest run and @2, @3 and on for the ones before it, or its \
-     directory.";
+     directory. For operations on one node, use RUN:NODE.";
 
 /// The help of every argument that names a step of a run.
 const STEP_HELP: &str = "A step of the run, as `falsim events` numbers them";
@@ -43,13 +43,13 @@ const STEP_LONG_HELP: &str = "A step of the run: how many times the VM had stopp
 #[derive(Parser)]
 #[command(
     version = falsim_core::VERSION,
-    about = "Run Linux workloads in a deterministic VM, then scrub, rewind and fork them",
-    long_about = "Run Linux workloads in a deterministic VM, then scrub, rewind and fork them.\n\n\
+    about = "Run Linux workloads in deterministic VMs, then scrub, rewind and fork them",
+    long_about = "Run Linux workloads in deterministic VMs, then scrub, rewind and fork them.\n\n\
         A command that could not do what was asked, as for a run that does not exist, exits 2. \
         The commands that compare or check exit 1 for what they found: diff, replay and blame \
         when the runs differ, check and summary when a run fails, doctor when this machine \
         cannot record. \
-        run, nix and fork exit with the job's own status, as a shell reports a child."
+        Single jobs report the job's exit status. A failed spec run exits 1."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -130,10 +130,41 @@ enum Generate {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a container image, Dockerfile build, or command in a root filesystem.
+    /// Run a JSON or Compose spec, or a single job with --image, --dockerfile, --root or --store-path.
     Run(cmd::record::RunArgs),
-    /// Run, check, replay, fork, and inspect a multi-node networked cluster.
-    Cluster(cmd::cluster::ClusterArgs),
+    /// Start the interactive gRPC cluster controller (Unix socket or TCP).
+    Serve(cmd::cluster::ClusterServeArgs),
+    /// Explore a cluster spec from a warm root over worker processes, guided by the nodes' coverage (or a flat seed sweep).
+    Explore(Box<cmd::cluster::ClusterExploreArgs>),
+    /// Merge sharded `falsim explore` reports (and optional coverage digests / reproducers) into one authoritative report.
+    #[command(name = "merge-reports")]
+    MergeReports(cmd::cluster::ClusterMergeReportsArgs),
+    /// Convert a `docker-compose.yml` / `compose.yaml` file into a Falsim JSON cluster spec.
+    #[command(name = "from-compose")]
+    FromCompose(cmd::cluster::ClusterFromComposeArgs),
+    /// Pre-pull and cache OCI/Docker images referenced by a cluster spec or Compose file into `$FALSIM_HOME/blobs/sha256/`.
+    Pull(cmd::cluster::ClusterPullArgs),
+    /// Replay an exported standalone reproducer JSON artifact (from `explore --repro-out` or `--minimize-out`).
+    #[command(name = "replay-repro")]
+    ReplayRepro(cmd::cluster::ClusterReplayReproArgs),
+    /// Delta-debug an exported reproducer JSON artifact post-hoc across a warm worker pool.
+    Minimize(cmd::cluster::ClusterMinimizeArgs),
+    /// Show the deterministic network packet & fault timeline of a cluster run.
+    Net(cmd::cluster::ClusterNetArgs),
+    /// Reconstruct a full Ethernet `.pcap` capture (for Wireshark/tshark) by replaying a cluster run.
+    Pcap(cmd::cluster::ClusterPcapArgs),
+    /// Render a deterministic desktop screencast (`.mp4`, `.webm`, `.gif`, `.png`, `.bmp`, or `.raw`) from a node's `/dev/fb0` by replaying a cluster run.
+    Video(cmd::cluster::ClusterVideoArgs),
+    /// Build a low-res, deduplicated WebP scrub frame strip for instant desktop scrubbing.
+    Frames(cmd::cluster::ClusterFramesArgs),
+    /// Open a read-only in-memory fork of a recorded cluster at a virtual timestamp and forward host TCP ports to guest services (CDP/Playwright, SSH, PostgreSQL, HTTP, etc.).
+    Inspect(cmd::cluster::ClusterInspectArgs),
+    /// Internal per-node HVF worker process (spawned automatically on macOS).
+    #[command(name = "_worker", hide = true)]
+    Worker,
+    /// Internal warm-cluster stdio worker process used by `ExplorePool`.
+    #[command(name = "_explore-worker", hide = true)]
+    ExploreWorker,
     /// Run a guest-driven deterministic test suite from a Compose file or cluster spec.
     Test(cmd::cluster::ClusterTestArgs),
     /// Build a Nix derivation in the deterministic VM.
@@ -160,18 +191,20 @@ enum Command {
     /// so one set of paths makes the same file on each machine. Runs that
     /// mount it leave its paths out of their own images.
     Layer(cmd::build::LayerArgs),
-    /// Find a schedule that changes how a build, container, or command ends,
-    /// and where it went its own way.
+    /// Check a job under different schedules or run a host test script.
+    ///
+    /// With no job source, `check -- PROGRAM [ARGS]...` runs PROGRAM on the host
+    /// for each trial, with FALSIM_SEED and FALSIM_SCHEDULE set for the SDK.
     ///
     /// Runs a Nix derivation, container (`--image` / `--dockerfile`), or
     /// command with `--root` under several schedules, narrows the steps the
     /// first one that ends differently perturbs, and shows where it parts from
     /// the run that did not.
     Check(cmd::record::CheckArgs),
-    /// Branch a run at a step: the same run up to the step, then another
-    /// interleaving from there.
+    /// Branch a command at STEP, or a whole run at --at-ms MS.
     Fork(cmd::record::ForkArgs),
-    /// Remove forks of a run, and forks of those, that ran exactly as an
+    /// Prune by age, count, name, verdict or validity. With RUN --identical,
+    /// remove forks of a run, and forks of those, that ran exactly as an
     /// older one did.
     ///
     /// The run itself stays, and so does any run another run here was forked
@@ -179,11 +212,9 @@ enum Command {
     Prune(cmd::remove::PruneArgs),
     /// Remove runs, with every run forked from them and from those.
     ///
-    /// Their imported inputs go with them. Refused, removing nothing, while one of them has not finished or a run
-    /// that stays reads keyframes from one of them. The images and pages they
-    /// used stay until `falsim gc`. Many runs at once take one call: `xargs
-    /// falsim remove < ids`. A run `falsim ls` lists as unreadable is named
-    /// by its id.
+    /// Refused while a selected store is in use. The images and pages
+    /// they used stay until `falsim gc`. Use `--dry-run` to see the full
+    /// set of recordings that would be removed.
     Remove(cmd::remove::RemoveArgs),
     /// Remove the images, pages and source files no run uses any more.
     ///
@@ -274,13 +305,11 @@ enum Command {
     Export(cmd::transfer::ExportArgs),
     /// Read a .fls file into the local runs.
     Import(cmd::transfer::ImportArgs),
-    /// List runs, newest first: each one's id, how it ended, its steps and
-    /// its name.
+    /// List command and spec runs together, newest first.
     ///
-    /// A run whose manifest another build of falsim wrote is listed as
-    /// unreadable, with why; `falsim remove` takes it by id.
+    /// Use `falsim prune --invalid --dry-run` to check for unreadable stores.
     Ls(cmd::view::LsArgs),
-    /// The command that makes a run again, and for a fork its parents'.
+    /// Show the run, node outcomes and network summary, with commands when available.
     ///
     /// A run's id is the hash of its inputs, so the same command on a
     /// machine with the same CPU vendor and guest makes the same run. The
@@ -294,13 +323,14 @@ enum Command {
     /// The same text every export of the run carries as summary.txt.
     /// Exits 1 when the run failed.
     Summary(cmd::view::SummaryArgs),
-    /// Print a run's output, up to a step.
+    /// Print output from one or all nodes, optionally up to a step.
+    #[command(visible_alias = "logs")]
     Log(cmd::view::LogArgs),
     /// Show the processes alive at a step.
     Ps(cmd::view::PsArgs),
     /// Print a run's events.
     Events(cmd::view::EventsArgs),
-    /// Run a run's inputs again and check the trace comes out identical.
+    /// Replay the run and compare node traces, network events and machine state.
     Replay(cmd::view::ReplayArgs),
     /// Gather what a bug report about a run needs, and print a link that
     /// opens a GitHub issue filled in with it.
@@ -409,7 +439,20 @@ impl Command {
             // `check` draws a status line of its own, and the others
             // execute runs or replay to compare traces.
             Command::Run(_)
-            | Command::Cluster(_)
+            | Command::Serve(_)
+            | Command::Pull(_)
+            | Command::Explore(_)
+            | Command::ReplayRepro(_)
+            | Command::Minimize(_)
+            | Command::Pcap(_)
+            | Command::Video(_)
+            | Command::Frames(_)
+            | Command::Inspect(_)
+            | Command::MergeReports(_)
+            | Command::FromCompose(_)
+            | Command::Net(_)
+            | Command::Worker
+            | Command::ExploreWorker
             | Command::Test(_)
             | Command::Nix(_)
             | Command::Build(_)
@@ -455,13 +498,25 @@ impl Command {
             | Command::Replay(_)
             | Command::Bugreport(_)
             | Command::Export(_)
+            | Command::Serve(_)
+            | Command::Pull(_)
+            | Command::Explore(_)
+            | Command::ReplayRepro(_)
+            | Command::Minimize(_)
+            | Command::Pcap(_)
+            | Command::Video(_)
+            | Command::Frames(_)
+            | Command::Inspect(_)
             | Command::Import(_) => HomeHold::InUse,
             // Reading files boots each run's VM, as `cat` does.
             Command::Diff(args) if args.reads_files() => HomeHold::InUse,
-            Command::Cluster(args) if args.holds_home() => HomeHold::InUse,
             // `build` holds the home it picks for itself.
             Command::Build(_)
-            | Command::Cluster(_)
+            | Command::MergeReports(_)
+            | Command::FromCompose(_)
+            | Command::Net(_)
+            | Command::Worker
+            | Command::ExploreWorker
             | Command::Layer(_)
             | Command::Prune(_)
             | Command::Remove(_)
@@ -558,7 +613,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     match command {
         Command::Run(args) => cmd::record::run_command(&home, args),
-        Command::Cluster(args) => cmd::cluster::dispatch(&home, args, progress),
+        Command::Serve(a) => cmd::cluster::cmd_serve(&home, a),
+        Command::Explore(a) => cmd::cluster::cmd_explore(&home, *a, progress),
+        Command::MergeReports(a) => cmd::cluster::cmd_merge_reports(a),
+        Command::FromCompose(a) => cmd::cluster::cmd_from_compose(a),
+        Command::Pull(a) => cmd::cluster::cmd_pull(&home, a),
+        Command::ReplayRepro(a) => cmd::cluster::cmd_replay_repro(&home, a),
+        Command::Minimize(a) => cmd::cluster::cmd_minimize(&home, a),
+        Command::Net(a) => cmd::cluster::cmd_net(&home, a),
+        Command::Pcap(a) => cmd::cluster::cmd_pcap(&home, a),
+        Command::Video(a) => cmd::cluster::cmd_video(&home, a),
+        Command::Frames(a) => cmd::cluster::cmd_frames(&home, a),
+        Command::Inspect(a) => cmd::cluster::cmd_inspect(&home, a),
+        Command::Worker => {
+            falsim_vmm::cluster::run_process_worker_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ExploreWorker => {
+            falsim_core::explore::run_explore_worker_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Test(args) => cmd::cluster::cmd_test(&home, args),
         Command::Nix(args) => cmd::record::nix(&home, args),
         Command::Build(args) => cmd::build::build(args),
@@ -844,5 +918,59 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn operations_are_top_level_and_inputs_do_not_mask_each_other() {
+        use clap::{CommandFactory, Parser};
+        let cli = Cli::command();
+        assert!(cli.find_subcommand("cluster").is_none());
+        for name in [
+            "serve",
+            "explore",
+            "merge-reports",
+            "from-compose",
+            "pull",
+            "replay-repro",
+            "minimize",
+            "net",
+            "pcap",
+            "video",
+            "frames",
+            "inspect",
+            "_worker",
+            "_explore-worker",
+        ] {
+            assert!(cli.find_subcommand(name).is_some(), "{name}");
+        }
+        let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
+        for line in [
+            "falsim run compose.yaml --name api --epoch 17 --clock exits --mem 256 --seed 9 --nemesis",
+            "falsim run --root root -- echo ok",
+            "falsim test compose.yaml --seed 0 --schedule 0 --verify-replay every",
+            "falsim check --nemesis -- python3 test.py --test",
+            "falsim fork @ --at-ms 10 --schedule 1 --no-keyframes",
+            "falsim logs @2 --node db --tail 1 --since 2 --step 4 --json",
+            "falsim prune --keep 2 --name pair --dry-run",
+            "falsim prune @ --identical --dry-run",
+        ] {
+            assert!(parses(line), "{line}");
+        }
+        for line in [
+            "falsim cluster ls",
+            "falsim run pair.json --root root -- true",
+            "falsim run pair.json --env K=V",
+            "falsim run pair.json --preempt",
+            "falsim test pair.json --preempt",
+            "falsim run --image alpine --fork-workers 2",
+            "falsim run --root root --buggify -- true",
+            "falsim run --nemesis",
+            "falsim fork @",
+            "falsim fork @ 2 --at-ms 1",
+            "falsim fork @ --at-ms 1 --timeout 5",
+            "falsim prune @ --identical --keep 2",
+        ] {
+            assert!(!parses(line), "{line}");
+        }
     }
 }

@@ -19,7 +19,7 @@ BIN = Path(os.environ.get("FALSIM_BIN", ROOT / "target/release/falsim")).resolve
 
 
 def cluster(*args):
-    return json.loads(subprocess.check_output([BIN, "cluster", *args]))
+    return json.loads(subprocess.check_output([BIN, *args]))
 
 
 def prepare(out, browser):
@@ -67,7 +67,6 @@ def run(directory, spec, arm, workers):
     (directory / "spec.json").write_text(json.dumps(spec))
     cmd = [
         BIN,
-        "cluster",
         "run",
         "spec.json",
         "--json",

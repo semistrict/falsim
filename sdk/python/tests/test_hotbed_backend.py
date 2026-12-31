@@ -284,7 +284,7 @@ class HotbedBackendTests(unittest.TestCase):
                 progress_events: list[dict] = []
                 sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 # Notice: falsim_bin points to a nonexistent path to prove the
-                # Hotbed backend never spawns `falsim cluster serve` locally.
+                # Hotbed backend never spawns `falsim serve` locally.
                 c = Cluster(
                     "remote-demo",
                     falsim_bin="/nonexistent/falsim",

@@ -98,35 +98,8 @@ pub(crate) fn cat(home: &Home, args: CatArgs) -> Result<ExitCode> {
         node,
     } = args;
     let (run, node) = resolve_cluster_node_selector(run, node);
-    if let Some(node_name) = node {
-        if archive.is_some() {
-            bail!("--archive is not yet supported with --node");
-        }
-        let cluster = falsim_core::cluster::ClusterRun::find(home, &run)?;
-        let (mut machine, actual_step) = cluster.seek_node(home, &node_name, step)?;
-        match falsim_core::inspect::cat_on_machine(&mut machine, actual_step, pid, &path)? {
-            Inspection::Contents(bytes) => {
-                use std::io::Write;
-                std::io::stdout().write_all(&bytes)?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            Inspection::NotFound(message) => {
-                eprintln!("{} {message}", crate::color::stderr().prefix());
-                return Ok(ExitCode::from(CAT_NOT_FOUND));
-            }
-            Inspection::Failed(message) if names_a_directory(&message) => {
-                eprintln!(
-                    "{} {path} is a directory at step {actual_step}; `falsim files --node {node_name}` lists it",
-                    crate::color::stderr().prefix()
-                );
-                return Ok(ExitCode::from(CAT_DIRECTORY));
-            }
-            Inspection::Failed(message) => {
-                bail!("reading {path} on node {node_name} at step {actual_step}: {message}")
-            }
-        }
-    }
-    let run = Run::find(home, &run)?;
+    let run = super::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
+
     let step = run.check_step(step)?;
     warn_of_machine(&run, step);
     if let Some(format) = archive {
@@ -282,35 +255,9 @@ pub(crate) fn files(home: &Home, args: FilesArgs) -> Result<ExitCode> {
         node,
     } = args;
     let (run, node) = resolve_cluster_node_selector(run, node);
+    let run = super::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
     let paint = crate::color::stderr();
-    let (bytes, resolved_step) = if let Some(node_name) = node {
-        let cluster = falsim_core::cluster::ClusterRun::find(home, &run)?;
-        let (mut machine, actual_step) = cluster.seek_node(home, &node_name, step)?;
-        let bytes = match falsim_core::inspect::list_on_machine(
-            &mut machine,
-            actual_step,
-            pid,
-            &path,
-        )? {
-            Inspection::Contents(bytes) => bytes,
-            Inspection::NotFound(message) => {
-                eprintln!("{} {message}", paint.prefix());
-                return Ok(ExitCode::from(CAT_NOT_FOUND));
-            }
-            Inspection::Failed(message) if names_no_directory(&message) => {
-                eprintln!(
-                    "{} {path} is not a directory at step {actual_step}",
-                    paint.prefix()
-                );
-                return Ok(ExitCode::from(FILES_NOT_A_DIRECTORY));
-            }
-            Inspection::Failed(message) => {
-                bail!("listing {path} on node {node_name} at step {actual_step}: {message}")
-            }
-        };
-        (bytes, actual_step)
-    } else {
-        let run = Run::find(home, &run)?;
+    let (bytes, resolved_step) = {
         let step = run.check_step(step)?;
         warn_of_machine(&run, step);
         let bytes = match falsim_core::inspect::list(home, &run, step, pid, &path)? {
@@ -439,49 +386,8 @@ pub(crate) fn shell(home: &Home, args: ShellArgs) -> Result<ExitCode> {
     use std::os::fd::AsRawFd;
 
     let (run, node) = resolve_cluster_node_selector(run, node);
-    if let Some(node_name) = node {
-        falsim_vmm::kvm::open()?;
-        let cluster = falsim_core::cluster::ClusterRun::find(home, &run)?;
-        let (mut machine, actual_step) = cluster.seek_node(home, &node_name, step)?;
-        let extras = if with.is_empty() {
-            None
-        } else {
-            Some(falsim_core::inspect::Extras::build(home, &with)?)
-        };
-        let size = terminal::size(std::io::stdout().as_raw_fd()).unwrap_or(terminal::DEFAULT_SIZE);
-        eprintln!(
-            "{} a shell on node {node_name} at step {actual_step} of cluster {}; exit it to leave",
-            crate::color::stderr().prefix(),
-            cluster.manifest.id
-        );
-        terminal::wake_on_resize();
-        let raw = terminal::RawMode::enter();
-        let result = falsim_core::inspect::shell_on_machine(
-            &mut machine,
-            actual_step,
-            falsim_core::inspect::Session { pid, size, extras },
-            Box::new(terminal::Keyboard::new(size)),
-            Box::new({
-                // SAFETY: isatty only inspects the descriptor.
-                let tty = unsafe { libc::isatty(std::io::stdout().as_raw_fd()) } == 1;
-                let mut plain = terminal::Unterminal::default();
-                move |bytes: &[u8]| {
-                    let mut out = std::io::stdout().lock();
-                    let _ = if tty {
-                        out.write_all(bytes)
-                    } else {
-                        out.write_all(&plain.convert(bytes))
-                    };
-                    let _ = out.flush();
-                }
-            }),
-        );
-        drop(raw);
-        result?;
-        return Ok(ExitCode::SUCCESS);
-    }
+    let run = super::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
 
-    let run = Run::find(home, &run)?;
     let step = run.check_step(step)?;
     warn_of_machine(&run, step);
 
@@ -549,6 +455,9 @@ pub(crate) fn shell(home: &Home, args: ShellArgs) -> Result<ExitCode> {
 pub(crate) struct GdbArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
+    /// Select a node in a multi-node run.
+    #[arg(long)]
+    pub(crate) node: Option<String>,
     #[arg(help = STEP_HELP, long_help = STEP_LONG_HELP)]
     pub(crate) step: u64,
     /// Debug this process, whether or not it was running at the step:
@@ -576,6 +485,7 @@ pub(crate) struct GdbArgs {
 pub(crate) fn gdb(home: &Home, args: GdbArgs) -> Result<ExitCode> {
     let GdbArgs {
         run,
+        node,
         step,
         pid,
         tid,
@@ -583,7 +493,7 @@ pub(crate) fn gdb(home: &Home, args: GdbArgs) -> Result<ExitCode> {
         listen,
         gdb_args,
     } = args;
-    let run = Run::find(home, &run)?;
+    let run = super::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
     let step = run.check_step(step)?;
     warn_of_machine(&run, step);
     let start = gdb::Start { pid, tid, frame };
@@ -595,6 +505,9 @@ pub(crate) fn gdb(home: &Home, args: GdbArgs) -> Result<ExitCode> {
 pub(crate) struct WhereArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
+    /// Select a node in a multi-node run.
+    #[arg(long)]
+    pub(crate) node: Option<String>,
     #[arg(help = STEP_HELP, long_help = STEP_LONG_HELP)]
     pub(crate) step: u64,
     /// Look at this process; by default the step's event's.
@@ -641,6 +554,7 @@ pub(crate) struct WhereArgs {
 pub(crate) fn r#where(home: &Home, args: WhereArgs) -> Result<ExitCode> {
     let WhereArgs {
         run,
+        node,
         step,
         pid,
         tid,
@@ -674,7 +588,7 @@ pub(crate) fn r#where(home: &Home, args: WhereArgs) -> Result<ExitCode> {
         }
         None => None,
     };
-    let run = Run::find(home, &run)?;
+    let run = super::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
     let step = run.check_step(step)?;
     warn_of_machine(&run, step);
     let format = if json {
@@ -707,6 +621,9 @@ const DEFAULT_CALLERS: usize = 2;
 pub(crate) struct ThreadsArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
+    /// Select a node in a multi-node run.
+    #[arg(long)]
+    pub(crate) node: Option<String>,
     /// The first step to look at; by default the step the job started on.
     #[arg(long)]
     pub(crate) from: Option<u64>,
@@ -723,11 +640,12 @@ pub(crate) struct ThreadsArgs {
 pub(crate) fn threads(home: &Home, args: ThreadsArgs) -> Result<ExitCode> {
     let ThreadsArgs {
         run,
+        node,
         from,
         to,
         json,
     } = args;
-    let run = Run::find(home, &run)?;
+    let run = super::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
     let from = match from {
         Some(step) => run.check_step(step)?,
         None => crate::show::start_step(run.trace()?),

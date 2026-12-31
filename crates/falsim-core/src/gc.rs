@@ -309,7 +309,7 @@ fn format_scan_issues(issues: Vec<ScanIssue>) -> anyhow::Error {
         let issue = &issues[0];
         let mut msg = issue.message.clone();
         if issue.is_cluster && !issue.newer_format {
-            msg.push_str("\nhint: run `falsim cluster prune --invalid --dry-run` to inspect invalid clusters");
+            msg.push_str("\nhint: run `falsim prune --invalid --dry-run` to inspect invalid clusters");
         }
         return anyhow::anyhow!("{msg}");
     }
@@ -332,7 +332,7 @@ fn format_scan_issues(issues: Vec<ScanIssue>) -> anyhow::Error {
     }
     if invalid_cluster_count > 0 {
         out.push_str(&format!(
-            "\nhint: {invalid_cluster_count} cluster(s) are corrupt or use an unsupported legacy format; run `falsim cluster prune --invalid --dry-run` to review and remove them"
+            "\nhint: {invalid_cluster_count} cluster(s) are corrupt or use an unsupported legacy format; run `falsim prune --invalid --dry-run` to review and remove them"
         ));
     }
     anyhow::anyhow!("{out}")
@@ -2009,7 +2009,7 @@ mod tests {
             "missing upgrade hint in: {msg}"
         );
         assert!(
-            msg.contains("falsim cluster prune --invalid --dry-run"),
+            msg.contains("falsim prune --invalid --dry-run"),
             "missing prune hint in: {msg}"
         );
 

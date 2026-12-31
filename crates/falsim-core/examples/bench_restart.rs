@@ -236,12 +236,10 @@ fn measure_explore_pool(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("cluster") {
-        match args.get(2).map(String::as_str) {
-            Some("_worker") => return falsim_vmm::cluster::run_process_worker_stdio(),
-            Some("_explore-worker") => return falsim_core::explore::run_explore_worker_stdio(),
-            _ => {}
-        }
+    match args.get(1).map(String::as_str) {
+        Some("_worker") => return falsim_vmm::cluster::run_process_worker_stdio(),
+        Some("_explore-worker") => return falsim_core::explore::run_explore_worker_stdio(),
+        _ => {}
     }
     let guest = resolve_guest()?;
     let tmp = std::env::temp_dir().join(format!("falsim-bench-restart-{}", std::process::id()));

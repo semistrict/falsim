@@ -1,5 +1,5 @@
 """End-to-end Python SDK test for Cluster.explore warm-root caching over
-`falsim cluster serve`.
+`falsim serve`.
 
 Skips cleanly unless `/dev/kvm`, `FALSIM_BIN`, `FALSIM_KERNEL`, and
 `FALSIM_INITRD` are available.

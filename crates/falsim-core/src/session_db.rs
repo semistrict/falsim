@@ -825,17 +825,26 @@ impl SessionDb {
     /// `node_trace_chunks`) in one transaction and returns how many rows remain
     /// in `runs`.
     pub fn delete_run(&mut self, run_id: &str) -> Result<usize> {
+        self.delete_runs(&[run_id])
+    }
+
+    /// A run and its forks must disappear from an entry point together.
+    pub(crate) fn delete_runs(&mut self, ids: &[&str]) -> Result<usize> {
         use schema::net_event_chunks::dsl as nec;
         use schema::node_trace_chunks::dsl as ntc;
         use schema::runs::dsl as r;
         use schema::snapshots::dsl as snaps;
 
         self.conn.transaction::<_, anyhow::Error, _>(|conn| {
-            diesel::delete(snaps::snapshots.filter(snaps::run_id.eq(Some(run_id))))
-                .execute(conn)?;
-            diesel::delete(nec::net_event_chunks.filter(nec::run_id.eq(run_id))).execute(conn)?;
-            diesel::delete(ntc::node_trace_chunks.filter(ntc::run_id.eq(run_id))).execute(conn)?;
-            diesel::delete(r::runs.filter(r::run_id.eq(run_id))).execute(conn)?;
+            for &run_id in ids {
+                diesel::delete(snaps::snapshots.filter(snaps::run_id.eq(Some(run_id))))
+                    .execute(conn)?;
+                diesel::delete(nec::net_event_chunks.filter(nec::run_id.eq(run_id)))
+                    .execute(conn)?;
+                diesel::delete(ntc::node_trace_chunks.filter(ntc::run_id.eq(run_id)))
+                    .execute(conn)?;
+                diesel::delete(r::runs.filter(r::run_id.eq(run_id))).execute(conn)?;
+            }
             let remaining: i64 = r::runs.count().get_result(conn)?;
             Ok(usize::try_from(remaining).unwrap_or(0))
         })

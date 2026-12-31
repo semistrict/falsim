@@ -200,7 +200,7 @@ def test_l1_hvf_standalone(falsim_bin: str, busybox_erofs: Path) -> None:
             "set -eu; test -c /dev/hvc0; test -c /dev/hwrng; echo hello-hvf > /tmp/probe.txt; echo HVF_S2_OK",
         )
         assert "HVF_S2_OK" in output, output
-        manifest = json.loads(cli(project, falsim_bin, "cluster", "show", "hvf-standalone", "--json"))
+        manifest = json.loads(cli(project, falsim_bin, "show", "hvf-standalone", "--json"))
         run_id = manifest["id"]
         node, = manifest["nodes"]
         assert node["spec"]["virtio_devices"] is True, node["spec"]

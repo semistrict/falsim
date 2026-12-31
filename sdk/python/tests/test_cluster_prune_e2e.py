@@ -251,7 +251,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                         # 1. An unreadable store cannot identify a run. Reject the
                         # entire batch and leave cleanup to explicit invalid pruning.
                         for selector in ("example", no_manifest.name):
-                            with self.assertRaisesRegex(ClusterError, "no cluster run matching"):
+                            with self.assertRaisesRegex(ClusterError, "no run matches"):
                                 await c.remove(removable.name, selector)
                             self.assertTrue(removable.exists())
                             self.assertEqual((no_manifest / "network.bin").read_bytes(), b"partial")

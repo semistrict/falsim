@@ -763,14 +763,13 @@ function ClusterForensicsDetailInner({
     node:
       activeTab === "logs"
         ? logNode === "__all__"
-          ? clusterNodeNames[0] ?? "node0"
+          ? ""
           : logNode
         : activeTab === "events"
           ? evNode || clusterNodeNames[0] || "node0"
           : activeTab === "fs"
             ? fsNode || clusterNodeNames[0] || "node0"
             : clusterNodeNames[0] ?? "node0",
-    logStream: "output",
     logStep,
     netNode,
     netFaultsOnly,
@@ -783,7 +782,9 @@ function ClusterForensicsDetailInner({
     eventsFromStep: evFromStep,
     eventsToStep: evToStep,
     fsPath: filesPath,
-    fsStep,
+    fsStep:
+      fsStep.trim() ||
+      String(manifest?.outcome?.nodes.find((n) => n.name === (fsNode || clusterNodeNames[0]))?.steps ?? ""),
     catPath,
     inspectAtMs,
     inspectNode,

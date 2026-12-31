@@ -28,7 +28,7 @@ pub const ENV_HOTBED_URL: &str = "HOTBED_FALSIM_URL";
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Execution backend for `falsim cluster explore`.
+/// Execution backend for `falsim explore`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExecutionBackend {
     #[default]

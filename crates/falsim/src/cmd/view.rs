@@ -4,7 +4,9 @@
 
 use std::process::ExitCode;
 
-use anyhow::Result;
+use super::cluster;
+use anyhow::{Result, bail};
+use falsim_core::cluster::ClusterRun;
 use falsim_core::{Guest, Home, Run, image};
 use falsim_trace::Part;
 use falsim_trace::summary::{self, Recording};
@@ -48,25 +50,22 @@ pub(crate) fn ls(home: &Home, args: LsArgs) -> Result<ExitCode> {
         since,
         json,
     } = args;
-    // Every run and every unreadable one, in one list, newest first.
-    let listing = Run::list_all(home)?;
-    let mut rows: Vec<(list::Entry, list::Row)> = listing
-        .runs
+    let runs = ClusterRun::list(home)?;
+    let entries = runs
         .iter()
-        .map(|r| (list::Entry::of(r), list::Row::Run(r)))
-        .chain(
-            listing
-                .unreadable
-                .iter()
-                .map(|u| (list::Entry::unreadable(u), list::Row::Unreadable(u))),
-        )
-        .collect();
-    rows.sort_by_key(|(entry, _)| std::cmp::Reverse(entry.created));
-
-    // The runs the options pick, the newest `limit` of them.
-    let entries: Vec<list::Entry> = rows.iter().map(|(e, _)| e.clone()).collect();
+        .map(list::Entry::cluster)
+        .collect::<Result<Vec<_>>>()?;
     let among = match &forks_of {
-        Some(run) => Some(list::forks_of(&entries, &Run::find(home, run)?.manifest.id)),
+        Some(query) => {
+            let root = ClusterRun::find(home, query)?;
+            let family = entries
+                .iter()
+                .zip(&runs)
+                .filter(|(_, r)| r.dir == root.dir)
+                .map(|(e, _)| e.clone())
+                .collect::<Vec<_>>();
+            Some((root.dir, list::forks_of(&family, &root.manifest.id)))
+        }
         None => None,
     };
     let now = std::time::SystemTime::now()
@@ -76,19 +75,18 @@ pub(crate) fn ls(home: &Home, args: LsArgs) -> Result<ExitCode> {
     let filter = list::Filter {
         name,
         status,
-        among,
+        among: among.as_ref().map(|(_, ids)| ids.clone()),
         since: since.map(|s| list::since(&s, now)).transpose()?,
     };
-    let picked = rows
+    let picked = entries
         .iter()
-        .filter(|(entry, _)| filter.keeps(entry))
+        .zip(&runs)
+        .filter(|(entry, run)| {
+            filter.keeps(entry) && among.as_ref().is_none_or(|(dir, _)| *dir == run.dir)
+        })
         .take(limit.unwrap_or(usize::MAX));
-    for (entry, row) in picked {
-        if json {
-            println!("{}", list::json(entry, row));
-        } else {
-            println!("{}", list::line(row, color::stdout()));
-        }
+    for (entry, run) in picked {
+        list::print(entry, run, json, color::stdout())?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -98,17 +96,25 @@ pub(crate) fn ls(home: &Home, args: LsArgs) -> Result<ExitCode> {
 pub(crate) struct ShowArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
-    /// Print one JSON object on standard output, for programs: the
-    /// run's id, whether this falsim boots the guest the run booted, and
-    /// oldest first each command with the id of the run it makes, as
-    /// arguments after `falsim` and as a line for a shell.
+    /// Print the manifest as JSON. Command jobs also include the commands
+    /// that made the run and its parents, oldest first.
     #[arg(long)]
     pub(crate) json: bool,
 }
 
 pub(crate) fn show(home: &Home, args: ShowArgs) -> Result<ExitCode> {
     let ShowArgs { run, json } = args;
-    let run = Run::find(home, &run)?;
+    let recording = ClusterRun::find(home, &run)?;
+    if !recording.is_command() || recording.manifest.parent.is_some() {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&recording.manifest)?);
+        } else {
+            cluster::print_cluster_summary(home, &recording);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let run = recording.node_run("")?;
+    let home = &home.for_recording(&run.dir)?;
 
     // The run and the runs it was forked from, oldest first, as far
     // back as this home has them. Imported manifests can name each
@@ -144,7 +150,16 @@ pub(crate) fn show(home: &Home, args: ShowArgs) -> Result<ExitCode> {
                 .join(" ");
             Ok((m.id.clone(), args, line))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>();
+    let commands = match commands {
+        Ok(commands) => commands,
+        Err(reason) => {
+            // A recording can still be inspected even when today's CLI
+            // cannot express all the inputs of the original invocation.
+            eprintln!("{} {reason}", color::stderr().prefix());
+            Vec::new()
+        }
+    };
 
     // The guest is an input too, by its contents.
     let same_guest = Guest::from_env().ok().map(|guest| {
@@ -160,16 +175,11 @@ pub(crate) fn show(home: &Home, args: ShowArgs) -> Result<ExitCode> {
             .iter()
             .map(|(id, args, line)| serde_json::json!({ "id": id, "args": args, "line": line }))
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({
-                "id": run.manifest.id,
-                "recorded_by": run.manifest.recorded_by,
-                "same_guest": same_guest,
-                "parent_gone": gone,
-                "commands": commands,
-            })
-        );
+        let mut out = serde_json::to_value(&recording.manifest)?;
+        out["same_guest"] = serde_json::json!(same_guest);
+        out["parent_gone"] = serde_json::json!(gone);
+        out["commands"] = serde_json::json!(commands);
+        println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(ExitCode::SUCCESS);
     }
     println!("{}", show::summary(&run, color::stdout()));
@@ -199,14 +209,21 @@ pub(crate) fn show(home: &Home, args: ShowArgs) -> Result<ExitCode> {
 pub(crate) struct SummaryArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
+    /// Summarize just this node.
+    #[arg(long)]
+    pub(crate) node: Option<String>,
     /// Another run, to say where the two part and what each did there.
     #[arg(long, value_name = "RUN")]
     pub(crate) compare: Option<String>,
 }
 
 pub(crate) fn summary(home: &Home, args: SummaryArgs) -> Result<ExitCode> {
-    let SummaryArgs { run, compare } = args;
-    let run = Run::find(home, &run)?;
+    let SummaryArgs { run, node, compare } = args;
+    let (recording, node) = ClusterRun::find_node(home, &run, node.as_deref())?;
+    if node.is_none() && recording.manifest.nodes.len() != 1 && compare.is_none() {
+        return cluster::report_run(home, &recording, false);
+    }
+    let run = recording.node_run(node.unwrap_or_default())?;
     let other = compare.map(|other| Run::find(home, &other)).transpose()?;
 
     // The summary is plain text, the same bytes an export of the run
@@ -228,35 +245,98 @@ pub(crate) fn summary(home: &Home, args: SummaryArgs) -> Result<ExitCode> {
 pub(crate) struct LogArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
-    /// The step to print up to; by default the run's end.
-    pub(crate) step: Option<u64>,
+    /// A step number, or a node name. Use --node for numeric node names.
+    #[arg(value_name = "STEP_OR_NODE")]
+    pub(crate) target: Option<String>,
     /// Prefix each line with its step and pid.
     #[arg(long, short)]
     pub(crate) steps: bool,
-    /// Select a node inside a multi-node cluster run.
+    /// Node to read. Omit to print all nodes with prefixes.
     #[arg(long, value_name = "NAME")]
     pub(crate) node: Option<String>,
+    /// Stop at this step.
+    #[arg(long)]
+    pub(crate) step: Option<u64>,
+    /// Show the last N lines per node.
+    #[arg(long, value_name = "N")]
+    pub(crate) tail: Option<usize>,
+    /// Skip the first N lines per node.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub(crate) since: usize,
+    /// Print lines and the next line offset for each selected node.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
-pub(crate) fn log(home: &Home, args: LogArgs) -> Result<ExitCode> {
-    let LogArgs {
-        run,
-        step,
-        steps,
-        node,
-    } = args;
-    let run = crate::cmd::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
-
-    // Each line is printed as the trace file's records complete it, so
-    // the log of a run's first steps reads the run's first records, and
-    // no log is held in memory whole.
-    run.output_lines(step, &mut |line| {
-        if steps {
-            println!("{:>10} {:>5}  {}", line.step, line.pid, line.text);
-        } else {
-            println!("{}", line.text);
+pub(crate) fn log(home: &Home, mut args: LogArgs) -> Result<ExitCode> {
+    if let Some(target) = args.target.take() {
+        if let Ok(step) = target.parse() {
+            if args.step.replace(step).is_some() {
+                bail!("supply the step only once");
+            }
+        } else if args.node.replace(target).is_some() {
+            bail!("supply the node only once");
         }
-    })?;
+    }
+    let (recording, node) = ClusterRun::find_node(home, &args.run, args.node.as_deref())?;
+    let names = match node {
+        Some(name) => vec![name],
+        None => recording
+            .manifest
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect(),
+    };
+    let multi = names.len() > 1;
+    let mut out = serde_json::Map::new();
+    for name in names {
+        let run = recording.node_run(name)?;
+        let mut lines = std::collections::VecDeque::new();
+        let mut offset = 0;
+        let print = |line: &str| {
+            if multi {
+                println!("[{name}] {line}");
+            } else {
+                println!("{line}");
+            }
+        };
+        run.output_lines(args.step, &mut |line| {
+            offset += 1;
+            if offset <= args.since {
+                return;
+            }
+            let text = if args.steps {
+                format!("{:>10} {:>5}  {}", line.step, line.pid, line.text)
+            } else {
+                line.text.to_string()
+            };
+            if args.json || args.tail.is_some() {
+                lines.push_back(text);
+                if args.tail.is_some_and(|n| lines.len() > n) {
+                    lines.pop_front();
+                }
+            } else {
+                print(&text);
+            }
+        })?;
+        if args.json {
+            let mut item = serde_json::json!({"lines": lines, "next_offset": offset});
+            if !multi {
+                item["node"] = name.into();
+                println!("{}", serde_json::to_string_pretty(&item)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            out.insert(name.to_owned(), item);
+        } else {
+            for line in lines {
+                print(&line);
+            }
+        }
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -288,7 +368,7 @@ pub(crate) fn ps(home: &Home, args: PsArgs) -> Result<ExitCode> {
         json,
         node,
     } = args;
-    let run = crate::cmd::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
+    let run = cluster::resolve_run_or_node(home, &run, node.as_deref())?;
     let at = step.map(|s| run.check_step(s)).transpose()?;
     let trace = run.trace()?;
     let at = at.unwrap_or(trace.last_step());
@@ -332,7 +412,7 @@ pub(crate) fn events(home: &Home, args: EventsArgs) -> Result<ExitCode> {
         json,
         node,
     } = args;
-    let run = crate::cmd::cluster::resolve_run_or_node(home, &run, node.as_deref())?;
+    let run = cluster::resolve_run_or_node(home, &run, node.as_deref())?;
     let from = from.map(|s| run.check_step(s)).transpose()?;
     let to = to.map(|s| run.check_step(s)).transpose()?;
     let trace = run.trace()?;
@@ -356,6 +436,9 @@ pub(crate) fn events(home: &Home, args: EventsArgs) -> Result<ExitCode> {
 pub(crate) struct ReplayArgs {
     #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
     pub(crate) run: String,
+    /// Report the detailed trace comparison for this node while replaying the run.
+    #[arg(long)]
+    pub(crate) node: Option<String>,
     /// Start from the keyframe at or before this step instead of boot.
     #[arg(long, value_name = "STEP")]
     pub(crate) from: Option<u64>,
@@ -421,13 +504,21 @@ const NAMED_PLACES: usize = 4;
 pub(crate) fn replay(home: &Home, args: ReplayArgs) -> Result<ExitCode> {
     let ReplayArgs {
         run,
+        node,
         from,
         json,
         machine,
         bisect,
         tries,
     } = args;
-    let run = Run::find(home, &run)?;
+    let (recording, node) = ClusterRun::find_node(home, &run, node.as_deref())?;
+    if node.is_none() && recording.manifest.nodes.len() != 1 && (from.is_some() || bisect) {
+        bail!("--from and --bisect need a single node, use RUN:NODE");
+    }
+    if node.is_none() && !recording.is_command() && from.is_none() && !bisect {
+        return cluster::replay(home, recording, machine, json);
+    }
+    let run = recording.node_run(node.unwrap_or_default())?;
     let from = from.map(|s| run.check_step(s)).transpose()?;
     let started = std::time::Instant::now();
     let replayed = run.replay_machine(home, from, machine.into())?;
