@@ -46,6 +46,24 @@ class CheckChangedTests(unittest.TestCase):
         self.assertTrue(ui_change["web_ui"])
         self.assertFalse(ui_change["rust"])
 
+    def test_arm64_checks_follow_the_linux_filters(self) -> None:
+        filters = check_changed.parse_ci_path_filters()
+        vm = {"build-guest-arm64", "vm-tests-arm64"}
+        rust = vm | {"lint-and-test-arm64", "build-musl-arm64"}
+        for path, expected in [
+            ("crates/falsim-swcount/src/lib.rs", rust),
+            ("guest/linux/config-arm64", rust),
+            ("tools/ci/build-guest.sh", rust),
+            ("sdk/python/falsim/node.py", vm | {"python-sdk-arm64"}),
+            ("sdk/go/guest.go", vm),
+            ("ui/src/index.ts", {"web-ui-arm64"}),
+            ("README.md", set()),
+        ]:
+            with self.subTest(path=path):
+                matched = check_changed.evaluate_filters([path], filters)
+                _, jobs, _ = check_changed.plan_steps([path], "HEAD", matched)
+                self.assertEqual({job for job in jobs if job.endswith("-arm64")}, expected)
+
     def test_plan_steps_for_docs_only_skips_heavy_checks(self) -> None:
         filters = check_changed.parse_ci_path_filters()
         changed = ["docs/internals/surface-parity.md"]
