@@ -1,46 +1,16 @@
 ---
-import "@fontsource/ibm-plex-mono/latin-500.css";
-import "../style.css";
+import Site from "../layouts/Site.astro";
 import Hero from "../components/Hero.astro";
 import Resources from "../components/Resources.astro";
 import Guide from "../components/Guide.astro";
-import Mark from "../components/Mark.astro";
-import icon from "../../../assets/icon.svg?url";
-import { repo } from "../links";
 ---
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>falsim | Deterministic cluster simulation</title>
-    <meta name="description" content="Find bugs in distributed systems with deterministic cluster simulation. Test real Linux services under network partitions, clock drift and node crashes." />
-    <link rel="icon" href={icon} />
-    <link rel="canonical" href={Astro.site} />
-  </head>
-  <body id="top">
-    <header class="wrap">
-      <a class="brand" href="#top"><Mark />falsim</a>
-      <nav>
-        <a href={repo + "/tree/main/examples"} class="examples">Examples</a>
-        <a href={repo + "/blob/main/docs/index.md"}>Docs</a>
-        <a class="github" href={repo}>
-          <svg width="18" height="18" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 0a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.23c-3.34.72-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.74.08-.73.08-.73 1.2.08 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5.99.11-.78.42-1.3.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.53-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.52 11.52 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.48 5.92.43.38.81 1.11.81 2.24v3.3c0 .32.22.7.83.58A12 12 0 0 0 12 0Z" />
-          </svg>
-          GitHub <span aria-hidden="true">↗</span>
-        </a>
-      </nav>
-    </header>
-    <main>
-      <Hero />
-      <Guide />
-      <Resources />
-    </main>
-    <footer class="wrap">
-      <a class="brand" href="#top"><Mark />falsim</a>
-      <a href={repo + "/blob/main/LICENSE"}>License</a>
-      <a href={repo + "/releases"}>Releases ↗</a>
-    </footer>
-  </body>
-</html>
+<Site
+  title="falsim | Deterministic cluster simulation"
+  description="Find bugs in distributed systems with deterministic cluster simulation. Test real Linux services under network partitions, clock drift and node crashes."
+>
+  <main>
+    <Hero />
+    <Guide />
+    <Resources />
+  </main>
+</Site>

@@ -138,6 +138,7 @@ footer .brand {
   .actions a {
     gap: 6px;
   }
+  .agents,
   .examples,
   .github span {
     display: none;

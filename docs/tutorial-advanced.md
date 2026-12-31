@@ -129,7 +129,7 @@ with the frame's variables and the thread's frames below it; click a frame to
 see its line and variables instead. The panel follows the playhead, and each
 new step takes a few seconds since it forks the run.
 
-![The app's source panel at step 4785 of the failing run: worker at src/pool.c:77 with p->queue->completed++ marked and the values that can be blamed underlined, the worker's arguments and locals, and the frames worker, start_thread and clone3 below](../site/img/app-source.png)
+> The app's source panel at step 4785 of the failing run: worker at src/pool.c:77 with p->queue->completed++ marked and the values that can be blamed underlined, the worker's arguments and locals, and the frames worker, start_thread and clone3 below
 
 ## Find who wrote a value
 
@@ -249,7 +249,7 @@ with one lane per thread, or blame the write before this one. The popover moves
 by its top line. At the step where the run failed, the panel
 starts searching for the failing line's values before you click.
 
-![The app's source panel at step 4785 with the answer for p->queue: it became 0x0 at step 4780, written by the main thread in pool_shutdown at pool.c:125, p->queue = NULL, with the value before it, buttons to go to the write, show the reads and blame the earlier value, and where the other threads were](../site/img/app-blame.png)
+> The app's source panel at step 4785 with the answer for p->queue: it became 0x0 at step 4780, written by the main thread in pool_shutdown at pool.c:125, p->queue = NULL, with the value before it, buttons to go to the write, show the reads and blame the earlier value, and where the other threads were
 
 ## Find the step that decides it
 
@@ -317,7 +317,7 @@ fault on line 77 follows at step 4785.
 In the app, the deciding step is a dashed blue mark on the timeline, before
 the solid one where the runs' events first differ. Zoomed in around the crash:
 
-![The app zoomed in around the crash: a dashed blue mark at step 4773 on the timeline, a solid one at step 4782, where the events first differ, the crash after it, and the divergence card saying the two runs are identical until step 4773, where only this run gets a request to switch threads](../site/img/app-decides.png)
+> The app zoomed in around the crash: a dashed blue mark at step 4773 on the timeline, a solid one at step 4782, where the events first differ, the crash after it, and the divergence card saying the two runs are identical until step 4773, where only this run gets a request to switch threads
 
 ## See which thread held the CPU
 
@@ -360,7 +360,7 @@ timeline is darker where the switches are dense, which says where to look,
 and the Stop at menu offers the switches of the thread on the CPU at the
 playhead, so Next goes to where that thread took the CPU or lost it:
 
-![The app's Threads tab around the crash: a lane per thread of test_pool_shutdown, the failing run's above the passing run's, with the worker that crashes taking the CPU in another order after the deciding step](../site/img/app-threads.png)
+> The app's Threads tab around the crash: a lane per thread of test_pool_shutdown, the failing run's above the passing run's, with the worker that crashes taking the CPU in another order after the deciding step
 
 ## Watch both sides of the race
 
@@ -409,7 +409,7 @@ runs at full speed until one fires. `watch` and `awatch` work; x86 has no
 
 In the app, Attach gdb opens the same session under the timeline:
 
-![The app's gdb pane stopped at the watchpoint in pool_shutdown, with the old and new values of p->queue](../site/img/app-gdb-watch.png)
+> The app's gdb pane stopped at the watchpoint in pool_shutdown, with the old and new values of p->queue
 
 ## Run backwards to the write
 
@@ -486,7 +486,7 @@ The kernel's DWARF comes from `falsim.cachix.org` with Nix, and from the
 debug tarball next to `falsim` without. The app's build log shows the kernel's
 messages beside the program's with kernel console on:
 
-![The app's build log with the kernel console on, showing the segfault report under the test's output](../site/img/app-kernel.png)
+> The app's build log with the kernel console on, showing the segfault report under the test's output
 
 ## Use your own gdb
 
@@ -519,7 +519,7 @@ falsim: a shell at step 4785 of e1c5127e046044df; exit it to leave
 In the app, Open shell starts a shell at the playhead in the terminal pane,
 in the crashing process's working directory:
 
-![The app's shell pane at step 4785 of the failing run, in /build/mylib, after pwd and ls tests](../site/img/app-shell.png)
+> The app's shell pane at step 4785 of the failing run, in /build/mylib, after pwd and ls tests
 
 ## Give programs more CPUs
 
@@ -591,7 +591,7 @@ graph, computing warm and asleep blue. Clicking a frame moves the playhead
 to it; a sleep or a stretch of computing shows its source line, with the
 source panel and gdb a click away.
 
-![The app's Time tab on the four-CPU build of mylib: the elapsed time and the critical path, the path as a bar and as a flame graph of processes, and what would make it finish sooner](../site/img/app-time.png)
+> The app's Time tab on the four-CPU build of mylib: the elapsed time and the critical path, the path as a bar and as a flame graph of processes, and what would make it finish sooner
 
 ## Steer the perturbation
 
@@ -623,7 +623,7 @@ falsim: open it beside its parent in the desktop app: falsim open 749b1445405021
 The app's Runs tab, or the runs pill in its header, shows every run of the
 build, with forks under the run and step they branched from:
 
-![The app's Runs panel: check's schedules, and the forks of the failing run, failing and passing](../site/img/app-runs.png)
+> The app's Runs panel: check's schedules, and the forks of the failing run, failing and passing
 
 Fork from here forks the run at the playhead with the next schedule. Clicking
 a run opens it compared with the run it hangs under; right-clicking offers
@@ -704,14 +704,14 @@ first difference at event 1670: step 4782 on the left, step 4782 on the right
 In the app, any run compared with another shows where they part, on the
 timeline and in the divergence card:
 
-![The app at the step where the failing run leaves the passing one, with the divergence card naming the failing run's report of a job and the passing run's thread exit](../site/img/app-compare.png)
+> The app at the step where the failing run leaves the passing one, with the divergence card naming the failing run's report of a job and the passing run's thread exit
 
 The card's Compare side by side link opens the Compare tab: the last events
 both runs shared, then each run's next events side by side, with what differs
 in amber. The x key swaps to the other run at the matching step, and x again
 comes back:
 
-![The app's Compare tab: the writes both runs made before they part, then a worker's report of its job in the failing run beside the same worker's exit in the passing run, and the failing run's SIGSEGV a few events below, each run's text in full with what differs in amber](../site/img/app-compare-tab.png)
+> The app's Compare tab: the writes both runs made before they part, then a worker's report of its job in the failing run beside the same worker's exit in the passing run, and the failing run's SIGSEGV a few events below, each run's text in full with what differs in amber
 
 ## Script it
 
@@ -868,7 +868,7 @@ which runs the schedules from the playhead and fills a cell per schedule:
 grey for ended as this run did, blue for differently. Pick a cell to compare
 with or open its run:
 
-![The app after Check from here at step 4773 of the passing run: a card counting how the 16 schedules ended, a cell per schedule, the first picked with its run and Compare and Open](../site/img/app-check.png)
+> The app after Check from here at step 4773 of the passing run: a card counting how the 16 schedules ended, a cell per schedule, the first picked with its run and Compare and Open
 
 ## Hold a task off the CPU for longer
 
@@ -961,7 +961,7 @@ Builds of larger projects run to hundreds of thousands of steps. The app has
 keys to jump to a step, step between events of one kind, bookmark, search and
 zoom the timeline. The ? key lists them all:
 
-![The app's sheet of keys: moving the playhead, the timeline, looking around, and the app](../site/img/app-keys.png)
+> The app's sheet of keys: moving the playhead, the timeline, looking around, and the app
 
 ## Hand a failure to someone else
 

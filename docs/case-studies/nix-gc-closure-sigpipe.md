@@ -5,8 +5,6 @@ failed it on the first run; the host passed it 200 times. We reported it as
 [NixOS/nix#16546](https://github.com/NixOS/nix/issues/16546), and the fix
 below was merged as [NixOS/nix#16547](https://github.com/NixOS/nix/pull/16547).
 
-Scrub the recording in your browser: [open it in the viewer](https://github.com/semistrict/falsim/viewer/?url=examples/nix-gc-closure.fls).
-
 ## The test
 
 Lines 14 to 16 of
@@ -321,25 +319,6 @@ schedule   1: exited:0            94102 steps  a50a5ab6d992  run 103ff1af4ad550e
 ...
 0 of 64 other schedules ended differently
 same result under all 65 schedules
-```
-
-## The recording
-
-Both files are in the
-[case-studies release](https://github.com/semistrict/falsim/releases/tag/case-studies):
-
-- [nix-gc-closure-sigpipe.fls](https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe.fls)
-  (330.7 KB), the trace, for `falsim events`, `falsim log` and the app; the
-  [viewer](https://github.com/semistrict/falsim/viewer/?url=examples/nix-gc-closure.fls) opens it in a browser.
-- [nix-gc-closure-sigpipe-replayable.fls](https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.fls)
-  (612.2 MB), with the kernel, input image and keyframes, for `falsim replay`
-  and `falsim shell` on an AMD Zen 2 or later.
-
-```console
-$ falsim import https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe-replayable.fls
-$ falsim replay 8c158ae8
-$ falsim shell 8c158ae8 <step>
-$ falsim-app https://github.com/semistrict/falsim/releases/download/case-studies/nix-gc-closure-sigpipe.fls
 ```
 
 The run ids above come from the derivations in the

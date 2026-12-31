@@ -215,7 +215,7 @@ Open the failing `bank` run beside the passing one, at the assertion:
 $ falsim open 5e413e76 3402 --compare e708a22e
 ```
 
-![The app zoomed in around step 3402 of the failing bank run: a red mark above the track where always "balance-adds-up" failed, the test's span under the track in red, and the event card naming it](../site/img/app-assertion.png)
+> The app zoomed in around step 3402 of the failing bank run: a red mark above the track where always "balance-adds-up" failed, the test's span under the track in red, and the event card naming it
 
 The red mark above the track is the failed assertion; hover over it to see
 its message. The event card names it too, and Jump to failure goes to it.
@@ -229,7 +229,7 @@ each of 7 other seeds, as forks reseeded at the playhead. At the start of
 `hash-order`'s passing run it shows a row of cells per seed, blue where the
 test failed:
 
-![The app after Check from here with 8 seeds of 8 schedules at the start of hash-order's passing run: a card with a row of cells per seed, the seeds that made the test fail in blue](../site/img/app-seeds.png)
+> The app after Check from here with 8 seeds of 8 schedules at the start of hash-order's passing run: a card with a row of cells per seed, the seeds that made the test fail in blue
 
 ## What to read next
 

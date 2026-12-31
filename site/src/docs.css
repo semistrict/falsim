@@ -1,0 +1,336 @@
+/* The reader keeps the site's blue masthead and paper background. */
+.docs {
+  --blue: #2339dd;
+  --rule: #dcdcd3;
+  --muted: #51566a;
+  --type: "IBM Plex Sans", sans-serif;
+  background: var(--ink);
+  color: #141d39;
+  font: 400 18px/1.64 var(--type);
+  overflow-wrap: anywhere;
+}
+.reader {
+  display: grid;
+  grid-template-columns: 225px minmax(0, 740px) 188px;
+  justify-content: space-between;
+  column-gap: clamp(34px, 4.5vw, 86px);
+  max-width: 1450px;
+  margin: auto;
+  padding: 52px 5% 92px;
+}
+.docs [hidden] {
+  display: none;
+}
+.chapters,
+.outline {
+  position: sticky;
+  top: 32px;
+  align-self: start;
+  max-height: calc(100dvh - 64px);
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule) transparent;
+}
+.chapters {
+  padding-right: 12px;
+}
+.chapters summary {
+  display: none;
+}
+.docs .label {
+  color: var(--blue);
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+.filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  margin-bottom: 28px;
+  border: 1px solid #c1c2c0;
+  background: white;
+  color: var(--muted);
+}
+.filter:focus-within {
+  outline: 2px solid var(--blue);
+}
+.filter input {
+  min-width: 0;
+  flex: 1;
+  border: none;
+  background: none;
+  outline: none;
+  font: 500 14px var(--mono);
+}
+.filter kbd {
+  font: 500 12px var(--mono);
+  border: 1px solid var(--rule);
+  padding: 1px 5px;
+}
+.chapters section {
+  margin-bottom: 26px;
+}
+.chapters a,
+.outline a {
+  display: block;
+  font-size: 15px;
+  line-height: 1.32;
+  padding: 7px 10px;
+}
+.chapters a:hover,
+.outline a:hover {
+  color: var(--blue);
+}
+.chapters a[aria-current] {
+  background: var(--blue);
+  color: white;
+  font-weight: 600;
+}
+.chapters a[aria-current]::before {
+  content: "▶";
+  color: var(--accent);
+  margin-right: 9px;
+  font-size: 0.7em;
+}
+.outline a {
+  color: var(--muted);
+  border-left: 1px solid var(--rule);
+  font-size: 14px;
+  padding-left: 14px;
+}
+.outline a:hover {
+  border-color: var(--blue);
+}
+.source {
+  border-top: 1px solid var(--rule);
+  margin-top: 22px;
+  padding-top: 18px;
+}
+.source a {
+  border: 0;
+  color: var(--blue);
+  padding-left: 0;
+  font: 500 13px/1.4 var(--mono);
+}
+.crumb,
+.pager {
+  font: 500 13px/1.5 var(--mono);
+  color: var(--muted);
+}
+.crumb {
+  margin: 0 0 18px;
+}
+.crumb a,
+.pager a {
+  color: var(--blue);
+}
+.reading {
+  min-width: 0;
+}
+.docs article h1 {
+  font:
+    400 clamp(40px, 4.1vw, 65px)/1.06 "Archivo Black",
+    sans-serif;
+  color: var(--blue);
+  letter-spacing: -0.058em;
+  text-wrap: balance;
+  margin: 0 0 20px;
+}
+.docs article h2,
+.docs article h3,
+.docs article h4 {
+  margin: 1.7em 0 0.5em;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+  scroll-margin-top: 26px;
+}
+.docs article h2 {
+  font-size: clamp(28px, 2.3vw, 36px);
+}
+.docs article h3 {
+  font-size: 23px;
+}
+.docs article :target {
+  text-decoration: underline var(--accent) 5px;
+  text-underline-offset: 5px;
+}
+.docs article p {
+  margin-bottom: 1em;
+}
+.docs article h1 + p {
+  font-size: 1.13em;
+  line-height: 1.5;
+}
+.docs article a {
+  color: #2036cb;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+.docs article a:hover {
+  background: #e6ff95;
+}
+.docs article ul,
+.docs article ol {
+  padding-left: 1.35em;
+}
+.docs article li {
+  margin: 0.4em 0;
+}
+.docs article li::marker {
+  color: var(--blue);
+}
+.docs article code {
+  font: 500 0.85em/1.55 var(--mono);
+}
+.docs article :not(pre) > code {
+  background: #eeede4;
+  padding: 0.1em 0.25em;
+}
+.docs article pre {
+  background: #111b47;
+  color: #fbfbef;
+  padding: 20px;
+  font-size: 16px;
+  overflow: auto;
+  margin: 1.2em 0;
+  tab-size: 4;
+}
+.snippet {
+  position: relative;
+}
+.docs article .snippet pre {
+  padding-top: 44px;
+}
+.snippet button {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  cursor: pointer;
+  font: 500 12px var(--mono);
+  color: var(--accent);
+  background: none;
+  border: 1px solid #5e6989;
+  padding: 4px 9px;
+}
+.snippet button:hover {
+  border-color: var(--accent);
+}
+.docs article pre:has(.language-prompt) {
+  white-space: pre-wrap;
+  background: #1a30c2;
+}
+.docs article blockquote {
+  margin: 24px 0;
+  padding: 14px 20px;
+  border-left: 4px solid var(--blue);
+  color: var(--muted);
+  background: #efeee7;
+  font-size: 0.9em;
+}
+.docs article blockquote p:last-child {
+  margin: 0;
+}
+.docs article table {
+  display: block;
+  max-width: 100%;
+  overflow: auto;
+  border-collapse: collapse;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.docs article th,
+.docs article td {
+  border: 1px solid var(--rule);
+  padding: 10px;
+  text-align: left;
+  vertical-align: top;
+  min-width: 110px;
+}
+.docs article th {
+  background: #eeede4;
+}
+.docs article img {
+  max-width: 100%;
+}
+.docs article.overview h2 {
+  border-top: 2px solid var(--blue);
+  padding-top: 18px;
+  margin-top: 34px;
+}
+.docs article.overview ul {
+  list-style: none;
+  padding: 0;
+}
+.docs article.overview li {
+  margin: 12px 0;
+}
+.docs article.overview a {
+  font-weight: 600;
+}
+.pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  border-top: 1px solid var(--rule);
+  padding-top: 26px;
+  margin-top: 52px;
+}
+.pager .next {
+  text-align: right;
+  margin-left: auto;
+}
+@media (max-width: 1120px) {
+  .reader {
+    grid-template-columns: 210px minmax(0, 1fr);
+  }
+  .outline {
+    grid-column: 2;
+    position: static;
+    max-height: none;
+  }
+  .outline > :not(.source) {
+    display: none;
+  }
+  .source {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+@media (max-width: 800px) {
+  .reader {
+    display: block;
+    padding: 0 5.5% 54px;
+  }
+  .docs {
+    font-size: 17px;
+  }
+  .chapters {
+    position: static;
+    max-height: none;
+    margin-bottom: 28px;
+    border-bottom: 1px solid var(--rule);
+    padding: 0;
+  }
+  .chapters summary {
+    display: list-item;
+    cursor: pointer;
+    color: var(--blue);
+    padding: 15px 0;
+    font: 500 14px var(--mono);
+  }
+  .sidebar {
+    max-height: 55dvh;
+    overflow: auto;
+  }
+  .docs article h1 {
+    font-size: clamp(32px, 8.8vw, 48px);
+  }
+  .docs article pre {
+    padding-inline: 14px;
+    font-size: 15px;
+  }
+}

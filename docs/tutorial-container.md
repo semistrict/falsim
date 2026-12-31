@@ -14,22 +14,10 @@ Every transcript below is real output from `falsim` on a 16 core AMD laptop.
 
 ## Install
 
-You need x86_64 Linux with KVM, Docker or Podman, and gdb.
-
-```console
-$ curl -fsSL https://github.com/semistrict/falsim/install | FALSIM_WITH_DEBUG=1 sh
-$ ls -l /dev/kvm
-crw-rw-rw- 1 root kvm 10, 232 Oct  1 20:17 /dev/kvm
-```
-
-The script unpacks the latest
-[release](https://github.com/semistrict/falsim/releases) under
-`~/.local/share/falsim`, links `falsim` and `falsim-app` into `~/.local/bin`,
-and with `FALSIM_WITH_DEBUG=1` adds the VM kernel's debug symbols for `falsim
-gdb`. The command is static and brings the VM's kernel, so the host needs
-nothing else. If `/dev/kvm` is not yours to use, add yourself to the `kvm`
-group. On AMD, run `sudo falsim pmu enable` once after each boot;
-[Counter time](pmu.md) says why.
+This walkthrough uses x86_64 Linux with KVM, Docker or Podman, and gdb.
+Follow the [installation guide](installation.md) to put `falsim` on your path.
+Run `falsim doctor` to check the host. On AMD, see [Counter time](pmu.md)
+for the branch counter setup.
 
 ## The flaky test
 

@@ -10,9 +10,13 @@
   "dependencies": {
     "@fontsource/archivo-black": "^5.2.0",
     "@fontsource/ibm-plex-mono": "^5.2.0",
-    "astro": "^7.5.6"
+    "@fontsource/ibm-plex-sans": "^6.0.2",
+    "astro": "^7.5.6",
+    "github-slugger": "^2.0.0",
+    "markdown-it": "^15.3.0"
   },
   "devDependencies": {
+    "@types/markdown-it": "^14.2.0",
     "cf": "1.4.0"
   }
 }

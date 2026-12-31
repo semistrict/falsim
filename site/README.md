@@ -8,10 +8,20 @@ run `pnpm install --frozen-lockfile` and `pnpm --filter falsim-site dev`.
 Run `pnpm --filter falsim-site build` to generate the static site in
 `site/dist/`. Use `pnpm --filter falsim-site preview` to serve it locally.
 
+## Documentation
+
+Edit the Markdown in [docs](../docs/) or the [SDK guide](../sdk/README.md).
+Add each new guide to [the index](../docs/index.md). Its level-two headings
+define the sidebar groups. Start each list item with a link to the guide.
+The build checks navigation coverage, relative guide links and heading IDs.
+
+Each guide has an HTML page under `/docs/` and a Markdown version for agents.
+The site lists the Markdown URLs in `/llms.txt`.
+
 ## Cloudflare
 
 The [Deploy site workflow](../.github/workflows/site.yml) publishes
-`falsim.semistrict.com` when a push to `main` changes the site, its icon,
+`falsim.semistrict.com` when a push to `main` changes the site, docs, SDK guide, icon,
 the workspace manifests, the lockfile or the workflow. To redeploy, run
 **Deploy site** from GitHub Actions with `main` selected.
 
