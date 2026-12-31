@@ -158,65 +158,92 @@ impl Suite {
             temp.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let dir = temp.prefix("falsim-explore-").tempdir()?;
-        let repro = dir.path().join("repro.json");
-        let report_path = dir.path().join("report.json");
-        let report = if remote {
-            hotbed::search(spec, options, dir.path()).await?
+        let result = if remote {
+            hotbed::search(spec, options, dir.path()).await
         } else {
-            let Value::Object(fields) = options else {
-                anyhow::bail!("missing search options")
-            };
-            spec.as_object_mut()
-                .context("missing workload")?
-                .extend(fields);
-            spec["repro_out"] = json!(repro);
-            spec["report_out"] = json!(report_path);
-            let server = server.context("missing local server")?;
-            let report = server
-                .json(
-                    "Explore",
-                    ExploreRequest {
-                        params_json: serde_json::to_string(&spec)?,
-                    },
-                )
-                .await?;
-            if let Some(id) = report["recorded_run_id"].as_str() {
-                match server.logs("falsim-test", id).await {
-                    Ok(lines) => eprintln!("falsim-test ({id})\n{lines}"),
-                    Err(e) => eprintln!("reading driver logs for {id}: {e:#}"),
-                }
-            }
-            report
+            local_search(
+                server.context("missing local server")?,
+                spec,
+                options,
+                dir.path(),
+            )
+            .await
         };
-        if let Err(error) = check_report(&report, name, seed) {
-            let _ = dir.keep();
-            eprintln!("Falsim report: {}", report_path.display());
-            if repro.exists() {
-                let cmd = if remote {
-                    format!(
-                        "hotbed falsim replay-repro --arch {} --spec",
-                        hotbed::arch()?
-                    )
-                } else {
-                    "\"${FALSIM_BIN:-falsim}\" replay-repro".to_owned()
-                };
-                let path = repro.display().to_string().replace('\'', "'\\''");
-                eprintln!("{cmd} '{path}'");
-            }
-            return Err(error);
-        }
-        Ok(())
+        finish_search(
+            dir,
+            remote,
+            result.and_then(|report| check_report(&report, name, seed)),
+        )
     }
+}
+
+async fn local_search(
+    server: &mut Server,
+    mut spec: Value,
+    options: Value,
+    dir: &std::path::Path,
+) -> Result<Value> {
+    let Value::Object(fields) = options else {
+        anyhow::bail!("missing search options")
+    };
+    spec.as_object_mut()
+        .context("missing workload")?
+        .extend(fields);
+    spec["repro_out"] = json!(dir.join("repro.json"));
+    spec["report_out"] = json!(dir.join("report.json"));
+
+    let report = server
+        .json(
+            "Explore",
+            ExploreRequest {
+                params_json: serde_json::to_string(&spec)?,
+            },
+        )
+        .await?;
+    if let Some(id) = report["recorded_run_id"].as_str() {
+        match server.logs("falsim-test", id).await {
+            Ok(lines) => eprintln!("falsim-test ({id})\n{lines}"),
+            Err(e) => eprintln!("reading driver logs for {id}: {e:#}"),
+        }
+    }
+    Ok(report)
+}
+
+// The engine can export a lineage before recording or returning the report fails.
+fn finish_search(dir: tempfile::TempDir, remote: bool, result: Result<()>) -> Result<()> {
+    let repro = dir.path().join("repro.json");
+    let report = dir.path().join("report.json");
+    if result.is_err() && (report.is_file() || repro.is_file()) {
+        let _ = dir.keep();
+        if report.is_file() {
+            eprintln!("Falsim report: {}", report.display());
+        }
+        if repro.is_file() {
+            let cmd = if remote {
+                format!(
+                    "hotbed falsim replay-repro --arch {} --spec",
+                    hotbed::arch()?
+                )
+            } else {
+                "\"${FALSIM_BIN:-falsim}\" replay-repro".to_owned()
+            };
+            let path = repro.display().to_string().replace('\'', "'\\''");
+            eprintln!("{cmd} '{path}'");
+        }
+    }
+    result
 }
 
 fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
     let total = report["total_branches"]
         .as_u64()
         .context("missing branch count")?;
-    // A maximum of one per branch lets us detect a guest filter matching zero cases.
-    let completed = report["max_probes_sum"]["falsim-rust-completed"]
-        .as_u64()
-        .unwrap_or(0);
+    let marker = crate::driver::completion_site(name);
+    let outcomes = report["outcomes"].as_array().map_or(&[][..], Vec::as_slice);
+    let completed = outcomes
+        .iter()
+        .filter(|branch| branch["max_probes"][&marker] == 1)
+        .count() as u64;
     eprintln!(
         "{name}: guided seed={seed} branches={total} completed={completed} features={} corpus={}",
         report["features"], report["corpus_size"]
@@ -224,14 +251,15 @@ fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
     ensure!(report["mode"] == "guided", "expected guided exploration");
     ensure!(
         report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0,
-        "guided verdict={} first_failure={} unmet_properties={}",
+        "guided verdict={} first_failure={} first_error={} unmet_properties={}",
         report["verdict"],
         report["first_failure"],
+        report["first_error"],
         report["unmet_properties"]
     );
     ensure!(total > 0, "no branches completed within the search budget");
     ensure!(
-        completed == total,
+        completed == total && outcomes.len() as u64 == total,
         "guest did not complete {name} in every branch. Check the guest binary and filter"
     );
     Ok(())
@@ -249,12 +277,35 @@ mod tests {
         report["total_branches"] = json!(2);
         report["passed"] = json!(2);
         assert!(check(&report).is_err());
-        report["max_probes_sum"] = json!({"falsim-rust-completed":1});
+        let marker = crate::driver::completion_site("case");
+        report["outcomes"] = json!([{"max_probes":{"falsim-rust-completed":1}},{}]);
         assert!(check(&report).is_err());
-        report["max_probes_sum"]["falsim-rust-completed"] = json!(2);
+        report["outcomes"][0]["max_probes"][&marker] = json!(2);
+        assert!(check(&report).is_err());
+        report["outcomes"][0]["max_probes"][&marker] = json!(1);
+        report["outcomes"][1] = report["outcomes"][0].clone();
         check(&report).unwrap();
+        assert!(check_report(&report, "other", 0).is_err());
         report["verdict"] = json!("error");
-        assert!(check(&report).is_err());
+        report["first_error"] = json!({"seed":73,"error":"worker stopped"});
+        let error = check(&report).unwrap_err().to_string();
+        assert!(error.contains("worker stopped") && error.contains("73"));
+    }
+
+    #[test]
+    fn late_errors_retain_only_attempts_with_exports() {
+        let parent = tempfile::tempdir().unwrap();
+        for export in [None, Some("repro.json"), Some("report.json")] {
+            let dir = tempfile::tempdir_in(parent.path()).unwrap();
+            let path = dir.path().to_owned();
+            if let Some(file) = export {
+                std::fs::write(path.join(file), b"{}").unwrap();
+            }
+            let error =
+                finish_search(dir, false, Err(anyhow::anyhow!("record failed"))).unwrap_err();
+            assert_eq!(error.to_string(), "record failed");
+            assert_eq!(path.exists(), export.is_some());
+        }
     }
 
     #[test]

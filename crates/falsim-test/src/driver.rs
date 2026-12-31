@@ -13,6 +13,10 @@ const DRIVER: &str = "falsim-test";
 const CASE: &str = "FALSIM_RUST_TEST";
 const PROGRAM: &str = "/opt/falsim-test";
 
+pub(super) fn completion_site(name: &str) -> String {
+    format!("__falsim_test/{DRIVER}/{name}/completed")
+}
+
 fn completion(name: &str) -> Value {
     json!({"falsim_rust_test_passed": name})
 }
@@ -27,10 +31,18 @@ pub fn __run<T: Termination>(
 ) -> ExitCode {
     if let Ok(expected) = std::env::var(CASE) {
         assert_eq!(expected, name, "wrong Falsim guest test");
+        // The guest runs one exact case. Claim its site and name storage before
+        // application probes can exhaust either coverage table.
+        let marker = std::env::var_os("FALSIM_RUST_EXPLORE").map(|_| {
+            static SITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let site = falsim_sdk::cov::Site::new_max(SITE.get_or_init(|| completion_site(name)));
+            site.probe_max(0);
+            site
+        });
         let code = guest_test(name, body);
         if code == ExitCode::SUCCESS {
-            if std::env::var_os("FALSIM_RUST_EXPLORE").is_some() {
-                falsim_sdk::probe_max!("falsim-rust-completed", 1);
+            if let Some(site) = marker {
+                site.probe_max(1);
             } else {
                 sim::report(completion(name)).expect("reporting test completion");
             }

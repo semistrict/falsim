@@ -571,6 +571,26 @@ impl Command {
 const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const TERM_EXIT: i32 = 128 + libc::SIGTERM;
 
+// Older Hotbed workers still insert "cluster" in these two command lines.
+// Only normalize the worker prefixes so guest arguments remain untouched.
+fn worker_args(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    match args.as_slice() {
+        [_, progress, json, cluster, explore, ..]
+            if progress == "--progress"
+                && json == "json"
+                && cluster == "cluster"
+                && explore == "explore" =>
+        {
+            args.remove(3);
+        }
+        [_, cluster, replay, ..] if cluster == "cluster" && replay == "replay-repro" => {
+            args.remove(1);
+        }
+        _ => {}
+    }
+    args
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     match desktop::dispatch() {
@@ -593,7 +613,9 @@ fn main() -> ExitCode {
     open_files::raise_limit();
     // Clap draws help and errors while it parses, in the color asked for.
     let asked = color::asked(std::env::args_os());
-    let matches = Cli::command().color(asked.clap()).get_matches();
+    let matches = Cli::command()
+        .color(asked.clap())
+        .get_matches_from(worker_args(std::env::args_os().collect()));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // A client may disconnect while gRPC writes its final HTTP/2 GOAWAY.
     // Keep Rust's ignored SIGPIPE for the server so this only closes that
@@ -969,6 +991,18 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn hotbed_worker_prefixes_parse_without_rewriting_guest_arguments() {
+        let args = |line: &str| worker_args(line.split_whitespace().map(Into::into).collect());
+        for line in [
+            "falsim --progress json cluster explore spec.json --report-out report.json --warm-ms 0 --mode guided --branches 2 --record-failure --repro-out repro.json",
+            "falsim cluster replay-repro repro.json --json",
+        ] {
+            Cli::try_parse_from(args(line)).unwrap();
+        }
+        assert_eq!(args("falsim run -- cluster replay-repro").len(), 5);
     }
 
     #[test]

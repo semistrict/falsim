@@ -490,7 +490,10 @@ in the same environment. Keep local binaries, libraries and guest images
 unchanged. A seed alone cannot describe a guided lineage. Each attempt
 uses a separate temporary directory. Successful attempts clean it up.
 A passing result requires at least one branch and a completion marker
-from the guest in every branch.
+from the selected guest case in every branch. The driver reserves its
+`__falsim_test/` probe before running the body. Keep application probes
+outside that namespace. If recording fails after export, the runner
+keeps the reproducer and prints the original error.
 
 Use ordinary tests for explicit guest forks, branch lists, snapshot cache
 keys, fixed schedules and replay of every leaf. Guided tests reject
@@ -513,9 +516,16 @@ driver and runs `hotbed falsim explore` on bare metal of the host's
 architecture. Inline and JSON topologies need no local Falsim server.
 Compose conversion uses the local CLI. Keep the same project selected
 for `hotbed falsim replay-repro`. Hotbed retains snapshots and run
-artifacts. Use whole seconds for both wall budgets. Services can use
+artifacts. The wrapper prints the run ID on submission and requests
+cancellation if it loses contact. If the harness is killed, the worker
+timeout still applies. It defaults to the longer of one hour or the
+search budget plus ten minutes. Set `FALSIM_HOTBED_TIMEOUT=15m` to override
+it or use `hotbed falsim cancel <id>` to stop a run. The wrapper checks
+download sizes and JSON before printing replay instructions.
+
+Use whole seconds for both wall budgets. Services can use
 immutable `cladefs-snap://fsnap-...` roots. Host mounts, local disk images,
-build contexts, local OCI archives, packages and local corpora are
+build contexts, local OCI archives, Docker daemon references, packages and local corpora are
 unsupported. A remote error fails the test.
 
 ### Cluster tests and replay

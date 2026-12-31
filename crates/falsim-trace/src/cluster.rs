@@ -12,6 +12,21 @@ use crate::machine::{ClockSource, CpuModel};
 use crate::manifest::{RunId, Spec};
 use crate::verdict::Verdict;
 
+/// All local (non-registry) OCI source prefixes.
+pub const LOCAL_OCI_PREFIXES: &[&str] = &[
+    "oci-archive:",
+    "docker-archive:",
+    "oci-dir:",
+    "docker-daemon:",
+];
+
+/// Returns true if `raw` begins with any local OCI source prefix
+/// (`oci-archive:`, `docker-archive:`, `oci-dir:`, or `docker-daemon:`).
+pub fn is_local_oci_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    LOCAL_OCI_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
 /// The manifest file inside a cluster run directory (`clusters/<id>/cluster.json`).
 pub const CLUSTER_MANIFEST: &str = "cluster.json";
 

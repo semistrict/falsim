@@ -1,5 +1,6 @@
 //! Pin the driver to a Hotbed rootfs snapshot before submitting a bare-metal search.
 use std::path::{Component, Path};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -30,13 +31,10 @@ fn validate(spec: &ClusterSpecFile) -> Result<()> {
                 && node.root.as_ref().is_none_or(|p| p
                     .to_str()
                     .is_some_and(|s| s.starts_with("cladefs-snap://fsnap-")))
-                && node.image.as_ref().is_none_or(|s| ![
-                    "oci-archive:",
-                    "docker-archive:",
-                    "oci-dir:"
-                ]
-                .iter()
-                .any(|prefix| s.trim().starts_with(prefix))),
+                && !node
+                    .image
+                    .as_deref()
+                    .is_some_and(crate::spec::is_local_oci_ref),
             "Hotbed requires a self-contained service or immutable snapshot for {}",
             node.name
         );
@@ -106,13 +104,17 @@ pub(super) async fn search(spec: Value, options: Value, dir: &Path) -> Result<Va
     spec.nodes.push(driver);
     fs::remove_dir_all(root).await?;
     let spec_path = dir.join("spec.json");
-    let report = dir.join("report.json");
+    // Bound the worker even if the harness is killed before it can cancel.
+    let timeout = std::env::var_os("FALSIM_HOTBED_TIMEOUT").unwrap_or_else(|| {
+        let seconds = options["time_budget_ms"].as_u64().unwrap_or(0) / 1000;
+        format!("{}s", (seconds + 600).max(3600)).into()
+    });
     fs::write(&spec_path, serde_json::to_vec(&spec)?).await?;
     let output = Command::new("hotbed")
         .args([
             "falsim",
             "explore",
-            "--wait",
+            "--no-wait",
             "--jq",
             ".id",
             "--project",
@@ -124,33 +126,133 @@ pub(super) async fn search(spec: Value, options: Value, dir: &Path) -> Result<Va
             "--spec",
         ])
         .arg(spec_path)
-        .arg("--report-out")
-        .arg(&report)
+        .arg("--timeout")
+        .arg(timeout)
+        // Request the artifact at submission. Detached runs download separately.
         .arg("--repro-out")
-        .arg(dir.join("repro.json"))
+        .arg(dir.join("repro.part"))
         .kill_on_drop(true)
         .output()
         .await
-        .context("running hotbed falsim explore")?;
-    // Hotbed also exits nonzero for a completed search with a failing guest.
-    if output.status.success() {
-        eprintln!(
-            "Hotbed run {}",
-            String::from_utf8_lossy(&output.stdout).trim()
-        );
-    } else {
-        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-    }
-    let bytes = fs::read(report)
-        .await
-        .with_context(|| format!("missing Hotbed report ({})", output.status))?;
-    let result: Value = serde_json::from_slice(&bytes).context("invalid Hotbed report")?;
+        .context("submitting Hotbed exploration")?;
     ensure!(
-        output.status.success() || result["verdict"] == "failed" || result["verdict"] == "error",
-        "Hotbed exploration failed ({})",
-        output.status
+        output.status.success(),
+        "Hotbed submission failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    Ok(result)
+    let id = std::str::from_utf8(&output.stdout)?.trim();
+    ensure!(id.starts_with("fsim-"), "missing Hotbed run ID");
+    eprintln!("Hotbed run {id}");
+    let status = wait_for_run(id)
+        .await
+        .with_context(|| format!("waiting for Hotbed run {id}"))?;
+    let artifacts = status["artifacts"]
+        .as_array()
+        .context("missing Hotbed artifacts")?;
+    let size = |name: &str| -> Result<Option<u64>> {
+        artifacts
+            .iter()
+            .find(|a| a["name"] == name)
+            .map(|a| {
+                a["sizeBytes"]
+                    .as_str()
+                    .context("missing Hotbed artifact size")?
+                    .parse()
+                    .context("invalid Hotbed artifact size")
+            })
+            .transpose()
+    };
+    let report = if let Some(len) = size("report.json")? {
+        Some(download(id, dir, "report.json", len).await?)
+    } else {
+        None
+    };
+    if let Some(len) = size("repro.json")? {
+        download(id, dir, "repro.json", len).await?;
+    }
+    ensure!(
+        status["state"] == "completed",
+        "Hotbed run {id} ended with {}: {}",
+        status["state"],
+        status["error"]
+    );
+    report.with_context(|| format!("missing Hotbed report for {id}"))
+}
+
+// Only an active run needs cancellation. A status transport error or a
+// cancelled future drops this guard before observing a terminal state.
+struct ActiveRun<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for ActiveRun<F> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel();
+        }
+    }
+}
+
+async fn wait_for_run(id: &str) -> Result<Value> {
+    let mut active = ActiveRun(Some(|| {
+        let result = std::process::Command::new("hotbed")
+            .args(["falsim", "cancel", id])
+            .output();
+        if !result.is_ok_and(|output| output.status.success()) {
+            eprintln!("Could not cancel Hotbed run. Retry with hotbed falsim cancel {id}");
+        }
+    }));
+    loop {
+        let output = Command::new("hotbed")
+            .args([
+                "falsim",
+                "status",
+                id,
+                "--jq",
+                "{state,error,artifacts:[.artifacts[]?|{name,sizeBytes}]}",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "Hotbed status failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: Value = serde_json::from_slice(&output.stdout)?;
+        match status["state"].as_str().context("missing Hotbed state")? {
+            "completed" | "failed" | "cancelled" => {
+                active.0.take();
+                return Ok(status);
+            }
+            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+}
+
+async fn download(id: &str, dir: &Path, name: &str, len: u64) -> Result<Value> {
+    let dest = dir.join(name);
+    let staged = dest.with_extension("part");
+    let output = Command::new("hotbed")
+        .args(["falsim", "download", id, name, "--out"])
+        .arg(&staged)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "Hotbed download {id}/{name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    publish(&staged, &dest, len)
+        .await
+        .with_context(|| format!("validating Hotbed download {id}/{name}"))
+}
+
+async fn publish(staged: &Path, dest: &Path, len: u64) -> Result<Value> {
+    let bytes = fs::read(staged).await?;
+    ensure!(bytes.len() as u64 == len, "Hotbed artifact size mismatch");
+    let value = serde_json::from_slice(&bytes).context("invalid Hotbed artifact")?;
+    fs::rename(staged, dest).await?;
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -159,11 +261,42 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_abandoned_runs_are_cancelled() {
+        let count = std::cell::Cell::new(0);
+        let cancel = || count.set(count.get() + 1);
+        let mut complete = ActiveRun(Some(cancel));
+        complete.0.take();
+        drop(complete);
+        assert_eq!(count.get(), 0);
+        drop(ActiveRun(Some(cancel)));
+        assert_eq!(count.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_downloads_never_become_reproducers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staged = dir.path().join("repro.part");
+        let dest = dir.path().join("repro.json");
+        for bad in ["{", "{}trailing", ""] {
+            fs::write(&staged, bad).await?;
+            assert!(publish(&staged, &dest, bad.len() as u64).await.is_err());
+            assert!(!dest.exists());
+        }
+        fs::write(&staged, "{}").await?;
+        assert!(publish(&staged, &dest, 3).await.is_err());
+        assert!(!dest.exists());
+        publish(&staged, &dest, 2).await?;
+        assert!(!staged.exists() && dest.is_file());
+        Ok(())
+    }
+
+    #[test]
     fn reject_host_inputs_before_upload() {
         for field in [
             json!({"root":"/tmp/root"}),
             json!({"mounts":[{"source":".","target":"/app","read_only":true}]}),
             json!({"image":"oci-dir:local"}),
+            json!({"image":"docker-daemon:local"}),
             json!({"disk_image":"host.ext4"}),
         ] {
             let mut node = field;

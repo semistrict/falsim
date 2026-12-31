@@ -11,6 +11,16 @@ fn deposits() {
     assert_eq!(deposits.iter().sum::<u32>(), 42);
 }
 
+#[falsim_test::test(Suite::default().explore(Explore::new(2)))]
+#[ignore = "requires Falsim guest images and virtualization"]
+fn full_probe_table() {
+    sdk::probe_max!("falsim-rust-completed", 42);
+    for i in 0..1100 {
+        let site = format!("site-{i}").leak();
+        sdk::cov::Site::new(site, sdk::cov::KIND_PROBE).probe();
+    }
+}
+
 mod nested {
     use super::*;
 
@@ -73,9 +83,15 @@ fn selected_failure_exports_a_replayable_lineage() -> falsim_test::Result<()> {
         report["minimized_failure"]["outcome"]["lineage"]
     );
     if stderr.contains("hotbed falsim replay-repro") {
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "amd64",
+            other => panic!("unsupported architecture {other}"),
+        };
+        assert!(stderr.contains(&format!("hotbed falsim replay-repro --arch {arch} --spec")));
         let output = temp.path().join("replay.json");
         let status = Command::new("hotbed")
-            .args(["falsim", "replay-repro", "--spec"])
+            .args(["falsim", "replay-repro", "--arch", arch, "--spec"])
             .arg(repro)
             .arg("--report-out")
             .arg(&output)
