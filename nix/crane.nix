@@ -59,6 +59,9 @@ rec {
         ../sdk/c
         ../sdk/rust/Cargo.toml
         ../sdk/rust/src
+        ../sdk/rust-ebpf/Cargo.toml
+        ../sdk/rust-ebpf/Cargo.lock
+        ../sdk/rust-ebpf/src
       ];
     };
     cargoBuildExtraArgs = "-p falsim";

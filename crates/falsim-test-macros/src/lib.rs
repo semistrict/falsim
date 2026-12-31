@@ -58,3 +58,28 @@ pub fn test(args: TokenStream, input: TokenStream) -> TokenStream {
     }
     .into()
 }
+
+mod inline;
+
+/// Compile a self-contained inline module for the guest kernel. The host sees
+/// a function of the same name returning an `EbpfSpec` for `Suite::node_ebpf`.
+#[proc_macro_attribute]
+pub fn ebpf(args: TokenStream, input: TokenStream) -> TokenStream {
+    parse_macro_input!(args as syn::parse::Nothing);
+    let module = parse_macro_input!(input as syn::ItemMod);
+    let vis = &module.vis;
+    let name = &module.ident;
+    let bytes = match inline::compile(&module) {
+        Ok(bytes) => syn::LitByteStr::new(&bytes, name.span()),
+        Err(e) => return syn::Error::new(name.span(), e).into_compile_error().into(),
+    };
+    quote! {
+        #vis fn #name() -> ::falsim_test::ebpf::EbpfSpec {
+            ::falsim_test::ebpf::EbpfSpec::Object {
+                name: Some(stringify!(#name).into()),
+                bytes: #bytes.to_vec(),
+            }
+        }
+    }
+    .into()
+}

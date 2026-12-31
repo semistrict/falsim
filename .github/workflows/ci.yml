@@ -46,6 +46,7 @@ jobs:
               - 'proto/**'
               - 'sdk/c/**'
               - 'sdk/rust/**'
+              - 'sdk/rust-ebpf/**'
               - 'sdk/sh/**'
               - 'nix/kernel.nix'
               - 'nix/guest.nix'

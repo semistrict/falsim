@@ -1,7 +1,7 @@
 # Checking direct I/O with Rust eBPF and Tokio
 
-The [Tokio tests](tests/direct_io.rs) attach two [Aya hooks](hook/src/main.rs)
-to a Falsim guest kernel. They reuse the TypeScript example's
+The [Tokio tests and both Aya hooks](tests/direct_io.rs) live in the same
+Rust file. They reuse the TypeScript example's
 [Compose service](../ebpf-direct-io/compose.yaml) and read-only mounts for
 the [Python worker](../ebpf-direct-io/guest/storage.py) and guest SDK.
 The worker writes five page-aligned 4 KiB blocks to an ext4 disk.
@@ -26,31 +26,37 @@ BTF and Falsim eBPF support. For local builds set `FALSIM_BIN`,
 `python:3.12-alpine` on first use.
 
 Install [bpf-linker 0.13.0](https://github.com/aya-rs/bpf-linker/releases/tag/v0.13.0)
-on `PATH` and use a Rust nightly with the matching LLVM version. Run these
-commands from this directory. Only the hook needs nightly.
+on `PATH` and install the kernel toolchain once.
 
 ```sh
 rustup toolchain install nightly-2026-10-12 --profile minimal --component rust-src
-cargo +nightly-2026-10-12 build --locked --release -Z build-std=core \
-  --target bpfel-unknown-none --manifest-path hook/Cargo.toml --target-dir hook/target
+```
+
+From this directory, run either command on your usual host toolchain.
+
+```sh
 cargo nextest run --locked
 cargo test --locked
 ```
 
-Rebuild the hook after changing its source. Set `FALSIM_EBPF_OBJECT` to
-use a different compiled ELF. The tests read it asynchronously and pass
-the bytes as `EbpfSpec::Object`. Falsim records the object and stages it
-in the boot initramfs so the guest can attach the hooks before starting
-the worker. The worker and SDK stay on directory mounts. No custom initrd
-build is needed.
+## How the hooks reach the guest
+
+`#[falsim_test::ebpf]` compiles the inline `guard` module for the BPF
+target during the test build. The generated `guard()` function returns a
+program ready for `.node_ebpf("storage", guard())`. Edit the hooks and
+rerun the tests. Cargo handles the kernel build and the test executable
+contains the compiled program.
+
+Falsim records the program and stages it in the boot initramfs to attach
+the hooks before starting the worker. The worker and SDK stay on directory
+mounts. Replay uses the recorded program.
 
 ## Writing another hook
 
-Use [falsim-ebpf](../../sdk/rust-ebpf/src/lib.rs) with `aya-ebpf` in a
-separate `no_std` binary. Use C string literals for probe names, assertion
-IDs and messages. The guest loader supports `fentry/`, `fexit/` and `raw_tp/`
-sections, global data and kernel function calls. Keep helpers inline.
-With `llvm-readelf -r hook/target/bpfel-unknown-none/release/direct-io-hook`,
-check that call relocations reference kernel functions. Calls to local
-subprograms such as `memset` are unsupported. The example uses
-`falsim_ebpf::current_comm` to avoid that relocation.
+Keep the annotated module self-contained. It has access to `core`,
+`aya_ebpf` and [`falsim_ebpf`](../../sdk/rust-ebpf/src/lib.rs). Use C string
+literals for probe names, assertion IDs and messages. The guest loader
+supports `fentry/`, `fexit/` and `raw_tp/` sections, global data and kernel
+function calls. Keep helpers inline. Calls to local subprograms such as
+`memset` are unsupported. The example uses `falsim_ebpf::current_comm`
+to avoid that relocation.

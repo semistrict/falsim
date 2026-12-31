@@ -503,22 +503,41 @@ also cover async callbacks and failure handling.
 
 ### Rust eBPF hooks
 
-To write hooks as Rust functions, build a separate `no_std` binary with
-Aya and [falsim-ebpf](rust-ebpf/src/lib.rs). The [direct-I/O example](../examples/ebpf-direct-io-rust/README.md)
-shows the kernel code and two host-side Tokio tests. They use
-`Suite::from_path` with `node_command` and `node_ebpf` to run the same
-Compose service with different inputs. Pass the compiled ELF bytes as
-`EbpfSpec::Object`. The guest loader resolves kernel functions by name
-using BTF and attaches the hooks before the service starts.
+Define an Aya module beside your test. The attribute gives the host a
+function with the module's name. Pass its result to `node_ebpf`.
 
-Add these dependencies to the hook crate. Aya's attribute macros expect
-`aya-ebpf` to be a direct dependency.
+```rust
+#[falsim_test::ebpf]
+mod syncs {
+    use aya_ebpf::{macros::fentry, programs::FEntryContext};
 
-```toml
-[dependencies]
-aya-ebpf = "0.3"
-falsim-ebpf = { git = "https://github.com/semistrict/falsim" }
+    #[fentry(function = "ext4_sync_file")]
+    pub fn track_sync(_: FEntryContext) -> u32 {
+        falsim_ebpf::probe(c"ext4_sync");
+        0
+    }
+}
+
+#[tokio::test]
+async fn writes_are_synced() -> falsim_test::Result<()> {
+    let run = falsim_test::Suite::from_path("compose.yaml")
+        .node_ebpf("storage", syncs())
+        .record_async().await?;
+    assert!(run.verdict.passed());
+    assert!(run.probes.contains_key("ext4_sync"));
+    Ok(())
+}
 ```
+
+The [direct-I/O example](../examples/ebpf-direct-io-rust/README.md) covers
+toolchain setup and both passing and failing runs. The host test only
+needs the usual `falsim-test` and Tokio dependencies. The macro builds
+the self-contained module with `core`, `aya_ebpf` and
+[`falsim_ebpf`](rust-ebpf/src/lib.rs) for the guest kernel and embeds the
+result in the host test. Use `FALSIM_BPF_TOOLCHAIN` to select a different
+rustup toolchain with `rust-src` and a compatible `bpf-linker` on `PATH`.
+Tests without the attribute need no BPF tools. If you already have a
+compiled ELF, you can still pass `EbpfSpec::Object` directly.
 
 Inside a hook, `probe` counts hits, `probe_max` tracks a high-water mark
 for exploration and `state_set` and `state_clear` share state slots with

@@ -14,5 +14,7 @@ proc-macro = true
 workspace = true
 
 [dependencies]
+blake3 = "1"
+prettyplease = "0.2"
 quote = "1"
 syn = { version = "2", features = ["full"] }

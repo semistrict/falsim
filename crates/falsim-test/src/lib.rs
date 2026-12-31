@@ -19,7 +19,7 @@ pub use anyhow::Result;
 #[doc(hidden)]
 pub use driver::__run;
 pub use falsim_sdk as sdk;
-pub use falsim_test_macros::test;
+pub use falsim_test_macros::{ebpf, test};
 pub use falsim_trace::cluster as spec;
 pub use falsim_trace::ebpf;
 pub use falsim_trace::verdict;

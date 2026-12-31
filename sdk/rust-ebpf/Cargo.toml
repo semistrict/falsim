@@ -10,3 +10,17 @@ publish = false
 aya-ebpf = "0.3"
 
 [workspace]
+
+[features]
+inline = []
+
+[[bin]]
+name = "falsim-inline"
+path = "src/inline.rs"
+required-features = ["inline"]
+test = false
+bench = false
+
+[profile.release]
+codegen-units = 1
+panic = "abort"

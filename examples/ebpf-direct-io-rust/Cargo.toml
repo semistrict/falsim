@@ -6,7 +6,6 @@ publish = false
 
 [dev-dependencies]
 falsim-test = { path = "../../crates/falsim-test" }
-tokio = { version = "1", features = ["fs", "macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [workspace]
-exclude = ["hook"]
