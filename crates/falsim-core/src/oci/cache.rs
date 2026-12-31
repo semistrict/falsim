@@ -75,6 +75,16 @@ mod schema {
             image_hash -> Text,
             runtime_json -> Text,
             last_access -> BigInt,
+            lower_layers -> Nullable<Text>,
+            stack_hash -> Nullable<Text>,
+        }
+    }
+    diesel::table! {
+        erofs_parts (part_key) {
+            part_key -> Text,
+            erofs_digest -> Text,
+            image_hash -> Text,
+            summary -> Binary,
         }
     }
     diesel::table! {
@@ -86,7 +96,7 @@ mod schema {
     }
     diesel::allow_tables_to_appear_in_same_query!(filesystems, blobs);
 }
-use schema::{blobs, configs, filesystems, layers, manifests, registry_refs};
+use schema::{blobs, configs, erofs_parts, filesystems, layers, manifests, registry_refs};
 
 fn now() -> Result<i64> {
     Ok(SystemTime::now()
@@ -125,22 +135,23 @@ pub(super) fn begin(home: &Home) -> Result<File> {
     db.immediate_transaction::<_, anyhow::Error, _>(|db| {
         db.run_pending_migrations(MIGRATIONS)
             .map_err(|e| anyhow!("migrating OCI catalog: {e}"))?;
-        verify_schema(db)
+        verify_schema(db, false)
     })?;
     Ok(lock)
 }
 
-fn verify_schema(db: &mut SqliteConnection) -> Result<()> {
+fn verify_schema(db: &mut SqliteConnection, gc: bool) -> Result<()> {
     let versions = db
         .applied_migrations()
         .map_err(|e| anyhow!("reading OCI schema: {e}"))?;
     let expected = MigrationSource::<Sqlite>::migrations(&MIGRATIONS)
         .map_err(|e| anyhow!("reading embedded OCI migrations: {e}"))?;
     ensure!(
-        versions.len() == expected.len()
-            && expected
-                .iter()
-                .all(|m| versions.contains(&m.name().version())),
+        (gc && versions.len() == 1 && versions[0].to_string() == "0001")
+            || versions.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|m| versions.contains(&m.name().version())),
         "unrecognized OCI catalog migrations"
     );
     Ok(())
@@ -184,31 +195,68 @@ pub(super) fn remember_ref(home: &Home, arch: &str, name: &str, digest: &str) ->
     )
 }
 
+fn stack_hash(manifest: &str, top: &str, hash: &str, lower: &str) -> String {
+    let mut h = blake3::Hasher::new_derive_key("falsim OCI ordered stack");
+    for value in [manifest, top, hash, lower] {
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 pub(super) fn lookup(home: &Home, arch: &str, digest: &str) -> Result<Option<ResolvedOciImage>> {
     use filesystems as f;
     let mut db = falsim_store::connect_sqlite(&db_path(home), "rw")?;
     let row = f::table
         .find((arch, digest))
-        .select((f::erofs_digest, f::image_hash, f::runtime_json))
-        .first::<(String, String, String)>(&mut db)
+        .select((
+            f::erofs_digest,
+            f::image_hash,
+            f::runtime_json,
+            f::lower_layers,
+            f::manifest_digest,
+            f::stack_hash,
+        ))
+        .first::<(
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        )>(&mut db)
         .optional()?;
-    let Some((erofs, image_hash, runtime)) = row else {
+    let Some((erofs, image_hash, runtime, lower, manifest, checksum)) = row else {
         return Ok(None);
     };
-    let path = blob_path(home, &erofs)?;
-    if !path.try_exists()? {
+    let Some(lower) = lower else {
+        ensure!(checksum.is_none(), "missing cached OCI stack");
+        return upgrade(home, &mut db, arch, digest, &manifest);
+    };
+    ensure!(
+        checksum == Some(stack_hash(&manifest, &erofs, &image_hash, &lower)),
+        "cached OCI stack failed integrity check"
+    );
+    let Some(path) = verified_path(home, &erofs, &image_hash)? else {
         return Ok(None);
+    };
+    let lower: Vec<(String, String)> = serde_json::from_str(&lower)?;
+    let count = layers::table
+        .filter(layers::manifest_digest.eq(&manifest))
+        .count()
+        .get_result::<i64>(&mut db)?;
+    ensure!(
+        lower.len() + 1 == usize::try_from(count)?.max(1),
+        "cached OCI layer count mismatch"
+    );
+    super::layers::check_count(lower.len() + 1)?;
+    let mut layers = Vec::new();
+    for (digest, hash) in lower {
+        let Some(path) = verified_path(home, &digest, &hash)? else {
+            return Ok(None);
+        };
+        layers.push(falsim_trace::manifest::Layer { path, hash });
     }
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "invalid cached OCI filesystem {}",
-        path.display()
-    );
-    ensure!(
-        image::hash_file(&path)? == image_hash,
-        "cached OCI filesystem {} failed integrity check",
-        path.display()
-    );
     let config = serde_json::from_str(&runtime).context("invalid cached OCI config")?;
     let at = now()?;
     db.immediate_transaction::<_, anyhow::Error, _>(|db| {
@@ -223,19 +271,171 @@ pub(super) fn lookup(home: &Home, arch: &str, digest: &str) -> Result<Option<Res
     Ok(Some(ResolvedOciImage {
         image_path: path,
         image_hash,
+        layers,
         digest: digest.to_owned(),
         config,
     }))
 }
 
+// Reuse the original blobs even offline. If GC evicted a registry layer,
+// normal resolution can fetch it again. Legacy recordings still name the
+// old filesystem directly and never consult this catalog.
+fn upgrade(
+    home: &Home,
+    db: &mut SqliteConnection,
+    arch: &str,
+    digest: &str,
+    manifest_digest: &str,
+) -> Result<Option<ResolvedOciImage>> {
+    let manifest = manifests::table
+        .find(manifest_digest)
+        .select(manifests::body)
+        .first::<Vec<u8>>(db)?;
+    super::verify_sha256(&manifest, manifest_digest)?;
+    let parsed: super::OciManifest = serde_json::from_slice(&manifest)?;
+    super::layers::check_count(parsed.layers.len())?;
+    let config = configs::table
+        .find(&parsed.config.digest)
+        .select(configs::body)
+        .first::<Vec<u8>>(db)?;
+    super::verify_sha256(&config, &parsed.config.digest)?;
+    parsed.config.check_size(config.len() as u64)?;
+    let mut layers = Vec::new();
+    for desc in parsed.layers {
+        if !blob_path(home, &desc.digest)?.try_exists()? {
+            return Ok(None);
+        }
+        layers.push(Blob::layer(home, &desc, || -> Result<File> {
+            bail!("missing cached OCI layer {}", desc.digest)
+        })?);
+    }
+    // Legacy Docker archives have a synthetic manifest. Reconstruct the
+    // same verified diff IDs and cache keys as a fresh Docker import.
+    let diff_ids = if docker_manifest(&config, &layers)? == manifest {
+        let config: super::OciRawImageConfigFile = serde_json::from_slice(&config)?;
+        config.rootfs.map(|r| r.diff_ids)
+    } else {
+        None
+    };
+    let stage = super::TempStageDir::new(&home.disks().join("oci-staging"), "pull")?;
+    super::layers::materialize(
+        home,
+        Source {
+            arch,
+            digest,
+            manifest: &manifest,
+            config: &config,
+            layers,
+            origin: Origin::Upgrade,
+        },
+        diff_ids.as_deref(),
+        &stage.path,
+    )
+    .map(Some)
+}
+
+fn verified_path(home: &Home, digest: &str, hash: &str) -> Result<Option<PathBuf>> {
+    let path = blob_path(home, digest)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    ensure!(
+        path.symlink_metadata()?.is_file() && image::hash_file(&path)? == hash,
+        "cached OCI filesystem {} failed integrity check",
+        path.display()
+    );
+    Ok(Some(path))
+}
+
+pub(super) struct Part {
+    pub(super) blob: Blob,
+    pub(super) hash: String,
+    /// Only a new conversion needs a catalog write at commit.
+    pub(super) pending: Option<(String, Vec<u8>)>,
+}
+
+pub(super) fn lookup_part(home: &Home, key: &str) -> Result<Option<(Part, Vec<u8>)>> {
+    use erofs_parts as p;
+    let mut db = falsim_store::connect_sqlite(&db_path(home), "ro")?;
+    let row = p::table
+        .find(key)
+        .select((p::erofs_digest, p::image_hash, p::summary))
+        .first::<(String, String, Vec<u8>)>(&mut db)
+        .optional()?;
+    let Some((digest, hash, summary)) = row else {
+        return Ok(None);
+    };
+    let Some(path) = verified_path(home, &digest, &hash)? else {
+        return Ok(None);
+    };
+    let size = path.metadata()?.len().try_into()?;
+    Ok(Some((
+        Part {
+            pending: None,
+            hash,
+            blob: Blob {
+                path,
+                digest,
+                size,
+                storage: Storage::Cached,
+                media_type: EROFS.to_string(),
+            },
+        },
+        summary,
+    )))
+}
+
+enum Storage {
+    Cached,
+    Staged(PathBuf),
+    Registry(Option<u64>),
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if let Self::Staged(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub(super) struct Blob {
     pub(super) path: PathBuf,
-    digest: String,
+    pub(super) digest: String,
     media_type: String,
     size: i64,
+    storage: Storage,
 }
 
 impl Blob {
+    pub(super) fn registry(home: &Home, desc: &OciDescriptor) -> Result<Self> {
+        Ok(Self {
+            path: blob_path(home, &desc.digest)?,
+            digest: desc.digest.to_ascii_lowercase(),
+            media_type: desc.media_type.clone(),
+            size: 0,
+            storage: Storage::Registry(desc.size),
+        })
+    }
+
+    pub(super) fn deferred(&self) -> bool {
+        matches!(self.storage, Storage::Registry(_))
+    }
+
+    pub(super) fn input(&self) -> &Path {
+        match &self.storage {
+            Storage::Staged(tmp) => tmp,
+            _ => &self.path,
+        }
+    }
+
+    fn publish(&self) -> Result<()> {
+        if let Storage::Staged(tmp) = &self.storage {
+            image::place(tmp, &self.path)?;
+        }
+        Ok(())
+    }
+
     /// Verify the private copy before publishing. A local OCI layout may
     /// change while we read it, so never hard-link to a caller's file.
     fn install(
@@ -260,8 +460,8 @@ impl Blob {
                 );
             }
             let path = blob_path(home, &digest)?;
-            image::place(&tmp, &path)?;
             Ok(Self {
+                storage: Storage::Staged(tmp.clone()),
                 path,
                 digest,
                 media_type: media_type.to_owned(),
@@ -290,6 +490,7 @@ impl Blob {
             desc.check_size(meta.len())?;
             verify_file_sha256(&path, &desc.digest)?;
             return Ok(Self {
+                storage: Storage::Cached,
                 path,
                 digest: desc.digest.to_ascii_lowercase(),
                 media_type: desc.media_type.clone(),
@@ -311,12 +512,45 @@ impl Blob {
         Self::install(home, file, None, media_type)
     }
 
-    pub(super) fn erofs(home: &Home, path: &Path) -> Result<Self> {
-        Self::install(home, File::open(path)?, None, EROFS)
+    pub(super) fn build_erofs(
+        home: &Home,
+        build: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        let tmp = image::temp_beside(&blob_dir(home).join("erofs"));
+        let result = (|| {
+            build(&tmp)?;
+            let digest = super::file_sha256(&tmp)?;
+            let size = tmp.metadata()?.len().try_into()?;
+            let path = blob_path(home, &digest)?;
+            Ok(Self {
+                storage: Storage::Staged(tmp.clone()),
+                path,
+                digest,
+                size,
+                media_type: EROFS.to_owned(),
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
     }
 
     fn register(&self, db: &mut SqliteConnection, at: i64, evictable: bool) -> Result<()> {
         use blobs as b;
+        if let Storage::Registry(expected) = &self.storage {
+            // A reused part already has a verified raw descriptor. Preserve
+            // its eviction state and age when this pull never read the tar.
+            let size = b::table
+                .find(&self.digest)
+                .select(b::byte_len)
+                .first::<i64>(db)?;
+            ensure!(
+                expected.is_none_or(|n| n == size as u64),
+                "cached OCI descriptor size mismatch"
+            );
+            return Ok(());
+        }
         let touch = (
             b::verified_at.eq(at),
             b::last_access.eq(at),
@@ -367,28 +601,48 @@ pub(super) fn docker_manifest(config: &[u8], layers: &[Blob]) -> Result<Vec<u8>>
     }))?)
 }
 
+pub(super) enum Origin<'a> {
+    Registry(&'a str),
+    Local,
+    Upgrade,
+}
+
 pub(super) struct Source<'a> {
     pub(super) arch: &'a str,
     pub(super) digest: &'a str,
     pub(super) manifest: &'a [u8],
     pub(super) config: &'a [u8],
     pub(super) layers: Vec<Blob>,
-    pub(super) registry_ref: Option<&'a str>,
+    pub(super) origin: Origin<'a>,
 }
 
 impl Source<'_> {
     pub(super) fn commit(
         self,
         home: &Home,
-        erofs: Blob,
+        parts: Vec<Part>,
         config: super::OciImageConfig,
     ) -> Result<ResolvedOciImage> {
         let mut db = falsim_store::connect_sqlite(&db_path(home), "rw")?;
         let at = now()?;
         let manifest_digest = sha256_digest(self.manifest);
         let config_digest = sha256_digest(self.config);
-        let image_hash = image::hash_file(&erofs.path)?;
+        ensure!(
+            parts.len() == self.layers.len().max(1),
+            "OCI conversion layer count mismatch"
+        );
+        let (top, lower) = parts.split_last().context("missing OCI image")?;
+        let erofs = &top.blob;
+        let image_hash = top.hash.clone();
+        let lower_layers = serde_json::to_string(
+            &lower
+                .iter()
+                .rev()
+                .map(|p| (&p.blob.digest, &p.hash))
+                .collect::<Vec<_>>(),
+        )?;
         let runtime = serde_json::to_string(&config)?;
+        let checksum = stack_hash(&manifest_digest, &erofs.digest, &image_hash, &lower_layers);
         let manifest: serde_json::Value = serde_json::from_slice(self.manifest)?;
         let media_type = manifest
             .get("mediaType")
@@ -413,7 +667,9 @@ impl Source<'_> {
                 .on_conflict_do_nothing()
                 .execute(db)?;
             for (index, layer) in self.layers.iter().enumerate() {
-                layer.register(db, at, self.registry_ref.is_some())?;
+                if !matches!(self.origin, Origin::Upgrade) {
+                    layer.register(db, at, matches!(self.origin, Origin::Registry(_)))?;
+                }
                 diesel::insert_into(layers::table)
                     .values((
                         layers::manifest_digest.eq(&manifest_digest),
@@ -424,13 +680,32 @@ impl Source<'_> {
                     .on_conflict_do_nothing()
                     .execute(db)?;
             }
-            erofs.register(db, at, false)?;
+            use erofs_parts as p;
+            for part in &parts {
+                let Some((key, summary)) = &part.pending else {
+                    continue;
+                };
+                part.blob.register(db, at, false)?;
+                let data = (
+                    p::erofs_digest.eq(&part.blob.digest),
+                    p::image_hash.eq(&part.hash),
+                    p::summary.eq(summary),
+                );
+                diesel::insert_into(p::table)
+                    .values((p::part_key.eq(key), data))
+                    .on_conflict(p::part_key)
+                    .do_update()
+                    .set(data)
+                    .execute(db)?;
+            }
             use filesystems as f;
             let mapping = (
                 f::manifest_digest.eq(&manifest_digest),
                 f::erofs_digest.eq(&erofs.digest),
                 f::image_hash.eq(&image_hash),
                 f::runtime_json.eq(&runtime),
+                f::lower_layers.eq(&lower_layers),
+                f::stack_hash.eq(&checksum),
                 f::last_access.eq(at),
             );
             diesel::insert_into(f::table)
@@ -443,13 +718,24 @@ impl Source<'_> {
                 .do_update()
                 .set(mapping)
                 .execute(db)?;
-            if let Some(name) = self.registry_ref {
+            if let Origin::Registry(name) = self.origin {
                 update_ref(db, self.arch, name, self.digest)?;
+            }
+            for blob in self.layers.iter().chain(parts.iter().map(|p| &p.blob)) {
+                blob.publish()?;
             }
             Ok(())
         })?;
         Ok(ResolvedOciImage {
-            image_path: erofs.path,
+            image_path: erofs.path.clone(),
+            layers: lower
+                .iter()
+                .rev()
+                .map(|p| falsim_trace::manifest::Layer {
+                    path: p.blob.path.clone(),
+                    hash: p.hash.clone(),
+                })
+                .collect(),
             image_hash,
             digest: self.digest.to_owned(),
             config,
@@ -474,7 +760,7 @@ pub(crate) fn evict(home: &Home, act: Act) -> Result<Vec<Image>> {
     }
     let mut db =
         falsim_store::connect_sqlite(&db_path(home), if act == Act::Remove { "rw" } else { "ro" })?;
-    verify_schema(&mut db)?;
+    verify_schema(&mut db, true)?;
     let at = now()?;
     let mut images = Vec::new();
     let mut expired = Vec::new();
@@ -548,7 +834,8 @@ mod tests {
         fs::write(&tmp, data).unwrap();
         let blob = Blob::layer(home, &desc, || Ok(File::open(&tmp)?)).unwrap();
         fs::remove_file(tmp).unwrap();
-        assert_eq!(fs::read(&blob.path).unwrap(), data);
+        assert_eq!(fs::read(blob.input()).unwrap(), data);
+        blob.publish().unwrap();
         Blob::layer(home, &desc, || -> Result<File> {
             bail!("layer fetched twice")
         })
@@ -567,9 +854,21 @@ mod tests {
             manifest: &manifest,
             config: b"{}",
             layers,
-            registry_ref: tag,
+            origin: tag.map_or(Origin::Local, Origin::Registry),
         };
-        source.commit(home, Blob::erofs(home, &image)?, OciImageConfig::default())
+        source.commit(
+            home,
+            (0..data.len())
+                .map(|i| {
+                    Ok(Part {
+                        pending: Some((format!("{digest}-{i}"), Vec::new())),
+                        blob: Blob::build_erofs(home, |tmp| Ok(fs::write(tmp, &manifest)?))?,
+                        hash: image::hash_file(&image)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            OciImageConfig::default(),
+        )
     }
 
     #[test]

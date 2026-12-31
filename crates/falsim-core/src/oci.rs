@@ -12,12 +12,15 @@
 //! metadata for both, independent of the project page stores.
 
 pub(crate) mod cache;
+mod layers;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
+#[cfg(test)]
+use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,11 +145,13 @@ pub struct OciImageConfig {
     pub gid: Option<u32>,
 }
 
-/// Result of resolving an OCI image into a cached deterministic EROFS root.
+/// A cached stack of deterministic EROFS images and its runtime defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedOciImage {
     pub image_path: PathBuf,
     pub image_hash: String,
+    /// Additional read-only filesystems, highest priority first.
+    pub layers: Vec<falsim_trace::manifest::Layer>,
     pub digest: String,
     pub config: OciImageConfig,
 }
@@ -305,8 +310,8 @@ fn validate_sha256_digest(digest: &str) -> Result<&str> {
     Ok(hex)
 }
 
-/// Resolves an OCI/Docker image reference into a cached deterministic EROFS
-/// root image under `home.oci_cache()` plus its parsed [`OciImageConfig`].
+/// Resolves an OCI/Docker image reference into cached EROFS layers under
+/// `home.oci_cache()` plus its parsed [`OciImageConfig`].
 ///
 /// Unprefixed image references (for example `mylib`, `my-app:dev`, or
 /// `alpine:3.21`) check the local Docker daemon first when an image matching
@@ -689,11 +694,7 @@ struct DockerSaveManifestEntry {
     layers: Vec<String>,
 }
 
-fn parse_raw_image_config(
-    bytes: &[u8],
-    rootfs_dir: &Path,
-    guest_arch: &str,
-) -> Result<OciImageConfig> {
+fn parse_raw_image_config(bytes: &[u8], guest_arch: &str) -> Result<OciImageConfig> {
     let raw: OciRawImageConfigFile =
         serde_json::from_slice(bytes).context("parsing OCI image config JSON")?;
     if let Some(os) = raw.os.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -723,25 +724,24 @@ fn parse_raw_image_config(
         user: None,
     });
     let user = c.user.filter(|u| !u.trim().is_empty());
-    let (uid, gid) = match user.as_deref() {
-        Some(u) => resolve_container_user(u, rootfs_dir),
-        None => (None, None),
-    };
     Ok(OciImageConfig {
         entrypoint: c.entrypoint.unwrap_or_default(),
         cmd: c.cmd.unwrap_or_default(),
         env: c.env.unwrap_or_default(),
         working_dir: c.working_dir.filter(|w| !w.trim().is_empty()),
         user,
-        uid,
-        gid,
+        uid: None,
+        gid: None,
     })
 }
 
 /// Resolves an OCI `User` string (`"1000"`, `"1000:1000"`, `"redis"`,
-/// `"valkey:valkey"`) into numeric `(uid, gid)` using the unpacked image's
-/// `/etc/passwd` and `/etc/group`.
-fn resolve_container_user(spec: &str, rootfs: &Path) -> (Option<u32>, Option<u32>) {
+/// `"valkey:valkey"`) into numeric IDs. Read account data from the visible
+/// layer only when a name needs resolving.
+fn resolve_container_user(
+    spec: &str,
+    mut read: impl FnMut(&str) -> Result<String>,
+) -> Result<(Option<u32>, Option<u32>)> {
     let (u_part, g_part) = match spec.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
         None => (spec.trim(), None),
@@ -751,28 +751,22 @@ fn resolve_container_user(spec: &str, rootfs: &Path) -> (Option<u32>, Option<u32
     } else if let Ok(id) = u_part.parse::<u32>() {
         (Some(id), None)
     } else {
-        lookup_etc_passwd(rootfs, u_part)
+        lookup_etc_passwd(&read("etc/passwd")?, u_part)
     };
     let gid = match g_part {
         Some(g) if !g.is_empty() => {
             if let Ok(id) = g.parse::<u32>() {
                 Some(id)
             } else {
-                lookup_etc_group(rootfs, g)
+                lookup_etc_group(&read("etc/group")?, g)
             }
         }
         _ => passwd_gid,
     };
-    (uid, gid)
+    Ok((uid, gid))
 }
 
-fn lookup_etc_passwd(rootfs: &Path, username: &str) -> (Option<u32>, Option<u32>) {
-    let Ok(rel) = resolve_in_rootfs(rootfs, Path::new("etc/passwd"), true) else {
-        return (None, None);
-    };
-    let Ok(text) = fs::read_to_string(rootfs.join(&rel)) else {
-        return (None, None);
-    };
+fn lookup_etc_passwd(text: &str, username: &str) -> (Option<u32>, Option<u32>) {
     for line in text.lines() {
         let mut fields = line.split(':');
         let Some(name) = fields.next() else { continue };
@@ -787,9 +781,7 @@ fn lookup_etc_passwd(rootfs: &Path, username: &str) -> (Option<u32>, Option<u32>
     (None, None)
 }
 
-fn lookup_etc_group(rootfs: &Path, groupname: &str) -> Option<u32> {
-    let rel = resolve_in_rootfs(rootfs, Path::new("etc/group"), true).ok()?;
-    let text = fs::read_to_string(rootfs.join(&rel)).ok()?;
+fn lookup_etc_group(text: &str, groupname: &str) -> Option<u32> {
     for line in text.lines() {
         let mut fields = line.split(':');
         let Some(name) = fields.next() else { continue };
@@ -910,12 +902,9 @@ fn resolve_registry_image_with_mode(
         };
     let platform_manifest: OciManifest =
         serde_json::from_slice(&platform_bytes).context("parsing OCI platform manifest")?;
+    layers::check_count(platform_manifest.layers.len())?;
 
     let stage = TempStageDir::new(&home.disks().join("oci-staging"), "pull")?;
-    let rootfs = stage.path.join("rootfs");
-    fs::create_dir_all(&rootfs)?;
-    let mut meta_map: BTreeMap<PathBuf, EntryMeta> = BTreeMap::new();
-
     // Fetch and verify config blob.
     let config_bytes = fetch_blob_bytes(
         &agent,
@@ -929,22 +918,12 @@ fn resolve_registry_image_with_mode(
     platform_manifest
         .config
         .check_size(config_bytes.len() as u64)?;
-    let mut layers = Vec::new();
-    for (idx, layer) in platform_manifest.layers.iter().enumerate() {
-        let blob = cache::Blob::layer(home, layer, || {
-            fetch_layer(
-                &agent,
-                &rref.registry,
-                &rref.repository,
-                &layer.digest,
-                &mut bearer_token,
-            )
-        })?;
-        unpack_layer_file(&blob.path, &rootfs, &mut meta_map, None)
-            .with_context(|| format!("unpacking layer {idx} ({}) of {canonical}", layer.digest))?;
-        layers.push(blob);
-    }
-    finalize_staged_oci_image(
+    let layers = platform_manifest
+        .layers
+        .iter()
+        .map(|layer| cache::Blob::registry(home, layer))
+        .collect::<Result<_>>()?;
+    layers::materialize_with_fetch(
         home,
         cache::Source {
             arch: guest_arch,
@@ -952,11 +931,22 @@ fn resolve_registry_image_with_mode(
             manifest: &platform_bytes,
             config: &config_bytes,
             layers,
-            registry_ref: Some(&canonical),
+            origin: cache::Origin::Registry(&canonical),
         },
-        &rootfs,
-        &meta_map,
+        None,
         &stage.path,
+        |i| {
+            let layer = &platform_manifest.layers[i];
+            cache::Blob::layer(home, layer, || {
+                fetch_layer(
+                    &agent,
+                    &rref.registry,
+                    &rref.repository,
+                    &layer.digest,
+                    &mut bearer_token,
+                )
+            })
+        },
     )
 }
 
@@ -1936,10 +1926,6 @@ fn resolve_extracted_oci_layout(
     guest_arch: &str,
     digest: &str,
 ) -> Result<ResolvedOciImage> {
-    let rootfs = stage_dir.join("rootfs");
-    fs::create_dir_all(&rootfs)?;
-    let mut meta_map: BTreeMap<PathBuf, EntryMeta> = BTreeMap::new();
-
     let mut layers = Vec::new();
     // Format A: OCI Image Layout (`index.json` + `blobs/sha256/...`).
     let index_rel = Path::new("index.json");
@@ -1960,18 +1946,17 @@ fn resolve_extracted_oci_layout(
         }
         let manifest: OciManifest =
             serde_json::from_slice(&manifest_bytes).context("parsing OCI layout manifest")?;
+        layers::check_count(manifest.layers.len())?;
         let config_bytes = read_oci_layout_blob(layout_dir, &manifest.config.digest)?;
         manifest.config.check_size(config_bytes.len() as u64)?;
-        for (idx, layer) in manifest.layers.iter().enumerate() {
+        for layer in &manifest.layers {
             let hex = validate_sha256_digest(&layer.digest)?;
             let blob_rel = PathBuf::from("blobs").join("sha256").join(hex);
             let (_, file) = open_regular_in_dir(layout_dir, &blob_rel)?;
             let blob = cache::Blob::layer(home, layer, || Ok(file))?;
-            unpack_layer_file(&blob.path, &rootfs, &mut meta_map, None)
-                .with_context(|| format!("unpacking OCI layout layer {idx} ({})", layer.digest))?;
             layers.push(blob);
         }
-        return finalize_staged_oci_image(
+        return layers::materialize(
             home,
             cache::Source {
                 arch: guest_arch,
@@ -1979,10 +1964,9 @@ fn resolve_extracted_oci_layout(
                 manifest: &manifest_bytes,
                 config: &config_bytes,
                 layers,
-                registry_ref: None,
+                origin: cache::Origin::Local,
             },
-            &rootfs,
-            &meta_map,
+            None,
             stage_dir,
         );
     }
@@ -1997,6 +1981,7 @@ fn resolve_extracted_oci_layout(
             .into_iter()
             .next()
             .context("docker-save manifest.json is empty")?;
+        layers::check_count(entry.layers.len())?;
         let config_bytes = read_regular_in_dir(layout_dir, Path::new(&entry.config))
             .with_context(|| format!("reading docker-save config {}", entry.config))?;
         let raw_cfg: OciRawImageConfigFile =
@@ -2014,12 +1999,10 @@ fn resolve_extracted_oci_layout(
             let expected_diff_id = &diff_ids[idx];
             validate_sha256_digest(expected_diff_id)?;
             let blob = cache::Blob::docker_layer(home, layer_file)?;
-            unpack_layer_file(&blob.path, &rootfs, &mut meta_map, Some(expected_diff_id))
-                .with_context(|| format!("unpacking docker-save layer {idx} ({layer_rel})"))?;
             layers.push(blob);
         }
         let manifest_bytes = cache::docker_manifest(&config_bytes, &layers)?;
-        return finalize_staged_oci_image(
+        return layers::materialize(
             home,
             cache::Source {
                 arch: guest_arch,
@@ -2027,10 +2010,9 @@ fn resolve_extracted_oci_layout(
                 manifest: &manifest_bytes,
                 config: &config_bytes,
                 layers,
-                registry_ref: None,
+                origin: cache::Origin::Local,
             },
-            &rootfs,
-            &meta_map,
+            Some(&diff_ids),
             stage_dir,
         );
     }
@@ -2120,112 +2102,6 @@ fn extract_outer_tar_reader<R: Read>(reader: R, dst_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EntryMeta {
-    uid: u32,
-    gid: u32,
-    mode: u32,
-}
-
-#[allow(clippy::too_many_arguments, reason = "internal staging commit helper")]
-fn finalize_staged_oci_image(
-    home: &Home,
-    source: cache::Source<'_>,
-    rootfs: &Path,
-    meta_map: &BTreeMap<PathBuf, EntryMeta>,
-    stage_dir: &Path,
-) -> Result<ResolvedOciImage> {
-    let config = parse_raw_image_config(source.config, rootfs, source.arch)?;
-    let merged_tar = stage_dir.join("merged-rootfs.tar");
-    pack_rootfs_to_tar(rootfs, meta_map, &merged_tar)?;
-    let tmp = stage_dir.join("rootfs.erofs");
-    crate::image::from_tar_preserve_owner(&merged_tar, &tmp)?;
-    source.commit(home, cache::Blob::erofs(home, &tmp)?, config)
-}
-
-/// Writes the unpacked `rootfs` into a deterministic tar archive using the
-/// exact `(uid, gid, mode)` metadata recorded from the OCI layers, so
-/// `mkfs.erofs --tar=f` preserves container ownership and permissions without
-/// needing root on the host.
-fn pack_rootfs_to_tar(
-    rootfs: &Path,
-    meta_map: &BTreeMap<PathBuf, EntryMeta>,
-    out_tar: &Path,
-) -> Result<()> {
-    let file = File::create(out_tar)
-        .with_context(|| format!("creating merged rootfs tar {}", out_tar.display()))?;
-    let mut builder = tar::Builder::new(io::BufWriter::new(file));
-    builder.follow_symlinks(false);
-    let mut seen_inodes: HashMap<(u64, u64), PathBuf> = HashMap::new();
-
-    for (rel, emeta) in meta_map {
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let abs = rootfs.join(rel);
-        let Ok(fs_meta) = fs::symlink_metadata(&abs) else {
-            continue;
-        };
-
-        let mut header = tar::Header::new_gnu();
-        header.set_uid(u64::from(emeta.uid));
-        header.set_gid(u64::from(emeta.gid));
-        header.set_mode(emeta.mode & 0o7777);
-        header.set_mtime(1);
-
-        if fs_meta.file_type().is_symlink() {
-            let target = fs::read_link(&abs)
-                .with_context(|| format!("reading symlink {}", abs.display()))?;
-            header.set_entry_type(tar::EntryType::Symlink);
-            header.set_size(0);
-            builder
-                .append_link(&mut header, rel, &target)
-                .with_context(|| format!("packing symlink {}", rel.display()))?;
-        } else if fs_meta.is_dir() {
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_size(0);
-            builder
-                .append_data(&mut header, rel, io::empty())
-                .with_context(|| format!("packing dir {}", rel.display()))?;
-        } else if fs_meta.is_file() {
-            let inode_key = (fs_meta.dev(), fs_meta.ino());
-            if fs_meta.nlink() > 1
-                && let Some(first_rel) = seen_inodes.get(&inode_key)
-            {
-                header.set_entry_type(tar::EntryType::Link);
-                header.set_size(0);
-                builder
-                    .append_link(&mut header, rel, first_rel)
-                    .with_context(|| {
-                        format!(
-                            "packing hardlink {} -> {}",
-                            rel.display(),
-                            first_rel.display()
-                        )
-                    })?;
-            } else {
-                if fs_meta.nlink() > 1 {
-                    seen_inodes.insert(inode_key, rel.clone());
-                }
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_size(fs_meta.len());
-                let mut f = File::open(&abs)
-                    .with_context(|| format!("opening {} for tar pack", abs.display()))?;
-                builder
-                    .append_data(&mut header, rel, &mut f)
-                    .with_context(|| format!("packing file {}", rel.display()))?;
-            }
-        }
-    }
-
-    builder.finish().context("finalizing merged rootfs tar")?;
-    Ok(())
-}
-
-// =========================================================================
-// Deterministic OCI Layer Unpacker (gzip / zstd / plain tar + whiteouts)
-// =========================================================================
-
 struct Sha256Reader<R> {
     inner: R,
     hasher: Sha256,
@@ -2267,52 +2143,29 @@ impl<R: Read> Read for Sha256Reader<R> {
     }
 }
 
-fn unpack_layer_file(
-    layer_path: &Path,
-    rootfs: &Path,
-    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
-    expected_diff_id: Option<&str>,
-) -> Result<()> {
-    let mut file = File::open(layer_path)
-        .with_context(|| format!("opening OCI layer {}", layer_path.display()))?;
+fn layer_reader(layer_path: &Path) -> Result<Box<dyn Read>> {
+    let mut file = File::open(layer_path)?;
     let mut magic = [0u8; 4];
     let n = file.read(&mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-
-    if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-        let gz = flate2::read::GzDecoder::new(BufReader::new(file));
-        unpack_tar_with_optional_diff_id(gz, rootfs, meta_map, expected_diff_id)
-    } else if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        let zs = zstd::stream::read::Decoder::new(BufReader::new(file))
-            .context("initializing zstd decoder for OCI layer")?;
-        unpack_tar_with_optional_diff_id(zs, rootfs, meta_map, expected_diff_id)
-    } else {
-        unpack_tar_with_optional_diff_id(BufReader::new(file), rootfs, meta_map, expected_diff_id)
+    file.rewind()?;
+    let input = BufReader::new(file);
+    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(input)));
     }
-}
-
-fn unpack_tar_with_optional_diff_id<R: Read>(
-    reader: R,
-    rootfs: &Path,
-    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
-    expected_diff_id: Option<&str>,
-) -> Result<()> {
-    if let Some(diff_id) = expected_diff_id {
-        let mut hashing = Sha256Reader::new(reader);
-        unpack_tar_reader(&mut hashing, rootfs, meta_map)?;
-        hashing.finish_and_verify(diff_id)?;
-        Ok(())
-    } else {
-        unpack_tar_reader(reader, rootfs, meta_map)
+    if magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Ok(Box::new(zstd::stream::read::Decoder::new(input)?));
     }
+    Ok(Box::new(input))
 }
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
-/// Resolves `rel` strictly inside `rootfs`, expanding any intermediate
-/// symlinks (and the final symlink when `follow_final` is true) clamped to
-/// `rootfs` so no symlink can ever escape onto the host filesystem.
-fn resolve_in_rootfs(rootfs: &Path, rel: &Path, follow_final: bool) -> Result<PathBuf> {
+/// Resolve symlinks within the image, clamping parent traversal at its root.
+fn resolve_links(
+    rel: &Path,
+    follow_final: bool,
+    link: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf> {
     let clean = sanitize_relative_path(rel)?;
     let mut queue: VecDeque<OsString> = clean
         .components()
@@ -2337,10 +2190,7 @@ fn resolve_in_rootfs(rootfs: &Path, rel: &Path, follow_final: bool) -> Result<Pa
         let is_last = queue.is_empty();
         if !is_last || follow_final {
             let cand_rel = join_parts(&cur);
-            let cand_abs = rootfs.join(&cand_rel);
-            if let Ok(meta) = fs::symlink_metadata(&cand_abs)
-                && meta.file_type().is_symlink()
-            {
+            if let Some(target) = link(&cand_rel) {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
                     bail!(
@@ -2348,8 +2198,6 @@ fn resolve_in_rootfs(rootfs: &Path, rel: &Path, follow_final: bool) -> Result<Pa
                         rel.display()
                     );
                 }
-                let target = fs::read_link(&cand_abs)
-                    .with_context(|| format!("reading in-rootfs symlink {}", cand_abs.display()))?;
                 cur.pop();
                 if target.is_absolute() {
                     cur.clear();
@@ -2409,210 +2257,6 @@ fn verify_no_symlink_ancestors(rootfs: &Path, rel: &Path) -> Result<()> {
 /// Ensures every directory component in `dir_rel` exists as a real directory
 /// inside `rootfs` (recording default `0:0 0755` metadata for newly created
 /// implicit parents).
-fn ensure_dir_in_rootfs(
-    rootfs: &Path,
-    dir_rel: &Path,
-    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
-) -> Result<()> {
-    if dir_rel.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let mut cur_rel = PathBuf::new();
-    for comp in dir_rel.components() {
-        let Component::Normal(part) = comp else {
-            continue;
-        };
-        cur_rel.push(part);
-        let cur_abs = rootfs.join(&cur_rel);
-        if let Ok(meta) = fs::symlink_metadata(&cur_abs) {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                let _ = make_writable(&cur_abs);
-                meta_map.entry(cur_rel.clone()).or_insert(EntryMeta {
-                    uid: 0,
-                    gid: 0,
-                    mode: 0o755,
-                });
-                continue;
-            }
-            remove_path_force(&cur_abs)?;
-            remove_meta_subtree(meta_map, &cur_rel);
-        }
-        fs::create_dir(&cur_abs).with_context(|| format!("creating dir {}", cur_abs.display()))?;
-        let _ = fs::set_permissions(&cur_abs, fs::Permissions::from_mode(0o700));
-        meta_map.entry(cur_rel.clone()).or_insert(EntryMeta {
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
-        });
-    }
-    Ok(())
-}
-
-fn remove_meta_subtree(meta_map: &mut BTreeMap<PathBuf, EntryMeta>, target_rel: &Path) {
-    meta_map.retain(|k, _| k != target_rel && !k.starts_with(target_rel));
-}
-
-fn unpack_tar_reader<R: Read>(
-    reader: R,
-    rootfs: &Path,
-    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
-) -> Result<()> {
-    let mut archive = tar::Archive::new(reader);
-    let mut created_in_layer: HashSet<PathBuf> = HashSet::new();
-
-    for entry_res in archive.entries().context("reading OCI tar entries")? {
-        let mut entry = entry_res.context("reading OCI tar entry")?;
-        let raw_path = entry.path().context("reading tar entry path")?.into_owned();
-        let clean_rel = sanitize_relative_path(&raw_path)?;
-        if clean_rel.as_os_str().is_empty() {
-            continue;
-        }
-
-        // Handle OCI whiteouts (`.wh..wh..opq` and `.wh.<name>`), resolving
-        // parent directories strictly inside `rootfs` so a symlink parent can
-        // never delete host files or directories.
-        if let Some(fname) = clean_rel.file_name().and_then(|n| n.to_str()) {
-            if fname == ".wh..wh..opq" {
-                let parent_raw = clean_rel.parent().unwrap_or_else(|| Path::new(""));
-                let parent_rel = resolve_in_rootfs(rootfs, parent_raw, true)?;
-                verify_no_symlink_ancestors(rootfs, &parent_rel)?;
-                let parent_abs = rootfs.join(&parent_rel);
-                if let Ok(meta) = fs::symlink_metadata(&parent_abs)
-                    && meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                {
-                    clear_lower_children(&parent_abs, &parent_rel, &created_in_layer, meta_map)?;
-                }
-                continue;
-            }
-            if let Some(target_name) = fname.strip_prefix(".wh.") {
-                if target_name.is_empty()
-                    || target_name == "."
-                    || target_name == ".."
-                    || target_name.contains('/')
-                {
-                    bail!("invalid OCI whiteout entry {fname:?}");
-                }
-                let parent_raw = clean_rel.parent().unwrap_or_else(|| Path::new(""));
-                let parent_rel = resolve_in_rootfs(rootfs, parent_raw, true)?;
-                let target_rel = parent_rel.join(target_name);
-                verify_no_symlink_ancestors(rootfs, &target_rel)?;
-                let target_abs = rootfs.join(&target_rel);
-                remove_path_force(&target_abs)?;
-                remove_meta_subtree(meta_map, &target_rel);
-                continue;
-            }
-        }
-
-        let rel = resolve_in_rootfs(rootfs, &clean_rel, false)?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        verify_no_symlink_ancestors(rootfs, &rel)?;
-        if let Some(parent_rel) = rel.parent() {
-            ensure_dir_in_rootfs(rootfs, parent_rel, meta_map)?;
-        }
-        let dest = rootfs.join(&rel);
-
-        let entry_type = entry.header().entry_type();
-        let uid = entry.header().uid().unwrap_or(0) as u32;
-        let gid = entry.header().gid().unwrap_or(0) as u32;
-        let mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
-        let emeta = EntryMeta { uid, gid, mode };
-
-        match entry_type {
-            tar::EntryType::Directory => {
-                if let Ok(meta) = fs::symlink_metadata(&dest)
-                    && (!meta.is_dir() || meta.file_type().is_symlink())
-                {
-                    remove_path_force(&dest)?;
-                    remove_meta_subtree(meta_map, &rel);
-                }
-                if fs::symlink_metadata(&dest).is_err() {
-                    fs::create_dir(&dest)
-                        .with_context(|| format!("creating dir {}", dest.display()))?;
-                }
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
-                meta_map.insert(rel.clone(), emeta);
-                created_in_layer.insert(rel);
-            }
-            tar::EntryType::Regular | tar::EntryType::Continuous => {
-                if fs::symlink_metadata(&dest).is_ok() {
-                    remove_path_force(&dest)?;
-                    remove_meta_subtree(meta_map, &rel);
-                }
-                let mut out =
-                    File::create(&dest).with_context(|| format!("creating {}", dest.display()))?;
-                io::copy(&mut entry, &mut out)?;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-                meta_map.insert(rel.clone(), emeta);
-                created_in_layer.insert(rel);
-            }
-            tar::EntryType::Symlink => {
-                let Some(link_name) = entry.link_name()? else {
-                    continue;
-                };
-                if fs::symlink_metadata(&dest).is_ok() {
-                    remove_path_force(&dest)?;
-                    remove_meta_subtree(meta_map, &rel);
-                }
-                symlink(link_name.as_ref(), &dest)
-                    .with_context(|| format!("creating symlink {}", dest.display()))?;
-                meta_map.insert(
-                    rel.clone(),
-                    EntryMeta {
-                        uid,
-                        gid,
-                        mode: 0o777,
-                    },
-                );
-                created_in_layer.insert(rel);
-            }
-            tar::EntryType::Link => {
-                let Some(link_name) = entry.link_name()? else {
-                    bail!("OCI tar hardlink {} missing link target", rel.display());
-                };
-                let target_clean = sanitize_relative_path(link_name.as_ref())?;
-                let target_rel = resolve_in_rootfs(rootfs, &target_clean, false)?;
-                verify_no_symlink_ancestors(rootfs, &target_rel)?;
-                let target_abs = rootfs.join(&target_rel);
-                let target_meta = fs::symlink_metadata(&target_abs).with_context(|| {
-                    format!(
-                        "OCI hardlink {} target {} does not exist inside rootfs",
-                        rel.display(),
-                        target_rel.display()
-                    )
-                })?;
-                if target_meta.file_type().is_symlink() || target_meta.is_dir() {
-                    bail!(
-                        "OCI hardlink {} target {} must be a regular file",
-                        rel.display(),
-                        target_rel.display()
-                    );
-                }
-                if fs::symlink_metadata(&dest).is_ok() {
-                    remove_path_force(&dest)?;
-                    remove_meta_subtree(meta_map, &rel);
-                }
-                fs::hard_link(&target_abs, &dest).with_context(|| {
-                    format!(
-                        "creating hard link {} -> {}",
-                        dest.display(),
-                        target_abs.display()
-                    )
-                })?;
-                let inherited = meta_map.get(&target_rel).copied().unwrap_or(emeta);
-                meta_map.insert(rel.clone(), inherited);
-                created_in_layer.insert(rel);
-            }
-            // Device nodes and FIFOs cannot be created unprivileged on the host
-            // and are safely skipped; PAX/GNU headers are handled by `tar`.
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn sanitize_relative_path(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -2625,25 +2269,6 @@ fn sanitize_relative_path(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
-}
-
-fn clear_lower_children(
-    dir_abs: &Path,
-    dir_rel: &Path,
-    created_in_layer: &HashSet<PathBuf>,
-    meta_map: &mut BTreeMap<PathBuf, EntryMeta>,
-) -> Result<()> {
-    let _ = make_writable(dir_abs);
-    for entry in fs::read_dir(dir_abs)? {
-        let entry = entry?;
-        let child_rel = dir_rel.join(entry.file_name());
-        if created_in_layer.contains(&child_rel) {
-            continue;
-        }
-        remove_path_force(&entry.path())?;
-        remove_meta_subtree(meta_map, &child_rel);
-    }
-    Ok(())
 }
 
 fn remove_path_force(path: &Path) -> Result<()> {
@@ -2728,7 +2353,7 @@ fn verify_file_sha256(path: &Path, expected: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn build_gzip_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn build_gzip_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         {
             let mut builder = tar::Builder::new(&mut gz);
@@ -2822,9 +2447,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut meta_map = BTreeMap::new();
-        unpack_layer_file(&layer1, &rootfs, &mut meta_map, None).unwrap();
-        unpack_layer_file(&layer2, &rootfs, &mut meta_map, None).unwrap();
+        layers::tests::apply_files(&rootfs, &[&layer1, &layer2], None).unwrap();
 
         assert_eq!(
             fs::read_to_string(rootfs.join("etc/keep.txt")).unwrap(),
@@ -2837,15 +2460,14 @@ mod tests {
             fs::read_to_string(rootfs.join("var/old/c.txt")).unwrap(),
             "new_c"
         );
-        assert!(!meta_map.contains_key(Path::new("etc/remove_me.txt")));
-        assert!(!meta_map.contains_key(Path::new("var/old/a.txt")));
 
         assert_eq!(
-            resolve_container_user("valkey", &rootfs),
+            resolve_container_user("valkey", |file| Ok(fs::read_to_string(rootfs.join(file))?))
+                .unwrap(),
             (Some(999), Some(998))
         );
         assert_eq!(
-            resolve_container_user("1000:1001", &rootfs),
+            resolve_container_user("1000:1001", |_| panic!("numeric IDs need no lookup")).unwrap(),
             (Some(1000), Some(1001))
         );
 
@@ -2922,8 +2544,7 @@ mod tests {
             b.finish().unwrap();
         }
 
-        let mut meta_map = BTreeMap::new();
-        unpack_layer_file(&layer_path, &rootfs, &mut meta_map, None).unwrap();
+        layers::tests::apply_files(&rootfs, &[&layer_path], None).unwrap();
 
         // Host directory and secret file must remain completely untouched.
         assert_eq!(fs::read_to_string(&victim_file).unwrap(), "host-secret");
@@ -2948,7 +2569,7 @@ mod tests {
                 .unwrap();
             b.finish().unwrap();
         }
-        assert!(unpack_layer_file(&hardlink_tar, &rootfs, &mut meta_map, None).is_err());
+        assert!(layers::tests::apply_files(&rootfs, &[&layer_path, &hardlink_tar], None).is_err());
         assert!(!rootfs.join("loot.txt").exists());
 
         // Malicious whiteout names `.wh...` (`..`) and `.wh..` (`.`) must fail closed.
@@ -2965,7 +2586,7 @@ mod tests {
                 b.finish().unwrap();
             }
             assert!(
-                unpack_layer_file(&wh_tar, &rootfs, &mut meta_map, None).is_err(),
+                layers::tests::apply_files(&rootfs, &[&wh_tar], None).is_err(),
                 "expected {bad_wh} to be rejected"
             );
             assert!(rootfs.is_dir());
@@ -3011,9 +2632,8 @@ mod tests {
         fs::write(&layer_gz, build_gzip_tar(&[("a.txt", b"hello")])).unwrap();
         let rootfs = tmp.join("rootfs");
         fs::create_dir_all(&rootfs).unwrap();
-        let mut meta_map = BTreeMap::new();
         let wrong_digest = format!("sha256:{}", "0".repeat(64));
-        assert!(unpack_layer_file(&layer_gz, &rootfs, &mut meta_map, Some(&wrong_digest)).is_err());
+        assert!(layers::tests::apply_files(&rootfs, &[&layer_gz], Some(&[wrong_digest])).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -3043,7 +2663,7 @@ mod tests {
     }
 
     #[test]
-    fn pack_rootfs_to_tar_preserves_exact_uid_gid_and_mode() {
+    fn layer_tar_preserves_exact_uid_gid_and_mode() {
         let tmp =
             std::env::temp_dir().join(format!("falsim-oci-owner-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -3073,12 +2693,8 @@ mod tests {
             b.finish().unwrap();
         }
 
-        let mut meta_map = BTreeMap::new();
-        unpack_layer_file(&in_layer, &rootfs, &mut meta_map, None).unwrap();
-        let merged = tmp.join("merged.tar");
-        pack_rootfs_to_tar(&rootfs, &meta_map, &merged).unwrap();
-
-        let mut archive = tar::Archive::new(File::open(&merged).unwrap());
+        layers::tests::apply_files(&rootfs, &[&in_layer], None).unwrap();
+        let mut archive = tar::Archive::new(File::open(rootfs.join("0.tar")).unwrap());
         let mut seen = BTreeMap::new();
         for e in archive.entries().unwrap() {
             let e = e.unwrap();
@@ -3242,25 +2858,18 @@ mod tests {
         );
         assert!(normalize_docker_image_id("sha256:short").is_err());
 
-        let tmp =
-            std::env::temp_dir().join(format!("falsim-oci-platform-check-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
         let ok_cfg = br#"{"os":"linux","architecture":"arm64","config":{"Cmd":["/bin/true"]}}"#;
-        let parsed = parse_raw_image_config(ok_cfg, &tmp, "arm64").unwrap();
+        let parsed = parse_raw_image_config(ok_cfg, "arm64").unwrap();
         assert_eq!(parsed.cmd, vec!["/bin/true"]);
 
         let wrong_arch = br#"{"os":"linux","architecture":"amd64","config":{"Cmd":["/bin/true"]}}"#;
-        let err = parse_raw_image_config(wrong_arch, &tmp, "arm64").unwrap_err();
+        let err = parse_raw_image_config(wrong_arch, "arm64").unwrap_err();
         assert!(err.to_string().contains("linux/amd64"));
         assert!(err.to_string().contains("linux/arm64"));
 
         let wrong_os = br#"{"os":"windows","architecture":"amd64","config":{}}"#;
-        let err = parse_raw_image_config(wrong_os, &tmp, "amd64").unwrap_err();
+        let err = parse_raw_image_config(wrong_os, "amd64").unwrap_err();
         assert!(err.to_string().contains("windows"));
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

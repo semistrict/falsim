@@ -783,6 +783,9 @@ pub struct PulledImageInfo {
     pub digest: String,
     pub image_hash: String,
     pub erofs_path: PathBuf,
+    /// Additional EROFS devices below erofs_path, in OverlayFS priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<falsim_trace::manifest::Layer>,
 }
 
 /// Pre-pulls and caches every OCI `image` (and builds every `build` Dockerfile)
@@ -829,6 +832,7 @@ pub fn pull_cluster_images(
             digest: resolved.digest,
             image_hash: resolved.image_hash,
             erofs_path: resolved.image_path,
+            layers: resolved.layers,
         });
     }
     Ok(out)
@@ -862,6 +866,7 @@ pub fn pull_targets(
             digest: img.digest,
             image_hash: img.image_hash,
             erofs_path: img.image_path,
+            layers: img.layers,
         });
     }
     Ok(out)
@@ -1954,8 +1959,8 @@ fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
 /// Validates the pure-data manifest invariants enforced by
 /// [`config_from_manifest`] (format version, network config JSON, `stop_when`,
 /// per-node `role`, memory bounds, and `(disk_image, disk_image_hash)` pairs)
-/// and returns every image path (`spec.image` and `disk_image`) named by
-/// `manifest`.
+/// and returns every image path (`spec.image`, `spec.layers` and `disk_image`)
+/// named by `manifest`.
 pub(crate) fn validate_manifest_and_collect_images(
     manifest: &ClusterManifest,
 ) -> Result<Vec<PathBuf>> {
@@ -1968,6 +1973,12 @@ pub(crate) fn validate_manifest_and_collect_images(
     for node in &manifest.nodes {
         parse_role(Some(&node.role))?;
         validate_manifest_node_root(node)?;
+        anyhow::ensure!(
+            node.spec.job.layers as usize == node.spec.layers.len(),
+            "layer count mismatch for node {:?}",
+            node.name
+        );
+        images.extend(node.spec.layers.iter().map(|l| l.path.clone()));
         if let Some(img) = &node.spec.image {
             images.push(img.clone());
         }
@@ -2179,6 +2190,47 @@ impl PreparedClusterTemplate {
     /// Prepared base cluster ID hashing all resolved node specs and images.
     pub fn base_id(&self) -> &RunId {
         &self.base.id
+    }
+
+    /// Old minimized OCI reproducers pin one filesystem. Keep the resolved
+    /// runtime defaults, rebuild the original job archive and check the
+    /// resulting cluster ID against the artifact before starting any VM.
+    pub(crate) fn with_legacy_oci_roots(
+        mut self,
+        inputs: &[crate::explore::ReproducerNodeInput],
+    ) -> Result<Self> {
+        let manifest = &mut self.base.manifest;
+        let config = &mut self.base.cluster_config;
+        for ((node, machine), pinned) in manifest.nodes.iter_mut().zip(&mut config.nodes).zip(inputs)
+        {
+            if node.oci_digest.is_none() || !pinned.lower_hashes.is_empty() {
+                continue;
+            }
+            let (Some(path), Some(hash)) = (&pinned.root_image, &pinned.root_image_hash) else {
+                continue;
+            };
+            let path = Path::new(path);
+            if !path.is_file() || crate::image::hash_file(path)? != *hash {
+                continue;
+            }
+            node.spec.image = Some(path.to_owned());
+            node.spec.image_hash = Some(hash.clone());
+            node.spec.layers.clear();
+            node.spec.job.layers = 0;
+            let restored = node.spec.config()?;
+            machine.config.image = restored.image;
+            machine.config.layers = restored.layers;
+            machine.config.initrd = restored.initrd;
+        }
+        manifest.id = compute_cluster_id(
+            &manifest.nodes,
+            &manifest.network_json,
+            config.stop_when,
+            config.max_virtual_ns,
+            config.slice_ns,
+        );
+        self.base.id = manifest.id.clone();
+        Ok(self)
     }
 
     fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
@@ -3079,6 +3131,7 @@ pub fn prepare_cluster(
             );
         }
         let mut oci_digest = None;
+        let mut layers = Vec::new();
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
         let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
@@ -3108,6 +3161,7 @@ pub fn prepare_cluster(
                 r
             };
             oci_digest = Some(resolved.digest);
+            layers = resolved.layers;
             oci_config = Some(resolved.config);
             (
                 Some(resolved.image_path),
@@ -3213,7 +3267,7 @@ pub fn prepare_cluster(
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: Sandbox::Shared,
-            layers: 0,
+            layers: layers.len().try_into()?,
             boot: None,
             net: Some(NetConfig {
                 interface: "eth0".into(),
@@ -3275,7 +3329,7 @@ pub fn prepare_cluster(
             kernel_debug: guest.kernel_debug.clone(),
             image,
             image_hash,
-            layers: Vec::new(),
+            layers,
             mem_mib: n.mem_mib.unwrap_or(default_mem),
             cores: n.cores.unwrap_or(default_cores),
             seed: node_seed,
@@ -4067,6 +4121,7 @@ impl ClusterRun {
                 .as_ref()
                 .map(|c| c.source.clone())
                 .unwrap_or_else(|| Source::Image {
+                    oci_digest: nm.oci_digest.clone(),
                     root: nm
                         .spec
                         .image
@@ -11114,6 +11169,68 @@ mod keyframe_file_tests {
             spec_err.to_string().contains("0..=1_000_000"),
             "ClusterSpecFile must reject sched_fuzz_ppm > 1_000_000: {spec_err}"
         );
+    }
+
+    #[test]
+    fn legacy_oci_reproducer_restores_only_the_verified_root() {
+        let dir = std::env::temp_dir().join(format!("falsim-oci-repro-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let root = dir.join("old.erofs");
+        let top = dir.join("top.erofs");
+        // Replay uses the recorded CPU settings. Preparing a new cluster
+        // would probe the host's KVM device just to choose those settings.
+        let mut manifest = crate::cluster_session::test_cluster_manifest(&["app"]);
+        let node = &mut manifest.nodes[0];
+        node.oci_digest = Some("source".into());
+        node.spec.kernel = dir.join("kernel");
+        node.spec.initrd = dir.join("initrd");
+        for path in [&node.spec.kernel, &node.spec.initrd, &root, &top] {
+            fs::write(path, path.as_os_str().as_encoded_bytes()).unwrap();
+        }
+        node.spec.job.root = Root::Image;
+        node.spec.image = Some(root.clone());
+        node.spec.image_hash = Some(crate::image::hash_file(&root).unwrap());
+        let cluster_config = config_from_manifest(&home, &manifest).unwrap();
+        manifest.id = compute_cluster_id(
+            &manifest.nodes,
+            &manifest.network_json,
+            cluster_config.stop_when,
+            cluster_config.max_virtual_ns,
+            cluster_config.slice_ns,
+        );
+        let old = PreparedClusterTemplate {
+            base: PreparedCluster {
+                id: manifest.id.clone(),
+                manifest,
+                cluster_config,
+            },
+            base_latency_ns: 0,
+            base_jitter_ns: 0,
+            spec_nemesis: None,
+            default_nemesis: NemesisConfig::default(),
+        };
+        let pinned = crate::explore::ReproducerNodeInput::from_manifest(old.base_manifest());
+        let mut layered = old.clone();
+        let node = &mut layered.base.manifest.nodes[0];
+        node.spec.image = Some(top.clone());
+        node.spec.image_hash = Some(crate::image::hash_file(&top).unwrap());
+        node.spec.layers.push(falsim_trace::manifest::Layer {
+            path: root.clone(),
+            hash: crate::image::hash_file(&root).unwrap(),
+        });
+        node.spec.job.layers = 1;
+        layered.base.cluster_config.nodes[0].config = node.spec.config().unwrap();
+        let restored = layered.clone().with_legacy_oci_roots(&pinned).unwrap();
+        assert_eq!(restored.base_id(), old.base_id());
+        let machine = &restored.base.cluster_config.nodes[0].config;
+        assert_eq!(machine.image.as_ref(), Some(&root));
+        assert!(machine.layers.is_empty());
+        assert_eq!(machine.initrd, old.base.cluster_config.nodes[0].config.initrd);
+        fs::write(&root, b"changed").unwrap();
+        let rejected = layered.with_legacy_oci_roots(&pinned).unwrap();
+        assert_ne!(rejected.base_id(), old.base_id());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

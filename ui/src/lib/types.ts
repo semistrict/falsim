@@ -19,6 +19,7 @@ export interface OciCachedImage {
   platform: string;
   erofsPath: string;
   erofsBytes: number;
+  erofsLayers: number;
   entrypoint: string[];
   cmd: string[];
   env: string[];

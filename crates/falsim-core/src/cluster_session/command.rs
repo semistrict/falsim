@@ -24,6 +24,17 @@ impl PreparedCluster {
             ..NetSwitchConfig::default()
         };
         let network_json = serde_json::to_value(network)?;
+        let oci_digest = match &input.source {
+            Source::Image {
+                oci_digest: Some(digest),
+                ..
+            } => Some(digest.clone()),
+            _ if spec.layers.is_empty() => spec
+                .image
+                .as_deref()
+                .and_then(|p| crate::oci::cache::erofs_digest(home, p)),
+            _ => None,
+        };
         let node = ClusterNodeManifest {
             source_inputs: None,
             name: "main".into(),
@@ -58,10 +69,7 @@ impl PreparedCluster {
             virtio_fast_path: false,
             fast_restart: false,
             root_blk: spec.job.root_blk,
-            oci_digest: spec
-                .image
-                .as_deref()
-                .and_then(|p| crate::oci::cache::erofs_digest(home, p)),
+            oci_digest,
             spec,
         };
         let id = compute_cluster_id(

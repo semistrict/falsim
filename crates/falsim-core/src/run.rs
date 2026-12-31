@@ -141,20 +141,35 @@ impl SpecExt for Spec {
 
         if self.job.layers as usize != self.layers.len() {
             bail!(
-                "the job mounts {} store layers, and the run has {}",
+                "the job mounts {} lower layers, and the run has {}",
                 self.job.layers,
                 self.layers.len()
             );
         }
 
-        // Each store layer is the one the run was recorded with. A layer is
-        // the user's file, outside the home, and the run names it by path:
-        // a file rebuilt in place since would give the guest other bytes,
-        // which a replay or a restored keyframe would read without a word.
+        if !self.layers.is_empty() && self.job.root == falsim_init::Root::Image {
+            let path = self
+                .image
+                .as_ref()
+                .context("layered root is missing its top image")?;
+            let hash = self
+                .image_hash
+                .as_ref()
+                .context("layered root is missing its top hash")?;
+            if crate::image::hash_file(path)? != *hash {
+                bail!(
+                    "top layer {} changed since the run was recorded",
+                    path.display()
+                );
+            }
+        }
+
+        // Both OCI and store layers must match the recorded bytes on replay
+        // and when restoring a keyframe.
         for layer in &self.layers {
             if crate::image::hash_file(&layer.path)? != layer.hash {
                 bail!(
-                    "store layer {} changed since the run was recorded; put back the layer \
+                    "lower layer {} changed since the run was recorded; put back the layer \
                      the run used, or record the run again",
                     layer.path.display()
                 );
@@ -2212,6 +2227,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn oci_layer_order_and_contents_are_recorded() {
+        let dir = std::env::temp_dir().join(format!("falsim-oci-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut spec = spec();
+        spec.initrd = dir.join("initrd");
+        fs::write(&spec.initrd, b"initramfs").unwrap();
+        let top = dir.join("top");
+        fs::write(&top, b"app").unwrap();
+        spec.job.root = falsim_init::Root::Image;
+        spec.image = Some(top.clone());
+        spec.image_hash = Some(crate::image::hash_file(&top).unwrap());
+        let flat = spec.id();
+        for name in ["middle", "base"] {
+            let path = dir.join(name);
+            fs::write(&path, name).unwrap();
+            spec.layers.push(falsim_trace::manifest::Layer {
+                hash: crate::image::hash_file(&path).unwrap(),
+                path,
+            });
+        }
+        assert!(spec.config().is_err());
+        spec.job.layers = 2;
+        let layered = spec.id();
+        assert_ne!(flat, layered);
+        assert_eq!(
+            spec.config().unwrap().layers,
+            [dir.join("middle"), dir.join("base")]
+        );
+        spec.layers.reverse();
+        assert_ne!(layered, spec.id());
+        fs::write(&top, b"other").unwrap();
+        assert!(spec.config().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_guest_that_powered_off_stopped_cleanly() {
         // A guest that powered off is the clean stop the CLI and the app
         // recognize; a machine that never stopped has no stop to record.
@@ -3030,7 +3081,10 @@ pub(crate) mod tests {
             id: self::id(id),
             name: name.into(),
             created,
-            source: Source::Image { root: "/".into() },
+            source: Source::Image {
+                root: "/".into(),
+                oci_digest: None,
+            },
             spec: spec(),
             parent: None,
             shared_keyframes: None,
