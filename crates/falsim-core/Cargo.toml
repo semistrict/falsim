@@ -13,10 +13,10 @@ workspace = true
 
 [dependencies]
 tempfile = "3"
-falsim-init = { version = "0.4.0", path = "../falsim-init" }
-falsim-trace = { version = "0.4.0", path = "../falsim-trace" }
-falsim-store = { version = "0.4.0", path = "../falsim-store" }
-falsim-vmm = { version = "0.4.0", path = "../falsim-vmm" }
+falsim-init = { version = "0.5.0", path = "../falsim-init" }
+falsim-trace = { version = "0.5.0", path = "../falsim-trace" }
+falsim-store = { version = "0.5.0", path = "../falsim-store" }
+falsim-vmm = { version = "0.5.0", path = "../falsim-vmm" }
 # Keyframes and per-session synchronous SQLite metadata store via Diesel.
 bincode = "1"
 diesel = { version = "2", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
