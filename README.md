@@ -26,7 +26,7 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 - **Multi-node cluster simulation**: virtual Ethernet switch with deterministic latency, jitter, packet drops, asymmetric partitions, clock skew/drift, crash/restart, VirtIO disk power-loss and torn writes, and nemesis fault injection.
 - **Sub-10ms branching exploration**: in-RAM dirty-page checkpointing and parallel coverage-guided exploration (`falsim explore`) with automatic failure deduplication and delta-debugging reproducer minimization.
 - **Antithesis SDK compatibility**: built-in universal zero-dependency `/usr/lib/libvoidstar.so` shim, JSONL assertion/property catalog, guidance hill-climbing, v2 coverage leases, and deterministic edge pausing.
-- [Rust tests](sdk/README.md#rust-tests-with-cargo-and-nextest) run inside a simulated cluster with `#[falsim_test::test]`. Select cases with `cargo test` or `cargo nextest run`.
+- [Rust tests](sdk/README.md#rust-tests-with-cargo-and-nextest) run inside a simulated cluster with `#[falsim_test::test]`. Select cases with `cargo test` or `cargo nextest run`. Use [guided exploration](sdk/README.md#guided-exploration-of-one-rust-test) to search a case locally or on Hotbed.
 - **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsim serve` and `from falsim import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
 - **Time-travel debugging**: exact replay, [retroactive tracing](docs/tracing.md), `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
 

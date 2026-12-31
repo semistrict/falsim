@@ -29,6 +29,9 @@ pub use spec::{ClusterSpecFile, ForkBranchResult};
 pub type Report = spec::ForkRunReport;
 
 mod driver;
+mod explore;
+mod hotbed;
+pub use explore::Explore;
 mod server;
 pub mod sim;
 
@@ -108,6 +111,7 @@ pub struct Suite {
     schedule: Option<u64>,
     replay: Option<Replay>,
     cache: Option<String>,
+    explore: Option<Explore>,
     request: RunForkTreeRequest,
 }
 
@@ -152,6 +156,13 @@ impl Suite {
     /// Override the location used to scope recording and snapshot IDs.
     pub fn entry_point(mut self, path: impl Into<PathBuf>) -> Self {
         self.entry_point = Some(path.into());
+        self
+    }
+
+    /// Run the annotated case as a guided search. Configure the seed with
+    /// `seed` and concurrent search workers with `max_workers`.
+    pub fn explore(mut self, options: Explore) -> Self {
+        self.explore = Some(options);
         self
     }
 
@@ -280,24 +291,12 @@ impl Suite {
         Ok(report)
     }
 
-    async fn run_tree(
-        self,
-        server: &mut Server,
+    async fn workload_spec(
+        &mut self,
+        server: Option<&mut Server>,
         test: Option<&str>,
-    ) -> Result<(Report, Vec<String>, Replay)> {
-        let replay = match self.replay {
-            Some(mode) => mode,
-            None => Replay::from_env()?,
-        };
-        ensure!(
-            replay != Replay::Every
-                || !matches!(
-                    std::env::var("FALSIM_KEYFRAMES").as_deref(),
-                    Ok("0" | "false" | "no" | "off")
-                ),
-            "Replay::Every requires keyframes. Remove the FALSIM_KEYFRAMES override"
-        );
-        let mut workload: ClusterSpecFile = match self.workload {
+    ) -> Result<Value> {
+        let mut workload: ClusterSpecFile = match self.workload.take() {
             Some(Workload::Path(path)) if path.extension().is_some_and(|e| e == "json") => {
                 let data = tokio::fs::read(&path)
                     .await
@@ -310,6 +309,7 @@ impl Suite {
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("expected a UTF-8 Compose path"))?;
                 let mut response = server
+                    .context("Compose requires a local server")?
                     .json(
                         "FromCompose",
                         FromComposeRequest {
@@ -323,7 +323,7 @@ impl Suite {
             Some(Workload::Inline(spec)) => *spec,
             None => serde_json::from_value(json!({"name":"rust", "nodes":[]}))?,
         };
-        for (name, overrides) in self.overrides {
+        for (name, overrides) in std::mem::take(&mut self.overrides) {
             let node = workload
                 .nodes
                 .iter_mut()
@@ -336,8 +336,37 @@ impl Suite {
         }
         let mut spec = serde_json::to_value(workload)?;
         if let Some(name) = test {
-            driver::append(&mut spec, name).await?;
+            driver::append(&mut spec, name, self.explore.is_some()).await?;
         }
+        spec["entry_point"] = serde_json::to_value(&self.entry_point)?;
+        spec["wall_timeout_ms"] = json!(self.request.wall_timeout_ms);
+        Ok(spec)
+    }
+
+    async fn run_tree(
+        mut self,
+        server: &mut Server,
+        test: Option<&str>,
+    ) -> Result<(Report, Vec<String>, Replay)> {
+        ensure!(
+            self.explore.is_none(),
+            "explore requires #[falsim_test::test]"
+        );
+        let replay = match self.replay {
+            Some(mode) => mode,
+            None => Replay::from_env()?,
+        };
+        ensure!(
+            replay != Replay::Every
+                || !matches!(
+                    std::env::var("FALSIM_KEYFRAMES").as_deref(),
+                    Ok("0" | "false" | "no" | "off")
+                ),
+            "Replay::Every requires keyframes. Remove the FALSIM_KEYFRAMES override"
+        );
+        let mut spec = self.workload_spec(Some(server), test).await?;
+        spec["seed"] = json!(self.seed);
+        spec["schedule"] = json!(self.schedule);
         let nodes = spec["nodes"].as_array().context("missing nodes")?;
         ensure!(!nodes.is_empty(), "Suite::run requires a workload");
         let drivers: Vec<_> = nodes
@@ -345,10 +374,6 @@ impl Suite {
             .filter(|n| n["role"] == "driver" || nodes.len() == 1)
             .filter_map(|node| node["name"].as_str().map(str::to_owned))
             .collect();
-        spec["entry_point"] = serde_json::to_value(self.entry_point)?;
-        spec["seed"] = json!(self.seed);
-        spec["schedule"] = json!(self.schedule);
-        spec["wall_timeout_ms"] = json!(self.request.wall_timeout_ms);
         let mut request = self.request;
         request.start_params_json = Some(serde_json::to_string(&spec)?);
         request.keyframes = Some(true);

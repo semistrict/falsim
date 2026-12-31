@@ -29,7 +29,11 @@ pub fn __run<T: Termination>(
         assert_eq!(expected, name, "wrong Falsim guest test");
         let code = guest_test(name, body);
         if code == ExitCode::SUCCESS {
-            sim::report(completion(name)).expect("reporting test completion");
+            if std::env::var_os("FALSIM_RUST_EXPLORE").is_some() {
+                falsim_sdk::probe_max!("falsim-rust-completed", 1);
+            } else {
+                sim::report(completion(name)).expect("reporting test completion");
+            }
         }
         return code;
     }
@@ -37,7 +41,12 @@ pub fn __run<T: Termination>(
     suite
         .entry_point
         .get_or_insert_with(|| format!("{file}-{name}").into());
-    if let Err(e) = suite.execute(Some(name)) {
+    let result = if suite.explore.is_some() {
+        suite.run_explore(name)
+    } else {
+        suite.execute(Some(name)).map(drop)
+    };
+    if let Err(e) = result {
         eprintln!("Falsim test {name} failed: {e:#}");
         return ExitCode::FAILURE;
     }
@@ -62,7 +71,7 @@ pub(super) fn check_completion(
     Ok(())
 }
 
-pub(super) async fn append(spec: &mut Value, name: &str) -> Result<()> {
+pub(super) async fn append(spec: &mut Value, name: &str, explore: bool) -> Result<()> {
     let nodes = spec["nodes"]
         .as_array_mut()
         .context("missing workload nodes")?;
@@ -93,10 +102,14 @@ pub(super) async fn append(spec: &mut Value, name: &str) -> Result<()> {
         }
     };
     mounts.push(json!({"source": exe, "target": PROGRAM, "read_only": true}));
+    let mut env = vec![format!("{CASE}={name}")];
+    if explore {
+        env.push("FALSIM_RUST_EXPLORE=1".into());
+    }
     nodes.push(json!({
         "name": DRIVER, "role": "driver", "mounts": mounts,
         "command": [PROGRAM, "--exact", filter, "--include-ignored", "--nocapture", "--test-threads=1"],
-        "env": [format!("{CASE}={name}")],
+        "env": env,
     }));
     spec["stop_when"] = json!("driver");
     Ok(())
@@ -176,7 +189,7 @@ mod tests {
         for node in [json!({"role":"driver"}), json!({"name":DRIVER})] {
             let mut spec = json!({"nodes":[node]});
             let original = spec.clone();
-            assert!(append(&mut spec, "crate::case").await.is_err());
+            assert!(append(&mut spec, "crate::case", false).await.is_err());
             assert_eq!(spec, original);
         }
     }
