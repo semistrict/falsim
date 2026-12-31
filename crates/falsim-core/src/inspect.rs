@@ -156,10 +156,28 @@ pub fn cat_on_machine(
     pid: Option<u32>,
     path: &str,
 ) -> Result<Inspection> {
+    cat_on_machine_bounded(machine, step, pid, path, None, None)
+}
+
+/// Like [`cat_on_machine`], bounding collected stdout bytes and total
+/// inspection execution steps so an in-guest `/sim/cat` call cannot exhaust
+/// host memory or stall a simulation on a non-terminating device/FIFO.
+pub(crate) fn cat_on_machine_bounded(
+    machine: &mut Machine,
+    step: u64,
+    pid: Option<u32>,
+    path: &str,
+    max_bytes: Option<usize>,
+    max_steps: Option<u64>,
+) -> Result<Inspection> {
     let path = path.to_string();
     machine.request_inspection(&InspectRequest::Cat { pid, path }.args())?;
 
-    let mut answer = Answer::default();
+    let mut answer = Answer {
+        max_stdout_bytes: max_bytes,
+        max_steps,
+        ..Answer::default()
+    };
     let status = finish(machine, step, &mut answer, "the file could be read")?;
     Ok(answer.into_inspection(status))
 }
@@ -181,10 +199,27 @@ pub fn list_on_machine(
     pid: Option<u32>,
     path: &str,
 ) -> Result<Inspection> {
+    list_on_machine_bounded(machine, step, pid, path, None, None)
+}
+
+/// Like [`list_on_machine`], bounding collected listing bytes and total
+/// inspection execution steps for in-guest `/sim/files`.
+pub(crate) fn list_on_machine_bounded(
+    machine: &mut Machine,
+    step: u64,
+    pid: Option<u32>,
+    path: &str,
+    max_bytes: Option<usize>,
+    max_steps: Option<u64>,
+) -> Result<Inspection> {
     let path = path.to_string();
     machine.request_inspection(&InspectRequest::List { pid, path }.args())?;
 
-    let mut answer = Answer::default();
+    let mut answer = Answer {
+        max_stdout_bytes: max_bytes,
+        max_steps,
+        ..Answer::default()
+    };
     let status = finish(
         machine,
         step,
@@ -492,6 +527,11 @@ fn finish(
         if let Some(refused) = answer.tree.as_mut().and_then(|tree| tree.refused.take()) {
             return Err(refused).context("writing the tree");
         }
+        if answer.stdout_overflow {
+            let cap = answer.max_stdout_bytes.unwrap_or(0);
+            answer.stderr = format!("inspection output exceeded {cap}-byte limit").into_bytes();
+            return Ok(InspectStatus::Failed);
+        }
         if let Some(status) = answer.status {
             return Ok(status);
         }
@@ -503,6 +543,14 @@ fn finish(
         }
         if answer.pid.is_none() && machine.step() >= step + START_WITHIN_STEPS {
             bail!("the VM did not start the inspection within {START_WITHIN_STEPS} steps");
+        }
+        if let Some(limit) = answer.max_steps
+            && machine.step() >= step.saturating_add(limit)
+        {
+            answer.stderr =
+                format!("inspection exceeded {limit}-step execution budget before {what}")
+                    .into_bytes();
+            return Ok(InspectStatus::Failed);
         }
     }
 }
@@ -542,6 +590,9 @@ struct Answer<'a> {
     pid: Option<u32>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    max_stdout_bytes: Option<usize>,
+    stdout_overflow: bool,
+    max_steps: Option<u64>,
     status: Option<InspectStatus>,
     /// Where a shell's output goes, as it arrives.
     console: Option<Console>,
@@ -594,7 +645,7 @@ impl Observer for Answer<'_> {
             .tree
             .as_ref()
             .is_some_and(|tree| tree.refused.is_some());
-        self.status.is_some() || refused
+        self.status.is_some() || self.stdout_overflow || refused
     }
 
     fn record(&mut self, step: u64, record: &[u8]) {
@@ -637,7 +688,16 @@ impl Observer for Answer<'_> {
             }
             match (*fd, &mut self.tree) {
                 (STDOUT_FD, Some(tree)) => tree.feed(bytes),
-                (STDOUT_FD, None) => self.stdout.extend_from_slice(bytes),
+                (STDOUT_FD, None) => {
+                    if let Some(limit) = self.max_stdout_bytes
+                        && self.stdout.len().saturating_add(bytes.len()) > limit
+                    {
+                        self.stdout_overflow = true;
+                        self.done.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    self.stdout.extend_from_slice(bytes);
+                }
                 (STDERR_FD, _) => self.stderr.extend_from_slice(bytes),
                 _ => {}
             }

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Assertions and test marks for Falsim's falsim check"
 repository = "https://github.com/semistrict/falsim"
 
+[dependencies]
+serde_json = "1"
+
 [features]
 # `__sanitizer_cov_8bit_counters_init`, which maps a program's sanitizer
 # edge counters onto Falsim's coverage region (see src/cov.rs).

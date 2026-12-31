@@ -151,7 +151,11 @@ fn verify(at: u64, outcome: &ClusterOutcome, signals: &[ControlSignal]) -> Resul
     let mut owners = BTreeMap::<String, (u64, String)>::new();
     let mut observed = BTreeMap::new();
     let mut logs = BTreeMap::<String, Vec<Call>>::new();
-    let mut events: Vec<_> = signals.iter().filter(|s| s.is_recovery_event()).collect();
+    // Only the switch assigns operation IDs and stamps the issuing boot.
+    let mut events: Vec<_> = signals
+        .iter()
+        .filter(|s| s.seq < crate::guest_control::SYNTHETIC_MARK_SEQ_BASE && s.is_recovery_event())
+        .collect();
     events.sort_by_key(|s| (s.ns, s.seq));
     for s in events {
         let stamp: Stamp = serde_json::from_str(&s.payload).context("invalid recovery stamp")?;
@@ -348,6 +352,24 @@ mod tests {
             event(5, "observe", json!({"key":"k","value":value})),
             event(6, "verified", Value::Null),
         ]
+    }
+
+    #[test]
+    fn synthetic_marks_cannot_supply_or_invalidate_switch_verification() {
+        let mut events = history("ok", Some("a"));
+        let mut mark = events.pop().unwrap();
+        mark.seq = crate::guest_control::SYNTHETIC_MARK_SEQ_BASE;
+        events.push(mark.clone());
+        assert!(
+            judge(&events)
+                .unwrap_err()
+                .to_string()
+                .contains("missing falsim.verified")
+        );
+        mark.payload.clear();
+        events.push(mark);
+        events.push(event(7, "verified", Value::Null));
+        judge(&events).unwrap();
     }
 
     #[test]

@@ -36,18 +36,44 @@ _fd = None
 _opened = False
 
 
+def _before_fork():
+    _lock.acquire()
+
+
+def _after_parent():
+    _lock.release()
+
+
+def _after_child():
+    """Re-initialize module lock and per-process dedup set after os.fork() so a
+    child process never inherits a locked mutex or suppresses parent marks."""
+    global _lock
+    _lock = threading.Lock()
+    _sent.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_parent,
+        after_in_child=_after_child,
+    )
+
+
 def _device():
     """The device's descriptor, opened once; None outside Falsim."""
     global _fd, _opened
     with _lock:
         if not _opened:
-            _opened = True
+            fd = None
             for path in DEVICES:
                 try:
-                    _fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+                    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
                     break
                 except OSError:
-                    _fd = None
+                    fd = None
+            _fd = fd
+            _opened = True
         return _fd
 
 

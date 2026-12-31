@@ -67,20 +67,60 @@ function encodePayload(payload: unknown): { body: Buffer; contentType: string } 
 function decodeChunkedBody(raw: Buffer): Buffer {
   const parts: Buffer[] = [];
   let offset = 0;
+  let sawEnd = false;
   while (offset < raw.length) {
     const lineEnd = raw.indexOf("\r\n", offset);
-    if (lineEnd < 0) break;
+    if (lineEnd < 0) {
+      throw new GuestError("truncated chunk header in HTTP response");
+    }
     const sizeHex = raw.subarray(offset, lineEnd).toString("latin1").split(";", 1)[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
+      throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
+    }
     const size = Number.parseInt(sizeHex, 16);
-    if (!Number.isFinite(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0) {
       throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
     }
     offset = lineEnd + 2;
-    if (size === 0) break;
+    if (size === 0) {
+      while (true) {
+        const trailerEnd = raw.indexOf("\r\n", offset);
+        if (trailerEnd < 0) {
+          throw new GuestError("truncated final chunk trailer in HTTP response");
+        }
+        if (trailerEnd === offset) {
+          sawEnd = true;
+          break;
+        }
+        offset = trailerEnd + 2;
+      }
+      break;
+    }
+    if (
+      size > raw.length - offset - 2 ||
+      raw.subarray(offset + size, offset + size + 2).toString("latin1") !== "\r\n"
+    ) {
+      throw new GuestError("truncated chunk body in HTTP response");
+    }
     parts.push(raw.subarray(offset, offset + size));
     offset += size + 2; // skip trailing \r\n
   }
+  if (!sawEnd) {
+    throw new GuestError("unterminated chunked HTTP response body");
+  }
   return Buffer.concat(parts);
+}
+
+const MAX_GUEST_PID = 2_147_483_647;
+
+function validateGuestPid(pid: number | undefined): number | undefined {
+  if (pid === undefined) return undefined;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid < 1 || pid > MAX_GUEST_PID) {
+    throw new GuestError(
+      `pid must be an integer between 1 and ${MAX_GUEST_PID}, got ${String(pid)}`,
+    );
+  }
+  return pid;
 }
 
 interface RawHttpResponse {
@@ -190,8 +230,49 @@ async function httpRequest(
           respHeaders[k] = v;
         }
       }
-      const te = (respHeaders["transfer-encoding"] ?? "").toLowerCase();
-      const decodedBody = te.includes("chunked") ? decodeChunkedBody(respBody) : respBody;
+      const te = (respHeaders["transfer-encoding"] ?? "").trim().toLowerCase();
+      let decodedBody: Buffer;
+      if (te.length > 0) {
+        if (te !== "chunked") {
+          finish(
+            new GuestError(
+              `unsupported Transfer-Encoding ${JSON.stringify(te)} from ${baseUrl}${reqPath}`,
+            ),
+          );
+          return;
+        }
+        try {
+          decodedBody = decodeChunkedBody(respBody);
+        } catch (err) {
+          finish(err instanceof Error ? err : new GuestError(String(err)));
+          return;
+        }
+      } else if ("content-length" in respHeaders) {
+        const expected = Number.parseInt(respHeaders["content-length"], 10);
+        if (
+          !Number.isFinite(expected) ||
+          expected < 0 ||
+          String(expected) !== respHeaders["content-length"].trim()
+        ) {
+          finish(
+            new GuestError(
+              `invalid Content-Length ${JSON.stringify(respHeaders["content-length"])} from ${baseUrl}${reqPath}`,
+            ),
+          );
+          return;
+        }
+        if (respBody.length !== expected) {
+          finish(
+            new GuestError(
+              `incomplete HTTP response body from ${baseUrl}${reqPath}: expected ${expected} bytes, got ${respBody.length}`,
+            ),
+          );
+          return;
+        }
+        decodedBody = respBody;
+      } else {
+        decodedBody = respBody;
+      }
       finish(null, { status, headers: respHeaders, body: decodedBody });
     });
   });
@@ -565,6 +646,23 @@ export class GuestNodeControl {
     return this.sim.setDiskFaults(this.name, faults);
   }
 
+  stallDisk(
+    duration: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; until_ns: number }> {
+    return this.sim.stallDisk(this.name, duration);
+  }
+
+  unstallDisk(): Promise<{ ok: true; node: string }> {
+    return this.sim.unstallDisk(this.name);
+  }
+
+  setDiskError(
+    ioErrorPpm: number,
+    duration?: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; io_error_ppm: number; until_ns: number }> {
+    return this.sim.setDiskError(this.name, ioErrorPpm, duration);
+  }
+
   sendInput(data: string): Promise<{ ok: true; node: string }> {
     return this.sim.sendInput(this.name, data);
   }
@@ -591,6 +689,24 @@ export class GuestNodeControl {
 
   diskStats(): Promise<Record<string, unknown>> {
     return this.sim.diskStats(this.name);
+  }
+
+  cat(filePath: string, opts: { pid?: number } = {}): Promise<Buffer> {
+    return this.sim.cat(this.name, filePath, opts);
+  }
+
+  files(
+    dirPath: string,
+    opts: { pid?: number } = {},
+  ): Promise<{
+    ok: true;
+    node: string;
+    path: string;
+    found: boolean;
+    entries: Array<Record<string, unknown>>;
+    error: string | null;
+  }> {
+    return this.sim.files(this.name, dirPath, opts);
   }
 }
 
@@ -821,6 +937,41 @@ export class GuestSimClient {
     return this.call("set-disk-faults", { node, faults: normalizeDiskFaultsBody(faults) });
   }
 
+  stallDisk(
+    node: string,
+    duration: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; until_ns: number }> {
+    const body: Record<string, unknown> = { node };
+    if (typeof duration === "number") {
+      body.duration_ms = Math.trunc(duration);
+    } else {
+      if (duration.durationMs !== undefined) body.duration_ms = Math.trunc(duration.durationMs);
+      if (duration.durationUs !== undefined) body.duration_us = Math.trunc(duration.durationUs);
+      if (duration.durationNs !== undefined) body.duration_ns = Math.trunc(duration.durationNs);
+    }
+    return this.call("stall-disk", body);
+  }
+
+  unstallDisk(node: string): Promise<{ ok: true; node: string }> {
+    return this.call("unstall-disk", { node });
+  }
+
+  setDiskError(
+    node: string,
+    ioErrorPpm: number,
+    duration?: GuestDurationOptions | number,
+  ): Promise<{ ok: true; node: string; io_error_ppm: number; until_ns: number }> {
+    const body: Record<string, unknown> = { node, io_error_ppm: Math.trunc(ioErrorPpm) };
+    if (typeof duration === "number") {
+      body.duration_ms = Math.trunc(duration);
+    } else if (duration) {
+      if (duration.durationMs !== undefined) body.duration_ms = Math.trunc(duration.durationMs);
+      if (duration.durationUs !== undefined) body.duration_us = Math.trunc(duration.durationUs);
+      if (duration.durationNs !== undefined) body.duration_ns = Math.trunc(duration.durationNs);
+    }
+    return this.call("set-disk-error", body);
+  }
+
   sendInput(node: string, data: string): Promise<{ ok: true; node: string }> {
     return this.call("send-input", { node, data });
   }
@@ -896,6 +1047,51 @@ export class GuestSimClient {
 
   diskStats(node: string): Promise<Record<string, unknown>> {
     return this.call("disk-stats", { node });
+  }
+
+  async cat(node: string, filePath: string, opts: { pid?: number } = {}): Promise<Buffer> {
+    const payload: Record<string, unknown> = { node, path: filePath };
+    const pid = validateGuestPid(opts.pid);
+    if (pid !== undefined) payload.pid = pid;
+    const res = await httpRequest(this.baseUrl, "POST", "/sim/cat", {
+      body: Buffer.from(JSON.stringify(payload), "utf8"),
+      contentType: "application/json",
+      timeoutMs: 30_000,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      const text = res.body.toString("utf8");
+      let msg = text || `HTTP ${res.status}`;
+      if (text.length > 0) {
+        try {
+          const parsed = JSON.parse(text) as { error?: unknown };
+          if (parsed && typeof parsed === "object" && "error" in parsed) {
+            msg = String(parsed.error);
+          }
+        } catch {
+          // Keep raw response text.
+        }
+      }
+      throw new GuestError(`POST /sim/cat failed (${res.status}): ${msg}`, res.status);
+    }
+    return res.body;
+  }
+
+  async files(
+    node: string,
+    dirPath: string,
+    opts: { pid?: number } = {},
+  ): Promise<{
+    ok: true;
+    node: string;
+    path: string;
+    found: boolean;
+    entries: Array<Record<string, unknown>>;
+    error: string | null;
+  }> {
+    const body: Record<string, unknown> = { node, path: dirPath };
+    const pid = validateGuestPid(opts.pid);
+    if (pid !== undefined) body.pid = pid;
+    return this.call("files", body);
   }
 
   signals(sinceSeq?: number): Promise<{ ok: true; signals: unknown[] }> {

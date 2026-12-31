@@ -1371,6 +1371,13 @@ impl NetSwitch {
         std::mem::take(&mut self.host_rx)
     }
 
+    /// Reserves one monotonic signal sequence number on the virtual coordinator
+    /// so synthetic Antithesis marks stay strictly ordered ahead of later
+    /// `POST /signal/<name>` acknowledgments.
+    pub(crate) fn bump_control_signal_seq(&mut self) -> u64 {
+        self.control.bump_signal_seq()
+    }
+
     /// Pending branch-scheduled dynamic faults `(at_ns, kind)` sorted by `at_ns`.
     pub fn dynamic_faults(&self) -> &[(u64, FaultKind)] {
         &self.dynamic_faults

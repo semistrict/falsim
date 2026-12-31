@@ -19,7 +19,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import pickle
+import threading
 from typing import Any, Awaitable, Callable, Dict, Iterable, Literal, Mapping, Optional, Tuple, TypeVar, overload
 from urllib.parse import quote, urlsplit
 
@@ -34,23 +36,155 @@ from .cov import (
 )
 from .types import ClusterError
 
+# --- In-guest /dev/falsim assertion & test marks (pure stdlib, fork-safe) ---
+
+_MARK_DEVICES = ("/dev/falsim", "/falsim/mark")
+_MARK_PREFIX = "falsim-sdk 1"
+_MARK_LINE_MAX = 4000
+
+PASS = "pass"
+FAIL = "fail"
+SKIP = "skip"
+
+_mark_lock = threading.Lock()
+_mark_sent: set[str] = set()
+_mark_fd: Optional[int] = None
+_mark_opened = False
+
+
+def _mark_before_fork() -> None:
+    _mark_lock.acquire()
+
+
+def _mark_after_parent() -> None:
+    _mark_lock.release()
+
+
+def _mark_after_child() -> None:
+    global _mark_lock
+    _mark_lock = threading.Lock()
+    _mark_sent.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_mark_before_fork,
+        after_in_parent=_mark_after_parent,
+        after_in_child=_mark_after_child,
+    )
+
+
+def _mark_device() -> Optional[int]:
+    global _mark_fd, _mark_opened
+    with _mark_lock:
+        if not _mark_opened:
+            fd: Optional[int] = None
+            for path in _MARK_DEVICES:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+                    break
+                except OSError:
+                    fd = None
+            _mark_fd = fd
+            _mark_opened = True
+        return _mark_fd
+
+
+def _mark_say(words: str) -> None:
+    fd = _mark_device()
+    if fd is None:
+        return
+    line = (
+        f"{_MARK_PREFIX} {words}".replace("\r", " ").replace("\n", " ").encode()[:_MARK_LINE_MAX]
+        + b"\n"
+    )
+    try:
+        os.write(fd, line)
+    except OSError:
+        pass
+
+
+def _mark_say_once(key: str, words: Callable[[], str]) -> None:
+    if _mark_device() is None:
+        return
+    with _mark_lock:
+        if key in _mark_sent:
+            return
+        _mark_sent.add(key)
+    _mark_say(words())
+
+
+def _mark_with(words: str, message: str) -> str:
+    return f"{words} {message}" if message else words
+
+
+def always(cond: bool, id: str, message: str = "") -> bool:
+    """Assert that ``cond`` holds every time execution reaches this site."""
+    if cond:
+        _mark_say_once(f"always pass {id}", lambda: f"always pass {id}")
+    else:
+        _mark_say_once(f"always fail {id}", lambda: _mark_with(f"always fail {id}", message))
+    return bool(cond)
+
+
+def sometimes(cond: bool, id: str) -> bool:
+    """Record that some run should make ``cond`` true at this site."""
+    words = f"sometimes {'hit' if cond else 'miss'} {id}"
+    _mark_say_once(words, lambda: words)
+    return bool(cond)
+
+
+def unreachable(id: str, message: str = "") -> None:
+    """Mark a branch that no run should ever execute."""
+    _mark_say_once(f"unreachable {id}", lambda: _mark_with(f"unreachable {id}", message))
+
+
+def point() -> None:
+    """Emit a zero-byte schedule point on ``/dev/falsim``."""
+    fd = _mark_device()
+    if fd is None:
+        return
+    try:
+        os.write(fd, b"")
+    except OSError:
+        pass
+
+
+def test_begin(name: str) -> None:
+    """Mark the start of a named test."""
+    _mark_say(f"test-begin {name}")
+
+
+def test_end(name: str, result: str) -> None:
+    """Mark the end of a named test with ``PASS``, ``FAIL``, or ``SKIP``."""
+    _mark_say(f"test-end {result} {name}")
+
 _T = TypeVar("_T")
 
 __all__ = [
+    "FAIL",
     "GuestClient",
     "GuestNetworkControl",
     "GuestNodeControl",
     "GuestSimClient",
+    "PASS",
+    "SKIP",
+    "always",
     "buggify",
     "meta",
     "node_incarnation",
+    "point",
     "probe",
     "probe_max",
     "probe_min",
     "signal",
     "sim",
+    "sometimes",
     "state_clear",
     "state_tag",
+    "test_begin",
+    "test_end",
+    "unreachable",
 ]
 
 DEFAULT_CONTROL_URL = "http://falsim"
@@ -123,11 +257,72 @@ async def _http_request(
             if ":" in line:
                 k, v = line.split(":", 1)
                 resp_headers[k.strip().lower()] = v.strip()
+        te = resp_headers.get("transfer-encoding", "").strip().lower()
+        if te:
+            if te != "chunked":
+                raise ClusterError(f"unsupported Transfer-Encoding {te!r} from {base_url}{path}")
+            resp_body = _decode_chunked_body(resp_body, f"{base_url}{path}")
+        elif "content-length" in resp_headers:
+            try:
+                expected = int(resp_headers["content-length"])
+            except ValueError as exc:
+                raise ClusterError(
+                    f"invalid Content-Length {resp_headers['content-length']!r} from {base_url}{path}"
+                ) from exc
+            if expected < 0 or len(resp_body) != expected:
+                raise ClusterError(
+                    f"incomplete HTTP response body from {base_url}{path}: "
+                    f"expected {expected} bytes, got {len(resp_body)}"
+                )
         return status, resp_headers, resp_body
 
     if timeout is None:
         return await _exchange()
     return await asyncio.wait_for(_exchange(), timeout=timeout)
+
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_MAX_GUEST_PID = 2_147_483_647
+
+
+def _validate_pid(pid: Optional[int]) -> Optional[int]:
+    if pid is None:
+        return None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1 or pid > _MAX_GUEST_PID:
+        raise ValueError(f"pid must be an integer between 1 and {_MAX_GUEST_PID}, got {pid!r}")
+    return pid
+
+
+def _decode_chunked_body(raw: bytes, target: str) -> bytes:
+    parts = []
+    offset = 0
+    saw_end = False
+    while offset < len(raw):
+        line_end = raw.find(b"\r\n", offset)
+        if line_end < 0:
+            raise ClusterError(f"truncated chunk header from {target}")
+        size_hex = raw[offset:line_end].decode("iso-8859-1").split(";", 1)[0].strip()
+        if not size_hex or not all(ch in _HEX_DIGITS for ch in size_hex):
+            raise ClusterError(f"invalid chunk size {size_hex!r} from {target}")
+        size = int(size_hex, 16)
+        offset = line_end + 2
+        if size == 0:
+            while True:
+                trailer_end = raw.find(b"\r\n", offset)
+                if trailer_end < 0:
+                    raise ClusterError(f"truncated final chunk trailer from {target}")
+                if trailer_end == offset:
+                    saw_end = True
+                    break
+                offset = trailer_end + 2
+            break
+        if size > len(raw) - offset - 2 or raw[offset + size : offset + size + 2] != b"\r\n":
+            raise ClusterError(f"truncated chunk body from {target}")
+        parts.append(raw[offset : offset + size])
+        offset += size + 2
+    if not saw_end:
+        raise ClusterError(f"unterminated chunked body from {target}")
+    return b"".join(parts)
 
 
 class GuestClient:
@@ -393,6 +588,39 @@ class GuestNodeControl:
     async def set_disk_faults(self, faults: Dict[str, Any]) -> Dict[str, Any]:
         return await self._sim.set_disk_faults(self.name, faults)
 
+    async def stall_disk(
+        self,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.stall_disk(
+            self.name,
+            duration_ms=duration_ms,
+            duration_us=duration_us,
+            duration_ns=duration_ns,
+        )
+
+    async def unstall_disk(self) -> Dict[str, Any]:
+        return await self._sim.unstall_disk(self.name)
+
+    async def set_disk_error(
+        self,
+        io_error_ppm: int,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return await self._sim.set_disk_error(
+            self.name,
+            io_error_ppm,
+            duration_ms=duration_ms,
+            duration_us=duration_us,
+            duration_ns=duration_ns,
+        )
+
     async def send_input(self, data: str) -> Dict[str, Any]:
         return await self._sim.send_input(self.name, data)
 
@@ -425,6 +653,16 @@ class GuestNodeControl:
 
     async def disk_stats(self) -> Dict[str, Any]:
         return await self._sim.disk_stats(self.name)
+
+    async def cat(
+        self, path: str, *, pid: Optional[int] = None
+    ) -> bytes:
+        return await self._sim.cat(self.name, path, pid=pid)
+
+    async def files(
+        self, path: str, *, pid: Optional[int] = None
+    ) -> Dict[str, Any]:
+        return await self._sim.files(self.name, path, pid=pid)
 
 
 class GuestSimClient:
@@ -600,6 +838,44 @@ class GuestSimClient:
     ) -> Dict[str, Any]:
         return await self.call("set-disk-faults", {"node": node, "faults": faults})
 
+    async def stall_disk(
+        self,
+        node: str,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node}
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        if duration_us is not None:
+            body["duration_us"] = int(duration_us)
+        if duration_ns is not None:
+            body["duration_ns"] = int(duration_ns)
+        return await self.call("stall-disk", body)
+
+    async def unstall_disk(self, node: str) -> Dict[str, Any]:
+        return await self.call("unstall-disk", {"node": node})
+
+    async def set_disk_error(
+        self,
+        node: str,
+        io_error_ppm: int,
+        *,
+        duration_ms: Optional[int] = None,
+        duration_us: Optional[int] = None,
+        duration_ns: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "io_error_ppm": int(io_error_ppm)}
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        if duration_us is not None:
+            body["duration_us"] = int(duration_us)
+        if duration_ns is not None:
+            body["duration_ns"] = int(duration_ns)
+        return await self.call("set-disk-error", body)
+
     async def send_input(self, node: str, data: str) -> Dict[str, Any]:
         return await self.call("send-input", {"node": node, "data": data})
 
@@ -675,6 +951,45 @@ class GuestSimClient:
 
     async def disk_stats(self, node: str) -> Dict[str, Any]:
         return await self.call("disk-stats", {"node": node})
+
+    async def cat(
+        self,
+        node: str,
+        path: str,
+        *,
+        pid: Optional[int] = None,
+        timeout: Optional[float] = 30.0,
+    ) -> bytes:
+        payload: Dict[str, Any] = {"node": node, "path": path}
+        validated_pid = _validate_pid(pid)
+        if validated_pid is not None:
+            payload["pid"] = validated_pid
+        status, _, resp_body = await _http_request(
+            self.base_url,
+            "POST",
+            "/sim/cat",
+            body=json.dumps(payload).encode("utf-8"),
+            content_type="application/json",
+            timeout=timeout,
+        )
+        if not (200 <= status < 300):
+            text = resp_body.decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(text) if text else {}
+            except ValueError:
+                parsed = text
+            err_msg = parsed.get("error", text) if isinstance(parsed, dict) else text
+            raise ClusterError(f"POST /sim/cat failed ({status}): {err_msg}")
+        return resp_body
+
+    async def files(
+        self, node: str, path: str, *, pid: Optional[int] = None
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"node": node, "path": path}
+        validated_pid = _validate_pid(pid)
+        if validated_pid is not None:
+            body["pid"] = validated_pid
+        return await self.call("files", body)
 
     async def signals(self, *, since_seq: Optional[int] = None) -> Dict[str, Any]:
         body = {"since_seq": int(since_seq)} if since_seq is not None else {}

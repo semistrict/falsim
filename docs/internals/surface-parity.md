@@ -1,47 +1,128 @@
 # Surface parity
 
-Falsim is one simulation engine exposed across several surfaces. A recurring defect in this repository is a capability, spec field, or bug fix that lands on one surface and leaves the others behind: a CLI flag missing from gRPC and the SDKs, a `ClusterSpecFile` field silently dropped by Compose or `Cluster._apply_spec()`, or a hypervisor invariant enforced on Linux KVM while macOS HVF drifts. This document is the contract authors, reviewers, `AGENTS.md`, and the automated parity tests hold changes to.
+Ship a change across the interfaces that share its behavior in the same PR.
+Start with where the operation runs and who calls it. A change can affect
+several groups. Within each affected group, keep the meaning of inputs,
+defaults, results and errors consistent. Each language can use its own idioms.
+One way to perform an operation per interface is enough. For example,
+an SDK that accepts a node on `Cluster` can offer a `NodeHandle` shortcut
+when useful. Keep existing shortcuts consistent with the underlying operation.
 
-## Surfaces
+## Which groups apply?
 
-- **CLI** (`crates/falsim/src/cmd/cluster.rs` and `--node` cluster commands).
-- **gRPC control plane** (`proto/falsim/cluster/v1/cluster.proto`, `crates/falsim-core/src/cluster_grpc.rs`).
-- **Python SDK** (`sdk/python/falsim/`: `Cluster`, `NodeHandle`, `types.py`, `hotbed.py`, and regenerated `sdk/python/falsim/_proto/`).
-- **TypeScript SDK** (`sdk/ts/` when present on the branch).
-- **Declarative specs and Compose** (`ClusterSpecFile`, `NodeSpecFile`, `NemesisSpecFile`, `NetworkSpecFile`, `FaultSpecFile` in `crates/falsim-trace/src/cluster.rs`, `crates/falsim-core/src/compose.rs`, and SDK spec/Compose loaders).
-- **Hotbed remote backend** (`crates/falsim-core/src/hotbed_backend.rs`, `sdk/python/falsim/hotbed.py`, and `Cluster.to_explore_request()`).
-- **Web UI** (`ui/src/server/grpc-client.ts`, `ui/src/server/functions.ts`, `ui/src/routes/`).
-- **Hypervisor backends** (Linux x86_64 KVM, Linux ARM64 KVM, and macOS Apple Silicon HVF in `crates/falsim-vmm/src/`).
+### Host orchestration
 
-A new programmatic capability, spec field, fault primitive, or hypervisor behavior ships on every applicable surface in the same PR. A follow-up, "deferred", "later", "separate PR", "next PR in the stack", or "out of scope" is not a way to leave a surface behind: if the work is too large for one PR, split the feature vertically rather than omitting surfaces.
+Programmatic host operations such as replay and recording inspection belong
+in the CLI (`crates/falsim/src/cmd/`), the [cluster gRPC service](../../proto/falsim/cluster/v1/cluster.proto)
+and the Python and TypeScript host SDKs (`sdk/python/falsim/` and `sdk/ts/sdk/`).
+Keep the server in `crates/falsim-core/src/cluster_grpc.rs` and the affected
+`Cluster` and `NodeHandle` methods in sync.
 
-## Allowed exemptions
+Interactive terminals, host setup and packaging can stay CLI-only. Live
+checkpoints, screenshots and inspection tunnels can stay in gRPC and the
+host SDKs without a CLI command. A host operation needs no guest equivalent.
 
-Leaving a surface untouched requires a concrete reason in the PR's **Surfaces** section, and only these count:
+### Guest orchestration
 
-- **CLI-only interactive or host-setup commands**: interactive TTY, GUI, host setup, and packaging commands (`shell`, `gdb`, `doctor`, `pmu`, `generate`, `bugreport`, `build`) stay CLI-only.
-- **SDK/gRPC-only interactive orchestration**: interactive operations (reading recorded signals, live in-RAM checkpoints, live screenshots, zero-port gRPC `Tunnel` inspection streams) may live in the gRPC server and SDKs without a CLI equivalent.
-- **Local-only features on the Hotbed backend**: interactive stepping/session controls (`start`, `advance`, `checkpoint`, `rewind`, `inspect` tunnel) and local-host features that explicitly fail-closed when `backend="hotbed"` is selected (for example `corpus_in` / `corpus_out` until the L0 bridge supports them). Silent fallback or silent field drops are never allowed.
-- **Platform-bound hypervisor seam**: hardware-specific register, MSR, GIC, VMX/SVM, or EL2 mechanics confined to the lowest `#[cfg(target_os = ...)]` or architecture seam. Cluster orchestration, slice-boundary hooks, restore phases, and validation stay in platform-neutral code so x86_64 KVM, ARM64 KVM, and macOS HVF cannot drift.
-- **Web UI lacking the changed view**: a fix or addition for a feature that has no Web UI view yet. Name the missing UI surface explicitly; when a UI view already models the concept (for example forensics, exploration scorecards, or live cluster control), update it in the same PR.
-- **Surface absent from the branch**: a surface that does not exist on the target branch (for example `sdk/ts/` prior to merging).
-- **Unchanged surface**: the PR changes no user-facing command, proto/spec schema, SDK API, backend contract, UI behavior, or hypervisor behavior for that surface. Name why (for example "internal Rust refactor, no wire or spec change").
+Tests inside the VM control the simulation through `http://falsim`. Keep
+the [guest control handler](../../crates/falsim-core/src/guest_control.rs),
+[Python guest SDK](../../sdk/python/falsim/guest.py) and
+[TypeScript guest SDK](../../sdk/ts/guest/src/control.ts) in sync for shared
+operations such as `sim.network` and `sim.fork`. Keep host paths private.
 
-An exemption covers only the platform-bound or absent piece; the rest of the change still ships everywhere it applies.
+A guest control needs no matching CLI flag, host RPC, host SDK method or UI
+button. For example, a guest can partition a link during a test. The host
+can still launch the test and inspect the recorded events without a second
+partition API. If a change also alters a scheduled fault or recorded event,
+follow the rules for those consumers too.
 
-## Single authority and automated parity checks
+Language and framework integrations can stay in their ecosystem. A Vitest
+adapter needs no Python counterpart, and a pytest fixture needs no TypeScript
+counterpart. This exception covers the adapter only. Apply the relevant
+groups to any shared operation it introduces. For guest instrumentation,
+check the [language libraries](../../sdk/README.md) that implement the
+changed protocol.
 
-- **One schema authority**: share `ClusterSpecFile`, `NodeSpecFile`, `NemesisSpecFile`, and a single versioned decoder/validator across CLI, gRPC, Compose, Hotbed, restore, and `falsim gc`. Do not duplicate `match version` blocks or hand-copy field lists without parity test coverage.
-- **Proto regeneration**: any edit to `proto/falsim/cluster/v1/cluster.proto` regenerates the checked-in Rust bindings (`crates/falsim-core/src/cluster_proto.rs`), `sdk/python/falsim/_proto/`, and TypeScript proto bindings (when present) in the same commit.
-- **Automated parity tests**:
-  - Rust unit tests (`crates/falsim-core/src/surface_parity_tests.rs`) verify that `ClusterSpecFile` and `NodeSpecFile` fields round-trip without silent drops through gRPC `StartParams` / `ExploreParams` (sharing the production option builder), Compose (`x-falsim` + native keys + URI export), and `HotbedExploreRequest`.
-  - Python SDK unit tests (`sdk/python/tests/test_surface_parity.py`) verify that `cluster.proto` RPCs, streaming modes, and message field schemas stay in sync with `_proto/cluster_grpc.py`, `_proto/cluster_pb2.py`, and `sdk/python/falsim/`, that `Nemesis` / `DiskFaults` / `BranchConfig` match Rust spec structs, and that `Cluster._apply_spec()`, `Cluster.to_spec()`, and `Cluster.to_explore_request()` preserve every `ClusterSpecFile` field (including `corpus_in` / `corpus_out` and Hotbed fail-closed checks).
-  - Mechanical convention checks (`tools/check-rules.py` and `tools/check-prose.py`) run in CI on every PR.
+### Declarative configuration
 
-## The Surfaces section
+Use the spec types in `crates/falsim-trace/src/cluster.rs` as the authority
+for cluster, node, network, nemesis and fault fields. Preserve each applicable
+field through JSON, Compose (`crates/falsim-core/src/compose.rs`), SDK
+loaders and exporters, TypeScript workload definitions and the operations
+that consume it. Test round trips for hand-maintained mappings. For example,
+exploration corpus paths apply to exploration. Interactive start does not
+consume them. A live operation alone needs no spec field.
 
-Every PR that touches a command, proto/spec contract, SDK, backend, UI, or hypervisor fills in `.github/pull_request_template.md`'s **Surfaces** section: one line per surface saying "done" or naming the specific exemption from the list above. "N/A", a follow-up link, "deferred", or deleting the section for a multi-surface change is not a valid reason.
+### Execution backends
 
-### Regenerating cluster bindings
+For operations offered locally and on Hotbed, preserve the same options and
+results through each supported entry point. Check the Rust CLI and
+`crates/falsim-core/src/hotbed_backend.rs`, Python `hotbed.py` and
+`Cluster.to_explore_request()`, and TypeScript `hotbed.ts` and
+`Cluster.toExploreRequest()`. The Hotbed bridge accepts declarative run
+and exploration requests. It does not need a remote implementation of
+local session controls such as stepping, checkpointing or inspection tunnels.
 
-Run `PATH=/work/protobuf/bin:$PATH cargo run --locked --manifest-path tools/protobuf/Cargo.toml` from the project root on Hotbed. The generator uses `protoc`, `grpcio-tools` and `grpclib` to write the Rust server and Python bindings. The TypeScript SDK stages the proto during `pnpm run build:sdk`.
+When a caller selects Hotbed, explicitly reject unsupported operations and
+local-only inputs such as host source mounts before dispatch. Never silently
+discard a field or fall back to local execution.
+
+### Web UI
+
+Update existing views that expose the changed behavior, including their
+server adapters in `ui/src/server/`. For example, a new node setting that
+Studio edits must survive loading and saving a spec. A new API alone does
+not require a new view. See the [view list](../../ui/README.md).
+
+### Engine behavior
+
+Keep shared simulation behavior, determinism and replay consistent across
+Linux x86_64 KVM, Linux ARM64 KVM and macOS Apple Silicon HVF. Keep
+orchestration, slice boundaries, validation and restore phases in common
+code. Only hardware-specific mechanics belong in platform-specific code.
+An internal engine fix needs no new public API.
+
+Preserve legacy recording IDs and replay behavior. Share the versioned
+decoder and validator for each persisted format between restore and
+`falsim gc`. Reject malformed artifacts consistently. For determinism fixes,
+test the original failure and related cases across affected platforms with
+repeated runs and `replay(machine="every")`.
+
+## Changing the cluster proto
+
+For any edit to `proto/falsim/cluster/v1/cluster.proto`, run
+`PATH=/work/protobuf/bin:$PATH cargo run --locked --manifest-path tools/protobuf/Cargo.toml`
+from the repository root on Hotbed. Commit the regenerated Rust server
+(`crates/falsim-core/src/cluster_proto.rs`) and Python bindings
+(`sdk/python/falsim/_proto/`) with the proto change.
+
+The TypeScript SDK and Web UI load the proto at runtime. Update affected
+handwritten methods, types and client mappings. Run `pnpm run build:sdk`
+to stage the SDK and proto under `npm/falsim/` for packaging.
+
+## Checking parity
+
+- [Rust tests](../../crates/falsim-core/src/surface_parity_tests.rs) check
+  start and exploration parameter decoding, Compose conversion and Hotbed
+  request serialization.
+- [Python tests](../../sdk/python/tests/test_surface_parity.py) compare
+  protobuf descriptors, SDK references and selected Rust and Python types,
+  and exercise spec round trips.
+- [TypeScript tests](../../sdk/ts/sdk/test/sdk.test.ts) cover selected wire
+  types, SDK calls and Hotbed requests. The [Python guest tests](../../sdk/python/tests/test_guest.py)
+  and [TypeScript guest tests](../../sdk/ts/guest/test/guest.test.ts)
+  exercise guest clients.
+
+These checks cover specific paths. Exercise affected operations end-to-end,
+including rejection of unsupported inputs. Follow the [repository verification
+instructions](../../AGENTS.md#verification-before-review-or-merge) for lint,
+platform and replay checks.
+
+## Reporting scope
+
+In the [PR template](../../.github/pull_request_template.md), keep one line
+per affected group. Name the interfaces updated and explain exceptions within
+that group, such as a CLI-only setup command. Omit the section when no group
+changes, for example on a docs-only PR. A follow-up PR cannot substitute for
+an applicable change. If necessary, split the feature into smaller changes
+that each work across their affected interfaces.
