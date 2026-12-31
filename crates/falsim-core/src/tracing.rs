@@ -57,6 +57,14 @@ struct Debugger {
     config: Tracepoints,
 }
 
+// Both offline cores and native tracepoints can contain private guest data.
+fn debugger_directory(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
 impl Drop for Debugger {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -80,7 +88,7 @@ impl Debugger {
                 "empty trace expression"
             );
         }
-        let dir = tempfile::tempdir_in("/tmp")?;
+        let dir = debugger_directory(Path::new("/tmp"))?;
         let path = dir.path();
         let program = path.join("program");
         match (&target.program, &target.guest_program, target.step) {
@@ -366,6 +374,21 @@ pub fn write_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debugger_files_are_private_until_removal() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = debugger_directory(&std::env::temp_dir())?;
+        let core = dir.path().join("process.core");
+        assert_eq!(
+            fs::metadata(dir.path())?.permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(&core, b"guest data")?;
+        drop(dir);
+        assert!(!core.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn hit_window_uses_cluster_time_and_keeps_reboot_coordinates() {

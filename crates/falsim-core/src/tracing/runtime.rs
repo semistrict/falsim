@@ -98,7 +98,7 @@ impl Snapshot {
             };
             let maps = read(first, "maps")?;
             let auxv = read(repeat()?, "auxv")?;
-            let dir = tempfile::tempdir()?;
+            let dir = debugger_directory(&std::env::temp_dir())?;
             let core = dir.path().join("process.core");
             let machine = repeat()?;
             let local_ns = machine.now();

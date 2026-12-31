@@ -139,6 +139,11 @@ collector when interpreting changes.
 | `java` | Matching HotSpot JDK with `java`, `jhsdb` and the guest libraries at the recorded paths | Java threads. Use a fully qualified static field such as `Ledger.balance`. References display an address. Use the Java launcher as `program`. |
 | `node` | Matching Node.js binary with V8 debug symbols, LLDB and a compatible LLNode plugin | JavaScript and native frames on the main thread. Use `credit[0]` for the first heap argument to the innermost `credit` frame, or a tagged address from a frame such as `0x64dcf9c039`. |
 
+The frozen HotSpot reader can show virtual threads mounted on carrier
+threads. To include parked, unmounted virtual threads on Java 21, use
+[`falsim diagnose` with `jcmd`](diagnose.md). That dump describes the
+resumed fork and may reflect progress after the selected step.
+
 Set `FALSIM_LLNODE` to the host LLNode shared library and optionally
 `FALSIM_LLDB` to the LLDB executable. LLNode 4 decoded the example on
 Node 18 and 20. On Node 22 and 24 it returned only native frames, which
