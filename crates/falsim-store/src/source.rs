@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA: &str = include_str!("../../falsim-core/migrations/0005_source_objects/up.sql");
+const SCHEMA: &str = include_str!("source.sql");
 const TABLES: &[(&str, &str)] = &[
     ("inodes", "inode"),
     ("dirents", "parent,name"),
