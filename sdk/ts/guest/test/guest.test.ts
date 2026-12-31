@@ -439,6 +439,47 @@ describe("in-guest http://falsim control-plane client", () => {
           res.end(JSON.stringify({ ok: true, node: parsed.node }));
           return;
         }
+        if (req.url === "/sim/stall-disk") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, node: parsed.node, until_ns: 25_000_000 }));
+          return;
+        }
+        if (req.url === "/sim/unstall-disk") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, node: parsed.node }));
+          return;
+        }
+        if (req.url === "/sim/set-disk-error") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              node: parsed.node,
+              io_error_ppm: parsed.io_error_ppm,
+              until_ns: 50_000_000,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/sim/cat") {
+          res.writeHead(200, { "Content-Type": "application/octet-stream" });
+          res.end(Buffer.from([0x6f, 0x6b, 0x00, 0xff]));
+          return;
+        }
+        if (req.url === "/sim/files") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              node: parsed.node,
+              path: parsed.path,
+              found: true,
+              entries: [],
+              error: null,
+            }),
+          );
+          return;
+        }
         if (req.url === "/sim/crash") {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: false, error: "unknown node" }));
@@ -510,6 +551,48 @@ describe("in-guest http://falsim control-plane client", () => {
 
       const rep = await sim.report({ passed: 1 });
       assert.equal(rep.ok, true);
+
+      const stalled = await sim.node("db").stallDisk(25);
+      assert.equal(stalled.until_ns, 25_000_000);
+      assert.equal((await sim.node("db").unstallDisk()).ok, true);
+      const diskErr = await sim.node("db").setDiskError(100_000, { durationMs: 50 });
+      assert.equal(diskErr.io_error_ppm, 100_000);
+      const file = await sim.node("db").cat("/etc/hostname");
+      assert.deepEqual(file, Buffer.from([0x6f, 0x6b, 0x00, 0xff]));
+      const dir = await sim.node("db").files("/etc");
+      assert.equal(dir.found, true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("GuestSimClient fails closed on truncated Content-Length, malformed chunk sizes, trailers, and bad PIDs", async () => {
+    const net = await import("node:net");
+    const responses = [
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort",
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0oops\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n",
+    ];
+    let idx = 0;
+    const server = net.createServer((socket) => {
+      socket.once("data", () => {
+        const resp = responses[idx++] ?? responses[responses.length - 1];
+        socket.end(resp);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
+    try {
+      await assert.rejects(() => sim.node("db").cat("/data/wal.log"), /expected 10 bytes, got 5/);
+      await assert.rejects(() => sim.node("db").cat("/data/bad-chunk"), /invalid chunk size/);
+      const withTrailer = await sim.node("db").cat("/data/trailer");
+      assert.deepEqual(withTrailer, Buffer.from("hello"));
+      for (const badPid of [0, -1, 1.9, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
+        await assert.rejects(() => sim.node("db").cat("/etc/hosts", { pid: badPid }), GuestError);
+        await assert.rejects(() => sim.node("db").files("/etc", { pid: badPid }), GuestError);
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

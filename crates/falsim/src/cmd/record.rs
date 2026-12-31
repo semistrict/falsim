@@ -37,7 +37,7 @@ use crate::{
 
 /// Clap can waive a required argument when it conflicts with another
 /// input. Reject job options alongside either the spec or its overrides.
-pub(super) const JOB_OPTIONS: [&str; 7] = [
+const JOB_OPTIONS: [&str; 7] = [
     "ImageArgs",
     "layers",
     "schedule_from",
@@ -49,9 +49,12 @@ pub(super) const JOB_OPTIONS: [&str; 7] = [
 
 /// The arguments of `falsim run`.
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("spec_input")
+    .args(["spec", "max_virtual_ms", "nemesis", "buggify", "ebpf", "fork_cache_key", "fork_workers"])
+    .multiple(true)
+    .conflicts_with_all(JOB_OPTIONS)))]
 pub(crate) struct RunArgs {
     /// JSON spec or Docker Compose YAML. Omit for a single command.
-    #[arg(conflicts_with_all = JOB_OPTIONS)]
     pub(crate) spec: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) options: cluster::SpecOptions,
@@ -460,7 +463,7 @@ impl Subject<'_> {
                 let machines = windows
                     .iter()
                     .map(|w| MachineArgs {
-                        schedule: w.seed,
+                        schedule: Some(w.seed),
                         schedule_from: w.from,
                         schedule_until: w.until,
                         ..machine.clone()
@@ -565,7 +568,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
             || !args.properties.is_empty()
             || args.properties_file.is_some()
             || args.show_where
-            || m.schedule != 0
+            || m.schedule.is_some()
             || m.schedule_from != 0
             || m.schedule_until != u64::MAX
             || m.stall_max != StallMax::default()
@@ -720,7 +723,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
                 },
             };
             prepared = prepare(home, &guest, &workload, &mut machine)?;
-            machine.schedule = 0;
+            machine.schedule = Some(0);
             machine.schedule_from = 0;
             if seeds > 1 {
                 let plural = if schedules == 1 { "" } else { "s" };
@@ -942,7 +945,7 @@ pub(crate) fn check(home: &Home, args: CheckArgs) -> Result<ExitCode> {
         // run: a seed alone can decide how a run ends.
         if i > 0 {
             let seed_machine = MachineArgs {
-                seed,
+                seed: Some(seed),
                 ..machine.clone()
             };
             status(&format!(
@@ -1720,7 +1723,7 @@ impl<'a> Seeded<'a> {
     ) -> Result<Seeded<'a>> {
         let start = show::start_step(base.trace()?).max(user_from);
         Ok(Seeded {
-            seed: machine.seed,
+            seed: machine.seed.unwrap_or(0),
             base,
             subject,
             machine,
@@ -2311,8 +2314,8 @@ pub(crate) struct MachineArgs {
     ///
     /// Runs with the same inputs and seed are identical; a different seed
     /// explores a different run.
-    #[arg(long, default_value_t = 0)]
-    pub(super) seed: u64,
+    #[arg(long)]
+    pub(super) seed: Option<u64>,
     /// The thread schedule to explore: a number that picks the steps the
     /// VM reschedules its threads at. 0 is the unperturbed schedule.
     ///
@@ -2321,8 +2324,8 @@ pub(crate) struct MachineArgs {
     /// where programs are loaded, can differ: the schedule decides which
     /// process draws first. `--kernel-args norandmaps` turns address
     /// randomization off, to tell an interleaving apart from a layout change.
-    #[arg(long, default_value_t = 0)]
-    pub(super) schedule: u64,
+    #[arg(long)]
+    pub(super) schedule: Option<u64>,
     /// The first step a reschedule may be asked at; before it the run is the
     /// unperturbed one.
     #[arg(long, default_value_t = 0)]
@@ -2710,7 +2713,7 @@ pub(super) fn run_workload(
     report: Report,
     at_exit: Option<&dyn AtExit>,
 ) -> Result<Run> {
-    refuse_unscheduled_stall_max(machine.schedule, machine.stall_max)?;
+    refuse_unscheduled_stall_max(machine.schedule.unwrap_or(0), machine.stall_max)?;
     let entry = match workload {
         Workload::Image { args, .. } => args.entry_point(),
         Workload::Nix { installable, .. } => PathBuf::from(installable),
@@ -3354,10 +3357,10 @@ fn execute(
         layers: prepared.layers.clone(),
         mem_mib: machine.mem.unwrap_or(DEFAULT_MEM_MIB),
         cores: machine.cores.unwrap_or(DEFAULT_CORES),
-        seed: machine.seed,
+        seed: machine.seed.unwrap_or(0),
         epoch: machine.epoch.unwrap_or_else(default_epoch),
         quantum: DEFAULT_QUANTUM,
-        schedule: machine.schedule,
+        schedule: machine.schedule.unwrap_or(0),
         schedule_from: machine.schedule_from,
         schedule_until: machine.schedule_until,
         stall_max: StallMax::default(),

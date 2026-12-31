@@ -55,8 +55,19 @@ pub(crate) struct ClusterServeArgs {
 }
 
 #[derive(clap::Args)]
-#[group(conflicts_with_all = super::record::JOB_OPTIONS)]
 pub(crate) struct SpecOptions {
+    #[command(flatten)]
+    overrides: SpecOverrides,
+    /// Reuse the pre-fork snapshot for this key in the spec’s store.
+    #[arg(long, requires = "spec", value_name = "KEY")]
+    pub(crate) fork_cache_key: Option<String>,
+    /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
+    #[arg(long, requires = "spec", value_name = "N")]
+    pub(crate) fork_workers: Option<usize>,
+}
+
+#[derive(clap::Args)]
+struct SpecOverrides {
     /// Override the maximum virtual time in milliseconds.
     #[arg(long, requires = "spec")]
     pub(crate) max_virtual_ms: Option<u64>,
@@ -66,16 +77,45 @@ pub(crate) struct SpecOptions {
     /// Enable BUGGIFY sites in the guest.
     #[arg(long, requires = "spec")]
     pub(crate) buggify: bool,
-    /// Reuse the pre-fork snapshot for this key in the spec’s store.
-    #[arg(long, requires = "spec", value_name = "KEY")]
-    pub(crate) fork_cache_key: Option<String>,
-    /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
-    #[arg(long, requires = "spec", value_name = "N")]
-    pub(crate) fork_workers: Option<usize>,
     /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
     /// every node in the cluster (repeatable).
     #[arg(long = "ebpf", requires = "spec", value_name = "PATH")]
     pub(crate) ebpf: Vec<PathBuf>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct ClusterTestArgs {
+    /// Path to a JSON cluster spec or Docker Compose YAML file (`.json`, `.yml`, `.yaml`).
+    #[arg(conflicts_with_all = ["schedule_from", "schedule_until", "stall_max", "preempt", "kernel_args"])]
+    pub(crate) spec: PathBuf,
+    /// Filter guest tests by substring or pattern (passed to driver nodes via `FALSIM_TEST_FILTER`).
+    #[arg(long, short = 'f', value_name = "PATTERN")]
+    pub(crate) filter: Option<String>,
+    /// Override branch payloads when resuming a cached pre-fork snapshot (JSON value, repeatable).
+    #[arg(long = "branch", value_name = "JSON")]
+    pub(crate) branches: Vec<String>,
+    /// Reuse the warm pre-fork snapshot in the spec's entry store across test runs.
+    #[arg(long)]
+    pub(crate) cache: bool,
+    /// Optional salt appended to the automatic cache key (implies `--cache`).
+    #[arg(long, value_name = "KEY")]
+    pub(crate) cache_key: Option<String>,
+    /// Maximum concurrent CoW child clusters for guest `POST /fork` calls.
+    #[arg(long, short = 'j', value_name = "N")]
+    pub(crate) workers: Option<usize>,
+    /// Verify bit-identical deterministic replay of every leaf test recording (`every`, `last`, or `none`).
+    #[arg(long, value_enum)]
+    pub(crate) verify_replay: Option<MachineArg>,
+    /// Write a JUnit XML report of all test branches to `PATH`.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) junit: Option<PathBuf>,
+    /// Print the aggregated test fork report as JSON on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+    #[command(flatten)]
+    overrides: SpecOverrides,
+    #[command(flatten)]
+    common: MachineArgs,
 }
 
 #[derive(clap::Args)]
@@ -768,7 +808,7 @@ pub(super) fn check_script(home: &Home, args: CheckArgs) -> Result<ExitCode> {
         &args.image.argv,
         args.machine.clock,
         args.machine.swcount,
-        args.machine.seed,
+        args.machine.seed.unwrap_or(0),
         0,
         false,
         false,
@@ -782,7 +822,7 @@ pub(super) fn check_script(home: &Home, args: CheckArgs) -> Result<ExitCode> {
 
     let mut work: Vec<(u64, u64)> = Vec::new();
     for s_off in 0..args.seeds {
-        let seed = args.machine.seed + s_off;
+        let seed = args.machine.seed.unwrap_or(0) + s_off;
         if s_off > 0 {
             work.push((seed, 0));
         }
@@ -1042,13 +1082,13 @@ fn build_options(
     home: &Home,
     guest: &Guest,
     common: &MachineArgs,
-    spec: &SpecOptions,
+    spec: &SpecOverrides,
     keyframes: Keyframes,
     echo: bool,
 ) -> Result<ClusterRunOptions> {
     Ok(ClusterRunOptions {
-        seed: common.seed,
-        schedule: common.schedule,
+        seed: common.seed.unwrap_or(0),
+        schedule: common.schedule.unwrap_or(0),
         fault_window_from_ns: 0,
         fault_window_until_ns: u64::MAX,
         epoch: common.epoch,
@@ -2080,7 +2120,7 @@ pub(super) fn run_spec(
     if let Some(name) = machine.name.as_ref() {
         spec_file.name = name.clone();
     }
-    for path in &args.ebpf {
+    for path in &args.overrides.ebpf {
         spec_file.ebpf.push(load_cli_ebpf_file(path)?);
     }
     let spec_dir = spec
@@ -2094,7 +2134,7 @@ pub(super) fn run_spec(
         Keyframes::Take
     };
     let echo = !machine.quiet && !json;
-    let opts = build_options(home, &guest, &machine, &args, keyframes, echo)?;
+    let opts = build_options(home, &guest, &machine, &args.overrides, keyframes, echo)?;
     let fork_opts = falsim_core::guest_control::ForkRunOptions {
         cache_key: args.fork_cache_key.clone(),
         branches_override: None,
@@ -2104,6 +2144,8 @@ pub(super) fn run_spec(
         wall_timeout: opts.wall_timeout,
         keyframes,
         echo,
+        publish_result_file: true,
+        force_record: false,
     };
 
     let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
@@ -2171,6 +2213,455 @@ pub(super) fn report_run(home: &Home, run: &ClusterRun, json: bool) -> Result<Ex
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn collect_leaf_branches<'a>(
+    branches: &'a [falsim_core::guest_control::ForkBranchResult],
+    out: &mut Vec<&'a falsim_core::guest_control::ForkBranchResult>,
+) {
+    for b in branches {
+        if b.children.is_empty() {
+            out.push(b);
+        } else {
+            collect_leaf_branches(&b.children, out);
+        }
+    }
+}
+
+fn is_valid_xml_1_0_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if is_valid_xml_1_0_char(c) => out.push(c),
+            // Drop XML 1.0 forbidden control characters (e.g. ANSI ESC 0x1B).
+            _ => {}
+        }
+    }
+    out
+}
+
+fn format_branch_label(branch: &serde_json::Value, index: usize) -> String {
+    if let Some(s) = branch.as_str() {
+        return s.to_string();
+    }
+    if let Some(obj) = branch.as_object() {
+        for key in ["title", "name", "test", "id"] {
+            if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+                return s.to_string();
+            }
+        }
+    }
+    format!("branch-{index}")
+}
+
+fn render_junit_xml(
+    suite_name: &str,
+    report: &falsim_core::guest_control::ForkRunReport,
+    root_error: Option<&str>,
+) -> String {
+    let mut leaves = Vec::new();
+    collect_leaf_branches(&report.branches, &mut leaves);
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let tests = if leaves.is_empty() {
+        report.total_leaves
+    } else {
+        leaves.len()
+    };
+    let failures = report.failed_leaves;
+    let total_secs = report.wall_ms as f64 / 1000.0;
+    xml.push_str(&format!(
+        "<testsuite name=\"{}\" tests=\"{tests}\" failures=\"{failures}\" time=\"{total_secs:.3}\">\n",
+        xml_escape(suite_name),
+    ));
+    if leaves.is_empty() {
+        let passed = report.verdict == "passed";
+        xml.push_str(&format!(
+            "  <testcase classname=\"{}\" name=\"{}\" time=\"{total_secs:.3}\"",
+            xml_escape(suite_name),
+            xml_escape(suite_name),
+        ));
+        if passed {
+            xml.push_str("/>\n");
+        } else {
+            let msg = root_error.unwrap_or("cluster test failed");
+            xml.push_str(&format!(
+                ">\n    <failure message=\"{}\"/>\n  </testcase>\n",
+                xml_escape(msg),
+            ));
+        }
+    } else {
+        for leaf in leaves {
+            let label = format_branch_label(&leaf.branch, leaf.index);
+            let secs = leaf.wall_ms as f64 / 1000.0;
+            xml.push_str(&format!(
+                "  <testcase classname=\"{}\" name=\"{}\" time=\"{secs:.3}\"",
+                xml_escape(suite_name),
+                xml_escape(&label),
+            ));
+            if leaf.verdict == "passed" {
+                xml.push_str("/>\n");
+            } else {
+                let msg = leaf.error.as_deref().unwrap_or("test failed");
+                let detail = if leaf.driver_logs.is_empty() {
+                    String::new()
+                } else {
+                    leaf.driver_logs.join("\n")
+                };
+                xml.push_str(&format!(
+                    ">\n    <failure message=\"{}\">{}</failure>\n  </testcase>\n",
+                    xml_escape(msg),
+                    xml_escape(&detail),
+                ));
+            }
+        }
+    }
+    xml.push_str("</testsuite>\n");
+    xml
+}
+
+fn write_junit_xml(
+    path: &std::path::Path,
+    suite_name: &str,
+    report: &falsim_core::guest_control::ForkRunReport,
+    root_error: Option<&str>,
+) -> Result<()> {
+    let xml = render_junit_xml(suite_name, report, root_error);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    falsim_core::image::write_atomic(path, xml.as_bytes())
+        .with_context(|| format!("writing JUnit XML atomically to {}", path.display()))
+}
+
+fn apply_replay_failures_recursive(
+    branches: &mut [falsim_core::guest_control::ForkBranchResult],
+    failures_by_cluster: &std::collections::HashMap<String, String>,
+) -> (usize, usize) {
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for branch in branches {
+        if branch.children.is_empty() {
+            if let Some(ref id) = branch.cluster_id
+                && let Some(msg) = failures_by_cluster.get(id)
+            {
+                branch.verdict = "failed".to_string();
+                branch.error = Some(match &branch.error {
+                    Some(prev) => format!("{prev}; {msg}"),
+                    None => msg.clone(),
+                });
+            }
+            if branch.verdict == "passed" {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+        } else {
+            let (child_passed, child_failed) =
+                apply_replay_failures_recursive(&mut branch.children, failures_by_cluster);
+            if child_failed > 0 {
+                branch.verdict = "failed".to_string();
+            }
+            passed += child_passed;
+            failed += child_failed;
+        }
+    }
+    (passed, failed)
+}
+
+fn apply_replay_failures_to_report(
+    report: &mut falsim_core::guest_control::ForkRunReport,
+    failures_by_cluster: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if failures_by_cluster.is_empty() {
+        return None;
+    }
+    let mut root_err: Option<String> = None;
+    if report.branches.is_empty() {
+        if let Some(ref id) = report.root_cluster_id
+            && let Some(msg) = failures_by_cluster.get(id)
+        {
+            report.verdict = "failed".to_string();
+            report.passed_leaves = 0;
+            report.failed_leaves = report.total_leaves.max(1);
+            root_err = Some(msg.clone());
+        }
+    } else {
+        let (passed, failed) =
+            apply_replay_failures_recursive(&mut report.branches, failures_by_cluster);
+        report.passed_leaves = passed;
+        report.failed_leaves = failed;
+        if failed > 0 {
+            report.verdict = "failed".to_string();
+        }
+    }
+    if report.verdict == "passed" {
+        report.verdict = "failed".to_string();
+        report.failed_leaves = report.failed_leaves.max(1);
+        report.passed_leaves = report.total_leaves.saturating_sub(report.failed_leaves);
+        root_err = failures_by_cluster.values().next().cloned();
+    }
+    root_err
+}
+
+pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
+    let home = &home.with_entry_point(&args.spec)?;
+    falsim_vmm::kvm::open()?;
+    let guest = Guest::from_env()?;
+    let mut spec_file = parse_spec_file(&args.spec)?;
+    if let Some(name) = &args.common.name {
+        spec_file.name = name.clone();
+    }
+    for path in &args.overrides.ebpf {
+        spec_file.ebpf.push(load_cli_ebpf_file(path)?);
+    }
+    if let Some(ref filter) = args.filter {
+        let env_entry = format!("FALSIM_TEST_FILTER={filter}");
+        let mut injected = false;
+        for node in &mut spec_file.nodes {
+            if node
+                .role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("driver"))
+            {
+                node.env.retain(|e| !e.starts_with("FALSIM_TEST_FILTER="));
+                node.env.push(env_entry.clone());
+                injected = true;
+            }
+        }
+        if !injected && let Some(first) = spec_file.nodes.first_mut() {
+            first.env.retain(|e| !e.starts_with("FALSIM_TEST_FILTER="));
+            first.env.push(env_entry);
+        }
+    }
+    let spec_dir = args
+        .spec
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let verify_mode = args.verify_replay;
+    let env_bool = |name: &str| -> Option<bool> {
+        match std::env::var(name).ok()?.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    };
+    let env_u64 = |name: &str| -> Result<Option<u64>> {
+        match std::env::var(name) {
+            Ok(v) if !v.trim().is_empty() => Ok(Some(
+                v.trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid {name}={v:?}"))?,
+            )),
+            _ => Ok(None),
+        }
+    };
+    let keyframes = if args.common.no_keyframes {
+        if matches!(verify_mode, Some(MachineArg::Every | MachineArg::Last)) {
+            bail!("--no-keyframes cannot be combined with --verify-replay every/last");
+        }
+        Keyframes::Skip
+    } else if matches!(verify_mode, Some(MachineArg::Every | MachineArg::Last)) {
+        Keyframes::Take
+    } else if env_bool("FALSIM_KEYFRAMES") == Some(false) {
+        Keyframes::Skip
+    } else {
+        Keyframes::Take
+    };
+    let echo = !args.common.quiet && !args.json;
+    let mut common = args.common;
+    if common.seed.is_none() {
+        common.seed = env_u64("FALSIM_SEED")?;
+    }
+    if common.schedule.is_none() {
+        common.schedule = env_u64("FALSIM_SCHEDULE")?;
+    }
+    let mut overrides = args.overrides;
+    overrides.nemesis |= env_bool("FALSIM_NEMESIS") == Some(true);
+    overrides.buggify |= env_bool("FALSIM_BUGGIFY") == Some(true);
+    let mut opts = build_options(home, &guest, &common, &overrides, keyframes, echo)?;
+    if let Some(from_ms) = env_u64("FALSIM_FAULT_FROM_MS")? {
+        opts.fault_window_from_ns = from_ms.saturating_mul(1_000_000);
+    }
+    if let Some(until_ms) = env_u64("FALSIM_FAULT_UNTIL_MS")? {
+        opts.fault_window_until_ns = until_ms.saturating_mul(1_000_000);
+    }
+
+    let branches_override = if args.branches.is_empty() {
+        None
+    } else {
+        let mut parsed = Vec::with_capacity(args.branches.len());
+        for raw in &args.branches {
+            let val: serde_json::Value = serde_json::from_str(raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+            parsed.push(val);
+        }
+        Some(parsed)
+    };
+
+    let spec_source = serde_json::to_string(&spec_file)?;
+    let prepared = falsim_core::cluster::prepare_cluster(
+        home,
+        &guest,
+        &spec_file,
+        &spec_dir,
+        &spec_source,
+        &opts,
+    )?;
+
+    let cache_key = if args.cache || args.cache_key.is_some() {
+        falsim_core::cluster::test_cache_identity(
+            &spec_file,
+            &prepared,
+            keyframes,
+            args.cache_key.as_deref(),
+        )
+    } else {
+        None
+    };
+
+    let fork_opts = falsim_core::guest_control::ForkRunOptions {
+        cache_key,
+        branches_override,
+        max_workers: args.workers,
+        max_depth: falsim_core::guest_control::DEFAULT_MAX_FORK_DEPTH,
+        timeout_ns: None,
+        wall_timeout: opts.wall_timeout,
+        keyframes,
+        echo,
+        publish_result_file: false,
+        force_record: verify_mode.is_some(),
+    };
+
+    let mut report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
+        home,
+        &fork_opts,
+        Some((&spec_file, &spec_dir)),
+    )? {
+        cached
+    } else {
+        let session = falsim_core::cluster_session::ClusterSession::start_prepared(
+            home.clone(),
+            prepared,
+            keyframes,
+            echo,
+        )?;
+        falsim_core::guest_control::run_fork_tree(session, &fork_opts)?
+    };
+
+    // Run replay verification BEFORE publishing JUnit XML or JSON/text output
+    // so replay failures are reflected accurately in every artifact.
+    let mut replay_failures: Vec<String> = Vec::new();
+    let mut replay_failures_by_cluster: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(mode) = verify_mode {
+        let mut ids: Vec<String> = Vec::new();
+        let mut leaves = Vec::new();
+        collect_leaf_branches(&report.branches, &mut leaves);
+        for leaf in leaves {
+            if let Some(ref id) = leaf.cluster_id {
+                ids.push(id.clone());
+            }
+        }
+        if ids.is_empty()
+            && let Some(ref id) = report.root_cluster_id
+        {
+            ids.push(id.clone());
+        }
+        for id in ids {
+            let err_msg = match ClusterRun::find(home, &id) {
+                Err(e) => Some(format!("cluster {id} failed to open for replay: {e:#}")),
+                Ok(run) => match run.replay(home, mode.into()) {
+                    Err(e) => Some(format!("cluster {id} replay errored: {e:#}")),
+                    Ok(replayed) if !replayed.identical => {
+                        Some(format!("cluster {id} diverged on replay"))
+                    }
+                    Ok(_) => None,
+                },
+            };
+            if let Some(msg) = err_msg {
+                replay_failures.push(msg.clone());
+                replay_failures_by_cluster.insert(id, msg);
+            }
+        }
+    }
+    let root_replay_err = apply_replay_failures_to_report(&mut report, &replay_failures_by_cluster);
+    falsim_core::guest_control::publish_fork_tree_result_file(&report)?;
+
+    let suite_name = if !spec_file.name.is_empty() {
+        spec_file.name.as_str()
+    } else {
+        args.spec
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("falsim-test")
+    };
+    if let Some(ref junit_path) = args.junit {
+        write_junit_xml(junit_path, suite_name, &report, root_replay_err.as_deref())?;
+    }
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let mut leaves = Vec::new();
+        collect_leaf_branches(&report.branches, &mut leaves);
+        println!(
+            "test {} ({}/{} passed, cache_hit={}, {:.2}s)",
+            report.verdict,
+            report.passed_leaves,
+            report.total_leaves,
+            report.cache_hit,
+            report.wall_ms as f64 / 1000.0,
+        );
+        for leaf in leaves {
+            let label = format_branch_label(&leaf.branch, leaf.index);
+            println!(
+                "  [{}] {} ({:.2}s){}",
+                if leaf.verdict == "passed" {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                label,
+                leaf.wall_ms as f64 / 1000.0,
+                leaf.error
+                    .as_deref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default(),
+            );
+            if leaf.verdict != "passed" && !leaf.driver_logs.is_empty() {
+                for line in leaf.driver_logs.iter().rev().take(10).rev() {
+                    println!("      {line}");
+                }
+            }
+        }
+        for rf in &replay_failures {
+            eprintln!("replay verification failed: {rf}");
+        }
+    }
+
+    if report.verdict != "passed" || !replay_failures.is_empty() {
+        return Ok(ExitCode::from(exit::DIFFERS));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(super) fn replay(
@@ -2797,6 +3288,137 @@ mod tests {
             format!("{:?}", explore_exit_code(1, 2)),
             format!("{:?}", ExitCode::from(exit::DIFFERS))
         );
+    }
+
+    #[test]
+    fn junit_xml_sanitizes_control_chars_and_folds_replay_failures() {
+        let mut report = falsim_core::guest_control::ForkRunReport {
+            verdict: "passed".into(),
+            cache_hit: false,
+            total_leaves: 2,
+            passed_leaves: 2,
+            failed_leaves: 0,
+            wall_ms: 120,
+            root_cluster_id: Some("root-1".into()),
+            reports: Vec::new(),
+            branches: vec![
+                falsim_core::guest_control::ForkBranchResult {
+                    index: 0,
+                    depth: 1,
+                    branch: serde_json::json!("case-a"),
+                    verdict: "passed".into(),
+                    exit_code: Some(0),
+                    cluster_id: Some("leaf-a".into()),
+                    cluster_ns: 1_000,
+                    wall_ms: 50,
+                    error: None,
+                    reports: Vec::new(),
+                    driver_logs: vec!["\x1b[31mANSI red\x1b[0m\x00line\tkeep\nnext".into()],
+                    children: Vec::new(),
+                    recorded: true,
+                    tx_frames: 0,
+                    dropped_frames: 0,
+                },
+                falsim_core::guest_control::ForkBranchResult {
+                    index: 1,
+                    depth: 1,
+                    branch: serde_json::json!("case-b"),
+                    verdict: "passed".into(),
+                    exit_code: Some(0),
+                    cluster_id: Some("leaf-b".into()),
+                    cluster_ns: 1_000,
+                    wall_ms: 70,
+                    error: None,
+                    reports: Vec::new(),
+                    driver_logs: Vec::new(),
+                    children: Vec::new(),
+                    recorded: true,
+                    tx_frames: 0,
+                    dropped_frames: 0,
+                },
+            ],
+            root_run: None,
+        };
+        let mut failures = std::collections::HashMap::new();
+        failures.insert("leaf-a".into(), "cluster leaf-a diverged on replay".into());
+        let root_err = apply_replay_failures_to_report(&mut report, &failures);
+        assert!(root_err.is_none());
+        assert_eq!(report.verdict, "failed");
+        assert_eq!(report.passed_leaves, 1);
+        assert_eq!(report.failed_leaves, 1);
+        assert_eq!(report.branches[0].verdict, "failed");
+        assert!(
+            report.branches[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("diverged on replay")
+        );
+
+        let xml = render_junit_xml("suite\x1bname", &report, None);
+        let doc = roxmltree::Document::parse(&xml).expect("JUnit XML must parse cleanly");
+        assert_eq!(doc.root_element().attribute("failures"), Some("1"));
+        assert!(!xml.contains('\x1b'));
+        assert!(!xml.contains('\x00'));
+        assert!(xml.contains("line\tkeep\nnext"));
+
+        // Nested fork tree: a grandchild replay divergence must flip its parent
+        // branch verdict to "failed" as well as the top-level report.
+        let mut nested = falsim_core::guest_control::ForkRunReport {
+            verdict: "passed".into(),
+            cache_hit: false,
+            total_leaves: 1,
+            passed_leaves: 1,
+            failed_leaves: 0,
+            wall_ms: 80,
+            root_cluster_id: None,
+            reports: Vec::new(),
+            branches: vec![falsim_core::guest_control::ForkBranchResult {
+                index: 0,
+                depth: 1,
+                branch: serde_json::json!("outer"),
+                verdict: "passed".into(),
+                exit_code: None,
+                cluster_id: None,
+                cluster_ns: 0,
+                wall_ms: 80,
+                error: None,
+                reports: Vec::new(),
+                driver_logs: Vec::new(),
+                children: vec![falsim_core::guest_control::ForkBranchResult {
+                    index: 0,
+                    depth: 2,
+                    branch: serde_json::json!("grandchild"),
+                    verdict: "passed".into(),
+                    exit_code: Some(0),
+                    cluster_id: Some("leaf-gc".into()),
+                    cluster_ns: 500,
+                    wall_ms: 40,
+                    error: None,
+                    reports: Vec::new(),
+                    driver_logs: Vec::new(),
+                    children: Vec::new(),
+                    recorded: true,
+                    tx_frames: 0,
+                    dropped_frames: 0,
+                }],
+                recorded: false,
+                tx_frames: 0,
+                dropped_frames: 0,
+            }],
+            root_run: None,
+        };
+        let mut nested_failures = std::collections::HashMap::new();
+        nested_failures.insert(
+            "leaf-gc".into(),
+            "cluster leaf-gc diverged on replay".into(),
+        );
+        let _ = apply_replay_failures_to_report(&mut nested, &nested_failures);
+        assert_eq!(nested.verdict, "failed");
+        assert_eq!(nested.passed_leaves, 0);
+        assert_eq!(nested.failed_leaves, 1);
+        assert_eq!(nested.branches[0].verdict, "failed");
+        assert_eq!(nested.branches[0].children[0].verdict, "failed");
     }
 
 }

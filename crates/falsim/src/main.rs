@@ -165,6 +165,8 @@ enum Command {
     /// Internal warm-cluster stdio worker process used by `ExplorePool`.
     #[command(name = "_explore-worker", hide = true)]
     ExploreWorker,
+    /// Run a guest-driven deterministic test suite from a Compose file or cluster spec.
+    Test(cmd::cluster::ClusterTestArgs),
     /// Build a Nix derivation in the deterministic VM.
     Nix(cmd::record::NixArgs),
     /// Run one build for Nix in the deterministic VM, and copy its outputs
@@ -451,6 +453,7 @@ impl Command {
             | Command::Net(_)
             | Command::Worker
             | Command::ExploreWorker
+            | Command::Test(_)
             | Command::Nix(_)
             | Command::Build(_)
             | Command::Layer(_)
@@ -481,6 +484,7 @@ impl Command {
     fn home_hold(&self) -> HomeHold {
         match self {
             Command::Run(_)
+            | Command::Test(_)
             | Command::Nix(_)
             | Command::Check(_)
             | Command::Fork(_)
@@ -629,6 +633,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             falsim_core::explore::run_explore_worker_stdio()?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Test(args) => cmd::cluster::cmd_test(&home, args),
         Command::Nix(args) => cmd::record::nix(&home, args),
         Command::Build(args) => cmd::build::build(args),
         Command::Layer(args) => cmd::build::layer(&args),
@@ -942,6 +947,7 @@ mod tests {
         for line in [
             "falsim run compose.yaml --name api --epoch 17 --clock exits --mem 256 --seed 9 --nemesis",
             "falsim run --root root -- echo ok",
+            "falsim test compose.yaml --seed 0 --schedule 0 --verify-replay every",
             "falsim check --nemesis -- python3 test.py --test",
             "falsim fork @ --at-ms 10 --schedule 1 --no-keyframes",
             "falsim logs @2 --node db --tail 1 --since 2 --step 4 --json",
@@ -955,6 +961,7 @@ mod tests {
             "falsim run pair.json --root root -- true",
             "falsim run pair.json --env K=V",
             "falsim run pair.json --preempt",
+            "falsim test pair.json --preempt",
             "falsim run --image alpine --fork-workers 2",
             "falsim run --root root --buggify -- true",
             "falsim run --nemesis",
