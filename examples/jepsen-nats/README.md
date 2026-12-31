@@ -26,10 +26,13 @@ reachable during a partition. Replay includes each fault and response.
 
 ## 1. Run the Scenarios
 
-The 4-VM topology lives in [`compose.yaml`](compose.yaml), pulling
-`nats:2.12.1-alpine` and building the multi-stage Jepsen uberjar image via
-[`Dockerfile.jepsen`](Dockerfile.jepsen) automatically on first run (works on
-both Linux KVM and macOS Apple Silicon HVF):
+The TypeScript runner uses Docker BuildKit to compile the workload once before running the selected scenarios.
+The `jar` stage in [`Dockerfile.jepsen`](Dockerfile.jepsen) exports `target/jepsen-nats.jar` to the host.
+[`compose.yaml`](compose.yaml) mounts it read-only on the control VM.
+Editing the Clojure sources leaves the Java runtime image unchanged.
+
+To run Compose directly, first run `docker build -f Dockerfile.jepsen --target jar --output target .` in this directory.
+The commands below handle that step automatically from the repository root.
 
 ```bash
 # Default A/B proof on persistent crash-consistent ext4 (/dev/rwd0 -> /data):
@@ -40,14 +43,14 @@ npx falsim run examples/jepsen-nats/index.ts --scenario ab --replay
 # Healthy baseline (no faults): Jepsen queue checker passes (:valid? true, 0 lost)
 npx falsim run examples/jepsen-nats/index.ts --scenario healthy
 
-# Full Jepsen nemesis (partition + pause + clock + kill) driven by jepsen.falsim
+# Crash all replicas after the quiet period, then mix partition, pause, clock and kill faults.
 npx falsim run examples/jepsen-nats/index.ts --scenario chaos
 
 # Run all scenarios and verify deterministic bit-for-bit replay
 npx falsim run examples/jepsen-nats/index.ts --scenario all --replay
 ```
 
-## 3. Inspect a recorded cluster run
+## 2. Inspect a recorded cluster run
 
 ```bash
 falsim show <cluster-id>

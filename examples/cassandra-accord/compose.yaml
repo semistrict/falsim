@@ -13,11 +13,9 @@ x-falsim:
 services:
   node1:
     build: .
-    command:
-      - cassandra-node
-      - /build
-      - /build/data
+    command: ["/bin/bash", "/build/cassandra-node.sh"]
     volumes:
+      - ./cassandra-node.sh:/build/cassandra-node.sh:ro
       - ./node1.yaml:/build/cassandra.yaml:ro
       - ./logback.xml:/build/logback.xml:ro
     networks:
@@ -31,14 +29,11 @@ services:
 
   node2:
     build: .
-    command:
-      - /bin/sh
-      - /build/start_wait.sh
-      - 10.0.0.1
+    command: ["/bin/bash", "/build/cassandra-node.sh", "10.0.0.1"]
     volumes:
+      - ./cassandra-node.sh:/build/cassandra-node.sh:ro
       - ./node2.yaml:/build/cassandra.yaml:ro
       - ./logback.xml:/build/logback.xml:ro
-      - ./start_wait.sh:/build/start_wait.sh:ro
     networks:
       default:
         ipv4_address: 10.0.0.2
@@ -50,14 +45,11 @@ services:
 
   node3:
     build: .
-    command:
-      - /bin/sh
-      - /build/start_wait.sh
-      - 10.0.0.2
+    command: ["/bin/bash", "/build/cassandra-node.sh", "10.0.0.2"]
     volumes:
+      - ./cassandra-node.sh:/build/cassandra-node.sh:ro
       - ./node3.yaml:/build/cassandra.yaml:ro
       - ./logback.xml:/build/logback.xml:ro
-      - ./start_wait.sh:/build/start_wait.sh:ro
     networks:
       default:
         ipv4_address: 10.0.0.3
@@ -77,10 +69,7 @@ services:
       - ./cql.ts:/build/cql.ts:ro
       - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
       - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
-      - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
-      - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
-      - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
-      - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+      - ../../npm/falsim/sdk/guest:/build/node_modules/falsim/sdk/guest:ro
     networks:
       default:
         ipv4_address: 10.0.0.4

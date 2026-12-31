@@ -10,17 +10,6 @@ x-falsim:
     latency_ms: 120
     jitter_us: 500
 
-x-scroll-jank-volumes: &scroll-jank-volumes
-  - ./styles.css:/build/styles.css:ro
-  - ./markdown_page.html:/build/markdown_page.html:ro
-  - ./reference_helper.js:/build/reference_helper.js:ro
-  - ./client_viewer.html:/build/client_viewer.html:ro
-  - ./client_viewer.js:/build/client_viewer.js:ro
-  - ./labwc-rc.xml:/build/labwc-rc.xml:ro
-  - ./guest_common.py:/build/guest_common.py:ro
-  - ./server.py:/build/server.py:ro
-  - ./client_runner.py:/build/client_runner.py:ro
-
 services:
   server:
     build: ./browser
@@ -36,7 +25,14 @@ services:
       VIEWPORT_H: "720"
       SERVER_PORT: "8000"
       SERVER_RENDER_DELAY_MS: "0"
-    volumes: *scroll-jank-volumes
+    volumes:
+      - ./server.py:/build/server.py:ro
+      - ./guest_common.py:/build/guest_common.py:ro
+      - ./styles.css:/build/styles.css:ro
+      - ./markdown_page.html:/build/markdown_page.html:ro
+      - ./reference_helper.js:/build/reference_helper.js:ro
+      - ./client_viewer.html:/build/client_viewer.html:ro
+      - ./client_viewer.js:/build/client_viewer.js:ro
     networks:
       default:
         ipv4_address: 10.0.0.1
@@ -57,7 +53,10 @@ services:
       VIEWPORT_W: "960"
       VIEWPORT_H: "720"
       SERVER_URL: http://server:8000
-    volumes: *scroll-jank-volumes
+    volumes:
+      - ./client_runner.py:/build/client_runner.py:ro
+      - ./guest_common.py:/build/guest_common.py:ro
+      - ./labwc-rc.xml:/build/labwc-rc.xml:ro
     networks:
       default:
         ipv4_address: 10.0.0.2

@@ -84,7 +84,15 @@
         db           (falsim/db)
         net          (falsim/net)
         nem-pkg      (build-nemesis-package db opts)
-        nem-gen      (:generator nem-pkg)
+        ;; The mixed scenario checks for lost acknowledgements. Random kills
+        ;; can leave a replica alive, so start with one full power loss.
+        nem-gen      (cond->> (:generator nem-pkg)
+                       (and (contains? (:nemesis opts) :kill)
+                            (> (count (:nemesis opts)) 1)
+                            (some #{:all} (:db-targets opts)))
+                       (gen/phases
+                         {:type :info :f :kill :value :all}
+                         {:type :info :f :start :value :all}))
         workload-gen (->> (:generator workload)
                           (gen/stagger (/ 1 (:rate opts)))
                           gen/clients)

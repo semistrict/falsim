@@ -60,7 +60,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.jepsen
-    command:
+    volumes:
+      - ./target/jepsen-nats.jar:/build/jepsen-nats.jar:ro
+    entrypoint:
       - java
       - -Xms256m
       - -Xmx512m
@@ -68,7 +70,8 @@ services:
       - -Djava.awt.headless=true
       - -Djava.net.preferIPv4Stack=true
       - -jar
-      - /opt/jepsen/jepsen-nats.jar
+      - /build/jepsen-nats.jar
+    command:
       - --nodes
       - n1,n2,n3
       - --nemesis

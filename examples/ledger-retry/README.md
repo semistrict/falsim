@@ -10,6 +10,10 @@ a static C toolchain, system Python 3.11 or newer and Python-enabled GDB
 13 or newer. In a Hotbed workspace, run all commands in the same project
 directory. Choose an unused case directory.
 
+`prepare.py` compiles `server/ledger` on the host and builds a Python runtime for the driver.
+The cluster mounts the executable and the case's `client.py` read-only.
+The ledger reads its entire executable at startup so the recording includes the debug information for `guest_program` traces.
+
 ```sh
 CASE=/work/ledger-case
 python3 examples/ledger-retry/prepare.py "$CASE"

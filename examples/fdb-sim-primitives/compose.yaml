@@ -27,10 +27,7 @@ x-node-common: &node-common
     - ./guest.ts:/build/guest.ts:ro
     - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
     - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
-    - ../../npm/falsim/sdk/guest/index.js:/build/node_modules/falsim/sdk/guest/index.js:ro
-    - ../../npm/falsim/sdk/guest/marks.js:/build/node_modules/falsim/sdk/guest/marks.js:ro
-    - ../../npm/falsim/sdk/guest/cov.js:/build/node_modules/falsim/sdk/guest/cov.js:ro
-    - ../../npm/falsim/sdk/guest/control.js:/build/node_modules/falsim/sdk/guest/control.js:ro
+    - ../../npm/falsim/sdk/guest:/build/node_modules/falsim/sdk/guest:ro
 
 services:
   n1:

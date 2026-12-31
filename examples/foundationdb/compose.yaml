@@ -9,14 +9,10 @@ x-falsim:
     subnet: 10.0.0.0/24
     latency_ms: 1
 
-x-fdb-volumes: &fdb-volumes
-  - ./run_fdb.sh:/build/run_fdb.sh:ro
-  - ./stale_peer_client.py:/build/stale_peer_client.py:ro
-  - ../../sdk/python/falsim:/build/falsim:ro
-
 x-fdb-node: &fdb-node
   build: .
-  volumes: *fdb-volumes
+  volumes:
+    - ./run_fdb.sh:/build/run_fdb.sh:ro
   mem_limit: 512m
 
 services:
@@ -81,7 +77,10 @@ services:
       zone: az-6
 
   client:
-    <<: *fdb-node
+    build: .
+    volumes:
+      - ./stale_peer_client.py:/build/stale_peer_client.py:ro
+      - ../../sdk/python/falsim:/build/falsim:ro
     command: ["python3", "-u", "/build/stale_peer_client.py", "buggy"]
     networks:
       default:
