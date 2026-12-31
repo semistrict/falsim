@@ -48,3 +48,10 @@ unimplemented = "deny"
 opt-level = 3
 lto = "thin"
 debug = "line-tables-only"
+
+# Keep optimized code for local measurements and avoid whole-program
+# optimization on every edit. Use release for published results.
+[profile.iterate]
+inherits = "release"
+incremental = true
+lto = "off"

@@ -21,6 +21,8 @@ HERE = Path(__file__).resolve().parent
 IMAGE = "python@sha256:8f4d8ec8d5b2dfa4e337d6d8daf296a1f71203635ba2a1986873e3f617ec8391"
 FORKS = {"empty", "dirty", "nested", "transaction", "property"}
 SIZES = {
+    # One full batch per workload. Smoke and PR runs also cover non-fork workloads.
+    "quick": {"empty": 32, "dirty": 32, "transaction": 32},
     "smoke": {
         "empty": 3,
         "dirty": 3,
@@ -289,7 +291,12 @@ def numbers(text):
 
 def arguments(parser):
     parser.add_argument("--falsim", action="append", required=True, metavar="LABEL=PATH")
-    parser.add_argument("--suite", choices=SIZES, default="smoke")
+    parser.add_argument(
+        "--suite",
+        choices=SIZES,
+        default="smoke",
+        help="quick runs one batch each of empty, dirty and transaction for local tuning",
+    )
     parser.add_argument("--only", help="comma-separated names: " + ", ".join(SIZES["smoke"]))
     parser.add_argument("--cases", type=positive, help="override size (virtual seconds for idle)")
     parser.add_argument("--batch", type=numbers, help="comma-separated sibling counts, 1..256")
@@ -350,7 +357,7 @@ def configs(args, cpus):
             counts = args.nodes or ([1, 4, 16, 64] if args.suite == "nightly" else [1, 4])
         widths = [1]
         if mode in FORKS:
-            widths = args.batch or [{"smoke": 2, "pr": 4, "nightly": 32}[args.suite]]
+            widths = args.batch or [{"quick": 32, "smoke": 2, "pr": 8, "nightly": 256}[args.suite]]
             if args.suite == "nightly" and mode in ("empty", "dirty") and not args.batch:
                 widths = [2**i for i in range(9)]
         for n in counts:

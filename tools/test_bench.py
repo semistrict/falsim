@@ -128,12 +128,29 @@ class Stress(unittest.TestCase):
         opts = parser.parse_args(["--falsim", "wip=test", *args])
         return list(stress.configs(opts, range(4)))
 
+    def test_quick_runs_one_batch_and_pr_exercises_reuse(self):
+        self.assertEqual(
+            self.plan("--suite", "quick"),
+            [
+                ("empty", 32, 32, 1, 4),
+                ("dirty", 32, 32, 1, 4),
+                ("transaction", 32, 32, 2, 4),
+            ],
+        )
+        self.assertEqual(
+            self.plan("--suite", "quick", "--only", "dirty", "--batch", "16"),
+            [("dirty", 32, 16, 1, 4)],
+        )
+        self.assertIn(("transaction", 8, 8, 2, 4), self.plan("--suite", "pr"))
+
     def test_nightly_limits_and_focused_overrides(self):
         plan = self.plan("--suite", "nightly")
         for mode in ("empty", "dirty"):
             self.assertEqual([c[2] for c in plan if c[:2] == (mode, 10_000)], [2**i for i in range(9)])
         self.assertEqual([c[3] for c in plan if c[0] == "scale"], [1, 4, 16, 64])
-        self.assertIn(("property", 100_000, 32, 2, 4), plan)
+        self.assertIn(("property", 100_000, 256, 2, 4), plan)
+        self.assertIn(("transaction", 10_000, 256, 2, 4), plan)
+        self.assertIn(("nested", 1000, 256, 1, 4), plan)
         self.assertIn(("http", 100_000, 1, 2, 4), plan)
         self.assertEqual(
             self.plan("--only", "empty", "--cases", "5", "--cores", "1,4", "--batch", "3"),
