@@ -155,18 +155,18 @@ initrd.
 
 Pushing a tag that matches `v<VERSION>` publishes the Rust crates after
 the GitHub release succeeds. Snapshots, npm-only tags and manual workflow
-runs skip crates.io. The workflow checks both workspaces before uploading.
-During the dry run it uses the local guest init because that version may
-still be missing from crates.io. It then publishes `falsim-init` from its
-own workspace and lets Cargo publish the main workspace in dependency order.
-The internal test crates have `publish = false`.
+runs skip crates.io. The workflow checks all three workspaces before uploading.
+The dry run resolves guest init and the Rust SDK locally because their new
+versions may still be missing from crates.io. It publishes `falsim-init` and
+`falsim-sdk` from their own workspaces first. Cargo then publishes the main
+workspace in dependency order, including `falsim-test-macros` and `falsim-test`.
 
 For each new crate, the first upload requires a verified crates.io account
 and a token scoped to publishing that crate. In the crate's settings, add
 a [trusted publisher](https://crates.io/docs/trusted-publishing) for GitHub
 repository `semistrict/falsim`, workflow `release.yml`, with no environment.
 Configure this for `falsim-init`, `falsim-store`, `falsim-trace`, `falsim-vmm`,
-`falsim-core` and `falsim`. Later releases use a temporary OIDC token.
+`falsim-core`, `falsim`, `falsim-sdk`, `falsim-test-macros` and `falsim-test`. Later releases use a temporary OIDC token.
 
 ## Retention and manual backfill
 

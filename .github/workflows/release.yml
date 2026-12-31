@@ -568,17 +568,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify both workspaces before uploading
+      - name: Verify all workspaces before uploading
         run: |
           cargo publish --locked --dry-run --manifest-path crates/falsim-init/Cargo.toml
-          cargo publish --locked --dry-run --workspace --config 'patch.crates-io.falsim-init.path="crates/falsim-init"'
+          cargo publish --locked --dry-run --manifest-path sdk/rust/Cargo.toml
+          cargo publish --locked --dry-run --workspace \
+            --config 'patch.crates-io.falsim-init.path="crates/falsim-init"' \
+            --config 'patch.crates-io.falsim-sdk.path="sdk/rust"'
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - name: Publish guest init before its dependents
+      - name: Publish guest init and Rust SDK before their dependents
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           cargo publish --locked --manifest-path crates/falsim-init/Cargo.toml
+          cargo publish --locked --manifest-path sdk/rust/Cargo.toml
           cargo publish --locked --workspace
 
   publish-npm:

@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-init"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "libc",
  "serde",
@@ -183,14 +183,14 @@ dependencies = [
 
 [[package]]
 name = "falsim-sdk"
-version = "0.9.0-rc.1"
+version = "0.9.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "falsim-test"
-version = "0.9.0-rc.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-test-macros"
-version = "0.9.0-rc.1"
+version = "0.9.0"
 dependencies = [
  "blake3",
  "object",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-trace"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "falsim-init",
  "serde",
