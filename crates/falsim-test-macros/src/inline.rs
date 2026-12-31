@@ -19,17 +19,24 @@ fn check_inputs(tokens: TokenStream) -> io::Result<()> {
     check_tokens(tokens, false)
 }
 
-fn check_tokens(tokens: TokenStream, mut importing: bool) -> io::Result<()> {
+fn check_tokens(tokens: TokenStream, macro_argument: bool) -> io::Result<()> {
+    let mut importing = false;
+    let mut after_bang = false;
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
+        let bang = matches!(&token, TokenTree::Punct(p) if p.as_char() == '!');
         match token {
-            TokenTree::Group(group) => check_tokens(group.stream(), importing)?,
+            // A macro can invoke a bare identifier passed to it, even when
+            // the caller wraps it in another group or passes several arguments.
+            TokenTree::Group(group) => {
+                check_tokens(group.stream(), macro_argument || importing || after_bang)?;
+            }
             TokenTree::Ident(name) if name == "use" => importing = true,
             TokenTree::Punct(p) if p.as_char() == ';' => importing = false,
             TokenTree::Ident(name) => {
                 let invoked =
                     matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!');
-                if (invoked || importing)
+                if (invoked || importing || macro_argument)
                     && matches!(
                         name.to_string().trim_start_matches("r#"),
                         "env" | "option_env" | "include" | "include_str" | "include_bytes"
@@ -42,6 +49,7 @@ fn check_tokens(tokens: TokenStream, mut importing: bool) -> io::Result<()> {
             }
             _ => {}
         }
+        after_bang = bang;
     }
     Ok(())
 }
@@ -172,6 +180,9 @@ mod tests {
     fn external_inputs_cannot_leave_stale_hook_bytes() {
         for input in [
             quote!(option_env!("STRICT_IO")),
+            quote!(strict!(option_env)),
+            quote!(forward!(first; (core::option_env))),
+            quote!(read! { [include_bytes] }),
             quote!(
                 use core::option_env as flag;
             ),
