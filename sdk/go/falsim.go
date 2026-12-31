@@ -138,8 +138,8 @@ func Point() {
 }
 
 // Signal sends a deterministic control signal to `http://falsim/signal/<name>`
-// inside a Falsim cluster VM (for example to trigger `--warm-until-signal` or
-// wake `Cluster.wait_signal`). Outside Falsim (when `/dev/falsim` is absent),
+// inside a Falsim cluster VM (for example to trigger `--warm-until-signal`).
+// Outside Falsim (when `/dev/falsim` is absent),
 // it is a no-op and returns nil.
 func Signal(name string, payload string) error {
 	if dev() == nil {

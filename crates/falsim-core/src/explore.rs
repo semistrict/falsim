@@ -12568,17 +12568,7 @@ fn record_failing_lineage(
     )?;
     let mut stopped = false;
     if let Some(sig) = warm_until_signal {
-        let names = [sig.to_string()];
-        let wait_res = session.wait_signal_with_deadlock(
-            Some(&names),
-            None,
-            Some(false),
-            quiesce_at_ns,
-            true,
-            None,
-            false,
-        )?;
-        if !wait_res.matched {
+        if !session.warm_until_signal(sig, quiesce_at_ns)? {
             if !fail.lineage.is_empty() {
                 return Ok(None);
             }

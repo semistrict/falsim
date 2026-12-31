@@ -230,9 +230,7 @@ Fallback API:
     `always_some`, etc.) steer schedules and faults toward extreme values,
     reported in `ExploreReport.guidance`.
   - `antithesis_setup` (`status: "complete"`) emits the `setup_complete` signal
-    so `falsim cluster explore --warm-until-signal setup_complete` and
-    `Cluster.wait_signal("setup_complete")` work in every language without code
-    changes. Custom single-key `send_event` payloads emit named signals too.
+    for `falsim cluster explore --warm-until-signal setup_complete`. Custom single-key `send_event` payloads emit named signals too.
 - **Static `CGO_ENABLED=0` Go binaries, ARM64 Go binaries & Fallback JSONL API**:
   Set `ANTITHESIS_SDK_LOCAL_OUTPUT=/dev/falsim` in the node's `env` so binaries
   that cannot `dlopen` `/usr/lib/libvoidstar.so` (including upstream
@@ -404,34 +402,70 @@ and `sdk/ts/sdk`) ships both the in-guest and host TypeScript SDKs:
   `testBegin`, `testEnd`, `guestTest`), `/dev/falsim-cov` probes and BUGGIFY
   (`probe`, `probeMax`, `probeMin`, `stateTag`, `stateClear`, `buggify`,
   `nodeIncarnation`), `http://falsim` control-plane calls (`meta`, `signal`,
-  `barrier`, `GuestClient`), and privileged driver-node cluster control +
-  whole-cluster Unix-`fork()`-style CoW branching (`sim.network.*`,
-  `sim.node(...)`, `sim.status()`, `sim.report(...)`, `sim.fork(branches)`).
-  All device calls no-op safely outside Falsim, and `/sim/*` + `/fork` return
-  `403 Forbidden` for `role = "service"` nodes.
+  `GuestClient`), cluster control and whole-cluster branching (`sim.network.*`,
+  `sim.node(...)`, `sim.status()`, `sim.report(...)`, `sim.fork(fn)`, `sim.fork(branches)`).
 - **`falsim`** (host orchestrator and declarative workload DSL): `defineWorkload`,
   `defineNode`, `defineCompose`, `defineNemesis`, `defineDiskFaults`,
   `defineBranch`, `Cluster` / `Simulation` (including `runForkTree`),
   `NodeHandle`, `SnapshotHandle`, `CheckpointHandle`, zero-port `inspect`
   (`TunnelConnection` + `LocalTcpProxy`), `runs`, `hid`, and `HotbedBackend`.
-- **`falsim/vitest`**, **`falsim/vite`**, and **`falsim/playwright`**:
-  first-principles Vitest test fixtures with file-scoped `ready()` warmup and
-  VM snapshotting, `runFalsimForkSuite(...)` for guest-driven `sim.fork(...)`
-  suites (such as vanilla `@playwright/test` running inside the cluster with
-  zero CDP tunneling), opt-in persistent on-disk snapshot caching (`cache: true`),
-  automatic in-place `restore()` for sequential tests and CoW `fork()` for
-  `test.concurrent(...)`, hierarchical `.snapshot(name, setup)` derivation,
-  snapshot-backed `fast-check` property testing (`test.prop(...)`),
-  coverage-guided exploration (`test.explore(...)`), direct `.yaml` Compose
-  imports in Vite/Vitest (`falsimComposePlugin()`), and zero-port historical
-  inspection CDP connections (`connectPlaywright(...)` / `openPlaywrightAt(...)`).
+- `falsim/vitest` runs a guest suite with `runFalsimForkSuite(...)` and can
+  verify the replay of each recording. `falsim/vite` loads Compose files
+  directly. `falsim/playwright` connects to historical inspection sessions.
+
+### Running tests inside the cluster
+
+Declare the topology on the host. Use the application's normal protocol
+for readiness, requests and assertions inside the cluster. Any service or
+driver can call `sim.network`, change a node's state, or fork the cluster.
+The driver role determines completion with `stop_when: driver`.
+
+The [seeded users runner](../examples/seeded-users/runner.ts) waits for HTTP,
+registers the accounts once, then calls `sim.fork(branches)`. Each branch
+continues independently and produces a recording. The property branch
+uses fast-check directly in the guest. Every trial and every shrink runs
+inside `sim.fork(async () => ...)` against a fresh copy of the entire cluster.
+
+A callback fork returns its result or raises its exception in the original
+guest. The parent clock stops while the children run. The request and reply
+themselves use ordinary simulated I/O. Replay delivers the recorded reply.
+Child writes, fault settings and reports are discarded.
+
+```ts
+const results = await Promise.all(inputs.map(input => sim.fork(() => runTest(input))));
+```
+
+```python
+results = await asyncio.gather(*(sim.fork(lambda x=x: run_test(x)) for x in inputs))
+```
+
+The SDK batches calls submitted together on one client. Up to 256 siblings
+share a snapshot and run within the configured worker limit. Results arrive
+in submission order. Each value or exception must fit in 48,000 serialized
+bytes. TypeScript uses Node's V8 serializer and Python uses pickle. Use
+trusted guests and the built-in `http://falsim` endpoint. The switch stays
+reachable even when the caller partitions itself.
+
+For existing tests, replace `createFalsimTest`, host waits and barrier releases
+with a guest driver and `runFalsimForkSuite`. Move runtime link changes from
+the host to `sim.network` in that guest. A declared topology always runs
+through the fork runner. Move `run({ sim })` test code into the VM, use a
+workload factory for CLI options, and use `afterRun(report)` for recording
+analysis. The runner rejects the old live handlers and `autoStart` so that
+test code cannot silently go missing. Use `signal` for trace annotations and
+exploration warmup. Replace explicit `vsock://` URLs with `http://falsim`.
 
 ### Snapshot reuse
 
-Both `createFalsimTest` and `runFalsimForkSuite` accept `cache: true`.
+`runFalsimForkSuite({ compose, cache: true })` caches the first branch-list fork.
 Each test file has a project-local store under `.falsim/<filename>-<hash>/`.
-Its `falsim.sqlite` maps keys to snapshot IDs. Workers read the same `chunks/`
-packs as recordings. Changing the workload, setup hook, or Compose inputs
+New recording IDs include the entry point, so two tests running the same
+simulation have distinct recording IDs. Moving the project preserves IDs for
+entries inside it. Use the trace hash to compare executions across entries.
+Existing recordings keep their IDs. Use `@N` for an ambiguous legacy ID.
+
+The store's `falsim.sqlite` maps keys to snapshot IDs. Workers read the same `chunks/`
+packs as recordings. Changing the workload or Compose inputs
 invalidates the key. Use `cache: { inputs: ["fixtures"], key: "v2" }` to
 include other inputs or force a new baseline. Set `FALSIM_NO_SNAPSHOT_CACHE=1`
 to bypass reuse.
@@ -444,7 +478,7 @@ Pass `clearSnapshotCache: true` alongside the key to drop just its cache
 reference before starting. In Python the corresponding arguments are
 `snapshot_cache_key`, `cache_key`, and `clear_snapshot_cache`.
 
-`SnapshotHandle.fork()` and `fanOut()` share an immutable snapshot ID.
+`SnapshotHandle.fork()` uses an immutable snapshot ID.
 `await snapshot.persist()` returns a reference for `Cluster.fromSnapshot(ref)`.
 In Python, `await cluster.persist_snapshot("ready")` returns an ID for
 `await Cluster.from_snapshot(tree_snapshot_id=id)` in the same entry point.
@@ -460,7 +494,7 @@ npx falsim codegen examples/umami-playwright/compose.yaml
 # Run a declarative TypeScript workload
 npx falsim run examples/umami-playwright/index.ts
 
-# Run snapshot-backed Vitest suites (sequential restores, parallel forks, and fast-check properties)
+# Run the guest suite with a cached snapshot and fast-check properties
 vp test run examples/seeded-users/index.test.ts
 
 # Run coverage-guided exploration on a declarative workload

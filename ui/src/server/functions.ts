@@ -429,46 +429,6 @@ export const advanceClusterFn = createServerFn({ method: "POST", strict: false }
     };
   });
 
-export const waitSignalFn = createServerFn({ method: "POST", strict: false })
-  .validator((d: { name: string; node?: string; timeoutMs?: number; fromStart?: boolean }) => d)
-  .handler(async ({ data }) => {
-    const { getGrpcBridge } = await import("./grpc-client");
-    const bridge = getGrpcBridge();
-    const req: Record<string, unknown> = {
-      name: data.name,
-      timeout_ms: data.timeoutMs ?? 10_000,
-      from_start: Boolean(data.fromStart),
-      wall_timeout_ms: 60_000,
-      detect_deadlock: true,
-    };
-    if (data.node && data.node.trim()) req.node = data.node.trim();
-    const res = await bridge.callJson<Record<string, unknown>>("WaitSignal", req, 90_000);
-    const raw = await bridge.callJson<Record<string, unknown>>("Status");
-    return {
-      result: res,
-      status: normalizeLiveStatus(raw, bridge.checkpoints, bridge.snapshots, bridge.sessionNemesisEnabled, bridge.getAddress()),
-    };
-  });
-
-export const releaseBarrierFn = createServerFn({ method: "POST", strict: false })
-  .validator((d: { name: string; node?: string; status?: number; body?: string }) => d)
-  .handler(async ({ data }) => {
-    const { getGrpcBridge } = await import("./grpc-client");
-    const bridge = getGrpcBridge();
-    const req: Record<string, unknown> = {
-      name: data.name,
-      status: data.status ?? 200,
-      body: Buffer.from(data.body ?? "", "utf8"),
-    };
-    if (data.node) req.node = data.node;
-    const res = await bridge.call("Release", req);
-    const raw = await bridge.callJson<Record<string, unknown>>("Status");
-    return {
-      result: res,
-      status: normalizeLiveStatus(raw, bridge.checkpoints, bridge.snapshots, bridge.sessionNemesisEnabled, bridge.getAddress()),
-    };
-  });
-
 export const finishClusterFn = createServerFn({ method: "POST", strict: false })
   .validator((d: { verdict?: string; reason?: string }) => d)
   .handler(async ({ data }) => {
@@ -492,31 +452,12 @@ export const injectFaultFn = createServerFn({ method: "POST", strict: false })
         | "restart"
         | "pause"
         | "resume"
-        | "partition"
-        | "heal"
-        | "setLink"
-        | "clogLink"
-        | "unclogLink"
-        | "clogNode"
-        | "unclog"
         | "stepClock"
         | "setClockDrift"
         | "setDiskFaults"
         | "setNemesis"
         | "setBuggify";
       node?: string;
-      a?: string[];
-      b?: string[];
-      symmetric?: boolean;
-      from?: string;
-      to?: string;
-      latencyMs?: number;
-      jitterMs?: number;
-      dropPpm?: number;
-      duplicatePpm?: number;
-      bidirectional?: boolean;
-      durationMs?: number;
-      mode?: string;
       deltaMs?: number;
       driftPpm?: number;
       enabled?: boolean;
@@ -540,58 +481,6 @@ export const injectFaultFn = createServerFn({ method: "POST", strict: false })
         break;
       case "resume":
         result = await bridge.call("Resume", { node: data.node });
-        break;
-      case "partition":
-        result = await bridge.call("Partition", {
-          a: data.a ?? [],
-          b: data.b ?? [],
-          has_b: Boolean(data.b && data.b.length > 0),
-          symmetric: data.symmetric !== false,
-        });
-        break;
-      case "heal":
-        result = await bridge.call("Heal", {
-          a: data.a ?? [],
-          has_a: Boolean(data.a && data.a.length > 0),
-          b: data.b ?? [],
-          has_b: Boolean(data.b && data.b.length > 0),
-        });
-        break;
-      case "setLink":
-        result = await bridge.call("SetLink", {
-          from: data.from,
-          to: data.to,
-          latency_ms: data.latencyMs,
-          jitter_ms: data.jitterMs,
-          drop_ppm: data.dropPpm,
-          duplicate_ppm: data.duplicatePpm,
-          bidirectional: data.bidirectional !== false,
-        });
-        break;
-      case "clogLink":
-        result = await bridge.call("ClogLink", {
-          from: data.from,
-          to: data.to,
-          duration_ms: data.durationMs ?? 1000,
-          bidirectional: data.bidirectional !== false,
-        });
-        break;
-      case "unclogLink":
-        result = await bridge.call("UnclogLink", {
-          from: data.from,
-          to: data.to,
-          bidirectional: data.bidirectional !== false,
-        });
-        break;
-      case "clogNode":
-        result = await bridge.call("ClogNode", {
-          node: data.node,
-          duration_ms: data.durationMs ?? 1000,
-          mode: data.mode ?? "all",
-        });
-        break;
-      case "unclog":
-        result = await bridge.call("Unclog", data.node ? { node: data.node } : {});
         break;
       case "stepClock":
         result = await bridge.call("StepClock", {

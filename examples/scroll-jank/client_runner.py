@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""In-guest client VM: drives a normal Chromium instance via Playwright over the virtual network.
-
-Runs inside the `client` VM (10.0.0.2):
-  1. Waits for the `server` VM (10.0.0.1:8000) to come up.
-  2. Starts seatd + labwc on /dev/dri/card0 when `display=True` so Chromium paints
-     deterministically into Falsim's framebuffer (or falls back to headless).
-  3. Opens `http://10.0.0.1:8000/client`, waits for fonts + initial paint, and
-     parks at `dispatch` so the host snapshots once.
-  4. When released with a scenario payload (`buggy` or `fixed`), sends wheel
-     scroll events on a fixed virtual tick cadence, freezes composed state
-     across each lossless PNG capture so pixels and telemetry describe the exact
-     same frame, records the independent intended wheel offset alongside client
-     and server scroll telemetry, verifies scroll-sync convergence, packs
-     `/tmp/client_frames.tar`, and parks at `client_done` carrying the archive
-     metadata until the host extracts it and releases shutdown.
-"""
+"""Fork the warmed viewer, then send captured offsets to the reference renderer."""
 
 from __future__ import annotations
 
@@ -24,6 +9,7 @@ import os
 import shutil
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, "/build")
@@ -31,7 +17,7 @@ from guest_common import (
     bootstrap_playwright_env,
     chromium_launch_args,
     pack_dir_to_tar,
-    falsim_barrier,
+    report_capture,
     start_wayland_compositor,
     wait_for_http,
 )
@@ -79,11 +65,15 @@ def main() -> None:
         page.evaluate("() => window.__scrollClient.waitReady()")
         print("CLIENT_CHROMIUM_READY", flush=True)
 
-        cfg = falsim_barrier("dispatch")
-        if isinstance(cfg, str):
-            cfg = json.loads(cfg) if cfg.strip() else {}
-        cfg = cfg or {}
-        mode = str(cfg.get("mode", "buggy"))
+        cfg = json.loads(os.environ["SCROLL_CONFIG"])
+        with urllib.request.urlopen(f"{server_url}/api/health") as response:
+            cfg["max_scroll_y"] = json.load(response)
+        request = urllib.request.Request(
+            "http://falsim/fork", json.dumps({"branches": cfg["modes"]}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request) as response:
+            mode = json.load(response)["branch"]
         frames = int(cfg.get("frames", 36))
         fps = int(cfg.get("fps", 10))
         delta_y = float(cfg.get("delta_y", 36.0))
@@ -199,16 +189,11 @@ def main() -> None:
             f"final_srv_y={sync_summary['final_srv_y']}",
             flush=True,
         )
-        falsim_barrier(
-            "client_done",
-            {
-                "mode": mode,
-                "frames": frames,
-                "tar": str(tar_path),
-                "offsets": [[ox, oy] for ox, oy in unique_offsets],
-                "sync": sync_summary,
-            },
-        )
+        with urllib.request.urlopen(
+            f"{server_url}/api/offsets", json.dumps(unique_offsets).encode(), timeout=10
+        ) as response:
+            response.read()
+        report_capture("client")
         browser.close()
 
     for proc in reversed(wl_procs):

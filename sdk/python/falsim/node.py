@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .types import DiskFaults, ProbeEvent, SignalEvent
+from .types import DiskFaults
 
 if TYPE_CHECKING:
     from .cluster import Cluster
@@ -32,68 +32,6 @@ class NodeHandle:
             wall_timeout_ms=wall_timeout_ms,
             detect_deadlock=detect_deadlock,
             check=check,
-        )
-
-    async def wait_signal(
-        self,
-        name: Optional[str] = None,
-        *,
-        names: Optional[Sequence[str]] = None,
-        barrier: Optional[bool] = None,
-        timeout_ms: Optional[int] = 10_000,
-        from_start: bool = False,
-        wall_timeout_ms: Optional[int] = None,
-        detect_deadlock: bool = True,
-        check: bool = True,
-    ) -> Optional[SignalEvent]:
-        """Waits for this node to hit ``http://falsim/signal/<name>`` or ``/barrier/<name>``."""
-        return await self._cluster.wait_signal(
-            name,
-            names=names,
-            node=self.name,
-            barrier=barrier,
-            timeout_ms=timeout_ms,
-            from_start=from_start,
-            wall_timeout_ms=wall_timeout_ms,
-            detect_deadlock=detect_deadlock,
-            check=check,
-        )
-
-    async def wait_probe(
-        self,
-        name: Optional[str] = None,
-        *,
-        names: Optional[Sequence[str]] = None,
-        min_hits: Optional[int] = None,
-        timeout_ms: Optional[int] = 10_000,
-        from_start: bool = False,
-        wall_timeout_ms: Optional[int] = None,
-        detect_deadlock: bool = True,
-        check: bool = True,
-    ) -> Optional[ProbeEvent]:
-        """Waits for this node to reach a ``/dev/falsim-cov`` probe hit threshold."""
-        return await self._cluster.wait_probe(
-            name,
-            names=names,
-            node=self.name,
-            min_hits=min_hits,
-            timeout_ms=timeout_ms,
-            from_start=from_start,
-            wall_timeout_ms=wall_timeout_ms,
-            detect_deadlock=detect_deadlock,
-            check=check,
-        )
-
-    async def release(
-        self,
-        name: str,
-        body: Any = None,
-        *,
-        status: int = 200,
-    ) -> Dict[str, Any]:
-        """Releases this node from ``http://falsim/barrier/<name>`` with ``body``."""
-        return await self._cluster.release(
-            name, body, node=self.name, status=status
         )
 
     async def crash(self) -> Dict[str, Any]:
@@ -182,27 +120,6 @@ class NodeHandle:
             duration_ns=duration_ns,
         )
 
-    async def clog(
-        self,
-        *,
-        duration_ms: Optional[int] = None,
-        duration_us: Optional[int] = None,
-        duration_ns: Optional[int] = None,
-        mode: str = "all",
-    ) -> Dict[str, Any]:
-        """Delays (clogs) packets sent and/or received by this node without dropping them."""
-        return await self._cluster.clog_node(
-            self.name,
-            duration_ms=duration_ms,
-            duration_us=duration_us,
-            duration_ns=duration_ns,
-            mode=mode,
-        )
-
-    async def unclog(self) -> Dict[str, Any]:
-        """Immediately unclogs all clogs involving this node."""
-        return await self._cluster.unclog(self.name)
-
     async def pause(self) -> Dict[str, Any]:
         """Freezes this node's vCPU while queueing inbound packets until :meth:`resume`."""
         return await self._cluster.pause(self.name)
@@ -277,12 +194,6 @@ class NodeHandle:
     async def type_text(self, text: str, *, delay_ms: int = 15) -> None:
         """Types an ASCII string deterministically via ``/dev/input/event1``."""
         await self._cluster.type_text(self.name, text, delay_ms=delay_ms)
-
-    async def isolate(self, *, symmetric: bool = True) -> Dict[str, Any]:
-        return await self._cluster.partition([self.name], None, symmetric=symmetric)
-
-    async def heal(self) -> Dict[str, Any]:
-        return await self._cluster.heal([self.name])
 
     async def cat(
         self, path: str, *, pid: Optional[int] = None, step: Optional[int] = None

@@ -339,7 +339,6 @@ impl ClusterSession {
             home.with_entry_point(Path::new(entry))?
         };
         let prepared = PreparedCluster::for_command(&home, input.clone())?;
-        input.id = prepared.id.clone();
         let mut session = if let Some((cluster, frames, recorder)) =
             Self::command_prefix(&home, &prepared, &start, parent.as_ref(), how.store)?
         {
@@ -358,6 +357,7 @@ impl ClusterSession {
             Self::start_prepared(home, prepared, how.keyframes, false)?
         };
         let dir = session.tree_dir.as_path();
+        input.id = recording_id(dir, &session.prepared.id)?;
         let mut db = SessionDb::open_readonly(&cluster_db_path(dir))?;
         let old = db.read_run_manifest(input.id.as_str())?;
         if let RestoreStore::Batch(_, pool) = how.store

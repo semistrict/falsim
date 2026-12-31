@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Guest C-API (`libfdb_c.so`) client for the FDB stale-peer leak reproduction
 (FoundationDB commit eb5639a90e / PR #13912 / #14050).
-
-Injected into the `client` VM (`/build/stale_peer_client.py`) by
-`examples/cluster/foundationdb_sim.py`.
 """
 
 import asyncio
@@ -13,14 +10,7 @@ import sys
 import threading
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsim_pkg/falsim")
-pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsim__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsim__")
-    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsim_pkg")
-
-from falsim.guest import barrier, signal
+from falsim.guest import sim
 
 CLUSTER_FILE = "/tmp/fdb.cluster"
 Path(CLUSTER_FILE).write_text(
@@ -155,12 +145,10 @@ async def main() -> None:
     for attempt in range(20):
         rc, out, err = fdbcli("configure new double memory", timeout=5)
         if rc == 0 and ("Database created" in out or "Configuration" in out):
-            await signal("configured", {"attempt": attempt, "out": out.strip()})
             break
         await asyncio.sleep(0.5)
     else:
-        await signal("configure-failed", {"rc": rc, "out": out, "err": err})
-        sys.exit(1)
+        raise RuntimeError((rc, out, err))
 
     check(lib.fdb_select_api_version_impl(800, 800), "select_api")
     set_opt(30, b"/tmp/client-log")  # FDB_NET_OPTION_TRACE_ENABLE
@@ -193,10 +181,29 @@ async def main() -> None:
             v = await asyncio.to_thread(do_tx, db, "get", k)
             assert v == f"val_{i:03d}".encode(), (k, v)
 
-    await signal("warmed-up")
-
-    # Wait for host to permanently crash the active Storage Server.
-    victim_ip = await barrier("ss-killed")
+    # Choose the storage server that received the most client traffic.
+    status = await sim.status()
+    nodes = status["nodes"]
+    client = next(i for i, node in enumerate(nodes) if node["name"] == "client")
+    counts = {f"10.0.0.{i}": 0 for i in (4, 5, 6)}
+    cursor = 0
+    while True:
+        page = await sim.net_events(since=cursor, limit=256)
+        for event in page["events"]:
+            if event["ns"] > status["cluster_ns"]:
+                continue
+            if event["type"] == "tx" and event["src"] == client:
+                for ip in counts:
+                    if f"{ip}:4500" in event["summary"]:
+                        counts[ip] += 1
+        if len(page["events"]) < 256 or page["events"][-1]["ns"] > status["cluster_ns"]:
+            break
+        cursor = page["next"]
+    victim_ip = max(counts, key=counts.get)
+    assert counts[victim_ip] > 0
+    victim = next(n["name"] for n in nodes if n["ip"] == victim_ip)
+    await sim.crash(victim)
+    kill_ms = (await sim.status())["cluster_ns"] // 1_000_000
 
     # Stay alive for 60s virtual time so we can observe whether the idle client
     # keeps spamming reconnects to the dead peer or evicts it cleanly.
@@ -213,10 +220,13 @@ async def main() -> None:
             ):
                 connect_failed_victim += 1
 
-    await signal(
-        "done",
+    await sim.report(
         {
             "mode": mode,
+            "kill_ms": kill_ms,
+            "victim": victim,
+            "ip": victim_ip,
+            "count": counts[victim_ip],
             "evictions": evictions,
             "connect_failed_victim": connect_failed_victim,
         },

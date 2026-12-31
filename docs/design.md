@@ -968,39 +968,22 @@ keyframes. With `--seeds`, only the first seed runs under the keys.
 
 ## Runs on disk
 
-```
-~/.local/share/falsim/
-  runs/<id>/manifest.json     inputs, what they describe, parent, outcome, verdict
-  runs/<id>/trace.bin         every record, each prefixed with its step
-  runs/<id>/keyframes/*.kf    keyframes the run's recording took, by step
-  runs/<id>/keyframes/kept/   keyframes kept by looks and by forks, by step
-  images/3/*.erofs            input images, by content
-  store/                      the page store
-  cache/sources/<id>/         source files read out of a run's VM
-  cache/runs.json             each run's name and age, for finding one
-  lock                        held while a process adds images or runs
-  runs.lock                   held while a run is registered or runs are removed
-```
+Each entry point has a [page store](#the-page-store) in the project.
+Its SQLite database holds the recordings, including the manifests, traces,
+network events and keyframes. A command looks up a recording across all
+the project's stores by ID, an unambiguous prefix, a name or `@N` for the
+Nth newest.
 
-Images live in a directory named for how they are built, so an image an
-earlier way of building made is not taken for one this way makes. Runs that
-booted an older image keep naming it where it is, in `images/` itself.
+Two entry points with identical simulation inputs have the same
+simulation ID. When saving a recording, Falsim hashes that
+ID together with the entry store name. The guest sees the same inputs
+and the two recordings have distinct IDs. Moving the project preserves
+IDs for entry points inside it. Use the trace hash to compare executions.
 
-A command names a run by its id, a prefix of it, its name, or `@N` for the
-Nth newest. A prefix is matched against the directory names in `runs/`. A
-name or `@N` needs every run's name and creation time, which only its
-manifest holds, and reading every manifest took 78 ms in a home of 6,233
-runs, for every command. So `cache/runs.json` holds, for each directory in
-`runs/`, what its manifest said when last read. The paths that make,
-replace and remove runs (record, fork, check, import, remove, prune) bring
-it up to date, under a lock of its own, since every process executing a run
-holds the home's lock shared. A reader that finds it missing, another
-build's, or naming other directories than `runs/` holds rebuilds it from the
-manifests, and a lookup by name opens the run it names and checks the name,
-so a writer that does not know the index costs one rebuild. In a synthetic
-home of 6,000 runs, `falsim show <name>` took 379 ms before and 33 ms
-after, and `falsim show @5` 292 ms and 39 ms, on a host running other
-builds at the time.
+An export keeps the store name in its cluster manifest, so renaming an
+archive leaves the recording in the same store. Imports reuse an existing
+copy by ID. Older recordings keep their IDs. If several stores already
+contain the same ID, select the recording with `@N`.
 
 Besides the inputs, a manifest records `outcome`, how the machine stopped
 and the job's wait status, and `verdict`, whether the run passed and, when
@@ -1020,8 +1003,8 @@ app. A run that has
 not ended has the verdict `unfinished`, and whether a process is still
 executing it is told by its executing lock. A manifest also records
 `trace_hash`, the BLAKE3 hash of
-`trace.bin` once the run has finished, so runs that did the same thing are
-found without reading their traces. A fork records `parent`, the run and step
+the network events and node traces once the run has finished, so runs
+that did the same thing are found without reading their traces. A fork records `parent`, the run and step
 it was forked from, `first_difference`, the step where its trace first differs
 from its parent's (absent when the two are identical), and `shared_keyframes`,
 described under [Forks](#forks).

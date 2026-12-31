@@ -12,10 +12,7 @@ x-falsim:
 x-fdb-volumes: &fdb-volumes
   - ./run_fdb.sh:/build/run_fdb.sh:ro
   - ./stale_peer_client.py:/build/stale_peer_client.py:ro
-  - ../../sdk/python/falsim/__init__.py:/build/falsim____init__.py:ro
-  - ../../sdk/python/falsim/cov.py:/build/falsim__cov.py:ro
-  - ../../sdk/python/falsim/guest.py:/build/falsim__guest.py:ro
-  - ../../sdk/python/falsim/types.py:/build/falsim__types.py:ro
+  - ../../sdk/python/falsim:/build/falsim:ro
 
 x-fdb-node: &fdb-node
   build: .

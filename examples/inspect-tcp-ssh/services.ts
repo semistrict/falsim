@@ -5,7 +5,7 @@
 
 import http from "node:http";
 import net from "node:net";
-import { barrier, signal } from "falsim/guest";
+import { sim } from "falsim/guest";
 
 const httpServer = http.createServer((req, res) => {
   const body = Buffer.from(
@@ -47,9 +47,8 @@ await Promise.all([
   new Promise<void>((resolve) => sshServer.listen(2222, "0.0.0.0", resolve)),
 ]);
 
-// Signal host that both services are listening, then park on a barrier.
-await signal("ready");
-await barrier("shutdown");
+await sim.report({ readyMs: Math.floor(Number((await sim.status()).cluster_ns) / 1e6) + 50 });
+await new Promise((resolve) => setTimeout(resolve, 20_000));
 
 httpServer.close();
 sshServer.close();

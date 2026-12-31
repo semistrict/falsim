@@ -1,23 +1,11 @@
 #!/usr/bin/env python3
-"""Guest driver for the FoundationDB multi-fault chaos & same-IP reboot scenario.
-
-Injected into the `client` VM (`/build/reboot_chaos_client.py`) by
-`examples/cluster/foundationdb_sim.py`.
-"""
+"""Guest driver for the FoundationDB multi-fault chaos & same-IP reboot scenario."""
 
 import asyncio
 import subprocess
-import sys
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsim_pkg/falsim")
-pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsim__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsim__")
-    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsim_pkg")
-
-from falsim.guest import barrier, signal
+from falsim.guest import sim
 
 CLUSTER_FILE = "/tmp/fdb.cluster"
 Path(CLUSTER_FILE).write_text(
@@ -47,20 +35,23 @@ async def main() -> None:
     for attempt in range(20):
         rc, out, err = fdbcli("configure new double memory", timeout=5)
         if rc == 0 and ("Database created" in out or "Configuration" in out):
-            await signal("configured", {"attempt": attempt, "out": out.strip()})
             break
         await asyncio.sleep(0.5)
     else:
-        await signal("configure-failed", {"rc": rc, "out": out, "err": err})
-        sys.exit(1)
+        raise RuntimeError((rc, out, err))
 
     rc, out, err = fdbcli("writemode on; set k0 v0; set k1 v1; get k1", timeout=10)
     assert rc == 0 and "`k1' is `v1'" in out, (rc, out, err)
-    await signal("initial-kv", {"rc": rc, "out": out.strip()})
-
-    # Wait for host to inject link clog, vCPU pause/resume, clock step, and
-    # same-IP TLog crash + restart (multi-boot recovery).
-    await barrier("after-fault")
+    await sim.network.clog_link("fdb2", "fdb4", duration_ms=1500)
+    await sim.pause("fdb5")
+    await sim.step_clock("fdb4", delta_ms=250)
+    await sim.set_clock_drift("fdb4", 500)
+    await asyncio.sleep(0.15)
+    await sim.resume("fdb5")
+    await sim.crash("fdb2")
+    await asyncio.sleep(0.05)
+    await sim.restart("fdb2")
+    await sim.network.unclog()
 
     results = []
     for i in range(5):
@@ -74,8 +65,9 @@ async def main() -> None:
 
     # Also verify pre-fault key survived recovery intact.
     rc_k0, out_k0, _ = fdbcli("get k0", timeout=8)
-    await signal(
-        "post-fault-kv",
+    assert rc_k0 == 0 and "`k0' is `v0'" in out_k0
+    assert any(r["ok"] for r in results)
+    await sim.report(
         {
             "results": results,
             "k0_ok": rc_k0 == 0 and "`k0' is `v0'" in out_k0,

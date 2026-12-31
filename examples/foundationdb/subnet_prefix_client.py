@@ -8,24 +8,13 @@ As a result, unmodified FDB 8.0.1 accepts invalid subnets like:
   - `10.0.0.1/-1`    (silently turns mask into 0.0.0.0/0 - matches every IP!)
   - `10.0.0.1/8junk` (trailing garbage silently ignored by std::stoi!)
   - `10.0.0.1/33`    (writes OOB past the 4-byte stack std::array in createBitMask!)
-
-Injected into the `client` VM (`/build/subnet_prefix_client.py`) by
-`examples/cluster/foundationdb_sim.py`.
 """
 
 import asyncio
 import subprocess
-import sys
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsim_pkg/falsim")
-pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsim__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsim__")
-    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsim_pkg")
-
-from falsim.guest import signal
+from falsim.guest import sim
 
 CLUSTER_FILE = "/tmp/fdb.cluster"
 Path(CLUSTER_FILE).write_text(
@@ -104,12 +93,10 @@ async def main() -> None:
     for attempt in range(20):
         rc, out, err = fdbcli("configure new double memory", timeout=5)
         if rc == 0 and ("Database created" in out or "Configuration" in out):
-            await signal("configured", {"attempt": attempt, "out": out.strip()})
             break
         await asyncio.sleep(0.5)
     else:
-        await signal("configure-failed", {"rc": rc, "out": out, "err": err})
-        sys.exit(1)
+        raise RuntimeError((rc, out, err))
 
     rc, out, _ = fdbcli("writemode on; set sub_k sub_v; get sub_k", timeout=8)
     cluster_tx_ok = rc == 0 and "`sub_k' is `sub_v'" in out
@@ -120,8 +107,7 @@ async def main() -> None:
         probe_fdbserver_subnet("10.0.0.1/33"),
         probe_fdbserver_subnet("10.0.0.1/8junk"),
     ]
-    await signal(
-        "done",
+    await sim.report(
         {
             "cluster_with_neg1_subnet_ok": cluster_tx_ok,
             "probes": probes,

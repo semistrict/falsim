@@ -73,7 +73,7 @@ int main(void)
 		 (unsigned long long)r, (unsigned long long)acc, (int)ret1, (int)ret32);
 	emit(line);
 
-	/* Emit Antithesis setup_complete so --warm-until-signal and wait_signal wake. */
+	/* Emit Antithesis setup_complete for --warm-until-signal. */
 	snprintf(line, sizeof line,
 		 "{\"antithesis_setup\":{\"status\":\"complete\","
 		 "\"details\":{\"lang\":\"c\",\"rand\":%llu}}}",

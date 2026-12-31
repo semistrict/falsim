@@ -2,8 +2,7 @@
  * TypeScript-native per-node handle for a Falsim simulation/cluster.
  *
  * Groups domain operations into discoverable namespaces (`clock`, `disk`,
- * `fs`, `input`, `display`) while keeping frequent lifecycle, sync, and
- * network verbs directly on the handle.
+ * `fs`, `input`, `display`) and exposes node lifecycle methods.
  */
 
 import type { Cluster } from "./cluster.js";
@@ -15,12 +14,8 @@ import type {
   ClusterTimeResult,
   DiskFaultsConfig,
   DiskFaultsInput,
-  PartitionResult,
   PathInput,
-  ProbeEvent,
-  ReleaseResult,
   ReplaceNodeResult,
-  SignalEvent,
   UntilResult,
 } from "./types.js";
 
@@ -219,62 +214,6 @@ export class NodeHandle<TNodeName extends string = string> {
     });
   }
 
-  async waitSignal(
-    name?: string,
-    opts: WaitTimeoutOptions & {
-      names?: readonly string[];
-      barrier?: boolean;
-      fromStart?: boolean;
-    } = {},
-  ): Promise<SignalEvent | null> {
-    return this.cluster.waitSignal(name, {
-      names: opts.names,
-      node: this.name,
-      barrier: opts.barrier,
-      fromStart: opts.fromStart,
-      timeoutMs: resolveTimeoutMs(opts.timeout, opts.timeoutMs),
-      wallTimeoutMs: resolveTimeoutMs(opts.wallTimeout, opts.wallTimeoutMs),
-      detectDeadlock: opts.detectDeadlock,
-      check: opts.check,
-    });
-  }
-
-  /** Shorthand for `waitSignal(name, { ...opts, barrier: true })`. */
-  async waitBarrier(
-    name: string,
-    opts: WaitTimeoutOptions & { fromStart?: boolean } = {},
-  ): Promise<SignalEvent | null> {
-    return this.waitSignal(name, { ...opts, barrier: true });
-  }
-
-  async waitProbe(
-    name?: string,
-    opts: WaitTimeoutOptions & {
-      names?: readonly string[];
-      minHits?: number;
-      fromStart?: boolean;
-    } = {},
-  ): Promise<ProbeEvent | null> {
-    return this.cluster.waitProbe(name, {
-      names: opts.names,
-      node: this.name,
-      minHits: opts.minHits,
-      fromStart: opts.fromStart,
-      timeoutMs: resolveTimeoutMs(opts.timeout, opts.timeoutMs),
-      wallTimeoutMs: resolveTimeoutMs(opts.wallTimeout, opts.wallTimeoutMs),
-      detectDeadlock: opts.detectDeadlock,
-      check: opts.check,
-    });
-  }
-
-  async release(
-    name: string,
-    body?: unknown,
-    opts: { status?: number } = {},
-  ): Promise<ReleaseResult> {
-    return this.cluster.release(name, body, { ...opts, node: this.name });
-  }
-
   async crash(): Promise<BootCountResult> {
     return this.cluster.crash(this.name);
   }
@@ -357,50 +296,6 @@ export class NodeHandle<TNodeName extends string = string> {
     );
   }
 
-  async clog(
-    durationOrOpts:
-      | Duration
-      | {
-          duration?: Duration;
-          durationMs?: number;
-          durationUs?: number;
-          durationNs?: number;
-          mode?: string;
-        } = {},
-    maybeOpts?: { mode?: string },
-  ): Promise<UntilResult> {
-    if (
-      typeof durationOrOpts === "string" ||
-      typeof durationOrOpts === "number" ||
-      "ns" in durationOrOpts ||
-      "us" in durationOrOpts ||
-      "ms" in durationOrOpts ||
-      "s" in durationOrOpts
-    ) {
-      return this.cluster.clogNode(this.name, {
-        durationNs: durationToNs(durationOrOpts as Duration, "ms"),
-        mode: maybeOpts?.mode,
-      });
-    }
-    const opts = durationOrOpts as {
-      duration?: Duration;
-      durationMs?: number;
-      durationUs?: number;
-      durationNs?: number;
-      mode?: string;
-    };
-    return this.cluster.clogNode(this.name, {
-      durationMs: opts.durationMs,
-      durationUs: opts.durationUs,
-      durationNs: opts.duration !== undefined ? durationToNs(opts.duration, "ms") : opts.durationNs,
-      mode: opts.mode,
-    });
-  }
-
-  async unclog(): Promise<ClusterTimeResult> {
-    return this.cluster.unclog(this.name);
-  }
-
   async pause(): Promise<ClusterTimeResult> {
     return this.cluster.pause(this.name);
   }
@@ -470,14 +365,6 @@ export class NodeHandle<TNodeName extends string = string> {
 
   async typeText(text: string, opts: { delayMs?: number } = {}): Promise<void> {
     return this.cluster.typeText(this.name, text, opts);
-  }
-
-  async isolate(opts: { symmetric?: boolean } = {}): Promise<PartitionResult> {
-    return this.cluster.partition([this.name], null, opts);
-  }
-
-  async heal(): Promise<ClusterTimeResult> {
-    return this.cluster.heal([this.name]);
   }
 
   async cat(guestPath: string, opts: { pid?: number; step?: number } = {}): Promise<string> {

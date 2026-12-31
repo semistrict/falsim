@@ -76,14 +76,6 @@
       "payload",
       "barrier",
       "conn_id"
-    ],
-    "sdk/python/falsim/types.py:ProbeEvent": [
-      "name",
-      "hits",
-      "cluster_ns",
-      "cluster_step",
-      "node",
-      "node_hits"
     ]
   }
 }

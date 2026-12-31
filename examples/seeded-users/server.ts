@@ -5,7 +5,6 @@
  */
 
 import http from "node:http";
-import { signal } from "falsim/guest";
 
 interface UserRecord {
   id: string;
@@ -123,5 +122,4 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-await new Promise<void>((resolve) => server.listen(3000, "0.0.0.0", resolve));
-await signal("api_ready");
+server.listen(3000, "0.0.0.0");

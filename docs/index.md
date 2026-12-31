@@ -26,6 +26,9 @@
 [VirtioFS source mounts](source-mounts.md) explains how to edit code between
 runs, give a guest a writable working tree and fork it from a snapshot.
 
+[Cluster performance and stress tests](stress.md) covers guest workloads,
+comparing simulator builds, profiling and the nightly runs.
+
 [Nix build reference](nix-builds.md): machine settings, runtime identity,
 the external builder, and exporting a recorded build's files.
 

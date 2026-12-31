@@ -1,25 +1,11 @@
 #!/usr/bin/env python3
-"""In-guest server VM: serves the Markdown viewer and renders lossless reference frames.
-
-Runs inside the `server` VM (10.0.0.1):
-  1. Starts an HTTP server hosting `/reference`, `/client`, `/styles.css`,
-     `/reference_helper.js`, `/client_viewer.js`, `/api/health`, and
-     `POST /api/scroll`.
-  2. Launches a stock Chromium instance via Playwright on `/reference` to act as
-     the authoritative server-side rasterizer.
-  3. Signals `server_ready` (with the reference page's `max_scroll_y`) and parks
-     at `render_refs` so the host can snapshot the warm 2-VM cluster once and
-     replay both `buggy` and `fixed` branches.
-  4. When released with the list of unique `(x, y)` scroll offsets, scrolls
-     `/reference` to each offset, captures lossless PNGs, packs
-     `/tmp/server_frames.tar`, and parks at `refs_done` carrying the archive
-     metadata until the host extracts it and releases shutdown.
-"""
+"""Serve the viewer and render reference frames for offsets posted by the client."""
 
 from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import sys
 import threading
@@ -33,13 +19,14 @@ from guest_common import (
     bootstrap_playwright_env,
     chromium_launch_args,
     pack_dir_to_tar,
-    falsim_barrier,
-    falsim_signal,
+    report_capture,
 )
 
 bootstrap_playwright_env()
 from playwright.sync_api import sync_playwright
 
+OFFSETS = queue.Queue()
+READY = threading.Event()
 STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("/build/markdown_page.html", "text/html; charset=utf-8"),
     "/reference": ("/build/markdown_page.html", "text/html; charset=utf-8"),
@@ -69,7 +56,10 @@ class ScrollAppHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/health":
-            self._send_bytes(200, "application/json", b'{"ok":true}')
+            if not READY.is_set():
+                self._send_bytes(503, "text/plain", b"starting")
+                return
+            self._send_bytes(200, "application/json", json.dumps(self.server.max_scroll_y).encode())
             return
         entry = STATIC_FILES.get(parsed.path)
         if entry is not None:
@@ -80,6 +70,11 @@ class ScrollAppHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/offsets":
+            offsets = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self._send_bytes(200, "application/json", b"{}")
+            OFFSETS.put(offsets)
+            return
         if parsed.path != "/api/scroll":
             self._send_bytes(404, "text/plain; charset=utf-8", b"not found")
             return
@@ -129,20 +124,9 @@ def main() -> None:
         page.evaluate("() => window.__scrollRef.waitReady()")
         max_scroll_y = int(page.evaluate("() => window.__scrollRef.maxScrollY()"))
         print(f"SERVER_CHROMIUM_READY:max_scroll_y={max_scroll_y}", flush=True)
-        falsim_signal(
-            "server_ready",
-            {
-                "port": port,
-                "width": width,
-                "height": height,
-                "max_scroll_y": max_scroll_y,
-            },
-        )
-
-        req = falsim_barrier("render_refs")
-        if isinstance(req, str):
-            req = json.loads(req) if req.strip() else {}
-        offsets = (req or {}).get("offsets", [])
+        httpd.max_scroll_y = max_scroll_y
+        READY.set()
+        offsets = OFFSETS.get(timeout=240)
 
         out_dir = Path("/tmp/server_out")
         if out_dir.exists():
@@ -161,15 +145,11 @@ def main() -> None:
         with SCROLL_LOCK:
             last_seq = SCROLL_STATE["seq"]
             last_scroll_y = SCROLL_STATE["scrollY"]
-        falsim_barrier(
-            "refs_done",
-            {
-                "count": len(offsets),
-                "tar": str(tar_path),
-                "server_seq": last_seq,
-                "server_scroll_y": last_scroll_y,
-            },
-        )
+        Path("/tmp/server_info.json").write_text(json.dumps({
+            "count": len(offsets), "tar": str(tar_path), "server_seq": last_seq,
+            "server_scroll_y": last_scroll_y,
+        }))
+        report_capture("server")
         browser.close()
 
     httpd.shutdown()

@@ -13,6 +13,7 @@
     "@types/node": "catalog:",
     "fast-check": "catalog:",
     "playwright-core": "catalog:",
+    "pure-rand": "catalog:",
     "typescript": "catalog:",
     "vite-plus": "catalog:"
   }

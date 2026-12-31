@@ -24,6 +24,9 @@ catalogs:
     playwright-core:
       specifier: ^1.52.0
       version: 1.66.1
+    pure-rand:
+      specifier: ^8.4.2
+      version: 8.4.2
     typescript:
       specifier: ^5.8.3
       version: 5.9.3
@@ -63,6 +66,9 @@ importers:
       playwright-core:
         specifier: 'catalog:'
         version: 1.66.1
+      pure-rand:
+        specifier: 'catalog:'
+        version: 8.4.2
       typescript:
         specifier: 'catalog:'
         version: 5.9.3
@@ -93,9 +99,6 @@ importers:
       clsx:
         specifier: ^2.1.1
         version: 2.1.1
-      fast-check:
-        specifier: '>=3.0.0'
-        version: 4.11.1
       lucide-react:
         specifier: ^1.90.0
         version: 1.96.0(@types/react@19.3.4)(react@19.3.1)
@@ -157,9 +160,6 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 22.20.8
-      fast-check:
-        specifier: 'catalog:'
-        version: 4.11.1
       playwright-core:
         specifier: 'catalog:'
         version: 1.66.1

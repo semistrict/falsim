@@ -7,10 +7,11 @@
  */
 
 import net from "node:net";
+import { deserialize, serialize } from "node:v8";
 
 export const DEFAULT_CONTROL_URL = "http://falsim";
 
-/** Error raised by guest control-plane operations (`meta`, `signal`, `barrier`, `sim`). */
+/** Error raised by guest control-plane operations (`meta`, `signal`, `sim`). */
 export class GuestError extends Error {
   public readonly status?: number;
 
@@ -61,20 +62,6 @@ function encodePayload(payload: unknown): { body: Buffer; contentType: string } 
   };
 }
 
-function decodeResponseBody(contentType: string, body: Buffer): unknown {
-  const ctype = contentType.split(";", 1)[0].trim().toLowerCase();
-  if (ctype === "application/x-falsim-empty" && body.length === 0) {
-    return null;
-  }
-  if (ctype === "application/json") {
-    return JSON.parse(body.toString("utf8"));
-  }
-  if (ctype === "application/octet-stream") {
-    return body;
-  }
-  return body.toString("utf8");
-}
-
 function decodeChunkedBody(raw: Buffer): Buffer {
   const parts: Buffer[] = [];
   let offset = 0;
@@ -111,6 +98,9 @@ async function httpRequest(
   } = {},
 ): Promise<RawHttpResponse> {
   const parsed = new URL(baseUrl);
+  if (parsed.protocol !== "http:") {
+    throw new GuestError("Guest control requires HTTP. Use http://falsim");
+  }
   const host = parsed.hostname || "falsim";
   const port = parsed.port ? Number(parsed.port) : 80;
   const prefix = parsed.pathname.replace(/\/+$/, "");
@@ -246,31 +236,6 @@ export class GuestClient {
     }
     return JSON.parse(res.body.toString("utf8")) as Record<string, unknown>;
   }
-
-  /**
-   * Blocks on `/barrier/<name>` until the host calls `release(name, body)`.
-   * Decodes the response automatically from `Content-Type`.
-   */
-  async barrier<T = unknown>(
-    name: string,
-    payload?: unknown,
-    opts: { timeoutMs?: number | null } = {},
-  ): Promise<T> {
-    const { body, contentType } = encodePayload(payload);
-    const method = body.length > 0 ? "POST" : "GET";
-    const encoded = encodeURIComponent(name);
-    const res = await httpRequest(this.baseUrl, method, `/barrier/${encoded}`, {
-      body,
-      contentType,
-      timeoutMs: opts.timeoutMs === undefined ? null : opts.timeoutMs,
-    });
-    if (res.status < 200 || res.status >= 300) {
-      throw new GuestError(
-        `${method} /barrier/${name} failed (${res.status}): ${res.body.toString("utf8")}`,
-      );
-    }
-    return decodeResponseBody(res.headers["content-type"] ?? "", res.body) as T;
-  }
 }
 
 /** Fetches this guest node's identity and peer list from `http://falsim/meta`. */
@@ -287,17 +252,6 @@ export async function signal(
   opts: ControlCallOptions = {},
 ): Promise<Record<string, unknown>> {
   return new GuestClient(opts.baseUrl ?? DEFAULT_CONTROL_URL).signal(name, payload, {
-    timeoutMs: opts.timeoutMs,
-  });
-}
-
-/** Blocks inside a guest on `http://falsim/barrier/<name>` until host release. */
-export async function barrier<T = unknown>(
-  name: string,
-  payload?: unknown,
-  opts: ControlCallOptions = {},
-): Promise<T> {
-  return new GuestClient(opts.baseUrl ?? DEFAULT_CONTROL_URL).barrier<T>(name, payload, {
     timeoutMs: opts.timeoutMs,
   });
 }
@@ -589,11 +543,7 @@ export class GuestNodeControl {
 }
 
 /**
- * Full privileged in-guest cluster control and whole-cluster `fork()` client
- * backed by `http://falsim/sim/*` and `POST http://falsim/fork`.
- *
- * Only nodes configured with `role = "driver"` may invoke these endpoints;
- * `service` nodes receive HTTP 403 (`GuestError` with `status === 403`).
+ * Any node can control the cluster and fork it through `http://falsim`.
  */
 export class GuestSimClient {
   public readonly baseUrl: string;
@@ -645,15 +595,39 @@ export class GuestSimClient {
     return new GuestClient(this.baseUrl).meta(opts);
   }
 
-  /**
-   * Whole-cluster Unix-`fork()`-style parallel CoW branching (`POST /fork`).
-   *
-   * Falsim snapshots the entire cluster frozen mid-request, spawns parallel
-   * CoW child clusters across host CPU cores, and resumes each child by
-   * returning its assigned `branch` payload. Supports nested forks up to the
-   * host-configured depth limit.
-   */
-  async fork<T>(branches: readonly T[], opts: GuestForkOptions = {}): Promise<GuestForkResult<T>> {
+  private pending?: {
+    calls: Array<() => Promise<unknown>>;
+    results: Promise<Array<{ result?: string; error?: string }>>;
+  };
+
+  /** Run a callback in a disposable cluster copy, or branch into named leaves. */
+  fork<T>(fn: () => Promise<T>): Promise<T>;
+  fork<T>(branches: readonly T[], opts?: GuestForkOptions): Promise<GuestForkResult<T>>;
+  async fork<T>(
+    branches: readonly T[] | (() => Promise<T>),
+    opts: GuestForkOptions = {},
+  ): Promise<T | GuestForkResult<T>> {
+    if (typeof branches === "function") {
+      // Calls submitted together share one snapshot. The callbacks themselves
+      // stay in guest memory, including their lexical environments.
+      if (!this.pending) {
+        const calls: Array<() => Promise<unknown>> = [];
+        this.pending = {
+          calls,
+          results: Promise.resolve().then(() => {
+            this.pending = undefined;
+            return this.runCallbacks(calls);
+          }),
+        };
+      }
+      const batch = this.pending;
+      const index = batch.calls.push(branches) - 1;
+      const item = (await batch.results)[index];
+      if (!item?.result) throw new GuestError(item?.error ?? "missing fork result");
+      const [ok, value] = deserialize(Buffer.from(item.result, "base64"));
+      if (!ok) throw value;
+      return value as T;
+    }
     if (branches.length === 0) {
       throw new GuestError("sim.fork requires at least one branch");
     }
@@ -661,10 +635,49 @@ export class GuestSimClient {
     if (opts.name !== undefined) reqBody.name = opts.name;
     if (opts.maxWorkers !== undefined) reqBody.max_workers = Math.trunc(opts.maxWorkers);
 
+    return this.forkRequest<GuestForkResult<T>>(reqBody, opts.timeoutMs);
+  }
+
+  private async runCallbacks(calls: Array<() => Promise<unknown>>) {
+    const response = await this.forkRequest<
+      { index: number } | { results: Array<{ result?: string; error?: string }> }
+    >({ callbacks: calls.length });
+    if ("results" in response) return response.results;
+
+    let result: Buffer;
+    try {
+      result = serialize([true, await calls[response.index]()]);
+    } catch (error) {
+      try {
+        result = serialize([false, error]);
+      } catch {
+        // V8 cannot clone every Error.cause. Preserve the failing guest's stack.
+        const fallback = new Error("fork exception cannot be serialized");
+        try {
+          fallback.message = error instanceof Error ? error.message : String(error);
+          if (error instanceof Error && error.stack) fallback.stack = error.stack;
+        } catch {
+          // A thrown object can also reject inspection.
+        }
+        result = serialize([false, fallback]);
+      }
+    }
+    // The switch accepts requests up to 64 KiB including HTTP headers.
+    if (result.length > 48_000) {
+      result = serialize([false, new RangeError("fork result exceeds 48000 bytes")]);
+    }
+    await this.forkRequest({ result: result.toString("base64") });
+    throw new GuestError("fork child resumed after returning");
+  }
+
+  private async forkRequest<T>(
+    reqBody: Record<string, unknown>,
+    timeoutMs?: number | null,
+  ): Promise<T> {
     const res = await httpRequest(this.baseUrl, "POST", "/fork", {
       body: Buffer.from(JSON.stringify(reqBody), "utf8"),
       contentType: "application/json",
-      timeoutMs: opts.timeoutMs === undefined ? null : opts.timeoutMs,
+      timeoutMs: timeoutMs ?? null,
     });
     const text = res.body.toString("utf8");
     let parsed: unknown = null;
@@ -682,7 +695,7 @@ export class GuestSimClient {
           : text || `HTTP ${res.status}`;
       throw new GuestError(`POST /fork failed (${res.status}): ${msg}`, res.status);
     }
-    return parsed as GuestForkResult<T>;
+    return parsed as T;
   }
 
   crash(node: string): Promise<{ ok: true; node: string; boot_count: number }> {

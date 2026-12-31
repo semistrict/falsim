@@ -546,8 +546,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
                 "srv",
                 "10.0.0.1",
                 "service",
-                "printf 'POST /signal/ready HTTP/1.1\\r\\nHost: falsim\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n' | /falsim/tools/bin/nc falsim 80 >/dev/null; \
-                 while true; do /falsim/tools/bin/nc -l -p 7000 -e /bin/sh -c 'echo pong'; done",
+                "while true; do /falsim/tools/bin/nc -l -p 7000 -e /bin/sh -c 'echo pong'; done",
                 0,
                 0,
             ),
@@ -555,15 +554,7 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
                 "cli",
                 "10.0.0.2",
                 "driver",
-                "set -e; \
-                 sig() { printf 'POST /signal/%s HTTP/1.1\\r\\nHost: falsim\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s' \"$1\" \"${#2}\" \"$2\" | /falsim/tools/bin/nc falsim 80 >/dev/null; }; \
-                 bar() { printf 'GET /barrier/%s HTTP/1.1\\r\\nHost: falsim\\r\\nConnection: close\\r\\n\\r\\n' \"$1\" | /falsim/tools/bin/nc falsim 80 >/dev/null; }; \
-                 bar start; \
-                 p1=$(/falsim/tools/bin/nc -w 1 srv 7000 2>/dev/null || echo blocked); \
-                 sig p1 \"$p1\"; \
-                 bar phase2; \
-                 p2=$(/falsim/tools/bin/nc -w 1 srv 7000 2>/dev/null || echo blocked); \
-                 sig p2 \"$p2\"",
+                include_str!("fixtures/snapshot_client.sh"),
                 5,
                 500,
             ),
@@ -584,55 +575,11 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         ClusterSession::start(tmp.home.clone(), &guest, &spec, PathBuf::from(".").as_path(), &opts)
             .expect("session start");
 
-    let srv_ready = session
-        .wait_signal(
-            Some(&["ready".into()]),
-            Some(&["srv".into()]),
-            Some(false),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait srv ready");
-    assert!(srv_ready.matched);
-    let cli_start = session
-        .wait_signal(
-            Some(&["start".into()]),
-            Some(&["cli".into()]),
-            Some(true),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait cli start barrier");
-    assert!(cli_start.matched);
-    session
-        .release_barrier("start", Some("cli"), 200, None, Vec::new())
-        .expect("release start");
-
-    let p1 = session
-        .wait_signal(
-            Some(&["p1".into()]),
-            Some(&["cli".into()]),
-            Some(false),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait p1");
-    assert_eq!(p1.signal.as_ref().map(|s| s.payload.as_str()), Some("pong"));
-
-    let b2 = session
-        .wait_signal(
-            Some(&["phase2".into()]),
-            Some(&["cli".into()]),
-            Some(true),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait phase2 barrier");
-    assert!(b2.matched);
+    // The guest makes its first request and sleeps in simulation time.
+    session.advance(None, Some(1_000_000_000), None).expect("advance");
+    let first = session.signals(0);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].payload, "pong");
 
     // Snapshot BEFORE partition, then immediately partition, then immediately
     // snapshot AFTER partition (no virtual time advance in between!).
@@ -646,74 +593,20 @@ fn snapshot_fault_snapshot_restore_and_standalone_replay() {
         "applying a fault must advance cluster_step so consecutive snapshots are distinct"
     );
 
-    // Advance on partitioned branch -> P2 must be blocked.
-    session
-        .release_barrier("phase2", Some("cli"), 200, None, Vec::new())
-        .expect("release phase2 blocked");
-    let p2_blocked = session
-        .wait_signal(
-            Some(&["p2".into()]),
-            Some(&["cli".into()]),
-            Some(false),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait p2 blocked");
-    assert_eq!(
-        p2_blocked.signal.as_ref().map(|s| s.payload.as_str()),
-        Some("blocked")
-    );
-
-    // Restore `after-part` -> partition MUST still be active!
+    let check_second_request = |session: &mut ClusterSession, expected: &str| {
+        let exit = session.wait_exit(Some("cli"), Some(5_000_000_000), None).expect("wait exit");
+        assert!(exit.exited && exit.exit_code == Some(0));
+        let second = session.signals(first[0].seq);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].payload, expected);
+    };
+    check_second_request(&mut session, "blocked");
     session.restore(&snap_b).expect("restore snap_b");
-    assert!(
-        !session.status().unwrap().active_partitions.is_empty(),
-        "restoring snapshot taken immediately after partition must keep partition active"
-    );
-    session
-        .release_barrier("phase2", Some("cli"), 200, None, Vec::new())
-        .expect("release phase2 still blocked");
-    let p2_still_blocked = session
-        .wait_signal(
-            Some(&["p2".into()]),
-            Some(&["cli".into()]),
-            Some(false),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait p2 still blocked");
-    assert_eq!(
-        p2_still_blocked.signal.as_ref().map(|s| s.payload.as_str()),
-        Some("blocked")
-    );
-
-    // Restore `before-part` -> partition must be gone -> P2 succeeds!
+    assert!(!session.status().unwrap().active_partitions.is_empty());
+    check_second_request(&mut session, "blocked");
     session.restore(&snap_a).expect("restore snap_a");
     assert!(session.status().unwrap().active_partitions.is_empty());
-    session
-        .release_barrier("phase2", Some("cli"), 200, None, Vec::new())
-        .expect("release phase2 ok");
-    let p2_ok = session
-        .wait_signal(
-            Some(&["p2".into()]),
-            Some(&["cli".into()]),
-            Some(false),
-            Some(5_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait p2 ok");
-    assert_eq!(
-        p2_ok.signal.as_ref().map(|s| s.payload.as_str()),
-        Some("pong")
-    );
-
-    let exit = session
-        .wait_exit(Some("cli"), Some(5_000_000_000), None)
-        .expect("wait exit");
-    assert!(exit.exited && exit.exit_code == Some(0));
+    check_second_request(&mut session, "pong");
 
     let run = session.finish(None, None).expect("finish");
     assert!(run.manifest.verdict.passed());
@@ -875,7 +768,7 @@ fn in_place_dirty_page_restore_and_crash_fallback() {
 }
 
 #[test]
-fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
+fn deadlock_detection_on_crash_and_legacy_parked_request() {
     let Some((guest, cpu)) = require_kvm_and_guest() else {
         return;
     };
@@ -932,61 +825,21 @@ fn deadlock_detection_on_barrier_mismatch_and_exited_target() {
         ClusterSession::start(tmp.home.clone(), &guest, &spec, PathBuf::from(".").as_path(), &opts)
             .expect("session start");
 
-    // 1. Waiting for signal from exited service fails fast with `targets_dead`.
-    let r_dead = session
-        .wait_signal(
-            Some(&["ready".into()]),
-            Some(&["srv".into()]),
-            None,
-            Some(10_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait srv");
-    assert!(!r_dead.matched);
-    let dl_dead = r_dead.deadlock.expect("expected targets_dead deadlock");
-    assert_eq!(dl_dead.kind, "targets_dead");
-    assert!(dl_dead.cluster_ns < 500_000_000);
+    session.crash("srv").expect("crash service");
+    let dead = session.wait_exit(Some("srv"), Some(10_000_000_000), None).unwrap();
+    assert_eq!(dead.deadlock.unwrap().kind, "targets_dead");
+    assert!(dead.cluster_ns < 500_000_000);
 
-    // 2. Waiting for mismatched signal on `cli` fails fast with `barriers_parked`.
-    let r_bar = session
-        .wait_signal(
-            Some(&["typo".into()]),
-            Some(&["cli".into()]),
-            None,
-            Some(10_000_000_000),
-            false,
-            None,
-        )
-        .expect("wait cli");
-    assert!(!r_bar.matched);
-    let dl_bar = r_bar.deadlock.expect("expected barriers_parked deadlock");
-    assert_eq!(dl_bar.kind, "barriers_parked");
-    assert!(dl_bar.cluster_ns < 500_000_000);
-    assert_eq!(dl_bar.waiting_barriers.len(), 1);
-    assert_eq!(dl_bar.waiting_barriers[0].node, "cli");
-    assert_eq!(dl_bar.waiting_barriers[0].name, "actual");
-
-    // 3. `wait_exit` while parked on barrier fails fast too.
-    let r_exit = session
-        .wait_exit(Some("cli"), Some(10_000_000_000), None)
-        .expect("wait_exit cli");
-    assert!(!r_exit.exited);
-    assert_eq!(
-        r_exit.deadlock.as_ref().map(|d| d.kind.as_str()),
-        Some("barriers_parked")
-    );
-
-    // 4. Releasing the actual barrier unblocks `cli` and lets it exit cleanly.
-    let released = session
-        .release_barrier("actual", Some("cli"), 200, None, Vec::new())
-        .expect("release actual");
-    assert_eq!(released, 1);
-    let ok_exit = session
-        .wait_exit(Some("cli"), Some(5_000_000_000), None)
-        .expect("wait_exit after release");
-    assert!(ok_exit.exited && ok_exit.exit_code == Some(0));
-    assert!(ok_exit.deadlock.is_none());
+    // A legacy guest can still request a barrier. Report the blocked request
+    // immediately, even though the host no longer exposes a release operation.
+    let parked = session.wait_exit(Some("cli"), Some(10_000_000_000), None).unwrap();
+    assert!(!parked.exited);
+    let diagnostic = parked.deadlock.unwrap();
+    assert_eq!(diagnostic.kind, "barriers_parked");
+    assert!(diagnostic.cluster_ns < 500_000_000);
+    assert_eq!(diagnostic.waiting_barriers.len(), 1);
+    assert_eq!(diagnostic.waiting_barriers[0].node, "cli");
+    assert_eq!(diagnostic.waiting_barriers[0].name, "actual");
 }
 
 #[derive(Default)]
@@ -6305,4 +6158,263 @@ fn source_mount_forks_reopen_without_the_checkout() {
         second.home.clone(), &complete, None, Keyframes::Take, true,
     ).unwrap();
     check_replay(&complete.finish(None, None).unwrap(), &second.home);
+}
+
+#[test]
+fn callback_forks_preserve_no_keyframes_reboot_boundaries_and_replay() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let make_spec = |branch_after: bool| {
+        let mut spec = three_node_tcp_spec(Vec::new(), 0);
+        spec.stop_when = Some("driver".into());
+        spec.max_virtual_ms = Some(15_000);
+        let mut cli = node_spec(
+            "cli",
+            "10.0.0.2",
+            "driver",
+            include_str!("fixtures/callback_lifecycle.sh"),
+            0,
+            0,
+        );
+        if branch_after {
+            cli.env.push("BRANCH=1".into());
+        }
+        spec.nodes = vec![
+            node_spec(
+                "srv",
+                "10.0.0.1",
+                "service",
+                "while true; do /falsim/tools/bin/nc -l -p 7000 -e /bin/sh -c 'echo pong'; done",
+                0,
+                0,
+            ),
+            cli,
+        ];
+        spec
+    };
+
+    // 1. Keyframes::Skip (--no-keyframes): sequential callback forks across a
+    //    node reboot must persist ZERO keyframes in falsim.sqlite and replay cleanly.
+    let tmp_skip = TempHome::new("cb-no-keyframes");
+    let home_skip = tmp_skip
+        .home
+        .with_entry_point(std::path::Path::new("skip.json"))
+        .unwrap();
+    let opts_skip = ClusterRunOptions {
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..Default::default()
+    };
+    let session_skip = ClusterSession::start(
+        home_skip.clone(),
+        &guest,
+        &make_spec(false),
+        &tmp_skip.dir,
+        &opts_skip,
+    )
+    .expect("start skip session");
+    let report_skip = falsim_core::guest_control::run_fork_tree(
+        session_skip,
+        &falsim_core::guest_control::ForkRunOptions {
+            max_workers: Some(2),
+            keyframes: Keyframes::Skip,
+            ..Default::default()
+        },
+    )
+    .expect("run skip callback fork tree");
+    assert_eq!(report_skip.verdict, "passed", "{report_skip:?}");
+    let run_skip = report_skip.root_run.expect("root run");
+    let mut db = falsim_core::session_db::SessionDb::open_readonly(
+        &falsim_core::session_db::cluster_db_path(&run_skip.dir),
+    )
+    .unwrap();
+    assert!(
+        db.keyframe_steps(Some(run_skip.manifest.id.as_str()))
+            .unwrap()
+            .is_empty(),
+        "--no-keyframes run with callback forks must not persist keyframes"
+    );
+    let rep_skip = run_skip
+        .replay(&home_skip, CompareMachine::Every)
+        .expect("replay skip run");
+    assert!(rep_skip.identical, "{rep_skip:?}");
+
+    // 2. Keyframes::Take: periodic keyframes + callback forks across reboot +
+    //    branch fork afterward must preserve dirty-page base and replay every keyframe.
+    let tmp_take = TempHome::new("cb-with-keyframes");
+    let home_take = tmp_take
+        .home
+        .with_entry_point(std::path::Path::new("take.json"))
+        .unwrap();
+    let opts_take = ClusterRunOptions {
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        ..Default::default()
+    };
+    let session_take = ClusterSession::start(
+        home_take.clone(),
+        &guest,
+        &make_spec(true),
+        &tmp_take.dir,
+        &opts_take,
+    )
+    .expect("start take session");
+    let report_take = falsim_core::guest_control::run_fork_tree(
+        session_take,
+        &falsim_core::guest_control::ForkRunOptions {
+            max_workers: Some(2),
+            keyframes: Keyframes::Take,
+            ..Default::default()
+        },
+    )
+    .expect("run take callback+branch fork tree");
+    assert_eq!(report_take.verdict, "passed", "{report_take:?}");
+    assert_eq!(report_take.branches.len(), 2);
+    for branch in &report_take.branches {
+        let id = branch.cluster_id.as_deref().expect("branch cluster id");
+        let run = ClusterRun::find(&home_take, id).expect("find branch run");
+        let rep = run
+            .replay(&home_take, CompareMachine::Every)
+            .expect("replay branch run");
+        assert!(rep.identical, "branch {} diverged: {rep:?}", branch.branch);
+    }
+}
+
+#[test]
+fn callback_fork_wall_timeout_and_host_error_preserve_pending_request() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let make_spec = |mode: &str| {
+        let mut spec = three_node_tcp_spec(Vec::new(), 0);
+        spec.stop_when = Some("driver".into());
+        spec.max_virtual_ms = Some(15_000);
+        let mut cli = node_spec(
+            "cli",
+            "10.0.0.1",
+            "driver",
+            include_str!("fixtures/callback_wall_timeout.sh"),
+            0,
+            0,
+        );
+        cli.env.push(format!("MODE={mode}"));
+        spec.nodes = vec![cli];
+        spec
+    };
+
+    // 1. Host wall-clock timeout during callback children stops the run with
+    //    TimedOut without injecting any ControlRelease reply into the guest.
+    let tmp_to = TempHome::new("cb-wall-timeout");
+    let home_to = tmp_to
+        .home
+        .with_entry_point(std::path::Path::new("to.json"))
+        .unwrap();
+    let opts = ClusterRunOptions {
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        ..Default::default()
+    };
+    let mut session_to =
+        ClusterSession::start(home_to.clone(), &guest, &make_spec("slow"), &tmp_to.dir, &opts)
+            .expect("start timeout session");
+    // Advance until the guest parks at POST /fork {"callbacks": 2}.
+    let parked = session_to
+        .wait_exit(None, Some(5_000_000_000), None)
+        .unwrap_err();
+    assert!(
+        format!("{parked:#}").contains("guest requested a fork"),
+        "{parked:#}"
+    );
+    let mut slot_to = Some(session_to);
+    let report_to = falsim_core::guest_control::run_fork_tree_in_place(
+        &mut slot_to,
+        &falsim_core::guest_control::ForkRunOptions {
+            max_workers: Some(2),
+            wall_timeout: Some(std::time::Duration::from_millis(150)),
+            keyframes: Keyframes::Skip,
+            ..Default::default()
+        },
+    )
+    .expect("timed-out fork tree finishes cleanly");
+    assert_eq!(report_to.verdict, "failed", "{report_to:?}");
+    let run_to = report_to.root_run.expect("timed-out root run");
+    assert_eq!(
+        run_to.manifest.outcome.as_ref().map(|o| o.stop.as_str()),
+        Some("TimedOut")
+    );
+    let net_cfg: falsim_vmm::net::NetSwitchConfig =
+        serde_json::from_value(run_to.manifest.network_json.clone()).unwrap();
+    assert!(
+        !net_cfg.faults.iter().any(|f| matches!(
+            &f.kind,
+            falsim_vmm::net::FaultKind::ControlRelease { name, .. }
+                if name.starts_with("__falsim_fork")
+        )),
+        "host wall timeout must never record a ControlRelease fork reply: {:?}",
+        net_cfg.faults
+    );
+    let rep_to = run_to
+        .replay(&home_to, CompareMachine::Every)
+        .expect("replay timed-out run");
+    assert!(rep_to.identical, "{rep_to:?}");
+
+    // 2. Host infrastructure error during callback_snapshot / child start must
+    //    return Err, keep the live session usable with its pending fork intact,
+    //    and succeed cleanly on retry once the host error clears.
+    let tmp_err = TempHome::new("cb-host-error");
+    let home_err = tmp_err
+        .home
+        .with_entry_point(std::path::Path::new("err.json"))
+        .unwrap();
+    let mut session_err =
+        ClusterSession::start(home_err.clone(), &guest, &make_spec("fast"), &tmp_err.dir, &opts)
+            .expect("start host-error session");
+    let parked_err = session_err
+        .wait_exit(None, Some(5_000_000_000), None)
+        .unwrap_err();
+    assert!(
+        format!("{parked_err:#}").contains("guest requested a fork"),
+        "{parked_err:#}"
+    );
+    let chunks_dir = falsim_core::session_db::cluster_chunks_dir(home_err.entry_dir().unwrap());
+    let _ = fs::remove_dir_all(&chunks_dir);
+    fs::write(&chunks_dir, b"not-a-directory").unwrap();
+
+    let mut slot_err = Some(session_err);
+    let fail = falsim_core::guest_control::run_fork_tree_in_place(
+        &mut slot_err,
+        &falsim_core::guest_control::ForkRunOptions {
+            max_workers: Some(2),
+            keyframes: Keyframes::Skip,
+            ..Default::default()
+        },
+    );
+    assert!(fail.is_err(), "host store failure must return Err, not HTTP 500");
+    assert!(
+        slot_err.is_some(),
+        "live session must remain usable after callback host error"
+    );
+
+    // Restore the chunks directory and retry: the preserved pending fork must
+    // succeed without restarting the cluster.
+    fs::remove_file(&chunks_dir).unwrap();
+    let report_ok = falsim_core::guest_control::run_fork_tree_in_place(
+        &mut slot_err,
+        &falsim_core::guest_control::ForkRunOptions {
+            max_workers: Some(2),
+            keyframes: Keyframes::Skip,
+            ..Default::default()
+        },
+    )
+    .expect("retry after host error must succeed");
+    assert_eq!(report_ok.verdict, "passed", "{report_ok:?}");
+    let run_ok = report_ok.root_run.expect("root run after retry");
+    let rep_ok = run_ok
+        .replay(&home_err, CompareMachine::Every)
+        .expect("replay recovered run");
+    assert!(rep_ok.identical, "{rep_ok:?}");
 }

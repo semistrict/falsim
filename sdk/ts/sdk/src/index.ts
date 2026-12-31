@@ -24,7 +24,6 @@ export {
   type TreeSnapshot,
   type ExploreOptions,
   type NetworkController,
-  type WaitController,
   type ZonesController,
 } from "./cluster.js";
 
@@ -153,7 +152,6 @@ export {
   DiskFaults,
   GuestFileNotFoundError,
   Nemesis,
-  ProbeEvent,
   SignalEvent,
   type BootCountResult,
   type BoundForward,
@@ -219,9 +217,7 @@ export {
   type NodeSpecFile,
   type NodeStatus,
   type ParkedBarrier,
-  type PartitionResult,
   type PathInput,
-  type ReleaseResult,
   type ReplaceNodeResult,
   type RewindResult,
   type RunForkTreeOptions,
@@ -285,9 +281,7 @@ export {
   type SingleShorthandWorkload,
   type WorkloadBaseOptions,
   type WorkloadCliArgs,
-  type WorkloadContext,
   type WorkloadFactory,
-  type WorkloadRunFn,
 } from "./workload.js";
 
 export {

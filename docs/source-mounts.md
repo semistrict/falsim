@@ -258,14 +258,14 @@ Each build prepares its own PostgreSQL snapshot. Both arms restore
 concurrent VMs from a single recording entry. The runner alternates order,
 matches seeds across builds and checks transaction counts, distinct
 histories across forks and identical history checksums for each matched
-pair. The report separates workload throughput from end-to-end throughput.
-The latter includes VM restore, verification and shutdown. Both exclude
-template preparation. Swap counters are host-wide.
+pair. Throughput includes restoring the guest fork and verifying its output.
+End-to-end throughput also includes opening and closing the SDK sessions.
+Both exclude template preparation. Swap counters are host-wide.
 
 Use `--modes read write snapshot` to include read-only and snapshot controls.
 Each VM runs 1,000 transactions across four clients. Snapshot mode runs
-ten batches of 100 with a live snapshot after each. Its timing includes ten
-pgbench launches and barrier round trips. Without `--baseline`, the runner
+ten batches of 100 with a single-child guest fork after each. The runner
+measures the whole trial, including ten pgbench launches and forks. Without `--baseline`, the runner
 compares a shared recording entry with a separate copy per worker on one
 build. The optional lock tracer targets the older shared WAL implementation.
 

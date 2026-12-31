@@ -3,24 +3,13 @@
 writing an empty value to `\\xff/globalConfig/v` triggers a heap OOB read and
 `Assertion !globalConfigHistory.empty() failed` crash across GRV proxies in
 unmodified FoundationDB 8.0.1.
-
-Injected into the `client` VM (`/build/globalconfig_client.py`) by
-`examples/cluster/foundationdb_sim.py`.
 """
 
 import asyncio
 import subprocess
-import sys
 from pathlib import Path
 
-pkg_dir = Path("/tmp/falsim_pkg/falsim")
-pkg_dir.mkdir(parents=True, exist_ok=True)
-for src in sorted(Path("/build").glob("falsim__*.py")):
-    dst = pkg_dir / src.name.removeprefix("falsim__")
-    dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-sys.path.insert(0, "/tmp/falsim_pkg")
-
-from falsim.guest import signal
+from falsim.guest import sim, signal
 
 CLUSTER_FILE = "/tmp/fdb.cluster"
 Path(CLUSTER_FILE).write_text(
@@ -50,12 +39,10 @@ async def main() -> None:
     for attempt in range(20):
         rc, out, err = fdbcli("configure new double memory", timeout=5)
         if rc == 0 and ("Database created" in out or "Configuration" in out):
-            await signal("configured", {"attempt": attempt, "out": out.strip()})
             break
         await asyncio.sleep(0.5)
     else:
-        await signal("configure-failed", {"rc": rc, "out": out, "err": err})
-        sys.exit(1)
+        raise RuntimeError((rc, out, err))
 
     rc, out, err = fdbcli("writemode on; set k1 v1; get k1", timeout=8)
     await signal("before-bug", {"rc": rc, "out": out.strip()})
@@ -73,7 +60,7 @@ async def main() -> None:
     # Wait for GRV proxy's globalConfigRefresh() timer to read the corrupted key.
     await asyncio.sleep(3.0)
     rc2, out2, err2 = fdbcli("status json", timeout=8)
-    await signal("after-bug-status", {"rc": rc2, "len": len(out2), "err": err2.strip()})
+    await sim.report({"rc": rc2, "len": len(out2), "err": err2.strip()})
 
 
 if __name__ == "__main__":

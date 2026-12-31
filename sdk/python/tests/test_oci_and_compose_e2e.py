@@ -695,6 +695,15 @@ class OciAndComposeE2ETest(unittest.TestCase):
             df_meta = json.loads(df_run.stdout)
             self.assertEqual(df_meta["verdict"]["state"], "passed", f"df_run={df_meta}")
 
+            # Both entry points produce the same OCI image and guest command.
+            # Either recording must still be addressable by the ID we returned.
+            self.assertNotEqual(df_meta["id"], run1_meta["id"])
+            for recording in (run1_meta, df_meta):
+                self.assertEqual(
+                    _run_cmd([self.falsim_bin, "log", recording["id"]], env=env).stdout,
+                    log1,
+                )
+
             all_calls = [
                 json.loads(line)["argv"]
                 for line in log_path.read_text(encoding="utf-8").splitlines()

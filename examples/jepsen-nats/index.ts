@@ -1,7 +1,6 @@
 /**
  * Deterministic Jepsen (`jepsen 0.3.10` + `jepsen-io/nats`) scenarios against
- * unmodified NATS 2.12.1. Fault dispatcher and runner live in
- * `./jepsenHarness.ts`.
+ * unmodified NATS 2.12.1. Jepsen controls faults from the guest JVM.
  *
  * Run with:
  *   npx falsim run examples/jepsen-nats/index.ts --scenario healthy

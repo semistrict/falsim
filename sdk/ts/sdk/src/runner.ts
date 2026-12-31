@@ -14,7 +14,6 @@ import { registerComposeImportHook } from "./composeLoader.js";
 import { durationToMs } from "./duration.js";
 import { normalizeEbpfSpecs } from "./ebpf.js";
 import type { NodeHandle } from "./node.js";
-import { normalizeBuildSpec, normalizeOciImageRef } from "./paths.js";
 import { ClusterError } from "./types.js";
 import {
   composeInputPath,
@@ -30,7 +29,7 @@ import {
   type SingleNodeWorkload,
   type SingleShorthandWorkload,
   type WorkloadCliArgs,
-  type WorkloadContext,
+  type CustomWorkload,
 } from "./workload.js";
 
 /** Parses CLI arguments into positional args and `--flag` / `--key value` pairs. */
@@ -212,8 +211,8 @@ function applyServiceOverrides(
   if (!Array.isArray(nodes)) return;
   for (const [svcName, patch] of Object.entries(overrides)) {
     if (!patch) continue;
-    const target = nodes.find((n) => n.name === svcName);
-    if (!target) {
+    const index = nodes.findIndex((n) => n.name === svcName);
+    if (index < 0) {
       throw new ClusterError(
         `compose service override references unknown service ${JSON.stringify(svcName)}`,
       );
@@ -225,115 +224,7 @@ function applyServiceOverrides(
         );
       }
     }
-    if (patch.command !== undefined) {
-      target.command =
-        patch.command === null
-          ? []
-          : typeof patch.command === "string"
-            ? ["/bin/sh", "-c", patch.command]
-            : [...patch.command];
-    }
-    if (patch.entrypoint !== undefined) {
-      target.entrypoint =
-        typeof patch.entrypoint === "string" ? [patch.entrypoint] : [...patch.entrypoint];
-    }
-    if (patch.cwd !== undefined) target.cwd = patch.cwd;
-    if (patch.uid !== undefined) target.uid = Math.trunc(patch.uid);
-    if (patch.gid !== undefined) target.gid = Math.trunc(patch.gid);
-    if (patch.role !== undefined) target.role = patch.role;
-    if (patch.ip !== undefined) target.ip = patch.ip;
-
-    const zone = patch.zone ?? patch.locality?.zone;
-    const rack = patch.rack ?? patch.locality?.rack;
-    const dc = patch.dc ?? patch.locality?.dc;
-    if (zone !== undefined) target.zone = zone;
-    if (rack !== undefined) target.rack = rack;
-    if (dc !== undefined) target.dc = dc;
-
-    if (patch.memMib !== undefined) target.mem_mib = Math.trunc(patch.memMib);
-    if (patch.cores !== undefined) target.cores = Math.trunc(patch.cores);
-
-    const clockSkewMs = patch.clockSkewMs ?? patch.clock?.skewMs;
-    const clockDriftPpm = patch.clockDriftPpm ?? patch.clock?.driftPpm;
-    if (clockSkewMs !== undefined) target.clock_skew_ms = Math.trunc(clockSkewMs);
-    if (clockDriftPpm !== undefined) target.clock_drift_ppm = Math.trunc(clockDriftPpm);
-
-    if (patch.display !== undefined) {
-      if (typeof patch.display === "boolean") {
-        target.display = patch.display;
-      } else {
-        target.display = true;
-        if (patch.display.width !== undefined) {
-          target.display_width = Math.trunc(patch.display.width);
-        }
-        if (patch.display.height !== undefined) {
-          target.display_height = Math.trunc(patch.display.height);
-        }
-      }
-    }
-    if (patch.displayWidth !== undefined) target.display_width = Math.trunc(patch.displayWidth);
-    if (patch.displayHeight !== undefined) target.display_height = Math.trunc(patch.displayHeight);
-
-    const diskObj = typeof patch.disk === "object" && patch.disk !== null ? patch.disk : undefined;
-    const diskMib =
-      patch.diskMib ?? (typeof patch.disk === "number" ? patch.disk : diskObj?.sizeMib);
-    const diskMount = patch.diskMount ?? diskObj?.mount;
-    const diskImage = patch.diskImage ?? diskObj?.image;
-    if (diskMib !== undefined) target.disk_mib = Math.trunc(diskMib);
-    if (diskMount !== undefined) target.disk_mount = diskMount;
-    if (diskImage !== undefined) target.disk_image = cluster.hostPath(diskImage);
-
-    if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
-    if (patch.ebpf !== undefined) {
-      const existing = Array.isArray(target.ebpf) ? (target.ebpf as unknown[]) : [];
-      target.ebpf = [...existing, ...normalizeEbpfSpecs(patch.ebpf)];
-    }
-    if (patch.root !== undefined) target.root = cluster.hostPath(patch.root);
-    if (patch.rootHash !== undefined) target.root_hash = patch.rootHash;
-    if (patch.image !== undefined) {
-      target.image = normalizeOciImageRef(patch.image, cluster.isLocalTarget);
-    }
-    if (patch.build !== undefined) {
-      target.build = normalizeBuildSpec(patch.build, cluster.isLocalTarget);
-    }
-    if (patch.packages !== undefined) target.packages = [...patch.packages];
-    if (patch.aliases !== undefined) target.aliases = [...patch.aliases];
-    if (patch.extraHosts !== undefined) {
-      target.extra_hosts = Array.isArray(patch.extraHosts)
-        ? [...patch.extraHosts]
-        : Object.entries(patch.extraHosts).map(([h, ip]) => `${h}:${ip}`);
-    }
-    if (patch.env !== undefined) {
-      const existing = Array.isArray(target.env) ? (target.env as string[]) : [];
-      const extra = Array.isArray(patch.env)
-        ? [...patch.env]
-        : Object.entries(patch.env).map(([k, v]) => `${k}=${v}`);
-      target.env = [...existing, ...extra];
-    }
-    if (patch.mounts !== undefined) target.mounts = cluster.sourceMounts(patch.mounts);
-    if (patch.files !== undefined) {
-      const existing = Array.isArray(target.files)
-        ? (target.files as Array<Record<string, unknown>>)
-        : [];
-      for (const [guestPath, specVal] of Object.entries(patch.files)) {
-        if (Array.isArray(specVal)) {
-          existing.push({
-            path: guestPath,
-            contents: String(specVal[0]),
-            mode: Number(specVal[1]),
-          });
-        } else if (typeof specVal === "object" && specVal !== null && "contents" in specVal) {
-          existing.push({
-            path: guestPath,
-            contents: String(specVal.contents),
-            ...(specVal.mode !== undefined ? { mode: Math.trunc(specVal.mode) } : {}),
-          });
-        } else {
-          existing.push({ path: guestPath, contents: String(specVal) });
-        }
-      }
-      target.files = existing;
-    }
+    nodes[index] = cluster.patchNodeSpec(nodes[index]!, patch);
   }
 }
 
@@ -345,6 +236,11 @@ export async function configureClusterFromWorkload(
   cluster: Cluster<string>,
   def: AnyWorkloadDefinition,
 ): Promise<{ nodes: Record<string, NodeHandle<string>>; primaryNode: NodeHandle<string> }> {
+  if ("run" in def || "scenarios" in def || "autoStart" in def) {
+    throw new ClusterError(
+      "Run tests inside the guest. Use afterRun(report) to inspect a completed workload.",
+    );
+  }
   const nodes: Record<string, NodeHandle<string>> = {};
 
   if ("compose" in def && def.compose !== undefined) {
@@ -367,6 +263,7 @@ export async function configureClusterFromWorkload(
     }
     const loaded = cluster.applySpec(spec, { baseDir: path.dirname(resolved) });
     Object.assign(nodes, loaded);
+    if (def.network) cluster.setNetwork(def.network);
     if (composeDef.links) {
       for (const l of composeDef.links) {
         cluster.addLink(l.from, l.to, l);
@@ -533,31 +430,16 @@ async function executeWorkloadInternal(
 
   // Custom / inspect-only workload (no VM topology).
   if (!hasTopology(def)) {
-    const scenarios = def.scenarios as
-      | Record<
-          string,
-          (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown
-        >
-      | undefined;
-    let value: unknown;
-    if (args.scenario && scenarios) {
-      const fn = scenarios[args.scenario];
-      if (!fn) {
-        throw new ClusterError(
-          `unknown scenario ${JSON.stringify(args.scenario)} (available: ${Object.keys(scenarios).join(", ")})`,
-        );
-      }
-      value = await fn({ args, scenario: args.scenario });
-    } else if (typeof def.run === "function") {
-      value = await (
-        def.run as (ctx: { args: WorkloadCliArgs; scenario?: string }) => Promise<unknown> | unknown
-      )({
-        args,
-        scenario: args.scenario,
-      });
-    } else {
-      throw new ClusterError("workload has neither a topology nor a run() handler");
+    const { run, scenarios } = def as CustomWorkload;
+    const handler = args.scenario && scenarios ? scenarios[args.scenario] : run;
+    if (!handler) {
+      throw new ClusterError(
+        args.scenario
+          ? `unknown scenario ${JSON.stringify(args.scenario)}`
+          : "missing workload topology or launcher",
+      );
     }
+    const value = await handler({ args, scenario: args.scenario });
     const rec = value && typeof value === "object" ? (value as Record<string, unknown>) : null;
     return {
       value,
@@ -570,84 +452,20 @@ async function executeWorkloadInternal(
   const clusterOpts = workloadToClusterOptions(def);
   const cluster = new Cluster(clusterOpts);
   try {
-    const { nodes, primaryNode } = await configureClusterFromWorkload(cluster, def);
-
-    const scenarios = def.scenarios as
-      | Record<string, (ctx: WorkloadContext<string>) => Promise<unknown> | unknown>
-      | undefined;
-
-    let handler: ((ctx: WorkloadContext<string>) => Promise<unknown> | unknown) | undefined;
-    if (args.scenario) {
-      if (!scenarios || !(args.scenario in scenarios)) {
-        const available = scenarios ? Object.keys(scenarios).join(", ") : "none";
-        throw new ClusterError(
-          `unknown scenario ${JSON.stringify(args.scenario)} (available: ${available})`,
-        );
-      }
-      handler = scenarios[args.scenario];
-    } else if (typeof def.run === "function") {
-      handler = def.run as (ctx: WorkloadContext<string>) => Promise<unknown> | unknown;
-    } else if (scenarios && Object.keys(scenarios).length > 0) {
-      const firstKey = Object.keys(scenarios)[0];
-      args.scenario = firstKey;
-      handler = scenarios[firstKey];
-    }
-
-    if (handler) {
-      const shouldAutoStart = def.autoStart !== false;
-      if (shouldAutoStart) {
-        await cluster.start();
-      }
-      const result = await handler({
-        sim: cluster,
-        cluster,
-        nodes,
-        node: primaryNode,
-        args,
-        scenario: args.scenario,
-      });
-      if (cluster.isStarted && !cluster.isFinished) {
-        await cluster.finish();
-      }
-      const rec = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
-      const finalResult = cluster.result;
-      const verdictFailed =
-        (typeof finalResult?.verdict === "string" && finalResult.verdict !== "passed") ||
-        (typeof rec?.verdict === "string" && rec.verdict !== "passed") ||
-        rec?.properties_failed === true;
-      return { value: result, verdictFailed };
-    }
-
-    // Pure declarative workload with no custom run() hook: use the fork-aware
-    // RunForkTree path with the workload's configured wall timeout, keyframes,
-    // and echo so guest `sim.fork()` trees and bounded `stopWhen: "all"` runs
-    // are judged identically to `falsim cluster run`.
+    await configureClusterFromWorkload(cluster, def);
     const effectiveWallTimeoutMs =
       clusterOpts.wallTimeout !== undefined
         ? durationToMs(clusterOpts.wallTimeout)
         : clusterOpts.wallTimeoutMs;
     const report = await cluster.runForkTree({
+      cacheKey: def.cacheKey,
       ...(effectiveWallTimeoutMs !== undefined ? { wallTimeoutMs: effectiveWallTimeoutMs } : {}),
       ...(clusterOpts.keyframes !== undefined ? { keyframes: clusterOpts.keyframes } : {}),
       ...(clusterOpts.echo !== undefined ? { echo: clusterOpts.echo } : {}),
     });
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    return {
-      value: report,
-      verdictFailed: report.verdict !== "passed",
-    };
-  } catch (err) {
-    if (cluster.isStarted && !cluster.isFinished) {
-      try {
-        await cluster.finish({
-          verdict: "failed",
-          reason: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
-        });
-      } catch {
-        // Ignore finish errors during failure teardown.
-      }
-    }
-    throw err;
+    if (def.afterRun) await def.afterRun(report);
+    else process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return { value: report, verdictFailed: report.verdict !== "passed" };
   } finally {
     await cluster.close();
   }

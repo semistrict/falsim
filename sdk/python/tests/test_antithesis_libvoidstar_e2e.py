@@ -383,16 +383,17 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                             role="driver",
                         )
                         await cluster.start()
-                        sig1 = await cluster.wait_signal("setup_complete", timeout_ms=4000)
+                        await cluster.wait_exit(node="n0", timeout_ms=4000)
+                        signals = await cluster.signals()
+                        sig1 = next(s for s in signals if s.name == "setup_complete")
                         self.assertEqual(sig1.name, "setup_complete")
                         self.assertEqual(sig1.node, "n0")
                         self.assertIn("fallback", sig1.payload)
 
-                        sig2 = await cluster.wait_signal("fallback_done", timeout_ms=4000)
+                        sig2 = next(s for s in signals if s.name == "fallback_done")
                         self.assertEqual(sig2.name, "fallback_done")
                         self.assertIn("true", sig2.payload)
 
-                        await cluster.wait_exit(node="n0", timeout_ms=4000)
                         res = await cluster.finish()
                         self.assertEqual(res["verdict"], "passed")
 
@@ -440,10 +441,10 @@ class AntithesisLibvoidstarE2ETest(unittest.TestCase):
                             role="driver",
                         )
                         await cluster.start()
-                        sig = await cluster.wait_signal("setup_complete", timeout_ms=6000)
+                        await cluster.wait_exit(node="n0", timeout_ms=6000)
+                        sig = next(s for s in await cluster.signals() if s.name == "setup_complete")
                         self.assertEqual(sig.name, "setup_complete")
                         self.assertIn("python", sig.payload)
-                        await cluster.wait_exit(node="n0", timeout_ms=6000)
                         res = await cluster.finish()
                         return str(res["verdict"])
 

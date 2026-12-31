@@ -5,7 +5,6 @@
  *   npx falsim run examples/nix-http/index.ts
  */
 
-import assert from "node:assert/strict";
 import { defineNode, defineWorkload, readRelativeFile } from "falsim";
 
 export default defineWorkload({
@@ -33,33 +32,5 @@ export default defineWorkload({
         "/build/client.sh": readRelativeFile(import.meta.url, "./client.sh"),
       },
     }),
-  },
-
-  async run({ sim, nodes }) {
-    await nodes.api.waitSignal("ready");
-    await nodes.client.waitBarrier("start");
-    await nodes.client.release("start");
-
-    const r1 = await nodes.client.waitSignal("r1");
-    assert.equal(r1?.payload, "hello-from-nix");
-    assert.equal((await nodes.api.fs.readText("/build/greeting.txt")).trim(), "hello-from-nix");
-
-    await nodes.client.waitBarrier("r2");
-    await sim.network.partition(["api"], ["client"]);
-    await nodes.client.release("r2");
-    const r2 = await nodes.client.waitSignal("r2");
-    assert.equal(r2?.payload, "blocked");
-
-    await nodes.client.waitBarrier("r3");
-    await sim.network.heal();
-    await nodes.client.release("r3");
-    const r3 = await nodes.client.waitSignal("r3");
-    assert.equal(r3?.payload, "hello-from-nix");
-
-    await nodes.client.waitSignal("done");
-    const res = await nodes.client.waitExit();
-    assert.ok(res.exited && res.exit_code === 0, JSON.stringify(res));
-    const fin = await sim.finish();
-    console.log(`recorded cluster ${fin.id} (${fin.verdict})`);
   },
 });

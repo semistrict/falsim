@@ -69,7 +69,7 @@ import {
   stateClear,
   stateTag,
 } from "../dist/cov.js";
-import { GuestClient, GuestError, GuestSimClient, barrier, meta, signal } from "../dist/control.js";
+import { GuestError, GuestSimClient, meta, signal } from "../dist/control.js";
 
 const tempDirs: string[] = [];
 
@@ -364,7 +364,7 @@ describe("in-guest /dev/falsim-cov region", () => {
 });
 
 describe("in-guest http://falsim control-plane client", () => {
-  test("meta, signal, and barrier encode/decode JSON, text, binary, and empty responses", async () => {
+  test("meta and signal encode and decode JSON", async () => {
     const received: Array<{ method: string; url: string; contentType: string; body: string }> = [];
 
     const server = http.createServer((req, res) => {
@@ -389,26 +389,6 @@ describe("in-guest http://falsim control-plane client", () => {
           res.end(JSON.stringify({ ok: true, seq: 1 }));
           return;
         }
-        if (req.url === "/barrier/json-cmd") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ cmd: "alpha", ops: 10 }));
-          return;
-        }
-        if (req.url === "/barrier/empty") {
-          res.writeHead(200, { "Content-Type": "application/x-falsim-empty" });
-          res.end();
-          return;
-        }
-        if (req.url === "/barrier/raw-bytes") {
-          res.writeHead(200, { "Content-Type": "application/octet-stream" });
-          res.end(Buffer.from([1, 2, 3, 4]));
-          return;
-        }
-        if (req.url === "/barrier/fail") {
-          res.writeHead(500, { "Content-Type": "text/plain" });
-          res.end("boom");
-          return;
-        }
         res.writeHead(404);
         res.end("not found");
       });
@@ -427,31 +407,14 @@ describe("in-guest http://falsim control-plane client", () => {
       const s = await signal("ready", { count: 3 }, { baseUrl });
       assert.equal(s.ok, true);
 
-      const bJson = await barrier<{ cmd: string; ops: number }>("json-cmd", "ping", { baseUrl });
-      assert.deepEqual(bJson, { cmd: "alpha", ops: 10 });
-
-      const bEmpty = await barrier("empty", undefined, { baseUrl });
-      assert.equal(bEmpty, null);
-
-      const client = new GuestClient(baseUrl);
-      const bBytes = await client.barrier<Buffer>("raw-bytes");
-      assert.ok(Buffer.isBuffer(bBytes));
-      assert.deepEqual(Array.from(bBytes), [1, 2, 3, 4]);
-
-      await assert.rejects(client.barrier("fail"), GuestError);
-
-      // Verify POST was used when barrier has payload and GET when empty.
-      const jsonReq = received.find((r) => r.url === "/barrier/json-cmd");
-      const emptyReq = received.find((r) => r.url === "/barrier/empty");
-      assert.equal(jsonReq?.method, "POST");
-      assert.equal(jsonReq?.body, "ping");
-      assert.equal(emptyReq?.method, "GET");
+      assert.equal(received[1].method, "POST");
+      assert.deepEqual(JSON.parse(received[1].body), { count: 3 });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  test("GuestSimClient encodes /sim/* control calls, /fork, and preserves 403 status", async () => {
+  test("GuestSimClient encodes /sim/* control calls, /fork, and preserves HTTP errors", async () => {
     const received: Array<{ url: string; body: Record<string, unknown> }> = [];
     const server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -477,13 +440,8 @@ describe("in-guest http://falsim control-plane client", () => {
           return;
         }
         if (req.url === "/sim/crash") {
-          res.writeHead(403, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              ok: false,
-              error: "guest cluster control requires node role=driver",
-            }),
-          );
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "unknown node" }));
           return;
         }
         if (req.url === "/fork") {
@@ -532,9 +490,10 @@ describe("in-guest http://falsim control-plane client", () => {
       await assert.rejects(
         () => sim.crash("db"),
         (err: unknown) =>
-          err instanceof GuestError && err.status === 403 && err.message.includes("role=driver"),
+          err instanceof GuestError && err.status === 400 && err.message.includes("unknown node"),
       );
 
+      await assert.rejects(() => new GuestSimClient("vsock://2:80").status(), /http:\/\/falsim/);
       await assert.rejects(() => sim.fork([]), GuestError);
 
       const forked = await sim.fork(["spec-a", "spec-b"], {

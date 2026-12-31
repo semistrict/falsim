@@ -23,7 +23,7 @@ use falsim_trace::cluster::{
 use falsim_trace::ebpf::EbpfSpec;
 use falsim_vmm::cluster::BranchConfig;
 use falsim_vmm::disk::DiskFaultConfig;
-use falsim_vmm::net::{ClogMode, HidEvent, LinkOverride, NetEvent};
+use falsim_vmm::net::{HidEvent, LinkOverride, NetEvent};
 use falsim_vmm::{ClockSource, CpuModel};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -752,19 +752,9 @@ enum WorkerOp {
     StartFromSnapshot(StartFromSnapshotRequest),
     Status,
     Advance(AdvanceRequest),
-    WaitSignal(WaitSignalRequest),
-    WaitProbe(WaitProbeRequest),
-    Release(ReleaseRequest),
     Signals(SignalsRequest),
     WaitExit(WaitExitRequest),
     Finish(FinishRequest),
-    Partition(PartitionRequest),
-    Heal(HealRequest),
-    SetLink(SetLinkRequest),
-    ClogLink(ClogLinkRequest),
-    UnclogLink(UnclogLinkRequest),
-    ClogNode(ClogNodeRequest),
-    Unclog(OptionalNodeRequest),
     SetNemesis(ToggleRequest),
     SetBuggify(ToggleRequest),
     Probes(OptionalClusterRequest),
@@ -822,8 +812,6 @@ enum WorkerResp {
     ClusterTime(ClusterTimeResponse),
     BootCount(BootCountResponse),
     ReplaceNode(ReplaceNodeResponse),
-    Release(ReleaseResponse),
-    Partition(PartitionResponse),
     Until(UntilResponse),
     Toggle(ToggleResponse),
     Probes(ProbesResponse),
@@ -1261,7 +1249,7 @@ fn start_session_from_params(
                 return ClusterSession::start_from_tree_snapshot(
                     home,
                     dir,
-                    id,
+                    Some(id),
                     &saved,
                     Some(spec.name),
                     opts.keyframes,
@@ -1587,7 +1575,7 @@ fn handle_worker_op(
                 let _lease = crate::cluster_session::entry_lease(&home, &dir)?;
                 let saved = crate::cluster_session::decode_tree_snapshot(&dir, id)?;
                 ClusterSession::start_from_tree_snapshot(
-                    home, dir, id, &saved, p.name, kf_mode, p.echo,
+                    home, dir, Some(id), &saved, p.name, kf_mode, p.echo,
                 )?
             } else {
                 let resolved = resolve_path(PathBuf::from(p.path), defaults);
@@ -1612,72 +1600,6 @@ fn handle_worker_op(
             let res = s.advance(delta_ns, until_ns, wall)?;
             Ok(WorkerResp::Json(serde_json::to_string(&res)?))
         }
-        WorkerOp::WaitSignal(p) => {
-            let names: Option<Vec<String>> = if !p.names.is_empty() {
-                Some(p.names)
-            } else {
-                p.name.map(|n| vec![n])
-            };
-            let nodes: Option<Vec<String>> = if !p.nodes.is_empty() {
-                Some(p.nodes)
-            } else {
-                p.node.map(|n| vec![n])
-            };
-            let timeout_ns = p.timeout_ms.map(|m| m.saturating_mul(1_000_000));
-            let wall = p.wall_timeout_ms.map(Duration::from_millis);
-            let s = require_session(session)?;
-            let res = s.wait_signal_with_deadlock(
-                names.as_deref(),
-                nodes.as_deref(),
-                p.barrier,
-                timeout_ns,
-                p.from_start,
-                wall,
-                p.detect_deadlock,
-            )?;
-            Ok(WorkerResp::Json(serde_json::to_string(&res)?))
-        }
-        WorkerOp::WaitProbe(p) => {
-            let names: Vec<String> = if !p.names.is_empty() {
-                p.names
-            } else {
-                p.name.into_iter().collect()
-            };
-            let nodes: Option<Vec<String>> = if !p.nodes.is_empty() {
-                Some(p.nodes)
-            } else {
-                p.node.map(|n| vec![n])
-            };
-            let timeout_ns = p.timeout_ms.map(|m| m.saturating_mul(1_000_000));
-            let wall = p.wall_timeout_ms.map(Duration::from_millis);
-            let s = require_session(session)?;
-            let res = s.wait_probe_with_deadlock(
-                &names,
-                nodes.as_deref(),
-                p.min_hits,
-                timeout_ns,
-                p.from_start,
-                wall,
-                p.detect_deadlock,
-            )?;
-            Ok(WorkerResp::Json(serde_json::to_string(&res)?))
-        }
-        WorkerOp::Release(p) => {
-            let status = if p.status == 0 {
-                200
-            } else {
-                u16::try_from(p.status).context("invalid HTTP status code in Release")?
-            };
-            let s = require_session(session)?;
-            let released =
-                s.release_barrier(&p.name, p.node.as_deref(), status, p.content_type, p.body)?;
-            let st = s.status()?;
-            Ok(WorkerResp::Release(ReleaseResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-                released: released as u64,
-            }))
-        }
         WorkerOp::Signals(p) => {
             let s = require_session(session)?;
             Ok(WorkerResp::Json(
@@ -1695,53 +1617,6 @@ fn handle_worker_op(
                 p.detect_deadlock,
             )?;
             Ok(WorkerResp::Json(serde_json::to_string(&res)?))
-        }
-        WorkerOp::Partition(p) => {
-            let s = require_session(session)?;
-            let b = if p.has_b { Some(p.b.as_slice()) } else { None };
-            let blocked = s.partition(&p.a, b, p.symmetric)?;
-            let st = s.status()?;
-            Ok(WorkerResp::Partition(PartitionResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-                blocked_links: blocked as u64,
-            }))
-        }
-        WorkerOp::Heal(p) => {
-            let s = require_session(session)?;
-            let a = if p.has_a { Some(p.a.as_slice()) } else { None };
-            let b = if p.has_b { Some(p.b.as_slice()) } else { None };
-            s.heal(a, b)?;
-            let st = s.status()?;
-            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-            }))
-        }
-        WorkerOp::SetLink(p) => {
-            let latency_ns = p
-                .latency_us
-                .map(|u| u.saturating_mul(1_000))
-                .or_else(|| p.latency_ms.map(|m| m.saturating_mul(1_000_000)));
-            let jitter_ns = p
-                .jitter_us
-                .map(|u| u.saturating_mul(1_000))
-                .or_else(|| p.jitter_ms.map(|m| m.saturating_mul(1_000_000)));
-            let s = require_session(session)?;
-            s.set_link(
-                &p.from,
-                &p.to,
-                latency_ns,
-                jitter_ns,
-                p.drop_ppm,
-                p.duplicate_ppm,
-                p.bidirectional,
-            )?;
-            let st = s.status()?;
-            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-            }))
         }
         WorkerOp::Crash(p) => {
             let s = require_session(session)?;
@@ -1848,60 +1723,6 @@ fn handle_worker_op(
                 cluster_ns: st.cluster_ns,
                 cluster_step: st.cluster_step,
                 until_ns,
-            }))
-        }
-        WorkerOp::ClogLink(p) => {
-            let duration_ns = p
-                .duration_ns
-                .or_else(|| p.duration_us.map(|u| u.saturating_mul(1_000)))
-                .or_else(|| p.duration_ms.map(|m| m.saturating_mul(1_000_000)))
-                .context("ClogLink requires duration_ms, duration_us, or duration_ns")?;
-            let s = require_session(session)?;
-            let until_ns = s.clog_link(&p.from, &p.to, duration_ns, p.bidirectional)?;
-            let st = s.status()?;
-            Ok(WorkerResp::Until(UntilResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-                until_ns,
-            }))
-        }
-        WorkerOp::UnclogLink(p) => {
-            let s = require_session(session)?;
-            s.unclog_link(&p.from, &p.to, p.bidirectional)?;
-            let st = s.status()?;
-            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-            }))
-        }
-        WorkerOp::ClogNode(p) => {
-            let duration_ns = p
-                .duration_ns
-                .or_else(|| p.duration_us.map(|u| u.saturating_mul(1_000)))
-                .or_else(|| p.duration_ms.map(|m| m.saturating_mul(1_000_000)))
-                .context("ClogNode requires duration_ms, duration_us, or duration_ns")?;
-            let mode = match p.mode.as_str() {
-                "" | "all" => ClogMode::All,
-                "send" => ClogMode::Send,
-                "recv" => ClogMode::Recv,
-                other => bail!("unknown clog mode {other:?} (expected all, send, or recv)"),
-            };
-            let s = require_session(session)?;
-            let until_ns = s.clog_node(&p.node, duration_ns, mode)?;
-            let st = s.status()?;
-            Ok(WorkerResp::Until(UntilResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
-                until_ns,
-            }))
-        }
-        WorkerOp::Unclog(p) => {
-            let s = require_session(session)?;
-            s.unclog(p.node.as_deref())?;
-            let st = s.status()?;
-            Ok(WorkerResp::ClusterTime(ClusterTimeResponse {
-                cluster_ns: st.cluster_ns,
-                cluster_step: st.cluster_step,
             }))
         }
         WorkerOp::Pause(p) => {
@@ -2820,30 +2641,6 @@ impl ClusterService for ClusterGrpcService {
         self.call_json(WorkerOp::Advance(req.into_inner())).await
     }
 
-    async fn wait_signal(
-        &self,
-        req: Request<WaitSignalRequest>,
-    ) -> std::result::Result<Response<JsonResponse>, Status> {
-        self.call_json(WorkerOp::WaitSignal(req.into_inner())).await
-    }
-
-    async fn wait_probe(
-        &self,
-        req: Request<WaitProbeRequest>,
-    ) -> std::result::Result<Response<JsonResponse>, Status> {
-        self.call_json(WorkerOp::WaitProbe(req.into_inner())).await
-    }
-
-    async fn release(
-        &self,
-        req: Request<ReleaseRequest>,
-    ) -> std::result::Result<Response<ReleaseResponse>, Status> {
-        match self.call_worker(WorkerOp::Release(req.into_inner())).await? {
-            WorkerResp::Release(r) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected worker response variant")),
-        }
-    }
-
     async fn signals(
         &self,
         req: Request<SignalsRequest>,
@@ -2870,73 +2667,6 @@ impl ClusterService for ClusterGrpcService {
         req: Request<FinishRequest>,
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::Finish(req.into_inner())).await
-    }
-
-    async fn partition(
-        &self,
-        req: Request<PartitionRequest>,
-    ) -> std::result::Result<Response<PartitionResponse>, Status> {
-        match self
-            .call_worker(WorkerOp::Partition(req.into_inner()))
-            .await?
-        {
-            WorkerResp::Partition(r) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected worker response variant")),
-        }
-    }
-
-    async fn heal(
-        &self,
-        req: Request<HealRequest>,
-    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
-        self.call_time(WorkerOp::Heal(req.into_inner())).await
-    }
-
-    async fn set_link(
-        &self,
-        req: Request<SetLinkRequest>,
-    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
-        self.call_time(WorkerOp::SetLink(req.into_inner())).await
-    }
-
-    async fn clog_link(
-        &self,
-        req: Request<ClogLinkRequest>,
-    ) -> std::result::Result<Response<UntilResponse>, Status> {
-        match self
-            .call_worker(WorkerOp::ClogLink(req.into_inner()))
-            .await?
-        {
-            WorkerResp::Until(r) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected worker response variant")),
-        }
-    }
-
-    async fn unclog_link(
-        &self,
-        req: Request<UnclogLinkRequest>,
-    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
-        self.call_time(WorkerOp::UnclogLink(req.into_inner())).await
-    }
-
-    async fn clog_node(
-        &self,
-        req: Request<ClogNodeRequest>,
-    ) -> std::result::Result<Response<UntilResponse>, Status> {
-        match self
-            .call_worker(WorkerOp::ClogNode(req.into_inner()))
-            .await?
-        {
-            WorkerResp::Until(r) => Ok(Response::new(r)),
-            _ => Err(Status::internal("unexpected worker response variant")),
-        }
-    }
-
-    async fn unclog(
-        &self,
-        req: Request<OptionalNodeRequest>,
-    ) -> std::result::Result<Response<ClusterTimeResponse>, Status> {
-        self.call_time(WorkerOp::Unclog(req.into_inner())).await
     }
 
     async fn set_nemesis(

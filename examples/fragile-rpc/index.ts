@@ -5,7 +5,6 @@
  *   npx falsim run examples/fragile-rpc/index.ts
  */
 
-import assert from "node:assert/strict";
 import { defineNemesis, defineNode, defineWorkload, readRelativeFile } from "falsim";
 
 export default defineWorkload({
@@ -39,14 +38,5 @@ export default defineWorkload({
         "/build/client.sh": readRelativeFile(import.meta.url, "./client.sh"),
       },
     }),
-  },
-
-  async run({ nodes }) {
-    await nodes.server.waitSignal("ready");
-    await nodes.client.waitBarrier("start");
-    await nodes.client.release("start");
-    await nodes.client.waitSignal("client_ok", { timeout: "10s" });
-    const res = await nodes.client.waitExit({ timeout: "10s" });
-    assert.ok(res.exited && res.exit_code === 0, `client failed: ${JSON.stringify(res)}`);
   },
 });

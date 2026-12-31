@@ -28,7 +28,6 @@ import {
   ShieldAlert,
   Square,
   Terminal,
-  Unplug,
   User,
   X,
   Zap,
@@ -65,11 +64,9 @@ import {
   getPsFn,
   injectFaultFn,
   listWorkspaceSpecsFn,
-  releaseBarrierFn,
   sendInputFn,
   startFromSnapshotFn,
   startLiveClusterFn,
-  waitSignalFn,
 } from "@/server/functions";
 
 export const Route = createFileRoute("/live")({
@@ -111,7 +108,6 @@ function LiveClusterPage() {
   // Advance / Wait / Checkpoint controls
   const [advanceMs, setAdvanceMs] = React.useState("500");
   const [untilMs, setUntilMs] = React.useState("");
-  const [waitSignalName, setWaitSignalName] = React.useState("setup_complete");
   const [checkpointName, setCheckpointName] = React.useState("cp-1");
   const [rewindTarget, setRewindTarget] = React.useState("");
   const [rewindSeed, setRewindSeed] = React.useState("");
@@ -120,17 +116,6 @@ function LiveClusterPage() {
   const [restoreTarget, setRestoreTarget] = React.useState("");
   const [finishVerdict, setFinishVerdict] = React.useState("auto");
   const [finishReason, setFinishReason] = React.useState("");
-
-  // Network fault controls
-  const [partGroupA, setPartGroupA] = React.useState<string[]>([]);
-  const [partGroupB, setPartGroupB] = React.useState<string[]>([]);
-  const [partSymmetric, setPartSymmetric] = React.useState(true);
-  const [linkFrom, setLinkFrom] = React.useState("");
-  const [linkTo, setLinkTo] = React.useState("");
-  const [linkLatency, setLinkLatency] = React.useState("25");
-  const [linkJitter, setLinkJitter] = React.useState("5");
-  const [linkDropPpm, setLinkDropPpm] = React.useState("0");
-  const [clogDurationMs, setClogDurationMs] = React.useState("1000");
 
   // Per-node clock & disk fault modal
   const [faultModalNode, setFaultModalNode] = React.useState<string | null>(null);
@@ -166,8 +151,6 @@ function LiveClusterPage() {
     if (!st.active || st.nodes.length === 0) return;
     const names = st.nodes.map((n) => n.name);
     if (!selectedNode || !names.includes(selectedNode)) setSelectedNode(names[0]!);
-    if (!linkFrom || !names.includes(linkFrom)) setLinkFrom(names[0]!);
-    if (!linkTo || !names.includes(linkTo)) setLinkTo(names[1] ?? names[0]!);
     if (st.checkpoints.length > 0 && !rewindTarget) setRewindTarget(st.checkpoints[0]!);
     if (st.snapshots.length > 0 && !restoreTarget) setRestoreTarget(st.snapshots[0]!);
   };
@@ -493,30 +476,6 @@ function LiveClusterPage() {
     }
   };
 
-  const handleWaitSignal = async () => {
-    if (!waitSignalName.trim()) return;
-    setBusy(`Waiting for signal "${waitSignalName}"...`);
-    setBanner(null);
-    try {
-      const res = await waitSignalFn({
-        data: { name: waitSignalName.trim(), timeoutMs: 15_000, fromStart: true },
-      });
-      commitLocalStatus(res.status);
-      appendJournal({
-        atNs: res.status.cluster_ns,
-        actor: "human",
-        summary: `Wait signal "${waitSignalName.trim()}"`,
-        sdkLine: `await c.wait_signal(${JSON.stringify(waitSignalName.trim())}, from_start=True)`,
-      });
-      setBanner({ kind: "ok", text: `Signal "${waitSignalName}" reached at VT ${formatNs(res.status.cluster_ns)}` });
-      await refreshActiveInspector();
-    } catch (err) {
-      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const runFault = async (
     label: string,
     payload: Parameters<typeof injectFaultFn>[0]["data"],
@@ -541,20 +500,6 @@ function LiveClusterPage() {
       } else if (payload.action === "resume" && payload.node) {
         sdkLine = `await c.node(${JSON.stringify(payload.node)}).resume()`;
         delayedFault = [atMs, { kind: "resume", node: payload.node }];
-      } else if (payload.action === "partition") {
-        const a = payload.a ?? [];
-        const b = payload.b ?? [];
-        sdkLine =
-          b.length > 0
-            ? `await c.partition(${JSON.stringify(a)}, ${JSON.stringify(b)}, symmetric=${payload.symmetric !== false ? "True" : "False"})`
-            : `await c.partition(${JSON.stringify(a)})`;
-        delayedFault = [
-          atMs,
-          b.length > 0 ? { kind: "partition", groups: [a, b] } : { kind: "isolate", node: a[0] },
-        ];
-      } else if (payload.action === "heal") {
-        sdkLine = "await c.heal()";
-        delayedFault = [atMs, { kind: "heal" }];
       } else if (payload.action === "stepClock" && payload.node) {
         sdkLine = `await c.node(${JSON.stringify(payload.node)}).step_clock(${payload.deltaMs ?? 100})`;
       } else if (payload.action === "setNemesis") {
@@ -698,17 +643,7 @@ function LiveClusterPage() {
     }
   };
 
-  const toggleGroupMember = (
-    name: string,
-    list: string[],
-    setter: React.Dispatch<React.SetStateAction<string[]>>,
-  ) => {
-    setter(list.includes(name) ? list.filter((n) => n !== name) : [...list, name]);
-  };
-
   const activePartitions = (status?.raw?.active_partitions as [string, string][] | undefined) ?? [];
-  const waitingBarriers =
-    (status?.raw?.waiting_barriers as Array<{ node: string; name: string }> | undefined) ?? [];
 
   return (
     <div className="space-y-5">
@@ -1055,27 +990,6 @@ function LiveClusterPage() {
                     Until ms
                   </Button>
                 </div>
-                <div className="flex items-center gap-1.5 border-l border-border pl-2">
-                  <Input
-                    className="w-36"
-                    value={waitSignalName}
-                    onChange={(e) => setWaitSignalName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !busy && waitSignalName.trim()) {
-                        void handleWaitSignal();
-                      }
-                    }}
-                    placeholder="signal name"
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => void handleWaitSignal()}
-                    disabled={Boolean(busy)}
-                  >
-                    Wait Signal
-                  </Button>
-                </div>
               </div>
 
               {/* Checkpoints & Snapshots */}
@@ -1188,7 +1102,7 @@ function LiveClusterPage() {
           {/* Nodes + Network Fault Matrix */}
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
             {/* Nodes */}
-            <div className="space-y-3 xl:col-span-7">
+            <div className="space-y-3 xl:col-span-12">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {status.nodes.map((node) => {
                   const stateLabel = node.crashed
@@ -1297,20 +1211,6 @@ function LiveClusterPage() {
                           <Button
                             size="xs"
                             variant="outline"
-                            onClick={() =>
-                              void runFault(`Clog ${node.name}`, {
-                                action: "clogNode",
-                                node: node.name,
-                                durationMs: Number(clogDurationMs) || 1000,
-                              })
-                            }
-                            disabled={Boolean(busy)}
-                          >
-                            Clog
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="outline"
                             onClick={() => {
                               setFaultModalNode(node.name);
                               setDiskStatsJson(null);
@@ -1326,110 +1226,6 @@ function LiveClusterPage() {
                 })}
               </div>
 
-              {/* Waiting Barriers */}
-              {waitingBarriers.length > 0 ? (
-                <Card className="border-amber-500/40">
-                  <CardHeader className="py-2">
-                    <CardTitle>Parked Guest Barriers ({waitingBarriers.length})</CardTitle>
-                  </CardHeader>
-                  <CardContent className="flex flex-wrap gap-2 p-3">
-                    {waitingBarriers.map((b) => (
-                      <Button
-                        key={`${b.node}-${b.name}`}
-                        size="xs"
-                        variant="secondary"
-                        onClick={async () => {
-                          const res = await releaseBarrierFn({
-                            data: { name: b.name, node: b.node },
-                          });
-                          setStatus(res.status);
-                        }}
-                      >
-                        Release {b.node}:{b.name}
-                      </Button>
-                    ))}
-                  </CardContent>
-                </Card>
-              ) : null}
-            </div>
-
-            {/* Network Fault Injection Panel */}
-            <Card className="xl:col-span-5">
-              <CardHeader className="py-2.5">
-                <CardTitle className="flex items-center gap-2 whitespace-nowrap">
-                  <Unplug className="h-3.5 w-3.5 shrink-0 text-[#ff632e]" />
-                  Partitions &amp; Link Shaping
-                </CardTitle>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    onClick={() => void runFault("Heal all partitions", { action: "heal" })}
-                    disabled={Boolean(busy)}
-                  >
-                    Heal All
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void runFault("Unclog all", { action: "unclog" })}
-                    disabled={Boolean(busy)}
-                  >
-                    Unclog All
-                  </Button>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-3 p-3.5">
-                <div className="space-y-2">
-                  <FieldLabel>Partition Group A (isolated if Group B empty)</FieldLabel>
-                  <div className="flex flex-wrap gap-1.5">
-                    {status.nodes.map((n) => (
-                      <Button
-                        key={`a-${n.name}`}
-                        size="xs"
-                        variant={partGroupA.includes(n.name) ? "default" : "outline"}
-                        onClick={() => toggleGroupMember(n.name, partGroupA, setPartGroupA)}
-                      >
-                        {n.name}
-                      </Button>
-                    ))}
-                  </div>
-                  <FieldLabel>Partition Group B (optional)</FieldLabel>
-                  <div className="flex flex-wrap gap-1.5">
-                    {status.nodes.map((n) => (
-                      <Button
-                        key={`b-${n.name}`}
-                        size="xs"
-                        variant={partGroupB.includes(n.name) ? "default" : "outline"}
-                        onClick={() => toggleGroupMember(n.name, partGroupB, setPartGroupB)}
-                      >
-                        {n.name}
-                      </Button>
-                    ))}
-                  </div>
-                  <div className="flex items-center justify-between pt-1">
-                    <Switch
-                      checked={partSymmetric}
-                      onCheckedChange={setPartSymmetric}
-                      label="Symmetric partition"
-                    />
-                    <Button
-                      size="xs"
-                      variant="destructive"
-                      disabled={Boolean(busy) || partGroupA.length === 0}
-                      onClick={() =>
-                        void runFault(`Partition [${partGroupA.join(",")}]`, {
-                          action: "partition",
-                          a: partGroupA,
-                          b: partGroupB,
-                          symmetric: partSymmetric,
-                        })
-                      }
-                    >
-                      <Zap className="h-3 w-3" />
-                      Apply Partition
-                    </Button>
-                  </div>
                   {activePartitions.length > 0 ? (
                     <div className="rounded border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 font-mono text-[10px] text-red-300">
                       Blocked links:{" "}
@@ -1437,122 +1233,6 @@ function LiveClusterPage() {
                     </div>
                   ) : null}
                 </div>
-
-                {/* Directed Link Controls */}
-                <div className="border-t border-border pt-3 space-y-2">
-                  <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                    Link Latency, Drop &amp; Clog
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <FieldLabel>From</FieldLabel>
-                      <Select value={linkFrom} onChange={(e) => setLinkFrom(e.target.value)}>
-                        {status.nodes.map((n) => (
-                          <option key={n.name} value={n.name}>
-                            {n.name}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                    <div>
-                      <FieldLabel>To</FieldLabel>
-                      <Select value={linkTo} onChange={(e) => setLinkTo(e.target.value)}>
-                        {status.nodes.map((n) => (
-                          <option key={n.name} value={n.name}>
-                            {n.name}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-4 gap-2">
-                    <div>
-                      <FieldLabel>Lat (ms)</FieldLabel>
-                      <Input
-                        type="number"
-                        value={linkLatency}
-                        onChange={(e) => setLinkLatency(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <FieldLabel>Jitter</FieldLabel>
-                      <Input
-                        type="number"
-                        value={linkJitter}
-                        onChange={(e) => setLinkJitter(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <FieldLabel>Drop ppm</FieldLabel>
-                      <Input
-                        type="number"
-                        value={linkDropPpm}
-                        onChange={(e) => setLinkDropPpm(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <FieldLabel>Clog ms</FieldLabel>
-                      <Input
-                        type="number"
-                        value={clogDurationMs}
-                        onChange={(e) => setClogDurationMs(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      disabled={Boolean(busy) || !linkFrom || !linkTo}
-                      onClick={() =>
-                        void runFault(`SetLink ${linkFrom}<->${linkTo}`, {
-                          action: "setLink",
-                          from: linkFrom,
-                          to: linkTo,
-                          latencyMs: Number(linkLatency) || 0,
-                          jitterMs: Number(linkJitter) || 0,
-                          dropPpm: Number(linkDropPpm) || 0,
-                          bidirectional: true,
-                        })
-                      }
-                    >
-                      Apply Link
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={Boolean(busy) || !linkFrom || !linkTo}
-                      onClick={() =>
-                        void runFault(`ClogLink ${linkFrom}<->${linkTo}`, {
-                          action: "clogLink",
-                          from: linkFrom,
-                          to: linkTo,
-                          durationMs: Number(clogDurationMs) || 1000,
-                          bidirectional: true,
-                        })
-                      }
-                    >
-                      Clog Link
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={Boolean(busy) || !linkFrom || !linkTo}
-                      onClick={() =>
-                        void runFault(`UnclogLink ${linkFrom}<->${linkTo}`, {
-                          action: "unclogLink",
-                          from: linkFrom,
-                          to: linkTo,
-                          bidirectional: true,
-                        })
-                      }
-                    >
-                      Unclog Link
-                    </Button>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
           </div>
 
           {/* Live Inspector Tabs */}

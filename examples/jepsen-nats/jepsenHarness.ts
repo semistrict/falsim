@@ -1,25 +1,11 @@
 /**
- * Supporting Jepsen fault dispatcher and scenario runner for
+ * Jepsen recording and scenario results for
  * `examples/jepsen-nats/index.ts`.
  */
 
 import assert from "node:assert/strict";
 import { Cluster } from "falsim";
 import compose, { type ServiceName } from "./compose.yaml";
-
-export interface JepsenFaultCmd {
-  op: string;
-  src?: ServiceName;
-  dst?: ServiceName;
-  blocked?: Array<[ServiceName, ServiceName]>;
-  nodes?: ServiceName[];
-  node?: ServiceName;
-  mean_ms?: number;
-  jitter_ms?: number;
-  drop_ppm?: number;
-  delta_ms?: number;
-  drift_ppm?: number;
-}
 
 export interface JepsenScenarioOptions {
   label: string;
@@ -33,87 +19,6 @@ export interface JepsenScenarioOptions {
   diskMib?: number;
   expectValid: boolean;
   verifyReplay: boolean;
-}
-
-export async function applyJepsenFault(
-  sim: Cluster<ServiceName>,
-  cmd: JepsenFaultCmd,
-  crashed: Set<ServiceName>,
-  paused: Set<ServiceName>,
-): Promise<string> {
-  const op = cmd.op;
-  if (op === "drop" && cmd.src && cmd.dst) {
-    await sim.network.partition([cmd.src], [cmd.dst], { symmetric: false });
-  } else if (op === "asymmetric_partition" && cmd.blocked) {
-    for (const [a, b] of cmd.blocked) {
-      await sim.network.partition([a], [b], { symmetric: false });
-    }
-  } else if (op === "heal") {
-    await sim.network.heal();
-    await sim.network.unclog();
-  } else if (op === "slow" && cmd.nodes) {
-    const meanMs = Math.trunc(cmd.mean_ms ?? 50);
-    const jitterMs = Math.trunc(cmd.jitter_ms ?? 10);
-    for (const a of cmd.nodes) {
-      for (const b of cmd.nodes) {
-        if (a !== b) await sim.network.setLink(a, b, { latencyMs: meanMs, jitterMs });
-      }
-    }
-  } else if (op === "flaky" && cmd.nodes) {
-    const dropPpm = Math.trunc(cmd.drop_ppm ?? 200_000);
-    for (const a of cmd.nodes) {
-      for (const b of cmd.nodes) {
-        if (a !== b) await sim.network.setLink(a, b, { dropPpm });
-      }
-    }
-  } else if (op === "fast" && cmd.nodes) {
-    for (const a of cmd.nodes) {
-      for (const b of cmd.nodes) {
-        if (a !== b) {
-          await sim.network.setLink(a, b, { latencyMs: 1, jitterMs: 0, dropPpm: 0 });
-        }
-      }
-    }
-  } else if (op === "crash" && cmd.node) {
-    if (!crashed.has(cmd.node)) {
-      paused.delete(cmd.node);
-      await sim.crash(cmd.node);
-      crashed.add(cmd.node);
-    }
-  } else if (op === "restart" && cmd.node) {
-    if (crashed.has(cmd.node)) {
-      await sim.restart(cmd.node);
-      crashed.delete(cmd.node);
-      paused.delete(cmd.node);
-    } else {
-      return `noop:already-running:${cmd.node}`;
-    }
-  } else if (op === "pause" && cmd.node) {
-    if (!crashed.has(cmd.node) && !paused.has(cmd.node)) {
-      await sim.pause(cmd.node);
-      paused.add(cmd.node);
-    } else {
-      return `noop:cannot-pause:${cmd.node}`;
-    }
-  } else if (op === "resume" && cmd.node) {
-    if (paused.has(cmd.node)) {
-      await sim.resume(cmd.node);
-      paused.delete(cmd.node);
-    } else {
-      return `noop:not-paused:${cmd.node}`;
-    }
-  } else if (op === "step_clock" && cmd.node) {
-    if (!crashed.has(cmd.node)) {
-      await sim.stepClock(cmd.node, { deltaMs: Math.trunc(cmd.delta_ms ?? 0) });
-    }
-  } else if (op === "set_clock_drift" && cmd.node) {
-    if (!crashed.has(cmd.node)) {
-      await sim.setClockDrift(cmd.node, Math.trunc(cmd.drift_ppm ?? 0));
-    }
-  } else {
-    return `ignored:${op}`;
-  }
-  return `ok:${op}`;
 }
 
 export async function runJepsenScenario(opts: JepsenScenarioOptions) {
@@ -153,47 +58,22 @@ export async function runJepsenScenario(opts: JepsenScenarioOptions) {
   for (const name of ["n1", "n2", "n3"] as const) {
     sim.configureNode(name, { env: { NATS_SYNC_INTERVAL: syncInterval }, diskMib });
   }
-  const control = sim.configureNode("control", { command: jepsenCmd });
+  sim.configureNode("control", { command: jepsenCmd });
 
-  await sim.start();
-  const faultsApplied: Array<Record<string, unknown>> = [];
-  const crashedNodes = new Set<ServiceName>();
-  const pausedNodes = new Set<ServiceName>();
-  let jepsenSummary: Record<string, unknown> | null = null;
-
-  while (true) {
-    const sig = await sim.waitFor.signal(undefined, {
-      names: ["jepsen-fault", "jepsen-result", "jepsen-error"],
-      node: "control",
-      timeout: "150s",
-    });
-    assert.ok(sig);
-    if (sig.name === "jepsen-fault") {
-      const cmd = sig.json<JepsenFaultCmd>();
-      const reply = await applyJepsenFault(sim, cmd, crashedNodes, pausedNodes);
-      if (!reply.startsWith("noop:")) {
-        faultsApplied.push({ at_ms: Number(sig.ms.toFixed(1)), ...cmd });
-      }
-      await sim.release("jepsen-fault", reply);
-    } else if (sig.name === "jepsen-error") {
-      throw new Error(`Jepsen control VM failed: ${sig.payload}`);
-    } else {
-      jepsenSummary = sig.json<Record<string, unknown>>();
-      break;
-    }
-  }
-
-  const diskStats: Record<string, Record<string, unknown> | null> = {
-    n1: await sim.diskStats("n1"),
-    n2: await sim.diskStats("n2"),
-    n3: await sim.diskStats("n3"),
-  };
-  await control.waitExit({ timeout: "15s" });
-  const run = await sim.finish({ verdict: "passed" });
+  const report = await sim.runForkTree();
+  assert.equal(report.verdict, "passed", JSON.stringify(report));
+  const events = (report.reports ?? []) as Array<Record<string, unknown>>;
+  const faultsApplied = events.filter((event) => event.op);
+  const jepsenSummary = events.find((event) => event.summary)?.summary as Record<string, unknown>;
+  const diskStats = events.find((event) => event.disks)?.disks as Record<
+    string,
+    Record<string, number>
+  >;
+  const run = await sim.show(report.root_cluster_id!);
 
   let replayOk: Record<string, unknown> | null = null;
   if (opts.verifyReplay) {
-    const rep = await sim.replay({ machine: "none" });
+    const rep = await sim.replay({ cluster: report.root_cluster_id!, machine: "none" });
     assert.equal(rep.identical, true);
     replayOk = {
       identical: true,

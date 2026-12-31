@@ -54,22 +54,17 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "fast-check": "catalog:",
     "playwright-core": "catalog:",
     "typescript": "catalog:",
     "vite-plus": "catalog:"
   },
   "peerDependencies": {
-    "fast-check": ">=3.0.0",
     "playwright": ">=1.40.0",
     "playwright-core": ">=1.40.0",
     "vite-plus": ">=1.0.0",
     "vitest": ">=2.0.0"
   },
   "peerDependenciesMeta": {
-    "fast-check": {
-      "optional": true
-    },
     "playwright": {
       "optional": true
     },

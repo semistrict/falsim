@@ -39,18 +39,6 @@ class ClusterServiceBase(abc.ABC):
         pass
 
     @abc.abstractmethod
-    async def WaitSignal(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitSignalRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def WaitProbe(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitProbeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def Release(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReleaseRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReleaseResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
     async def Signals(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.SignalsRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
         pass
 
@@ -64,34 +52,6 @@ class ClusterServiceBase(abc.ABC):
 
     @abc.abstractmethod
     async def Finish(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.FinishRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def Partition(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.PartitionRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.PartitionResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def Heal(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.HealRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def SetLink(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetLinkRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def ClogLink(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClogLinkRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def UnclogLink(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.UnclogLinkRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def ClogNode(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClogNodeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse]') -> None:
-        pass
-
-    @abc.abstractmethod
-    async def Unclog(self, stream: 'grpclib.server.Stream[falsim_dot_cluster_dot_v1_dot_cluster__pb2.OptionalNodeRequest, falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse]') -> None:
         pass
 
     @abc.abstractmethod
@@ -332,24 +292,6 @@ class ClusterServiceBase(abc.ABC):
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.AdvanceRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
             ),
-            '/falsim.cluster.v1.ClusterService/WaitSignal': grpclib.const.Handler(
-                self.WaitSignal,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitSignalRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/WaitProbe': grpclib.const.Handler(
-                self.WaitProbe,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitProbeRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/Release': grpclib.const.Handler(
-                self.Release,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReleaseRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReleaseResponse,
-            ),
             '/falsim.cluster.v1.ClusterService/Signals': grpclib.const.Handler(
                 self.Signals,
                 grpclib.const.Cardinality.UNARY_UNARY,
@@ -373,48 +315,6 @@ class ClusterServiceBase(abc.ABC):
                 grpclib.const.Cardinality.UNARY_UNARY,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.FinishRequest,
                 falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/Partition': grpclib.const.Handler(
-                self.Partition,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.PartitionRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.PartitionResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/Heal': grpclib.const.Handler(
-                self.Heal,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.HealRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/SetLink': grpclib.const.Handler(
-                self.SetLink,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetLinkRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/ClogLink': grpclib.const.Handler(
-                self.ClogLink,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClogLinkRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/UnclogLink': grpclib.const.Handler(
-                self.UnclogLink,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.UnclogLinkRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/ClogNode': grpclib.const.Handler(
-                self.ClogNode,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClogNodeRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
-            ),
-            '/falsim.cluster.v1.ClusterService/Unclog': grpclib.const.Handler(
-                self.Unclog,
-                grpclib.const.Cardinality.UNARY_UNARY,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.OptionalNodeRequest,
-                falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
             ),
             '/falsim.cluster.v1.ClusterService/SetNemesis': grpclib.const.Handler(
                 self.SetNemesis,
@@ -758,24 +658,6 @@ class ClusterServiceStub:
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.AdvanceRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
         )
-        self.WaitSignal = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/WaitSignal',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitSignalRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
-        )
-        self.WaitProbe = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/WaitProbe',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.WaitProbeRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
-        )
-        self.Release = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/Release',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReleaseRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ReleaseResponse,
-        )
         self.Signals = grpclib.client.UnaryUnaryMethod(
             channel,
             '/falsim.cluster.v1.ClusterService/Signals',
@@ -799,48 +681,6 @@ class ClusterServiceStub:
             '/falsim.cluster.v1.ClusterService/Finish',
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.FinishRequest,
             falsim_dot_cluster_dot_v1_dot_cluster__pb2.JsonResponse,
-        )
-        self.Partition = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/Partition',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.PartitionRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.PartitionResponse,
-        )
-        self.Heal = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/Heal',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.HealRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
-        )
-        self.SetLink = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/SetLink',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.SetLinkRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
-        )
-        self.ClogLink = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/ClogLink',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClogLinkRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
-        )
-        self.UnclogLink = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/UnclogLink',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.UnclogLinkRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
-        )
-        self.ClogNode = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/ClogNode',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClogNodeRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.UntilResponse,
-        )
-        self.Unclog = grpclib.client.UnaryUnaryMethod(
-            channel,
-            '/falsim.cluster.v1.ClusterService/Unclog',
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.OptionalNodeRequest,
-            falsim_dot_cluster_dot_v1_dot_cluster__pb2.ClusterTimeResponse,
         )
         self.SetNemesis = grpclib.client.UnaryUnaryMethod(
             channel,
