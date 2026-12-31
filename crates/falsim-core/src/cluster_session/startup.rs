@@ -11,16 +11,41 @@ pub(super) const MAX_CUTS: usize = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Prefixes {
-    pub(super) cuts: Vec<Cut>,
+    cuts: Vec<Cut>,
     journal: Option<String>,
     periodic: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Cut {
+struct Cut {
     snapshot: i64,
-    trace_hash: String,
     progress: u64,
+}
+
+impl Prefixes {
+    pub(crate) fn snapshot_ids(&self) -> Vec<i64> {
+        self.cuts.iter().map(|cut| cut.snapshot).collect()
+    }
+}
+
+pub(super) fn digest<'a>(
+    state: &[u8],
+    frames: impl IntoIterator<Item = (u64, u64, &'a [u8])>,
+    events: &[NetEvent],
+    records: &[Vec<(u64, Vec<u8>)>],
+) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"falsim-startup-v1");
+    hash.update(compute_trace_hash_in_memory(events, records).as_bytes());
+    hash.update(&(state.len() as u64).to_le_bytes());
+    hash.update(state);
+    for (ns, step, bytes) in frames {
+        hash.update(&ns.to_le_bytes());
+        hash.update(&step.to_le_bytes());
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize().to_hex().to_string()
 }
 
 #[derive(Default)]
@@ -93,7 +118,8 @@ impl ClusterSession {
         let mut prefixes = startup.prefixes.clone();
         for pending in &startup.pending {
             let branch = &pending.branch;
-            let snapshot = self.write_tree_branch(writer, None, branch, None)?;
+            let snapshot =
+                self.write_tree_branch(writer, SNAPSHOT_KIND_STARTUP, None, branch, None)?;
             if prefixes.cuts.is_empty() {
                 prefixes.journal = startup
                     .logs
@@ -104,7 +130,6 @@ impl ClusterSession {
             prefixes.cuts.push(Cut {
                 snapshot,
                 progress: pending.progress,
-                trace_hash: compute_trace_hash_in_memory(&branch.net_events, &branch.node_records),
             });
         }
         Ok(Some(prefixes))
@@ -141,7 +166,8 @@ impl ClusterSession {
             // driver has seen a single response. Retry without that worker.
             let mut invalidated = BTreeSet::new();
             while let Some(cut) = prefixes.cuts.last() {
-                let Some(saved) = decode_cached_tree_snapshot(&mut db, cut.snapshot)? else {
+                let Some(saved) = decode_cached_kind(&mut db, cut.snapshot, SNAPSHOT_KIND_STARTUP)?
+                else {
                     prefixes.cuts.pop();
                     continue;
                 };
@@ -160,8 +186,6 @@ impl ClusterSession {
                     || old.name != new.name
                     || !saved.recorded_faults.is_empty()
                     || (old.id != new.id && !boot_matches(old)?)
-                    || cut.trace_hash
-                        != compute_trace_hash_in_memory(&saved.net_events, &saved.node_records)
                     || target
                         .is_some_and(|t| saved.keyframes.last().is_none_or(|k| k.cluster_ns >= t))
                 {

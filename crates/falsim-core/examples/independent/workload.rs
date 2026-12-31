@@ -4,7 +4,9 @@ use falsim_core::cluster::{ClusterRun, ClusterRunOptions};
 use falsim_core::cluster_session::ClusterSession;
 use falsim_core::guest_control::{ForkRunOptions, run_fork_tree, try_run_fork_tree_for_spec};
 use falsim_core::run::CompareMachine;
-use falsim_core::session_db::{SNAPSHOT_KIND_SAVED, SessionDb, cluster_db_path};
+use falsim_core::session_db::{
+    SNAPSHOT_KIND_SAVED, SNAPSHOT_KIND_STARTUP, SessionDb, cluster_db_path,
+};
 use falsim_core::{Guest, Home};
 use std::fs;
 use std::path::Path;
@@ -74,7 +76,9 @@ pub(crate) fn exercise(
     let snapshots = || -> Result<_> {
         let path = cluster_db_path(home.entry_dir().context("missing entry")?);
         let mut db = SessionDb::open_readonly(&path)?;
-        db.load_all_snapshots_by_kind(SNAPSHOT_KIND_SAVED)
+        let mut rows = db.load_all_snapshots_by_kind(SNAPSHOT_KIND_SAVED)?;
+        rows.extend(db.load_all_snapshots_by_kind(SNAPSHOT_KIND_STARTUP)?);
+        Ok(rows)
     };
     if !chrome {
         fs::write(root.join("browser/setup"), "fail")?;
@@ -172,6 +176,7 @@ pub(crate) fn exercise(
             db.load_node_trace(&stream, 0)?,
             db.load_node_trace(&stream, 1)?,
         ];
+        let original = traces.clone();
         let marker = b"BROWSER READY";
         let (record, offset) = traces[1]
             .iter_mut()
@@ -184,10 +189,11 @@ pub(crate) fn exercise(
             .context("missing browser output at startup")?;
         record[offset] ^= 1;
         db.write_node_traces(&stream, &traces)?;
-        drop(db);
         fs::write(root.join("browser/setup"), "carol")?;
         trial("RESULT carol v1", 2, false, &options)?;
         ensure!(snapshots()?.len() == 9, "damaged startup trace was reused");
+        ensure!(falsim_core::gc::collect(&home, falsim_core::gc::Act::DryRun).is_err());
+        db.write_node_traces(&stream, &original)?;
     }
     let user = if chrome { "bob" } else { "carol" };
     eprintln!("Editing the app");
@@ -243,6 +249,38 @@ pub(crate) fn exercise(
             snapshots()?.len() == before + cold_snapshots,
             "stale startup after initrd replacement"
         );
+        let filter = falsim_core::cluster::ClusterPruneFilter {
+            keep: Some(0),
+            ..Default::default()
+        };
+        falsim_core::cluster::prune_clusters(&home, &filter, false)?;
+        let before = snapshots()?;
+        falsim_core::gc::collect(&home, falsim_core::gc::Act::DryRun)?;
+        ensure!(snapshots()? == before);
+        falsim_core::gc::collect(&home, falsim_core::gc::Act::Remove)?;
+        let kept = snapshots()?;
+        let mut db =
+            SessionDb::open_readonly(&cluster_db_path(home.entry_dir().context("missing entry")?))?;
+        ensure!(
+            kept.len() < before.len(),
+            "no obsolete startup snapshots removed"
+        );
+        for old in before.iter().filter(|row| !kept.contains(row)) {
+            ensure!(old.kind == SNAPSHOT_KIND_STARTUP);
+            ensure!(!kept.iter().any(|row| row.parent_id == Some(old.snap_id)));
+            let stream = format!("snap:{}", old.snap_id);
+            ensure!(db.load_node_trace(&stream, 1)?.is_empty());
+            ensure!(db.load_net_events(&stream)?.is_empty());
+            ensure!(
+                db.load_snapshots_by_kind(
+                    falsim_core::session_db::SNAPSHOT_KIND_KEYFRAME,
+                    Some(&stream)
+                )?
+                .is_empty()
+            );
+        }
+        drop(db);
+        trial("RESULT carol v3", 1, true, &options)?;
     }
     Ok(())
 }

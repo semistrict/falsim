@@ -1752,6 +1752,7 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
 }
 
 pub(crate) struct ClusterAssets {
+    pub unused_startups: HashSet<i64>,
     pub sources: falsim_store::PageSet,
     pub hashes: Vec<[u8; 32]>,
     pub images: Vec<PathBuf>,
@@ -1803,9 +1804,18 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
 
     // Snapshot stream IDs below are internal and do not own source caches.
     let run_ids = runs_by_id.keys().cloned().collect();
+    let mut unused_startups = HashSet::new();
     if db.session_kind()? == "fork_tree" {
-        for saved in db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)? {
-            let snapshot = crate::cluster_session::decode_tree_snapshot(dir, saved.snap_id)?;
+        unused_startups = db.unused_startups()?;
+        let mut saved_rows =
+            db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)?;
+        saved_rows.extend(db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_STARTUP)?);
+        for saved in saved_rows {
+            let snapshot =
+                crate::cluster_session::read_tree_snapshot(&mut db, saved.snap_id, &saved.kind)?;
+            if unused_startups.contains(&saved.snap_id) {
+                continue;
+            }
             walk_sources(
                 &db_path,
                 &snapshot.manifest,
@@ -1820,9 +1830,21 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             );
         }
     }
+    let unused_streams: HashSet<_> = unused_startups
+        .iter()
+        .copied()
+        .map(crate::session_db::snap_stream_id)
+        .collect();
     let rows = db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
     let mut grouped: BTreeMap<Option<String>, Vec<DecodedKeyframeFile>> = BTreeMap::new();
     for row in &rows {
+        if row
+            .run_id
+            .as_ref()
+            .is_some_and(|id| unused_streams.contains(id))
+        {
+            continue;
+        }
         let kf = parse_keyframe_file(&row.payload).with_context(|| {
             format!(
                 "decoding recorded cluster keyframe snap_id={} in {} (repair or remove the cluster before running gc)",
@@ -1891,6 +1913,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         &crate::session_db::cluster_chunks_dir(dir),
     )?;
     Ok(ClusterAssets {
+        unused_startups,
         sources,
         hashes: local_hashes,
         images,

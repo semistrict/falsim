@@ -221,9 +221,11 @@ A changed packet, including a broadcast, can cause another VM to run
 from boot. The driver disables Chromium background discovery and waits
 until Chromium is ready before polling the application.
 
-Falsim checks the boot identity and the saved trace before reusing a
-checkpoint. It publishes the intermediate snapshots and the fork together,
-so setup failures leave no saved checkpoints behind.
+Falsim checks the boot identity, session state, keyframes and trace before
+reusing an intermediate checkpoint. It publishes the checkpoints and fork
+together, so setup failures leave no saved checkpoints behind. When an
+edit replaces a cache entry, `falsim gc` reclaims private checkpoints that
+no cache entry, recording or saved snapshot still references.
 
 If an input differs, Falsim discards the partial run and retries with
 more VMs running from boot. The journal has a 16 MiB budget split across

@@ -905,6 +905,14 @@ pub(crate) fn cached_prefixes(request: &str) -> Option<crate::cluster_session::s
         .startup
 }
 
+pub(crate) fn startup_ids(request: &str) -> Result<Vec<i64>> {
+    let meta: CachedForkMeta = serde_json::from_str(request)?;
+    Ok(meta
+        .startup
+        .map(|prefixes| prefixes.snapshot_ids())
+        .unwrap_or_default())
+}
+
 fn default_fork_barrier_name() -> String {
     GUEST_FORK_BARRIER_NAME.to_string()
 }
@@ -1185,9 +1193,16 @@ pub fn try_run_fork_tree_for_spec(
     };
     drop(db);
     if let Some((spec, base)) = inputs
-        && (!crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
-            || (meta.startup.is_some()
-                && !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?))
+        && !crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
+    {
+        return Ok(None);
+    }
+    if snapshot
+        .manifest
+        .nodes
+        .iter()
+        .any(|n| n.spec.job.sources.is_some())
+        && !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?
     {
         return Ok(None);
     }

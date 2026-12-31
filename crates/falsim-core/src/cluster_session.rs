@@ -43,7 +43,7 @@ use crate::inspect::{Inspection, cat_on_machine, list_on_machine};
 use crate::keyframes::StorePages;
 use crate::run::Keyframes;
 use crate::session_db::{
-    ForkSnapshot, LayeredPages, SNAPSHOT_KIND_KEYFRAME, SNAPSHOT_KIND_SAVED,
+    ForkSnapshot, LayeredPages, SNAPSHOT_KIND_KEYFRAME, SNAPSHOT_KIND_SAVED, SNAPSHOT_KIND_STARTUP,
     SNAPSHOT_STREAM_RUN_ID, SessionDb, cluster_chunks_dir, cluster_db_path,
     compute_trace_hash_in_memory, export_pages_to_chunks_dir, publish_staged_snapshot_files,
     snap_stream_id, snapshot_chunks_dir, verify_pages_present_in_chunks_dir,
@@ -1626,7 +1626,7 @@ pub(crate) fn decode_tree_snapshot(tree_dir: &Path, snap_id: i64) -> Result<Deco
     let db_path = cluster_db_path(tree_dir);
     let mut db = SessionDb::open_readwrite(&db_path)
         .with_context(|| format!("opening fork-tree database {}", db_path.display()))?;
-    read_tree_snapshot(&mut db, snap_id)
+    read_tree_snapshot(&mut db, snap_id, SNAPSHOT_KIND_SAVED)
 }
 
 /// Mark only failures decoding saved state in memory. Storage, stream reads
@@ -1646,14 +1646,26 @@ pub(crate) fn decode_cached_tree_snapshot(
     db: &mut SessionDb,
     snap_id: i64,
 ) -> Result<Option<DecodedSavedSnapshot>> {
-    match read_tree_snapshot(db, snap_id) {
+    decode_cached_kind(db, snap_id, SNAPSHOT_KIND_SAVED)
+}
+
+fn decode_cached_kind(
+    db: &mut SessionDb,
+    snap_id: i64,
+    kind: &str,
+) -> Result<Option<DecodedSavedSnapshot>> {
+    match read_tree_snapshot(db, snap_id, kind) {
         Ok(snapshot) => Ok(Some(snapshot)),
         Err(err) if err.is::<SnapshotPayload>() => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-fn read_tree_snapshot(db: &mut SessionDb, snap_id: i64) -> Result<DecodedSavedSnapshot> {
+pub(crate) fn read_tree_snapshot(
+    db: &mut SessionDb,
+    snap_id: i64,
+    kind: &str,
+) -> Result<DecodedSavedSnapshot> {
     let payload = SnapshotPayload(snap_id);
     let saved_row = db
         .load_snapshot_by_id(snap_id)?
@@ -1664,9 +1676,9 @@ fn read_tree_snapshot(db: &mut SessionDb, snap_id: i64) -> Result<DecodedSavedSn
             )
         })
         .context(payload)?;
-    if saved_row.kind != SNAPSHOT_KIND_SAVED {
+    if saved_row.kind != kind {
         return Err(anyhow::anyhow!(
-            "fork-tree snapshot snap_id={snap_id} has kind {:?}, expected {SNAPSHOT_KIND_SAVED:?}",
+            "fork-tree snapshot snap_id={snap_id} has kind {:?}, expected {kind:?}",
             saved_row.kind
         ))
         .context(payload);
@@ -1690,6 +1702,24 @@ fn read_tree_snapshot(db: &mut SessionDb, snap_id: i64) -> Result<DecodedSavedSn
     let mut node_records = Vec::with_capacity(manifest_parsed.nodes.len());
     for idx in 0..manifest_parsed.nodes.len() {
         node_records.push(db.load_node_trace(&stream_id, idx)?);
+    }
+    if kind == SNAPSHOT_KIND_STARTUP {
+        let digest = startup::digest(
+            &saved_row.payload,
+            kf_rows
+                .iter()
+                .map(|row| (row.cluster_ns, row.cluster_step, row.payload.as_slice())),
+            &net_events,
+            &node_records,
+        );
+        if saved_row.label.as_ref() != Some(&digest)
+            || keyframes.last().is_none_or(|frame| {
+                frame.cluster_step != saved_row.cluster_step
+                    || frame.cluster_ns != saved_row.cluster_ns
+            })
+        {
+            return Err(anyhow::anyhow!("damaged startup snapshot")).context(payload);
+        }
     }
     let raw = RawSavedSnapshot {
         manifest_json,
@@ -3950,7 +3980,7 @@ impl ClusterSession {
                 key,
                 fork_request: json.as_deref(),
             });
-            self.write_tree_branch(writer, label, &branch, cache)
+            self.write_tree_branch(writer, SNAPSHOT_KIND_SAVED, label, &branch, cache)
         })?;
         let manifest = self.manifest_with_inputs(&branch.source_inputs);
         Ok((id, Self::decode_branch(manifest, branch)))
@@ -3989,7 +4019,13 @@ impl ClusterSession {
         let ns = snap.branch.cluster_ns;
         let step = snap.branch.cluster_step;
         let id = self.snapshot_db()?.snapshot_transaction(|writer| {
-            self.write_tree_branch(writer, Some(&label), &snap.branch, cache)
+            self.write_tree_branch(
+                writer,
+                SNAPSHOT_KIND_SAVED,
+                Some(&label),
+                &snap.branch,
+                cache,
+            )
         })?;
         if !existing {
             self.snapshots.insert(label.clone(), snap);
@@ -4000,12 +4036,17 @@ impl ClusterSession {
     fn write_tree_branch(
         &self,
         writer: &mut crate::session_db::SnapshotWriter<'_>,
+        kind: &'static str,
         label: Option<&str>,
         branch: &SessionBranchState,
         cache: Option<crate::session_db::CacheEntry<'_>>,
     ) -> Result<i64> {
         let manifest = self.manifest_with_inputs(&branch.source_inputs);
-        let parent_snap_id = self.parent_snap_id;
+        let parent_snap_id = if kind == SNAPSHOT_KIND_STARTUP {
+            None
+        } else {
+            self.parent_snap_id
+        };
         let manifest_json = serde_json::to_string(&manifest)?;
         let state = SavedSessionState {
             manifest_json: Some(manifest_json),
@@ -4028,11 +4069,22 @@ impl ClusterSession {
             .iter()
             .map(|ckf| Ok((ckf.cluster_ns, ckf.cluster_step, encode_keyframe(ckf)?)))
             .collect::<Result<Vec<_>>>()?;
+        let digest = (kind == SNAPSHOT_KIND_STARTUP).then(|| {
+            startup::digest(
+                &state_bytes,
+                encoded
+                    .iter()
+                    .map(|(ns, step, bytes)| (*ns, *step, bytes.as_slice())),
+                &branch.net_events,
+                &branch.node_records,
+            )
+        });
         writer.write_fork_snapshot(
             ForkSnapshot {
+                kind,
                 cache,
                 parent_id: parent_snap_id,
-                label,
+                label: digest.as_deref().or(label),
                 ns: branch.cluster_ns,
                 step: branch.cluster_step,
                 payload: &state_bytes,
@@ -6220,6 +6272,80 @@ mod saved_snapshot_tests {
     }
 
     #[test]
+    fn startup_binds_the_session_switch_and_complete_frame_chain() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("falsim-cut-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = Home::at(tmp.clone())?.with_entry_point(Path::new("test.ts"))?;
+        let dir = home.entry_dir().unwrap();
+        let mut db = SessionDb::create(&cluster_db_path(dir), "fork_tree")?;
+        db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))?;
+        let state = test_encode_saved_session_state(1, "[]");
+        let mut frame = sample_snapshot(vec![sample_node_kf(None)])
+            .keyframes
+            .remove(0);
+        let first = (10, 1, encode_keyframe(&frame)?);
+        frame.cluster_ns = 20;
+        frame.cluster_step = 2;
+        frame.nodes[0].cluster_ns = 20;
+        frame.switch.in_flight.push(falsim_vmm::net::InFlightFrame {
+            deliver_at_ns: 24,
+            tx_at_ns: 18,
+            src: 0,
+            tx_seq: 1,
+            dst: 0,
+            dup: 0,
+            frame: vec![0; 42],
+        });
+        let last = (20, 2, encode_keyframe(&frame)?);
+        let frames = [first, last];
+        let digest = startup::digest(
+            &state,
+            frames
+                .iter()
+                .map(|(ns, step, bytes)| (*ns, *step, bytes.as_slice())),
+            &[],
+            &[vec![]],
+        );
+        let mut save = |chain: &[(u64, u64, Vec<u8>)]| {
+            db.snapshot_transaction(|writer| {
+                writer.write_fork_snapshot(
+                    ForkSnapshot {
+                        kind: SNAPSHOT_KIND_STARTUP,
+                        cache: None,
+                        parent_id: None,
+                        label: Some(&digest),
+                        ns: 20,
+                        step: 2,
+                        payload: &state,
+                    },
+                    chain,
+                    &[],
+                    &[vec![]],
+                )
+            })
+        };
+        let valid = save(&frames)?;
+        let missing_tail = save(&frames[..1])?;
+        let mut changed = frames.clone();
+        frame.switch.in_flight[0].frame[41] = 1;
+        changed[1].2 = encode_keyframe(&frame)?;
+        assert_eq!(changed[1].2.len(), frames[1].2.len());
+        let changed_packet = save(&changed)?;
+        assert!(decode_cached_kind(&mut db, valid, SNAPSHOT_KIND_STARTUP)?.is_some());
+        let mut session: SavedSessionState = crate::cluster::bincode_deserialize_exact(&state)?;
+        session.next_kf_ns = 1;
+        db.update_snapshot_payload(valid, &bincode::serialize(&session)?)?;
+        for id in [missing_tail, changed_packet, valid] {
+            assert!(decode_cached_kind(&mut db, id, SNAPSHOT_KIND_STARTUP)?.is_none());
+            assert!(read_tree_snapshot(&mut db, id, SNAPSHOT_KIND_STARTUP).is_err());
+        }
+        assert!(crate::cluster::scan_cluster_dir_assets(dir).is_err());
+        drop(db);
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+    #[test]
     fn stale_snapshot_cache_is_a_miss_but_explicit_reads_and_storage_errors_are_strict() {
         use crate::guest_control::{ForkRunOptions, try_run_fork_tree_from_cache};
         use crate::session_db::CacheEntry;
@@ -6242,6 +6368,7 @@ mod saved_snapshot_tests {
             db.snapshot_transaction(|writer| {
                 writer.write_fork_snapshot(
                     ForkSnapshot {
+                        kind: SNAPSHOT_KIND_SAVED,
                         cache: Some(CacheEntry {
                             key: "suite",
                             fork_request,
