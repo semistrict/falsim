@@ -404,7 +404,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 Put a test like this in `tests/bank.rs`. Both runners discover it as one
 ordinary Rust test. Listing, filtering and `#[ignore]` work before any VM
-starts. Each selected case gets its own `falsim serve` process,
+starts. Each local case gets its own `falsim serve` process,
 including on a nextest retry.
 
 ```rust
@@ -446,6 +446,87 @@ outside `PATH`. On Apple Silicon, build the same test target for
 `aarch64-unknown-linux-musl` with `cargo test --no-run` and set
 `FALSIM_TEST_BINARY` to the resulting static Linux test executable. The
 override selects one binary, so run just its test target.
+
+### Guided exploration of one Rust test
+
+Use `Suite::explore` on a case that should search for failures. Cargo or
+nextest runs the wrapper on the host. Falsim boots the test binary with
+the exact case filter in the guest and searches from boot. The runner
+reports one result for the whole search.
+
+```rust
+use falsim_test::{Explore, Suite, sdk};
+
+#[falsim_test::test(Suite::default().seed(42).max_workers(2)
+    .explore(Explore::new(100).time_budget_ms(30_000).buggify().minimize(20)))]
+fn deposits() {
+    let mut amounts = [20, 22];
+    if sdk::buggify!("reverse-deposits") {
+        amounts.reverse();
+        sdk::probe!("reversed");
+    }
+    assert_eq!(amounts.iter().sum::<u32>(), 42);
+}
+```
+
+Save this example in `tests/search.rs`. Choose either runner.
+
+```sh
+cargo test --test search deposits -- --exact --nocapture
+cargo nextest run --test search -E 'test(=deposits)' --success-output immediate
+```
+
+The search stops at the first failure, 100 branches or 30 seconds of
+search time. Minimization can take another 20 trials. The defaults are
+seed zero, one worker, a branch limit supplied to `Explore::new` and no
+wall budget. Use `Suite::timeout_ms` for the virtual time limit and
+`wall_timeout_ms` for the per-run wall timeout. For a service topology
+use `Suite::from_path`, with optional `Explore::nemesis()` and
+`jitter_us(...)`. Probes and guest coverage guide later branches.
+
+A failed search prints the case, seed, first failure and a report path.
+When the engine exports a reproducer, run the printed replay command
+in the same environment. Keep local binaries, libraries and guest images
+unchanged. A seed alone cannot describe a guided lineage. Each attempt
+uses a separate temporary directory. Successful attempts clean it up.
+A passing result requires at least one branch and a completion marker
+from the selected guest case in every branch. The driver reserves its
+`__falsim_test/` probe before running the body. Keep application probes
+outside that namespace. If recording fails after export, the runner
+keeps the reproducer and prints the original error.
+
+Use ordinary tests for explicit guest forks, branch lists, snapshot cache
+keys, fixed schedules and replay of every leaf. Guided tests reject
+incompatible suite options and enabled `FALSIM_VERIFY_REPLAY`. They also
+reject shared `corpus_out` paths. This adapter covers one search per case.
+Use the full exploration interfaces for sharding, disk fault tuning,
+warmup signals and HTML reports.
+
+#### Native Hotbed execution
+
+With a signed-in Hotbed CLI, select a project and run the same test.
+
+```sh
+HOTBED_PROJECT=my-project FALSIM_BACKEND=hotbed cargo test --test search deposits -- --exact
+```
+
+The wrapper uploads the Linux test executable and its shared libraries
+with `hotbed falsim rootfs sync`. It pins the immutable snapshot in the
+driver and runs `hotbed falsim explore` on bare metal of the host's
+architecture. Inline and JSON topologies need no local Falsim server.
+Compose conversion uses the local CLI. Keep the same project selected
+for `hotbed falsim replay-repro`. Hotbed retains snapshots and run
+artifacts. The wrapper prints the run ID on submission and requests
+cancellation if it loses contact. If the harness is killed, the worker
+timeout still applies. It defaults to the longer of one hour or the
+search budget plus ten minutes. Set `FALSIM_HOTBED_TIMEOUT=15m` to override
+it or use `hotbed falsim cancel <id>` to stop a run. The wrapper checks
+download sizes and JSON before printing replay instructions.
+
+Use whole seconds for both wall budgets. Services can use
+immutable `cladefs-snap://fsnap-...` roots. Host mounts, local disk images,
+build contexts, local OCI archives, Docker daemon references, packages and local corpora are
+unsupported. A remote error fails the test.
 
 ### Cluster tests and replay
 

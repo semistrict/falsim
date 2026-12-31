@@ -159,20 +159,7 @@ pub struct ResolvedOciImage {
 /// Prefixes whose suffix is a host filesystem path.
 pub const LOCAL_PATH_OCI_PREFIXES: &[&str] = &["oci-archive:", "docker-archive:", "oci-dir:"];
 
-/// All local (non-registry) OCI source prefixes.
-pub const LOCAL_OCI_PREFIXES: &[&str] = &[
-    "oci-archive:",
-    "docker-archive:",
-    "oci-dir:",
-    "docker-daemon:",
-];
-
-/// Returns true if `raw` begins with any local OCI source prefix
-/// (`oci-archive:`, `docker-archive:`, `oci-dir:`, or `docker-daemon:`).
-pub fn is_local_oci_ref(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    LOCAL_OCI_PREFIXES.iter().any(|p| trimmed.starts_with(p))
-}
+pub use falsim_trace::cluster::{LOCAL_OCI_PREFIXES, is_local_oci_ref};
 
 /// If `raw` is a local path-based OCI reference (`oci-archive:`,
 /// `docker-archive:`, or `oci-dir:`) with a relative path, rebases it against
