@@ -1,45 +1,22 @@
-@import "@fontsource-variable/manrope";
-@import "@fontsource-variable/dm-sans";
 @import "@fontsource/archivo-black/latin-400.css";
-@import "@fontsource/instrument-serif/latin-400-italic.css";
 
 * {
   box-sizing: border-box;
 }
 :root {
   --mono: "IBM Plex Mono", monospace;
+  --bg: #2339dd;
+  --ink: #fffcef;
+  --accent: #d5ff49;
+  --button: #1125ae;
 }
 body {
   margin: 0;
   color: var(--ink);
   background: var(--bg);
-  font: 500 17px/1.55 var(--body);
+  font: 500 17px/1.55 var(--mono);
   --line: color-mix(in srgb, currentColor 20%, transparent);
   --sub: color-mix(in srgb, currentColor 77%, transparent);
-}
-.stack {
-  --body: "Manrope Variable", sans-serif;
-  --bg: #f7f6f0;
-  --ink: #1a1b19;
-  --accent: #ff4e1a;
-  --button: #160e0b;
-  --radius: 4px;
-}
-.signal {
-  --body: "DM Sans Variable", sans-serif;
-  --bg: #080e10;
-  --ink: #f3f8f7;
-  --accent: #95ffd5;
-  --button: #061e17;
-  --radius: 40px;
-}
-.sprint {
-  --body: var(--mono);
-  --bg: #2339dd;
-  --ink: #fffcef;
-  --accent: #d5ff49;
-  --button: #1125ae;
-  --radius: 0px;
 }
 .wrap {
   width: min(87%, 1260px);
@@ -83,7 +60,9 @@ header {
   border-bottom: 1px solid var(--line);
 }
 .brand {
-  font: 800 28px/1 var(--body);
+  font:
+    400 28px/1 "Archivo Black",
+    sans-serif;
   letter-spacing: -0.04em;
   gap: 11px;
 }
@@ -117,7 +96,7 @@ footer .brand {
 .actions .start {
   color: var(--button);
   background: var(--accent);
-  border-radius: var(--radius);
+  box-shadow: 5px 5px 0 #081987;
   padding: 0 24px;
   gap: 22px;
   transition: transform 0.2s;
@@ -125,13 +104,6 @@ footer .brand {
 .actions .start:hover {
   text-decoration: none;
   transform: translateY(-3px);
-}
-.sprint .start {
-  box-shadow: 5px 5px 0 #081987;
-}
-.sprint .brand {
-  font-weight: 400;
-  font-family: "Archivo Black", sans-serif;
 }
 .label {
   font: 500 12px/1.4 var(--mono);

@@ -2,16 +2,28 @@
 import { repo } from "../links";
 const steps = [
   ["Check your host", "Use Linux with KVM or an Apple Silicon Mac. Run the diagnostic first to check the local virtualization setup.", "pnpm dlx falsim doctor"],
-  ["Record a run", "Start the services in your Compose file as a deterministic cluster. Falsim saves the execution for replay.", "pnpm dlx falsim run compose.yaml"],
-  ["Replay the cluster", "The @ selector picks your latest recording. Check the machine state at each replayed keyframe.", "pnpm dlx falsim replay @ --machine every"],
-  ["Fork the timeline", "For a run longer than 200 ms, branch at that point and try a different schedule. The original recording stays intact.", "pnpm dlx falsim fork @ --at-ms 200 --schedule 2"],
+  [
+    "Start a cluster",
+    "From the repository root, start the fragile RPC example. A client sends five requests to a server and expects an OK response each time.",
+    "pnpm dlx falsim run examples/fragile-rpc/compose.yaml",
+  ],
+  [
+    "Search for failures",
+    "Falsim tries different combinations of network partitions and node crashes. The first failing run is saved for inspection.",
+    "pnpm dlx falsim explore examples/fragile-rpc/compose.yaml --nemesis --branches 16 --record-failure",
+  ],
+  [
+    "Inspect the failure",
+    "If the search found a failure, check the network faults in the latest recording. Look for a partition between the client and server.",
+    "pnpm dlx falsim net @ --faults",
+  ],
 ];
 ---
 <section id="start">
   <div class="wrap">
     <div>
       <p class="label">Quick start</p>
-      <h2>Your first replay</h2>
+      <h2>Test a cluster</h2>
       <a href={repo + "#install"}>Installation guide ↗</a>
     </div>
     <div>
@@ -20,12 +32,14 @@ const steps = [
           <summary><span>0{i + 1}</span>{title}</summary>
           <p>{copy}</p>
           <div class="command">
-            <code>{command}</code>
+            <code>{command.split(/(--[a-z-]+)/g).map(part =>
+              part.startsWith("--") ? <span>{part}</span> : part
+            )}</code>
             <button aria-label={`Copy ${command}`} hidden>Copy</button>
           </div>
         </details>
       ))}
-      <a href={repo + "/blob/main/docs/tutorial-container.md"}>Follow the container tutorial ↗</a>
+      <a href={repo + "/tree/main/examples/fragile-rpc"}>View the RPC example ↗</a>
     </div>
   </div>
 </section>
@@ -46,11 +60,9 @@ const steps = [
   }
 </script>
 <style>
-  section { padding-block: clamp(56px, 6vw, 100px); border-block:1px solid var(--line); }
-  :global(.sprint) section { background: #fffcef; color:#1125ae; --line:#1125ae52; }
+  section { padding-block: clamp(56px, 6vw, 100px); border-block:1px solid var(--line); background: #fffcef; color:#1125ae; --line:#1125ae52; }
   .wrap { display:grid; grid-template-columns: 40% 1fr; gap:6%; }
-  h2 { font-size:clamp(40px,4.3vw,68px); letter-spacing:-.04em; line-height:1.07; margin: 18px 0 26px; }
-  :global(.sprint) h2 { font-weight:400; font-family: "Archivo Black", sans-serif; }
+  h2 { font-size:clamp(40px,4.3vw,68px); letter-spacing:-.04em; line-height:1.07; margin: 18px 0 26px; font-weight:400; font-family: "Archivo Black", sans-serif; }
   a { font-size: 15px; font-weight: 650; }
   details { border-bottom: 1px solid var(--line); padding: 22px 0; }
   details:first-child { padding-top:0; }
@@ -59,12 +71,13 @@ const steps = [
   summary::-webkit-details-marker { display:none; }
   summary::after { content:"+"; margin-left:auto; }
   [open] summary::after { content:"−"; }
-  span { font:500 13px var(--mono); }
+  summary span { font:500 13px var(--mono); }
   details p { margin: 14px 0 20px; color:var(--sub); font-size:16px; }
   .command { padding: 12px 16px; background: color-mix(in srgb,currentColor 6%,transparent); display:flex; align-items:center; justify-content:space-between; gap: 8px; }
   code,button { font:500 14px/1.5 var(--mono); }
   code { overflow-wrap:anywhere; }
-  button { font-size:12px; color:inherit; background:none; border:1px solid var(--line); border-radius:var(--radius); padding:7px 10px; cursor:pointer; }
+  code span { white-space:nowrap; }
+  button { font-size:12px; color:inherit; background:none; border:1px solid var(--line); padding:7px 10px; cursor:pointer; }
   button:hover { border-color:currentColor; }
   @media(max-width:800px) {
     .wrap { grid-template-columns: 1fr; gap:40px; }

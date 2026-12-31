@@ -1,12 +1,12 @@
 ---
-import Actions from "../components/Actions.astro";
+import Actions from "./Actions.astro";
 ---
 <section>
   <div class="wrap">
     <div class="copy">
-      <p class="label"><span aria-hidden="true">▶▶</span> Deterministic simulation</p>
-      <h1>Falsim</h1>
-      <p class="intro">Give your Linux cluster a rewind button. Catch a flaky test, replay the exact run and fork a new timeline.</p>
+      <p class="label"><span aria-hidden="true">▶▶</span> Deterministic cluster simulation</p>
+      <h1>falsim</h1>
+      <p class="intro">Find bugs in distributed systems. Run real Linux services together, delay packets and crash nodes in the middle of a write.</p>
       <Actions />
     </div>
     <svg viewBox="0 0 560 445" role="img" aria-label="A leaping pixel rabbit with two echoes of its earlier positions">
@@ -54,6 +54,7 @@ import Actions from "../components/Actions.astro";
   .wrap { display:grid; grid-template-columns: 49% 51%; align-items:center; padding:clamp(64px,7vw,106px) 0 0; }
   .copy { position:relative; z-index:1; }
   .label { color:var(--accent); }
+  @media(max-width:375px) { .label { font-size:10px; } }
   .label span { letter-spacing:-.14em; margin-right:6px; }
   h1 { font: 400 clamp(72px,11.6vw,167px)/1.06 "Archivo Black",sans-serif; letter-spacing:-.06em; margin: 12px 0 24px -.05em; text-shadow: 0 .06em #0b1e95; }
   .intro { font-size:clamp(16px,1.37vw,21px); max-width:480px; margin-bottom:36px; width:90%; letter-spacing:-.025em; }

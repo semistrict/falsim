@@ -1,42 +1,26 @@
 ---
 import "@fontsource/ibm-plex-mono/latin-500.css";
 import "../style.css";
-import Stack from "../designs/Stack.astro";
-import Signal from "../designs/Signal.astro";
-import Sprint from "../designs/Sprint.astro";
+import Hero from "../components/Hero.astro";
 import Resources from "../components/Resources.astro";
 import Guide from "../components/Guide.astro";
 import Mark from "../components/Mark.astro";
 import icon from "../../../assets/icon.svg?url";
 import { repo } from "../links";
-
-export function getStaticPaths() {
-  const designs = ["stack", "signal", "sprint"];
-  const selected = process.env.FALSIM_SITE_DESIGN ?? "stack";
-  if (!designs.includes(selected)) throw new Error(`Unknown design: ${selected}`);
-  const options = import.meta.env.DEV || import.meta.env.MODE === "options";
-  return (options ? designs : [selected]).map((name) => ({
-    params: { design: name === selected ? undefined : name },
-    props: { name },
-  }));
-}
-
-const { name } = Astro.props;
-const Hero = { stack: Stack, signal: Signal, sprint: Sprint }[name];
 ---
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Falsim | Deterministic simulation testing</title>
-    <meta name="description" content="Run real Linux workloads in deterministic virtual machines. Reproduce failures, replay a cluster and explore other schedules from a checkpoint." />
+    <title>falsim | Deterministic cluster simulation</title>
+    <meta name="description" content="Find bugs in distributed systems with deterministic cluster simulation. Test real Linux services under network partitions, clock drift and node crashes." />
     <link rel="icon" href={icon} />
     <link rel="canonical" href={Astro.site} />
   </head>
-  <body id="top" class={name}>
+  <body id="top">
     <header class="wrap">
-      <a class="brand" href="#top"><Mark />Falsim</a>
+      <a class="brand" href="#top"><Mark />falsim</a>
       <nav>
         <a href={repo + "/tree/main/examples"} class="examples">Examples</a>
         <a href={repo + "/blob/main/docs/index.md"}>Docs</a>
@@ -54,7 +38,7 @@ const Hero = { stack: Stack, signal: Signal, sprint: Sprint }[name];
       <Resources />
     </main>
     <footer class="wrap">
-      <a class="brand" href="#top"><Mark />Falsim</a>
+      <a class="brand" href="#top"><Mark />falsim</a>
       <a href={repo + "/blob/main/LICENSE"}>License</a>
       <a href={repo + "/releases"}>Releases ↗</a>
     </footer>
