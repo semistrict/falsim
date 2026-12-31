@@ -11086,27 +11086,43 @@ mod keyframe_file_tests {
         let dir = std::env::temp_dir().join(format!("falsim-oci-repro-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let home = Home::at(dir.join("home")).unwrap();
-        let guest = Guest {
-            kernel: dir.join("kernel"),
-            initrd: dir.join("initrd"),
-            kernel_debug: None,
-        };
         let root = dir.join("old.erofs");
         let top = dir.join("top.erofs");
-        for path in [&guest.kernel, &guest.initrd, &root, &top] {
+        // Replay uses the recorded CPU settings. Preparing a new cluster
+        // would probe the host's KVM device just to choose those settings.
+        let mut manifest = crate::cluster_session::test_cluster_manifest(&["app"]);
+        let node = &mut manifest.nodes[0];
+        node.oci_digest = Some("source".into());
+        node.spec.kernel = dir.join("kernel");
+        node.spec.initrd = dir.join("initrd");
+        for path in [&node.spec.kernel, &node.spec.initrd, &root, &top] {
             fs::write(path, path.as_os_str().as_encoded_bytes()).unwrap();
         }
-        let spec = serde_json::from_value(serde_json::json!({
-            "name": "repro",
-            "nodes": [{"name":"app", "root":root, "command":["/bin/app"]}]
-        })).unwrap();
-        let old = PreparedClusterTemplate::prepare(
-            &home, &guest, &spec, &dir, "{}", &ClusterRunOptions::default(),
-        ).unwrap();
+        node.spec.job.root = Root::Image;
+        node.spec.image = Some(root.clone());
+        node.spec.image_hash = Some(crate::image::hash_file(&root).unwrap());
+        let cluster_config = config_from_manifest(&home, &manifest).unwrap();
+        manifest.id = compute_cluster_id(
+            &manifest.nodes,
+            &manifest.network_json,
+            cluster_config.stop_when,
+            cluster_config.max_virtual_ns,
+            cluster_config.slice_ns,
+        );
+        let old = PreparedClusterTemplate {
+            base: PreparedCluster {
+                id: manifest.id.clone(),
+                manifest,
+                cluster_config,
+            },
+            base_latency_ns: 0,
+            base_jitter_ns: 0,
+            spec_nemesis: None,
+            default_nemesis: NemesisConfig::default(),
+        };
         let pinned = crate::explore::ReproducerNodeInput::from_manifest(old.base_manifest());
         let mut layered = old.clone();
         let node = &mut layered.base.manifest.nodes[0];
-        node.oci_digest = Some("source".into());
         node.spec.image = Some(top.clone());
         node.spec.image_hash = Some(crate::image::hash_file(&top).unwrap());
         node.spec.layers.push(falsim_trace::manifest::Layer {
