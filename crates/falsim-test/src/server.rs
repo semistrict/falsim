@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use prost::Message;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -23,6 +23,7 @@ use super::proto::{
 pub(super) struct Server {
     #[cfg(test)]
     socket: std::path::PathBuf,
+    stdin: ChildStdin,
     shutdown: oneshot::Sender<()>,
     exit: JoinHandle<Result<()>>,
     client: Grpc<Channel>,
@@ -58,13 +59,12 @@ impl Server {
             .spawn()
             .with_context(|| format!("starting {bin:?} cluster serve"))?;
         let stdout = child.stdout.take().context("missing server stdout")?;
-        // A cancelled startup or RPC drops the sender. Give the server EOF
-        // so it can unlink its private socket before resorting to a kill.
-        // If the entire runtime exits, dropping the pipe still delivers EOF.
+        // Keep the pipe in the startup future and then Server. Cancellation
+        // delivers EOF even if the runtime stops polling the supervisor.
+        let stdin = child.stdin.take().context("missing server stdin")?;
         let (shutdown, cancelled) = oneshot::channel();
         let exit = tokio::spawn(async move {
             let _ = cancelled.await;
-            drop(child.stdin.take());
             let Ok(status) = timeout(Duration::from_secs(5), child.wait()).await else {
                 child.kill().await?;
                 anyhow::bail!("timed out stopping falsim cluster serve");
@@ -96,6 +96,7 @@ impl Server {
                 .as_str()
                 .context("missing Unix socket")?
                 .into(),
+            stdin,
             shutdown,
             exit,
             client,
@@ -111,6 +112,7 @@ impl Server {
             self.call::<_, ShutdownResponse>("Shutdown", ShutdownRequest {}),
         )
         .await;
+        drop(self.stdin);
         drop(self.shutdown);
         self.exit.await?
     }
@@ -218,6 +220,25 @@ mod tests {
         })
         .await?;
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Falsim CLI and guest images"]
+    fn cancellation_delivers_eof_while_the_runtime_is_idle() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (path, exit) = runtime.block_on(async {
+            let server = Server::start(std::path::Path::new(".")).await?;
+            assert!(server.socket.exists());
+            Ok::<_, anyhow::Error>((server.socket, server.exit))
+        })?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while path.parent().unwrap().exists() {
+            ensure!(std::time::Instant::now() < deadline, "server did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runtime.block_on(exit)?
     }
 
     #[test]
