@@ -1004,7 +1004,7 @@ jobs:
           test -x "$FALSIM_BIN"
           args=()
           if [ "$KVM_AVAILABLE" = false ]; then
-            # The prune test supplies dummy guest files, but falsim serve
+            # The prune test supplies dummy guest files, but cluster serve
             # still opens /dev/kvm before accepting any RPCs.
             args+=(-k 'not test_prune_and_remove_unreadable_end_to_end')
           fi
