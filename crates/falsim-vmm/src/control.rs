@@ -207,10 +207,6 @@ pub(crate) struct ControlPlane {
     buggify_fire_ppm: u32,
     host_bridge: bool,
     state: ControlPlaneState,
-    /// Ephemeral duplicate-ACK tracker `(last_ack, dup_count)` per active TCP
-    /// sender, kept outside `ControlPlaneState` so keyframe `PartialEq` checks
-    /// stay bit-for-bit identical across snapshot/fork replay.
-    tx_ack_track: BTreeMap<ControlConnKey, (u32, u8)>,
 }
 
 impl ControlPlane {
@@ -231,7 +227,6 @@ impl ControlPlane {
                 buggify_enabled,
                 ..ControlPlaneState::default()
             },
-            tx_ack_track: BTreeMap::new(),
         }
     }
 
@@ -249,7 +244,6 @@ impl ControlPlane {
             buggify_fire_ppm: DEFAULT_LEGACY_BUGGIFY_FIRE_PPM,
             host_bridge: false,
             state,
-            tx_ack_track: BTreeMap::new(),
         }
     }
 
@@ -502,7 +496,6 @@ impl ControlPlane {
                 conn.tx_offset = 0;
                 conn.state = ControlConnState::Sending { fin_sent: false };
                 self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
-                self.tx_ack_track.remove(&key);
                 let credit = conn.guest_wnd as usize;
                 flush_tx_segments_with_credit(
                     ctrl_ip,
@@ -608,7 +601,6 @@ impl ControlPlane {
 
         if (flags & TCP_RST) != 0 {
             self.state.conns.remove(&key);
-            self.tx_ack_track.remove(&key);
             return;
         }
 
@@ -683,7 +675,6 @@ impl ControlPlane {
                                 );
                                 conn.tx_offset = 0;
                                 conn.state = ControlConnState::Sending { fin_sent: false };
-                                self.tx_ack_track.remove(&key);
                                 let credit = conn.guest_wnd as usize;
                                 let mut frames = Vec::new();
                                 flush_tx_segments_with_credit(
@@ -747,7 +738,6 @@ impl ControlPlane {
                             );
                             conn.tx_offset = 0;
                             conn.state = ControlConnState::Sending { fin_sent: false };
-                            self.tx_ack_track.remove(&key);
                             let credit = conn.guest_wnd as usize;
                             let mut frames = Vec::new();
                             flush_tx_segments_with_credit(
@@ -770,7 +760,6 @@ impl ControlPlane {
                             );
                             conn.tx_offset = 0;
                             conn.state = ControlConnState::Sending { fin_sent: false };
-                            self.tx_ack_track.remove(&key);
                             let credit = conn.guest_wnd as usize;
                             let mut frames = Vec::new();
                             flush_tx_segments_with_credit(
@@ -838,53 +827,29 @@ impl ControlPlane {
                 }
             }
             ControlConnState::Sending { fin_sent } => {
-                if (flags & TCP_ACK) != 0 {
-                    let tx_base_seq = conn
-                        .ctrl_seq
-                        .wrapping_sub(conn.tx_offset as u32 + u32::from(fin_sent));
+                // Virtual coordinator frames bypass link drop/jitter in NetSwitch,
+                // and every segment strictly stays within the guest's advertised
+                // receive window (`credit = guest_wnd - in_flight`), so all sender
+                // state lives in `ControlConn` and survives snapshot/fork restores
+                // bit-for-bit with zero out-of-band tracker state.
+                if !fin_sent && conn.tx_offset < conn.tx_buf.len() && (flags & TCP_ACK) != 0 {
+                    let tx_base_seq = conn.ctrl_seq.wrapping_sub(conn.tx_offset as u32);
                     let acked_rel = ack.wrapping_sub(tx_base_seq) as usize;
-                    let max_valid_ack = conn.tx_offset.saturating_add(usize::from(fin_sent));
-                    if acked_rel <= max_valid_ack {
-                        let acked_bytes = acked_rel.min(conn.tx_offset);
-                        let mut in_flight = conn.tx_offset.saturating_sub(acked_bytes);
-                        if in_flight > 0 && conn.guest_wnd > 0 {
-                            let entry = self.tx_ack_track.entry(key).or_insert((ack, 0));
-                            if entry.0 == ack {
-                                entry.1 = entry.1.saturating_add(1);
-                                if entry.1 >= 2 {
-                                    // Fast retransmit from the guest's cumulative ACK.
-                                    conn.tx_offset = acked_bytes;
-                                    conn.ctrl_seq =
-                                        tx_base_seq.wrapping_add(acked_bytes as u32);
-                                    conn.state = ControlConnState::Sending { fin_sent: false };
-                                    in_flight = 0;
-                                    entry.1 = 0;
-                                }
-                            } else {
-                                *entry = (ack, 0);
-                            }
-                        } else {
-                            self.tx_ack_track.insert(key, (ack, 0));
-                        }
-                        let still_unsent = matches!(
-                            conn.state,
-                            ControlConnState::Sending { fin_sent: false }
-                        ) && conn.tx_offset < conn.tx_buf.len();
-                        if still_unsent {
-                            let credit = (conn.guest_wnd as usize).saturating_sub(in_flight);
-                            if credit > 0 {
-                                let mut frames = Vec::new();
-                                flush_tx_segments_with_credit(
-                                    ctrl_ip,
-                                    key,
-                                    &mut conn,
-                                    credit,
-                                    &mut self.state.next_ip_id,
-                                    &mut frames,
-                                );
-                                for f in frames {
-                                    out.frames.push((now_ns, src_node, f));
-                                }
+                    if acked_rel <= conn.tx_offset {
+                        let in_flight = conn.tx_offset.saturating_sub(acked_rel);
+                        let credit = (conn.guest_wnd as usize).saturating_sub(in_flight);
+                        if credit > 0 {
+                            let mut frames = Vec::new();
+                            flush_tx_segments_with_credit(
+                                ctrl_ip,
+                                key,
+                                &mut conn,
+                                credit,
+                                &mut self.state.next_ip_id,
+                                &mut frames,
+                            );
+                            for f in frames {
+                                out.frames.push((now_ns, src_node, f));
                             }
                         }
                     }
@@ -914,9 +879,7 @@ impl ControlPlane {
             }
         }
 
-        if remove_conn {
-            self.tx_ack_track.remove(&key);
-        } else {
+        if !remove_conn {
             self.state.conns.insert(key, conn);
         }
     }
@@ -1084,7 +1047,6 @@ impl ControlPlane {
                 conn.tx_buf = resp;
                 conn.tx_offset = 0;
                 conn.state = ControlConnState::Sending { fin_sent: false };
-                self.tx_ack_track.remove(&key);
                 let credit = conn.guest_wnd as usize;
                 let mut frames = Vec::new();
                 flush_tx_segments_with_credit(
@@ -2137,34 +2099,41 @@ pub(crate) mod tests {
             "zero window must not emit data segments"
         );
 
-        // Simulate a dropped second segment: send 3 identical ACKs for `first_seg_len`
-        // with open window and verify the sender retransmits from `first_seg_len`.
-        let mut saw_retransmit = false;
-        for step in 0..3u64 {
-            let out = cp.on_frame(
-                50 + step,
-                0,
-                &guest_tcp_win(
-                    guest_mac,
-                    guest_ip,
-                    ctrl_ip,
-                    port,
-                    guest_next_seq,
-                    base_seq.wrapping_add(first_seg_len),
-                    TCP_ACK,
-                    3000,
-                    &[],
-                ),
-            );
-            for (_, _, frame) in &out.frames {
-                let (payload, _, seq) = tcp_payload_from_frame(frame);
-                if seq.wrapping_sub(base_seq) == first_seg_len && !payload.is_empty() {
-                    saw_retransmit = true;
-                }
+        // Mid-transfer snapshot/restore must emit bit-for-bit identical frames
+        // when fed the same subsequent ACK sequence.
+        let snap = cp.snapshot();
+        let mut restored = ControlPlane::restore(
+            Some(ctrl_ip),
+            vec![ControlNodeMeta {
+                name: "n1".into(),
+                ip: "10.0.0.1".into(),
+                zone: None,
+                rack: None,
+                dc: None,
+            }],
+            7,
+            snap,
+        );
+        let probe_ack = guest_tcp_win(
+            guest_mac,
+            guest_ip,
+            ctrl_ip,
+            port,
+            guest_next_seq,
+            base_seq.wrapping_add(first_seg_len),
+            TCP_ACK,
+            3000,
+            &[],
+        );
+        let orig_next = cp.on_frame(50, 0, &probe_ack);
+        let restored_next = restored.on_frame(50, 0, &probe_ack);
+        assert_eq!(orig_next.frames, restored_next.frames);
+        for (_, _, frame) in &orig_next.frames {
+            let (payload, _, seq) = tcp_payload_from_frame(frame);
+            if !payload.is_empty() {
                 received.insert(seq.wrapping_sub(base_seq), payload.to_vec());
             }
         }
-        assert!(saw_retransmit, "duplicate ACKs must trigger fast retransmit");
 
         // Drain the rest of the 64 KiB stream with 4096-byte windows until FIN.
         let mut cum_acked = first_seg_len;

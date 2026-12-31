@@ -73,42 +73,48 @@ pub(crate) fn guest_disk_stats_json(stats: Option<falsim_vmm::disk::DiskStats>) 
     }
 }
 
+const SYNTHETIC_MARK_SEQ_BASE: u64 = 1u64 << 62;
+
 /// Canonical `/sim/signals` serialization shared between `WarmCluster` and
 /// `ClusterSession` so cursor semantics (`cursor > since_seq`) and JSON shape
 /// (including `conn_id`) stay identical across warm runs and failure recording.
 ///
-/// Uses a single 1-based monotonic arrival cursor across both HTTP `/signal/*`
-/// events and synthetic Antithesis marks so polling with the last returned
-/// `seq` advances cleanly across both sources and stays within JS safe integers
-/// while preserving `ControlSignal.seq` on disk.
+/// Advances a single monotonic JS-safe high-water cursor across both HTTP
+/// `/signal/*` events and synthetic Antithesis marks: ordinary HTTP signals
+/// keep their `POST /signal/<name>` acknowledgment `seq` whenever it exceeds
+/// the current cursor (so passing `POST /signal` ack `seq` directly to
+/// `since_seq` never drops later signals), while synthetic marks increment the
+/// cursor monotonically without jumping to `2^62`.
 pub(crate) fn format_signals_json(
     signals: &[ControlSignal],
     node_names: &[String],
     since_seq: u64,
 ) -> Value {
-    let list: Vec<Value> = signals
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, s)| {
-            let cursor = (idx as u64).saturating_add(1);
-            if cursor <= since_seq {
-                return None;
-            }
-            let node = node_names
-                .get(s.node)
-                .cloned()
-                .unwrap_or_else(|| format!("node-{}", s.node));
-            Some(json!({
-                "seq": cursor,
-                "ns": s.ns,
-                "node": node,
-                "name": s.name,
-                "payload": s.payload,
-                "barrier": s.barrier,
-                "conn_id": s.conn_id,
-            }))
-        })
-        .collect();
+    let mut cursor = 0u64;
+    let mut list = Vec::new();
+    for s in signals {
+        cursor = if s.seq < SYNTHETIC_MARK_SEQ_BASE && s.seq > cursor {
+            s.seq
+        } else {
+            cursor.saturating_add(1)
+        };
+        if cursor <= since_seq {
+            continue;
+        }
+        let node = node_names
+            .get(s.node)
+            .cloned()
+            .unwrap_or_else(|| format!("node-{}", s.node));
+        list.push(json!({
+            "seq": cursor,
+            "ns": s.ns,
+            "node": node,
+            "name": s.name,
+            "payload": s.payload,
+            "barrier": s.barrier,
+            "conn_id": s.conn_id,
+        }));
+    }
     json!({ "ok": true, "signals": list })
 }
 
@@ -1484,6 +1490,9 @@ pub struct ForkRunOptions {
     /// post-execution checks (such as `falsim test --verify-replay`) set this
     /// to `false` and call [`publish_fork_tree_result_file`] once verified.
     pub publish_result_file: bool,
+    /// When `true`, forces on-disk recording even if
+    /// `FALSIM_SKIP_RECORD_IF_PASSED` is set in the environment.
+    pub force_record: bool,
 }
 
 impl Default for ForkRunOptions {
@@ -1498,6 +1507,7 @@ impl Default for ForkRunOptions {
             keyframes: Keyframes::Take,
             echo: false,
             publish_result_file: true,
+            force_record: false,
         }
     }
 }
@@ -1730,10 +1740,11 @@ pub fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
         )
     } else if let Some(run) = report.root_run.as_ref() {
         let outcome = run.manifest.outcome.as_ref();
+        let was_recorded = run.manifest.trace_hash.is_some();
         (
             run.manifest.id.as_str(),
             outcome.map_or(0, |o| o.cluster_ns),
-            true,
+            was_recorded,
             outcome.map_or(0, |o| o.tx_frames),
             outcome.map_or(0, |o| o.dropped_frames),
         )
@@ -1741,7 +1752,7 @@ pub fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
         (
             report.root_cluster_id.as_deref().unwrap_or(""),
             0,
-            report.root_cluster_id.is_some(),
+            false,
             0,
             0,
         )
@@ -2000,6 +2011,9 @@ pub fn run_fork_tree_in_place(
                 let reports = session.guest_reports().to_vec();
                 if !opts.publish_result_file {
                     session.set_suppress_result_file(true);
+                }
+                if opts.force_record {
+                    session.set_force_record(true);
                 }
                 let run = session.finish(verdict_override, extra_reason)?;
                 (run, reports)
@@ -2425,7 +2439,9 @@ fn persist_fork_snapshot(
         .and_then(|s| s.to_str())
         .context("invalid entry directory")?
         .to_owned();
-    let request = if depth == 0 && opts.cache_key.is_some() {
+    let allow_cache =
+        depth == 0 && opts.cache_key.is_some() && !session.guest_inspected_mounted_sources();
+    let request = if allow_cache {
         Some(serde_json::to_string(&CachedForkMeta {
             node: node_name.to_owned(),
             barrier_name: barrier_name.to_owned(),
@@ -2439,7 +2455,11 @@ fn persist_fork_snapshot(
     };
     let cache = request
         .as_deref()
-        .zip(opts.cache_key.as_deref())
+        .zip(if allow_cache {
+            opts.cache_key.as_deref()
+        } else {
+            None
+        })
         .map(|(request, key)| crate::session_db::CacheEntry {
             key,
             fork_request: Some(request),
@@ -2631,6 +2651,9 @@ fn run_single_fork_branch(
                     .unwrap_or(&[])
                     .to_vec();
                 let driver_logs = collect_driver_tail_logs(&session, 40);
+                if opts.force_record {
+                    session.set_force_record(true);
+                }
                 let finish_res = session.finish(verdict_override, extra_reason.clone());
                 let (cluster_id, final_verdict, err, recorded, tx_frames, dropped_frames) =
                     match finish_res {
@@ -2661,7 +2684,7 @@ fn run_single_fork_branch(
                                     "failed".into()
                                 },
                                 reason,
-                                run.dir.exists(),
+                                session.was_recorded(),
                                 tx,
                                 drop_f,
                             )
@@ -3285,5 +3308,38 @@ mod tests {
         assert_eq!(arr2.len(), 1);
         assert_eq!(arr2[0]["seq"], json!(2));
         assert_eq!(arr2[0]["name"], json!("http-ready"));
+
+        // After an internal /sim/status call consumes ControlPlane seq=1,
+        // POST /signal/A acknowledges seq=2 and POST /signal/B acknowledges seq=3;
+        // polling /sim/signals with since_seq=2 must return B without dropping it.
+        let post_control_signals = vec![
+            ControlSignal {
+                seq: 2,
+                ns: 300,
+                node: 0,
+                name: "A".into(),
+                payload: String::new(),
+                barrier: false,
+                conn_id: None,
+            },
+            ControlSignal {
+                seq: 3,
+                ns: 400,
+                node: 0,
+                name: "B".into(),
+                payload: String::new(),
+                barrier: false,
+                conn_id: None,
+            },
+        ];
+        let all_post = format_signals_json(&post_control_signals, &node_names, 0);
+        let post_arr = all_post["signals"].as_array().expect("signals array");
+        assert_eq!(post_arr[0]["seq"], json!(2));
+        assert_eq!(post_arr[1]["seq"], json!(3));
+        let since_a = format_signals_json(&post_control_signals, &node_names, 2);
+        let since_a_arr = since_a["signals"].as_array().expect("signals array");
+        assert_eq!(since_a_arr.len(), 1);
+        assert_eq!(since_a_arr[0]["name"], json!("B"));
+        assert_eq!(since_a_arr[0]["seq"], json!(3));
     }
 }

@@ -2475,6 +2475,7 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         keyframes,
         echo,
         publish_result_file: true,
+        force_record: false,
     };
 
     let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
@@ -2778,16 +2779,70 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let verify_mode = args.verify_replay;
+    let env_bool = |name: &str| -> Option<bool> {
+        match std::env::var(name).ok()?.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    };
+    let env_u64 = |name: &str| -> Result<Option<u64>> {
+        match std::env::var(name) {
+            Ok(v) if !v.trim().is_empty() => Ok(Some(
+                v.trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid {name}={v:?}"))?,
+            )),
+            _ => Ok(None),
+        }
+    };
     let keyframes = if args.no_keyframes {
         if matches!(verify_mode, Some(MachineArg::Every | MachineArg::Last)) {
             bail!("--no-keyframes cannot be combined with --verify-replay every/last");
         }
         Keyframes::Skip
+    } else if matches!(verify_mode, Some(MachineArg::Every | MachineArg::Last)) {
+        Keyframes::Take
+    } else if env_bool("FALSIM_KEYFRAMES") == Some(false) {
+        Keyframes::Skip
     } else {
         Keyframes::Take
     };
     let echo = !args.quiet && !args.json;
-    let opts = build_options(home, &guest, &args.common, keyframes, echo)?;
+    let mut common = args.common;
+    if common.seed == 0
+        && let Some(seed) = env_u64("FALSIM_SEED")?
+    {
+        common.seed = seed;
+    }
+    if common.schedule == 0
+        && let Some(schedule) = env_u64("FALSIM_SCHEDULE")?
+    {
+        common.schedule = schedule;
+    }
+    if !common.nemesis && env_bool("FALSIM_NEMESIS") == Some(true) {
+        common.nemesis = true;
+    }
+    if !common.buggify && env_bool("FALSIM_BUGGIFY") == Some(true) {
+        common.buggify = true;
+    }
+    if common.clock.is_none()
+        && let Ok(raw) = std::env::var("FALSIM_CLOCK")
+    {
+        common.clock = match raw.trim().to_ascii_lowercase().as_str() {
+            "exits" => Some(ClockArg::Exits),
+            "branches" => Some(ClockArg::Branches),
+            "" => None,
+            other => bail!("invalid FALSIM_CLOCK={other:?}"),
+        };
+    }
+    let mut opts = build_options(home, &guest, &common, keyframes, echo)?;
+    if let Some(from_ms) = env_u64("FALSIM_FAULT_FROM_MS")? {
+        opts.fault_window_from_ns = from_ms.saturating_mul(1_000_000);
+    }
+    if let Some(until_ms) = env_u64("FALSIM_FAULT_UNTIL_MS")? {
+        opts.fault_window_until_ns = until_ms.saturating_mul(1_000_000);
+    }
 
     let branches_override = if args.branches.is_empty() {
         None
@@ -2812,11 +2867,12 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
     )?;
 
     let cache_key = if args.cache || args.cache_key.is_some() {
-        Some(falsim_core::cluster::test_cache_identity(
+        falsim_core::cluster::test_cache_identity(
+            &spec_file,
             &prepared,
             keyframes,
             args.cache_key.as_deref(),
-        ))
+        )
     } else {
         None
     };
@@ -2831,6 +2887,7 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
         keyframes,
         echo,
         publish_result_file: false,
+        force_record: verify_mode.is_some(),
     };
 
     let mut report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(

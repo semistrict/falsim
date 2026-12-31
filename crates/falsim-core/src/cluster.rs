@@ -3450,11 +3450,27 @@ pub(crate) fn compute_cluster_id(
 /// disk image, options, network/fault config, and keyframes) while normalizing
 /// VirtioFS `sources.root` so `sources_match` can validate only demanded pre-fork
 /// files on cache lookup without prematurely invalidating un-read mounts.
+///
+/// Returns `None` (bypassing automatic cache reuse fail-closed) when any node
+/// uses an unpinned block device or NBD/URI root without an explicit `root_hash`.
 pub fn test_cache_identity(
+    spec_file: &ClusterSpecFile,
     prepared: &PreparedCluster,
     keyframes: Keyframes,
     salt: Option<&str>,
-) -> String {
+) -> Option<String> {
+    for (node_spec, node_manifest) in spec_file.nodes.iter().zip(&prepared.manifest.nodes) {
+        let unpinned_remote_or_blk = node_spec.root_hash.is_none()
+            && (node_manifest.root_blk
+                || node_manifest
+                    .spec
+                    .image_hash
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("uri:") || h.starts_with("blk:")));
+        if unpinned_remote_or_blk {
+            return None;
+        }
+    }
     let mut nodes = prepared.manifest.nodes.clone();
     for n in &mut nodes {
         n.source_inputs = None;
@@ -3496,7 +3512,7 @@ pub fn test_cache_identity(
     } else {
         prepared.manifest.name.as_str()
     };
-    format!("{slug}-{}", &digest[..16])
+    Some(format!("{slug}-{}", &digest[..16]))
 }
 
 /// Verifies that a node's base `disk_image` still matches its recorded BLAKE3
@@ -7271,120 +7287,126 @@ impl ClusterRun {
         buggify_enabled: bool,
         parallel: bool,
         wall_timeout: Option<Duration>,
+        skip_in_memory_probe: bool,
     ) -> Result<ClusterEvalResult> {
-        let mut cfg = template.materialize_config(
-            seed,
-            schedule,
-            fault_window.clone(),
-            nemesis_enabled,
-            buggify_enabled,
-            parallel,
-        );
-        crate::cluster_session::branch_sources(&mut cfg)?;
-        let started = Instant::now();
-        let deadline = wall_timeout.map(|d| started + d);
-        let stop_when = cfg.stop_when;
-        let node_meta: Vec<(String, NodeRole)> = cfg
-            .nodes
-            .iter()
-            .map(|n| (n.name.clone(), n.role))
-            .collect();
-
-        let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
-        let mut observer = InMemoryJudgeObserver::new(node_meta.len());
-        let mut needs_full_session = false;
-        let outcome = loop {
-            let mut out = cluster.run(&mut observer, None, deadline)?;
-            if observer.has_pending_guest_rpc() {
-                needs_full_session = true;
-                break out;
-            }
-            if out.stop != ClusterStop::Paused {
-                break out;
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                out.stop = ClusterStop::TimedOut;
-                break out;
-            }
-        };
-        drop(cluster);
-
-        if needs_full_session {
-            let prepared = template.materialize(
+        let mut needs_full_session = skip_in_memory_probe;
+        if !needs_full_session {
+            let mut cfg = template.materialize_config(
                 seed,
                 schedule,
-                fault_window,
+                fault_window.clone(),
                 nemesis_enabled,
                 buggify_enabled,
                 parallel,
-            )?;
-            let mut session = crate::cluster_session::ClusterSession::start_prepared(
-                home.clone(),
-                prepared,
-                Keyframes::Skip,
-                false,
-            )?;
-            session.set_suppress_result_file(true);
-            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            let adv = session.advance(None, None, remaining)?;
-            let mut captured: Option<(bool, ClusterStop, Vec<String>)> = None;
-            let _ = session.finish_if(None, None, |verdict, stop| {
-                let mut reasons = match verdict {
-                    ClusterVerdict::Passed => Vec::new(),
-                    ClusterVerdict::Failed { reasons } => reasons.clone(),
-                    ClusterVerdict::Unfinished => vec!["cluster unfinished".into()],
-                };
-                if stop == ClusterStop::Paused {
-                    reasons.push("cluster paused unexpectedly before completion".into());
-                }
-                captured = Some((reasons.is_empty(), stop, reasons));
-                false
-            })?;
-            let (passed, stop, failure_reasons) = captured.unwrap_or((
-                false,
-                session.last_stop(),
-                vec!["missing session verdict".into()],
-            ));
-            return Ok(ClusterEvalResult {
-                passed,
-                stop,
-                cluster_ns: adv.cluster_ns,
-                cluster_step: adv.cluster_step,
-                wall_ms: started.elapsed().as_millis() as u64,
-                failure_reasons,
-            });
-        }
-
-        let wall_ms = started.elapsed().as_millis() as u64;
-        let mut failure_reasons = Vec::new();
-        for (idx, (name, role)) in node_meta.iter().enumerate() {
-            let no = &outcome.nodes[idx];
-            let assertions = std::mem::take(&mut observer.failed_assertions[idx]);
-            let node_verdict = judge_cluster_node_with_assertions(
-                *role,
-                stop_when,
-                outcome.stop,
-                observer.statuses[idx],
-                no.crashed,
-                assertions,
             );
-            if let Verdict::Failed { reasons } = &node_verdict {
-                for r in reasons {
-                    failure_reasons.push(format!("node {name}: {}", format_reason(r)));
+            crate::cluster_session::branch_sources(&mut cfg)?;
+            let started = Instant::now();
+            let deadline = wall_timeout.map(|d| started + d);
+            let stop_when = cfg.stop_when;
+            let node_meta: Vec<(String, NodeRole)> = cfg
+                .nodes
+                .iter()
+                .map(|n| (n.name.clone(), n.role))
+                .collect();
+
+            let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
+            let mut observer = InMemoryJudgeObserver::new(node_meta.len());
+            let outcome = loop {
+                let mut out = cluster.run(&mut observer, None, deadline)?;
+                if observer.has_pending_guest_rpc() {
+                    needs_full_session = true;
+                    break out;
                 }
+                if out.stop != ClusterStop::Paused {
+                    break out;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    out.stop = ClusterStop::TimedOut;
+                    break out;
+                }
+            };
+            drop(cluster);
+
+            if !needs_full_session {
+                let wall_ms = started.elapsed().as_millis() as u64;
+                let mut failure_reasons = Vec::new();
+                for (idx, (name, role)) in node_meta.iter().enumerate() {
+                    let no = &outcome.nodes[idx];
+                    let assertions = std::mem::take(&mut observer.failed_assertions[idx]);
+                    let node_verdict = judge_cluster_node_with_assertions(
+                        *role,
+                        stop_when,
+                        outcome.stop,
+                        observer.statuses[idx],
+                        no.crashed,
+                        assertions,
+                    );
+                    if let Verdict::Failed { reasons } = &node_verdict {
+                        for r in reasons {
+                            failure_reasons.push(format!("node {name}: {}", format_reason(r)));
+                        }
+                    }
+                }
+                append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
+                if outcome.stop == ClusterStop::Paused {
+                    failure_reasons.push("cluster paused unexpectedly before completion".into());
+                }
+
+                return Ok(ClusterEvalResult {
+                    passed: failure_reasons.is_empty(),
+                    stop: outcome.stop,
+                    cluster_ns: outcome.cluster_ns,
+                    cluster_step: outcome.cluster_step,
+                    wall_ms,
+                    failure_reasons,
+                });
             }
         }
-        append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
-        if outcome.stop == ClusterStop::Paused {
-            failure_reasons.push("cluster paused unexpectedly before completion".into());
-        }
 
+        // Authoritative single-execution fallback using the exact same
+        // `ClusterSession` guest-control contract and full `wall_timeout`
+        // budget as the recorded baseline and differing reruns.
+        let started = Instant::now();
+        let prepared = template.materialize(
+            seed,
+            schedule,
+            fault_window,
+            nemesis_enabled,
+            buggify_enabled,
+            parallel,
+        )?;
+        let mut session = crate::cluster_session::ClusterSession::start_prepared(
+            home.clone(),
+            prepared,
+            Keyframes::Skip,
+            false,
+        )?;
+        session.set_suppress_result_file(true);
+        let adv = session.advance(None, None, wall_timeout)?;
+        let mut captured: Option<(bool, ClusterStop, Vec<String>)> = None;
+        let _ = session.finish_if(None, None, |verdict, stop| {
+            let mut reasons = match verdict {
+                ClusterVerdict::Passed => Vec::new(),
+                ClusterVerdict::Failed { reasons } => reasons.clone(),
+                ClusterVerdict::Unfinished => vec!["cluster unfinished".into()],
+            };
+            if stop == ClusterStop::Paused {
+                reasons.push("cluster paused unexpectedly before completion".into());
+            }
+            captured = Some((reasons.is_empty(), stop, reasons));
+            false
+        })?;
+        let (passed, stop, failure_reasons) = captured.unwrap_or((
+            false,
+            session.last_stop(),
+            vec!["missing session verdict".into()],
+        ));
         Ok(ClusterEvalResult {
-            passed: failure_reasons.is_empty(),
-            stop: outcome.stop,
-            cluster_ns: outcome.cluster_ns,
-            cluster_step: outcome.cluster_step,
-            wall_ms,
+            passed,
+            stop,
+            cluster_ns: adv.cluster_ns,
+            cluster_step: adv.cluster_step,
+            wall_ms: started.elapsed().as_millis() as u64,
             failure_reasons,
         })
     }
@@ -7496,6 +7518,15 @@ pub fn check_cluster(
         base_opts.wall_timeout,
     )?;
     let base_passed = baseline.manifest.verdict.passed();
+    let baseline_used_guest_control = serde_json::from_value::<NetSwitchConfig>(
+        baseline.manifest.network_json.clone(),
+    )
+    .ok()
+    .is_some_and(|cfg| {
+        cfg.faults
+            .iter()
+            .any(|f| matches!(f.kind, FaultKind::ControlRelease { .. }))
+    });
 
     let mut work_items: Vec<(u64, u64)> = Vec::new();
     for s_off in 0..seeds {
@@ -7565,6 +7596,7 @@ pub fn check_cluster(
                             buggify_enabled,
                             worker_parallel,
                             wall_timeout,
+                            baseline_used_guest_control,
                         )
                         .map(|eval| {
                             let differs = eval.passed != base_passed;
@@ -7689,6 +7721,7 @@ pub fn check_cluster(
                                     buggify_enabled,
                                     probe_parallel,
                                     wall_timeout,
+                                    baseline_used_guest_control,
                                 )
                             })
                         })

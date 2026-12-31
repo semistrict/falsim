@@ -4,7 +4,9 @@
 //! payloads and raw-byte `cat`.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -104,13 +106,7 @@ impl SimClient {
         }
         let deadline = timeout.map(|d| Instant::now() + d);
         let mut stream = if let Some(dl) = deadline {
-            let addrs: Vec<_> = self.addr.to_socket_addrs()?.collect();
-            if addrs.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("could not resolve address {:?}", self.addr),
-                ));
-            }
+            let addrs = resolve_addrs_with_deadline(&self.addr, dl, method, path)?;
             let mut last_err = None;
             let mut connected = None;
             for sock_addr in addrs {
@@ -144,18 +140,32 @@ impl SimClient {
         req_buf.extend_from_slice(head.as_bytes());
         req_buf.extend_from_slice(body);
         if let Some(dl) = deadline {
-            let rem = dl.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{method} {path} timed out before writing request"),
-                ));
+            let mut written = 0usize;
+            while written < req_buf.len() {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{method} {path} exceeded overall timeout while writing request"),
+                    ));
+                }
+                stream.set_write_timeout(Some(rem))?;
+                match stream.write(&req_buf[written..]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            format!("{method} {path} wrote zero bytes"),
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
-            stream.set_write_timeout(Some(rem))?;
         } else {
             stream.set_write_timeout(None)?;
+            stream.write_all(&req_buf)?;
         }
-        stream.write_all(&req_buf)?;
         stream.flush()?;
 
         let mut raw = Vec::new();
@@ -467,6 +477,47 @@ impl SimClient {
 
     pub fn report(&self, data: Value) -> io::Result<Value> {
         self.call("report", json!({ "data": data }))
+    }
+}
+
+fn resolve_addrs_with_deadline(
+    addr: &str,
+    deadline: Instant,
+    method: &str,
+    path: &str,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{method} {path} timed out before resolving {addr:?}"),
+        ));
+    }
+    let addr_owned = addr.to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = addr_owned
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(rem) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("could not resolve address {addr:?}"),
+        )),
+        Ok(Err(e)) => Err(e),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{method} {path} timed out resolving {addr:?}"),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
+            "resolver thread disconnected for {addr:?}"
+        ))),
     }
 }
 

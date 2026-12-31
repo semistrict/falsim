@@ -1966,6 +1966,9 @@ pub struct ClusterSession {
     last_stop: ClusterStop,
     finished: bool,
     suppress_result_file: bool,
+    force_record: bool,
+    last_recorded: bool,
+    guest_inspected_mounted_sources: bool,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -2074,6 +2077,9 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            force_record: false,
+            last_recorded: false,
+            guest_inspected_mounted_sources: false,
         })
     }
 
@@ -2293,6 +2299,9 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            force_record: false,
+            last_recorded: false,
+            guest_inspected_mounted_sources: false,
         })
     }
 
@@ -2402,6 +2411,9 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            force_record: false,
+            last_recorded: false,
+            guest_inspected_mounted_sources: false,
         })
     }
 
@@ -2418,6 +2430,26 @@ impl ClusterSession {
     /// fork orchestrator publishes a single deterministic aggregate verdict.
     pub(crate) fn set_suppress_result_file(&mut self, suppress: bool) {
         self.suppress_result_file = suppress;
+    }
+
+    /// Forces on-disk recording even when `FALSIM_SKIP_RECORD_IF_PASSED` is
+    /// set (used by `falsim test --verify-replay` so replay always reads a
+    /// freshly published recording).
+    pub(crate) fn set_force_record(&mut self, force: bool) {
+        self.force_record = force;
+    }
+
+    /// Returns whether the completed session wrote a recording to disk.
+    pub(crate) fn was_recorded(&self) -> bool {
+        self.last_recorded
+    }
+
+    /// Returns true if an in-guest `/sim/cat` or `/sim/files` call inspected a
+    /// node with VirtioFS source mounts, whose reads are isolated from the
+    /// live VM's demanded-input tracker and therefore cannot be validated by
+    /// `sources_match` on pre-fork cache reuse.
+    pub(crate) fn guest_inspected_mounted_sources(&self) -> bool {
+        self.guest_inspected_mounted_sources
     }
 
     pub fn id(&self) -> &str {
@@ -3696,6 +3728,13 @@ impl ClusterSession {
         max_steps: u64,
     ) -> Result<Inspection> {
         let idx = self.node_index(node)?;
+        if self.prepared.cluster_config.nodes[idx]
+            .config
+            .sources
+            .is_some()
+        {
+            self.guest_inspected_mounted_sources = true;
+        }
         let (mut cloned, step) = self
             .cluster
             .clone_node_machine(idx, &self.recorder.node_records[idx])?;
@@ -3736,6 +3775,13 @@ impl ClusterSession {
         max_steps: u64,
     ) -> Result<FilesResult> {
         let idx = self.node_index(node)?;
+        if self.prepared.cluster_config.nodes[idx]
+            .config
+            .sources
+            .is_some()
+        {
+            self.guest_inspected_mounted_sources = true;
+        }
         let (mut cloned, step) = self
             .cluster
             .clone_node_machine(idx, &self.recorder.node_records[idx])?;
@@ -4498,13 +4544,15 @@ impl ClusterSession {
             return Ok(None);
         }
 
-        let skip_disk = self.keyframes_mode == Keyframes::Skip
+        let skip_disk = !self.force_record
+            && self.keyframes_mode == Keyframes::Skip
             && match std::env::var("FALSIM_SKIP_RECORD_IF_PASSED").as_deref() {
                 Ok("all" | "*") => true,
                 Ok("1" | "true") => verdict.passed(),
                 Ok("0" | "false") => !verdict.passed(),
                 _ => false,
             };
+        self.last_recorded = !skip_disk;
 
         let mut encoded_kfs: Vec<(u64, u64, Vec<u8>)> = Vec::new();
         let trace_hash = if skip_disk {

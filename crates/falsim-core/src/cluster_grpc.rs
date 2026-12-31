@@ -1511,6 +1511,7 @@ fn handle_worker_op(
                 },
                 echo: req.echo.unwrap_or(false),
                 publish_result_file: true,
+                force_record: false,
             };
 
             if let Some(params) = req.start_params_json.as_deref() {
@@ -2172,6 +2173,7 @@ fn handle_worker_op(
                 keyframes: kf_mode,
                 echo: p.echo,
                 publish_result_file: true,
+                force_record: false,
             };
 
             *last_recording = None;
