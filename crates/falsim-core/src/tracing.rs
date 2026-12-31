@@ -1,6 +1,8 @@
 //! Post-hoc observation uses the same full replay and comparisons as replay.
 //! Keep observations private until all machine and network checks succeed.
 
+mod runtime;
+
 use anyhow::{Context, Result, bail, ensure};
 use falsim_vmm::tracepoint::{Hit, Tracepoints};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ struct Plan {
     network: bool,
     packets: bool,
     targets: Vec<Target>,
+    snapshots: Vec<runtime::Snapshot>,
     from_ns: u64,
     to_ns: Option<u64>,
 }
@@ -54,6 +57,14 @@ struct Debugger {
     config: Tracepoints,
 }
 
+// Both offline cores and native tracepoints can contain private guest data.
+fn debugger_directory(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
 impl Drop for Debugger {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -77,7 +88,7 @@ impl Debugger {
                 "empty trace expression"
             );
         }
-        let dir = tempfile::tempdir_in("/tmp")?;
+        let dir = debugger_directory(Path::new("/tmp"))?;
         let path = dir.path();
         let program = path.join("program");
         match (&target.program, &target.guest_program, target.step) {
@@ -178,11 +189,12 @@ impl Collector {
         self.debuggers[node].as_ref().map(|d| &d.config)
     }
 
+    fn selected(&self, ns: u64) -> bool {
+        ns >= self.plan.from_ns && self.plan.to_ns.is_none_or(|end| ns <= end)
+    }
+
     fn add(&mut self, ns: u64, mut row: Value) {
-        if ns < self.plan.from_ns
-            || self.plan.to_ns.is_some_and(|end| ns > end)
-            || self.error.is_some()
-        {
+        if !self.selected(ns) || self.error.is_some() {
             return;
         }
         if row["type"] == "hit" {
@@ -293,13 +305,21 @@ pub fn write_trace(
         )
     };
     ensure!(
-        plan.events || plan.network || plan.packets || !plan.targets.is_empty(),
+        plan.events
+            || plan.network
+            || plan.packets
+            || !plan.targets.is_empty()
+            || !plan.snapshots.is_empty(),
         "trace plan selects no observations"
     );
     ensure!(
         plan.to_ns.is_none_or(|end| end >= plan.from_ns),
         "to_ns precedes from_ns"
     );
+    let snapshots = std::mem::take(&mut plan.snapshots);
+    for target in &snapshots {
+        target.validate(run)?;
+    }
     let names: Vec<_> = run.manifest.nodes.iter().map(|n| n.name.clone()).collect();
     let mut debuggers: Vec<_> = names.iter().map(|_| None).collect();
     for target in &mut plan.targets {
@@ -331,6 +351,9 @@ pub fn write_trace(
             replay.machine_diff
         );
     }
+    for target in snapshots {
+        target.collect(home, run, base, &mut collector)?;
+    }
     if let Some(error) = collector.error {
         return Err(error);
     }
@@ -351,6 +374,21 @@ pub fn write_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debugger_files_are_private_until_removal() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = debugger_directory(&std::env::temp_dir())?;
+        let core = dir.path().join("process.core");
+        assert_eq!(
+            fs::metadata(dir.path())?.permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(&core, b"guest data")?;
+        drop(dir);
+        assert!(!core.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn hit_window_uses_cluster_time_and_keeps_reboot_coordinates() {

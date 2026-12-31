@@ -98,6 +98,73 @@ Source variables and stacks depend on debug information, optimization and
 runtime support. Interpreter and JIT locals generally require runtime-specific
 decoders. A native stack in a Python process can show C frames.
 
+## Inspect Go, Java and Node.js at recorded steps
+
+Find the PID and node steps of interest in a timeline. For example, take
+two writes from the same process and look for the caller and a changing
+balance. Use the matching **host** executable for the recorded process.
+Paths are relative to the plan. Include `node` for a multi-node recording.
+
+```json
+{
+  "snapshots": [{
+    "node": "ledger",
+    "runtime": "go",
+    "program": "program",
+    "pid": 41,
+    "steps": [218, 219],
+    "watch": ["main.Balance"]
+  }]
+}
+```
+
+```sh
+falsim trace "$RUN" --plan snapshots.json -o snapshots.jsonl
+jq 'select(.type == "snapshot") | [.step, .values, .changed]' snapshots.jsonl
+jq -r '.stacks[]?.frames[] | select(contains("credit"))' snapshots.jsonl
+```
+
+Each snapshot contains `node`, `boot`, `step`, `pid`, `cluster_ns`, `local_ns`,
+`runtime`, `stacks` (each with a thread description and frame strings),
+`values` (watch names to rendered strings) and `changed`. The first sample
+in each boot has `changed: null`. Subsequent samples list the watches whose
+rendered values differ from the previous selected step in that plan entry.
+A watch samples the listed steps in increasing order. It cannot see a write
+that was undone between samples. Check for PID reuse and moves by a garbage
+collector when interpreting changes.
+
+| Runtime | Required host tools | Stacks and optional watches |
+| --- | --- | --- |
+| `go` | `dlv` and the unstripped Go binary | Goroutines up to 64 frames deep. Use a readable Go expression such as `main.Balance` or `main.Accounts[3].Balance`. Optimized locals can be unavailable. |
+| `java` | Matching HotSpot JDK with `java`, `jhsdb` and the guest libraries at the recorded paths | Java threads. Use a fully qualified static field such as `Ledger.balance`. References display an address. Use the Java launcher as `program`. |
+| `node` | Matching Node.js binary with V8 debug symbols, LLDB and a compatible LLNode plugin | JavaScript and native frames on the main thread. Use `credit[0]` for the first heap argument to the innermost `credit` frame, or a tagged address from a frame such as `0x64dcf9c039`. |
+
+The frozen HotSpot reader can show virtual threads mounted on carrier
+threads. To include parked, unmounted virtual threads on Java 21, use
+[`falsim diagnose` with `jcmd`](diagnose.md). That dump describes the
+resumed fork and may reflect progress after the selected step.
+
+Set `FALSIM_LLNODE` to the host LLNode shared library and optionally
+`FALSIM_LLDB` to the LLDB executable. LLNode 4 decoded the example on
+Node 18 and 20. On Node 22 and 24 it returned only native frames, which
+Falsim rejects. Named arguments resolve afresh at each step and require an
+unambiguous LLNode argument list. Fixed addresses only inspect that address.
+See the [three-runtime example](../evals/runtimes/README.md) for setup.
+
+Falsim verifies the full recording, then seeks to each selected node step.
+Disposable inspection runs read the process map and auxiliary vector.
+A separate stopped machine supplies registers and resident memory for a
+private Linux ELF core. The host tools read this file offline. They never
+resume the guest. Each step costs additional replay work, so start with a
+few steps. Use trusted recordings, plans, host symbols and tools on a
+compatible replay host. The debugger may read libraries from the recorded
+paths. The core is temporary and may contain sensitive process memory.
+
+The reader scans up to 4 GiB of mappings, accepts up to 32 watches per
+entry and limits each debugger invocation to 60 seconds and 8 MiB of
+output. Missing memory, mismatched symbols or unsupported runtime versions
+may prevent decoding. A failed reader leaves the previous export intact.
+
 ## Automate a trace
 
 The host SDKs accept paths on the recording host. With a connected `Cluster`,

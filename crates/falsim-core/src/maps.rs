@@ -360,26 +360,49 @@ fn regular_file_size(info: &str) -> Option<u64> {
 /// A line of /proc/<pid>/maps: `start-end perms offset dev inode path`,
 /// with the path padded out to a column. None for a line with no file.
 pub(crate) fn parse_line(line: &str) -> Option<Mapping> {
+    let region = region(line)?;
+    region.path.starts_with('/').then(|| Mapping {
+        start: region.start,
+        offset: region.offset,
+        path: region.path.to_string(),
+    })
+}
+
+pub(crate) struct Region<'a> {
+    pub start: u64,
+    pub end: u64,
+    pub offset: u64,
+    pub flags: u64,
+    pub path: &'a str,
+}
+
+/// Keep anonymous regions as well as file mappings for process snapshots.
+pub(crate) fn region(line: &str) -> Option<Region<'_>> {
     let mut rest = line;
     let mut fields = [""; 5];
     for field in &mut fields {
         rest = rest.trim_start();
-        let end = rest.find(' ')?;
+        let end = rest.find(' ').unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
         *field = &rest[..end];
         rest = &rest[end..];
     }
-    let path = rest.trim_start();
-    let path = path.strip_suffix(DELETED).unwrap_or(path);
-    if !path.starts_with('/') {
+    let (start, end) = fields[0].split_once('-')?;
+    let perms = fields[1].as_bytes();
+    if !matches!(perms, [b'r' | b'-', b'w' | b'-', b'x' | b'-', b'p' | b's']) {
         return None;
     }
-
-    let start = u64::from_str_radix(fields[0].split('-').next()?, 16).ok()?;
-    let offset = u64::from_str_radix(fields[2], 16).ok()?;
-    Some(Mapping {
-        start,
-        offset,
-        path: path.to_string(),
+    let path = rest.trim_start();
+    Some(Region {
+        start: u64::from_str_radix(start, 16).ok()?,
+        end: u64::from_str_radix(end, 16).ok()?,
+        offset: u64::from_str_radix(fields[2], 16).ok()?,
+        flags: 4 * u64::from(*perms.first()? == b'r')
+            + 2 * u64::from(*perms.get(1)? == b'w')
+            + u64::from(*perms.get(2)? == b'x'),
+        path: path.strip_suffix(DELETED).unwrap_or(path),
     })
 }
 
@@ -781,6 +804,17 @@ mod tests {
         assert_eq!(std::fs::read(&file.path).unwrap(), elf(0));
         assert_eq!(vdso_file(&dir, 0x7ffd00100000, &[0u8; 64]).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshots_keep_anonymous_maps_and_elf_permissions() {
+        let line = "1000-3000 rw-p 00000000 00:00 0";
+        let map = region(line).unwrap();
+        assert_eq!((map.start, map.end, map.flags, map.path), (4096, 12288, 6, ""));
+        assert!(parse_line(line).is_none());
+        let file = region("4000-6000 r-xs 00001000 00:01 7 /a b (deleted)").unwrap();
+        assert_eq!((file.offset, file.flags, file.path), (4096, 5, "/a b"));
+        assert!(region("1000-3000 ?? 0 00:00 0").is_none());
     }
 
     #[test]

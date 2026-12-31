@@ -57,6 +57,8 @@ use crate::gdb_regs::{RegsWithBases, X86_64WithBases};
 
 use crate::threads::{Memory, Tasks, Thread};
 
+mod process_core;
+pub(crate) use process_core::CoreMappings;
 mod reverse;
 pub(crate) use reverse::StorePages;
 use reverse::{Back, GdbTrap, Heard, INTERRUPT, Listener, Move, Position};
