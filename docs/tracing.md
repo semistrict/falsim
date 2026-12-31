@@ -19,6 +19,9 @@ A successful replay verifies the execution. It cannot verify that you supplied
 matching host symbols or that a condition ever matched. Check `hits`,
 `assertion_failures` and `first_failure_ns` in the summary.
 
+For a tool that needs a response from the application, [run a diagnostic
+in a disposable fork](diagnose.md). Its output describes the resumed fork.
+
 ## Start with any guest language
 
 Without a plan you get JSON Lines ordered by cluster virtual time

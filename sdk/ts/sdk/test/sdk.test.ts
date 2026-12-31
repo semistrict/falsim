@@ -555,6 +555,22 @@ services:
     assert.equal(new Cluster({ dedicated: true }).entryPoint, process.argv[1]);
   });
 
+  test("diagnose leaves the deadline to the server after replay", async (t) => {
+    const invoke = t.mock.method(AsyncGrpcClient.prototype, "invoke", async () => ({}));
+    const cluster = new Cluster({ dedicated: true, backend: "local" });
+    await cluster.diagnose("output", {
+      cluster: "example",
+      step: 315,
+      pid: 41,
+      argv: ["jcmd", "41", "Thread.print"],
+      timeoutMs: 900_000,
+    });
+    const [rpc, request, deadline] = invoke.mock.calls[0].arguments;
+    assert.equal(rpc, "Diagnose");
+    assert.equal(request?.timeout_ms, 900_000);
+    assert.equal(deadline, null);
+  });
+
   test("runSpec uses the resolved spec path as the recording entry point", async (t) => {
     const expected = path.join(process.cwd(), "suites", "cluster.json");
     const invoke = t.mock.method(AsyncGrpcClient.prototype, "invokeJson", async () => ({}));

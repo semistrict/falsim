@@ -805,6 +805,7 @@ enum WorkerOp {
     ExportVideo(ExportVideoRequest),
     ExportFrames(ExportFramesRequest),
     LastRecording,
+    Diagnose(DiagnoseRequest),
 }
 
 enum WorkerResp {
@@ -2307,6 +2308,22 @@ fn handle_worker_op(
             }
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
+        WorkerOp::Diagnose(p) => {
+            let run = resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Diagnose")?;
+            anyhow::ensure!(!p.output.is_empty(), "diagnose requires an output directory");
+            let output = resolve_path(p.output.into(), defaults);
+            let request = crate::diagnose::Request {
+                node: p.node,
+                step: p.step,
+                pid: p.pid,
+                argv: p.argv,
+                packages: p.packages,
+                artifacts: p.artifacts,
+                timeout_ms: p.timeout_ms,
+            };
+            let report = crate::diagnose::run(&defaults.home, &run, request, &output)?;
+            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
+        }
         WorkerOp::Trace(p) => {
             let run = resolve_cluster_run(p.cluster.as_deref(), last_recording, defaults, "Trace")?;
             let plan = (!p.plan.is_empty()).then(|| resolve_path(p.plan.into(), defaults));
@@ -3069,6 +3086,13 @@ impl ClusterService for ClusterGrpcService {
     ) -> std::result::Result<Response<JsonResponse>, Status> {
         self.call_json(WorkerOp::PruneClusters(req.into_inner()))
             .await
+    }
+
+    async fn diagnose(
+        &self,
+        req: Request<DiagnoseRequest>,
+    ) -> Result<Response<JsonResponse>, Status> {
+        self.call_json(WorkerOp::Diagnose(req.into_inner())).await
     }
 
     async fn trace(

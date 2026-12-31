@@ -798,7 +798,7 @@ export class AsyncGrpcClient {
   async invoke<T = Record<string, unknown>>(
     method: string,
     payload: Record<string, unknown> = {},
-    timeoutMs: number = this.rpcTimeoutMs,
+    timeoutMs: number | null = this.rpcTimeoutMs,
   ): Promise<T> {
     const client = await this.connect();
     const fn = client[method];
@@ -806,8 +806,8 @@ export class AsyncGrpcClient {
       throw new ClusterError(`unknown ClusterService RPC method: ${method}`);
     }
     return new Promise<T>((resolve, reject) => {
-      const deadline = new Date(Date.now() + timeoutMs);
-      fn.call(client, payload, { deadline }, (err, res) => {
+      const options = timeoutMs === null ? {} : { deadline: new Date(Date.now() + timeoutMs) };
+      fn.call(client, payload, options, (err, res) => {
         if (err) {
           reject(new ClusterError(err.details || err.message));
           return;
@@ -820,7 +820,7 @@ export class AsyncGrpcClient {
   async invokeJson<T = Record<string, unknown>>(
     method: string,
     payload: Record<string, unknown> = {},
-    timeoutMs: number = this.rpcTimeoutMs,
+    timeoutMs: number | null = this.rpcTimeoutMs,
   ): Promise<T> {
     const res = await this.invoke<{ json?: string }>(method, payload, timeoutMs);
     const raw = res.json ?? "{}";
