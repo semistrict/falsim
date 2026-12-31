@@ -28,6 +28,26 @@ SQLite and requires assertions enabled. Pulling the image happens before
 timing. Samples share the image cache and each gets a fresh temporary
 project, removed after replay. History defaults to `target/stress.json`.
 
+## Iterate on callback performance
+
+With the guest paths set above, use `quick` during development. It runs one
+batch of 32 empty callbacks, one that dirties memory and one with an open
+SQLite transaction. Each workload verifies its results and replays on every
+machine. Add `--only empty` to focus on the cost of starting and rewinding
+workers.
+
+```sh
+cargo build --locked --profile iterate -p falsim
+python3 tools/bench.py stress --suite quick --falsim wip=target/iterate/falsim
+```
+
+The first build compiles dependencies. Subsequent builds reuse optimized
+code and skip link-time optimization. Use the same profile for both sides
+of a comparison. Confirm gains with paired release builds before publishing
+numbers. The nightly suite checks long runs, recovery and memory growth.
+
+## Other suites
+
 Run the PR checks or select one workload at a time. A size override applies
 to every workload selected. For idle it counts simulated seconds.
 
@@ -67,7 +87,10 @@ The driver checks the exact exception and tries smaller inputs in fresh
 forks until one fails and zero passes. Unexpected failures fail the sample.
 The driver checks the parent balances and network after each batch.
 
-Fork batches default to 2, 4 and 32 siblings for smoke, PR and nightly.
+Fork batches default to 2 siblings for smoke, 8 for PR, 32 for quick and
+256 for nightly. The PR size exercises worker reuse on a four-CPU runner.
+Use `--batch 32` to reproduce earlier nightly transaction, nested and
+property measurements.
 Nightly runs empty and dirty at **each** power of two from 1 through 256.
 Use `--dirty-mib` to change the working set. Long runs put up to
 `--window-batches` batches (default 64, capped at 1,024 cases) in a
@@ -81,6 +104,10 @@ the driver, adding 16 and 64 nightly. Override with `--nodes 1,4,16`.
 limit defaults to the smaller of that width and the CPU count. Use
 `--workers` to vary it independently, up to 256. Allow memory for concurrent
 cluster copies and their snapshots. A batch of 256 can run with four workers.
+Each worker restores one disposable cluster for the batch.
+If there are more siblings than workers, it checkpoints the cluster before
+sending the first index and rewinds to that point for each later sibling.
+The worker drops the cluster at the end of the batch.
 
 ## Compare builds
 
@@ -132,8 +159,9 @@ proportional set size (PSS), CPU ticks, threads and page faults. Add
   stops while children execute. Replay has its own `replay_s` and consumes
   the recorded callback responses. Repeated live runs exercise the children.
 * Host `child_p50_ms`, `child_p95_ms` and `child_p99_ms` measure worker
-  time from restore through teardown, excluding queueing. `batch_` includes
-  the snapshot and all siblings. Child durations can overlap. `group_` and
+  time from restore or rewind through the callback result, excluding queueing.
+  `batch_` includes the snapshot, all siblings and worker teardown.
+  Child durations can overlap. `group_` and
   `nested_` separate outer windows and inner forks. HTTP
   `request_virtual_` percentiles use guest time.
 * `rss_mb` is GNU time's peak RSS in MiB. PSS apportions shared pages and

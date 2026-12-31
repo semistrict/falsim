@@ -1610,25 +1610,34 @@ impl Drop for ThreadReservation {
 
 /// The calling thread is already budgeted. Nested batches borrow only spare
 /// threads, so even a single worker can run arbitrarily nested callbacks.
-fn parallel_map<T: Send>(
+/// Each worker gets its own state. The last argument tells it whether it
+/// might receive another item after this one.
+fn parallel_map<T: Send, S: Default>(
     sem: &Arc<WorkerSemaphore>,
     total: usize,
     workers: usize,
-    f: impl Fn(usize) -> T + Sync,
+    f: impl Fn(usize, &mut S, bool) -> T + Sync,
 ) -> Vec<T> {
     let extra = sem.reserve_extra_threads(workers.min(total).saturating_sub(1));
-    let next = AtomicUsize::new(0);
+    let active = extra.count + 1;
+    // Reserve the first item for each worker. A batch that fits entirely
+    // on the available workers can skip checkpointing every child.
+    let next = AtomicUsize::new(active);
     let slots: Vec<_> = (0..total).map(|_| Mutex::new(None)).collect();
-    let run = || loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        let Some(slot) = slots.get(i) else { break };
-        *slot.lock().expect("exclusive result slot") = Some(f(i));
+    let run = |mut i: usize| {
+        // Keep each worker's state on its own thread and only for this batch.
+        let mut state = S::default();
+        while let Some(slot) = slots.get(i) {
+            let more = active < total && i + 1 < total;
+            *slot.lock().expect("exclusive result slot") = Some(f(i, &mut state, more));
+            i = next.fetch_add(1, Ordering::Relaxed);
+        }
     };
     std::thread::scope(|scope| {
-        for _ in 0..extra.count {
-            scope.spawn(run);
+        for i in 1..active {
+            scope.spawn(move || run(i));
         }
-        run();
+        run(0);
     });
     slots
         .into_iter()
@@ -2209,7 +2218,6 @@ enum CallbackOutcome {
     Returned(String),
     GuestError(String),
     WallTimeout,
-    HostError(anyhow::Error),
     Aborted,
 }
 
@@ -2243,96 +2251,98 @@ impl ForkContext<'_> {
         let home = session.home().clone();
         let tree = session.tree_dir().to_owned();
         let abort = AtomicBool::new(false);
-        let run = |index| -> CallbackOutcome {
+        let run = |index,
+                   worker: &mut Option<ClusterSession>,
+                   more: bool|
+         -> Result<CallbackOutcome> {
             if abort.load(Ordering::Acquire) {
-                return CallbackOutcome::Aborted;
+                return Ok(CallbackOutcome::Aborted);
             }
             if self.wall_deadline.is_some_and(|d| Instant::now() >= d) {
-                abort.store(true, Ordering::Release);
-                return CallbackOutcome::WallTimeout;
+                return Ok(CallbackOutcome::WallTimeout);
             }
-            let mut child = match ClusterSession::start_from_tree_snapshot(
-                home.clone(),
-                tree.clone(),
-                None,
-                &snapshot,
-                None,
-                Keyframes::Skip,
-                false,
-            ) {
-                Ok(child) => child,
-                Err(err) => {
-                    abort.store(true, Ordering::Release);
-                    return CallbackOutcome::HostError(err);
+
+            // A checkpoint belongs to one disposable child, before it receives
+            // any index. Rewinding restores the switch, disks and recorder too.
+            const BASE: &str = "callback";
+            let child = if let Some(child) = worker {
+                child.rewind(BASE, None)?;
+                child
+            } else {
+                let mut child = ClusterSession::start_from_tree_snapshot(
+                    home.clone(),
+                    tree.clone(),
+                    None,
+                    &snapshot,
+                    None,
+                    Keyframes::Skip,
+                    false,
+                )?;
+                if more {
+                    child.checkpoint(Some(BASE.into()))?;
                 }
+                worker.insert(child)
             };
-            if let Err(err) =
-                child.reply_to_guest(&sig.name, sig.node, 200, json!({"index": index}))
-            {
-                abort.store(true, Ordering::Release);
-                return CallbackOutcome::HostError(err);
-            }
+            child.reply_to_guest(&sig.name, sig.node, 200, json!({"index": index}))?;
             let nested = ForkContext {
                 depth: self.depth + 1,
                 ..*self
             };
             loop {
                 if abort.load(Ordering::Acquire) {
-                    return CallbackOutcome::Aborted;
+                    return Ok(CallbackOutcome::Aborted);
                 }
-                match child.wait_exit_or_fork_until(self.virtual_deadline, self.wall_deadline) {
-                    Ok(crate::cluster_session::WaitExitOrFork::Fork(request)) => {
-                        match nested.handle(&mut child, &request, Some(sig.node)) {
-                            Ok(ForkHandle::Return(result)) => {
-                                return CallbackOutcome::Returned(result);
+                match child.wait_exit_or_fork_until(self.virtual_deadline, self.wall_deadline)? {
+                    crate::cluster_session::WaitExitOrFork::Fork(request) => {
+                        match nested.handle(child, &request, Some(sig.node))? {
+                            ForkHandle::Return(result) => {
+                                return Ok(CallbackOutcome::Returned(result));
                             }
-                            Ok(ForkHandle::Continue) => continue,
-                            Ok(ForkHandle::WallTimeout) => {
-                                abort.store(true, Ordering::Release);
-                                return CallbackOutcome::WallTimeout;
-                            }
-                            Ok(ForkHandle::Branches(_)) => unreachable!(),
-                            Err(err) => {
-                                abort.store(true, Ordering::Release);
-                                return CallbackOutcome::HostError(err);
-                            }
+                            ForkHandle::Continue => continue,
+                            ForkHandle::WallTimeout => return Ok(CallbackOutcome::WallTimeout),
+                            ForkHandle::Branches(_) => unreachable!(),
                         }
                     }
-                    Ok(crate::cluster_session::WaitExitOrFork::Exited(_)) => {
+                    crate::cluster_session::WaitExitOrFork::Exited(_) => {
                         if child.last_stop() == ClusterStop::TimedOut {
-                            abort.store(true, Ordering::Release);
-                            return CallbackOutcome::WallTimeout;
+                            return Ok(CallbackOutcome::WallTimeout);
                         }
-                        return CallbackOutcome::GuestError(
+                        return Ok(CallbackOutcome::GuestError(
                             "fork child stopped before returning a result".into(),
-                        );
-                    }
-                    Err(err) => {
-                        abort.store(true, Ordering::Release);
-                        return CallbackOutcome::HostError(err);
+                        ));
                     }
                 }
             }
         };
-        let outcomes = parallel_map(self.sem, count, count, |i| {
+        let outcomes = parallel_map(self.sem, count, count, |i, worker, more| {
             let child = self.sem.time_callbacks.then(Instant::now);
-            let outcome = run(i);
+            let outcome = run(i, worker, more);
+            if matches!(outcome, Err(_) | Ok(CallbackOutcome::WallTimeout)) {
+                abort.store(true, Ordering::Release);
+            }
             if let Some(t) = child {
-                eprintln!("falsim-bench child {} {}", self.depth, t.elapsed().as_nanos());
+                eprintln!(
+                    "falsim-bench child {} {}",
+                    self.depth,
+                    t.elapsed().as_nanos()
+                );
             }
             outcome
         });
         if let Some(t) = start {
-            eprintln!("falsim-bench batch {} {}", self.depth, t.elapsed().as_nanos());
+            eprintln!(
+                "falsim-bench batch {} {}",
+                self.depth,
+                t.elapsed().as_nanos()
+            );
         }
         let mut results = Vec::with_capacity(outcomes.len());
         let mut timed_out = false;
         for outcome in outcomes {
-            match outcome {
+            match outcome? {
                 CallbackOutcome::Returned(result) => results.push(json!({"result": result})),
                 CallbackOutcome::GuestError(error) => results.push(json!({"error": error})),
                 CallbackOutcome::WallTimeout | CallbackOutcome::Aborted => timed_out = true,
-                CallbackOutcome::HostError(err) => return Err(err),
             }
         }
         if timed_out {
@@ -2519,7 +2529,7 @@ fn fan_out_fork_children(
     let total = branches.len();
     let preopened = Mutex::new(first_preopened);
     let cache = depth == 1 && passes::eligible(decoded, opts);
-    let (results, hashes): (Vec<_>, Vec<_>) = parallel_map(sem, total, workers, |i| {
+    let (results, hashes): (Vec<_>, Vec<_>) = parallel_map(sem, total, workers, |i, _: &mut (), _| {
         if let Some(Some(hit)) = hits.get(i) {
             if opts.echo {
                 eprintln!("reused passed fork branch {i}");
@@ -2920,11 +2930,25 @@ mod tests {
     fn callback_workers_overlap_and_return_in_submission_order() {
         let sem = WorkerSemaphore::new(2);
         let rendezvous = std::sync::Barrier::new(2);
-        let ordered = parallel_map(&sem, 2, 2, |i| {
+        let ordered = parallel_map(&sem, 2, 2, |i, _: &mut (), _| {
             rendezvous.wait();
-            parallel_map(&sem, 2, 2, |j| (i, j))
+            parallel_map(&sem, 2, 2, |j, _: &mut (), _| (i, j))
         });
         assert_eq!(ordered, [vec![(0, 0), (0, 1)], vec![(1, 0), (1, 1)]]);
+    }
+
+    #[test]
+    fn callback_state_lives_for_one_worker_in_one_batch() {
+        let sem = WorkerSemaphore::new(2);
+        let batch = |count, workers| {
+            parallel_map(&sem, count, workers, |_, seen: &mut usize, more| {
+                *seen += 1;
+                (*seen, more)
+            })
+        };
+        assert_eq!(batch(2, 2), [(1, false), (1, false)]);
+        assert_eq!(batch(3, 1), [(1, true), (2, true), (3, false)]);
+        assert_eq!(batch(1, 2), [(1, false)]);
     }
 
     #[test]

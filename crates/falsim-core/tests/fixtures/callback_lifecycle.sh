@@ -21,6 +21,8 @@ run_callbacks() {
             [ ! -f /tmp/child ]
             touch /tmp/child
             wait_srv
+            # A later sibling on this worker must see the original live server.
+            post_json /sim/crash '{"node":"srv"}' | grep '"ok":true' >/dev/null
             post_json /fork "{\"result\":\"${tag}-0\"}" >/dev/null
             exit 99
             ;;

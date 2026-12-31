@@ -6239,7 +6239,8 @@ fn callback_forks_preserve_no_keyframes_reboot_boundaries_and_replay() {
     let report_skip = falsim_core::guest_control::run_fork_tree(
         session_skip,
         &falsim_core::guest_control::ForkRunOptions {
-            max_workers: Some(2),
+            // Force the sibling after the crash to reuse the same worker.
+            max_workers: Some(1),
             keyframes: Keyframes::Skip,
             ..Default::default()
         },
