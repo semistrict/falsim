@@ -103,6 +103,24 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
         finally:
             guest._mark_sent.clear()
 
+    async def test_chunked_trailers_and_pid_validation(self) -> None:
+        self.assertEqual(
+            guest._decode_chunked_body(
+                b"5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n", "test"
+            ),
+            b"hello",
+        )
+        with self.assertRaises(guest.ClusterError):
+            guest._decode_chunked_body(b"0oops\r\n\r\n", "test")
+        with self.assertRaises(guest.ClusterError):
+            guest._decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n", "test")
+        bad_pids: tuple[object, ...] = (0, -1, 1.9, True, False, 2**31)
+        for bad_pid in bad_pids:
+            with self.assertRaises(ValueError):
+                await guest.sim.node("db").cat("/etc/hosts", pid=bad_pid)  # type: ignore[arg-type] -- intentionally passing invalid runtime PID types
+            with self.assertRaises(ValueError):
+                await guest.sim.node("db").files("/etc", pid=bad_pid)  # type: ignore[arg-type] -- intentionally passing invalid runtime PID types
+
 
 if __name__ == "__main__":
     unittest.main()

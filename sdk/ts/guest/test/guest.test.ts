@@ -566,13 +566,18 @@ describe("in-guest http://falsim control-plane client", () => {
     }
   });
 
-  test("GuestSimClient fails closed on truncated Content-Length raw cat response", async () => {
+  test("GuestSimClient fails closed on truncated Content-Length, malformed chunk sizes, trailers, and bad PIDs", async () => {
     const net = await import("node:net");
+    const responses = [
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort",
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0oops\r\n\r\n",
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n",
+    ];
+    let idx = 0;
     const server = net.createServer((socket) => {
       socket.once("data", () => {
-        socket.end(
-          "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort",
-        );
+        const resp = responses[idx++] ?? responses[responses.length - 1];
+        socket.end(resp);
       });
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -580,10 +585,14 @@ describe("in-guest http://falsim control-plane client", () => {
     assert.ok(addr && typeof addr !== "string");
     const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
     try {
-      await assert.rejects(
-        () => sim.node("db").cat("/data/wal.log"),
-        /expected 10 bytes, got 5/,
-      );
+      await assert.rejects(() => sim.node("db").cat("/data/wal.log"), /expected 10 bytes, got 5/);
+      await assert.rejects(() => sim.node("db").cat("/data/bad-chunk"), /invalid chunk size/);
+      const withTrailer = await sim.node("db").cat("/data/trailer");
+      assert.deepEqual(withTrailer, Buffer.from("hello"));
+      for (const badPid of [0, -1, 1.9, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
+        await assert.rejects(() => sim.node("db").cat("/etc/hosts", { pid: badPid }), GuestError);
+        await assert.rejects(() => sim.node("db").files("/etc", { pid: badPid }), GuestError);
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

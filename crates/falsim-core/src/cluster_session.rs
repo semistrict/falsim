@@ -2004,7 +2004,7 @@ impl ClusterSession {
 
     /// Boots a new interactive multi-node cluster directly from an already
     /// prepared [`PreparedCluster`].
-    pub(crate) fn start_prepared(
+    pub fn start_prepared(
         home: Home,
         mut prepared: PreparedCluster,
         keyframes_mode: Keyframes,

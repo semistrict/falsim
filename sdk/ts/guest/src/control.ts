@@ -72,20 +72,30 @@ function decodeChunkedBody(raw: Buffer): Buffer {
       throw new GuestError("truncated chunk header in HTTP response");
     }
     const sizeHex = raw.subarray(offset, lineEnd).toString("latin1").split(";", 1)[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
+      throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
+    }
     const size = Number.parseInt(sizeHex, 16);
-    if (!Number.isFinite(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0) {
       throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
     }
     offset = lineEnd + 2;
     if (size === 0) {
-      if (raw.subarray(offset, offset + 2).toString("latin1") !== "\r\n") {
-        throw new GuestError("truncated final chunk trailer in HTTP response");
+      while (true) {
+        const trailerEnd = raw.indexOf("\r\n", offset);
+        if (trailerEnd < 0) {
+          throw new GuestError("truncated final chunk trailer in HTTP response");
+        }
+        if (trailerEnd === offset) {
+          sawEnd = true;
+          break;
+        }
+        offset = trailerEnd + 2;
       }
-      sawEnd = true;
       break;
     }
     if (
-      offset + size + 2 > raw.length ||
+      size > raw.length - offset - 2 ||
       raw.subarray(offset + size, offset + size + 2).toString("latin1") !== "\r\n"
     ) {
       throw new GuestError("truncated chunk body in HTTP response");
@@ -97,6 +107,18 @@ function decodeChunkedBody(raw: Buffer): Buffer {
     throw new GuestError("unterminated chunked HTTP response body");
   }
   return Buffer.concat(parts);
+}
+
+const MAX_GUEST_PID = 2_147_483_647;
+
+function validateGuestPid(pid: number | undefined): number | undefined {
+  if (pid === undefined) return undefined;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid < 1 || pid > MAX_GUEST_PID) {
+    throw new GuestError(
+      `pid must be an integer between 1 and ${MAX_GUEST_PID}, got ${String(pid)}`,
+    );
+  }
+  return pid;
 }
 
 interface RawHttpResponse {
@@ -210,7 +232,11 @@ async function httpRequest(
       let decodedBody: Buffer;
       if (te.length > 0) {
         if (te !== "chunked") {
-          finish(new GuestError(`unsupported Transfer-Encoding ${JSON.stringify(te)} from ${baseUrl}${reqPath}`));
+          finish(
+            new GuestError(
+              `unsupported Transfer-Encoding ${JSON.stringify(te)} from ${baseUrl}${reqPath}`,
+            ),
+          );
           return;
         }
         try {
@@ -221,8 +247,16 @@ async function httpRequest(
         }
       } else if ("content-length" in respHeaders) {
         const expected = Number.parseInt(respHeaders["content-length"], 10);
-        if (!Number.isFinite(expected) || expected < 0 || String(expected) !== respHeaders["content-length"].trim()) {
-          finish(new GuestError(`invalid Content-Length ${JSON.stringify(respHeaders["content-length"])} from ${baseUrl}${reqPath}`));
+        if (
+          !Number.isFinite(expected) ||
+          expected < 0 ||
+          String(expected) !== respHeaders["content-length"].trim()
+        ) {
+          finish(
+            new GuestError(
+              `invalid Content-Length ${JSON.stringify(respHeaders["content-length"])} from ${baseUrl}${reqPath}`,
+            ),
+          );
           return;
         }
         if (respBody.length !== expected) {
@@ -942,7 +976,8 @@ export class GuestSimClient {
 
   async cat(node: string, filePath: string, opts: { pid?: number } = {}): Promise<Buffer> {
     const payload: Record<string, unknown> = { node, path: filePath };
-    if (opts.pid !== undefined) payload.pid = Math.trunc(opts.pid);
+    const pid = validateGuestPid(opts.pid);
+    if (pid !== undefined) payload.pid = pid;
     const res = await httpRequest(this.baseUrl, "POST", "/sim/cat", {
       body: Buffer.from(JSON.stringify(payload), "utf8"),
       contentType: "application/json",
@@ -966,7 +1001,7 @@ export class GuestSimClient {
     return res.body;
   }
 
-  files(
+  async files(
     node: string,
     dirPath: string,
     opts: { pid?: number } = {},
@@ -979,7 +1014,8 @@ export class GuestSimClient {
     error: string | null;
   }> {
     const body: Record<string, unknown> = { node, path: dirPath };
-    if (opts.pid !== undefined) body.pid = Math.trunc(opts.pid);
+    const pid = validateGuestPid(opts.pid);
+    if (pid !== undefined) body.pid = pid;
     return this.call("files", body);
   }
 

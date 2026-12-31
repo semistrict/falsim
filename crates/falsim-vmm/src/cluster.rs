@@ -4779,6 +4779,11 @@ struct LiveNode {
     /// `self.backend` on macOS.
     #[cfg(target_os = "macos")]
     restart_worker_meta: Option<ActiveTemplateMeta>,
+    /// True while `restart_node_transactional` holds a detached local HVF VM
+    /// outside `self.backend` so `boot_fresh` stages any cold replacement in a
+    /// child worker instead of colliding with this process's single HVF slot.
+    #[cfg(target_os = "macos")]
+    local_slot_held_for_restart: bool,
     /// Set on macOS when the guest `initrd` does not emit `falsim-pre-mount`.
     #[cfg(target_os = "macos")]
     restart_unsupported: bool,
@@ -5773,7 +5778,9 @@ impl LiveNode {
         // child worker process and promote `self.backend` only on commit.
         #[cfg(target_os = "macos")]
         let macos_promoted_cold: Option<(NodeMeta, Option<Box<Coverage>>)> =
-            if matches!(self.backend, NodeBackend::Local(Some(_))) {
+            if matches!(self.backend, NodeBackend::Local(Some(_)))
+                || self.local_slot_held_for_restart
+            {
                 let xfer = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
                     {
@@ -7827,6 +7834,8 @@ impl Cluster {
                     #[cfg(target_os = "macos")]
                     restart_worker_meta: None,
                     #[cfg(target_os = "macos")]
+                    local_slot_held_for_restart: false,
+                    #[cfg(target_os = "macos")]
                     restart_unsupported: !node_cfg.config.fast_restart,
                     disk: None,
                     disk_checkpoints: BTreeMap::new(),
@@ -7903,6 +7912,8 @@ impl Cluster {
                     restart_worker: None,
                     #[cfg(target_os = "macos")]
                     restart_worker_meta: None,
+                    #[cfg(target_os = "macos")]
+                    local_slot_held_for_restart: false,
                     #[cfg(target_os = "macos")]
                     restart_unsupported: !node_cfg.config.fast_restart,
                     disk,
@@ -8095,6 +8106,7 @@ impl Cluster {
                     parked_workers: BTreeMap::new(),
                     restart_worker: None,
                     restart_worker_meta: None,
+                    local_slot_held_for_restart: false,
                     restart_unsupported: !fast_restart,
                     disk: None,
                     disk_checkpoints: BTreeMap::new(),
@@ -8280,6 +8292,8 @@ impl Cluster {
                 restart_worker: None,
                 #[cfg(target_os = "macos")]
                 restart_worker_meta: None,
+                #[cfg(target_os = "macos")]
+                local_slot_held_for_restart: false,
                 #[cfg(target_os = "macos")]
                 restart_unsupported: !fast_restart,
                 disk: None,
@@ -12090,7 +12104,7 @@ impl Cluster {
             return Ok(false);
         }
 
-        let saved_switch = self.switch.snapshot();
+        let saved_switch = self.switch.clone();
         let saved_step = self.cluster_step;
         let saved_disk_cp = if let Some(d) = self.nodes[idx].disk.as_ref() {
             let mut g = d.lock().map_err(|_| {
@@ -12135,6 +12149,10 @@ impl Cluster {
                     n.coverage_carry = live_cov;
                     n.sched_fuzz_carry = live_sf;
                     n.step_base = n.step_base.saturating_add(live_steps);
+                    #[cfg(target_os = "macos")]
+                    {
+                        n.local_slot_held_for_restart = true;
+                    }
                     held_machine = Some((saved_vm_gen, m));
                 }
             }
@@ -12177,8 +12195,12 @@ impl Cluster {
             )
         };
         if let Err(err) = crash_res {
-            self.switch = NetSwitch::restore(self.switch.config().clone(), saved_switch);
+            self.switch = saved_switch;
             self.cluster_step = saved_step;
+            #[cfg(target_os = "macos")]
+            {
+                self.nodes[idx].local_slot_held_for_restart = false;
+            }
             if let (Some(d), Some(cp)) = (self.nodes[idx].disk.as_ref(), saved_disk_cp.as_ref())
                 && let Ok(mut g) = d.lock()
             {
@@ -12239,14 +12261,20 @@ impl Cluster {
         };
         match restart_res {
             Ok(_) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.nodes[idx].local_slot_held_for_restart = false;
+                }
                 if let Some((vm_gen, m)) = held_machine.take() {
                     let n = &mut self.nodes[idx];
-                    n.restart_template.reclaim_or_park(
-                        vm_gen,
-                        m,
-                        &mut n.parked_machines,
-                        &mut n.parked_restart_gens,
-                    );
+                    if matches!(n.backend, NodeBackend::Local(_)) {
+                        n.restart_template.reclaim_or_park(
+                            vm_gen,
+                            m,
+                            &mut n.parked_machines,
+                            &mut n.parked_restart_gens,
+                        );
+                    }
                 }
                 self.cluster_step = self.cluster_step.saturating_add(1);
                 self.flush_net_events(&mut crash_events, obs);
@@ -12254,6 +12282,10 @@ impl Cluster {
                 Ok(true)
             }
             Err(err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.nodes[idx].local_slot_held_for_restart = false;
+                }
                 let mut fully_restored = false;
                 if let Some((
                     saved_meta,
@@ -12291,7 +12323,7 @@ impl Cluster {
                     }
                 }
                 if fully_restored {
-                    self.switch = NetSwitch::restore(self.switch.config().clone(), saved_switch);
+                    self.switch = saved_switch;
                     self.cluster_step = saved_step;
                     if let (Some(d), Some(cp)) =
                         (self.nodes[idx].disk.as_ref(), saved_disk_cp.as_ref())
@@ -14175,6 +14207,8 @@ mod tests {
             #[cfg(target_os = "macos")]
             restart_worker_meta: None,
             #[cfg(target_os = "macos")]
+            local_slot_held_for_restart: false,
+            #[cfg(target_os = "macos")]
             restart_unsupported: true,
             disk,
             disk_checkpoints: BTreeMap::new(),
@@ -14616,6 +14650,8 @@ mod tests {
             #[cfg(target_os = "macos")]
             restart_worker_meta: None,
             #[cfg(target_os = "macos")]
+            local_slot_held_for_restart: false,
+            #[cfg(target_os = "macos")]
             restart_unsupported: true,
             disk: None,
             disk_checkpoints: BTreeMap::new(),
@@ -14706,6 +14742,58 @@ mod tests {
                 .is_err()
         );
         assert!(cluster.branch_in_place(&BranchConfig::default()).is_err());
+    }
+
+    #[test]
+    fn failed_transactional_restart_preserves_dynamic_faults_and_switch_coverage() {
+        let w1 = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n1", |req| match req {
+                    proc_worker::WireReq::ReadCoverage => {
+                        Some(WorkerResp::Coverage(Box::new(Ok(None))))
+                    }
+                    proc_worker::WireReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    proc_worker::WireReq::Crash => {
+                        Some(WorkerResp::Crashed(Err(anyhow!("injected power-loss I/O failure"))))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n1", |req| match req {
+                    WorkerReq::ReadCoverage => Some(WorkerResp::Coverage(Box::new(Ok(None)))),
+                    WorkerReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    WorkerReq::Crash => {
+                        Some(WorkerResp::Crashed(Err(anyhow!("injected power-loss I/O failure"))))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+        let n0 = dummy_live_node(0, "n0", NodeBackend::Local(None));
+        let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        cluster.switch.enable_coverage();
+        cluster.switch.schedule_dynamic_fault(10_000, FaultKind::Heal);
+        let step_before = cluster.cluster_step;
+
+        struct NoopObs;
+        impl ClusterObserver for NoopObs {}
+        assert!(cluster.restart_node_transactional(1, &mut NoopObs).is_err());
+        assert!(!cluster.is_poisoned(), "failed crash rollback must keep cluster usable");
+        assert_eq!(cluster.cluster_step, step_before);
+        assert!(
+            cluster.switch.coverage().is_some(),
+            "switch coverage must stay enabled after failed restart rollback"
+        );
+        assert_eq!(
+            cluster.switch.dynamic_faults().len(),
+            1,
+            "scheduled delayed faults must survive failed restart rollback"
+        );
+        assert_eq!(cluster.switch.dynamic_faults()[0].0, 10_000);
     }
 
     /// Finding #1418: a failed commit during `release_checkpoint` keeps the

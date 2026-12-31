@@ -86,10 +86,7 @@ const scenarios = await Promise.all([
     const res = await pendingWrite;
     assert.equal(res.status, 200);
     const stallEndNs = Number((await sim.status()).cluster_ns ?? 0);
-    always(
-      stallEndNs - stallStartNs < 2_000_000_000,
-      "unstall-completes-before-auto-expiry",
-    );
+    always(stallEndNs - stallStartNs < 2_000_000_000, "unstall-completes-before-auto-expiry");
     assert.ok(
       stallEndNs - stallStartNs < 2_000_000_000,
       `expected unstall to complete well before 5s expiry, elapsed_ns=${stallEndNs - stallStartNs}`,
@@ -120,10 +117,7 @@ const scenarios = await Promise.all([
     const healed = await appendRecord("after-eio-heal", "healed.txt");
     assert.equal(healed.status, 200);
     const errEndNs = Number((await sim.status()).cluster_ns ?? 0);
-    always(
-      errEndNs - errStartNs < 2_000_000_000,
-      "clear-disk-error-heals-before-auto-expiry",
-    );
+    always(errEndNs - errStartNs < 2_000_000_000, "clear-disk-error-heals-before-auto-expiry");
     assert.ok(
       errEndNs - errStartNs < 2_000_000_000,
       `expected setDiskError(0) to heal well before 5s expiry, elapsed_ns=${errEndNs - errStartNs}`,

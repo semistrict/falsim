@@ -281,6 +281,18 @@ async def _http_request(
     return await asyncio.wait_for(_exchange(), timeout=timeout)
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_MAX_GUEST_PID = 2_147_483_647
+
+
+def _validate_pid(pid: Optional[int]) -> Optional[int]:
+    if pid is None:
+        return None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1 or pid > _MAX_GUEST_PID:
+        raise ValueError(f"pid must be an integer between 1 and {_MAX_GUEST_PID}, got {pid!r}")
+    return pid
+
+
 def _decode_chunked_body(raw: bytes, target: str) -> bytes:
     parts = []
     offset = 0
@@ -290,19 +302,21 @@ def _decode_chunked_body(raw: bytes, target: str) -> bytes:
         if line_end < 0:
             raise ClusterError(f"truncated chunk header from {target}")
         size_hex = raw[offset:line_end].decode("iso-8859-1").split(";", 1)[0].strip()
-        try:
-            size = int(size_hex, 16)
-        except ValueError as exc:
-            raise ClusterError(f"invalid chunk size {size_hex!r} from {target}") from exc
-        if size < 0:
-            raise ClusterError(f"negative chunk size from {target}")
+        if not size_hex or not all(ch in _HEX_DIGITS for ch in size_hex):
+            raise ClusterError(f"invalid chunk size {size_hex!r} from {target}")
+        size = int(size_hex, 16)
         offset = line_end + 2
         if size == 0:
-            if raw[offset : offset + 2] != b"\r\n":
-                raise ClusterError(f"truncated final chunk trailer from {target}")
-            saw_end = True
+            while True:
+                trailer_end = raw.find(b"\r\n", offset)
+                if trailer_end < 0:
+                    raise ClusterError(f"truncated final chunk trailer from {target}")
+                if trailer_end == offset:
+                    saw_end = True
+                    break
+                offset = trailer_end + 2
             break
-        if offset + size + 2 > len(raw) or raw[offset + size : offset + size + 2] != b"\r\n":
+        if size > len(raw) - offset - 2 or raw[offset + size : offset + size + 2] != b"\r\n":
             raise ClusterError(f"truncated chunk body from {target}")
         parts.append(raw[offset : offset + size])
         offset += size + 2
@@ -885,8 +899,9 @@ class GuestSimClient:
         timeout: Optional[float] = 30.0,
     ) -> bytes:
         payload: Dict[str, Any] = {"node": node, "path": path}
-        if pid is not None:
-            payload["pid"] = int(pid)
+        validated_pid = _validate_pid(pid)
+        if validated_pid is not None:
+            payload["pid"] = validated_pid
         status, _, resp_body = await _http_request(
             self.base_url,
             "POST",
@@ -909,8 +924,9 @@ class GuestSimClient:
         self, node: str, path: str, *, pid: Optional[int] = None
     ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"node": node, "path": path}
-        if pid is not None:
-            body["pid"] = int(pid)
+        validated_pid = _validate_pid(pid)
+        if validated_pid is not None:
+            body["pid"] = validated_pid
         return await self.call("files", body)
 
     async def signals(self, *, since_seq: Optional[int] = None) -> Dict[str, Any]:

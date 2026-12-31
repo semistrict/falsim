@@ -2474,6 +2474,7 @@ fn cmd_run(home: &Home, args: ClusterRunArgs) -> Result<ExitCode> {
         wall_timeout: opts.wall_timeout,
         keyframes,
         echo,
+        publish_result_file: true,
     };
 
     let report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
@@ -2547,19 +2548,6 @@ fn collect_leaf_branches<'a>(
             out.push(b);
         } else {
             collect_leaf_branches(&b.children, out);
-        }
-    }
-}
-
-fn collect_leaf_branches_mut<'a>(
-    branches: &'a mut [falsim_core::guest_control::ForkBranchResult],
-    out: &mut Vec<&'a mut falsim_core::guest_control::ForkBranchResult>,
-) {
-    for b in branches {
-        if b.children.is_empty() {
-            out.push(b);
-        } else {
-            collect_leaf_branches_mut(&mut b.children, out);
         }
     }
 }
@@ -2685,91 +2673,39 @@ fn write_junit_xml(
         .with_context(|| format!("writing JUnit XML atomically to {}", path.display()))
 }
 
-fn hash_file_into(hasher: &mut blake3::Hasher, label: &[u8], path: &std::path::Path) -> Result<()> {
-    hasher.update(label);
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("hashing input {} for --cache key", path.display()))?;
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(&bytes);
-    Ok(())
-}
-
-fn compute_test_cache_key(
-    spec_file: &falsim_trace::cluster::ClusterSpecFile,
-    spec_dir: &std::path::Path,
-    guest: &Guest,
-    opts: &ClusterRunOptions,
-    salt: Option<&str>,
-) -> Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"falsim-test-cache-v2");
-    hasher.update(std::env::consts::OS.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(serde_json::to_string(spec_file)?.as_bytes());
-    hasher.update(&opts.seed.to_le_bytes());
-    hasher.update(&opts.schedule.to_le_bytes());
-    hasher.update(&[u8::from(opts.epoch.is_some())]);
-    if let Some(ep) = opts.epoch {
-        hasher.update(&ep.to_le_bytes());
-    }
-    hasher.update(format!("{:?}|{:?}", opts.cpu, opts.clock).as_bytes());
-    hasher.update(&[u8::from(opts.mem_mib_override.is_some())]);
-    if let Some(m) = opts.mem_mib_override {
-        hasher.update(&m.to_le_bytes());
-    }
-    hasher.update(&[u8::from(opts.cores_override.is_some())]);
-    if let Some(c) = opts.cores_override {
-        hasher.update(&c.to_le_bytes());
-    }
-    hasher.update(&[u8::from(opts.max_virtual_ms_override.is_some())]);
-    if let Some(ms) = opts.max_virtual_ms_override {
-        hasher.update(&ms.to_le_bytes());
-    }
-    hasher.update(&[
-        u8::from(opts.nemesis_enabled),
-        u8::from(opts.buggify_enabled),
-        u8::from(opts.keyframes == Keyframes::Take),
-    ]);
-    hash_file_into(&mut hasher, b"kernel", &guest.kernel)?;
-    hash_file_into(&mut hasher, b"initrd", &guest.initrd)?;
-    for node in &spec_file.nodes {
-        if let Some(ref root) = node.root {
-            let resolved = if root.is_absolute() {
-                root.clone()
-            } else {
-                spec_dir.join(root)
-            };
-            if resolved.is_file() {
-                hash_file_into(&mut hasher, b"node-root", &resolved)?;
-            } else {
-                hasher.update(b"node-root-uri");
-                hasher.update(root.to_string_lossy().as_bytes());
+fn apply_replay_failures_recursive(
+    branches: &mut [falsim_core::guest_control::ForkBranchResult],
+    failures_by_cluster: &std::collections::HashMap<String, String>,
+) -> (usize, usize) {
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for branch in branches {
+        if branch.children.is_empty() {
+            if let Some(ref id) = branch.cluster_id
+                && let Some(msg) = failures_by_cluster.get(id)
+            {
+                branch.verdict = "failed".to_string();
+                branch.error = Some(match &branch.error {
+                    Some(prev) => format!("{prev}; {msg}"),
+                    None => msg.clone(),
+                });
             }
-        }
-        if let Some(ref disk) = node.disk_image {
-            let resolved = if disk.is_absolute() {
-                disk.clone()
+            if branch.verdict == "passed" {
+                passed += 1;
             } else {
-                spec_dir.join(disk)
-            };
-            if resolved.is_file() {
-                hash_file_into(&mut hasher, b"node-disk", &resolved)?;
+                failed += 1;
             }
+        } else {
+            let (child_passed, child_failed) =
+                apply_replay_failures_recursive(&mut branch.children, failures_by_cluster);
+            if child_failed > 0 {
+                branch.verdict = "failed".to_string();
+            }
+            passed += child_passed;
+            failed += child_failed;
         }
     }
-    if let Some(s) = salt {
-        hasher.update(b"salt");
-        hasher.update(s.as_bytes());
-    }
-    let digest = hasher.finalize().to_hex();
-    let slug = if spec_file.name.is_empty() {
-        "suite"
-    } else {
-        spec_file.name.as_str()
-    };
-    Ok(format!("{slug}-{}", &digest[..16]))
+    (passed, failed)
 }
 
 fn apply_replay_failures_to_report(
@@ -2780,9 +2716,7 @@ fn apply_replay_failures_to_report(
         return None;
     }
     let mut root_err: Option<String> = None;
-    let mut leaves = Vec::new();
-    collect_leaf_branches_mut(&mut report.branches, &mut leaves);
-    if leaves.is_empty() {
+    if report.branches.is_empty() {
         if let Some(ref id) = report.root_cluster_id
             && let Some(msg) = failures_by_cluster.get(id)
         {
@@ -2792,24 +2726,8 @@ fn apply_replay_failures_to_report(
             root_err = Some(msg.clone());
         }
     } else {
-        let mut passed = 0usize;
-        let mut failed = 0usize;
-        for leaf in leaves {
-            if let Some(ref id) = leaf.cluster_id
-                && let Some(msg) = failures_by_cluster.get(id)
-            {
-                leaf.verdict = "failed".to_string();
-                leaf.error = Some(match &leaf.error {
-                    Some(prev) => format!("{prev}; {msg}"),
-                    None => msg.clone(),
-                });
-            }
-            if leaf.verdict == "passed" {
-                passed += 1;
-            } else {
-                failed += 1;
-            }
-        }
+        let (passed, failed) =
+            apply_replay_failures_recursive(&mut report.branches, failures_by_cluster);
         report.passed_leaves = passed;
         report.failed_leaves = failed;
         if failed > 0 {
@@ -2883,14 +2801,22 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
         Some(parsed)
     };
 
+    let spec_source = serde_json::to_string(&spec_file)?;
+    let prepared = falsim_core::cluster::prepare_cluster(
+        home,
+        &guest,
+        &spec_file,
+        &spec_dir,
+        &spec_source,
+        &opts,
+    )?;
+
     let cache_key = if args.cache || args.cache_key.is_some() {
-        Some(compute_test_cache_key(
-            &spec_file,
-            &spec_dir,
-            &guest,
-            &opts,
+        Some(falsim_core::cluster::test_cache_identity(
+            &prepared,
+            keyframes,
             args.cache_key.as_deref(),
-        )?)
+        ))
     } else {
         None
     };
@@ -2904,6 +2830,7 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
         wall_timeout: opts.wall_timeout,
         keyframes,
         echo,
+        publish_result_file: false,
     };
 
     let mut report = if let Some(cached) = falsim_core::guest_control::try_run_fork_tree_for_spec(
@@ -2913,12 +2840,11 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
     )? {
         cached
     } else {
-        let session = falsim_core::cluster_session::ClusterSession::start(
+        let session = falsim_core::cluster_session::ClusterSession::start_prepared(
             home.clone(),
-            &guest,
-            &spec_file,
-            &spec_dir,
-            &opts,
+            prepared,
+            keyframes,
+            echo,
         )?;
         falsim_core::guest_control::run_fork_tree(session, &fork_opts)?
     };
@@ -2960,6 +2886,7 @@ pub(crate) fn cmd_test(home: &Home, args: ClusterTestArgs) -> Result<ExitCode> {
         }
     }
     let root_replay_err = apply_replay_failures_to_report(&mut report, &replay_failures_by_cluster);
+    falsim_core::guest_control::publish_fork_tree_result_file(&report)?;
 
     let suite_name = if !spec_file.name.is_empty() {
         spec_file.name.as_str()
@@ -3841,6 +3768,64 @@ mod tests {
         assert!(!xml.contains('\x1b'));
         assert!(!xml.contains('\x00'));
         assert!(xml.contains("line\tkeep\nnext"));
+
+        // Nested fork tree: a grandchild replay divergence must flip its parent
+        // branch verdict to "failed" as well as the top-level report.
+        let mut nested = falsim_core::guest_control::ForkRunReport {
+            verdict: "passed".into(),
+            cache_hit: false,
+            total_leaves: 1,
+            passed_leaves: 1,
+            failed_leaves: 0,
+            wall_ms: 80,
+            root_cluster_id: None,
+            reports: Vec::new(),
+            branches: vec![falsim_core::guest_control::ForkBranchResult {
+                index: 0,
+                depth: 1,
+                branch: serde_json::json!("outer"),
+                verdict: "passed".into(),
+                exit_code: None,
+                cluster_id: None,
+                cluster_ns: 0,
+                wall_ms: 80,
+                error: None,
+                reports: Vec::new(),
+                driver_logs: Vec::new(),
+                children: vec![falsim_core::guest_control::ForkBranchResult {
+                    index: 0,
+                    depth: 2,
+                    branch: serde_json::json!("grandchild"),
+                    verdict: "passed".into(),
+                    exit_code: Some(0),
+                    cluster_id: Some("leaf-gc".into()),
+                    cluster_ns: 500,
+                    wall_ms: 40,
+                    error: None,
+                    reports: Vec::new(),
+                    driver_logs: Vec::new(),
+                    children: Vec::new(),
+                    recorded: true,
+                    tx_frames: 0,
+                    dropped_frames: 0,
+                }],
+                recorded: false,
+                tx_frames: 0,
+                dropped_frames: 0,
+            }],
+            root_run: None,
+        };
+        let mut nested_failures = std::collections::HashMap::new();
+        nested_failures.insert(
+            "leaf-gc".into(),
+            "cluster leaf-gc diverged on replay".into(),
+        );
+        let _ = apply_replay_failures_to_report(&mut nested, &nested_failures);
+        assert_eq!(nested.verdict, "failed");
+        assert_eq!(nested.passed_leaves, 0);
+        assert_eq!(nested.failed_leaves, 1);
+        assert_eq!(nested.branches[0].verdict, "failed");
+        assert_eq!(nested.branches[0].children[0].verdict, "failed");
     }
 
 }

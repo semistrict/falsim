@@ -74,8 +74,13 @@ pub(crate) fn guest_disk_stats_json(stats: Option<falsim_vmm::disk::DiskStats>) 
 }
 
 /// Canonical `/sim/signals` serialization shared between `WarmCluster` and
-/// `ClusterSession` so cursor semantics (`seq > since_seq`) and JSON shape
+/// `ClusterSession` so cursor semantics (`cursor > since_seq`) and JSON shape
 /// (including `conn_id`) stay identical across warm runs and failure recording.
+///
+/// Uses a single 1-based monotonic arrival cursor across both HTTP `/signal/*`
+/// events and synthetic Antithesis marks so polling with the last returned
+/// `seq` advances cleanly across both sources and stays within JS safe integers
+/// while preserving `ControlSignal.seq` on disk.
 pub(crate) fn format_signals_json(
     signals: &[ControlSignal],
     node_names: &[String],
@@ -83,21 +88,25 @@ pub(crate) fn format_signals_json(
 ) -> Value {
     let list: Vec<Value> = signals
         .iter()
-        .filter(|s| s.seq > since_seq)
-        .map(|s| {
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            let cursor = (idx as u64).saturating_add(1);
+            if cursor <= since_seq {
+                return None;
+            }
             let node = node_names
                 .get(s.node)
                 .cloned()
                 .unwrap_or_else(|| format!("node-{}", s.node));
-            json!({
-                "seq": s.seq,
+            Some(json!({
+                "seq": cursor,
                 "ns": s.ns,
                 "node": node,
                 "name": s.name,
                 "payload": s.payload,
                 "barrier": s.barrier,
                 "conn_id": s.conn_id,
-            })
+            }))
         })
         .collect();
     json!({ "ok": true, "signals": list })
@@ -1470,6 +1479,11 @@ pub struct ForkRunOptions {
     pub keyframes: Keyframes,
     /// Whether child clusters echo guest logs to stderr.
     pub echo: bool,
+    /// Whether `run_fork_tree` / `try_run_fork_tree_for_spec` writes
+    /// `FALSIM_RESULT_FILE` immediately on completion. Callers that run
+    /// post-execution checks (such as `falsim test --verify-replay`) set this
+    /// to `false` and call [`publish_fork_tree_result_file`] once verified.
+    pub publish_result_file: bool,
 }
 
 impl Default for ForkRunOptions {
@@ -1483,6 +1497,7 @@ impl Default for ForkRunOptions {
             wall_timeout: None,
             keyframes: Keyframes::Take,
             echo: false,
+            publish_result_file: true,
         }
     }
 }
@@ -1689,27 +1704,48 @@ fn first_leaf_matching(
 }
 
 /// Publishes one deterministic aggregate trial result to `FALSIM_RESULT_FILE`
-/// when a forked tree runs under `falsim cluster check -- <script>`, avoiding
-/// concurrent overwrites by individual fork leaves and propagating write
-/// failures so missing result files can never masquerade as a pass.
-fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
+/// when a forked tree or test suite runs under `falsim cluster check -- <script>`,
+/// avoiding concurrent overwrites by individual fork leaves and propagating
+/// write failures so missing result files can never masquerade as a pass.
+pub fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
     let Ok(result_file) = std::env::var("FALSIM_RESULT_FILE") else {
         return Ok(());
     };
     if result_file.is_empty() {
         return Ok(());
     }
-    let passed = report.failed_leaves == 0;
+    let passed = report.verdict == "passed" && report.failed_leaves == 0;
     let rep_leaf = if !passed {
         first_leaf_matching(&report.branches, true)
     } else {
         first_leaf_matching(&report.branches, false)
     };
-    let id = rep_leaf.and_then(|l| l.cluster_id.as_deref()).unwrap_or("");
-    let cluster_ns = rep_leaf.map_or(0, |l| l.cluster_ns);
-    let recorded = rep_leaf.is_some_and(|l| l.recorded && l.cluster_id.is_some());
-    let tx_frames = rep_leaf.map_or(0, |l| l.tx_frames);
-    let dropped_frames = rep_leaf.map_or(0, |l| l.dropped_frames);
+    let (id, cluster_ns, recorded, tx_frames, dropped_frames) = if let Some(leaf) = rep_leaf {
+        (
+            leaf.cluster_id.as_deref().unwrap_or(""),
+            leaf.cluster_ns,
+            leaf.recorded && leaf.cluster_id.is_some(),
+            leaf.tx_frames,
+            leaf.dropped_frames,
+        )
+    } else if let Some(run) = report.root_run.as_ref() {
+        let outcome = run.manifest.outcome.as_ref();
+        (
+            run.manifest.id.as_str(),
+            outcome.map_or(0, |o| o.cluster_ns),
+            true,
+            outcome.map_or(0, |o| o.tx_frames),
+            outcome.map_or(0, |o| o.dropped_frames),
+        )
+    } else {
+        (
+            report.root_cluster_id.as_deref().unwrap_or(""),
+            0,
+            report.root_cluster_id.is_some(),
+            0,
+            0,
+        )
+    };
     let payload = json!({
         "id": id,
         "passed": passed,
@@ -1904,7 +1940,9 @@ pub fn try_run_fork_tree_for_spec(
         branches: results,
         root_run: None,
     };
-    publish_fork_tree_result_file(&report)?;
+    if opts.publish_result_file {
+        publish_fork_tree_result_file(&report)?;
+    }
     Ok(Some(report))
 }
 
@@ -1960,6 +1998,9 @@ pub fn run_fork_tree_in_place(
                     deadlock_msg,
                 );
                 let reports = session.guest_reports().to_vec();
+                if !opts.publish_result_file {
+                    session.set_suppress_result_file(true);
+                }
                 let run = session.finish(verdict_override, extra_reason)?;
                 (run, reports)
             };
@@ -2072,7 +2113,9 @@ pub fn run_fork_tree_in_place(
                 branches: results,
                 root_run: None,
             };
-            publish_fork_tree_result_file(&report)?;
+            if opts.publish_result_file {
+                publish_fork_tree_result_file(&report)?;
+            }
             Ok(report)
         }
     }
@@ -3206,5 +3249,41 @@ mod tests {
         }));
         assert!(ds.get("backing_file_bytes").is_none());
         assert_eq!(ds["io_errors_injected"], json!(2));
+
+        // format_signals_json uses a single JS-safe monotonic cursor across
+        // synthetic Antithesis marks (seq >= 2^62) and ordinary HTTP signals.
+        let mixed_signals = vec![
+            ControlSignal {
+                seq: 1u64 << 62,
+                ns: 100,
+                node: 0,
+                name: "setup_complete".into(),
+                payload: "{}".into(),
+                barrier: false,
+                conn_id: None,
+            },
+            ControlSignal {
+                seq: 1,
+                ns: 200,
+                node: 0,
+                name: "http-ready".into(),
+                payload: "ok".into(),
+                barrier: false,
+                conn_id: None,
+            },
+        ];
+        let node_names = vec!["n1".to_string()];
+        let all = format_signals_json(&mixed_signals, &node_names, 0);
+        let arr = all["signals"].as_array().expect("signals array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["seq"], json!(1));
+        assert_eq!(arr[0]["name"], json!("setup_complete"));
+        assert_eq!(arr[1]["seq"], json!(2));
+        assert_eq!(arr[1]["name"], json!("http-ready"));
+        let after_mark = format_signals_json(&mixed_signals, &node_names, 1);
+        let arr2 = after_mark["signals"].as_array().expect("signals array");
+        assert_eq!(arr2.len(), 1);
+        assert_eq!(arr2[0]["seq"], json!(2));
+        assert_eq!(arr2[0]["name"], json!("http-ready"));
     }
 }

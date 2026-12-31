@@ -4,8 +4,8 @@
 //! payloads and raw-byte `cat`.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -102,17 +102,85 @@ impl SimClient {
                 ),
             ));
         }
-        let mut stream = TcpStream::connect(&self.addr)?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut stream = if let Some(dl) = deadline {
+            let addrs: Vec<_> = self.addr.to_socket_addrs()?.collect();
+            if addrs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("could not resolve address {:?}", self.addr),
+                ));
+            }
+            let mut last_err = None;
+            let mut connected = None;
+            for sock_addr in addrs {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{method} {path} timed out before connecting"),
+                    ));
+                }
+                match TcpStream::connect_timeout(&sock_addr, rem) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            match connected {
+                Some(s) => s,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "connect failed")
+                    }));
+                }
+            }
+        } else {
+            TcpStream::connect(&self.addr)?
+        };
         let mut req_buf = Vec::with_capacity(total_req_len);
         req_buf.extend_from_slice(head.as_bytes());
         req_buf.extend_from_slice(body);
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{method} {path} timed out before writing request"),
+                ));
+            }
+            stream.set_write_timeout(Some(rem))?;
+        } else {
+            stream.set_write_timeout(None)?;
+        }
         stream.write_all(&req_buf)?;
         stream.flush()?;
 
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        if let Some(dl) = deadline {
+            let mut buf = [0u8; 8192];
+            loop {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{method} {path} exceeded overall timeout"),
+                    ));
+                }
+                stream.set_read_timeout(Some(rem))?;
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            stream.set_read_timeout(None)?;
+            stream.read_to_end(&mut raw)?;
+        }
         let sep = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -428,6 +496,12 @@ fn decode_chunked(raw: &[u8]) -> io::Result<Vec<u8>> {
         let line = std::str::from_utf8(&raw[offset..offset + rel])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let hex = line.split(';').next().unwrap_or("").trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid chunk size {hex:?}"),
+            ));
+        }
         let size = usize::from_str_radix(hex, 16).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -436,23 +510,41 @@ fn decode_chunked(raw: &[u8]) -> io::Result<Vec<u8>> {
         })?;
         offset += rel + 2;
         if size == 0 {
-            if raw.get(offset..offset + 2) != Some(b"\r\n") {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated final chunk trailer",
-                ));
+            loop {
+                let Some(trel) = raw[offset..].windows(2).position(|w| w == b"\r\n") else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated final chunk trailer",
+                    ));
+                };
+                if trel == 0 {
+                    saw_end = true;
+                    break;
+                }
+                offset += trel + 2;
             }
-            saw_end = true;
             break;
         }
-        if offset + size + 2 > raw.len() || &raw[offset + size..offset + size + 2] != b"\r\n" {
+        let Some(body_end) = offset.checked_add(size) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunk size overflows buffer bounds",
+            ));
+        };
+        let Some(next_offset) = body_end.checked_add(2) else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunk size overflows buffer bounds",
+            ));
+        };
+        if next_offset > raw.len() || &raw[body_end..next_offset] != b"\r\n" {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated chunk body",
             ));
         }
-        out.extend_from_slice(&raw[offset..offset + size]);
-        offset += size + 2;
+        out.extend_from_slice(&raw[offset..body_end]);
+        offset = next_offset;
     }
     if !saw_end {
         return Err(io::Error::new(
@@ -547,5 +639,48 @@ mod tests {
         assert!(client.report(json!(huge)).is_err());
 
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn chunked_decoder_handles_trailers_and_rejects_malformed_or_overflow_sizes() {
+        assert_eq!(
+            super::decode_chunked(b"5\r\nhello\r\n0\r\nX-Check: 1\r\nX-Two: 2\r\n\r\n").unwrap(),
+            b"hello"
+        );
+        assert!(super::decode_chunked(b"0oops\r\n\r\n").is_err());
+        assert!(super::decode_chunked(b"ffffffffffffffff\r\nabc\r\n").is_err());
+        assert!(super::decode_chunked(b"5\r\nhello\r\n0\r\nX-Unterminated: 1\r\n").is_err());
+    }
+
+    #[test]
+    fn sim_client_enforces_overall_deadline_against_trickle_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind trickle server");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
+            );
+            for _ in 0..10 {
+                if stream.write_all(b"a").is_err() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(40));
+            }
+        });
+
+        let client = SimClient::new(addr.to_string())
+            .with_timeout(Some(std::time::Duration::from_millis(120)));
+        let err = client.cat("db", "/slow").unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "expected timeout error, got {err:?}"
+        );
+        server.join().expect("trickle server thread");
     }
 }

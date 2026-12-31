@@ -2737,7 +2737,7 @@ pub(crate) fn run_warm_with_guest_control(
     deadline: Option<Instant>,
 ) -> Result<ClusterOutcome> {
     loop {
-        let out = cluster.run(observer, target_ns, deadline)?;
+        let mut out = cluster.run(observer, target_ns, deadline)?;
         let serviced = service_warm_guest_control(cluster, observer, node_names, node_meta)?;
         if observer.signal_matched() {
             return Ok(out);
@@ -2749,6 +2749,16 @@ pub(crate) fn run_warm_with_guest_control(
             return Ok(out);
         }
         if serviced {
+            continue;
+        }
+        // When running without a virtual pause target, an unserviced `Paused`
+        // outcome comes from a transient slice interruption rather than normal
+        // completion; resume unless the wall deadline has expired.
+        if target_ns.is_none() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                out.stop = ClusterStop::TimedOut;
+                return Ok(out);
+            }
             continue;
         }
         return Ok(out);

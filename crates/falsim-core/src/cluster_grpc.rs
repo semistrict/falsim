@@ -1510,6 +1510,7 @@ fn handle_worker_op(
                     Keyframes::Skip
                 },
                 echo: req.echo.unwrap_or(false),
+                publish_result_file: true,
             };
 
             if let Some(params) = req.start_params_json.as_deref() {
@@ -2170,6 +2171,7 @@ fn handle_worker_op(
                 wall_timeout: opts.wall_timeout,
                 keyframes: kf_mode,
                 echo: p.echo,
+                publish_result_file: true,
             };
 
             *last_recording = None;
